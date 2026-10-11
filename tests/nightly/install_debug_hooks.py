@@ -358,10 +358,10 @@ def _install_driver_hook() -> None:
         original_read = PolicyGradientDiffusionTrainerV1._read_training_batch
         if not getattr(original_read, _WRAPPED_ATTR, False):
 
-            def read_training_batch_with_metrics(self, batch_meta):
+            def read_training_batch_with_metrics(self, batch_meta, *args, **kwargs):
                 global _TQ_TRAINING_READ
                 started = time.perf_counter()
-                batch = original_read(self, batch_meta)
+                batch = original_read(self, batch_meta, *args, **kwargs)
                 elapsed = time.perf_counter() - started
                 _TQ_TRAINING_READ = (
                     self.global_steps,

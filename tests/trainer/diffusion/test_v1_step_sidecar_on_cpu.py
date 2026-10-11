@@ -104,6 +104,7 @@ def _trainer(*, direct_preference=False):
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
     trainer.actor_rollout_wg = SimpleNamespace()
     trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
+    trainer.replay_buffer = SimpleNamespace()
     trainer.tokenizer = SimpleNamespace(
         pad_token_id=0,
         batch_decode=lambda prompts, skip_special_tokens: [str(prompt.item()) for prompt in prompts],

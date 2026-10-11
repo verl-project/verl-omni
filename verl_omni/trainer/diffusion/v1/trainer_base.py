@@ -50,7 +50,7 @@ from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import Role, need_reference_policy
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 from verl.trainer.ppo.v1.utils import MetricsAggregator
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
@@ -99,6 +99,11 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
+from verl_omni.trainer.diffusion.v1.async_profiling import (
+    ProfiledReplayBufferAsync,
+    aggregate_tq_write_stats,
+    dataproto_payload_bytes,
+)
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
@@ -261,7 +266,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             if isinstance(max_refill_rounds, bool) or not isinstance(max_refill_rounds, int) or max_refill_rounds <= 0:
                 raise ValueError("max_incomplete_group_refill_rounds must be a positive integer")
 
-        replay_buffer_cls = ReplayBufferAsync if self.trainer_mode == "separate_async" else ReplayBuffer
+        replay_buffer_cls = ProfiledReplayBufferAsync if self.trainer_mode == "separate_async" else ReplayBuffer
         # ReplayBuffer.sample() discovers finished groups by sleeping a fixed
         # poll_interval between tq.kv_list() calls. The upstream 2.0s default
         # quantizes sync gen: sample() returns only on a poll boundary, so a
@@ -650,10 +655,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         # One-step-off: teacher scoring of the batch sampled here overlaps the actor
         # update on the previously sampled batch. The first step samples twice to
         # fill the pipeline; the last sampled batch is never trained.
-        prev, self._pending_teacher_batch = self._pending_teacher_batch, self._convert_and_dispatch(batch_meta)
+        prev, self._pending_teacher_batch = self._pending_teacher_batch, self._convert_and_dispatch(
+            batch_meta, timing_raw
+        )
         if prev is None:
             next_meta = self._sample_batch(metrics, timing_raw, sample_batch_size)
-            prev, self._pending_teacher_batch = self._pending_teacher_batch, self._convert_and_dispatch(next_meta)
+            prev, self._pending_teacher_batch = self._pending_teacher_batch, self._convert_and_dispatch(
+                next_meta, timing_raw
+            )
         batch_meta, data, teacher_handle = prev
         return self._train_sampled_batch(metrics, timing_raw, batch_meta, data=data, teacher_handle=teacher_handle)
 
@@ -663,17 +672,21 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             self.on_sample_begin()
             batch_meta, off_policy_metrics = self._sample_training_batch(sample_batch_size)
             metrics.update(off_policy_metrics)
+            self._record_async_sample_profile(metrics, timing_raw, batch_meta)
             self.on_sample_end()
         return batch_meta
 
-    def _read_training_batch(self, batch_meta: KVBatchMeta) -> DataProto:
+    def _read_training_batch(self, batch_meta: KVBatchMeta, timing_raw: dict | None = None) -> DataProto:
         """Read training data; projected batches carry row keys, not KVBatchMeta, to workers."""
         pad_token_id = self.tokenizer.pad_token_id or 0
         if not self.worker_side_trajectory:
-            return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id)
+            return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id, timing_raw=timing_raw)
 
         batch = diffusion_tq_batch_to_dataproto(
-            batch_meta, pad_token_id=pad_token_id, select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS)
+            batch_meta,
+            pad_token_id=pad_token_id,
+            select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS),
+            timing_raw=timing_raw,
         )
         available = set(batch.batch.keys())
         if "uid" in batch.non_tensor_batch:
@@ -685,9 +698,27 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
         return batch
 
-    def _convert_and_dispatch(self, batch_meta: KVBatchMeta):
+    def _record_async_sample_profile(self, metrics: dict, timing_raw: dict, batch_meta: KVBatchMeta) -> None:
+        """Fold the async sample-wait decomposition and rollout-side TQ write
+        stats into this step's metrics (issue #712).
+
+        The profiled replay buffer stashes where ``sample()`` spent its wall
+        time (poll sleep vs metadata sync vs eviction vs no-sampleable wait);
+        the row tags written by the rollout-side TQ writer carry the put cost
+        and payload bytes of exactly the trajectories being consumed. Neither
+        exists in sync mode, where sampling is on-policy, so both are read
+        defensively.
+        """
+        sample_timing = getattr(self.replay_buffer, "last_sample_timing", None)
+        if sample_timing:
+            for name, value in sample_timing.items():
+                timing_raw.setdefault(name, 0.0)
+                timing_raw[name] += value
+        metrics.update(aggregate_tq_write_stats(batch_meta))
+
+    def _convert_and_dispatch(self, batch_meta: KVBatchMeta, timing_raw: dict | None = None):
         """Convert a sampled batch and start teacher scoring without waiting on it."""
-        data = self._read_training_batch(batch_meta)
+        data = self._read_training_batch(batch_meta, timing_raw)
         return batch_meta, data, self.teacher_model_manager.dispatch_prev_sample_mean(data)
 
     def _record_step_sidecar(
@@ -710,7 +741,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     ) -> KVBatchMeta:
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
         if data is None:
-            data = self._read_training_batch(batch_meta)
+            data = self._read_training_batch(batch_meta, timing_raw)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
@@ -2060,6 +2091,24 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             real_images,
             responses_shape,
         )
+        # Trainer-side read accounting (issue #712): bytes of one full-payload
+        # read pair with the cumulative timing_s/tq_get from the train-path
+        # reads above for a per-read transfer rate.
+        get_bytes = dataproto_payload_bytes(data)
+        metrics["tq/get/bytes"] = float(get_bytes)
+        # Trainer idle for async modes: the share of the step the trainer spent
+        # waiting on the replay buffer, decomposed by the profiled buffer into
+        # poll-sleep / metadata-sync / eviction / no-sampleable (queue-empty)
+        # wait. Deliberately not timing_s/gen / step: gen also covers row
+        # materialization, which is work, not idle (see verl#7601).
+        if self.trainer_mode != "sync" and timing_raw.get("step", 0.0) > 0:
+            step_seconds = timing_raw["step"]
+            sample_wait = timing_raw.get("sample_wait/total", 0.0)
+            metrics["separate_async/trainer_idle_ratio"] = max(0.0, min(1.0, sample_wait / step_seconds))
+            for segment in ("poll_sleep", "metadata_sync", "eviction", "no_sampleable"):
+                seconds = timing_raw.get(f"sample_wait/{segment}", 0.0)
+                if seconds > 0:
+                    metrics[f"separate_async/idle_ratio/{segment}"] = seconds / step_seconds
         metrics.update(compute_timing_metrics_diffusion(timing_raw=timing_raw, num_images=num_images))
         metrics.update(compute_throughput_metrics_diffusion(batch=data, timing_raw=timing_raw, n_gpus=n_gpus))
         reward_extra_infos_dict = {}
