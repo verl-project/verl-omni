@@ -627,20 +627,25 @@ were already being taken, promoted to the metrics dict; see
 | Metric | Meaning |
 |--------|---------|
 | `timing_s/sample_wait/total` | Wall time inside `replay_buffer.sample()` |
-| `timing_s/sample_wait/no_sampleable` | Wait because too few finished groups (generation-bound idle) |
-| `timing_s/sample_wait/poll_sleep` | Quantization sleep between polls |
+| `timing_s/sample_wait/generation_bound` | Wait while the needed trajectories were still generating (rollout-bound idle) |
+| `timing_s/sample_wait/detection` | Completion-to-discovery latency: finished rows waiting unseen for the next poll (recoverable by a smaller `poll_interval`) |
 | `timing_s/sample_wait/metadata_sync` | `kv_list` metadata round trips while polling |
 | `timing_s/sample_wait/eviction` | Stale / DAPO / failure eviction passes |
 | `timing_s/sample_wait/polls` | Poll iterations while waiting |
 | `timing_s/sample_wait/buffer_*` | Pending / running / finished group counts seen while waiting |
 | `timing_s/tq_get` | Trainer-side TransferQueue payload reads (`kv_batch_get`) |
-| `tq/get/bytes` | Bytes of one full-payload read |
+| `tq/get/bytes` | Bytes fetched by the timed `kv_batch_get` reads (pairs with `timing_s/tq_get` for a GB/s figure) |
 | `tq/put/seconds`, `tq/put/bytes`, `tq/put/bytes_per_second` | Rollout-side writes of the sampled trajectories (attributed via row tags) |
 | `weight_sync/phase/{abort,kv_release,topology,transfer_and_finalize,kv_resume,generation_resume}_s` | Per-phase breakdown of the standalone weight sync |
 | `weight_sync/total_s`, `weight_sync/replicas` | Whole sync window and replica count |
 | `separate_async/switch/cost_to_trainer_s`, `..._to_rollout_s` | Rolling mean hybrid-switch costs |
 | `separate_async/trainer_idle_ratio` | Share of the step the trainer waited on the replay buffer |
-| `separate_async/idle_ratio/{no_sampleable,poll_sleep,metadata_sync,eviction}` | Idle decomposition |
+| `separate_async/idle_ratio/{generation_bound,detection,metadata_sync,eviction}` | Idle decomposition |
+
+The wait split is event-based, not sleep-based: the rollout stamps each
+written row with its arrival time, and the buffer measures how long finished
+rows sat unseen between polls. Plain poll-sleep time cannot make this split —
+a slow generation and a coarse `poll_interval` both show up as sleep.|
 
 Read them straight off wandb / TensorBoard, or point
 [`scripts/analyze_step_metrics.py`](https://github.com/verl-project/verl-omni/blob/main/scripts/analyze_step_metrics.py)
@@ -648,14 +653,14 @@ at a metrics JSONL file (one metrics dict per step) or a verl console log; it
 prints per-step attribution and a cross-step summary:
 
 ```text
-step 42: 41.2s -- wait:no_sampleable(queue-empty) 38%
-    wait:no_sampleable(queue-empty)        15.62s   37.9%
+step 42: 41.2s -- wait:generation_bound(rollout) 38%
+    wait:generation_bound(rollout)         15.62s   37.9%
     update_actor                            9.10s   22.1%
     ...
 ```
 
-A step is rollout-bound when `no_sampleable` dominates (generation cannot
-keep up), idle-by-quantization when `poll_sleep` is non-trivial (lower
+A step is rollout-bound when `generation_bound` dominates (generation cannot
+keep up), quantization-bound when `detection` is non-trivial (lower
 `trainer.v1.sampler.poll_interval`), transfer-bound when `tq_get` /
 `tq/put/*` seconds are large relative to their byte rates, and sync-bound
 when `weight_sync/phase/transfer_and_finalize_s` dominates `update_weights`.
