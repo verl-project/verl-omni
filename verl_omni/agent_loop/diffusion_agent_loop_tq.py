@@ -187,7 +187,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             # replay buffer waits for the whole group anyway, so per-session
             # puts serialize the gen tail (64 -> 16 puts at rollout.n=4).
             if successes:
-                await self._write_trajectories_to_tq(
+                put_groups = await self._write_trajectories_to_tq(
                     successes,
                     uid=uid,
                     trajectory=trajectory,
@@ -195,8 +195,14 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                     global_steps=sampling_params.get("global_steps"),
                     **{k: v for k, v in prompt.items() if k not in {"uid", "global_steps"}},
                 )
+            else:
+                put_groups = []
             status = "failure" if errors else "finished"
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
+            # Telemetry rides last: the publication stamp must reflect the
+            # terminal boundary the replay buffer actually waits on.
+            if put_groups:
+                await self._publish_completion_tags(uid, partition_id, put_groups)
         except Exception as e:
             logger.exception(f"Error in _run_prompt for uid={uid}: {e}")
             if tasks:
@@ -229,8 +235,13 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         validate: bool,
         global_steps: int | None = None,
         **kwargs,
-    ) -> None:
-        """Write the finished sessions of one prompt as batched TransferQueue rows."""
+    ) -> list[tuple[list[str], float]]:
+        """Write the finished sessions of one prompt as batched TransferQueue rows.
+
+        Returns one ``(keys, put_seconds)`` pair per field-signature group for
+        :meth:`_publish_completion_tags`, which stamps the rows after the
+        prompt's terminal publication.
+        """
         partition_id = "val" if validate else "train"
         # Track the rollout model version this trajectory was generated against.
         step = trajectory["step"] if trajectory else global_steps
@@ -317,16 +328,13 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         # Rollout-side transfer accounting: payload bytes must ride the
         # payload put itself -- anything stamped only into these local dicts
         # after that call never reaches the TransferQueue controller. The
-        # completed put's wall time and its publication boundary follow as a
-        # tag-only update, the queue's documented tag-merge path; both are
-        # split evenly across the rows of their put. Aggregation happens in
+        # completed put's wall time and the terminal-publication boundary
+        # follow later via :meth:`_publish_completion_tags`; both are split
+        # evenly across the rows of their put. Aggregation happens in
         # aggregate_tq_write_stats on the trainer side.
-        from verl_omni.trainer.diffusion.v1.async_profiling import (
-            TQ_PAYLOAD_BYTES_TAG,
-            TQ_PUT_AT_TAG,
-            TQ_PUT_SECONDS_TAG,
-        )
+        from verl_omni.trainer.diffusion.v1.async_profiling import TQ_PAYLOAD_BYTES_TAG
 
+        put_groups: list[tuple[list[str], float]] = []
         for group_rows in rows.values():
             for _key, field, tag in group_rows:
                 tag[TQ_PAYLOAD_BYTES_TAG] = sum(
@@ -339,18 +347,33 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 tags=[tag for _key, _field, tag in group_rows],
                 partition_id=partition_id,
             )
-            put_seconds = time.perf_counter() - put_start
-            # ``tq_put_at`` is the completed-publication boundary: the
-            # trainer's wait decomposition keys on when rows became readable,
-            # so stamping the upload start here would bill the transfer to
-            # polling latency.
-            published_at = time.time()
-            completion_tag = {TQ_PUT_SECONDS_TAG: put_seconds / len(group_rows), TQ_PUT_AT_TAG: published_at}
+            put_groups.append(([key for key, _field, _tag in group_rows], time.perf_counter() - put_start))
+        return put_groups
+
+    async def _publish_completion_tags(self, uid: str, partition_id: str, put_groups: list[tuple[list[str], float]]):
+        """Stamp written rows with their put cost and the terminal-publication boundary.
+
+        Called after the prompt's ``status=finished`` put has returned: the
+        replay buffer cannot sample the group before that status, so charging
+        its wait from anything earlier would bill the status/tag round trips
+        to detection latency. Telemetry only -- a failure here must never
+        touch the prompt's outcome (the payload rows are already stored).
+        """
+        from verl_omni.trainer.diffusion.v1.async_profiling import TQ_PUT_AT_TAG, TQ_PUT_SECONDS_TAG
+
+        published_at = time.time()
+        try:
             await tq.async_kv_batch_put(
-                keys=[key for key, _field, _tag in group_rows],
-                tags=[completion_tag] * len(group_rows),
+                keys=[key for group_keys, _seconds in put_groups for key in group_keys],
+                tags=[
+                    {TQ_PUT_SECONDS_TAG: seconds / len(group_keys), TQ_PUT_AT_TAG: published_at}
+                    for group_keys, seconds in put_groups
+                    for _key in group_keys
+                ],
                 partition_id=partition_id,
             )
+        except Exception as e:
+            logger.warning(f"Failed to record TQ completion tags for uid={uid}: {e}")
 
 
 @auto_await
