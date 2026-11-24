@@ -327,7 +327,7 @@ a supported recipe until that validation lands.
 | **FSDP** | FSDP2 with LoRA (rank 32 for V1), param and optimizer CPU offload |
 | **Rollout** | vLLM-Omni TP=2 colocated on the same GPUs as the FSDP actor |
 | **Stage config** | Auto-generated deploy config via `+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name="qwen3_omni_moe"` |
-| **True on-policy** | Optional bitwise-equal rollout and actor log-probs for text-only, full-parameter GSPO runs on Hopper GPUs with rollout TP=1, not the LoRA and TP=2 setup of the rows above; full scope in [True On-Policy](../algo/true_on_policy.md) |
+| **True on-policy** | Optional bitwise-equal rollout and actor log-probs for text-only GSPO runs on Hopper GPUs, full-parameter or with LoRA merged on the actor side, rollout TP=1 or 2; full scope in [True On-Policy](../algo/true_on_policy.md) |
 
 For version requirements and detailed setup instructions, see
 [Examples - Qwen3-Omni Thinker GSPO Trainer](../examples/gspo_trainer.md).
