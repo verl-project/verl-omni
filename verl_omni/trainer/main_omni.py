@@ -276,12 +276,9 @@ class RayTrainerTaskRunner:
 
 def maybe_set_determinism_env(config) -> None:
     """Propagate determinism env vars before ``ray.init()`` when configured."""
-    rollout_cfg = config.actor_rollout_ref.rollout
-    rm_rollout_cfg = config.reward.reward_model.rollout
-    if rollout_cfg.full_determinism or (config.reward.reward_model.enable and rm_rollout_cfg.full_determinism):
-        os.environ["VERL_FULL_DETERMINISM"] = "1"
-        os.environ["VLLM_BATCH_INVARIANT"] = "1"
-        os.environ["PYTHONHASHSEED"] = str(rollout_cfg.seed)
+    from verl_omni.utils.config import export_full_determinism_env
+
+    export_full_determinism_env(config)
 
 
 def _resolve_ppo_runtime_env(config) -> dict[str, Any]:
@@ -368,7 +365,7 @@ def run_omni(config, task_runner_class=None) -> None:
 
     if task_runner_class is None:
         task_runner_class = ray.remote(num_cpus=1)(RayTrainerTaskRunner)
-    launch_ray_task_runner(config, task_runner_class)
+    launch_ray_task_runner(config, task_runner_class, propagate_determinism=True)
 
 
 @hydra.main(config_path="./config", config_name="omni_trainer", version_base=None)
