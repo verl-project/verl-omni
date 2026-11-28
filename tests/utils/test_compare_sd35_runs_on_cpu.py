@@ -102,3 +102,25 @@ def test_unknown_tolerance_key_fails(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert "reward" in result.stderr
+
+
+def test_zero_tolerance_rejects_dtype_mismatch(tmp_path: Path) -> None:
+    first = _save_batch(tmp_path / "run-a", {"t": torch.tensor([1.0, 2.0], dtype=torch.float32)})
+    second = _save_batch(tmp_path / "run-b", {"t": torch.tensor([1.0, 2.0], dtype=torch.float64)})
+
+    result = _run(first, second)
+
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["mismatched"] == ["t"]
+
+
+def test_zero_tolerance_rejects_signed_zero_and_tolerance_accepts_it(tmp_path: Path) -> None:
+    first = _save_batch(tmp_path / "run-a", {"t": torch.tensor([0.0, 1.0])})
+    second = _save_batch(tmp_path / "run-b", {"t": torch.tensor([-0.0, 1.0])})
+
+    strict = _run(first, second)
+    tolerated = _run(first, second, "--atol", "t=1e-9")
+
+    assert strict.returncode == 1
+    assert json.loads(strict.stdout)["mismatched"] == ["t"]
+    assert tolerated.returncode == 0, tolerated.stderr

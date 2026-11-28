@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 11/28/2026.
+Last updated: 11/29/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -121,7 +121,7 @@ Enabling the RM requires an explicit `reward.custom_reward_function` — the tra
 
 ## Diffusion sampling determinism (V1 sync)
 
-Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, trajectory latents, and log-probs; rewards agree within the declared tolerance. Cross-hardware bitwise equality and full training determinism are out of scope.
+Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, trajectory latents, and log-probs. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
 
 ### Window seeding
 
@@ -143,6 +143,7 @@ Other diffusion pipelines still seed windows from placement (`BAGEL` reads `LOCA
 | `actor_rollout_ref.rollout.algo.noise_level` / `sde_type` | fixed |
 | scheduler and noise schedule | checkpoint defaults, no per-run overrides |
 | topology | same device count and placement for both runs |
+| `reward.models.ocr.rollout.full_determinism` / `seed` | `true` / fixed integer for named reward models; use the `reward_model.rollout` equivalents on the `reward.reward_model` path |
 
 ### Replay check
 
@@ -152,13 +153,15 @@ The seeding contract runs on CPU in CI:
 pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 ```
 
-For an end-to-end replay, run the SD3.5 V1 recipe twice with separate output roots and identical overrides (including the seeds above), capture each run's first forward with `tools/consistency_checking/sd3/run.sh`, then compare the saved rollout batches:
+For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+
+The capture fixture in `tools/consistency_checking/sd3/` is a separate, lighter check: it runs a standalone rollout and a first actor forward from fixed prompts with constant `sde_window_size` / `sde_window_range`, so it does not exercise the step-seeded window. Compare two such saved batches with:
 
 ```bash
-python tools/consistency_checking/sd3/compare_runs.py /path/run-a /path/run-b
+python tools/consistency_checking/sd3/compare_runs.py /path/batch-a /path/batch-b
 ```
 
-Each argument is a run directory (containing `actor_batch.pt`) or the file itself. Trajectory latents and log-probs must be bitwise equal. Pass `--atol KEY=VALUE` for tensors allowed to drift within a declared tolerance instead of bitwise equality. A differing `sde_window` is a seeding bug, not kernel nondeterminism. Compare the two runs' logged rewards separately, within the tolerance declared for the run.
+Each argument is a directory containing `actor_batch.pt` or the file itself. Captured tensors compare bitwise by default (dtype must match); pass `--atol KEY=VALUE` for tensors allowed to drift within a declared tolerance.
 
 ## Side Effects
 
