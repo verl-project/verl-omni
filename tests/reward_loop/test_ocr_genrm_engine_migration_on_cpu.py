@@ -23,22 +23,31 @@ output budget, scorer loadability, and reward-term bindings.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import warnings
 from collections import ChainMap
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
+from verl import DataProto
 from verl.utils.import_utils import load_extern_object
 
+from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager
 from verl_omni.reward_loop.reward_manager.visual import _sampling_params_from_rollout
 from verl_omni.reward_loop.reward_model import _prepare_engine_config
+from verl_omni.reward_loop.reward_model_executor import EngineRewardExecutor
+from verl_omni.utils.reward_score import vlm_as_a_judge
 from verl_omni.utils.reward_score.genrm_ocr import DEFAULT_GRM_PROMPT
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
+    RewardModelSpec,
     parse_reward_model_config,
     resolve_reward_model_name,
     reward_is_enabled,
@@ -55,6 +64,7 @@ JPEG_SCORER_PATH = "pkg://verl_omni.utils.reward_score.jpeg_compressibility"
 MIXED_SCORER_PATH = "examples/diffusionopd_trainer/sd35/mixed_task_reward.py"
 
 EXPECTED_MAX_TOKENS = 256
+MOPD_MAX_TOKENS = 2048
 HARNESS_MAX_TOKENS = 32
 LEGACY_DEFAULT_GRM_PROMPT = (
     "Please output only the text content from the image without any additional descriptions or formatting."
@@ -133,6 +143,7 @@ def _dedicated_sd35(
     *,
     trainer_mode: str = "sync",
     terms: tuple[TermCase, ...] | None = None,
+    response_length: int = EXPECTED_MAX_TOKENS,
 ) -> RecipeCase:
     return RecipeCase(
         case_id=case_id,
@@ -148,6 +159,7 @@ def _dedicated_sd35(
         terms=(_ocr_term(),) if terms is None else terms,
         gpu_memory_utilization=0.9,
         enforce_eager=False,
+        response_length=response_length,
         trainer_mode=trainer_mode,
     )
 
@@ -207,6 +219,13 @@ FLOWGRPO_SD35_CASE = _dedicated_sd35(
     "examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh",
 )
 
+MOPD_SD35_CASE = _dedicated_sd35(
+    "diffusionopd_sd35_mopd",
+    "examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh",
+    terms=(TermCase("mixed", MIXED_SCORER_PATH, "compute_score_mixed", "ocr"),),
+    response_length=MOPD_MAX_TOKENS,
+)
+
 RECIPES = (
     _colocated_qwen3_vl(
         "flowgrpo_qwen_image",
@@ -247,11 +266,7 @@ RECIPES = (
         "examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_v1_separate_async_delta.sh",
         trainer_mode="separate_async",
     ),
-    _dedicated_sd35(
-        "diffusionopd_sd35_mopd",
-        "examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh",
-        terms=(TermCase("mixed", MIXED_SCORER_PATH, "compute_score_mixed", "ocr"),),
-    ),
+    MOPD_SD35_CASE,
     _dedicated_sd35(
         "awm_sd35",
         "examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh",
@@ -446,7 +461,10 @@ def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: 
     assert model.n_gpus_per_node == case.n_gpus_per_node
     assert model.nnodes == case.nnodes
     assert model.rollout["name"] == "vllm"
-    assert model.rollout["response_length"] == case.response_length
+    if case is MOPD_SD35_CASE:
+        assert "response_length" not in model.rollout
+    else:
+        assert model.rollout["response_length"] == case.response_length
     assert model.rollout["tensor_model_parallel_size"] == case.tensor_parallel_size
     assert model.rollout.get("data_parallel_size", 1) == 1
     assert model.rollout.get("pipeline_model_parallel_size", 1) == 1
@@ -512,6 +530,97 @@ def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: 
         total_weight += term.weight
     assert total_weight == pytest.approx(1.0)
     assert DEFAULT_GRM_PROMPT == LEGACY_DEFAULT_GRM_PROMPT
+
+
+class _WordTokenizer:
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        assert add_special_tokens is False
+        return list(range(len(text.split())))
+
+
+def _build_mopd_reward_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, max_tokens: int | None = None
+) -> MultiVisualRewardManager:
+    overrides = ["trainer.logger=[console]"]
+    if max_tokens is not None:
+        overrides.append(f"+reward.reward_functions.mixed.sampling_params.max_tokens={max_tokens}")
+    config = _compose_recipe(MOPD_SD35_CASE, tmp_path, extra_overrides=tuple(overrides))
+    model = parse_reward_model_config(MOPD_SD35_CASE.model_name, config.reward.models.ocr)
+    executor = EngineRewardExecutor(
+        RewardModelSpec(
+            name=MOPD_SD35_CASE.model_name,
+            backend=model.backend,
+            model_path=model.model_path,
+            router_address="engine-router",
+        )
+    )
+    monkeypatch.setitem(executor.__dict__, "tokenizer", _WordTokenizer())
+    monkeypatch.chdir(ROOT)
+    manager = MultiVisualRewardManager(config, tokenizer=None, compute_score=None)
+    manager.set_reward_executors({executor.spec.name: executor}, None)
+    return manager
+
+
+def _mopd_ocr_sample(ground_truth: str) -> DataProto:
+    return DataProto.from_dict(
+        tensors={"responses": torch.zeros((1, 3, 8, 8), dtype=torch.uint8)},
+        non_tensors={
+            "data_source": ["flow_grpo/ocr"],
+            "reward_model": [{"ground_truth": ground_truth}],
+            "media_kind": ["image"],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_tokens", "num_tokens", "expected_budget"),
+    [(None, MOPD_MAX_TOKENS + 1, MOPD_MAX_TOKENS), (EXPECTED_MAX_TOKENS, 300, EXPECTED_MAX_TOKENS)],
+    ids=["inherited-budget", "explicit-budget"],
+)
+async def test_mopd_ocr_rejects_ground_truth_over_output_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_tokens: int | None, num_tokens: int, expected_budget: int
+):
+    chat_complete = AsyncMock(side_effect=AssertionError("OCR must reject the ground truth before calling the judge"))
+    monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", chat_complete)
+    manager = _build_mopd_reward_manager(tmp_path, monkeypatch, max_tokens=max_tokens)
+    ground_truth = " ".join(["text"] * num_tokens)
+    message = (
+        rf"Required sub-reward 'mixed' failed: OCR ground truth needs {num_tokens} tokens "
+        rf"but the judge output budget is max_tokens={expected_budget}\b"
+    )
+    with pytest.raises(RuntimeError, match=message) as error:
+        await manager.run_single(_mopd_ocr_sample(ground_truth))
+    assert type(error.value.__cause__) is ValueError
+    chat_complete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mopd_ocr_scores_ground_truth_at_inherited_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ground_truth = " ".join(["text"] * MOPD_MAX_TOKENS)
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=ground_truth))])
+    chat_complete = AsyncMock(return_value=completion)
+    monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", chat_complete)
+    manager = _build_mopd_reward_manager(tmp_path, monkeypatch)
+    result = await manager.run_single(_mopd_ocr_sample(ground_truth))
+
+    chat_complete.assert_awaited_once()
+    assert chat_complete.await_args.kwargs["router_address"] == "engine-router"
+    request = chat_complete.await_args.kwargs["chat_complete_request"]
+    assert request["model"] == MOPD_SD35_CASE.model_path
+    assert request["max_tokens"] == MOPD_MAX_TOKENS
+    assert result["reward_score"] == pytest.approx(1.0)
+    metrics = result["reward_extra_info"]
+    assert set(metrics) == {
+        "reward/combined",
+        "reward/mixed",
+        "reward/mixed/pickscore_raw",
+        "reward/mixed/genrm_response",
+    }
+    assert metrics["reward/combined"] == pytest.approx(1.0)
+    assert metrics["reward/mixed"] == pytest.approx(1.0)
+    assert math.isnan(metrics["reward/mixed/pickscore_raw"])
+    assert metrics["reward/mixed/genrm_response"] == ground_truth
 
 
 @pytest.mark.parametrize("executor_override", [None, "mp"])

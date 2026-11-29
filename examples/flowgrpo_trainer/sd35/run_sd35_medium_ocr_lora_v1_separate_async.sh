@@ -10,6 +10,9 @@
 # rollout mode. Aborted diffusion samples are retried as whole samples by
 # `DiffusionWholeSampleRetryLLMServerClient`.
 #
+# With named `reward.models.ocr`, the trainer scores OCR after dequeuing a
+# batch until rollout workers support streaming rewards for named models.
+#
 # GPU layout (separate async needs dedicated rollout GPUs):
 #   - NUM_GPUS_ACTOR:        colocated actor + colocated rollout GPUs (trainer.n_gpus_per_node)
 #   - NUM_GPUS_STANDALONE:   standalone rollout GPUs (actor_rollout_ref.rollout.n_gpus_per_node)
