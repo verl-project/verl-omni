@@ -24,8 +24,8 @@ import numpy as np
 from PIL import Image
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.reward_score.genrm_ocr import _chat_complete
 from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil, pil_image_to_base64, visual_reward_frames
+from verl_omni.utils.reward_score.vlm_as_a_judge import _post_chat_completion
 
 JUDGE_PROMPT = (
     "Evaluate the generated image against the ordered reference images and the editing instruction. "
@@ -122,7 +122,7 @@ async def compute_score_image_edit(
     )
     params = {"temperature": 0.0, "top_p": 1.0, "max_tokens": 512}
     params.update(sampling_params or {})
-    result = await _chat_complete(
+    result = await _post_chat_completion(
         reward_router_address,
         {
             "model": model_name,

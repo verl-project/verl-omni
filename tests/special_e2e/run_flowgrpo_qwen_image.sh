@@ -11,8 +11,11 @@
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Override via env: NUM_GPUS, MODEL_PATH, REWARD_MODEL_PATH, DATA_DIR, TOTAL_TRAIN_STEPS,
-#                   TRAIN_FILES, VAL_FILES
+#                   TRAIN_FILES, VAL_FILES, STEP1_RATIO_TOL, STEP1_KL_TOL,
+#                   STEP1_ROLLOUT_LOGPROB_DIFF_TOL, STEP1_ROLLOUT_KL_TOL
 NUM_GPUS=${NUM_GPUS:-4}
 MODEL_PATH=${MODEL_PATH:-${HOME}/models/tiny-random/Qwen-Image}
 TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer}
@@ -22,26 +25,35 @@ DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_diffusion}
 dummy_train_path=${TRAIN_FILES:-${DATA_DIR}/train.parquet}
 dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-2}
+STEP1_RATIO_TOL=${STEP1_RATIO_TOL:-0.05}
+STEP1_KL_TOL=${STEP1_KL_TOL:-0.05}
+STEP1_ROLLOUT_LOGPROB_DIFF_TOL=${STEP1_ROLLOUT_LOGPROB_DIFF_TOL:-0.05}
+STEP1_ROLLOUT_KL_TOL=${STEP1_ROLLOUT_KL_TOL:-0.05}
 
 ENGINE=vllm_omni
 max_prompt_length=256
 
 # Smoke: pin local FLASH_ATTN (product default remains FLASH_ATTN_3_HUB).
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
-ATTN_BACKEND=_flash_3_varlen_hub
-ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
-    ATTN_BACKEND=native
-    ROLLOUT_ATTN_BACKEND=TORCH_SDPA
+if [[ -z "${ATTN_BACKEND:-}" || -z "${ROLLOUT_ATTN_BACKEND:-}" ]]; then
+    if python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+        ATTN_BACKEND=${ATTN_BACKEND:-_flash_3_varlen_hub}
+        ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-FLASH_ATTN}
+    else
+        ATTN_BACKEND=${ATTN_BACKEND:-native}
+        ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-TORCH_SDPA}
+    fi
 fi
 
 # This helper runs nvidia-smi in a background loop during training and
 # fails if any vLLMOmniHttpServer process appears.
 _LEAK_FILE=$(mktemp)
+_METRICS_FILE=$(mktemp)
+_SMOKE_LOG=$(mktemp)
 _LEAK_PID=""
 cleanup_leak_monitor() {
     [[ -n "${_LEAK_PID}" ]] && kill "${_LEAK_PID}" 2>/dev/null || true
-    rm -f "${_LEAK_FILE}"
+    rm -f "${_LEAK_FILE}" "${_METRICS_FILE}" "${_SMOKE_LOG}"
 }
 trap cleanup_leak_monitor EXIT
 
@@ -79,14 +91,14 @@ python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --val_size 4
 
 start_leak_monitor
-python3 -m verl_omni.trainer.main_diffusion_v1 \
-    data.train_files=${dummy_train_path} \
-    data.val_files=${dummy_test_path} \
+VERL_FILE_LOGGER_PATH="${_METRICS_FILE}" python3 -m verl_omni.trainer.main_diffusion_v1 \
+    data.train_files="${dummy_train_path}" \
+    data.val_files="${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
     data.max_prompt_length=${max_prompt_length} \
     actor_rollout_ref.model.algorithm=flow_grpo \
-    actor_rollout_ref.model.path=${MODEL_PATH} \
-    actor_rollout_ref.model.tokenizer_path=${TOKENIZER_PATH} \
+    actor_rollout_ref.model.path="${MODEL_PATH}" \
+    actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.model.lora_rank=8 \
@@ -112,6 +124,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.pipeline.height=256 \
     actor_rollout_ref.rollout.pipeline.width=256 \
     actor_rollout_ref.rollout.enforce_eager=True \
+    actor_rollout_ref.rollout.calculate_log_probs=True \
     actor_rollout_ref.rollout.pipeline.true_cfg_scale=4.0 \
     actor_rollout_ref.rollout.pipeline.max_sequence_length=${max_prompt_length} \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
@@ -123,7 +136,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     reward.num_workers=1 \
     reward.reward_model.enable=True \
-    reward.reward_model.model_path=${REWARD_MODEL_PATH} \
+    reward.reward_model.model_path="${REWARD_MODEL_PATH}" \
     reward.reward_model.rollout.name=vllm \
     reward.reward_model.rollout.tensor_model_parallel_size=${REWARD_TP} \
     reward.reward_model.rollout.gpu_memory_utilization=0.4 \
@@ -140,7 +153,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     '+reward.reward_functions.ocr.name=compute_score_ocr' \
     '+reward.reward_functions.ocr.weight=0.5' \
     reward.aggregation=weighted_sum \
-    trainer.logger=console \
+    trainer.logger='["console","file"]' \
     trainer.project_name=verl-test \
     trainer.experiment_name=flowgrpo-diffusion-v1-sync-e2e \
     trainer.log_val_generations=0 \
@@ -153,7 +166,35 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.total_training_steps=${TOTAL_TRAIN_STEPS} \
     trainer.use_v1=true \
     trainer.v1.trainer_mode=sync \
-    "$@"
+    ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH="${_METRICS_FILE}" \
+    "$@" 2>&1 | tee "${_SMOKE_LOG}"
 check_leak_monitor
 
-echo "FlowGRPO diffusion e2e test passed (training completed successfully)."
+effective_train_steps="${TOTAL_TRAIN_STEPS}"
+for arg in "$@"; do
+    case "${arg}" in
+        trainer.total_training_steps=*|+trainer.total_training_steps=*|++trainer.total_training_steps=*)
+            effective_train_steps="${arg#*=}"
+            ;;
+    esac
+done
+if [[ ! "${effective_train_steps}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FAIL: effective trainer.total_training_steps must be a positive integer, got '${effective_train_steps}'." >&2
+    exit 2
+fi
+
+expected_steps=()
+for ((step = 1; step <= effective_train_steps; step++)); do
+    expected_steps+=("${step}")
+done
+python3 "${SCRIPT_DIR}/check_diffusion_numerical_health.py" \
+    --jsonl "${_METRICS_FILE}" \
+    --log "${_SMOKE_LOG}" \
+    --steps "${expected_steps[@]}" \
+    --step1-ratio-tol "${STEP1_RATIO_TOL}" \
+    --step1-kl-tol "${STEP1_KL_TOL}" \
+    --step1-rollout-logprob-diff-tol "${STEP1_ROLLOUT_LOGPROB_DIFF_TOL}" \
+    --step1-rollout-kl-tol "${STEP1_ROLLOUT_KL_TOL}" \
+    --require-positive-grad-norm
+
+echo "FlowGRPO diffusion e2e test passed (training and numerical health checks succeeded)."

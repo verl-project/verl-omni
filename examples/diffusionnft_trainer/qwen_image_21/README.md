@@ -19,9 +19,7 @@ run_qwen_image_21_{ocr,edit}_lora_v1.sh
 
 实测环境为 PyTorch 2.13.0+cu130、vLLM 0.30.0、Transformers 5.14.1。
 训练使用基于 vLLM-Omni 提交 `f35e1b592eeb5377b14dc5764e39089aa5321df6`
-构建的 wheel（依赖元数据调整为 Diffusers `0.41.0`），并未修改 LoRA kernel。当前仓库依赖仍固定 vLLM-Omni
-`12e9280010afc41ce5c6a1f46900fc329cf08377`，该提交没有 Qwen-Image 2.1 pipeline。
-按当前 pyproject.toml 安装后，其他模型可继续注册；运行本模型的 rollout 需要支持 2.1 的依赖版本。[上游依赖升级 PR #878](https://github.com/verl-project/verl-omni/pull/878) 使用不同的版本组合，仍需单独验证。
+构建的 wheel（依赖元数据调整为 Diffusers `0.41.0`）。当前 GPU 依赖见 [pyproject.toml](../../../pyproject.toml)。
 模型目录需要包含 processor、text_encoder、transformer、vae、scheduler。
 原 checkpoint 的 processor 缺少 config.json，标准 hf_processor 会在 AutoConfig 阶段失败。
 模型的 prepare_processor_files() 复用既有接口，将 text_encoder/config.json 复制到 processor；
