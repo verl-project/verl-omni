@@ -12,15 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from unittest.mock import patch
 
 import pytest
 
 from tests.smoke_rendezvous import configure_gloo_file_store
 
 
+@pytest.fixture(autouse=True)
+def isolated_rendezvous_environment():
+    with patch.dict(os.environ):
+        os.environ.pop("DIST_INIT_METHOD", None)
+        yield
+
+
 @pytest.mark.parametrize("group", ["rollout_standalone_0", "rollout_standalone_1", "rollout_reward_standalone_0"])
 def test_standalone_group_uses_its_own_store(monkeypatch, tmp_path, group):
-    monkeypatch.delenv("DIST_INIT_METHOD", raising=False)
     monkeypatch.setenv("VERL_SMOKE_FILESTORE_DIR", str(tmp_path))
     monkeypatch.setenv("WG_PREFIX", group)
 
@@ -31,7 +38,6 @@ def test_standalone_group_uses_its_own_store(monkeypatch, tmp_path, group):
 
 @pytest.mark.parametrize("group", ["", "actor", "rollout_reward_colocate_0"])
 def test_other_workers_keep_default_rendezvous(monkeypatch, group):
-    monkeypatch.delenv("DIST_INIT_METHOD", raising=False)
     monkeypatch.delenv("VERL_SMOKE_FILESTORE_DIR", raising=False)
     monkeypatch.setenv("WG_PREFIX", group)
 
