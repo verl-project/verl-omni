@@ -281,6 +281,28 @@ def maybe_set_determinism_env(config) -> None:
     export_full_determinism_env(config)
 
 
+def _normalize_v1_determinism_seed(config) -> None:
+    """Normalize a null rollout seed to 42 before delegating to pinned ``verl.trainer.main_ppo.run_ppo``.
+
+    Pinned ``run_ppo`` exports ``PYTHONHASHSEED = str(config.actor_rollout_ref.rollout.seed)``
+    whenever actor or legacy reward-model determinism is enabled, which writes ``"None"``
+    and aborts child Python processes when ``seed`` is null.
+    """
+    actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
+    if actor_rollout is None:
+        return
+    actor_det = bool(actor_rollout.get("full_determinism", False))
+    rm_det = bool(
+        OmegaConf.select(config, "reward.reward_model.enable", default=False)
+        and OmegaConf.select(config, "reward.reward_model.rollout.full_determinism", default=False)
+    )
+    if not (actor_det or rm_det):
+        return
+    if actor_rollout.get("seed", None) is None:
+        with open_dict(actor_rollout):
+            actor_rollout.seed = 42
+
+
 def _resolve_ppo_runtime_env(config) -> dict[str, Any]:
     signature = inspect.signature(get_ppo_ray_runtime_env)
     if len(signature.parameters) == 0:
@@ -360,6 +382,8 @@ def run_omni(config, task_runner_class=None) -> None:
         config.trainer.use_v1 = True
         if task_runner_class is None:
             task_runner_class = TaskRunnerV1
+        _normalize_v1_determinism_seed(config)
+        maybe_set_determinism_env(config)
         run_ppo(config, task_runner_class=task_runner_class)
         return
 

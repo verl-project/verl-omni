@@ -21,6 +21,16 @@ from omegaconf import OmegaConf
 
 from verl_omni.trainer import main_diffusion, main_diffusion_v1, main_omni
 
+_DETERMINISM_ENV_KEYS = ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "PYTHONHASHSEED")
+
+
+def _clear_determinism_env(monkeypatch) -> None:
+    # Register each key before deleting so monkeypatch restores keys that were
+    # initially absent even after the exporter writes directly to os.environ.
+    for key in _DETERMINISM_ENV_KEYS:
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
+
 
 def _make_diffusion_config(
     *,
@@ -33,6 +43,7 @@ def _make_diffusion_config(
 ):
     return OmegaConf.create(
         {
+            "trainer": {"use_v1": False},
             "actor_rollout_ref": {
                 "rollout": {
                     "full_determinism": actor_det,
@@ -74,9 +85,7 @@ def _make_diffusion_config(
     ],
 )
 def test_determinism_env_selection(monkeypatch, kwargs, expected_requested, expected_seed):
-    monkeypatch.delenv("VERL_FULL_DETERMINISM", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    _clear_determinism_env(monkeypatch)
     config = _make_diffusion_config(**kwargs)
 
     assert main_diffusion._determinism_requested(config) is expected_requested
@@ -88,9 +97,7 @@ def test_determinism_env_selection(monkeypatch, kwargs, expected_requested, expe
 
 
 def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
-    monkeypatch.delenv("VERL_FULL_DETERMINISM", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    _clear_determinism_env(monkeypatch)
 
     env_at_ray_init: dict[str, str | None] = {}
 
@@ -137,9 +144,7 @@ def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
     ],
 )
 def test_main_omni_maybe_set_determinism_env(monkeypatch, kwargs, expected_seed):
-    monkeypatch.delenv("VERL_FULL_DETERMINISM", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    _clear_determinism_env(monkeypatch)
     config = _make_diffusion_config(**kwargs)
 
     main_omni.maybe_set_determinism_env(config)
@@ -152,6 +157,62 @@ def test_main_omni_maybe_set_determinism_env(monkeypatch, kwargs, expected_seed)
         assert os.environ["VERL_FULL_DETERMINISM"] == "1"
         assert os.environ["VLLM_BATCH_INVARIANT"] == "1"
         assert os.environ["PYTHONHASHSEED"] == expected_seed
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_config_seed", "expected_env_seed"),
+    [
+        ({"actor_seed": None}, None, None),
+        ({"actor_det": True, "actor_seed": None}, 42, "42"),
+        ({"actor_det": True, "actor_seed": 0}, 0, "0"),
+        ({"actor_det": True, "actor_seed": 123}, 123, "123"),
+        ({"actor_det": False, "actor_seed": None, "rm_enable": True, "rm_det": True, "rm_seed": 77}, 42, "77"),
+        (
+            {
+                "actor_seed": None,
+                "named_models": {"ocr": {"backend": "engine", "rollout": {"full_determinism": True, "seed": 99}}},
+            },
+            None,
+            "99",
+        ),
+    ],
+)
+def test_run_omni_v1_normalizes_null_seed_and_exports_determinism_env(
+    monkeypatch,
+    kwargs,
+    expected_config_seed,
+    expected_env_seed,
+):
+    _clear_determinism_env(monkeypatch)
+    captured: dict[str, object] = {}
+
+    def fake_run_ppo(config, task_runner_class=None):
+        captured["seed"] = config.actor_rollout_ref.rollout.seed
+        captured["use_v1"] = config.trainer.use_v1
+        captured["runner"] = task_runner_class
+        captured["env"] = {key: os.environ.get(key) for key in _DETERMINISM_ENV_KEYS}
+
+    monkeypatch.setattr(main_omni, "normalize_reward_config", lambda cfg: cfg)
+    monkeypatch.setattr(main_omni, "warn_deprecated_reward_config", lambda _cfg: None)
+    monkeypatch.setattr(main_omni, "enable_rl_insight", lambda _cfg: None)
+    monkeypatch.setattr(main_omni, "uses_v1_trainer", lambda _cfg: True)
+    monkeypatch.setattr("verl.trainer.main_ppo.run_ppo", fake_run_ppo)
+
+    config = _make_diffusion_config(**kwargs)
+    OmegaConf.set_struct(config, True)
+    main_omni.run_omni(config, task_runner_class="fake-runner")
+
+    assert captured["use_v1"] is True
+    assert captured["runner"] == "fake-runner"
+    assert captured["seed"] == expected_config_seed
+    if expected_env_seed is None:
+        assert captured["env"] == {key: None for key in _DETERMINISM_ENV_KEYS}
+    else:
+        assert captured["env"] == {
+            "VERL_FULL_DETERMINISM": "1",
+            "VLLM_BATCH_INVARIANT": "1",
+            "PYTHONHASHSEED": expected_env_seed,
+        }
 
 
 def test_run_omni_offline_forwards_propagate_determinism(monkeypatch):
