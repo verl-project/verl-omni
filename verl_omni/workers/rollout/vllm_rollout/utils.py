@@ -81,6 +81,19 @@ def _peft_misroute(weights: list) -> RuntimeError | None:
     return None
 
 
+def _bucket_load_error(load_bucket, weights: list) -> Exception | None:
+    """Load one full-weight bucket and return its error instead of raising it.
+
+    A receive callback that raises leaves the sender waiting for the rest of the stream,
+    so the caller keeps draining and raises the error once ``receive_weights`` returns.
+    """
+    try:
+        load_bucket(weights)
+    except Exception as err:
+        return err
+    return None
+
+
 class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
     """
     The class for vLLM-Omni's worker to inherit from, in the colocate setting.
@@ -309,10 +322,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                     if (err := _peft_misroute(weights)) is not None:
                         misroute = err
                         return
-                    try:
-                        dense_on_bucket(weights)
-                    except Exception as err:  # re-raised below once the stream is drained
-                        misroute = err
+                    misroute = _bucket_load_error(dense_on_bucket, weights)
 
             standard = self._get_standard_weight_model_and_config()
             if standard is not None:

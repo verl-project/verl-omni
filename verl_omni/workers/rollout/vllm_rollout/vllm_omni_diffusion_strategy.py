@@ -352,8 +352,7 @@ class DiffusionStrategy(OmniStrategyBase):
             architecture=self.server.model_config.architecture,
             algorithm=self.server.model_config.algorithm,
         )
-        if registry is VllmOmniDiffusersPipelineBase:
-            self._validate_diffusers_backend(pipeline_path)
+        self._validate_diffusers_backend(registry, pipeline_path)
         # TODO (mike): read custom_pipeline from engine_args.
         if pipeline_path is not None:
             engine_args["custom_pipeline_args"] = {"pipeline_class": pipeline_path}
@@ -393,13 +392,17 @@ class DiffusionStrategy(OmniStrategyBase):
         load_format = {key.replace("-", "_"): value for key, value in omni_kwargs.items()}.get("diffusion_load_format")
         return VllmOmniDiffusersPipelineBase if load_format == "diffusers" else VllmOmniPipelineBase
 
-    def _validate_diffusers_backend(self, pipeline_path: Optional[str]) -> None:
+    def _validate_diffusers_backend(self, registry: type[VllmOmniPipelineBase], pipeline_path: Optional[str]) -> None:
         """Refuse a diffusers-backend rollout that would serve no trajectories or drop LoRA syncs.
+
+        Does nothing for the native pipeline registry.
 
         Raises:
             NotImplementedError: If no diffusers-backend pipeline is registered for the model.
             ValueError: If LoRA adapters would be synced unmerged.
         """
+        if registry is not VllmOmniDiffusersPipelineBase:
+            return
         model_config = self.server.model_config
         if pipeline_path is None:
             raise NotImplementedError(
