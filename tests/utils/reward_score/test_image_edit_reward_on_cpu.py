@@ -70,7 +70,7 @@ def test_manager_forwards_reference_images_in_order(monkeypatch, count):
             ]
         )
 
-    monkeypatch.setattr(image_edit_reward, "_chat_complete", complete)
+    monkeypatch.setattr(image_edit_reward, "_post_chat_completion", complete)
     root = Path(__file__).resolve().parents[3]
     with initialize_config_dir(config_dir=str(root / "verl_omni/trainer/config"), version_base=None):
         config = compose(

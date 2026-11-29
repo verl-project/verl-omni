@@ -23,7 +23,7 @@ import pytest
 import torch
 from PIL import Image
 
-from verl_omni.utils.reward_score import genrm_ocr
+from verl_omni.utils.reward_score import genrm_ocr, vlm_as_a_judge
 from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil
 
 
@@ -43,7 +43,7 @@ def test_ocr_scores_visible_pixels_and_preserves_source(monkeypatch, channels, a
     original = image.clone()
     requests = []
 
-    async def complete(router_address, chat_complete_request):
+    async def complete(router_address, chat_complete_request, session=None):
         requests.append(chat_complete_request)
         uri = chat_complete_request["messages"][1]["content"][0]["image_url"]["url"]
         with Image.open(BytesIO(base64.b64decode(uri.split(",", 1)[1]))) as preview:
@@ -52,7 +52,7 @@ def test_ocr_scores_visible_pixels_and_preserves_source(monkeypatch, channels, a
             assert set(preview.getdata()) == {expected}
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="hello"))])
 
-    monkeypatch.setattr(genrm_ocr, "_chat_complete", complete)
+    monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", complete)
     result = asyncio.run(
         genrm_ocr.compute_score_ocr(
             data_source="flow_grpo/ocr",
