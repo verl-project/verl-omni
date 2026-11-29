@@ -282,7 +282,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 return
 
             delta_ctx = {"delta": None}
-            misroute: RuntimeError | None = None
+            misroute: Exception | None = None
 
             def _route_bucket(weights, is_last=False, *args, **kwargs):
                 nonlocal misroute
@@ -309,7 +309,10 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                     if (err := _peft_misroute(weights)) is not None:
                         misroute = err
                         return
-                    dense_on_bucket(weights)
+                    try:
+                        dense_on_bucket(weights)
+                    except Exception as err:  # re-raised below once the stream is drained
+                        misroute = err
 
             standard = self._get_standard_weight_model_and_config()
             if standard is not None:

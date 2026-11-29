@@ -210,3 +210,48 @@ def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker
     (request,) = added
     torch.testing.assert_close(request.lora_tensors["lora_A.weight"], torch.full((2, 2), 3.0))
     torch.testing.assert_close(request.lora_tensors["lora_B.weight"], torch.full((2, 2), 5.0))
+
+
+@pytest.mark.parametrize("pipeline_worker", [True, False], ids=["diffusion", "dense"])
+def test_full_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypatch, pipeline_worker):
+    from verl.utils.vllm import patch as verl_patch
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    from verl_omni.workers.rollout.vllm_rollout import npu_utils
+
+    monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
+    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    delivered, loaded = [], []
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            # The real receiver acks a bucket only after its callback returns; a callback
+            # that raises leaves the sender waiting on the remaining buckets.
+            for index in range(3):
+                delivered.append(index)
+                on_bucket_received([(f"w{index}", torch.zeros(1))], index == 2)
+
+    class Model(torch.nn.Module):
+        def load_weights(self, weights):
+            ((name, _),) = weights
+            loaded.append(name)
+            if name == "w1":
+                raise KeyError(name)
+
+    monkeypatch.setattr(bucketed_weight_transfer, "BucketedWeightReceiver", Receiver)
+    model = Model()
+    worker = SimpleNamespace(
+        device=torch.device("cpu"),
+        _pending_lora_peft_config=None,
+        _get_zmq_handle=lambda: "test-load-error",
+        _get_standard_weight_model_and_config=lambda: None if pipeline_worker else (model, SimpleNamespace()),
+        model_runner=SimpleNamespace(pipeline=model),
+    )
+
+    with pytest.raises(KeyError, match="w1"):
+        vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker)
+    assert delivered == [0, 1, 2]
+    assert loaded == ["w0", "w1"]
