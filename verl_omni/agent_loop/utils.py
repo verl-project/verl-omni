@@ -69,6 +69,8 @@ def derive_validation_seed(base_seed: int, repeat_index: int) -> int:
     Preserves ``base_seed`` at repeat 0 so ``val_kwargs.n == 1`` is unchanged while
     ``val_kwargs.n > 1`` receives distinct deterministic seeds per repeat.
     """
+    if int(repeat_index) == 0:
+        return int(base_seed)
     max_seed = (1 << 63) - 1
     return (int(base_seed) + int(repeat_index)) % max_seed
 
