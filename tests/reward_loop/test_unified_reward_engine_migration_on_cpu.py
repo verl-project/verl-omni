@@ -123,7 +123,12 @@ def _capture_recipe_args(recipe_relpath: str, tmp_path: Path, extra_env: dict[st
     recipe = ROOT / recipe_relpath
     workspace = tmp_path / "workspace"
     shim = 'python3() { if [ "$1" = "-c" ]; then return 1; fi; printf "%s\\0" "$@"; }; export -f python3; bash "$@"'
-    env = {**os.environ, "WORKSPACE": str(workspace), **(extra_env or {})}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"NUM_GPUS", "NUM_NODES", "NUM_GPUS_ACTOR_ROLLOUT", "NUM_GPUS_REWARD", "MAX_NUM_SEQS"}
+    }
+    env.update({"WORKSPACE": str(workspace), **(extra_env or {})})
     result = subprocess.run(
         ["bash", "-c", shim, "bash", str(recipe)],
         env=env,
