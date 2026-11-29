@@ -121,7 +121,7 @@ Enabling the RM requires an explicit `reward.custom_reward_function` — the tra
 
 ## Diffusion sampling determinism (V1 sync)
 
-Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, trajectory latents, and log-probs. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
+Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, and the sampling replay below reproduces latents and log-probs bitwise at the scheduler step. The end-to-end trainer replay compares generated images and rewards only; bitwise agreement of trainer-run trajectory latents and log-probs is not yet validated by a documented procedure. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
 
 ### Window seeding
 

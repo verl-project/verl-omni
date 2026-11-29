@@ -124,3 +124,12 @@ def test_zero_tolerance_rejects_signed_zero_and_tolerance_accepts_it(tmp_path: P
     assert strict.returncode == 1
     assert json.loads(strict.stdout)["mismatched"] == ["t"]
     assert tolerated.returncode == 0, tolerated.stderr
+
+
+def test_scalar_tensors_compare_by_bits(tmp_path: Path) -> None:
+    first = _save_batch(tmp_path / "run-a", {"t": torch.tensor(1.0)})
+    same = _save_batch(tmp_path / "run-b", {"t": torch.tensor(1.0)})
+    signed_zero = _save_batch(tmp_path / "run-c", {"t": torch.tensor(-0.0)})
+
+    assert _run(first, same).returncode == 0
+    assert _run(first, signed_zero).returncode == 1

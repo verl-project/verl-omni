@@ -74,7 +74,8 @@ def compare(first: dict[str, torch.Tensor], second: dict[str, torch.Tensor], ato
             max_abs = float((value_a - value_b).abs().max()) if value_a.numel() else 0.0
             if tolerance == 0:
                 equal = value_a.dtype == value_b.dtype and torch.equal(
-                    value_a.contiguous().view(torch.uint8), value_b.contiguous().view(torch.uint8)
+                    value_a.contiguous().reshape(-1).view(torch.uint8),
+                    value_b.contiguous().reshape(-1).view(torch.uint8),
                 )
             else:
                 equal = torch.allclose(value_a, value_b, rtol=0.0, atol=tolerance)
