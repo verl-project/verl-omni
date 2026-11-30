@@ -47,6 +47,7 @@ from verl_omni.utils.dataset.duplex.telemetry import (
     YIELD_FULL_CREDIT_BAND_S,
     duplicate_ngram_share,
     interruption_yield_latency,
+    layout_audio_intervals,
     pacing_corrupted,
     pause_speaking_fraction,
     pause_window_overlaps_unit,
@@ -133,15 +134,17 @@ def compute_score_duplex_turn_taking(
     yield_deadline = float(kwargs.get("yield_deadline_s", YIELD_DEADLINE_S))
 
     metrics: dict[str, Any] = {"duplex_axis": event.axis, "duplex_num_units": len(layouts)}
-    speaking_times = [layout["time_s"] for layout in layouts if layout["speaking"]]
-    silent_times = [layout["time_s"] for layout in layouts if not layout["speaking"]]
+    # Rewards and the pacing check share the audio clock. ``time_s`` stays the
+    # emission clock and is only the denominator of ``duplex_clock_skew``.
+    intervals = layout_audio_intervals(layouts)
+    speaking_times = [start for (start, _end), layout in zip(intervals, layouts, strict=True) if layout["speaking"]]
+    silent_times = [start for (start, _end), layout in zip(intervals, layouts, strict=True) if not layout["speaking"]]
+    speaking_intervals = [interval for interval, layout in zip(intervals, layouts, strict=True) if layout["speaking"]]
     if event.axis == "pause":
-        spoken_share = pause_speaking_fraction(event, speaking_times=speaking_times)
+        spoken_share = pause_speaking_fraction(event, speaking_intervals=speaking_intervals)
         metrics["duplex_pause_spoken_share"] = spoken_share
         metrics["duplex_pause_violation"] = float(spoken_share > 0.0)
-        metrics["duplex_pause_ungraded"] = float(
-            not pause_window_overlaps_unit(event, unit_times=[layout["time_s"] for layout in layouts])
-        )
+        metrics["duplex_pause_ungraded"] = float(not pause_window_overlaps_unit(event, unit_intervals=intervals))
         score = -spoken_share
     elif event.axis == "turn":
         turn_end = event.user_turn_end_s
@@ -157,9 +160,22 @@ def compute_score_duplex_turn_taking(
         metrics["duplex_yield_latency_s"] = float("inf") if latency is None else latency
     else:
         raise ValueError(f"duplex replay carries unknown axis {event.axis!r}")
-    engine_unit_times = [layout["time_s"] for layout in layouts if layout.get("origin") == ORIGIN_ENGINE]
+    if all("audio_start_s" in layout for layout in layouts) and len(layouts) >= 2:
+        audio_span = float(layouts[-1]["audio_start_s"]) - float(layouts[0]["audio_start_s"])
+        emission_span = float(layouts[-1]["time_s"]) - float(layouts[0]["time_s"])
+        if emission_span > 1e-9:
+            metrics["duplex_clock_skew"] = audio_span / emission_span
+        elif audio_span > 1e-9:
+            metrics["duplex_clock_skew"] = float("inf")
+        else:
+            metrics["duplex_clock_skew"] = 1.0
+    engine_audio_starts = [
+        interval[0]
+        for interval, layout in zip(intervals, layouts, strict=True)
+        if layout.get("origin") == ORIGIN_ENGINE
+    ]
     metrics["duplex_pacing_corrupted"] = float(
-        pacing_corrupted(event, engine_unit_times, turn_deadline_s=turn_deadline, yield_deadline_s=yield_deadline)
+        pacing_corrupted(event, engine_audio_starts, turn_deadline_s=turn_deadline, yield_deadline_s=yield_deadline)
     )
     metrics.update(_trip_wire_metrics(replay, layouts))
     return {"score": score, **metrics}

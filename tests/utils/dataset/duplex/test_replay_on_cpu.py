@@ -22,6 +22,7 @@ from tests.utils.dataset.duplex._duplex_fixtures import (
     CHUNK_EOS_TOKEN_ID,
     LISTEN_TOKEN_ID,
     SPEAK_CONTENT_TOKEN_ID,
+    TURN_EOS_TOKEN_ID,
     listening_then_speaking_wires,
     reemit_variant_wires,
 )
@@ -48,6 +49,9 @@ _TOKEN_TABLE = {
     "<unit>": 9001,
     "</unit>": 9002,
     "<|listen|>": LISTEN_TOKEN_ID,
+    "<|speak|>": 151667,
+    "<|turn_eos|>": TURN_EOS_TOKEN_ID,
+    "<|chunk_eos|>": CHUNK_EOS_TOKEN_ID,
     "<|audio|>": 9004,
     "<|im_start|>": 9101,
     "system": 9102,

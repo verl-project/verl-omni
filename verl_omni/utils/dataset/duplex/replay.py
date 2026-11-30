@@ -52,7 +52,7 @@ from verl_omni.utils.dataset.duplex.records import (
     ORIGIN_ENGINE,
     RecordSetError,
 )
-from verl_omni.utils.dataset.duplex.telemetry import UNIT_DURATION_S
+from verl_omni.utils.dataset.duplex.telemetry import AUDIO_EMBEDDINGS_PER_SECOND, UNIT_DURATION_S
 from verl_omni.utils.dataset.duplex.trajectory import (
     AXIS_INTERRUPTION,
     AXIS_PAUSE,
@@ -73,6 +73,7 @@ __all__ = [
     "build_replay",
     "extract_unit_mels",
     "resolve_default_ref_audio",
+    "trajectory_audio_intervals",
 ]
 
 #: Namespaced ``extra_fields`` key carrying one episode's replay payload
@@ -91,7 +92,12 @@ DEFAULT_REF_AUDIO_MODEL_PATH_ENV = "VERL_OMNI_DUPLEX_REF_AUDIO_MODEL_PATH"
 _UNIT_TOKEN = "<unit>"
 _UNIT_END_TOKEN = "</unit>"
 _LISTEN_TOKEN = "<|listen|>"
+_SPEAK_TOKEN = "<|speak|>"
+_TURN_EOS_TOKEN = "<|turn_eos|>"
+_CHUNK_EOS_TOKEN = "<|chunk_eos|>"
+_DECISION_TOKENS = (_LISTEN_TOKEN, _SPEAK_TOKEN, _TURN_EOS_TOKEN, _CHUNK_EOS_TOKEN)
 _AUDIO_PLACEHOLDER_TOKEN = "<|audio|>"
+_PG_TOKEN_MODES = ("control", "all")
 
 #: 16 kHz stream, 160-sample mel hop, stride-2 CNN, stride-5 pooling.
 _STREAM_SAMPLE_RATE = 16000
@@ -212,6 +218,17 @@ class DuplexTokenVocabulary:
         prefix_ids, reference_ids, suffix_ids = self.context_layout(instructions, ref_audio_rows=ref_audio_rows)
         return prefix_ids + reference_ids + suffix_ids
 
+    def decision_token_ids(self) -> frozenset[int]:
+        """Ids of ``<|listen|>``, ``<|speak|>``, ``<|turn_eos|>`` and ``<|chunk_eos|>``.
+
+        These are the tokens that choose the duplex action. Content tokens inside
+        a speaking unit are not in the set.
+
+        Raises:
+            RecordSetError: When any of the four tokens does not resolve.
+        """
+        return frozenset(self._resolve(self._tokenizer, token) for token in _DECISION_TOKENS)
+
 
 def resolve_duplex_vocabulary(processor_or_tokenizer: Any) -> DuplexTokenVocabulary:
     """Resolve the framing vocabulary from a processor or a tokenizer."""
@@ -330,7 +347,11 @@ class DuplexUnitLayout:
     action_position: int
     num_audio_tokens: int
     speaking: bool
+    #: Engine emission clock, seconds from the episode's first stamped unit.
     time_s: float
+    #: Audio-clock interval ``[start, end)`` reconstructed from the unit's embeddings.
+    audio_start_s: float
+    audio_end_s: float
     #: Response-relative positions and ids of the unit's non-``reemit`` action
     #: tokens in order.
     action_positions: tuple[int, ...]
@@ -355,12 +376,11 @@ class DuplexReplay:
     prompt_ids: list[int]
     response_ids: list[int]
     response_mask: list[int]
-    #: Policy-gradient gate, a subset of ``response_mask``: on pause and
-    #: interruption episodes the action tokens of units whose audio ended before
-    #: the scored event's start are 0, and on pause episodes so are the units
-    #: that start after the window closes. A unit whose audio overlaps the window
-    #: keeps its tokens. Turn episodes keep the full mask (the premature-barge-in
-    #: decision the reward scores precedes the turn end).
+    #: Policy-gradient gate, a subset of ``response_mask``. The window part, on
+    #: pause and interruption episodes, keeps units whose audio interval overlaps
+    #: the scored event (turn episodes keep every unit). ``pg_tokens="control"``
+    #: additionally keeps only ``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` /
+    #: ``<|chunk_eos|>``. The KL term rides the full ``response_mask``.
     pg_mask: list[int]
     audio_bounds: list[list[int]]
     unit_layouts: list[DuplexUnitLayout]
@@ -412,6 +432,8 @@ class DuplexReplay:
                     "num_audio_tokens": layout.num_audio_tokens,
                     "speaking": layout.speaking,
                     "time_s": layout.time_s,
+                    "audio_start_s": layout.audio_start_s,
+                    "audio_end_s": layout.audio_end_s,
                     "action_positions": list(layout.action_positions),
                     "action_token_ids": list(layout.action_token_ids),
                 }
@@ -461,6 +483,12 @@ class DuplexReplay:
                     num_audio_tokens=int(layout["num_audio_tokens"]),
                     speaking=bool(layout["speaking"]),
                     time_s=float(layout["time_s"]),
+                    audio_start_s=float(layout["audio_start_s"])
+                    if "audio_start_s" in layout
+                    else float(layout["time_s"]),
+                    audio_end_s=float(layout["audio_end_s"])
+                    if "audio_end_s" in layout
+                    else float(layout["time_s"]) + UNIT_DURATION_S,
                     action_positions=tuple(int(position) for position in layout["action_positions"]),
                     action_token_ids=tuple(int(token_id) for token_id in layout["action_token_ids"]),
                 )
@@ -488,6 +516,63 @@ class DuplexReplay:
         )
 
 
+def trajectory_audio_intervals(
+    trajectory: DuplexTrajectory, *, sample_rate: int = _STREAM_SAMPLE_RATE
+) -> list[tuple[float, float]]:
+    """Audio ``[start, end)`` of each unit decision, in ``unit_decisions`` order.
+
+    Engine-injected silence counts as one second, matching the replayed PCM.
+    The cursor advances by the unit's embedding count divided by
+    :data:`AUDIO_EMBEDDINGS_PER_SECOND`. Emission timestamps are not read.
+
+    Raises:
+        RecordSetError: When a client unit has no fed chunk, or a unit pools
+            to no embeddings.
+    """
+    client_chunks = iter(trajectory.client_audio_chunks)
+    cursor = 0.0
+    intervals: list[tuple[float, float]] = []
+    for decision in trajectory.unit_decisions(listen_token_id=-1):
+        if decision.origin == ORIGIN_ENGINE:
+            sample_count = sample_rate
+        else:
+            try:
+                sample_count = int(next(client_chunks).size)
+            except StopIteration as exc:
+                raise RecordSetError(
+                    f"duplex episode {trajectory.session_id}: client unit {decision.unit_index} has no fed chunk"
+                ) from exc
+        num_audio_tokens = audio_tokens_for_samples(sample_count)
+        if num_audio_tokens <= 0:
+            raise RecordSetError(
+                f"duplex episode {trajectory.session_id}: unit {decision.unit_index} carries no audio embeddings"
+            )
+        duration = num_audio_tokens / AUDIO_EMBEDDINGS_PER_SECOND
+        intervals.append((cursor, cursor + duration))
+        cursor += duration
+    return intervals
+
+
+def _check_audio_clock(
+    sample_count: int,
+    sample_rate: int,
+    num_audio_tokens: int,
+    *,
+    session_id: str,
+    unit_index: int,
+) -> None:
+    """Fail when the fed chunk's duration and its embedding count disagree by more than one embedding."""
+    duration_s = sample_count / sample_rate
+    embedding_s = num_audio_tokens / AUDIO_EMBEDDINGS_PER_SECOND
+    tolerance_s = 1.0 / AUDIO_EMBEDDINGS_PER_SECOND
+    if abs(duration_s - embedding_s) > tolerance_s:
+        raise RecordSetError(
+            f"duplex episode {session_id}: unit {unit_index} fed {sample_count} samples "
+            f"({duration_s:.4f} s) but pools to {num_audio_tokens} embeddings ({embedding_s:.4f} s); "
+            f"the two clocks may differ by at most one embedding ({tolerance_s:.4f} s)"
+        )
+
+
 def build_replay(
     trajectory: DuplexTrajectory,
     vocabulary: DuplexTokenVocabulary,
@@ -496,6 +581,7 @@ def build_replay(
     sample_rate: int = _STREAM_SAMPLE_RATE,
     ref_audio: DuplexRefAudio | None = None,
     model_path: str | None = None,
+    pg_tokens: str = "control",
 ) -> DuplexReplay:
     """Rebuild the engine's unit-window sequence for one trajectory.
 
@@ -513,11 +599,14 @@ def build_replay(
             :data:`DEFAULT_REF_AUDIO_MODEL_PATH_ENV`. When neither is given the
             replay carries no reference block — faithful only to a session the
             engine opened without reference audio.
+        pg_tokens: ``control`` (default) puts policy-gradient credit only on
+            ``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` / ``<|chunk_eos|>``.
+            ``all`` keeps every sampled action token inside the scored window.
+            The KL term is unaffected either way.
 
     Returns:
         The replay with prompt/response ids, the validity mask over the
-        response, the policy-gradient gate ``pg_mask`` (action tokens outside
-        the scored window of pause and interruption episodes zeroed), explicit audio bounds, and
+        response, the policy-gradient gate ``pg_mask``, explicit audio bounds, and
         the per-unit PCM stream.
 
     Raises:
@@ -555,8 +644,12 @@ def build_replay(
         audio_bounds.append([len(prefix_ids), len(prefix_ids) + len(reference_ids)])
     unit_layouts: list[DuplexUnitLayout] = []
     unit_pcm: list[np.ndarray] = []
+    if pg_tokens not in _PG_TOKEN_MODES:
+        raise RecordSetError(f"duplex pg_tokens must be one of {_PG_TOKEN_MODES}, got {pg_tokens!r}")
+    decision_ids = vocabulary.decision_token_ids() if pg_tokens == "control" else None
     decisions = trajectory.unit_decisions(listen_token_id=vocabulary.listen_token_id)
     client_chunks = iter(trajectory.client_audio_chunks)
+    audio_cursor_s = 0.0
     # The flat stream interleaves re-emitted restatements; the unit windows
     # consume only the non-reemitted actions, in order.
     flat_actions = iter(
@@ -583,14 +676,23 @@ def build_replay(
             raise RecordSetError(
                 f"duplex episode {trajectory.session_id}: unit {decision.unit_index} carries no audio embeddings"
             )
+        _check_audio_clock(
+            pcm.size,
+            sample_rate,
+            num_audio_tokens,
+            session_id=trajectory.session_id,
+            unit_index=decision.unit_index,
+        )
+        audio_clock_s = audio_cursor_s
+        audio_clock_end_s = audio_cursor_s + num_audio_tokens / AUDIO_EMBEDDINGS_PER_SECOND
+        audio_cursor_s = audio_clock_end_s
         response_ids.append(vocabulary.unit_token_id)
         audio_start = prompt_length + len(response_ids)
         response_ids.extend([vocabulary.audio_placeholder_token_id] * num_audio_tokens)
         audio_bounds.append([audio_start, audio_start + num_audio_tokens])
         action_position = len(response_ids)
-        gated = event_start_s is not None and (
-            decision.time_s + UNIT_DURATION_S <= event_start_s
-            or (event_end_s is not None and decision.time_s >= event_end_s)
+        outside_window = event_start_s is not None and (
+            audio_clock_end_s <= event_start_s or (event_end_s is not None and audio_clock_s >= event_end_s)
         )
         # <unit> and its audio placeholders are structural context, never loss positions.
         response_mask.extend([0] * (1 + num_audio_tokens))
@@ -606,7 +708,8 @@ def build_replay(
                 )
             response_ids.append(token_id)
             response_mask.append(action_mask_value)
-            pg_mask.append(0 if gated else action_mask_value)
+            is_decision = decision_ids is None or token_id in decision_ids
+            pg_mask.append(action_mask_value if is_decision and not outside_window else 0)
             response_logprobs.append(action_logprob if action_mask_value else 0.0)
         response_ids.append(vocabulary.unit_end_token_id)
         response_mask.append(0)
@@ -622,6 +725,8 @@ def build_replay(
                 num_audio_tokens=num_audio_tokens,
                 speaking=decision.speaking,
                 time_s=decision.time_s,
+                audio_start_s=audio_clock_s,
+                audio_end_s=audio_clock_end_s,
                 action_positions=tuple(range(action_position, action_position + len(decision.action_token_ids))),
                 action_token_ids=decision.action_token_ids,
             )

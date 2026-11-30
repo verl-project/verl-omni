@@ -195,6 +195,7 @@ class MiniCPMODuplexRolloutAdapter(MiniCPMORolloutAdapter):
         processor: Any,
         instructions: str | None = None,
         model_path: str | None = None,
+        pg_tokens: str = "control",
     ) -> DuplexReplay:
         """Build one episode's replay and re-derive its per-unit mel features.
 
@@ -207,12 +208,17 @@ class MiniCPMODuplexRolloutAdapter(MiniCPMORolloutAdapter):
                 resolved the bundled reference audio (``assets/HT_ref_audio.wav``)
                 from, so live rollouts embed the same reference block; unset
                 defers to ``VERL_OMNI_DUPLEX_REF_AUDIO_MODEL_PATH``.
+            pg_tokens: ``control`` keeps policy-gradient credit on the four
+                duplex decision tokens; ``all`` keeps every sampled action
+                token inside the scored window.
 
         Returns:
             The replay with ``unit_mels`` attached for the actor's media inputs.
         """
         vocabulary = resolve_duplex_vocabulary(processor)
-        replay = build_replay(trajectory, vocabulary, instructions=instructions, model_path=model_path)
+        replay = build_replay(
+            trajectory, vocabulary, instructions=instructions, model_path=model_path, pg_tokens=pg_tokens
+        )
         replay.unit_mels, replay.unit_mel_lens = extract_unit_mels(processor, replay)
         return replay
 

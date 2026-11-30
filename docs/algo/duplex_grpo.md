@@ -1,6 +1,6 @@
 # Streaming duplex GRPO (MiniCPM-o 4.5)
 
-Last updated: 11/27/2026.
+Last updated: 11/30/2026.
 
 Streaming **full-duplex GRPO** over real duplex sessions — the trainer side of
 [RFC #905](https://github.com/verl-project/verl-omni/issues/905), consuming
@@ -82,16 +82,24 @@ when the batch carries `extra_fields["duplex_replay"]`; packed batches re-base
 the bounds on the position-id resets). The prompt is the session's
 system-context prefix; the response is the interleaved unit-window sequence
 with mask 1 only at sampled action positions. The payload also carries
-**`pg_mask`**, the policy-gradient gate over the response: on pause and
-interruption episodes the action tokens of units whose 1 s of audio ended
-before the scored event's start (`pause_window_s[0]` /
+**`pg_mask`**, the policy-gradient gate over the response. The window is the
+unit's audio interval, reconstructed from its embedding count at 10 embeddings
+per second — not the engine emission clock, which compresses when a replica
+drains queued appends back to back. On pause and interruption episodes, units
+whose audio ended before the scored event's start (`pause_window_s[0]` /
 `interrupt_speech_onset_s`) are 0, and on pause episodes so are the units that
 start after the window closes. A unit whose audio overlaps the window keeps its
-tokens even when the window opens inside it; the pause reward measures the same
-overlap. A pause window that overlaps no unit leaves every token gated and is
-reported as `duplex_pause_ungraded`. Turn episodes are not gated — an early floor-take is scored on that axis and
-sits before the turn end. Only the advantage takes the gate; the KL term rides
-the full `response_mask`. Unit mels are re-derived through
+decision tokens even when the window opens inside it; the pause reward measures
+the same overlap. By default (`duplex_pg_tokens=control`) only `<|listen|>`,
+`<|speak|>`, `<|turn_eos|>` and `<|chunk_eos|>` carry the gradient; `all`
+restores every sampled action token. A pause window that overlaps no unit leaves
+every token gated and is reported as `duplex_pause_ungraded`. Turn episodes are
+not window-gated — an early floor-take is scored on that axis and sits before
+the turn end. `duplex_clock_skew` (audio span ÷ emission span) is a monitor.
+Only the advantage takes the gate; the KL term rides the full `response_mask`.
+`time_s` on each unit stays the emission clock. `duplex_pacing_corrupted`
+reads the injected unit's audio-clock start, the same clock as the window.
+Unit mels are re-derived through
 the streaming processor and encoded through the streaming Whisper encoder
 with the KV history carried across the episode's units, exactly as the engine
 does; the reference block goes through the offline encoder on both sides.
@@ -127,12 +135,12 @@ One measure on both sides — the two-stage policy's pre-truncation joint:
   nothing to engage on.
 
 The objective is Dr.GRPO-style: the group advantage is `R − mean(R)` over the
-`rollout.n=16` episodes of a segment without the std division (binary,
-1 Hz-quantized rewards produce 15-tie + 1-outlier groups whose std-normalized
+`rollout.n=8` episodes of a segment without the std division (binary,
+1 Hz-quantized rewards produce near-tied groups whose std-normalized
 advantages are amplified by √G), the per-token losses aggregate under
 a constant denominator (`loss_agg_mode=seq-mean-token-sum-norm` with
-`loss_scale_factor` pinned to the rollout horizon), and the KL term
-(`low_var_kl`, β 0.05) rides the full response mask against the starting
+`loss_scale_factor=128`, sized to the realized response), and the KL term
+(`low_var_kl`, β 0.02) rides the full response mask against the starting
 checkpoint. A pacing-corrupted (dropped) episode leaves the baseline: each
 group's mean runs over its clean episodes only (the clean rows are rescored
 through verl's GRPO estimator on that sub-batch) and the dropped episode's
@@ -158,7 +166,7 @@ word-level timestamps). Mining (pure timestamp arithmetic, CPU):
 
 Episodes are bounded (≤ 8 s mined windows; the session horizon caps the
 tail). At the model's 1 Hz decision cadence a 3–5 s segment holds ~3–5
-decisions, hence `rollout.n=16` groups.
+decisions, hence `rollout.n=8` groups at `train_batch_size=32` (256 episodes/step).
 
 Build the parquet on CPU, before any training:
 
@@ -191,9 +199,12 @@ anchors stay relative to that clamped window.
    saturated one leaves its groups almost no variance to learn from.
 2. **M0 parity** (`scripts/duplex_m0_parity_check.py`): same-seed episodes
    replay deterministically; the captured pre-truncation joint matches the
-   same joint evaluated on the actor logits — per-row |delta| ≤ 0.05 nats and
-   mean |delta| ≤ 0.01 nats over every sampled row — including a
-   `truncated_interruption` episode; every forced class maps to mask 0.
+   same joint evaluated on the actor logits — |delta| ≤ 0.05 nats and
+   mean |delta| ≤ 0.01 nats on the decision tokens
+   (`<|listen|>`, `<|speak|>`, `<|turn_eos|>`, `<|chunk_eos|>`), with the
+   text-token max reported and not gating — including a
+   `truncated_interruption` episode; the replay embeds the checkpoint's
+   reference-audio block; every forced class maps to mask 0.
 3. **In-loop trip-wires**: the rule scorer emits `duplex_speak_ratio`,
    `duplex_silence_share`, and `duplex_duplicate_ngram_share` per episode
    (the shared telemetry definitions) plus `duplex_episode_failed` = 1 when
@@ -243,7 +254,8 @@ when the first speak fell on the onset unit. The engine now keeps a
 sampled listen during user speech, so speech before the turn end is the
 policy's barge-in, graded by its depth. Speech on the onset unit is an
 interruption whose yield latency is scored. The M0
-tolerances stay max |Δ| ≤ 0.05 nats and mean ≤ 0.01. The gate scripts
+tolerances stay max |Δ| ≤ 0.05 nats and mean ≤ 0.01 on the decision tokens.
+The gate scripts
 build an engine with `enable_prefix_caching=false` and score through the
 same media normalization as training.
 

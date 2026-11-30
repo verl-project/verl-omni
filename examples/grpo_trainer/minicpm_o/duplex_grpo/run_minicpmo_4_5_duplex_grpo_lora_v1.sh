@@ -33,6 +33,7 @@ export PYTHONHASHSEED="${SEED}"
 export TOKENIZERS_PARALLELISM=false
 export VERL_USE_EXTERNAL_MODULES=verl_omni
 NUM_AGENT_WORKERS="${NUM_AGENT_WORKERS:-16}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
 export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGENT_WORKERS}}"
 
 # Non-obvious settings (kept out of the arg block: a comment line inside a
@@ -45,8 +46,16 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   audio/vision towers (apm/vpm/resampler) stay frozen.
 # - actor_rollout_ref.actor.strategy=fsdp2: fully-sharded LoRA on 4 GPUs.
 # - actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum-norm with
-#   loss_scale_factor=1024: Dr.GRPO's constant token denominator — the rollout
-#   horizon (data.max_response_length), not the realized token count.
+#   loss_scale_factor=128: Dr.GRPO's constant token denominator, sized to the
+#   realized response (~100 tokens) rather than max_response_length. It scales
+#   both the policy gradient and the KL term.
+# - kl_loss_coef=0.02: 0.01 drifts into silence and breaks took_floor; 0.05
+#   caps the pause gain. rollout.n=8 with train_batch_size=32 keeps 256
+#   episodes/step and spends them on more groups.
+# - duplex_pg_tokens=control: policy gradient on <|listen|>/<|speak|>/
+#   <|turn_eos|>/<|chunk_eos|> only. The KL term still sees every sampled token.
+# - VAL_MAX_SAMPLES=-1 scores the whole val split. Long runs can set 150 for
+#   intermediate evals.
 # - algorithm.norm_adv_by_std_in_grpo=false: Dr.GRPO group advantage R - mean(R);
 #   the 1 Hz-quantized rewards make 15-tie + 1-outlier groups whose
 #   std-normalized advantages are amplified by sqrt(G).
@@ -78,11 +87,11 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     "data.seed=${SEED}" \
     "data.custom_cls.path=verl_omni/utils/dataset/duplex/duplex_rl_dataset.py" \
     "data.custom_cls.name=DuplexEpisodeDataset" \
-    data.train_batch_size=16 \
+    data.train_batch_size=32 \
     data.dataloader_num_workers=2 \
     data.max_prompt_length=128 \
     data.max_response_length=1024 \
-    data.val_max_samples=32 \
+    "data.val_max_samples=${VAL_MAX_SAMPLES}" \
     data.validation_shuffle=false \
     "actor_rollout_ref.model.path=${MODEL_PATH}" \
     actor_rollout_ref.model.model_stage=thinker \
@@ -95,11 +104,11 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.model.lora.merge=True \
     "actor_rollout_ref.model.exclude_modules='(apm|vpm|resampler)\..*'" \
     actor_rollout_ref.actor.strategy=fsdp2 \
-    actor_rollout_ref.actor.ppo_mini_batch_size=16 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=32 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.actor.use_dynamic_bsz=false \
     actor_rollout_ref.actor.use_kl_loss=true \
-    actor_rollout_ref.actor.kl_loss_coef=0.05 \
+    actor_rollout_ref.actor.kl_loss_coef=0.02 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.ppo_epochs=1 \
     actor_rollout_ref.actor.shuffle=false \
@@ -107,10 +116,10 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.actor.clip_ratio_high=0.2 \
     actor_rollout_ref.actor.entropy_coeff=0.0 \
     actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum-norm \
-    actor_rollout_ref.actor.loss_scale_factor=1024 \
+    actor_rollout_ref.actor.loss_scale_factor=128 \
     actor_rollout_ref.actor.use_torch_compile=false \
     actor_rollout_ref.actor.policy_loss.loss_mode=vanilla \
-    actor_rollout_ref.actor.optim.lr=5.0e-6 \
+    actor_rollout_ref.actor.optim.lr=1.5e-5 \
     actor_rollout_ref.actor.optim.lr_warmup_steps=10 \
     actor_rollout_ref.actor.optim.lr_scheduler_type=constant \
     actor_rollout_ref.actor.optim.weight_decay=0.0 \
@@ -127,9 +136,9 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.actor.fsdp_config.use_torch_compile=false \
     actor_rollout_ref.actor.fsdp_config.wrap_policy.min_num_params=0 \
     actor_rollout_ref.rollout.name=vllm_omni \
-    actor_rollout_ref.rollout.n=16 \
-    actor_rollout_ref.rollout.temperature=0.7 \
-    actor_rollout_ref.rollout.top_p=0.8 \
+    actor_rollout_ref.rollout.n=8 \
+    actor_rollout_ref.rollout.temperature=1.2 \
+    actor_rollout_ref.rollout.top_p=1.0 \
     actor_rollout_ref.rollout.top_k=100 \
     actor_rollout_ref.rollout.dtype=bfloat16 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=2 \
@@ -152,9 +161,10 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_mode=duplex \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_chunk=false \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800 \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_pg_tokens=control \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
     actor_rollout_ref.rollout.val_kwargs.do_sample=true \
-    actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
+    actor_rollout_ref.rollout.val_kwargs.temperature=1.2 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.ref.strategy=fsdp \
     "actor_rollout_ref.ref.fsdp_config.fsdp_size=${NUM_GPUS}" \

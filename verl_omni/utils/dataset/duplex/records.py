@@ -58,6 +58,7 @@ __all__ = [
     "DuplexActionRecord",
     "DuplexActionRecordSet",
     "DuplexActionStream",
+    "PartialCaptureError",
     "RecordSetError",
 ]
 
@@ -98,6 +99,14 @@ class RecordSetError(ValueError):
 
     Maps to the engine's ``action_capture_invalid`` / ``action_capture_not_retained``
     family: a rollout failure to surface, never data to train on.
+    """
+
+
+class PartialCaptureError(RecordSetError):
+    """Fed chunks outnumber client-origin units by more than the close-flush tail.
+
+    The ledger sometimes seals before every fed chunk has become a client unit.
+    A surplus of client units over fed chunks stays a plain :class:`RecordSetError`.
     """
 
 

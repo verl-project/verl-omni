@@ -29,6 +29,7 @@ from vllm_omni.config.stage_config import StageExecutionType
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.workers.config import DiffusionRolloutConfig
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
 
 
 def _run_write_deploy_config(
@@ -183,7 +184,7 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
         assert (adapter.replica_rank, adapter.rollout_rank, adapter.node_rank) == (replica_rank, local, local // 4)
         assert adapter._has_server == (local == 0)
         assert adapter.config.tensor_model_parallel_size == tp
-        assert adapter.zmq_handle == f"ipc:///tmp/rl-colocate-zmq-test-replica-{replica_rank}-rank-{local % 4}.sock"
+        assert adapter.zmq_handle == colocate_zmq_handle("test", replica_rank, local % 4)
 
 
 async def test_sp_one_manager_delegates(monkeypatch):

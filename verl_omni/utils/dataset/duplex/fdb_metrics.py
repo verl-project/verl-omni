@@ -30,7 +30,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from verl_omni.utils.dataset.duplex.telemetry import interruption_yield_latency
+from verl_omni.utils.dataset.duplex.telemetry import interruption_yield_latency, layout_audio_intervals
 from verl_omni.utils.dataset.duplex.trajectory import AXIS_INTERRUPTION, AXIS_PAUSE, AXIS_TURN, DuplexEpisodeEvent
 
 __all__ = ["fdb_rule_metrics", "main"]
@@ -44,8 +44,9 @@ def _episode_measurements(payload: Mapping[str, Any]) -> dict[str, float] | None
     if axis not in (AXIS_PAUSE, AXIS_TURN, AXIS_INTERRUPTION) or not layouts:
         return None
     event = DuplexEpisodeEvent.from_mapping(event_payload)
-    speaking_times = [layout["time_s"] for layout in layouts if layout["speaking"]]
-    silent_times = [layout["time_s"] for layout in layouts if not layout["speaking"]]
+    intervals = layout_audio_intervals(layouts)
+    speaking_times = [start for (start, _end), layout in zip(intervals, layouts, strict=True) if layout["speaking"]]
+    silent_times = [start for (start, _end), layout in zip(intervals, layouts, strict=True) if not layout["speaking"]]
     measurements: dict[str, float] = {"num_units": float(len(layouts))}
     if axis == AXIS_PAUSE:
         start, end = event.pause_window_s

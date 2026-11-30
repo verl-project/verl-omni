@@ -40,6 +40,7 @@ from verl_omni.utils.dataset.duplex.records import (
     ORIGIN_CLIENT,
     STATUS_TRUNCATED_INTERRUPTION,
     DuplexActionRecordSet,
+    PartialCaptureError,
     RecordSetError,
     validate_record_sets,
 )
@@ -299,7 +300,7 @@ class DuplexTrajectory:
                 f"{len(chunks)} client chunks were fed; the driver and the engine disagree on ingestion"
             )
         if client_units < len(chunks) - 1:
-            raise RecordSetError(
+            raise PartialCaptureError(
                 f"duplex episode {session_id}: fed {len(chunks)} client chunks but the records carry "
                 f"{client_units} client-origin units; more than the final window is missing — the driver and "
                 "the engine disagree on ingestion"
@@ -353,9 +354,9 @@ def reanchor_interruption(
     speech, but the driver injects that speech relative to the policy's own
     speak onset. The driver reports the 1-based fed-chunk indices of the
     clip's first speech-carrying chunk and of its last chunk; the i-th fed
-    chunk maps one-to-one onto the i-th client-origin unit decision, so each
-    anchor becomes that decision's engine emission time. Non-interruption
-    episodes and missing indices pass through unchanged.
+    chunk maps one-to-one onto the i-th client-origin unit, so each anchor
+    becomes that unit's audio-clock start. Non-interruption episodes and
+    missing indices pass through unchanged.
 
     Raises:
         ValueError: When an index falls outside the fed chunks — the driver
@@ -363,20 +364,25 @@ def reanchor_interruption(
     """
     if trajectory.event.axis != AXIS_INTERRUPTION or speech_chunk_start_index is None or speech_chunk_end_index is None:
         return trajectory
-    client_decisions = [
-        decision for decision in trajectory.unit_decisions(listen_token_id=-1) if decision.origin == ORIGIN_CLIENT
+    # Lazy: replay imports this module.
+    from verl_omni.utils.dataset.duplex.replay import trajectory_audio_intervals
+
+    decisions = trajectory.unit_decisions(listen_token_id=-1)
+    intervals = trajectory_audio_intervals(trajectory)
+    client_starts = [
+        interval[0] for decision, interval in zip(decisions, intervals, strict=True) if decision.origin == ORIGIN_CLIENT
     ]
     start_index, end_index = int(speech_chunk_start_index), int(speech_chunk_end_index)
     for index in (start_index, end_index):
-        if not 1 <= index <= len(client_decisions):
+        if not 1 <= index <= len(client_starts):
             raise ValueError(
                 f"duplex episode {trajectory.session_id}: speech chunk index {index} outside the "
-                f"{len(client_decisions)} fed chunks; the driver and the records disagree"
+                f"{len(client_starts)} fed chunks; the driver and the records disagree"
             )
     anchored = replace(
         trajectory.event,
-        interrupt_speech_onset_s=client_decisions[start_index - 1].time_s,
-        interrupt_speech_end_s=client_decisions[end_index - 1].time_s,
+        interrupt_speech_onset_s=client_starts[start_index - 1],
+        interrupt_speech_end_s=client_starts[end_index - 1],
     )
     return DuplexTrajectory.assemble(
         session_id=trajectory.session_id,

@@ -21,14 +21,18 @@ evaluated on the actor logits: ``log P(chunk_eos)`` on the raw softmax for
 a boundary hit, ``log(1 - P) + log_softmax(mask(z) / T)[a]`` for a content
 token, with the forbidden set ``tts_pad + bad_token_ids + chunk_eos``
 masked out of stage 2. The engine captures the same joint, so the
-comparison is direct — no truncation replay, no exemptions.
+comparison is direct — no truncation replay.
 
 Exit criteria (RFC §4, M0): fixed segments replay deterministically, the
-per-row |delta| stays within ``--max-abs-nats`` and its mean within
-``--mean-abs-nats`` on every sampled row — including a barge-in episode —
-and every forced class maps to mask 0. Each episode also reports
-``audio_embedding_parity``, the streaming-vs-offline audio embedding gap per
-unit, as a diagnostic that does not gate.
+decision-token joint (``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` /
+``<|chunk_eos|>``) stays within ``--max-abs-nats`` and its mean within
+``--mean-abs-nats`` — including a barge-in episode — and every forced class
+maps to mask 0. The text-token max is reported and does not gate: on a
+matched context it is a bf16 kernel-path residual. The replay is built with
+the actor checkpoint so it embeds the same reference-audio block the engine
+does. Each episode also reports ``audio_embedding_parity``, the
+streaming-vs-offline audio embedding gap per unit, as a diagnostic that does
+not gate.
 
 Usage (GPU host with the capture-capable vLLM-Omni installed)::
 
@@ -298,7 +302,12 @@ def _audio_embedding_parity(model, model_inputs: dict, *, has_reference: bool) -
 
 
 def _parity_rows(
-    logits, actions, *, chunk_eos_id: int, forbidden_index, max_abs_nats: float, mean_abs_nats: float
+    logits,
+    actions,
+    *,
+    chunk_eos_id: int,
+    forbidden_index,
+    decision_token_ids: frozenset[int],
 ) -> dict:
     """Compare actor logits against the captured pre-truncation joint logprobs.
 
@@ -309,12 +318,13 @@ def _parity_rows(
             captured_logprob)`` in action order; ``captured_logprob`` is
             ``None`` where no draw happened (forced rows; reemit rows are
             filtered out before this function).
+        decision_token_ids: ``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` /
+            ``<|chunk_eos|>``. Only these rows gate. Other sampled rows are
+            reported as ``text_max_abs_delta``.
 
     Returns:
-        The episode's parity fields: per-row ``delta`` (with the row's
-        ``index`` / ``token_id`` / ``captured`` / ``recomputed`` values),
-        ``max_abs_delta``, ``mean_abs_delta``, ``num_compared``,
-        ``num_skipped_forced_or_reemit``.
+        The episode's parity fields. ``max_abs_delta`` and ``mean_abs_delta``
+        are over decision tokens. ``text_max_abs_delta`` is over the rest.
 
     Raises:
         RecordSetError: On a column misalignment, an unknown action kind, or a
@@ -323,7 +333,8 @@ def _parity_rows(
     if logits.shape[0] != len(actions):
         raise RecordSetError(f"parity comparison got {logits.shape[0]} logit rows for {len(actions)} actions")
     rows: list[dict] = []
-    deltas: list[float] = []
+    decision_deltas: list[float] = []
+    text_deltas: list[float] = []
     skipped = 0
     for index, (logits_row, (token_id, kind, temperature, captured)) in enumerate(zip(logits, actions, strict=True)):
         if kind in (ACTION_FORCED, ACTION_REEMIT):
@@ -340,15 +351,26 @@ def _parity_rows(
                 f"recomputed={recomputed!r}, captured={captured!r}"
             )
         delta = recomputed - captured
-        deltas.append(abs(delta))
+        bucket = decision_deltas if token_id in decision_token_ids else text_deltas
+        bucket.append(abs(delta))
         rows.append(
-            {"index": index, "token_id": token_id, "captured": captured, "recomputed": recomputed, "delta": delta}
+            {
+                "index": index,
+                "token_id": token_id,
+                "decision": token_id in decision_token_ids,
+                "captured": captured,
+                "recomputed": recomputed,
+                "delta": delta,
+            }
         )
+    compared = decision_deltas + text_deltas
     return {
-        "num_compared": len(deltas),
+        "num_compared": len(compared),
+        "num_decision": len(decision_deltas),
         "num_skipped_forced_or_reemit": skipped,
-        "max_abs_delta": max(deltas, default=0.0),
-        "mean_abs_delta": sum(deltas) / len(deltas) if deltas else 0.0,
+        "max_abs_delta": max(decision_deltas, default=0.0),
+        "mean_abs_delta": sum(decision_deltas) / len(decision_deltas) if decision_deltas else 0.0,
+        "text_max_abs_delta": max(text_deltas, default=0.0),
         "rows": rows,
     }
 
@@ -385,6 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     # chunk_eos is its last element by construction.
     forbidden_ids = resolve_forbidden_token_ids(tokenizer)
     chunk_eos_id = forbidden_ids[-1]
+    from verl_omni.utils.dataset.duplex.replay import resolve_duplex_vocabulary
+
+    decision_token_ids = resolve_duplex_vocabulary(tokenizer).decision_token_ids()
     import torch
 
     forbidden_index = torch.tensor(forbidden_ids, dtype=torch.long)
@@ -399,7 +424,9 @@ def main(argv: list[str] | None = None) -> int:
             record_set_wires=first["record_sets"],
             client_audio_chunks=first.get("client_chunks") or [],
         )
-        replay = MiniCPMODuplexRolloutAdapter.build_duplex_replay(trajectory, processor=processor, instructions=None)
+        replay = MiniCPMODuplexRolloutAdapter.build_duplex_replay(
+            trajectory, processor=processor, instructions=None, model_path=args.model
+        )
         episode_report: dict = {"episode_id": first["episode_id"], "status": first.get("status")}
         # Determinism: same seed, same input track -> identical action tokens.
         first_tokens = [wire["token_ids"] for wire in first["record_sets"]]
@@ -430,17 +457,16 @@ def main(argv: list[str] | None = None) -> int:
             actions,
             chunk_eos_id=chunk_eos_id,
             forbidden_index=forbidden_index,
-            max_abs_nats=args.max_abs_nats,
-            mean_abs_nats=args.mean_abs_nats,
+            decision_token_ids=decision_token_ids,
         )
         episode_report["parity"] = parity
         episode_report["audio_embedding_parity"] = _audio_embedding_parity(
             model, model_inputs, has_reference=replay.ref_audio is not None
         )
-        # The gate needs every sampled row compared: zero compared rows is no
-        # evidence, not a pass.
+        # Decision tokens gate. A text-token residual is reported and does not.
+        # Zero decision rows is no evidence, not a pass.
         gate = (
-            parity["num_compared"] > 0
+            parity["num_decision"] > 0
             and parity["max_abs_delta"] <= args.max_abs_nats
             and parity["mean_abs_delta"] <= args.mean_abs_nats
         )

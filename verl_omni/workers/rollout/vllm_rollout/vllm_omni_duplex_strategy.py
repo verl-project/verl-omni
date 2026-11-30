@@ -121,6 +121,13 @@ class DuplexStrategy(ARStrategy):
 
     # ---- generate is not the duplex surface ------------------------------- #
 
+    def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
+        """Drop trainer-only keys before they reach the engine."""
+        pg_tokens = engine_kwargs.pop("duplex_pg_tokens", None)
+        if pg_tokens is not None and pg_tokens not in ("control", "all"):
+            raise ValueError(f"engine_kwargs.vllm_omni.duplex_pg_tokens must be 'control' or 'all', got {pg_tokens!r}.")
+        super().preprocess_engine_kwargs(engine_kwargs)
+
     def preprocess_input(self, request, sampling_params, lora_request):
         raise RuntimeError(
             "duplex rollout is session-only: generate() is not served. The duplex "

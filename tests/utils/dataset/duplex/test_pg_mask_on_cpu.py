@@ -24,8 +24,10 @@ from tests.utils.dataset.duplex._duplex_fixtures import (
     spoken_unit,
 )
 from tests.utils.dataset.duplex.test_replay_on_cpu import FakeTokenizer
+from verl_omni.utils.dataset.duplex.records import RecordSetError
 from verl_omni.utils.dataset.duplex.replay import (
     DuplexReplay,
+    _check_audio_clock,
     build_replay,
     resolve_duplex_vocabulary,
 )
@@ -46,6 +48,7 @@ def _replay(
     *,
     engine_silence_at: int | None = None,
     unit_times: tuple[float, ...] = (0, 1, 2, 3, 4),
+    pg_tokens: str = "all",
 ) -> DuplexReplay:
     """Replay units listening at the first three ``unit_times`` and speaking at the last two (one scope).
 
@@ -69,7 +72,7 @@ def _replay(
         record_set_wires=[record_set_wire(units=units)],
         client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in range(5)],
     )
-    return build_replay(trajectory, resolve_duplex_vocabulary(FakeTokenizer()))
+    return build_replay(trajectory, resolve_duplex_vocabulary(FakeTokenizer()), pg_tokens=pg_tokens)
 
 
 def _unit_positions(replay: DuplexReplay, time_s: float) -> list[int]:
@@ -113,12 +116,107 @@ def test_pause_gate_keeps_exactly_the_units_the_reward_measures(window):
         assert kept == pause_window_overlaps_unit(event, unit_times=[layout.time_s])
 
 
-def test_pause_window_in_a_unit_gap_gates_every_unit():
-    # Units cover [0, 1), [1, 2), [2, 3), [4, 5), [5, 6); the window [3.2, 3.8) falls between them.
+def test_an_emission_gap_does_not_open_an_audio_gap():
+    # Emission times jump from 2 s to 4 s. The fed chunks are still five
+    # contiguous seconds, so the window [3.2, 3.8) covers the fourth unit.
     event = DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(3.2, 3.8))
     replay = _replay(event, unit_times=(0, 1, 2, 4, 5))
-    assert sum(replay.pg_mask) == 0
-    assert sum(replay.response_mask) > 0
+    assert [layout.audio_start_s for layout in replay.unit_layouts] == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert [layout.time_s for layout in replay.unit_layouts] == [0.0, 1.0, 2.0, 4.0, 5.0]
+    assert sum(replay.pg_mask) == 3  # the spoken unit whose audio is [3, 4)
+    past = _replay(DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(6.0, 7.0)))
+    assert sum(past.pg_mask) == 0
+    assert sum(past.response_mask) > 0
+
+
+def test_compressed_emission_clock_does_not_move_the_gate():
+    event = DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(2.0, 3.0))
+    steady = _replay(event)
+    compressed = _replay(event, unit_times=(0.0, 0.02, 0.04, 0.06, 0.08))
+    assert compressed.pg_mask == steady.pg_mask
+    assert [layout.audio_start_s for layout in compressed.unit_layouts] == [
+        layout.audio_start_s for layout in steady.unit_layouts
+    ]
+    assert compressed.unit_layouts[4].time_s == pytest.approx(0.08)
+
+
+def test_control_mode_keeps_only_decision_tokens():
+    from tests.utils.dataset.duplex._duplex_fixtures import (
+        LISTEN_TOKEN_ID,
+        SPEAK_CONTENT_TOKEN_ID,
+        TURN_EOS_TOKEN_ID,
+        listen_unit,
+        record_set_wire,
+        spoken_unit,
+    )
+
+    speak_id = 151667
+    units = [
+        listen_unit(emission_ns=_UNIT_NS),
+        spoken_unit(token_ids=[speak_id, TURN_EOS_TOKEN_ID, SPEAK_CONTENT_TOKEN_ID]),
+    ]
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=DuplexEpisodeEvent(axis=AXIS_TURN, user_turn_end_s=0.0),
+        record_set_wires=[record_set_wire(units=units)],
+        client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in units],
+    )
+    replay = build_replay(trajectory, resolve_duplex_vocabulary(FakeTokenizer()), pg_tokens="control")
+    decision_ids = {LISTEN_TOKEN_ID, speak_id, TURN_EOS_TOKEN_ID, CHUNK_EOS_TOKEN_ID}
+    kept = {
+        replay.response_ids[position]
+        for layout in replay.unit_layouts
+        for position in layout.action_positions
+        if replay.pg_mask[position]
+    }
+    assert kept == decision_ids
+    content_positions = [
+        position
+        for layout in replay.unit_layouts
+        for position in layout.action_positions
+        if replay.response_ids[position] == SPEAK_CONTENT_TOKEN_ID
+    ]
+    assert content_positions and all(replay.pg_mask[position] == 0 for position in content_positions)
+    with pytest.raises(RecordSetError, match="pg_tokens"):
+        _replay(DuplexEpisodeEvent(axis=AXIS_TURN, user_turn_end_s=0.0), pg_tokens="text")
+
+
+def test_interruption_pacing_uses_the_audio_interval_not_the_emission_stamp():
+    from verl_omni.utils.dataset.duplex.telemetry import pacing_corrupted
+
+    event = DuplexEpisodeEvent(axis=AXIS_INTERRUPTION, interrupt_speech_onset_s=5.0, interrupt_speech_end_s=6.0)
+    replay = _replay(event, engine_silence_at=0)
+    engine = next(layout for layout in replay.unit_layouts if layout.origin == "engine")
+    assert engine.time_s == pytest.approx(0.0)
+    assert engine.audio_start_s == pytest.approx(5.0)
+    assert pacing_corrupted(event, [engine.audio_start_s]) is True
+    assert pacing_corrupted(event, [engine.time_s]) is False
+
+
+def test_reward_ignores_a_compressed_emission_clock():
+    from verl_omni.utils.reward_score.duplex_turn_taking import compute_score_duplex_turn_taking
+
+    event = DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(2.0, 3.0))
+
+    def score(replay: DuplexReplay) -> dict:
+        return compute_score_duplex_turn_taking(
+            "dailytalk",
+            "",
+            "",
+            extra_info={"duplex_replay": replay.to_extra_fields(include_pcm=False)},
+        )
+
+    steady = score(_replay(event))
+    compressed = score(_replay(event, unit_times=(0.0, 0.01, 0.02, 0.03, 0.04)))
+    assert compressed["score"] == steady["score"]
+    assert steady["duplex_clock_skew"] == pytest.approx(1.0)
+    assert compressed["duplex_clock_skew"] == pytest.approx(4.0 / 0.04)
+
+
+def test_audio_clock_rejects_a_chunk_whose_embeddings_disagree():
+    with pytest.raises(RecordSetError, match="one embedding"):
+        _check_audio_clock(16000, 16000, 40, session_id="duplex-abc", unit_index=1)
 
 
 def test_interruption_episode_gates_units_before_the_speech_onset():
