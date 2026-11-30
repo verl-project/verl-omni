@@ -109,7 +109,7 @@ class DiffusionSamplingConfig(BaseConfig):
     # for validation only
     n: int = 1
     m: int = 1  # Optional. AR stage 1, number of samples per prompt
-    seed: int = 42
+    seed: Optional[int] = 42
     pipeline: DiffusionPipelineConfig = field(default_factory=DiffusionPipelineConfig)
     algo: DiffusionRolloutAlgoConfig = field(default_factory=DiffusionRolloutAlgoConfig)
     ar: DiffusionARConfig = field(default_factory=DiffusionARConfig)

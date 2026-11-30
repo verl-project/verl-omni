@@ -93,9 +93,18 @@ jobs:
               output.write(f"jobs={json.dumps(jobs)}\n")
           PY
 
-  npu_smoke:
+  pr_lint:
     needs: resolve_groups
-    if: needs.resolve_groups.result == 'success'
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/pr-lint.yml
+    with:
+      bypass_label_gate: true
+
+  npu_smoke:
+    needs: [resolve_groups, pr_lint]
+    if: >-
+      !cancelled() && needs.resolve_groups.result == 'success' &&
+      (github.event_name == 'push' || needs.pr_lint.result == 'success')
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -114,8 +123,6 @@ jobs:
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
       TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
