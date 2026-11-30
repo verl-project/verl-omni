@@ -33,11 +33,8 @@ mkdir -p "$checkpoint_dir" "$(dirname "$log_file")"
 exec > >(tee -a "$log_file") 2>&1
 echo "Logging to $log_file"
 
-pickscore_args=(
-    +reward.scorers.pickscore.path=pkg://verl_omni.utils.reward_score.pickscore_reward
-    +reward.scorers.pickscore.name=compute_score_pickscore_native
-)
-# Keep defaults under the legacy section when a flat Hydra key is supplied.
+legacy_pickscore_args=()
+# Keep existing flat overrides working without configuring both sections.
 for override in "$@"; do
     key=${override%%=*}
     key=${key#++}
@@ -45,7 +42,8 @@ for override in "$@"; do
     key=${key#"~"}
     case "$key" in
         reward.reward_functions|reward.reward_functions.*)
-            pickscore_args=(
+            legacy_pickscore_args=(
+                reward.scorers=null
                 +reward.reward_functions.pickscore.path=pkg://verl_omni.utils.reward_score.pickscore_reward
                 +reward.reward_functions.pickscore.name=compute_score_pickscore_native
             )
@@ -113,7 +111,9 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +reward.models.pickscore.model_path=$pickscore_model_path \
     +reward.models.pickscore.placement.devices="$NATIVE_REWARD_DEVICES" \
     +reward.models.pickscore.executor.model=verl_omni.utils.reward_score.pickscore_reward:PickScoreNativeModel \
-    "${pickscore_args[@]}" \
+    +reward.scorers.pickscore.path=pkg://verl_omni.utils.reward_score.pickscore_reward \
+    +reward.scorers.pickscore.name=compute_score_pickscore_native \
+    "${legacy_pickscore_args[@]}" \
     trainer.logger='["console", "tensorboard"]' \
     trainer.project_name=flow_grpo \
     trainer.experiment_name=qwen_image_edit_lora_pickscore \
