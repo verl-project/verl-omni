@@ -302,8 +302,8 @@ algo:
   # Number of training iterations spent at each window position (progressive only).
   iters_per_group: 1
 
-  # Base seed for per-step SDE window draws (MixGRPO, MiniMax-H3, SD3.5)
-  sde_window_seed: 0
+  # Base seed for per-step SDE window draws; unset or null keeps per-request seeds (SD3.5) and the H3/LTX2 default
+  sde_window_seed: null
 
 # Pipeline configuration for diffusion model generation
 pipeline:

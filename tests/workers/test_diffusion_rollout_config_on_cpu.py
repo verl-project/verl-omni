@@ -27,7 +27,7 @@ def test_null_sde_window_seed_survives_rollout_config_conversion():
     assert config.algo.sde_window_seed is None
 
 
-def test_sde_window_seed_defaults_to_zero():
+def test_sde_window_seed_defaults_to_unset():
     config = omega_conf_to_dataclass({"name": "vllm_omni"}, dataclass_type=DiffusionRolloutConfig)
 
-    assert config.algo.sde_window_seed == 0
+    assert config.algo.sde_window_seed is None

@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 11/29/2026.
+Last updated: 11/30/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -127,9 +127,9 @@ Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_ro
 
 Per-row rollout seeds derive from the launcher seed and the trainer's global row index, so request packing and worker chunking cannot remap them. The SDE window has one explicit source:
 
-- SD3.5 draws one window per training step from `sde_window_seed + (global_steps - 1)` on a CPU generator, and every rollout in the prompt group shares it.
+- SD3.5 draws one window per training step from `sde_window_seed + (global_steps - 1)` on a CPU generator, and every rollout in the prompt group shares it. The V1 sync recipe sets the seed explicitly; unset or `null` keeps the per-request draws.
 - This path never reads `LOCAL_RANK` or hashes prompt ids to place a window.
-- Setting `sde_window_seed=null` restores the per-request-seed window draw; replay then depends on the per-request seeds alone.
+- Leaving `sde_window_seed` unset or `null` keeps the per-request-seed window draw; replay then depends on the per-request seeds alone.
 
 Other diffusion pipelines still seed windows from placement (`BAGEL` reads `LOCAL_RANK`) or from prompt ids (Flux / Wan2.2 Dance), so they remain outside this boundary.
 
@@ -138,7 +138,7 @@ Other diffusion pipelines still seed windows from placement (`BAGEL` reads `LOCA
 | Setting | Value |
 |---|---|
 | `actor_rollout_ref.rollout.seed` | fixed integer, identical across runs |
-| `actor_rollout_ref.rollout.algo.sde_window_seed` | fixed integer (not null) |
+| `actor_rollout_ref.rollout.algo.sde_window_seed` | explicit fixed integer; unset or `null` keeps the per-request window draws |
 | `actor_rollout_ref.rollout.algo.sde_window_size` / `sde_window_range` | fixed |
 | `actor_rollout_ref.rollout.algo.noise_level` / `sde_type` | fixed |
 | scheduler and noise schedule | checkpoint defaults, no per-run overrides |
