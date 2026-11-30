@@ -16,8 +16,8 @@
 
 ``run_omni`` routes to one of two backends:
 
-* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): delegates to verl's
-  ``run_ppo`` with ``TaskRunnerV1`` and ``trainer.use_v1=True``.
+* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): launches verl's
+  ``TaskRunnerV1`` with ``trainer.use_v1=True`` via ``launch_ray_task_runner``.
 * **Direct preference** (``sample_source=offline``): uses ``RayTrainerTaskRunner``.
 """
 
@@ -32,6 +32,7 @@ from typing import Any
 import hydra
 import ray
 from omegaconf import OmegaConf, open_dict
+from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import batch_invariant_requested, export_batch_invariant_env, get_ppo_ray_runtime_env
 from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
@@ -281,28 +282,6 @@ def maybe_set_determinism_env(config: Any) -> None:
     export_full_determinism_env(config)
 
 
-def _normalize_v1_determinism_seed(config: Any) -> None:
-    """Normalize a null rollout seed to 42 before delegating to pinned ``verl.trainer.main_ppo.run_ppo``.
-
-    Pinned ``run_ppo`` exports ``PYTHONHASHSEED = str(config.actor_rollout_ref.rollout.seed)``
-    whenever actor or legacy reward-model determinism is enabled, which writes ``"None"``
-    and aborts child Python processes when ``seed`` is null.
-    """
-    actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
-    if actor_rollout is None:
-        return
-    actor_det = bool(actor_rollout.get("full_determinism", False))
-    rm_det = bool(
-        OmegaConf.select(config, "reward.reward_model.enable", default=False)
-        and OmegaConf.select(config, "reward.reward_model.rollout.full_determinism", default=False)
-    )
-    if not (actor_det or rm_det):
-        return
-    if actor_rollout.get("seed", None) is None:
-        with open_dict(actor_rollout):
-            actor_rollout.seed = 42
-
-
 def _resolve_ppo_runtime_env(config) -> dict[str, Any]:
     signature = inspect.signature(get_ppo_ray_runtime_env)
     if len(signature.parameters) == 0:
@@ -332,11 +311,12 @@ def launch_ray_task_runner(
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         if enable_transfer_queue_env and OmegaConf.select(config, "transfer_queue.enable", default=False):
-            runtime_env_vars = runtime_env_kwargs.get("env_vars", {})
-            runtime_env_vars["TRANSFER_QUEUE_ENABLE"] = "1"
-            runtime_env_kwargs["env_vars"] = runtime_env_vars
+            # Set on defaults rather than ray_init.runtime_env: the latter can be a
+            # struct DictConfig where inserting a new env_vars key raises ConfigKeyError.
+            default_runtime_env.setdefault("env_vars", {})["TRANSFER_QUEUE_ENABLE"] = "1"
 
-        runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
+        runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -377,14 +357,17 @@ def run_omni(config, task_runner_class=None) -> None:
     enable_rl_insight(config)
 
     if uses_v1_trainer(config):
-        from verl.trainer.main_ppo import TaskRunnerV1, run_ppo
+        from verl.trainer.main_ppo import TaskRunnerV1
 
         config.trainer.use_v1 = True
         if task_runner_class is None:
             task_runner_class = TaskRunnerV1
-        _normalize_v1_determinism_seed(config)
-        maybe_set_determinism_env(config)
-        run_ppo(config, task_runner_class=task_runner_class)
+        launch_ray_task_runner(
+            config,
+            task_runner_class,
+            enable_transfer_queue_env=True,
+            propagate_determinism=True,
+        )
         return
 
     if task_runner_class is None:

@@ -481,6 +481,32 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
     return ("default", *(adapter for adapter in adapters if adapter != "default"))
 
 
+def _effective_engine_reward_rollout(base_rollout: Any, model_rollout: Any) -> dict[str, Any]:
+    """Resolve effective determinism fields for a named engine reward model.
+
+    Mirrors ``_prepare_engine_config`` inheritance from ``reward.reward_model.rollout``:
+    per-model overrides win (including explicit ``full_determinism=False`` opt-out and
+    explicit ``seed=None`` / ``seed=0``), while omitted keys inherit from ``base_rollout``.
+    Reading through the attached nodes preserves Hydra interpolations without touching
+    unrelated missing keys such as ``name: ???``.
+    """
+    effective: dict[str, Any] = {}
+    for key in ("full_determinism", "seed"):
+        if (
+            model_rollout is not None
+            and key in model_rollout
+            and not (OmegaConf.is_config(model_rollout) and OmegaConf.is_missing(model_rollout, key))
+        ):
+            effective[key] = model_rollout.get(key)
+        elif (
+            base_rollout is not None
+            and key in base_rollout
+            and not (OmegaConf.is_config(base_rollout) and OmegaConf.is_missing(base_rollout, key))
+        ):
+            effective[key] = base_rollout.get(key)
+    return effective
+
+
 def iter_deterministic_rollouts(config: Any) -> Iterator[Any]:
     """Yield rollout configs with ``full_determinism=True`` across actor and reward models."""
     actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
@@ -488,16 +514,18 @@ def iter_deterministic_rollouts(config: Any) -> Iterator[Any]:
         yield actor_rollout
 
     rm_cfg = OmegaConf.select(config, "reward.reward_model", default=None)
+    base_rm_rollout = rm_cfg.get("rollout", None) if rm_cfg is not None else None
     if rm_cfg is not None and rm_cfg.get("enable", False):
-        rm_rollout = rm_cfg.get("rollout", None)
-        if rm_rollout is not None and rm_rollout.get("full_determinism", False):
-            yield rm_rollout
+        if base_rm_rollout is not None and base_rm_rollout.get("full_determinism", False):
+            yield base_rm_rollout
 
     models = OmegaConf.select(config, "reward.models", default=None) or {}
     for model_cfg in models.values():
-        model_rollout = model_cfg.get("rollout", None) if model_cfg is not None else None
-        if model_rollout is not None and model_rollout.get("full_determinism", False):
-            yield model_rollout
+        if model_cfg is None or model_cfg.get("backend") != "engine":
+            continue
+        effective_rollout = _effective_engine_reward_rollout(base_rm_rollout, model_cfg.get("rollout", None))
+        if effective_rollout.get("full_determinism", False):
+            yield effective_rollout
 
 
 def determinism_requested(config: Any) -> bool:
