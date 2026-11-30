@@ -98,6 +98,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.exclude_modules=".*visual.*" \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.actor.optim.lr=1e-4 \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${mini_bsz} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
@@ -158,7 +159,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.genrm_ocr" \
     '+reward.reward_functions.dit.name=compute_score_ocr' \
     '+reward.reward_functions.dit.weight=1.0' \
-    trainer.train_ar=True \
     trainer.logger=console \
     trainer.project_name=verl-test \
     trainer.experiment_name=dualgrpo-qwen-image-async-reward-e2e \

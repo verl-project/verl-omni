@@ -430,6 +430,8 @@ actor_rollout_ref:
     config_path: null
     text_encoder_subfolder: text_encoder
     transformer_subfolder: transformer
+    train_ar: false
+    freeze_diffusion: false
     attn_backend: _flash_3_varlen_hub
     use_regional_compile: false
     regional_compile_options:
@@ -759,7 +761,6 @@ trainer:
   ray_master_port_range: null
   device: cuda
   use_v1: true
-  train_ar: false
   v1:
     worker_side_trajectory: false
     watchdog:

@@ -215,6 +215,15 @@ class DiffusionModelConfig(BaseConfig):
     # Subfolder containing the diffusion transformer weights/config.
     transformer_subfolder: str = "transformer"
 
+    # Jointly train an AR text encoder with the DiT. Selects
+    # CompositePolicyGradientRayTrainer when true.
+    train_ar: bool = False
+
+    # Joint training or AR-only training only (requires train_ar): skip DiT old_log_prob /
+    # policy-gradient update, skip building the DiT training engine, and keep
+    # the composite stage on AR.
+    freeze_diffusion: bool = False
+
     # Trainable AR config
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 

@@ -16,7 +16,7 @@ The launch scripts target a single node. Colocated scripts (`run_qwen_image.sh`,
 
 ## How DualGRPO is wired
 
-Qwen-Image is trained as a composite policy: Qwen2.5-VL writes a reasoning trace and a revised prompt, then MMDiT renders that prompt into images. Set `trainer.train_ar=True` so both stages receive a policy-gradient update. The trainer then:
+Qwen-Image is trained as a composite policy: Qwen2.5-VL writes a reasoning trace and a revised prompt, then MMDiT renders that prompt into images. Set `actor_rollout_ref.model.train_ar=True` so both stages receive a policy-gradient update. The trainer then:
 
 1. Repeats each prompt `actor_rollout_ref.rollout.m` times and samples one reasoning trace per copy (`composite_single_turn_agent`).
 2. For each rewritten prompt, samples `actor_rollout_ref.rollout.n` images with a FlowGRPO SDE window (`sde_type=sde`).
@@ -138,7 +138,7 @@ Each script runs `python3 -m verl_omni.trainer.main_diffusion` with:
 - `actor_rollout_ref.rollout.pipeline.height=512` and `width=512`, `true_cfg_scale=1.0`
 - `actor_rollout_ref.rollout.algo.sde_type=sde`, `noise_level=1.2`, `sde_window_size=2`, `sde_window_range=[0,5]`
 - `reward.reward_manager.name=MultiVisualRewardManager` compute AR and DiT rewards
-- `trainer.train_ar=True` train the AR text encoder
+- `actor_rollout_ref.model.train_ar=True` train the AR text encoder
 
 Training samples per step are `train_batch_size × rollout.m × rollout.n` images and `train_batch_size × rollout.m` reasoning traces. All four scripts use `train_batch_size=8` (128 images, 32 traces).
 
@@ -190,7 +190,7 @@ trainer.experiment_name=qwen_image_dualgrpo
 
 Validation images are written when `trainer.test_freq` is reached. `trainer.log_val_generations=8`.
 
-See the [Metrics Documentation](../../docs/start/metrics.md) for diffusion training metrics. With `trainer.train_ar=True`, encoder metrics are logged alongside the DiT metrics.
+See the [Metrics Documentation](../../docs/start/metrics.md) for diffusion training metrics. With `actor_rollout_ref.model.train_ar=True`, encoder metrics are logged alongside the DiT metrics.
 
 ## End-to-end smoke test
 
