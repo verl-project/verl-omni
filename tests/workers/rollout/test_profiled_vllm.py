@@ -228,7 +228,10 @@ async def test_vllm_replica_sets_assigned_devices_before_server_creation():
     backend = pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
     node_id = backend.ray.NodeID.from_random().hex()
     worker = Mock()
-    worker.__ray_call__ = Mock(remote=AsyncMock(return_value=(node_id, ["2"])))
+    worker.__ray_call__ = Mock(remote=AsyncMock(side_effect=lambda callback: callback(None)))
+    context = Mock()
+    context.get_node_id.return_value = node_id
+    context.get_accelerator_ids.return_value = {backend.get_resource_name(): ["2"]}
     server = Mock()
     server.get_master_address.remote = AsyncMock(return_value=("127.0.0.1", 10000, 10001))
     server.launch_server.remote = AsyncMock()
@@ -258,6 +261,7 @@ async def test_vllm_replica_sets_assigned_devices_before_server_creation():
         lambda *args, **kwargs: profile_backend.ProfiledVLLMReplica._build_server_runtime_env(replica, *args, **kwargs)
     )
     with (
+        patch.object(backend.ray, "get_runtime_context", return_value=context),
         patch.object(profile_backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
         patch.object(profile_backend, "_build_rollout_ray_actor_nsight_launch_options", return_value={"o": "test_%p"}),
     ):
