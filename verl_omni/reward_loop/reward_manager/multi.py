@@ -29,6 +29,7 @@ from verl_omni.pipelines.rollout_media import PRIMARY_ARTIFACT, ArtifactContract
 from verl_omni.utils.reward_score.reward_utils import get_audio
 from verl_omni.utils.reward_score.scorers.registry import load_reward_object as load_extern_object
 from verl_omni.workers.config.reward import (
+    REWARD_TERM_METADATA_KEYS,
     get_reward_model_entries,
     resolve_reward_model_name,
     validate_reward_weight_sum,
@@ -61,6 +62,17 @@ def _filter_kwargs(all_kwargs: dict, sig: inspect.Signature) -> dict:
             return all_kwargs
     # Only pass declared parameters
     return {k: v for k, v in all_kwargs.items() if k in params}
+
+
+def _parse_required_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        raise TypeError(f"required must be a boolean, got {type(value).__name__}")
+    normalized = value.lower()
+    if normalized not in {"true", "false"}:
+        raise ValueError(f"Invalid required value: {value!r}")
+    return normalized == "true"
 
 
 def _extract_solution_audio(extra_info: dict, *, use_named_audio: bool) -> tuple[np.ndarray, int]:
@@ -119,16 +131,6 @@ class MultiRewardManager(RewardManagerBase, ABC):
         # Named deployments validate the complete recipe before dispatching worker-local subsets.
         if not reward_models_cfg:
             validate_reward_weight_sum(reward_functions_cfg)
-        _reserved_keys = {
-            "path",
-            "name",
-            "weight",
-            "required",
-            "model",
-            "independent",
-            "routing_weights",
-            "use_rollout_sampling_params",
-        }
         for key, entry in reward_functions_cfg.items():
             model_name = resolve_reward_model_name(key, entry, reward_models_cfg)
             use_rollout_sampling_params = entry.get("use_rollout_sampling_params", False)
@@ -149,16 +151,7 @@ class MultiRewardManager(RewardManagerBase, ABC):
             weight = float(entry.get("weight", 1.0))
             if not math.isfinite(weight):
                 raise ValueError(f"Reward function {key!r} weight must be finite, got {weight!r}.")
-            required_value = entry.get("required", False)
-            if isinstance(required_value, str):
-                normalized = required_value.lower()
-                if normalized not in {"true", "false"}:
-                    raise ValueError(f"Invalid required value: {required_value!r}")
-                required = normalized == "true"
-            elif isinstance(required_value, bool):
-                required = required_value
-            else:
-                raise TypeError(f"required must be a boolean, got {type(required_value).__name__}")
+            required = _parse_required_flag(entry.get("required", False))
             independent = entry.get("independent", False)
             if not isinstance(independent, bool):
                 raise TypeError(f"Reward function {key!r} independent must be a boolean")
@@ -166,7 +159,7 @@ class MultiRewardManager(RewardManagerBase, ABC):
                 raise ValueError("Component rewards require required=true and weight=1.0; use routing_weights instead.")
 
             # Collect non-manager fields to pass to compute_score.
-            extra_args = {k: v for k, v in entry.items() if k not in _reserved_keys}
+            extra_args = {k: v for k, v in entry.items() if k not in REWARD_TERM_METADATA_KEYS}
 
             fn = load_extern_object(path, name) if path is not None else None
             sig = inspect.signature(fn) if fn is not None else None
