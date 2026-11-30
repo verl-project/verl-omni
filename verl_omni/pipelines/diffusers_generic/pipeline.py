@@ -284,7 +284,8 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         return RolloutState(
             noise_level=float(_extra(extra, "noise_level", layout.noise_level)),
             sde_type=_extra(extra, "sde_type", layout.sde_type),
-            logprobs=bool(_extra(extra, "logprobs", True)),
+            # DanceGRPO's transition selection needs them; the native adapter always computes them too.
+            logprobs=layout.trajectory == "pairs" or bool(_extra(extra, "logprobs", True)),
             generator=generators,
             sample_windows=functools.partial(self._sample_windows, extra, generators),
             x0_at_last_step=layout.x0_preview,
@@ -303,9 +304,14 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
             window_range = (0, num_timesteps)
         if len(window_range) != 2:
             raise ValueError(f"sde_window_range must contain exactly [start, end], got {window_range!r}")
+        start, end = int(window_range[0]), min(int(window_range[1]), num_timesteps)
+        if end - start < int(size):
+            raise ValueError(
+                f"sde_window_range {list(window_range)} has no {size}-step window within {num_timesteps} steps"
+            )
         return sample_per_sample_sde_windows(
             sde_window_size=int(size),
-            sde_window_range=(int(window_range[0]), int(window_range[1])),
+            sde_window_range=(start, end),
             num_timesteps=num_timesteps,
             batch_size=batch_size,
             generator=generators,

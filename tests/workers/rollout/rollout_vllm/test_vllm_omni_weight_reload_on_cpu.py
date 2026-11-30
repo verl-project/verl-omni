@@ -13,6 +13,7 @@
 # limitations under the License.
 """Exercise full-weight and LoRA reload with changed layouts and reused IPC storage."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -221,7 +222,7 @@ def test_full_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypa
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
     monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
-    delivered, loaded = [], []
+    delivered, loaded, buckets, alive_at_ack = [], [], [], []
 
     class Receiver:
         def __init__(self, **kwargs):
@@ -232,7 +233,12 @@ def test_full_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypa
             # that raises leaves the sender waiting on the remaining buckets.
             for index in range(3):
                 delivered.append(index)
-                on_bucket_received([(f"w{index}", torch.zeros(1))], index == 2)
+                bucket = torch.zeros(1)
+                buckets.append(weakref.ref(bucket))
+                on_bucket_received([(f"w{index}", bucket)], index == 2)
+                del bucket
+            # The final ack comes after the IPC buffer is released; no bucket may outlive it.
+            alive_at_ack.extend(ref() is not None for ref in buckets)
 
     class Model(torch.nn.Module):
         def load_weights(self, weights):
@@ -251,7 +257,9 @@ def test_full_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypa
         model_runner=SimpleNamespace(pipeline=model),
     )
 
-    with pytest.raises(KeyError, match="w1"):
+    with pytest.raises(KeyError, match="w1") as excinfo:
         vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker)
     assert delivered == [0, 1, 2]
     assert loaded == ["w0", "w1"]
+    assert alive_at_ack == [False, False, False]
+    assert "in load_weights" in "".join(excinfo.value.__notes__)

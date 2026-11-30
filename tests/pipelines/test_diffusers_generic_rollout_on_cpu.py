@@ -556,6 +556,25 @@ def test_text_warmup_request_and_plain_scheduler_outside_a_rollout(pipes):
     assert pipe.scheduler.rollout is None
 
 
+def test_sde_windows_stay_within_the_steps(pipes):
+    pipe = pipes["sd3"]
+    generators = [torch.Generator().manual_seed(seed) for seed in range(16)]
+    # SD3's default range is [0, 5); with 4 steps every window must still hold 2 steps.
+    windows = pipe._sample_windows({"sde_window_size": 2}, generators, 4, 16)
+    assert all(end - start == 2 and end <= 4 for start, end in windows)
+    assert {start for start, _ in windows} == {0, 1, 2}
+    with pytest.raises(ValueError, match="no 3-step window within 4 steps"):
+        pipe._sample_windows({"sde_window_size": 3, "sde_window_range": [2, 9]}, generators, 4, 16)
+
+
+def test_dance_grpo_keeps_log_probs_when_the_request_turns_them_off(pipes):
+    pipe = pipes["flux"]
+    request = _request("flux", pipe, 0, PROMPTS[0], SEEDS[0], cfg=3.5)
+    request.sampling_params.extra_args["logprobs"] = False
+    (out,) = _run(pipe, [request])
+    assert out.trajectory_log_probs.shape == out.trajectory_timesteps.shape
+
+
 def test_token_ids_without_encoder_ids_are_refused(pipes):
     pipe = pipes["flux"]
     request = OmniDiffusionRequest(

@@ -14,6 +14,7 @@
 import logging
 import os
 import time
+import traceback
 
 import torch
 from verl.utils.device import get_visible_devices_keyword
@@ -86,10 +87,20 @@ def _bucket_load_error(load_bucket, weights: list) -> Exception | None:
 
     A receive callback that raises leaves the sender waiting for the rest of the stream,
     so the caller keeps draining and raises the error once ``receive_weights`` returns.
+    The error keeps its traceback as a note only: the frames hold ``weights``, views into
+    the receiver's IPC buffer, which must be released before the final bucket is acked.
     """
     try:
         load_bucket(weights)
     except Exception as err:
+        err.add_note("".join(traceback.format_exception(err)).rstrip())
+        pending, seen = [err], set()
+        while pending:
+            exc = pending.pop()
+            if exc is not None and id(exc) not in seen:
+                seen.add(id(exc))
+                exc.__traceback__ = None
+                pending += [exc.__cause__, exc.__context__]
         return err
     return None
 
