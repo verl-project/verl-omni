@@ -50,7 +50,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     data.max_prompt_length=1024 \
     actor_rollout_ref.model.model_type=diffusion_composite_model \
     actor_rollout_ref.model.path=$model_name \
-    actor_rollout_ref.model.tokenizer_path=$model_name/tokenizer \
     actor_rollout_ref.model.algorithm=dual_grpo \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
