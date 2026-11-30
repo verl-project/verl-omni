@@ -605,7 +605,7 @@ def test_rollout_adapter_registers_thinker_only_text_pipeline():
         "async_scheduling": False,
     }
     assert MiniCPMORolloutAdapter.get_engine_hf_overrides("thinker_only") == {}
-    with pytest.raises(ValueError, match="thinker_only only"):
+    with pytest.raises(ValueError, match="thinker_only / thinker_talker only"):
         MiniCPMORolloutAdapter.build_stage_configs("full")
 
 
