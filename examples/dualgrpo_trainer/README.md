@@ -105,6 +105,16 @@ AR and DiT must use the same mode: both full weight, or both LoRA. Do not attach
 
 Extra Hydra overrides can be appended on the command line. Example: `bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh trainer.total_training_steps=100`.
 
+### AR-only training baseline
+
+To isolate how much DualGRPO gains from jointly updating the DiT, run an AR-only baseline that trains only the text-encoder rewriter. Rollout still samples `m` reasoning traces and `n` images per trace so the AR reward can be averaged from image scores, but the DiT stays frozen: no DiT old-log-prob recompute, no DiT policy-gradient update, and the composite training engine does not build a DiT actor.
+
+```bash
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_lora_grpo.sh
+```
+
+The example script matches the colocated LoRA DualGRPO recipe and sets `actor_rollout_ref.model.train_ar=True` with `actor_rollout_ref.model.freeze_diffusion=True`. Compare its AR and image reward curves against `run_qwen_image_lora.sh` under the same data and reward setup.
+
 ### Environment variables
 
 | Variable | Colocated scripts | Async scripts | Description |
