@@ -29,6 +29,7 @@ from vllm_omni.config.stage_config import StageExecutionType
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.workers.config import DiffusionRolloutConfig
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
 
 
 def _run_write_deploy_config(
@@ -183,7 +184,7 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
         assert (adapter.replica_rank, adapter.rollout_rank, adapter.node_rank) == (replica_rank, local, local // 4)
         assert adapter._has_server == (local == 0)
         assert adapter.config.tensor_model_parallel_size == tp
-        assert adapter.zmq_handle == f"ipc:///tmp/rl-colocate-zmq-test-replica-{replica_rank}-rank-{local % 4}.sock"
+        assert adapter.zmq_handle == colocate_zmq_handle("test", replica_rank, local % 4)
 
 
 async def test_sp_one_manager_delegates(monkeypatch):
@@ -378,7 +379,11 @@ def test_ar_adapter_keeps_parent_state(monkeypatch):
     config = RolloutConfig(name="vllm_omni", tensor_model_parallel_size=2)
     parent = upstream.ServerAdapter(config, None, None)
     local = vLLMOmniServerAdapter(config, None, None)
-    assert vars(local) == vars(parent)
+    from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
+
+    assert set(vars(local)) == set(vars(parent))
+    assert {key for key in vars(parent) if getattr(parent, key) != getattr(local, key)} == {"zmq_handle"}
+    assert local.zmq_handle == colocate_zmq_handle("test", parent.replica_rank, parent.rollout_rank % 4)
 
 
 @pytest.mark.parametrize("module_name", ["ray_diffusion_trainer", "v1.trainer_base", "v1.trainer_separate_async"])
@@ -442,3 +447,29 @@ def test_deploy_config_marks_only_opted_in_stages_with_expert_parallel(monkeypat
 def test_deploy_config_omits_expert_parallel_by_default(monkeypatch):
     deploy = _run_ar_write_deploy_config(monkeypatch, expert_parallel_stage_ids=frozenset())
     assert all("enable_expert_parallel" not in stage for stage in deploy["stages"])
+
+
+def test_duplex_session_capacity_follows_agent_workers():
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import (
+        apply_duplex_session_capacity,
+        duplex_session_capacity,
+    )
+
+    config = SimpleNamespace(agent=SimpleNamespace(num_workers=16))
+    assert duplex_session_capacity(config) == 32
+    assert duplex_session_capacity(SimpleNamespace(agent=SimpleNamespace(num_workers=0))) is None
+    assert duplex_session_capacity(SimpleNamespace(agent=SimpleNamespace(num_workers=True))) is None
+    deploy = {
+        "session_mode": "duplex",
+        "duplex_session": {
+            "max_sessions": 1,
+            "max_pending_output_events_per_session": 8192,
+            "max_pending_output_bytes_per_session": 32 * 1024 * 1024,
+        },
+    }
+    apply_duplex_session_capacity(deploy, config)
+    assert deploy["duplex_session"]["max_sessions"] == 32
+    assert deploy["duplex_session"]["max_pending_output_events_per_session"] == 8192
+    turn = {"session_mode": "turn", "duplex_session": {"max_sessions": 1}}
+    apply_duplex_session_capacity(turn, config)
+    assert turn["duplex_session"]["max_sessions"] == 1
