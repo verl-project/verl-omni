@@ -138,6 +138,8 @@ class RolloutWeightSyncClient:
             )
 
         async def _call_remote() -> Any:
+            if not allow_when_cancelled:
+                self._check_cancelled(method_name)
             return await remote_fn(*args, **kwargs)
 
         return asyncio.run_coroutine_threadsafe(_call_remote(), loop).result()
@@ -213,6 +215,66 @@ class MergedLoRASyncSession:
         self._source: Any = None
         self._engine: Any = None
 
+    def _coordinate_init(self, local_error: BaseException | None) -> None:
+        """Exchange initialization status across the transfer group before entering collectives."""
+        if not torch.distributed.is_initialized():
+            if local_error is not None:
+                raise local_error
+            return
+        world_size = torch.distributed.get_world_size(group=self._process_group)
+        if world_size <= 1:
+            if local_error is not None:
+                raise local_error
+            return
+        local_msg = f"{type(local_error).__name__}: {local_error}" if local_error is not None else None
+        outcomes: list[str | None] = [None] * world_size
+        torch.distributed.all_gather_object(outcomes, local_msg, group=self._process_group)
+        if local_error is not None:
+            raise local_error
+        for peer_rank, peer_msg in enumerate(outcomes):
+            if peer_msg is not None:
+                raise RuntimeError(f"Merged LoRA weight-transfer initialization failed on rank {peer_rank}: {peer_msg}")
+
+    def _init_trainer_engine(
+        self,
+        lora_weights: Mapping[str, torch.Tensor],
+        normalized_cfg: dict[str, Any],
+    ) -> None:
+        """Initialize the upstream trainer engine and coordinate failures across ranks."""
+        source: Any = None
+        engine: Any = None
+        init_error: BaseException | None = None
+        try:
+            source_cls, init_info_cls, trainer_engine_cls = _load_vllm_omni_trainer_api()
+            source = source_cls(lora_weights, normalized_cfg, lora_int_id=self._lora_int_id)
+            device = self._device
+            if device is None and self._gpu_uuid is None:
+                device = get_torch_device().current_device()
+            # IPCTrainerInitInfo derives is_sender from ``rank == 0``; map each
+            # rollout replica's leader (rollout_rank == 0) to rank=0 so multi-
+            # replica colocated setups publish to every replica server handle.
+            init_rank = 0 if self.is_sender else max(1, self.rank)
+            init_info = init_info_cls(
+                rank=init_rank,
+                packed=False,
+                process_group=self._process_group,
+                encode_handles=self._encode_handles,
+                lora_int_id=self._lora_int_id,
+                device=device,
+                gpu_uuid=self._gpu_uuid,
+                reduce_tensor_fn=self._reduce_tensor_fn,
+                stage_tensor_fn=self._stage_tensor_fn,
+                ipc_collect_fn=self._ipc_collect_fn,
+                synchronize_fn=self._synchronize_fn,
+                release_ipc_counter_fn=self._release_ipc_counter_fn,
+            )
+            engine = trainer_engine_cls.trainer_init(init_info, client=self._client, source=source)
+        except Exception as exc:
+            init_error = exc
+        self._coordinate_init(init_error)
+        self._source = source
+        self._engine = engine
+
     def sync(
         self,
         lora_weights: Mapping[str, torch.Tensor],
@@ -230,32 +292,7 @@ class MergedLoRASyncSession:
         self._client.set_cancel_event(cancel_event)
         try:
             if self._engine is None:
-                source_cls, init_info_cls, trainer_engine_cls = _load_vllm_omni_trainer_api()
-                source = source_cls(lora_weights, normalized_cfg, lora_int_id=self._lora_int_id)
-                device = self._device
-                if device is None and self._gpu_uuid is None:
-                    device = get_torch_device().current_device()
-                # IPCTrainerInitInfo derives is_sender from ``rank == 0``; map each
-                # rollout replica's leader (rollout_rank == 0) to rank=0 so multi-
-                # replica colocated setups publish to every replica server handle.
-                init_rank = 0 if self.is_sender else max(1, self.rank)
-                init_info = init_info_cls(
-                    rank=init_rank,
-                    packed=False,
-                    process_group=self._process_group,
-                    encode_handles=self._encode_handles,
-                    lora_int_id=self._lora_int_id,
-                    device=device,
-                    gpu_uuid=self._gpu_uuid,
-                    reduce_tensor_fn=self._reduce_tensor_fn,
-                    stage_tensor_fn=self._stage_tensor_fn,
-                    ipc_collect_fn=self._ipc_collect_fn,
-                    synchronize_fn=self._synchronize_fn,
-                    release_ipc_counter_fn=self._release_ipc_counter_fn,
-                )
-                engine = trainer_engine_cls.trainer_init(init_info, client=self._client, source=source)
-                self._source = source
-                self._engine = engine
+                self._init_trainer_engine(lora_weights, normalized_cfg)
             else:
                 self._source.update(lora_weights, peft_config=normalized_cfg, lora_int_id=self._lora_int_id)
 

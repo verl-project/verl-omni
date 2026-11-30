@@ -455,9 +455,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             replies.extend(results)
         return replies
 
-    # -----------------------------------------------------------------------
     # Weight-transfer session control (AsyncOmni four-phase + abort surface)
-    # -----------------------------------------------------------------------
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         """Initialize the weight-transfer engine on enabled rollout stages."""

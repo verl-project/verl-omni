@@ -144,9 +144,7 @@ def _make_fake_reduce_args(tensor: torch.Tensor, handle_tag: bytes) -> tuple:
     )
 
 
-# ---------------------------------------------------------------------------
 # Strategy, deploy-config, and runtime-mode wiring
-# ---------------------------------------------------------------------------
 
 
 def test_engine_merge_selects_itself_on_engine_args():
@@ -178,6 +176,58 @@ def test_engine_merge_rejects_conflicting_backend_and_lora_application_overrides
             {"weight_transfer_config": {"backend": "nccl"}},
             diffusion=True,
         )
+
+
+def test_engine_merge_validates_stage_scoped_overrides(monkeypatch):
+    """Stage-scoped ``weight_transfer_config`` and diffusion ``lora_application`` overrides are validated."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+
+    bad_policy_server = _strategy_server("engine")
+    bad_policy_server.config.engine_kwargs = {
+        "vllm_omni": {"stage_overrides": {"0": {"weight_transfer_config": {"backend": "ipc"}}}}
+    }
+    with pytest.raises(ValueError, match="Conflicting weight_transfer_config"):
+        ARStrategy(bad_policy_server)._write_deploy_config({}, "qwen3_omni_moe", Qwen3OmniRolloutAdapter, "full")
+
+    non_policy_server = _strategy_server("engine")
+    non_policy_server.config.engine_kwargs = {
+        "vllm_omni": {"stage_overrides": {"1": {"weight_transfer_config": {"backend": "omni_lora_ipc"}}}}
+    }
+    with pytest.raises(ValueError, match=r"policy stage\(s\) \[0\]"):
+        ARStrategy(non_policy_server)._write_deploy_config({}, "qwen3_omni_moe", Qwen3OmniRolloutAdapter, "full")
+
+    matching_policy_server = _strategy_server("engine")
+    matching_policy_server.config.engine_kwargs = {
+        "vllm_omni": {"stage_overrides": {"0": {"weight_transfer_config": {"backend": "omni_lora_ipc"}}}}
+    }
+    matching_strategy = ARStrategy(matching_policy_server)
+    matching_kwargs: dict = {}
+    matching_strategy._write_deploy_config(matching_kwargs, "qwen3_omni_moe", Qwen3OmniRolloutAdapter, "full")
+    try:
+        matching_strategy.prepare_engine_args({}, Namespace())
+    finally:
+        matching_policy_server._temp_deploy_ctx.cleanup()
+
+    bad_diff_server = _strategy_server("engine")
+    bad_diff_server.config.engine_kwargs = {"vllm_omni": {"stage_overrides": {"0": {"lora_application": "runtime"}}}}
+    with pytest.raises(ValueError, match="Conflicting lora_application"):
+        DiffusionStrategy(bad_diff_server)._apply_engine_merge_engine_args({}, diffusion=True)
+
+    good_diff_server = _strategy_server("engine")
+    good_diff_server.config.engine_kwargs = {
+        "vllm_omni": {
+            "stage_overrides": {
+                "0": {
+                    "weight_transfer_config": {"backend": "omni_lora_ipc"},
+                    "lora_application": "merged",
+                }
+            }
+        }
+    }
+    diff_engine_args: dict = {}
+    DiffusionStrategy(good_diff_server)._apply_engine_merge_engine_args(diff_engine_args, diffusion=True)
+    assert diff_engine_args["weight_transfer_config"] == {"backend": "omni_lora_ipc"}
+    assert diff_engine_args["lora_application"] == "merged"
 
 
 @pytest.mark.parametrize("merge", [False, True])
@@ -280,6 +330,9 @@ def test_engine_merge_disables_runtime_adapter_request_plumbing():
     """Engine-side merge suppresses ``lora_engine_extras``, ``lora_as_adapter``, and ``list_loras``."""
     model_config = SimpleNamespace(lora={"merge": "engine"}, lora_rank=32)
     assert lora_engine_extras(model_config) == {}
+    assert lora_engine_extras(SimpleNamespace(lora={"rank": "32", "merge": "engine"}, lora_rank="32")) == {}
+    assert lora_engine_extras(SimpleNamespace(lora={"rank": "32", "merge": False}, lora_rank=32))["enable_lora"] is True
+    assert lora_engine_extras(SimpleNamespace(lora={"merge": False}, lora_rank="32"))["enable_lora"] is True
 
     server = object.__new__(server_module.vLLMOmniHttpServer)
     server.model_config = model_config
@@ -291,9 +344,7 @@ def test_engine_merge_disables_runtime_adapter_request_plumbing():
     assert asyncio.run(server._resolve_lora_request()) is None
 
 
-# ---------------------------------------------------------------------------
 # Lazy VLLMOmniHijack retirement (C3)
-# ---------------------------------------------------------------------------
 
 
 def test_worker_extension_new_skips_eager_lora_hijack(monkeypatch):
@@ -348,9 +399,7 @@ def test_runtime_adapter_sync_lazily_installs_lora_hijack(monkeypatch):
     worker.add_lora.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
 # vLLMOmniHttpServer four-phase + abort delegation
-# ---------------------------------------------------------------------------
 
 
 def test_http_server_delegates_four_phase_and_abort():
@@ -414,9 +463,7 @@ def test_http_server_abort_fails_closed_on_worker_error_replies(bad_reply):
         asyncio.run(server.abort_weight_update(update_id="uid-err"))
 
 
-# ---------------------------------------------------------------------------
 # PEFT config normalization, pre-#10998 guard, and loop-thread guard
-# ---------------------------------------------------------------------------
 
 
 def test_normalize_peft_config_handles_sets_tuples_and_enums():
@@ -479,9 +526,7 @@ def test_rollout_weight_sync_client_refuses_blocking_event_loop_thread():
     asyncio.run(_run())
 
 
-# ---------------------------------------------------------------------------
 # Fused vllm-omni#10998 trainer-to-worker end-to-end tests
-# ---------------------------------------------------------------------------
 
 
 class _FakeMergedLoRAManager:
@@ -820,9 +865,7 @@ def test_update_id_protects_active_session_from_stale_abort_and_chunk():
     assert len(harness.lora_manager.committed_rounds) == 1
 
 
-# ---------------------------------------------------------------------------
 # Multi-rank Gloo fused trainer test (world_size=2)
-# ---------------------------------------------------------------------------
 
 
 def _gloo_worker_entry(rank: int, world_size: int, store_path: str, fail_sender: bool, result_queue) -> None:
@@ -918,6 +961,149 @@ def test_multirank_gloo_merged_lora_sync_merges_handles_and_propagates_errors(tm
         assert len(results[0][2]) == 1 and results[0][2][0] is not None
 
 
+def _gloo_mock_init_fail_entry(rank: int, world_size: int, store_path: str, result_queue) -> None:
+    """Spawned 2-rank Gloo test verifying ``_coordinate_init`` without requiring phase-2 vllm-omni."""
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        send_called = False
+
+        class _FakeSource:
+            def __init__(self, weights, peft_config, *, lora_int_id=1):
+                self.weights = weights
+                self.peft_config = peft_config
+                self.lora_int_id = lora_int_id
+
+        class _FakeInitInfo:
+            def __init__(self, **kwargs):
+                self.is_sender = kwargs["rank"] == 0
+
+        class _FakeTrainerEngine:
+            def send_weights(self) -> None:
+                nonlocal send_called
+                send_called = True
+
+            @classmethod
+            def trainer_init(cls, init_info, *, client, source):
+                if init_info.is_sender:
+                    client.init_weight_transfer_engine({"packed": False})
+                return cls()
+
+        def _failing_init(_init_info):
+            raise RuntimeError("sender init RPC failure")
+
+        handle = (
+            SimpleNamespace(init_weight_transfer_engine=SimpleNamespace(remote=_failing_init)) if rank == 0 else None
+        )
+        session = MergedLoRASyncSession(
+            server_handle=handle,
+            is_sender=(rank == 0),
+            rank=rank,
+            gpu_uuid=f"gpu-{rank}",
+            call_fn=lambda fn, *args, **kwargs: fn(*args, **kwargs),
+        )
+        error_msg = None
+        with patch(
+            "verl_omni.workers.rollout.vllm_rollout.merged_lora_sync._load_vllm_omni_trainer_api",
+            return_value=(_FakeSource, _FakeInitInfo, _FakeTrainerEngine),
+        ):
+            try:
+                session.sync({"a.lora_A.weight": torch.zeros(2, 2)}, {"r": 4})
+            except Exception as exc:
+                error_msg = f"{type(exc).__name__}: {exc}"
+        result_queue.put((rank, error_msg, session._engine is None, send_called))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multirank_gloo_coordinate_init_prevents_stranding_peer(tmp_path):
+    """Rank-0 ``trainer_init`` failures are exchanged across Gloo ranks before any rank calls ``send_weights``."""
+    store_path = str(tmp_path / "gloo_mock_init_fail")
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    mp.spawn(
+        _gloo_mock_init_fail_entry,
+        args=(2, store_path, result_queue),
+        nprocs=2,
+        join=True,
+    )
+    results = {
+        rank: (err, engine_is_none, send_called)
+        for rank, err, engine_is_none, send_called in (result_queue.get(), result_queue.get())
+    }
+    assert results[0][0] is not None and "sender init RPC failure" in results[0][0]
+    assert results[1][0] is not None and "rank 0" in results[1][0] and "sender init RPC failure" in results[1][0]
+    assert results[0][1] is True and results[0][2] is False
+    assert results[1][1] is True and results[1][2] is False
+
+
+def _gloo_init_fail_entry(rank: int, world_size: int, store_path: str, result_queue) -> None:
+    """Spawned 2-rank Gloo topology where rank 0 fails during ``init_weight_transfer_engine``."""
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world_size)
+    try:
+
+        def _fake_remote(name: str):
+            def _fn(*args, **kwargs):
+                if name == "init_weight_transfer_engine":
+                    raise RuntimeError("sender init RPC failure")
+                return None
+
+            return SimpleNamespace(remote=_fn)
+
+        handle = (
+            SimpleNamespace(
+                init_weight_transfer_engine=_fake_remote("init_weight_transfer_engine"),
+                start_weight_update=_fake_remote("start_weight_update"),
+                update_weights=_fake_remote("update_weights"),
+                finish_weight_update=_fake_remote("finish_weight_update"),
+                abort_weight_update=_fake_remote("abort_weight_update"),
+            )
+            if rank == 0
+            else None
+        )
+        session = MergedLoRASyncSession(
+            server_handle=handle,
+            is_sender=(rank == 0),
+            rank=rank,
+            gpu_uuid=f"gpu-{rank}",
+            call_fn=lambda fn, *args, **kwargs: fn(*args, **kwargs),
+            reduce_tensor_fn=lambda tensor: (None, _make_fake_reduce_args(tensor, f"r{rank}".encode().ljust(16, b"0"))),
+            stage_tensor_fn=lambda t: t.detach().contiguous(),
+            ipc_collect_fn=lambda: None,
+            synchronize_fn=lambda: None,
+        )
+        weights = {"base_model.model.a.lora_A.weight": torch.zeros(4, 2)}
+        peft_cfg = {"r": 4, "lora_alpha": 8, "target_modules": ["a"]}
+        error_msg = None
+        try:
+            session.sync(weights, peft_cfg)
+        except Exception as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+        result_queue.put((rank, error_msg, session._engine is None))
+    finally:
+        dist.destroy_process_group()
+
+
+@_require_vllm_omni_phase2
+def test_multirank_gloo_init_failure_propagates_without_stranding_peer(tmp_path):
+    """When sender ``trainer_init`` fails on rank 0, rank 1 exits cleanly before entering collectives."""
+    store_path = str(tmp_path / "gloo_init_fail")
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    mp.spawn(
+        _gloo_init_fail_entry,
+        args=(2, store_path, result_queue),
+        nprocs=2,
+        join=True,
+    )
+    results = {rank: (err, engine_is_none) for rank, err, engine_is_none in (result_queue.get(), result_queue.get())}
+    assert results[0][0] is not None and "sender init RPC failure" in results[0][0]
+    assert results[1][0] is not None and "rank 0" in results[1][0] and "sender init RPC failure" in results[1][0]
+    assert results[0][1] is True
+    assert results[1][1] is True
+
+
 def _gloo_two_replica_entry(rank: int, world_size: int, store_path: str, fail_rank2: bool, result_queue) -> None:
     """Spawned 4-rank Gloo topology with 2 replicas (leaders at global ranks 0 and 2)."""
     store = dist.FileStore(store_path, world_size)
@@ -925,14 +1111,18 @@ def _gloo_two_replica_entry(rank: int, world_size: int, store_path: str, fail_ra
     try:
         is_sender = rank in (0, 2)
         sent_payloads: list[dict] = []
+        finished_count = 0
         aborted_ids: list[str | None] = []
 
         def _fake_remote(name: str):
             def _fn(*args, **kwargs):
+                nonlocal finished_count
                 if name == "update_weights":
                     sent_payloads.append(args[0])
                     if fail_rank2 and rank == 2:
                         raise RuntimeError("replica-1 leader failure")
+                elif name == "finish_weight_update":
+                    finished_count += 1
                 elif name == "abort_weight_update":
                     aborted_ids.append(kwargs.get("update_id"))
                     return True
@@ -969,7 +1159,7 @@ def _gloo_two_replica_entry(rank: int, world_size: int, store_path: str, fail_ra
             session.sync(weights, peft_cfg)
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
-        result_queue.put((rank, error_msg, sent_payloads, aborted_ids))
+        result_queue.put((rank, error_msg, sent_payloads, aborted_ids, finished_count))
     finally:
         dist.destroy_process_group()
 
@@ -977,7 +1167,14 @@ def _gloo_two_replica_entry(rank: int, world_size: int, store_path: str, fail_ra
 @_require_vllm_omni_phase2
 @pytest.mark.parametrize("fail_rank2", [False, True])
 def test_multirank_gloo_two_replicas_four_ranks_sync_and_second_sender_failure(tmp_path, fail_rank2):
-    """4 ranks / 2 replicas (leaders at ranks 0 and 2) both publish merged handles and propagate rank-2 failure."""
+    """4 ranks / 2 replicas publish merged handles per replica and propagate rank-2 failure.
+
+    Each replica leader commits independently (``omni_lora_ipc`` does not
+    provide cross-replica two-phase commit rollback): when rank 2 fails before
+    commit, replica 1 aborts without calling ``finish_weight_update``, leader 0
+    may already have committed replica 0, and every rank receives the error via
+    the post-RPC outcome exchange.
+    """
     store_path = str(tmp_path / f"gloo_2rep_{int(fail_rank2)}")
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()
@@ -987,20 +1184,30 @@ def test_multirank_gloo_two_replicas_four_ranks_sync_and_second_sender_failure(t
         nprocs=4,
         join=True,
     )
-    results = {rank: (err, payloads, aborts) for rank, err, payloads, aborts in (result_queue.get() for _ in range(4))}
+    results = {
+        rank: (err, payloads, aborts, finished)
+        for rank, err, payloads, aborts, finished in (result_queue.get() for _ in range(4))
+    }
 
     if not fail_rank2:
         for r in range(4):
             assert results[r][0] is None
         for leader in (0, 2):
             assert len(results[leader][1]) == 1
+            assert results[leader][2] == []
+            assert results[leader][3] == 1
             handle_map = results[leader][1][0]["ipc_handles"][0]
             assert set(handle_map.keys()) == {"gpu-0", "gpu-1", "gpu-2", "gpu-3"}
         for follower in (1, 3):
             assert results[follower][1] == []
+            assert results[follower][3] == 0
     else:
         assert results[2][0] is not None and "replica-1 leader failure" in results[2][0]
         assert len(results[2][2]) == 1 and results[2][2][0] is not None
+        assert results[2][3] == 0
+        # Replica 0's leader committed independently before the post-RPC outcome exchange.
+        assert results[0][3] == 1
+        assert results[0][2] == []
         for peer in (0, 1, 3):
             assert results[peer][0] is not None and "rank 2" in results[peer][0]
 
@@ -1039,14 +1246,24 @@ def test_sync_merged_lora_cancellation_aborts_and_drains_worker_thread():
         task = asyncio.create_task(
             ew.ActorRolloutRefWorker._sync_merged_lora_weights(worker, weights, peft_cfg, lambda op: op({}))
         )
-        await update_started.wait()
+        started_waiter = asyncio.create_task(update_started.wait())
+        done, pending = await asyncio.wait({task, started_waiter}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED)
+        for fut in pending:
+            if fut is started_waiter:
+                fut.cancel()
+        if not done:
+            task.cancel()
+            pytest.fail("Timed out waiting for _sync_merged_lora_weights to reach update_weights.")
+        if task in done:
+            await task
+            pytest.fail("_sync_merged_lora_weights exited before reaching update_weights.")
         task.cancel()
         await asyncio.sleep(0.02)
         # Task must stay pending until the worker thread finishes abort cleanup.
         assert not task.done()
         allow_update_return.set()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=5.0)
 
     asyncio.run(_run())
 
@@ -1057,9 +1274,68 @@ def test_sync_merged_lora_cancellation_aborts_and_drains_worker_thread():
     assert harness.lora_manager.committed_rounds == []
 
 
-# ---------------------------------------------------------------------------
+def test_rollout_weight_sync_client_rechecks_cancel_on_actor_loop():
+    """Cancellation set after worker-thread scheduling still blocks non-abort RPCs on the actor loop."""
+    import threading
+
+    calls: list[str] = []
+
+    async def _finish() -> None:
+        calls.append("finish")
+
+    async def _abort(*, update_id: str | None = None) -> bool:
+        calls.append(f"abort:{update_id}")
+        return True
+
+    handle = SimpleNamespace(
+        finish_weight_update=SimpleNamespace(remote=_finish),
+        abort_weight_update=SimpleNamespace(remote=_abort),
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        client = RolloutWeightSyncClient(handle, loop=loop, cancel_event=cancel_event)
+
+        # Keep the actor loop blocked until the worker thread has passed its
+        # thread-side cancel check and queued _call_remote on the loop, then
+        # set cancel_event before yielding control back to the loop.
+        scheduled = threading.Event()
+        orig_schedule = asyncio.run_coroutine_threadsafe
+        worker_errors: list[BaseException] = []
+
+        def _intercept_schedule(coro, target_loop):
+            fut = orig_schedule(coro, target_loop)
+            scheduled.set()
+            return fut
+
+        def _run_finish() -> None:
+            try:
+                client.finish_weight_update()
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        with patch(
+            "verl_omni.workers.rollout.vllm_rollout.merged_lora_sync.asyncio.run_coroutine_threadsafe",
+            _intercept_schedule,
+        ):
+            worker_thread = threading.Thread(target=_run_finish, daemon=True)
+            worker_thread.start()
+            assert scheduled.wait(5.0), "Timed out waiting for worker thread to schedule _call_remote."
+            cancel_event.set()
+            await asyncio.to_thread(worker_thread.join, 5.0)
+            assert not worker_thread.is_alive()
+
+        assert len(worker_errors) == 1
+        assert isinstance(worker_errors[0], RuntimeError)
+        assert "cancelled before finish_weight_update" in str(worker_errors[0])
+        assert await asyncio.wait_for(asyncio.to_thread(client.abort_weight_update, "u-1"), timeout=5.0) is True
+
+    asyncio.run(_run())
+    assert calls == ["abort:u-1"]
+
+
 # ActorRolloutRefWorker.update_weights integration + merge=False/True regressions
-# ---------------------------------------------------------------------------
 
 
 def _make_actor_worker(*, merge: bool = False, engine_merge: bool = False, rollout_rank: int = 0):
@@ -1178,9 +1454,7 @@ def test_actor_update_weights_regressions_for_merge_false_and_merge_true():
     w_true.rollout.update_weights.assert_awaited_once()
 
 
-# ---------------------------------------------------------------------------
 # Engine capability error surfacing (vllm_omni.lora.capability)
-# ---------------------------------------------------------------------------
 
 
 @_require_vllm_omni_phase2

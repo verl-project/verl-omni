@@ -404,11 +404,10 @@ class LoRASettings:
                 f"adapters (policy_state_adapters={list(self.adapters)}); engine-side merge keeps one "
                 "dense policy with no per-request adapters."
             )
-        if self.engine_merge and not self.enabled:
+        if self.engine_merge and self.rank <= 0:
             raise ValueError(
                 "actor_rollout_ref.model.lora.merge='engine' selects a LoRA sync mode but no LoRA is "
-                "configured; set actor_rollout_ref.model.lora_rank (or lora_adapter_path), or drop the "
-                "merge override."
+                "configured; set actor_rollout_ref.model.lora_rank > 0, or drop the merge override."
             )
 
 
