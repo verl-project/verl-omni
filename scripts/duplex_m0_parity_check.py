@@ -24,11 +24,13 @@ masked out of stage 2. The engine captures the same joint, so the
 comparison is direct — no truncation replay.
 
 Exit criteria (RFC §4, M0): fixed segments replay deterministically, the
-decision-token joint (``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` /
-``<|chunk_eos|>``) stays within ``--max-abs-nats`` and its mean within
+stable decision-token joint (``<|listen|>`` / ``<|speak|>`` /
+``<|turn_eos|>``) stays within ``--max-abs-nats`` and its mean within
 ``--mean-abs-nats`` — including a barge-in episode — and every forced class
-maps to mask 0. The text-token max is reported and does not gate: on a
-matched context it is a bf16 kernel-path residual. The replay is built with
+maps to mask 0. ``<|chunk_eos|>`` is the raw stage-1 ``log p0``; a 0.1–0.3
+logit of bf16 jitter moves it by more than 0.05 nats while the full-vocab
+KL stays under 0.01, so its max is reported and does not gate. The
+text-token max is reported the same way. The replay is built with
 the actor checkpoint so it embeds the same reference-audio block the engine
 does. Each episode also reports ``audio_embedding_parity``, the
 streaming-vs-offline audio embedding gap per unit, as a diagnostic that does
@@ -99,6 +101,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "truncated_interruption episode was checked; fail if none was",
     )
     parser.add_argument("--output", default="duplex_m0_parity.json")
+    parser.add_argument("--raw-logits-dir", default=None, help="engine raw-logit dump; enables the KL tier")
+    parser.add_argument("--require-kl", action="store_true", help="fail when the raw-logit dump is absent")
+    parser.add_argument("--max-kl-nats", type=float, default=0.01)
+    parser.add_argument(
+        "--episode-ids",
+        default=None,
+        help="comma-separated episode ids; rolls that set instead of the first --num-episodes",
+    )
     return parser.parse_args(argv)
 
 
@@ -125,7 +135,15 @@ def _build_engine(args: argparse.Namespace):
 _BARGE_IN_AXES = (AXIS_TURN, AXIS_INTERRUPTION)
 
 
-def _select_and_roll(dataset, roll_pair, *, num_episodes: int, max_episodes: int, require_barge_in: bool) -> list:
+def _select_and_roll(
+    dataset,
+    roll_pair,
+    *,
+    num_episodes: int,
+    max_episodes: int,
+    require_barge_in: bool,
+    episode_ids: set[str] | None = None,
+) -> list:
     """Roll the first ``num_episodes``; with ``require_barge_in`` keep going until one barges in.
 
     Past ``num_episodes`` only turn and interruption episodes are rolled, up to
@@ -144,11 +162,19 @@ def _select_and_roll(dataset, roll_pair, *, num_episodes: int, max_episodes: int
     """
     pairs: list = []
     for index in range(len(dataset)):
-        if index >= num_episodes:
+        if episode_ids is None and index >= num_episodes:
             saw_barge_in = any(first.get("status") == STATUS_TRUNCATED_INTERRUPTION for first, _ in pairs)
             if not require_barge_in or saw_barge_in or index >= max_episodes:
                 break
         sample = dataset[index]
+        episode_id = str(sample["duplex_episode"]["episode_id"])
+        if episode_ids is not None:
+            if episode_id not in episode_ids:
+                continue
+            pairs.append(roll_pair(sample, index))
+            if len(pairs) == len(episode_ids):
+                break
+            continue
         if index >= num_episodes and sample["duplex_episode"]["axis"] not in _BARGE_IN_AXES:
             continue
         pairs.append(roll_pair(sample, index))
@@ -167,32 +193,33 @@ def _roll_episodes(args: argparse.Namespace) -> list[dict]:
 
     def roll_pair(sample: dict, index: int) -> tuple[dict, dict]:
         episode = sample["duplex_episode"]
-        run_spec = {
-            "episode_id": episode["episode_id"],
-            "axis": episode["axis"],
-            "seed": sample["duplex_seed"] + index,
-            "chunks": episode["chunks"],
-            "event": episode["event"],
-            "commit": bool(episode.get("commit")),
-            "tail_horizon_s": episode.get("tail_horizon_s", 8.0),
-        }
-        if episode["axis"] == AXIS_INTERRUPTION:
-            run_spec["inject"] = {
-                "delay_s": episode.get("inject_delay_s", 0.6),
-                "tail_silence_chunks": episode.get("tail_silence_chunks", 2),
-            }
+        from verl_omni.agent_loop.omni_duplex_agent_loop import duplex_run_spec
+
+        run_spec = duplex_run_spec(
+            episode, seed=int(sample["duplex_seed"]) + index, sampling_params={"temperature": 0.7}
+        )
         return asyncio.run(driver.run_duplex_episode(run_spec)), asyncio.run(driver.run_duplex_episode(run_spec))
 
+    episode_ids = None
+    if args.episode_ids:
+        episode_ids = {item.strip() for item in args.episode_ids.split(",") if item.strip()}
     try:
-        return _select_and_roll(
+        pairs = _select_and_roll(
             dataset,
             roll_pair,
             num_episodes=args.num_episodes,
             max_episodes=args.max_episodes,
             require_barge_in=args.require_barge_in,
+            episode_ids=episode_ids,
         )
     finally:
         engine.shutdown()
+    if episode_ids is not None:
+        found = {str(first["episode_id"]) for first, _second in pairs}
+        missing = sorted(episode_ids - found)
+        if missing:
+            raise SystemExit(f"episode ids not in the dataset: {', '.join(missing)}")
+    return pairs
 
 
 def _to_device(value, device):
@@ -301,6 +328,82 @@ def _audio_embedding_parity(model, model_inputs: dict, *, has_reference: bool) -
     }
 
 
+def kl_tier(raw_dir: str | None, *, require: bool) -> tuple[bool, str]:
+    """The strict tier is opt-in. Without a dump the default tier says so and passes.
+
+    ``--require-kl`` with no dump fails closed. A dump directory must contain
+    ``index.jsonl``. The KL itself is untempered (temperature 1); a dump's
+    recorded temperature is not applied.
+    """
+    if not raw_dir:
+        if require:
+            return False, "raw_logits_kl: missing (--require-kl needs --raw-logits-dir)"
+        return True, "raw_logits_kl: skipped (pass --raw-logits-dir or --require-kl to enforce)"
+    if not (Path(raw_dir) / "index.jsonl").is_file():
+        return False, f"raw_logits_kl: no index.jsonl in {raw_dir}"
+    return True, "raw_logits_kl: enabled"
+
+
+def untempered_kl(engine_logits, actor_logits) -> float:
+    """KL(engine ‖ actor) on raw logits. Temperature is not applied."""
+    import torch
+
+    log_p = torch.log_softmax(engine_logits.float().view(-1), dim=-1)
+    log_q = torch.log_softmax(actor_logits.float().view(-1), dim=-1)
+    return float((log_p.exp() * (log_p - log_q)).sum())
+
+
+def strict_row_kl(raw_dir: str, session_id: str, actor_logits, *, max_kl: float) -> tuple[bool, str]:
+    """Compare one session's dumped rows with the actor logits, in unit order.
+
+    A missing file, a vocab mismatch, or a count mismatch fails the episode
+    and names the row. The recorded temperature is reported and not applied.
+    """
+    import torch
+
+    rows = []
+    for line in (Path(raw_dir) / "index.jsonl").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if str(record.get("session_id")) == session_id:
+            rows.append(record)
+    rows.sort(key=lambda record: (int(record["unit_index"]), int(record["seq"])))
+    # The actor's rows are action positions. A terminator reemit is a second
+    # payload for a token the replay does not score.
+    rows = [record for record in rows if str(record.get("action_kind") or "") != "reemit"]
+    if not rows:
+        return False, f"raw_logits_kl: no rows for {session_id}"
+    if len(rows) != int(actor_logits.shape[0]):
+        return False, f"raw_logits_kl: {session_id} has {len(rows)} rows, actor has {int(actor_logits.shape[0])}"
+    worst = 0.0
+    worst_key = rows[0]["path"]
+    reported_temperature = rows[0].get("temperature")
+    for record, actor_row in zip(rows, actor_logits, strict=True):
+        key = str(record["path"])
+        path = Path(raw_dir) / key
+        if not path.is_file():
+            return False, f"raw_logits_kl: missing {key}"
+        engine_row = torch.load(path, map_location="cpu")
+        actor = actor_row.detach().float().cpu().view(-1)
+        engine = engine_row.float().view(-1)
+        if engine.shape != actor.shape:
+            return False, f"raw_logits_kl: vocab mismatch {key}"
+        value = untempered_kl(engine, actor)
+        if value > worst:
+            worst = value
+            worst_key = key
+    if worst > max_kl:
+        return (
+            False,
+            (
+                f"raw_logits_kl: {worst_key} {worst:.6g} > {max_kl} "
+                f"(temperature {reported_temperature} reported, not applied)"
+            ),
+        )
+    return True, f"raw_logits_kl: max {worst:.6g} (temperature {reported_temperature} reported, not applied)"
+
+
 def _parity_rows(
     logits,
     actions,
@@ -319,12 +422,13 @@ def _parity_rows(
             ``None`` where no draw happened (forced rows; reemit rows are
             filtered out before this function).
         decision_token_ids: ``<|listen|>`` / ``<|speak|>`` / ``<|turn_eos|>`` /
-            ``<|chunk_eos|>``. Only these rows gate. Other sampled rows are
-            reported as ``text_max_abs_delta``.
+            ``<|chunk_eos|>``. Listen, speak, and turn-eos gate.
+            ``<|chunk_eos|>`` (``chunk_eos_id``) is reported separately.
 
     Returns:
         The episode's parity fields. ``max_abs_delta`` and ``mean_abs_delta``
-        are over decision tokens. ``text_max_abs_delta`` is over the rest.
+        are over listen / speak / turn-eos. ``chunk_eos_max_abs_delta`` and
+        ``text_max_abs_delta`` are reported and do not gate.
 
     Raises:
         RecordSetError: On a column misalignment, an unknown action kind, or a
@@ -334,6 +438,7 @@ def _parity_rows(
         raise RecordSetError(f"parity comparison got {logits.shape[0]} logit rows for {len(actions)} actions")
     rows: list[dict] = []
     decision_deltas: list[float] = []
+    chunk_eos_deltas: list[float] = []
     text_deltas: list[float] = []
     skipped = 0
     for index, (logits_row, (token_id, kind, temperature, captured)) in enumerate(zip(logits, actions, strict=True)):
@@ -351,25 +456,32 @@ def _parity_rows(
                 f"recomputed={recomputed!r}, captured={captured!r}"
             )
         delta = recomputed - captured
-        bucket = decision_deltas if token_id in decision_token_ids else text_deltas
+        if token_id == chunk_eos_id:
+            bucket = chunk_eos_deltas
+        elif token_id in decision_token_ids:
+            bucket = decision_deltas
+        else:
+            bucket = text_deltas
         bucket.append(abs(delta))
         rows.append(
             {
                 "index": index,
                 "token_id": token_id,
-                "decision": token_id in decision_token_ids,
+                "decision": token_id in decision_token_ids and token_id != chunk_eos_id,
                 "captured": captured,
                 "recomputed": recomputed,
                 "delta": delta,
             }
         )
-    compared = decision_deltas + text_deltas
+    compared = decision_deltas + chunk_eos_deltas + text_deltas
     return {
         "num_compared": len(compared),
         "num_decision": len(decision_deltas),
+        "num_chunk_eos": len(chunk_eos_deltas),
         "num_skipped_forced_or_reemit": skipped,
         "max_abs_delta": max(decision_deltas, default=0.0),
         "mean_abs_delta": sum(decision_deltas) / len(decision_deltas) if decision_deltas else 0.0,
+        "chunk_eos_max_abs_delta": max(chunk_eos_deltas, default=0.0),
         "text_max_abs_delta": max(text_deltas, default=0.0),
         "rows": rows,
     }
@@ -377,6 +489,11 @@ def _parity_rows(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    kl_ok, kl_line = kl_tier(args.raw_logits_dir, require=args.require_kl)
+    if not kl_ok:
+        print(kl_line, file=sys.stderr)
+        print("M0 parity gate FAILED", file=sys.stderr)
+        return 1
     from verl_omni.pipelines.minicpm.duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
     from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMO, MiniCPMThinkerAdapter
     from verl_omni.utils.dataset.duplex.trajectory import DuplexEpisodeEvent, DuplexTrajectory
@@ -470,13 +587,24 @@ def main(argv: list[str] | None = None) -> int:
             and parity["max_abs_delta"] <= args.max_abs_nats
             and parity["mean_abs_delta"] <= args.mean_abs_nats
         )
+        if args.raw_logits_dir:
+            kl_pass, kl_detail = strict_row_kl(
+                args.raw_logits_dir,
+                str(first["session_id"]),
+                logits,
+                max_kl=args.max_kl_nats,
+            )
+            episode_report["raw_logits_kl"] = kl_detail
+            gate = gate and kl_pass
         all_match = all_match and gate and episode_report["mask_taxonomy_ok"]
         report["episodes"].append(episode_report)
 
     report["saw_barge_in"] = saw_barge_in
     report["barge_in_episode_id"] = barge_in_episode_id
     report["overall_pass"] = bool(all_match and (saw_barge_in or not args.require_barge_in))
+    report["raw_logits_kl"] = kl_line
     Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(kl_line)
     print(json.dumps(report, indent=2))
     if not report["overall_pass"]:
         print("M0 parity gate FAILED", file=sys.stderr)

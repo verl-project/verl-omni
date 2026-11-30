@@ -75,7 +75,9 @@ def build_episode_chunks(
         sample_rate: The stream's sample rate.
 
     Returns:
-        ``[{"pcm": float32[unit], "is_speech": bool}, ...]`` in feed order.
+        ``[{"pcm": float32[unit], "is_speech": bool, "start_s": float}, ...]``
+        in feed order. ``is_speech`` uses the unpadded slice, so silence added
+        to fill the last second does not inherit a word from the gap after it.
     """
     start_sample = int(round(start_s * sample_rate))
     end_sample = int(round(end_s * sample_rate))
@@ -98,16 +100,34 @@ def build_episode_chunks(
     chunks: list[dict[str, Any]] = []
     for offset in range(0, max(segment.size, 1), _CHUNK_SAMPLES):
         chunk = segment[offset : offset + _CHUNK_SAMPLES]
+        real_samples = int(chunk.size)
         if chunk.size < _CHUNK_SAMPLES:
             chunk = np.pad(chunk, (0, _CHUNK_SAMPLES - chunk.size))
         chunk_start_s = start_s + offset / sample_rate
-        chunk_end_s = chunk_start_s + _CHUNK_SAMPLES / sample_rate
+        chunk_end_s = chunk_start_s + real_samples / sample_rate
         is_speech = any(
             float(word.get("start_s", 0.0)) < chunk_end_s and float(word.get("end_s", 0.0)) > chunk_start_s
             for word in words
         )
-        chunks.append({"pcm": chunk, "is_speech": is_speech})
+        chunks.append({"pcm": chunk, "is_speech": is_speech, "start_s": chunk_start_s})
     return chunks
+
+
+def interruption_feed_spans(spec: Any) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """``(lead-in, clip+tail)`` corpus spans, or ``None`` when the row has no lead-in.
+
+    The gap between the completed utterance and the clip is not fed. A chunk
+    that would straddle the clip start belongs to the clip.
+    """
+    lead_end = getattr(spec, "lead_in_end_s", None)
+    speech = getattr(spec, "interrupt_speech_s", None)
+    if lead_end is None or speech is None:
+        return None
+    clip_start = float(speech[0])
+    lead_end = min(float(lead_end), clip_start)
+    if lead_end <= float(spec.start_s):
+        return None
+    return (float(spec.start_s), lead_end), (clip_start, float(spec.end_s))
 
 
 class DuplexEpisodeDataset(Dataset):
@@ -167,13 +187,25 @@ class DuplexEpisodeDataset(Dataset):
             for word in words
             if float(word["end_s"]) > spec.start_s and float(word["start_s"]) < spec.end_s
         ]
-        chunks = build_episode_chunks(
-            self._waveform(spec.user_audio_ref),
-            start_s=spec.start_s,
-            end_s=spec.end_s,
-            words=window_words,
-            sample_rate=self.sample_rate,
-        )
+        spans = interruption_feed_spans(spec)
+        if spans is None:
+            chunks = build_episode_chunks(
+                self._waveform(spec.user_audio_ref),
+                start_s=spec.start_s,
+                end_s=spec.end_s,
+                words=window_words,
+                sample_rate=self.sample_rate,
+            )
+            clip_chunks = None
+        else:
+            (lead_start, lead_end), (clip_start, clip_end) = spans
+            waveform = self._waveform(spec.user_audio_ref)
+            chunks = build_episode_chunks(
+                waveform, start_s=lead_start, end_s=lead_end, words=window_words, sample_rate=self.sample_rate
+            )
+            clip_chunks = build_episode_chunks(
+                waveform, start_s=clip_start, end_s=clip_end, words=window_words, sample_rate=self.sample_rate
+            )
         episode = {
             "episode_id": spec.episode_id,
             "axis": spec.axis,
@@ -194,6 +226,10 @@ class DuplexEpisodeDataset(Dataset):
             # agent loop forwards it so the driver commits the last speech chunk.
             "commit": bool(row.get("commit")),
         }
+        if clip_chunks is not None:
+            episode["inject_clip_chunks"] = [
+                {"pcm": chunk["pcm"], "is_speech": chunk["is_speech"]} for chunk in clip_chunks
+            ]
         return {
             "duplex_episode": episode,
             "duplex_seed": int(row.get("duplex_seed", 0) or 0),

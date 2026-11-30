@@ -77,7 +77,7 @@ logger.setLevel(logging.INFO)
 REPLAY_DUMP_DIR_ENV = "VERL_OMNI_DUPLEX_REPLAY_DUMP_DIR"
 _REPLAY_DUMP_FILENAME = "duplex_replay.jsonl"
 
-__all__ = ["OmniDuplexAgentLoop", "REPLAY_DUMP_DIR_ENV", "dump_duplex_replay"]
+__all__ = ["OmniDuplexAgentLoop", "REPLAY_DUMP_DIR_ENV", "dump_duplex_replay", "duplex_run_spec"]
 
 
 @register("omni_duplex_agent")
@@ -114,40 +114,7 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         return server_id, server, load_balancer
 
     def _run_spec(self, episode: dict[str, Any], *, seed: int, sampling_params: dict[str, Any]) -> dict[str, Any]:
-        """Lift one dataset episode into the server-side run spec.
-
-        No ``instructions`` key: an explicit value at ``open_session``
-        silences the engine's native duplex pipeline, so the driver
-        opens without it and the engine's duplex policy substitutes the same
-        default system text. The text stays this loop's replay context only.
-        """
-        chunks = episode.get("chunks") or []
-        if not chunks:
-            raise ValueError(f"duplex episode {episode.get('episode_id')!r} carries no audio chunks")
-        for chunk in chunks:
-            if not isinstance(chunk, dict) or "pcm" not in chunk:
-                raise ValueError(
-                    f"duplex episode {episode.get('episode_id')!r} chunks must be "
-                    "{'pcm': float array, 'is_speech': bool} mappings"
-                )
-        run_spec: dict[str, Any] = {
-            "episode_id": str(episode["episode_id"]),
-            "axis": str(episode["axis"]),
-            "seed": int(seed),
-            "chunks": chunks,
-            "event": dict(episode.get("event") or {}),
-            "temperature": float(sampling_params.get("temperature", 0.7)),
-            "tail_horizon_s": float(episode.get("tail_horizon_s", 8.0)),
-        }
-        if episode.get("axis") == "interruption":
-            run_spec["inject"] = {
-                "delay_s": float(episode.get("inject_delay_s", 0.6)),
-                "tail_silence_chunks": int(episode.get("tail_silence_chunks", 2)),
-            }
-            run_spec["speak_wait_horizon_s"] = float(episode.get("speak_wait_horizon_s", 30.0))
-        if episode.get("commit"):
-            run_spec["commit"] = True
-        return run_spec
+        return duplex_run_spec(episode, seed=seed, sampling_params=sampling_params)
 
     def _actor_model_path(self) -> str | None:
         """The actor checkpoint path, as the rollout config knows it.
@@ -407,6 +374,49 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         if not isinstance(output, AgentLoopOutput):
             raise TypeError(f"duplex rollout adapter must return an AgentLoopOutput, got {type(output).__name__}.")
         return output
+
+
+def duplex_run_spec(episode: Mapping[str, Any], *, seed: int, sampling_params: Mapping[str, Any]) -> dict[str, Any]:
+    """Lift one dataset episode into the server-side run spec.
+
+    No ``instructions`` key: an explicit value at ``open_session`` silences
+    the engine's native duplex pipeline. An interruption row with
+    ``inject_clip_chunks`` feeds ``chunks`` as the lead-in and the clip after
+    the speak onset. Rows without that key feed ``chunks`` as before.
+    """
+    chunks = list(episode.get("chunks") or [])
+    clip = episode.get("inject_clip_chunks")
+    clip_chunks = list(clip) if clip else []
+    if not chunks and not clip_chunks:
+        raise ValueError(f"duplex episode {episode.get('episode_id')!r} carries no audio chunks")
+    for chunk in [*chunks, *clip_chunks]:
+        if not isinstance(chunk, dict) or "pcm" not in chunk:
+            raise ValueError(
+                f"duplex episode {episode.get('episode_id')!r} chunks must be "
+                "{'pcm': float array, 'is_speech': bool} mappings"
+            )
+    run_spec: dict[str, Any] = {
+        "episode_id": str(episode["episode_id"]),
+        "axis": str(episode["axis"]),
+        "seed": int(seed),
+        "chunks": clip_chunks or chunks,
+        "event": dict(episode.get("event") or {}),
+        "temperature": float(sampling_params.get("temperature", 0.7)),
+        "top_p": float(sampling_params["top_p"]) if sampling_params.get("top_p") is not None else None,
+        "top_k": int(sampling_params["top_k"]) if sampling_params.get("top_k") is not None else None,
+        "tail_horizon_s": float(episode.get("tail_horizon_s", 8.0)),
+    }
+    if clip_chunks:
+        run_spec["lead_in_chunks"] = chunks
+    if episode.get("axis") == "interruption":
+        run_spec["inject"] = {
+            "delay_s": float(episode.get("inject_delay_s", 0.6)),
+            "tail_silence_chunks": int(episode.get("tail_silence_chunks", 2)),
+        }
+        run_spec["speak_wait_horizon_s"] = float(episode.get("speak_wait_horizon_s", 30.0))
+    if episode.get("commit"):
+        run_spec["commit"] = True
+    return run_spec
 
 
 def _capture_retryable(error: BaseException) -> bool:

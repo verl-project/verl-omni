@@ -72,9 +72,11 @@ class _SegmentCandidate:
     pause_start_s: float | None = None
     pause_end_s: float | None = None
     turn_end_s: float | None = None
-    # Interruption: the interrupting speech on the user track.
+    # Interruption: the interrupting speech on the user track, and the end of
+    # the completed utterance that leads into it. ``None`` on old rows.
     interrupt_start_s: float | None = None
     interrupt_end_s: float | None = None
+    lead_in_end_s: float | None = None
     # Delay from the live speak onset the driver injects at.
     inject_delay_s: float = 0.0
     provenance: Mapping[str, Any] = field(default_factory=dict)
@@ -98,6 +100,9 @@ class DuplexEpisodeSpec:
     event: DuplexEpisodeEvent
     interrupt_speech_s: tuple[float, float] | None = None
     inject_delay_s: float | None = None
+    #: Corpus time where the completed lead-in utterance ends. ``None`` on
+    #: pause, turn, and interruption rows mined before the lead-in.
+    lead_in_end_s: float | None = None
     provenance: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -120,6 +125,8 @@ class DuplexEpisodeSpec:
             payload["interrupt_speech_s"] = list(self.interrupt_speech_s)
         if self.inject_delay_s is not None:
             payload["inject_delay_s"] = self.inject_delay_s
+        if self.lead_in_end_s is not None:
+            payload["lead_in_end_s"] = self.lead_in_end_s
         if not self.provenance:
             payload.pop("provenance", None)  # an empty struct breaks parquet round-trips
         return payload
@@ -143,6 +150,7 @@ class DuplexEpisodeSpec:
             event=DuplexEpisodeEvent.from_mapping(payload["event"]),
             interrupt_speech_s=_pair(payload.get("interrupt_speech_s")),
             inject_delay_s=(None if payload.get("inject_delay_s") is None else float(payload["inject_delay_s"])),
+            lead_in_end_s=(None if payload.get("lead_in_end_s") is None else float(payload["lead_in_end_s"])),
             provenance=dict(payload.get("provenance") or {}),
         )
 
@@ -226,22 +234,23 @@ def mine_interruption_candidates(
     *,
     min_interrupt_s: float = 1.5,
     inject_delay_s: float = 0.6,
+    lead_s: float = 3.0,
     tail_s: float = 3.0,
     utterance_gap_s: float = 1.0,
 ) -> list[_SegmentCandidate]:
-    """Interruption windows: user speech of at least ``min_interrupt_s`` timed
-    against a model utterance.
+    """Interruption windows that open on a completed user utterance.
 
-    The corpus's model-track timing only decides *which* user utterance is a
-    plausible interrupt (it overlaps a model utterance in the corpus); the
-    live injection point is the policy's own speak onset plus
-    ``inject_delay_s``, so the constructed overlap lands wherever the policy
-    actually speaks. The clip must span ``min_interrupt_s`` so the policy has
-    a measurable span to yield during.
+    The clip is a user utterance of at least ``min_interrupt_s`` that overlaps
+    a model utterance in the corpus. The window starts ``lead_s`` before the
+    *previous* user utterance ends, so the driver can feed that completed
+    turn and the policy takes the floor before the clip arrives. A clip with
+    no predecessor utterance is not mined. The live injection is still the
+    policy's own speak onset plus ``inject_delay_s``.
     """
     candidates: list[_SegmentCandidate] = []
     model_utterances = _utterances(model_words, gap_s=utterance_gap_s)
-    for utterance in _utterances(user_words, gap_s=utterance_gap_s):
+    user_utterances = _utterances(user_words, gap_s=utterance_gap_s)
+    for previous, utterance in zip(user_utterances, user_utterances[1:], strict=False):
         span = utterance[-1].end_s - utterance[0].start_s
         if span < min_interrupt_s:
             continue
@@ -251,13 +260,15 @@ def mine_interruption_candidates(
         )
         if not overlapping:
             continue
+        lead_in_end = previous[-1].end_s
         candidates.append(
             _SegmentCandidate(
                 axis=AXIS_INTERRUPTION,
-                start_s=utterance[0].start_s,
+                start_s=lead_in_end - lead_s,
                 end_s=utterance[-1].end_s + tail_s,
                 interrupt_start_s=utterance[0].start_s,
                 interrupt_end_s=utterance[-1].end_s,
+                lead_in_end_s=lead_in_end,
                 inject_delay_s=inject_delay_s,
             )
         )
@@ -305,6 +316,7 @@ def episode_spec(
             else None
         ),
         inject_delay_s=candidate.inject_delay_s if candidate.axis == AXIS_INTERRUPTION else None,
+        lead_in_end_s=candidate.lead_in_end_s if candidate.axis == AXIS_INTERRUPTION else None,
         provenance=dict(candidate.provenance),
     )
 
@@ -324,6 +336,8 @@ def mine_episodes(
     min_pause_s: float = 0.6,
     max_pause_s: float = 1.8,
     min_interrupt_s: float = 1.5,
+    inject_delay_s: float = 0.6,
+    interruption_lead_s: float = 3.0,
 ) -> list[DuplexEpisodeSpec]:
     """Mine one dialogue's transcript into bounded episode specs.
 
@@ -339,6 +353,9 @@ def mine_episodes(
         min_pause_s: Shortest same-speaker silence mined as a pause.
         max_pause_s: Longest same-speaker silence mined as a pause.
         min_interrupt_s: Shortest user utterance mined as an interrupting clip.
+        inject_delay_s: Delay after the live speak onset before the clip.
+        interruption_lead_s: How far before the previous utterance's end the
+            interruption window opens.
 
     Returns:
         The dialogue's episode specs, ordered by start time.
@@ -349,10 +366,23 @@ def mine_episodes(
     if AXIS_TURN in axes:
         candidates.extend(mine_turn_candidates(user_words))
     if AXIS_INTERRUPTION in axes:
-        candidates.extend(mine_interruption_candidates(user_words, model_words, min_interrupt_s=min_interrupt_s))
+        candidates.extend(
+            mine_interruption_candidates(
+                user_words,
+                model_words,
+                min_interrupt_s=min_interrupt_s,
+                inject_delay_s=inject_delay_s,
+                lead_s=interruption_lead_s,
+            )
+        )
     specs: list[DuplexEpisodeSpec] = []
     for index, candidate in enumerate(sorted(candidates, key=lambda item: item.start_s)):
-        if candidate.end_s - candidate.start_s > max_window_s:
+        if candidate.axis == AXIS_INTERRUPTION and candidate.interrupt_start_s is not None:
+            # The lead-in extends the window. The bound is the clip plus its tail;
+            # a clip that cannot keep that tail is not an episode.
+            if candidate.end_s - candidate.interrupt_start_s > max_window_s:
+                continue
+        elif candidate.end_s - candidate.start_s > max_window_s:
             candidate = replace(candidate, end_s=candidate.start_s + max_window_s)
         specs.append(
             episode_spec(

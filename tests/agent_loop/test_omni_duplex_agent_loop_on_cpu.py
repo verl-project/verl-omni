@@ -374,9 +374,10 @@ async def test_interruption_anchors_are_rewritten_onto_the_unit_clock():
     output = await loop.run({}, duplex_episode=_episode("interruption"), duplex_seed=3)
     event = output.extra_fields["duplex_replay"]["event"]
     # The listening scope's units are at t=0,1 and the response speaks from
-    # t=2; the second and third client units decided at 1.0 s and 2.0 s.
+    # t=2. The second client unit starts at 1.0 s. The third starts at 2.0 s
+    # and its audio ends one unit later.
     assert event["interrupt_speech_onset_s"] == pytest.approx(1.0)
-    assert event["interrupt_speech_end_s"] == pytest.approx(2.0)
+    assert event["interrupt_speech_end_s"] == pytest.approx(3.0)
 
 
 @pytest.mark.asyncio

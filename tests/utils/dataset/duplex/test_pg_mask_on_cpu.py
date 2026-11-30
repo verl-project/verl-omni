@@ -233,6 +233,20 @@ def test_interruption_episode_gates_units_before_the_speech_onset():
     ]
 
 
+def test_control_mode_interruption_keeps_decision_tokens_from_the_audio_onset():
+    replay = _replay(
+        DuplexEpisodeEvent(axis=AXIS_INTERRUPTION, interrupt_speech_onset_s=3.0, interrupt_speech_end_s=4.0),
+        pg_tokens="control",
+    )
+    pre_onset = [position for time_s in (0.0, 1.0, 2.0) for position in _unit_positions(replay, time_s)]
+    assert pre_onset and all(replay.pg_mask[position] == 0 for position in pre_onset)
+    post = [position for layout in replay.unit_layouts[3:] for position in layout.action_positions]
+    content = [position for position in post if replay.response_ids[position] == SPEAK_CONTENT_TOKEN_ID]
+    decisions = [position for position in post if replay.response_ids[position] == CHUNK_EOS_TOKEN_ID]
+    assert content and all(replay.pg_mask[position] == 0 for position in content)
+    assert any(replay.pg_mask[position] == 1 for position in decisions)
+
+
 def test_interruption_onset_inside_a_unit_keeps_the_covering_unit():
     replay = _replay(
         DuplexEpisodeEvent(axis=AXIS_INTERRUPTION, interrupt_speech_onset_s=2.5, interrupt_speech_end_s=4.0)

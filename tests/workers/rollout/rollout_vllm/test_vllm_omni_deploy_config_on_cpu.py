@@ -379,7 +379,11 @@ def test_ar_adapter_keeps_parent_state(monkeypatch):
     config = RolloutConfig(name="vllm_omni", tensor_model_parallel_size=2)
     parent = upstream.ServerAdapter(config, None, None)
     local = vLLMOmniServerAdapter(config, None, None)
-    assert vars(local) == vars(parent)
+    from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
+
+    assert set(vars(local)) == set(vars(parent))
+    assert {key for key in vars(parent) if getattr(parent, key) != getattr(local, key)} == {"zmq_handle"}
+    assert local.zmq_handle == colocate_zmq_handle("test", parent.replica_rank, parent.rollout_rank % 4)
 
 
 @pytest.mark.parametrize("module_name", ["ray_diffusion_trainer", "v1.trainer_base", "v1.trainer_separate_async"])

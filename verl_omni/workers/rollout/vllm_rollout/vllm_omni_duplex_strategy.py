@@ -80,7 +80,8 @@ class DuplexEpisodeError(RuntimeError):
 def speak_wait_seconds(run_spec: Mapping[str, Any]) -> float:
     """Wait for the first speak: the episode feed plus its tail, capped by the requested horizon."""
     requested = float(run_spec.get("speak_wait_horizon_s", 30.0))
-    chunks = run_spec.get("chunks") or []
+    chunks = list(run_spec.get("chunks") or [])
+    chunks.extend(run_spec.get("lead_in_chunks") or [])
     feed_s = len(chunks) * _DUPLEX_CHUNK_SECONDS
     tail_s = float(run_spec.get("tail_horizon_s", _DEFAULT_TAIL_HORIZON_S))
     return min(requested, feed_s + tail_s)
@@ -180,17 +181,20 @@ class DuplexStrategy(ARStrategy):
             # native duplex pipeline (zero ``response.listen`` events, empty
             # ledger). The engine's duplex policy substitutes the same default
             # system text, which the trainer's replay context carries instead.
-            session = await self._open_session_with_slot_wait(
-                duplex_omni,
-                {
-                    "modalities": ["audio", "text"],
-                    "action_capture": True,
-                    "seed": int(run_spec["seed"]),
-                    "temperature": float(run_spec.get("temperature", 0.7)),
-                    # One unit per append. Without this the feed buffers until commit.
-                    "extra_body": {"auto_response": True},
-                },
-            )
+            session_config: dict[str, Any] = {
+                "modalities": ["audio", "text"],
+                "action_capture": True,
+                "seed": int(run_spec["seed"]),
+                "temperature": float(run_spec.get("temperature", 0.7)),
+                # One unit per append. Without this the feed buffers until commit.
+                "extra_body": {"auto_response": True},
+            }
+            # Absent keys keep the engine's duplex defaults (top_p 0.8, top_k 20).
+            if run_spec.get("top_p") is not None:
+                session_config["top_p"] = float(run_spec["top_p"])
+            if run_spec.get("top_k") is not None:
+                session_config["top_k"] = int(run_spec["top_k"])
+            session = await self._open_session_with_slot_wait(duplex_omni, session_config)
             speak_onset: dict[str, float] = {}
             consumer = asyncio.create_task(self._consume_events(session, speak_onset, episode_id))
             fed_chunks: list[list[float]] = []
@@ -312,7 +316,7 @@ class DuplexStrategy(ARStrategy):
         try:
             async for event in session.events():
                 event_type = getattr(event, "type", "") or ""
-                if event_type == "response.speak" and "at" not in speak_onset:
+                if event_type in {"response.speak", "response.output_audio.delta"} and "at" not in speak_onset:
                     speak_onset["at"] = loop.time()
                 if event_type == "error":
                     raise DuplexEpisodeError(
@@ -333,12 +337,13 @@ class DuplexStrategy(ARStrategy):
         """Feed the episode's chunks at the native 1 s cadence.
 
         Pause/turn episodes feed their user-track window straight through.
-        Interruption episodes feed driver-generated silence until the policy
-        speaks (the observed onset plus ``inject.delay_s``), then the
-        interrupting speech, then ``inject.tail_silence_chunks`` of silence —
-        the harness never cancels model output, so yielding stays the model's
-        own decision. A model that never speaks within the horizon still gets
-        the speech fed (the reward's silence floor takes care of it).
+        An interruption with a lead-in feeds that completed turn first, with
+        no commit. It then waits for the policy to speak, holds silence for
+        ``inject.delay_s``, feeds the clip (the commit rides its last speech
+        chunk), then ``inject.tail_silence_chunks`` of silence. A row without
+        a lead-in keeps the previous inject path. The harness never cancels
+        model output, so yielding stays the model's own decision. A model
+        that never speaks within the horizon still gets the speech fed.
 
         Returns:
             For interruption episodes, ``(start, end)``: the 1-based indices,
@@ -358,16 +363,21 @@ class DuplexStrategy(ARStrategy):
         speech_indices = [index for index, chunk in enumerate(chunks) if bool(chunk.get("is_speech", True))]
         last_speech_index = speech_indices[-1] if speech_indices else None
 
-        async def _feed_chunks(feed_chunks: list[dict[str, Any]]) -> None:
+        async def _feed_chunks(feed_chunks: list[dict[str, Any]], *, do_commit: bool) -> None:
             nonlocal schedule
+            speech_at = [index for index, chunk in enumerate(feed_chunks) if bool(chunk.get("is_speech", True))]
+            last_speech = speech_at[-1] if speech_at else None
             for index, chunk in enumerate(feed_chunks):
                 await self._submit_at(session, chunk, schedule, run_spec, fed_chunks)
-                if commit and index == last_speech_index:
+                if do_commit and index == last_speech:
                     await session.commit(final=True, create_response=True)
                 schedule += _DUPLEX_CHUNK_SECONDS
 
+        lead_in = list(run_spec.get("lead_in_chunks") or [])
+        if lead_in:
+            await _feed_chunks(lead_in, do_commit=False)
         if inject is None:
-            await _feed_chunks(chunks)
+            await _feed_chunks(chunks, do_commit=commit)
         else:
             if last_speech_index is None:
                 raise DuplexEpisodeError(
@@ -395,7 +405,7 @@ class DuplexStrategy(ARStrategy):
             # Both anchors ride the fed-chunk index: the clip's first and last
             # speech-carrying chunks open and close the speech (the tail is silence).
             speech_chunk_span = (len(fed_chunks) + speech_indices[0] + 1, len(fed_chunks) + last_speech_index + 1)
-            await _feed_chunks(chunks)
+            await _feed_chunks(chunks, do_commit=commit)
             for _ in range(int(inject.get("tail_silence_chunks", 2))):
                 await self._submit_at(
                     session, {"pcm": _silence_chunk(), "is_speech": False}, schedule, run_spec, fed_chunks

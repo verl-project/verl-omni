@@ -18,7 +18,11 @@ import pandas as pd
 import pytest
 import soundfile as sf
 
-from verl_omni.utils.dataset.duplex.duplex_rl_dataset import DuplexEpisodeDataset, build_episode_chunks
+from verl_omni.utils.dataset.duplex.duplex_rl_dataset import (
+    DuplexEpisodeDataset,
+    build_episode_chunks,
+    interruption_feed_spans,
+)
 from verl_omni.utils.dataset.duplex.mining import DuplexEpisodeSpec
 from verl_omni.utils.dataset.duplex.trajectory import AXIS_INTERRUPTION, AXIS_PAUSE, AXIS_TURN, DuplexEpisodeEvent
 
@@ -49,6 +53,14 @@ def test_build_episode_chunks_slices_windows_with_speech_hints(user_track):
     # Partial overlap marks the chunk as speech.
     edge = build_episode_chunks(samples, start_s=0.0, end_s=2.0, words=[{"start_s": 1.5, "end_s": 2.5}])
     assert [chunk["is_speech"] for chunk in edge] == [False, True]
+
+
+def test_padded_tail_does_not_count_a_word_past_the_real_audio(user_track):
+    _, samples = user_track
+    chunks = build_episode_chunks(samples, start_s=0.0, end_s=0.2, words=[{"start_s": 0.5, "end_s": 0.8}])
+    assert len(chunks) == 1
+    assert chunks[0]["is_speech"] is False
+    assert chunks[0]["start_s"] == pytest.approx(0.0)
 
 
 def test_build_episode_chunks_pads_the_final_chunk_and_rejects_bad_windows(user_track):
@@ -135,6 +147,28 @@ def test_dataset_emits_episode_columns(user_track, tmp_path):
     assert interruption["duplex_episode"]["event"]["interrupt_speech_onset_s"] == pytest.approx(0.5)
     assert interruption["duplex_episode"]["event"]["interrupt_speech_end_s"] == pytest.approx(2.0)
     assert interruption["dialogue_id"] is None
+
+
+def test_interruption_lead_in_is_split_from_the_clip(user_track, tmp_path):
+    spec = DuplexEpisodeSpec(
+        episode_id="dd-interruption-0001",
+        axis=AXIS_INTERRUPTION,
+        user_audio_ref=user_track[0],
+        start_s=0.0,
+        end_s=4.0,
+        event=DuplexEpisodeEvent(axis=AXIS_INTERRUPTION, interrupt_speech_onset_s=2.0, interrupt_speech_end_s=3.0),
+        interrupt_speech_s=(2.0, 3.0),
+        lead_in_end_s=1.0,
+    )
+    assert interruption_feed_spans(spec) == ((0.0, 1.0), (2.0, 4.0))
+    parquet = tmp_path / "lead_in.parquet"
+    words = [{"start_s": 0.2, "end_s": 0.8}, {"start_s": 2.2, "end_s": 2.8}]
+    pd.DataFrame([_row(spec, words)]).to_parquet(parquet)
+    episode = DuplexEpisodeDataset([str(parquet)])[0]["duplex_episode"]
+    assert len(episode["chunks"]) == 1
+    assert len(episode["inject_clip_chunks"]) == 2
+    assert episode["chunks"][0]["is_speech"] is True
+    assert [chunk["is_speech"] for chunk in episode["inject_clip_chunks"]] == [True, False]
 
 
 def test_build_episode_chunks_rejects_a_start_before_the_track():
