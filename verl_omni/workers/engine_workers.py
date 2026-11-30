@@ -692,6 +692,128 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Manual control of load/offload"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
+    def _configure_actor_engine_batching(
+        self,
+        actor_training_config: TrainingWorkerConfig,
+        model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig,
+        is_diffusion: bool,
+    ) -> None:
+        if is_diffusion:
+            # Diffusion models don't use dynamic batching or token packing.
+            # Only micro_batch_size_per_gpu configs are needed.
+            actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                self.config.actor.ppo_micro_batch_size_per_gpu
+            )
+            actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
+            if actor_infer_micro_bsz is None:
+                actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
+            actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
+            assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
+                "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
+                "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
+            )
+            return
+
+        actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
+        rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
+        assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
+
+        actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
+        actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
+            "log_prob_max_token_len_per_gpu", None
+        )
+        actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
+            "log_prob_micro_batch_size_per_gpu", None
+        )
+        actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
+            "ppo_max_token_len_per_gpu", None
+        )
+        actor_training_config.engine_config.micro_batch_size_per_gpu = self.config.actor.ppo_micro_batch_size_per_gpu
+        actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+
+        if actor_use_dynamic_bsz:
+            assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
+            assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
+        else:
+            assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
+            assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+
+    def _build_actor_loss_fn(
+        self,
+        actor_config: ActorConfig,
+        distillation_config: Optional[DistillationConfig],
+        is_diffusion: bool,
+    ):
+        actor_model_type = actor_config.model_config.get("model_type", "language_model")
+        # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
+        if is_diffusion:
+            return partial(diffusion_loss, config=actor_config)
+        if (
+            actor_model_type == "omni_model"
+            and getattr(actor_config, "trainer_type", "policy_gradient") == "direct_preference"
+        ):
+            return partial(omni_loss, config=actor_config)
+        if self.distillation_enabled:
+            loss_mode = distillation_config.distillation_loss.loss_mode
+            if loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config):
+                from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+
+                return partial(
+                    omni_distillation_ppo_loss,
+                    config=actor_config,
+                    distillation_config=distillation_config,
+                )
+            return partial(distillation_ppo_loss, config=actor_config, distillation_config=distillation_config)
+        return partial(ppo_loss, config=actor_config)
+
+    def _init_ema_teacher_state(self, distillation_config: Optional[DistillationConfig]) -> None:
+        if not (
+            distillation_config is not None
+            and is_self_distillation_enabled(distillation_config)
+            and distillation_config.self_teacher.teacher_source == "ema"
+        ):
+            return
+        from verl_omni.trainer.distillation.self_distillation import EMATeacherState
+
+        self._ema_teacher_state = EMATeacherState(decay=distillation_config.self_teacher.ema_decay)
+        actor_module = self._get_actor_ema_module()
+        if actor_module is None:
+            raise RuntimeError(
+                "distillation.self_teacher.teacher_source='ema' requires the actor engine to expose "
+                "a torch.nn.Module (or sequence of nn.Module chunks), but none was found."
+            )
+        self._ema_teacher_state.initialize(actor_module)
+
+    def _init_actor_model(
+        self,
+        model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig,
+        is_diffusion: bool,
+    ) -> None:
+        actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
+        actor_config.model_config = model_config
+        if actor_config.model_config.get("model_type", "language_model") == "omni_model":
+            actor_config.model_config.trainer_type = getattr(actor_config, "trainer_type", "policy_gradient")
+        distillation_config: Optional[DistillationConfig] = (
+            omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
+        )
+
+        actor_training_config = TrainingWorkerConfig(
+            model_type=actor_config.model_config.get("model_type", "language_model"),
+            model_config=actor_config.model_config,
+            engine_config=actor_config.engine,
+            optimizer_config=actor_config.optim,
+            checkpoint_config=actor_config.checkpoint,
+            profiler_config=actor_config.profiler,
+        )
+
+        self._configure_actor_engine_batching(actor_training_config, model_config, is_diffusion)
+        self.loss_fn = self._build_actor_loss_fn(actor_config, distillation_config, is_diffusion)
+        self.actor = TrainingWorker(config=actor_training_config)
+        self.actor.reset()
+        self.actor.set_loss_fn(self.loss_fn)
+        self._init_ema_teacher_state(distillation_config)
+        self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
         model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
@@ -765,108 +887,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. build actor model
         if "actor" in self.role:
-            actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
-            actor_config.model_config = model_config
-            if actor_config.model_config.get("model_type", "language_model") == "omni_model":
-                actor_config.model_config.trainer_type = getattr(actor_config, "trainer_type", "policy_gradient")
-            distillation_config: Optional[DistillationConfig] = (
-                omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
-            )
-
-            actor_training_config = TrainingWorkerConfig(
-                model_type=actor_config.model_config.get("model_type", "language_model"),
-                model_config=actor_config.model_config,
-                engine_config=actor_config.engine,
-                optimizer_config=actor_config.optim,
-                checkpoint_config=actor_config.checkpoint,
-                profiler_config=actor_config.profiler,
-            )
-
-            if is_diffusion:
-                # Diffusion models don't use dynamic batching or token packing.
-                # Only micro_batch_size_per_gpu configs are needed.
-                actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                    self.config.actor.ppo_micro_batch_size_per_gpu
-                )
-                actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
-                if actor_infer_micro_bsz is None:
-                    actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
-                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
-                assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
-                    "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
-                    "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
-                )
-            else:
-                actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
-                rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
-                assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
-
-                # assign engine configs
-                actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
-                actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
-                    "log_prob_max_token_len_per_gpu", None
-                )
-                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
-                    "log_prob_micro_batch_size_per_gpu", None
-                )
-                actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
-                    "ppo_max_token_len_per_gpu", None
-                )
-                actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                    self.config.actor.ppo_micro_batch_size_per_gpu
-                )
-                actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
-
-                if actor_use_dynamic_bsz:
-                    assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
-                    assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
-                else:
-                    assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
-                    assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
-            actor_model_type = actor_config.model_config.get("model_type", "language_model")
-            # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
-            if is_diffusion:
-                self.loss_fn = partial(diffusion_loss, config=actor_config)
-            elif (
-                actor_model_type == "omni_model"
-                and getattr(actor_config, "trainer_type", "policy_gradient") == "direct_preference"
-            ):
-                self.loss_fn = partial(omni_loss, config=actor_config)
-            elif self.distillation_enabled:
-                loss_mode = distillation_config.distillation_loss.loss_mode
-                if loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config):
-                    from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
-
-                    self.loss_fn = partial(
-                        omni_distillation_ppo_loss,
-                        config=actor_config,
-                        distillation_config=distillation_config,
-                    )
-                else:
-                    self.loss_fn = partial(
-                        distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
-                    )
-            else:
-                self.loss_fn = partial(ppo_loss, config=actor_config)
-            self.actor = TrainingWorker(config=actor_training_config)
-            self.actor.reset()
-            self.actor.set_loss_fn(self.loss_fn)
-            if (
-                distillation_config is not None
-                and is_self_distillation_enabled(distillation_config)
-                and distillation_config.self_teacher.teacher_source == "ema"
-            ):
-                from verl_omni.trainer.distillation.self_distillation import EMATeacherState
-
-                self._ema_teacher_state = EMATeacherState(decay=distillation_config.self_teacher.ema_decay)
-                actor_module = self._get_actor_ema_module()
-                if actor_module is None:
-                    raise RuntimeError(
-                        "distillation.self_teacher.teacher_source='ema' requires the actor engine to expose "
-                        "a torch.nn.Module (or sequence of nn.Module chunks), but none was found."
-                    )
-                self._ema_teacher_state.initialize(actor_module)
-            self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
+            self._init_actor_model(model_config, is_diffusion)
 
         # 2.5 build frozen teachers for diffusion on-policy distillation
         if self.distillation_enabled and is_diffusion:
