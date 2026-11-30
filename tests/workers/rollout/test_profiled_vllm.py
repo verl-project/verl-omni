@@ -35,7 +35,7 @@ class TestVllmProfiler:
 
         server = ProfiledVLLMHttpServer.__new__(ProfiledVLLMHttpServer)
         server.node_rank = 0
-        server.profiler_controller = Mock(_tool="nsys")
+        server.profiler_controller = Mock(config=SimpleNamespace(tool="nsys"))
         server.profiler_controller.check_enable.return_value = True
         server.profiler_controller.check_this_rank.return_value = True
         server.profiler_controller.is_discrete_mode.return_value = False
@@ -52,7 +52,7 @@ class TestVllmProfiler:
         [("nsys", False, False), ("nsys", True, False), ("torch", True, True), ("torch", False, False)],
     )
     def test_should_profile_selects_only_engine_profilers(self, server, tool, discrete, expected):
-        server.profiler_controller._tool = tool
+        server.profiler_controller.config.tool = tool
         server.profiler_controller.is_discrete_mode.return_value = discrete
         assert server._should_profile() is expected
 
@@ -96,9 +96,9 @@ class TestVllmProfiler:
         ids=["torch-context", "torch-engine-options", "nsys"],
     )
     async def test_start_stop_profile(self, backend, server, tool, discrete, kwargs, expected_calls, collect_traces):
-        server.profiler_controller._tool = tool
+        server.profiler_controller.config.tool = tool
         server.profiler_controller.is_discrete_mode.return_value = discrete
-        server.profiler_controller.config = ProfilerConfig(save_path="/tmp/test", tool_config=None)
+        server.profiler_controller.config = ProfilerConfig(tool=tool, save_path="/tmp/test", tool_config=None)
         server.replica_rank = 3
         server.replica_world_size = 2
         server.profiler_keep_global_ranks = {6}
@@ -123,7 +123,7 @@ class TestVllmProfiler:
     @pytest.mark.asyncio
     async def test_start_profile_preserves_vllm_033_profiler_kwargs(self, backend, server, monkeypatch):
         monkeypatch.setattr(backend, "_VLLM_VERSION", backend.version.parse("0.33.0"))
-        server.profiler_controller._tool = "torch"
+        server.profiler_controller.config.tool = "torch"
         server.profiler_controller.is_discrete_mode.return_value = True
 
         async def start_profile(
@@ -147,7 +147,7 @@ class TestVllmProfiler:
     async def test_skipped_engine_does_not_collect_traces(
         self, backend, server, tool, server_calls, node_rank, enabled, selected
     ):
-        server.profiler_controller._tool = tool
+        server.profiler_controller.config.tool = tool
         server.profiler_controller.is_discrete_mode.return_value = True
         server.node_rank = node_rank
         server.profiler_controller.check_enable.return_value = enabled
@@ -176,7 +176,7 @@ class TestVllmProfiler:
         )
         server.replica_rank = 3
         server.node_rank = 1
-        with patch("verl_omni.utils.profiling.vllm.build_rollout_dist_profiler") as build_profiler:
+        with patch.object(backend, "build_rollout_dist_profiler") as build_profiler:
             server._init_profiler()
 
         build_profiler.assert_called_once_with(3, 2, config=profiler_config, tool_config=NsightToolConfig())

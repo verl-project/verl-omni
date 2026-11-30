@@ -20,10 +20,10 @@ from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
 
 from verl_omni.utils.profiling import ray_profile
 from verl_omni.utils.profiling.ray_profile import (
+    _create_gpu_metrics_profiler,
     _GpuMetricsProfilerActor,
     _GpuMetricsProfilerManager,
     _RayActorProfilerMixin,
-    create_gpu_metrics_profiler,
 )
 
 
@@ -131,7 +131,7 @@ def test_create_gpu_metrics_profiler_skips_disabled_collection():
         patch.object(ray_profile, "_build_gpu_metrics_nsight_launch_options"),
         patch.object(ray_profile, "_GpuMetricsProfilerActor") as actor_class,
     ):
-        assert create_gpu_metrics_profiler(config) is None
+        assert _create_gpu_metrics_profiler(config) is None
     is_enabled.assert_called_once_with(config)
     actor_class.options.return_value.remote.assert_not_called()
 
@@ -162,7 +162,7 @@ def test_create_gpu_metrics_profiler(hook_settings):
     ):
         platform.return_value.ray_noset_envvars.return_value = ["NOSET_DEVICE"]
         context.return_value.get_node_id.return_value = "controller-node"
-        manager = create_gpu_metrics_profiler(config)
+        manager = _create_gpu_metrics_profiler(config)
 
     is_enabled.assert_called_once_with(config)
     build_options.assert_called_once_with(config)

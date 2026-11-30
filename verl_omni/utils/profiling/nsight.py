@@ -20,34 +20,32 @@ from dataclasses import is_dataclass, replace
 
 from omegaconf import OmegaConf, open_dict
 from verl.utils.profiler.nsight import (
-    _config_select,
-    _profile_rank_selected,
-    _render_nsight_output_name,
-    _resolve_nsight_capture_options,
-    _rollout_replica_ranks,
+    config_select,
+    profile_rank_selected,
+    render_nsight_output_name,
+    resolve_nsight_capture_options,
+    rollout_replica_ranks,
 )
 
 
 def _ray_actor_profile_enabled(profiler_config) -> bool:
     """Return whether Nsight profiling is enabled for a standalone actor."""
-    return _config_select(profiler_config, "tool") == "nsys" and _config_select(
-        profiler_config, "enable", default=False
-    )
+    return config_select(profiler_config, "tool") == "nsys" and config_select(profiler_config, "enable", default=False)
 
 
-def resolve_ray_actor_profiler_config(profiler_config, config):
+def _resolve_ray_actor_profiler_config(profiler_config, config):
     """Resolve capture options in a copied role config, keeping output templates unrendered."""
-    if _config_select(profiler_config, "tool") != "nsys":
+    if config_select(profiler_config, "tool") != "nsys":
         return profiler_config
-    options_template = _config_select(profiler_config, "ray_actor_nsight_options")
+    options_template = config_select(profiler_config, "ray_actor_nsight_options")
     if options_template is None:
-        options_template = _config_select(config, "global_profiler.global_tool_config.nsys.worker_nsight_options")
+        options_template = config_select(config, "global_profiler.global_tool_config.nsys.worker_nsight_options")
     if options_template is None:
         return profiler_config
-    options_template = _resolve_nsight_capture_options(
+    options_template = resolve_nsight_capture_options(
         options_template,
-        _config_select(config, "global_profiler.steps"),
-        _config_select(config, "global_profiler.profile_continuous_steps", default=False),
+        config_select(config, "global_profiler.steps"),
+        config_select(config, "global_profiler.profile_continuous_steps", default=False),
     )
     if is_dataclass(profiler_config):
         return replace(profiler_config, ray_actor_nsight_options=options_template)
@@ -64,17 +62,17 @@ def resolve_ray_actor_profiler_config(profiler_config, config):
 
 def _render_ray_actor_nsight_options(profiler_config, *, rank: int, role: str) -> dict:
     """Copy shared options and render the output template for one actor."""
-    options_template = _config_select(profiler_config, "ray_actor_nsight_options")
+    options_template = config_select(profiler_config, "ray_actor_nsight_options")
     if options_template is None:
         raise ValueError("Nsight worker launch options are required for standalone Ray actor profiling")
     options = copy.deepcopy(
         OmegaConf.to_container(options_template) if OmegaConf.is_config(options_template) else options_template
     )
-    options["o"] = _render_nsight_output_name(options.get("o"), rank=rank, role=role)
+    options["o"] = render_nsight_output_name(options.get("o"), rank=rank, role=role)
     return options
 
 
-def build_ray_actor_nsight_launch_options(
+def _build_ray_actor_nsight_launch_options(
     profiler_config,
     *,
     rank: int,
@@ -86,11 +84,11 @@ def build_ray_actor_nsight_launch_options(
     servers are created as individual Ray actors. They therefore need the Nsight launch
     options attached at their own ``.options(...)`` call. ``{role}`` and ``{rank}`` in the
     configured output name are expanded for these actors. Managers resolve the global
-    capture window with ``resolve_ray_actor_profiler_config`` before calling this helper.
+    capture window with ``_resolve_ray_actor_profiler_config`` before calling this helper.
     """
-    if not _ray_actor_profile_enabled(profiler_config) or not _profile_rank_selected(profiler_config, rank):
+    if not _ray_actor_profile_enabled(profiler_config) or not profile_rank_selected(profiler_config, rank):
         return None
-    if _config_select(profiler_config, "tool_config.nsys.discrete", default=False):
+    if config_select(profiler_config, "tool_config.nsys.discrete", default=False):
         raise ValueError("Standalone Ray actor nsys profiling requires discrete=False")
     return _render_ray_actor_nsight_options(profiler_config, rank=rank, role=role)
 
@@ -105,10 +103,10 @@ def _build_rollout_ray_actor_nsight_launch_options(
     """Build Nsight options for the server processes of one rollout replica."""
     if not _ray_actor_profile_enabled(profiler_config):
         return None
-    ranks = _rollout_replica_ranks(_config_select(profiler_config, "ranks", default=[]) or [], replica_world_size)
-    if not _profile_rank_selected(profiler_config, replica_rank, ranks=ranks):
+    ranks = rollout_replica_ranks(config_select(profiler_config, "ranks", default=[]) or [], replica_world_size)
+    if not profile_rank_selected(profiler_config, replica_rank, ranks=ranks):
         return None
-    if _config_select(profiler_config, "tool_config.nsys.discrete", default=False):
+    if config_select(profiler_config, "tool_config.nsys.discrete", default=False):
         raise ValueError("Standalone Ray actor nsys profiling requires discrete=False")
     return _render_ray_actor_nsight_options(profiler_config, rank=replica_rank, role=role)
 
@@ -135,6 +133,6 @@ def _build_gpu_metrics_nsight_launch_options(config) -> dict:
         raise ValueError("gpu_metrics_nsight_options must not be empty when GPU metrics profiling is enabled")
     if options.get("capture-range") != "cudaProfilerApi":
         raise ValueError("GPU metrics profiling requires capture-range=cudaProfilerApi")
-    return _resolve_nsight_capture_options(
+    return resolve_nsight_capture_options(
         options, config.global_profiler.steps, config.global_profiler.profile_continuous_steps
     )

@@ -35,7 +35,7 @@ def test_manager_resolves_profiler_in_a_private_rollout_config():
     with (
         patch.object(LLMServerManager, "rollout_replica_class", Mock(), create=True),
         patch(
-            "verl_omni.utils.profiling.llm_server.resolve_ray_actor_profiler_config", return_value=resolved
+            "verl_omni.utils.profiling.llm_server._resolve_ray_actor_profiler_config", return_value=resolved
         ) as resolve,
     ):
         manager = LLMServerManager(config)

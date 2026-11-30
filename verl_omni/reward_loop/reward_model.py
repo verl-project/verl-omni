@@ -25,7 +25,7 @@ from verl.single_controller.ray.base import split_resource_pool
 
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.utils.profiling.llm_server import ProfiledRewardModelManager as RewardModelManager
-from verl_omni.utils.profiling.nsight import resolve_ray_actor_profiler_config
+from verl_omni.utils.profiling.nsight import _resolve_ray_actor_profiler_config
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
     NativeRewardModelConfig,
@@ -78,7 +78,7 @@ class MultiRewardModelManager:
             if isinstance(model, EngineRewardModelConfig):
                 model_config = _prepare_engine_config(model, base_config, fallback_model)
                 if model_config.rollout.get("profiler") is not None:
-                    model_config.rollout.profiler = resolve_ray_actor_profiler_config(
+                    model_config.rollout.profiler = _resolve_ray_actor_profiler_config(
                         model_config.rollout.profiler, config
                     )
                 self.models[name] = EngineManagedRewardModel(

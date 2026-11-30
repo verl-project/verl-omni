@@ -20,7 +20,7 @@ import copy
 from verl.experimental.reward_loop.reward_model import RewardModelManager
 from verl.workers.rollout.llm_server import LLMServerManager
 
-from .nsight import resolve_ray_actor_profiler_config
+from .nsight import _resolve_ray_actor_profiler_config
 
 
 class ProfiledLLMServerManager(LLMServerManager):
@@ -31,7 +31,7 @@ class ProfiledLLMServerManager(LLMServerManager):
         self.rollout_config = copy.deepcopy(config.actor_rollout_ref.rollout)
         self.rollout_replica_class = _profiled_replica_class(self.rollout_replica_class, self.rollout_config)
         if self.rollout_config.get("profiler") is not None:
-            self.rollout_config.profiler = resolve_ray_actor_profiler_config(self.rollout_config.profiler, config)
+            self.rollout_config.profiler = _resolve_ray_actor_profiler_config(self.rollout_config.profiler, config)
 
 
 def _profiled_replica_class(replica_class, rollout_config):
@@ -48,4 +48,5 @@ class ProfiledRewardModelManager(RewardModelManager):
     """Use the local server integration for standard vLLM reward models."""
 
     def _get_rollout_replica_class(self, rollout_config):
+        """Select a profiled replica while preserving custom implementations."""
         return _profiled_replica_class(super()._get_rollout_replica_class(rollout_config), rollout_config)

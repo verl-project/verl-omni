@@ -19,7 +19,7 @@ from verl.utils.device import is_cuda_available
 from verl.utils.profiler import build_controller_nsight_launch_options
 
 
-def build_controller_runner_options(config) -> dict:
+def _build_controller_runner_options(config) -> dict:
     """Build the TaskRunner actor options for controller Nsight capture."""
     if (
         is_cuda_available

@@ -23,9 +23,9 @@ from verl.plugin.platform import get_platform
 
 from verl_omni.utils.profiling.llm_server import ProfiledRewardModelManager as RewardModelManager
 from verl_omni.utils.profiling.nsight import (
+    _build_ray_actor_nsight_launch_options,
     _ray_actor_profile_enabled,
-    build_ray_actor_nsight_launch_options,
-    resolve_ray_actor_profiler_config,
+    _resolve_ray_actor_profiler_config,
 )
 from verl_omni.utils.profiling.ray_profile import _RayActorProfilerMixin
 
@@ -37,6 +37,7 @@ class ProfiledRewardLoopWorker(_RayActorProfilerMixin, RewardLoopWorker):
 class ProfiledRewardLoopManager(RewardLoopManager):
     """Initialize and control profiling after reward workers are created."""
 
+    # Subclasses may override to select the worker implementation.
     _reward_loop_worker_class = ProfiledRewardLoopWorker
 
     def __init__(self, config, rm_resource_pool=None):
@@ -44,18 +45,20 @@ class ProfiledRewardLoopManager(RewardLoopManager):
         self._init_reward_loop_profilers()
 
     def _create_reward_model_manager(self, config, resource_pool):
+        """Resolve a private config before creating the profiled reward model manager."""
         reward_model_config = copy.deepcopy(config)
         profiler_config = reward_model_config.rollout.get("profiler")
         if profiler_config is not None:
-            reward_model_config.rollout.profiler = resolve_ray_actor_profiler_config(profiler_config, self.config)
+            reward_model_config.rollout.profiler = _resolve_ray_actor_profiler_config(profiler_config, self.config)
         return RewardModelManager(reward_model_config, resource_pool)
 
     def _init_reward_loop_workers(self):
+        """Create workers using _reward_loop_worker_class; subclasses may override."""
         self.reward_loop_workers_class = ray.remote(self._reward_loop_worker_class)
         self.reward_loop_workers = []
         num_workers = self.config.reward.num_workers
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
-        profiler_config = resolve_ray_actor_profiler_config(getattr(self.config.reward, "profiler", None), self.config)
+        profiler_config = _resolve_ray_actor_profiler_config(getattr(self.config.reward, "profiler", None), self.config)
 
         for i in range(num_workers):
             # Round-robin scheduling over the all nodes
@@ -68,7 +71,7 @@ class ProfiledRewardLoopManager(RewardLoopManager):
                     soft=True,
                 ),
             }
-            nsight_options = build_ray_actor_nsight_launch_options(
+            nsight_options = _build_ray_actor_nsight_launch_options(
                 profiler_config,
                 rank=i,
                 role="reward_loop",
@@ -86,8 +89,8 @@ class ProfiledRewardLoopManager(RewardLoopManager):
             )
 
     def _init_reward_loop_profilers(self) -> None:
-        """Initialize profiling after all reward-loop workers have been created."""
-        profiler_config = resolve_ray_actor_profiler_config(getattr(self.config.reward, "profiler", None), self.config)
+        """Initialize profilers after worker creation; subclasses may override."""
+        profiler_config = _resolve_ray_actor_profiler_config(getattr(self.config.reward, "profiler", None), self.config)
         self._profile_reward_loop_workers = _ray_actor_profile_enabled(profiler_config)
         if self._profile_reward_loop_workers:
             ray.get(

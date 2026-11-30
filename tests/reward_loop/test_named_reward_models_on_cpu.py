@@ -1858,7 +1858,7 @@ def test_named_engine_resolves_profiler_after_model_overrides(monkeypatch):
         observed.append(model_config)
         return SimpleNamespace(get_router_address=lambda: "router")
 
-    monkeypatch.setattr(reward_model_module, "resolve_ray_actor_profiler_config", resolve)
+    monkeypatch.setattr(reward_model_module, "_resolve_ray_actor_profiler_config", resolve)
     monkeypatch.setattr(reward_model_module, "RewardModelManager", create_manager)
     monkeypatch.setattr(reward_model_module, "split_resource_pool", lambda pool, sizes: [pool])
 

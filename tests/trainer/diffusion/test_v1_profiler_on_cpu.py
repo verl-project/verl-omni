@@ -275,7 +275,7 @@ def test_trainer_init_creates_metrics_profiler(monkeypatch):
     trainer.on_init_end = Mock()
     metrics = object()
     create_metrics = Mock(return_value=metrics)
-    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.trainer_base.create_gpu_metrics_profiler", create_metrics)
+    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.trainer_base._create_gpu_metrics_profiler", create_metrics)
 
     trainer.init()
 

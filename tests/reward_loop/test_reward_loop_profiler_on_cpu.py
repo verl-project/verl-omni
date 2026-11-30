@@ -64,9 +64,9 @@ def test_worker_creation_attaches_nsight_options(manager, options, expected_runt
         ),
         patch.object(reward_loop.ray.util.scheduling_strategies, "NodeAffinitySchedulingStrategy"),
         patch.object(
-            reward_loop, "resolve_ray_actor_profiler_config", return_value=sentinel.profiler_config
+            reward_loop, "_resolve_ray_actor_profiler_config", return_value=sentinel.profiler_config
         ) as resolve,
-        patch.object(reward_loop, "build_ray_actor_nsight_launch_options", return_value=options) as build_options,
+        patch.object(reward_loop, "_build_ray_actor_nsight_launch_options", return_value=options) as build_options,
         patch.object(reward_loop, "get_platform") as platform,
     ):
         platform.return_value.ray_noset_envvars.return_value = ["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"]
@@ -93,7 +93,7 @@ def test_manager_initializes_and_controls_worker_profilers(manager, enabled, sto
         worker.stop_profile.remote.return_value = f"stop-{rank}"
     with (
         patch.object(
-            reward_loop, "resolve_ray_actor_profiler_config", return_value=sentinel.profiler_config
+            reward_loop, "_resolve_ray_actor_profiler_config", return_value=sentinel.profiler_config
         ) as resolve,
         patch.object(reward_loop, "_ray_actor_profile_enabled", return_value=enabled) as is_enabled,
         patch.object(reward_loop.ray, "get") as get,
@@ -137,7 +137,7 @@ def test_constructor_resolves_a_private_reward_model_config_and_initializes_work
         patch.object(reward_loop.ray, "remote"),
         patch("verl.experimental.reward_loop.reward_loop.resolve_reward_manager_cls"),
         patch.object(reward_loop, "RewardModelManager") as model_manager,
-        patch.object(reward_loop, "resolve_ray_actor_profiler_config", return_value=resolved) as resolve,
+        patch.object(reward_loop, "_resolve_ray_actor_profiler_config", return_value=resolved) as resolve,
         patch.object(RewardLoopManager, "_init_reward_loop_workers") as create_workers,
         patch.object(RewardLoopManager, "_init_reward_loop_profilers") as init_profilers,
     ):

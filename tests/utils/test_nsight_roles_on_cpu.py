@@ -21,12 +21,12 @@ from verl.utils.profiler.config import ProfilerConfig
 
 from verl_omni.utils.profiling.nsight import (
     _build_gpu_metrics_nsight_launch_options,
+    _build_ray_actor_nsight_launch_options,
     _build_rollout_ray_actor_nsight_launch_options,
     _is_gpu_metrics_profile_enabled,
     _ray_actor_profile_enabled,
     _render_ray_actor_nsight_options,
-    build_ray_actor_nsight_launch_options,
-    resolve_ray_actor_profiler_config,
+    _resolve_ray_actor_profiler_config,
 )
 
 
@@ -74,9 +74,9 @@ def test_resolve_ray_actor_profiler_config(profiler_config, expected_options):
     original_role = copy.deepcopy(profiler_config)
     original_global = copy.deepcopy(config)
     with patch(
-        "verl_omni.utils.profiling.nsight._resolve_nsight_capture_options", return_value={"o": "resolved"}
+        "verl_omni.utils.profiling.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}
     ) as resolve_options:
-        result = resolve_ray_actor_profiler_config(profiler_config, config)
+        result = _resolve_ray_actor_profiler_config(profiler_config, config)
     resolve_options.assert_called_once_with(expected_options, [1], False)
     assert type(result) is type(profiler_config)
     assert result is not profiler_config
@@ -91,7 +91,7 @@ def test_resolve_ray_actor_profiler_config(profiler_config, expected_options):
 
 @pytest.mark.parametrize("profiler_config", [None, ProfilerConfig(tool="torch"), ProfilerConfig(tool="nsys")])
 def test_resolve_ray_actor_profiler_config_without_nsight_options_is_unchanged(profiler_config):
-    assert resolve_ray_actor_profiler_config(profiler_config, {}) == profiler_config
+    assert _resolve_ray_actor_profiler_config(profiler_config, {}) == profiler_config
 
 
 @pytest.mark.parametrize(
@@ -153,7 +153,7 @@ def test_build_gpu_metrics_nsight_launch_options():
         }
     )
     with patch(
-        "verl_omni.utils.profiling.nsight._resolve_nsight_capture_options", return_value={"o": "resolved"}
+        "verl_omni.utils.profiling.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}
     ) as resolve_options:
         result = _build_gpu_metrics_nsight_launch_options(config)
     resolve_options.assert_called_once_with(options, [1], False)
@@ -192,7 +192,7 @@ def test_ray_actor_profile_enabled(config, expected):
 )
 def test_render_ray_actor_nsight_options(config, output, expected):
     original_config = copy.deepcopy(config)
-    with patch("verl_omni.utils.profiling.nsight._render_nsight_output_name", return_value="rendered") as render_output:
+    with patch("verl_omni.utils.profiling.nsight.render_nsight_output_name", return_value="rendered") as render_output:
         result = _render_ray_actor_nsight_options(config, rank=1, role="reward_loop")
     render_output.assert_called_once_with(output, rank=1, role="reward_loop")
     assert type(result) is dict
@@ -215,12 +215,12 @@ def test_build_ray_actor_nsight_launch_options(enabled, selected, expected):
     config = ProfilerConfig(tool_config={})
     with (
         patch("verl_omni.utils.profiling.nsight._ray_actor_profile_enabled", return_value=enabled) as profile_enabled,
-        patch("verl_omni.utils.profiling.nsight._profile_rank_selected", return_value=selected) as select_rank,
+        patch("verl_omni.utils.profiling.nsight.profile_rank_selected", return_value=selected) as select_rank,
         patch(
             "verl_omni.utils.profiling.nsight._render_ray_actor_nsight_options", return_value={"o": "rendered"}
         ) as render,
     ):
-        result = build_ray_actor_nsight_launch_options(config, rank=1, role="reward_loop")
+        result = _build_ray_actor_nsight_launch_options(config, rank=1, role="reward_loop")
     assert result == expected
     if expected is not None:
         profile_enabled.assert_any_call(config)
@@ -237,8 +237,8 @@ def test_build_rollout_ray_actor_nsight_launch_options(enabled, selected, expect
     config = ProfilerConfig(ranks=[0], tool_config={})
     with (
         patch("verl_omni.utils.profiling.nsight._ray_actor_profile_enabled", return_value=enabled) as profile_enabled,
-        patch("verl_omni.utils.profiling.nsight._rollout_replica_ranks", return_value=[7]) as map_ranks,
-        patch("verl_omni.utils.profiling.nsight._profile_rank_selected", return_value=selected) as select_rank,
+        patch("verl_omni.utils.profiling.nsight.rollout_replica_ranks", return_value=[7]) as map_ranks,
+        patch("verl_omni.utils.profiling.nsight.profile_rank_selected", return_value=selected) as select_rank,
         patch(
             "verl_omni.utils.profiling.nsight._render_ray_actor_nsight_options", return_value={"o": "rendered"}
         ) as render,
@@ -257,7 +257,7 @@ def test_build_rollout_ray_actor_nsight_launch_options(enabled, selected, expect
 @pytest.mark.parametrize(
     "build_options, rank_kwargs",
     [
-        (build_ray_actor_nsight_launch_options, {"rank": 0}),
+        (_build_ray_actor_nsight_launch_options, {"rank": 0}),
         (_build_rollout_ray_actor_nsight_launch_options, {"replica_rank": 0, "replica_world_size": 1}),
     ],
     ids=["actor", "rollout"],
@@ -266,7 +266,7 @@ def test_ray_actor_launch_options_reject_discrete_mode(build_options, rank_kwarg
     config = ProfilerConfig(tool_config={"nsys": {"discrete": True}})
     with (
         patch("verl_omni.utils.profiling.nsight._ray_actor_profile_enabled", return_value=True),
-        patch("verl_omni.utils.profiling.nsight._profile_rank_selected", return_value=True),
+        patch("verl_omni.utils.profiling.nsight.profile_rank_selected", return_value=True),
         pytest.raises(ValueError, match="discrete"),
     ):
         build_options(config, role="rollout", **rank_kwargs)

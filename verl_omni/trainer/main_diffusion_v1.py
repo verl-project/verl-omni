@@ -27,7 +27,7 @@ from verl.utils.import_utils import load_class_from_fqn
 
 from verl_omni.utils.config import validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.profiler import build_controller_runner_options
+from verl_omni.utils.profiler import _build_controller_runner_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     get_reward_model_entries,
@@ -73,7 +73,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     if task_runner_class is None:
         task_runner_class = DiffusionTaskRunnerV1
 
-    runner_options = build_controller_runner_options(config)
+    runner_options = _build_controller_runner_options(config)
     runner = task_runner_class.options(**runner_options).remote() if runner_options else task_runner_class.remote()
     ray.get(runner.run.remote(config))
 

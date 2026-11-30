@@ -24,7 +24,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from verl.plugin.platform import get_platform
 from verl.utils.device import get_device_name
 
-from verl_omni.utils.profiling.nsight import build_ray_actor_nsight_launch_options, resolve_ray_actor_profiler_config
+from verl_omni.utils.profiling.nsight import _build_ray_actor_nsight_launch_options, _resolve_ray_actor_profiler_config
 
 
 class _IndexedResourcePool:
@@ -142,10 +142,10 @@ def build_accelerator_reward_workers(
 
     accelerator_options = get_platform().ray_resource_options(1 / accelerator_resource_pool.max_colocate_count)
     workers = []
-    profiler_config = resolve_ray_actor_profiler_config(config.reward.profiler, config)
+    profiler_config = _resolve_ray_actor_profiler_config(config.reward.profiler, config)
     for worker_index, (placement_group, bundle_index) in enumerate(selected_bundles):
         options = dict(accelerator_options)
-        nsight_options = build_ray_actor_nsight_launch_options(
+        nsight_options = _build_ray_actor_nsight_launch_options(
             profiler_config, rank=profile_rank_offset + worker_index, role="reward_loop"
         )
         if nsight_options is not None:

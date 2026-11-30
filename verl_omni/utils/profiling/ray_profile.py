@@ -20,11 +20,11 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from verl.plugin.platform import get_platform
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
+from verl.utils.profiler.nsight import config_select
 from verl.utils.profiler.profile import DistProfiler
 
 from .nsight import (
     _build_gpu_metrics_nsight_launch_options,
-    _config_select,
     _is_gpu_metrics_profile_enabled,
 )
 
@@ -33,6 +33,7 @@ class _RayActorProfilerMixin:
     """Profiler lifecycle shared by independently launched Ray actors."""
 
     def init_profiler(self, rank: int, global_profiler_config, role: str) -> None:
+        """Initialize the rank-selected profiler from a role config before lifecycle RPCs."""
         config = omega_conf_to_dataclass(global_profiler_config, dataclass_type=ProfilerConfig)
         tool_config = (
             omega_conf_to_dataclass((config.tool_config or {}).get("nsys"), dataclass_type=NsightToolConfig)
@@ -42,9 +43,11 @@ class _RayActorProfilerMixin:
         self.profiler = DistProfiler(rank=rank, config=config, tool_config=tool_config, save_file_prefix=role)
 
     def start_profile(self, **kwargs) -> None:
+        """Start capture, forwarding the open parameter mapping to DistProfiler."""
         self.profiler.start(**kwargs)
 
     def stop_profile(self, run_command: bool = True) -> None:
+        """Stop capture and optionally run the configured finish command."""
         self.profiler.stop(run_command=run_command)
 
 
@@ -69,7 +72,7 @@ class _GpuMetricsProfilerManager:
         ray.get(self.actor.stop_profile.remote(run_command=run_command))
 
 
-def create_gpu_metrics_profiler(config) -> _GpuMetricsProfilerManager | None:
+def _create_gpu_metrics_profiler(config) -> _GpuMetricsProfilerManager | None:
     """Create the sole GPU-metrics actor without a separate readiness RPC.
 
     Ray orders actor method calls after construction, and the trainer synchronously waits for
@@ -87,10 +90,10 @@ def create_gpu_metrics_profiler(config) -> _GpuMetricsProfilerManager | None:
         save_path=global_profiler.save_path,
         tool_config={"nsys": NsightToolConfig(discrete=False)},
         ray_actor_nsight_options=nsight_options,
-        relocate_results=_config_select(global_profiler, "relocate_results", default=False),
-        finish_hook_cmd=_config_select(global_profiler, "finish_hook_cmd"),
-        finish_hook_all_ranks=_config_select(global_profiler, "finish_hook_all_ranks", default=False),
-        finish_hook_ranks=list(_config_select(global_profiler, "finish_hook_ranks", default=[]) or []),
+        relocate_results=config_select(global_profiler, "relocate_results", default=False),
+        finish_hook_cmd=config_select(global_profiler, "finish_hook_cmd"),
+        finish_hook_all_ranks=config_select(global_profiler, "finish_hook_all_ranks", default=False),
+        finish_hook_ranks=list(config_select(global_profiler, "finish_hook_ranks", default=[]) or []),
     )
 
     actor = _GpuMetricsProfilerActor.options(

@@ -50,7 +50,7 @@ from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
 from verl_omni.utils.fs import resolve_model_local_dir
-from verl_omni.utils.profiler import build_controller_runner_options
+from verl_omni.utils.profiler import _build_controller_runner_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     reward_pool_is_separate,
@@ -322,7 +322,7 @@ def launch_ray_task_runner(
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
 
-    runner_options = build_controller_runner_options(config)
+    runner_options = _build_controller_runner_options(config)
     runner = task_runner_class.options(**runner_options).remote() if runner_options else task_runner_class.remote()
     ray.get(runner.run.remote(config))
 

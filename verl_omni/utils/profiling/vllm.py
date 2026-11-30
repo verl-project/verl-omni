@@ -15,54 +15,30 @@
 
 """Nsight integration for vLLM-based rollout servers."""
 
-import logging
-
 import ray
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_visible_devices_keyword
-from verl.utils.profiler import build_rollout_dist_profiler, rollout_profiler_global_ranks
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
 
 from .nsight import _build_rollout_ray_actor_nsight_launch_options
-
-logger = logging.getLogger(__name__)
 
 
 class ProfiledVLLMHttpServer(vLLMHttpServer):
     """Control one Nsight session per server process tree."""
 
+    _supported_profiler_tools = ("torch", "npu", "nsys")
+
     def _init_profiler(self) -> None:
-        # used for controlling vllm server profiler
-        profiler_config = self.config.profiler
-        tool_config = None
-        if profiler_config is not None:
-            if profiler_config.tool in ["torch", "npu", "nsys"]:
-                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
-            else:
-                logger.warning(f"agent loop only support torch and npu profiler, got {profiler_config.tool}")
-                profiler_config = None
-        # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
-        # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
-        # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
-        self.replica_world_size = (
-            self.config.tensor_model_parallel_size
-            * self.config.data_parallel_size
-            * self.config.pipeline_model_parallel_size
-        )
-        self.profiler_controller = build_rollout_dist_profiler(
-            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
-        )
+        """Initialize the profiler and set the server report role."""
+        super()._init_profiler()
         self.profiler_controller.save_file_prefix = f"rollout_server_node_{self.node_rank}"
-        # A tp>1 engine profiles its whole replica, but the user asked for specific global GPU ranks;
-        # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.
-        self.profiler_keep_global_ranks = rollout_profiler_global_ranks(profiler_config)
 
     def _should_profile(self):
-        return self.profiler_controller._tool != "nsys" and super()._should_profile()
+        """Exclude server-controlled Nsight capture from engine profiling."""
+        return self.profiler_controller.config.tool != "nsys" and super()._should_profile()
 
     async def start_profile(self, **kwargs):
         """Start server capture or delegate to the engine profiler."""
-        if self.profiler_controller._tool == "nsys":
+        if self.profiler_controller.config.tool == "nsys":
             # One controller per Nsight session; its capture includes engine subprocesses.
             # Forwarding the same CUDA-profiler calls can discard repeated capture ranges.
             self.profiler_controller.start(**kwargs)
@@ -71,7 +47,7 @@ class ProfiledVLLMHttpServer(vLLMHttpServer):
 
     async def stop_profile(self):
         """Stop server capture without running a duplicate finish command."""
-        if self.profiler_controller._tool == "nsys":
+        if self.profiler_controller.config.tool == "nsys":
             self.profiler_controller.stop(run_command=False)
         else:
             await super().stop_profile()

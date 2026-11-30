@@ -25,7 +25,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
 from verl_omni.utils.asyncio_utils import await_owned
-from verl_omni.utils.profiling.nsight import build_ray_actor_nsight_launch_options, resolve_ray_actor_profiler_config
+from verl_omni.utils.profiling.nsight import _build_ray_actor_nsight_launch_options, _resolve_ray_actor_profiler_config
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -336,7 +336,7 @@ class OmniRewardLoopManager(ProfiledRewardLoopManager):
             raise ValueError("No alive Ray node with CPU resources is available for reward workers")
         workers = []
         rank_offset = len(self._flatten_worker_groups())
-        profiler_config = resolve_ray_actor_profiler_config(config.reward.profiler, config)
+        profiler_config = _resolve_ray_actor_profiler_config(config.reward.profiler, config)
         for index in range(config.reward.num_workers):
             options = {
                 "name": f"{name_prefix}_{index}",
@@ -344,7 +344,7 @@ class OmniRewardLoopManager(ProfiledRewardLoopManager):
                     node_id=node_ids[index % len(node_ids)], soft=True
                 ),
             }
-            nsight_options = build_ray_actor_nsight_launch_options(
+            nsight_options = _build_ray_actor_nsight_launch_options(
                 profiler_config, rank=rank_offset + index, role="reward_loop"
             )
             if nsight_options is not None:
@@ -364,10 +364,10 @@ class OmniRewardLoopManager(ProfiledRewardLoopManager):
             placement = model.placement
             workers = []
             rank_offset = len(self._flatten_worker_groups())
-            profiler_config = resolve_ray_actor_profiler_config(config.reward.profiler, config)
+            profiler_config = _resolve_ray_actor_profiler_config(config.reward.profiler, config)
             for index in range(placement.num_replicas):
                 options = {"num_cpus": placement.cpus_per_worker, "name": f"{name_prefix}_{index}"}
-                nsight_options = build_ray_actor_nsight_launch_options(
+                nsight_options = _build_ray_actor_nsight_launch_options(
                     profiler_config, rank=rank_offset + index, role="reward_loop"
                 )
                 if nsight_options is not None:

@@ -35,7 +35,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
 )
 from verl_omni.utils.config import resolve_lora_config, validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.profiler import build_controller_runner_options
+from verl_omni.utils.profiler import _build_controller_runner_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     reward_pool_is_separate,
@@ -150,7 +150,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
     if task_runner_class is None:
         task_runner_class = ray.remote(num_cpus=1)(TaskRunner)  # please make sure main_task is not scheduled on head
 
-    runner_options = build_controller_runner_options(config)
+    runner_options = _build_controller_runner_options(config)
     runner = task_runner_class.options(**runner_options).remote() if runner_options else task_runner_class.remote()
     ray.get(runner.run.remote(config))
 
