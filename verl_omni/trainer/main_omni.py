@@ -274,14 +274,14 @@ class RayTrainerTaskRunner:
         trainer.fit()
 
 
-def maybe_set_determinism_env(config) -> None:
+def maybe_set_determinism_env(config: Any) -> None:
     """Propagate determinism env vars before ``ray.init()`` when configured."""
     from verl_omni.utils.config import export_full_determinism_env
 
     export_full_determinism_env(config)
 
 
-def _normalize_v1_determinism_seed(config) -> None:
+def _normalize_v1_determinism_seed(config: Any) -> None:
     """Normalize a null rollout seed to 42 before delegating to pinned ``verl.trainer.main_ppo.run_ppo``.
 
     Pinned ``run_ppo`` exports ``PYTHONHASHSEED = str(config.actor_rollout_ref.rollout.seed)``

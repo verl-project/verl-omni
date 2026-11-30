@@ -89,17 +89,19 @@ Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=v
 
 ### Env export before `ray.init()`
 
-When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named `reward.models.<name>.rollout.full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (`maybe_set_determinism_env`) export the determinism **switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
+When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named `reward.models.<name>.rollout.full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (`maybe_set_determinism_env`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
 
-- `VERL_FULL_DETERMINISM=1`, `VLLM_BATCH_INVARIANT=1`, `PYTHONHASHSEED=<seed>`
+- `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`
 
-These are forwarded to every Ray actor via verl's `get_ppo_ray_runtime_env` (the runtime_env forward-list). They must be set before `ray.init()` so actors inherit them — too late if only set inside `_post_init`. The `NaiveRouter` subprocess (a `multiprocessing.Process` forked from an actor) reads `VERL_FULL_DETERMINISM` to activate crc32 routing, and the vLLM server reads `VLLM_BATCH_INVARIANT` to activate batch invariance.
+These are forwarded to every Ray actor via verl's `get_ppo_ray_runtime_env` (the runtime_env forward-list). They must be set before `ray.init()` so actors inherit them — too late if only set inside `_post_init`. The `NaiveRouter` subprocess (a `multiprocessing.Process` forked from an actor) reads `VERL_FULL_DETERMINISM` to activate crc32 routing.
 
-Only switch flags are exported here (mirroring verl's `main_ppo`); the floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `FLASH_ATTENTION_DETERMINISTIC`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are set inside each actor's `enable_full_determinism()`, so they do not pollute the normal training flow's environment.
+`VLLM_BATCH_INVARIANT=1` is **not** exported job-wide by `export_full_determinism_env`. Instead, each opted-in rollout server (`vLLMOmniHttpServer._post_init` and verl's `vLLMHttpServer.__init__`) sets `VLLM_BATCH_INVARIANT=1` per server before starting its engine, while `get_ppo_ray_runtime_env` defaults it to `"0"` for non-opted-in actors. Keeping the job-wide routing switch separate ensures that enabling `full_determinism=true` on one component (for example, a diffusion actor) does not force batch-invariant kernels or disable TF32 on a co-running non-deterministic vLLM server (for example, an OCR reward worker with `full_determinism=false`). (`actor_rollout_ref.actor.fsdp_config.batch_invariant=true` for true on-policy training remains separate and exports `BATCH_INVARIANT_ENV` job-wide via `export_batch_invariant_env()`.)
+
+The floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `FLASH_ATTENTION_DETERMINISTIC`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are likewise set inside each opted-in actor's `enable_full_determinism()`, so they do not pollute non-deterministic workers.
 
 ### 1. Batch invariance
 
-`VLLM_BATCH_INVARIANT=1` makes a request's output independent of which other requests are co-batched with it. This applies to the generative `/v1/chat/completions` path the GRM uses (unlike vLLM's `/classify` pooling endpoint, which is not covered by batch invariance — that path would require serializing with `max_num_seqs=1`; verl-omni's GRM does not use it).
+Each deterministic server sets `VLLM_BATCH_INVARIANT=1` before launching its engine, making a request's output independent of which other requests are co-batched with it. This applies to the generative `/v1/chat/completions` path the GRM uses (unlike vLLM's `/classify` pooling endpoint, which is not covered by batch invariance — that path would require serializing with `max_num_seqs=1`; verl-omni's GRM does not use it).
 
 Coverage is model- and hardware-dependent — see the [vLLM batch invariance docs](https://docs.vllm.ai/en/latest/features/batch_invariance/) (and [tested models](https://docs.vllm.ai/en/latest/features/batch_invariance/#tested-models)). If not covered, set `max_num_seqs=1` to serialize.
 
@@ -120,7 +122,7 @@ Each deterministic server (`vLLMOmniHttpServer`, reached via `rollout.name=vllm_
 | `torch.use_deterministic_algorithms(True, warn_only=True)` | deterministic ops |
 | `cudnn.deterministic=True, benchmark=False, enabled=False` | deterministic cuDNN |
 
-Because `VERL_SEED` is set only by a server whose own `full_determinism` is `true` (and is not forwarded globally via Ray `runtime_env`), enabling determinism on only one component (for example, GRM only) does not force deterministic kernels onto non-deterministic rollout workers.
+Because both `VERL_SEED` and `VLLM_BATCH_INVARIANT=1` are set only by a server whose own `full_determinism` is `true` (and are not forced job-wide by `export_full_determinism_env`), enabling determinism on only one component (for example, diffusion actor only or GRM only) does not force deterministic or batch-invariant kernels onto co-running non-deterministic servers.
 
 Each replica uses the same `seed` (not `replica_rank + seed`), so every replica starts from identical state. When `full_determinism=true`, both `ARStrategy` and `DiffusionStrategy` fall back to `rollout.seed` (default `42`) if an incoming request omits `seed`.
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -480,7 +481,7 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
     return ("default", *(adapter for adapter in adapters if adapter != "default"))
 
 
-def iter_deterministic_rollouts(config: Any):
+def iter_deterministic_rollouts(config: Any) -> Iterator[Any]:
     """Yield rollout configs with ``full_determinism=True`` across actor and reward models."""
     actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
     if actor_rollout is not None and actor_rollout.get("full_determinism", False):
@@ -505,7 +506,15 @@ def determinism_requested(config: Any) -> bool:
 
 
 def export_full_determinism_env(config: Any) -> bool:
-    """Set determinism switch env vars before ``ray.init()`` when requested.
+    """Set job-wide determinism routing switch env vars before ``ray.init()`` when requested.
+
+    Exports ``VERL_FULL_DETERMINISM=1`` (for deterministic router tie-breaking) and
+    ``PYTHONHASHSEED`` only. ``VLLM_BATCH_INVARIANT`` is intentionally left to each
+    opted-in rollout server (``vLLMOmniHttpServer._post_init`` /
+    ``vLLMHttpServer.__init__``) before its engine starts, so enabling
+    ``full_determinism`` on one component (for example, a diffusion actor) does not
+    force batch-invariant kernels or disable TF32 on a co-running non-deterministic
+    vLLM server (for example, an OCR reward worker with ``full_determinism=false``).
 
     Returns ``True`` if determinism env vars were exported, ``False`` otherwise.
     """
@@ -519,6 +528,5 @@ def export_full_determinism_env(config: Any) -> bool:
             seed = int(configured_seed)
             break
     os.environ["VERL_FULL_DETERMINISM"] = "1"
-    os.environ["VLLM_BATCH_INVARIANT"] = "1"
     os.environ["PYTHONHASHSEED"] = str(seed)
     return True

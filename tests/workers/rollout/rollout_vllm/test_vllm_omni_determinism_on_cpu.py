@@ -17,14 +17,38 @@ import os
 from types import SimpleNamespace
 
 import pytest
+import vllm.envs as vllm_envs
+from omegaconf import OmegaConf
+from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+from verl.workers.rollout.vllm_rollout import vllm_async_server
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
 
+from verl_omni.utils.config import export_full_determinism_env
 from verl_omni.workers.rollout.vllm_rollout import utils as worker_utils
 from verl_omni.workers.rollout.vllm_rollout.npu_utils import vLLMOmniNPUColocateWorkerExtension
 from verl_omni.workers.rollout.vllm_rollout.utils import vLLMOmniColocateWorkerExtension
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+
+_SERVER_ENV_KEYS = (
+    "VERL_FULL_DETERMINISM",
+    "VERL_SEED",
+    "VLLM_BATCH_INVARIANT",
+    "PYTHONHASHSEED",
+    "CUDA_VISIBLE_DEVICES",
+    "VERL_REPLICA_RANK",
+    "VERL_RAY_JOB_ID",
+    "VERL_ZMQ_BASE_VISIBLE_DEVICES",
+)
+
+
+def _clear_server_env(monkeypatch) -> None:
+    # Register every key with monkeypatch before deleting so teardown restores
+    # variables that were initially absent even after direct os.environ writes.
+    for key in _SERVER_ENV_KEYS:
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
 
 
 def _stub_worker_extension_hooks(monkeypatch):
@@ -89,9 +113,7 @@ def test_worker_extension_skips_determinism_without_flag_and_seed(monkeypatch, f
 )
 def test_server_post_init_exports_determinism_env_for_workers(monkeypatch, configured_seed, expected_seed):
     calls: list[int] = []
-    monkeypatch.delenv("VERL_FULL_DETERMINISM", raising=False)
-    monkeypatch.delenv("VERL_SEED", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    _clear_server_env(monkeypatch)
     monkeypatch.setattr(
         "verl.workers.engine.utils.enable_full_determinism",
         lambda *, seed: calls.append(seed),
@@ -117,9 +139,7 @@ def test_server_post_init_exports_determinism_env_for_workers(monkeypatch, confi
 
 def test_server_post_init_leaves_determinism_env_untouched_when_disabled(monkeypatch):
     calls: list[int] = []
-    monkeypatch.delenv("VERL_FULL_DETERMINISM", raising=False)
-    monkeypatch.delenv("VERL_SEED", raising=False)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    _clear_server_env(monkeypatch)
     monkeypatch.setattr(
         "verl.workers.engine.utils.enable_full_determinism",
         lambda *, seed: calls.append(seed),
@@ -141,6 +161,137 @@ def test_server_post_init_leaves_determinism_env_untouched_when_disabled(monkeyp
     assert "VERL_FULL_DETERMINISM" not in os.environ
     assert "VERL_SEED" not in os.environ
     assert "VLLM_BATCH_INVARIANT" not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("actor_det", "actor_seed", "rm_det", "rm_seed", "expected_job_seed"),
+    [
+        (True, 42, False, 42, "42"),
+        (False, 42, True, 77, "77"),
+    ],
+)
+def test_mixed_actor_and_vllm_reward_server_isolates_batch_invariant(
+    monkeypatch,
+    actor_det,
+    actor_seed,
+    rm_det,
+    rm_seed,
+    expected_job_seed,
+):
+    """Job-wide VERL_FULL_DETERMINISM routing stays separate from per-server VLLM_BATCH_INVARIANT."""
+    _clear_server_env(monkeypatch)
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "name": "vllm_omni",
+                    "full_determinism": actor_det,
+                    "seed": actor_seed,
+                }
+            },
+            "reward": {
+                "reward_model": {"enable": False},
+                "models": {
+                    "ocr": {
+                        "backend": "engine",
+                        "rollout": {
+                            "name": "vllm",
+                            "full_determinism": rm_det,
+                            "seed": rm_seed,
+                        },
+                    }
+                },
+            },
+        }
+    )
+
+    assert export_full_determinism_env(config) is True
+    job_env = get_ppo_ray_runtime_env()["env_vars"]
+    assert job_env["VERL_FULL_DETERMINISM"] == "1"
+    assert job_env["PYTHONHASHSEED"] == expected_job_seed
+    assert job_env["VLLM_BATCH_INVARIANT"] == "0"
+    assert "VERL_SEED" not in job_env
+
+    def _reset_to_job_env():
+        for key in ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "PYTHONHASHSEED"):
+            os.environ[key] = job_env[key]
+        os.environ.pop("VERL_SEED", None)
+
+    calls = _stub_worker_extension_hooks(monkeypatch)
+    monkeypatch.setattr(vllm_async_server, "get_visible_devices_keyword", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setattr(
+        vllm_async_server.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_job_id=lambda: "test-job"),
+    )
+    monkeypatch.setattr(vllm_async_server.ray.util, "get_node_ip_address", lambda: "127.0.0.1")
+    monkeypatch.setattr(
+        vllm_async_server,
+        "build_rollout_dist_profiler",
+        lambda *_args, **_kwargs: SimpleNamespace(config=None, tool_config=None),
+    )
+    monkeypatch.setattr(vllm_async_server, "rollout_profiler_global_ranks", lambda _cfg: None)
+    monkeypatch.setattr(vLLMHttpServer, "_init_config", lambda self, cfg: cfg)
+    monkeypatch.setattr(vLLMHttpServer, "_init_model_config", lambda self, cfg: cfg)
+    monkeypatch.setattr(vLLMHttpServer, "_validate_configs", lambda self: None)
+    monkeypatch.setattr(vLLMHttpServer, "_post_init", lambda self, _devices: None)
+
+    # 1. Diffusion actor (vLLMOmniHttpServer) starting from the job runtime env.
+    _reset_to_job_env()
+    calls.clear()
+    actor_server = object.__new__(vLLMOmniHttpServer)
+    actor_server.config = SimpleNamespace(
+        full_determinism=actor_det,
+        seed=actor_seed,
+        ulysses_degree=1,
+        ring_degree=1,
+    )
+    actor_server._generate_strategy = SimpleNamespace(post_init=lambda _devices: None)
+    actor_server._post_init("0")
+
+    assert os.environ["VLLM_BATCH_INVARIANT"] == ("1" if actor_det else "0")
+    assert bool(vllm_envs.environment_variables["VLLM_BATCH_INVARIANT"]()) is actor_det
+    if actor_det:
+        assert os.environ["VERL_SEED"] == str(actor_seed)
+        assert calls == [actor_seed]
+    else:
+        assert "VERL_SEED" not in os.environ
+        assert calls == []
+
+    calls.clear()
+    vLLMOmniColocateWorkerExtension.__new__(vLLMOmniColocateWorkerExtension)
+    assert calls == ([actor_seed] if actor_det else [])
+
+    # 2. Regular vLLM OCR reward server (vLLMHttpServer) starting from the same job runtime env.
+    _reset_to_job_env()
+    calls.clear()
+    vLLMHttpServer(
+        config=SimpleNamespace(
+            full_determinism=rm_det,
+            seed=rm_seed,
+            profiler=None,
+            tensor_model_parallel_size=1,
+            data_parallel_size=1,
+            pipeline_model_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(),
+        rollout_mode="standalone",
+        workers=[],
+        replica_rank=0,
+        node_rank=1,
+        gpus_per_node=1,
+        nnodes=1,
+        cuda_visible_devices="1",
+    )
+
+    assert os.environ["VLLM_BATCH_INVARIANT"] == ("1" if rm_det else "0")
+    assert bool(vllm_envs.environment_variables["VLLM_BATCH_INVARIANT"]()) is rm_det
+    if rm_det:
+        assert os.environ["VERL_SEED"] == str(rm_seed)
+        assert calls == [rm_seed]
+    else:
+        assert "VERL_SEED" not in os.environ
+        assert calls == []
 
 
 @pytest.mark.parametrize(

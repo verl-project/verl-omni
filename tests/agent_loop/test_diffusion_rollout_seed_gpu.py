@@ -277,7 +277,6 @@ def _run_full_determinism_rollout_once(config: DictConfig) -> tuple[torch.Tensor
                 "NCCL_DEBUG": "WARN",
                 "VLLM_LOGGING_LEVEL": "INFO",
                 "VERL_FULL_DETERMINISM": "1",
-                "VLLM_BATCH_INVARIANT": "1",
                 "PYTHONHASHSEED": str(config.actor_rollout_ref.rollout.seed),
             }
         }

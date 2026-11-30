@@ -21,7 +21,7 @@ from omegaconf import OmegaConf
 
 from verl_omni.trainer import main_diffusion, main_diffusion_v1, main_omni
 
-_DETERMINISM_ENV_KEYS = ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "PYTHONHASHSEED")
+_DETERMINISM_ENV_KEYS = ("VERL_FULL_DETERMINISM", "VERL_SEED", "VLLM_BATCH_INVARIANT", "PYTHONHASHSEED")
 
 
 def _clear_determinism_env(monkeypatch) -> None:
@@ -92,42 +92,41 @@ def test_determinism_env_selection(monkeypatch, kwargs, expected_requested, expe
     if expected_requested:
         main_diffusion._export_full_determinism_env(config)
         assert os.environ["VERL_FULL_DETERMINISM"] == "1"
-        assert os.environ["VLLM_BATCH_INVARIANT"] == "1"
+        assert "VLLM_BATCH_INVARIANT" not in os.environ
         assert os.environ["PYTHONHASHSEED"] == expected_seed
 
 
 def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
     _clear_determinism_env(monkeypatch)
 
-    env_at_ray_init: dict[str, str | None] = {}
-
-    def fake_get_runtime_env():
-        env_at_ray_init["VERL_FULL_DETERMINISM"] = os.environ.get("VERL_FULL_DETERMINISM")
-        env_at_ray_init["VLLM_BATCH_INVARIANT"] = os.environ.get("VLLM_BATCH_INVARIANT")
-        env_at_ray_init["PYTHONHASHSEED"] = os.environ.get("PYTHONHASHSEED")
-        return {"env_vars": {}}
+    ray_init_env: dict[str, str] = {}
 
     class _FakeRunner:
         @staticmethod
         def remote():
             return SimpleNamespace(run=SimpleNamespace(remote=lambda _cfg: "done"))
 
+    def fake_ray_init(**kwargs):
+        ray_init_env.update(kwargs["runtime_env"]["env_vars"])
+
     monkeypatch.setattr(main_diffusion_v1, "normalize_reward_config", lambda cfg: cfg)
     monkeypatch.setattr(main_diffusion_v1, "warn_deprecated_reward_config", lambda _cfg: None)
     monkeypatch.setattr(main_diffusion_v1, "enable_rl_insight", lambda _cfg: None)
-    monkeypatch.setattr(main_diffusion_v1, "get_ppo_ray_runtime_env", fake_get_runtime_env)
     monkeypatch.setattr(main_diffusion_v1.ray, "is_initialized", lambda: False)
-    monkeypatch.setattr(main_diffusion_v1.ray, "init", lambda **_kwargs: None)
+    monkeypatch.setattr(main_diffusion_v1.ray, "init", fake_ray_init)
     monkeypatch.setattr(main_diffusion_v1.ray, "get", lambda _ref: None)
 
-    config = _make_diffusion_config(actor_det=True, actor_seed=314)
+    config = _make_diffusion_config(
+        actor_det=True,
+        actor_seed=314,
+        named_models={"ocr": {"backend": "engine", "rollout": {"full_determinism": False, "seed": 42}}},
+    )
     main_diffusion_v1.run_diffusion_v1(config, task_runner_class=_FakeRunner)
 
-    assert env_at_ray_init == {
-        "VERL_FULL_DETERMINISM": "1",
-        "VLLM_BATCH_INVARIANT": "1",
-        "PYTHONHASHSEED": "314",
-    }
+    assert ray_init_env["VERL_FULL_DETERMINISM"] == "1"
+    assert ray_init_env["PYTHONHASHSEED"] == "314"
+    assert ray_init_env["VLLM_BATCH_INVARIANT"] == "0"
+    assert "VERL_SEED" not in ray_init_env
 
 
 @pytest.mark.parametrize(
@@ -155,7 +154,7 @@ def test_main_omni_maybe_set_determinism_env(monkeypatch, kwargs, expected_seed)
         assert "PYTHONHASHSEED" not in os.environ
     else:
         assert os.environ["VERL_FULL_DETERMINISM"] == "1"
-        assert os.environ["VLLM_BATCH_INVARIANT"] == "1"
+        assert "VLLM_BATCH_INVARIANT" not in os.environ
         assert os.environ["PYTHONHASHSEED"] == expected_seed
 
 
@@ -210,7 +209,8 @@ def test_run_omni_v1_normalizes_null_seed_and_exports_determinism_env(
     else:
         assert captured["env"] == {
             "VERL_FULL_DETERMINISM": "1",
-            "VLLM_BATCH_INVARIANT": "1",
+            "VERL_SEED": None,
+            "VLLM_BATCH_INVARIANT": None,
             "PYTHONHASHSEED": expected_env_seed,
         }
 
