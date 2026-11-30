@@ -133,6 +133,23 @@ def test_engine_merge_refuses_spelling_without_lora_configured():
         resolve_lora_config(_model_config(lora_rank=0, lora={"merge": "engine"}))
 
 
+def test_engine_merge_refuses_rank_zero_even_with_adapter_path():
+    """Rank-0 configs with ``lora_adapter_path`` do not wrap PEFT in the actor engine."""
+    with pytest.raises(ValueError, match="lora_rank > 0"):
+        resolve_lora_config(_model_config(lora_rank=0, lora_adapter_path="/tmp/adapter", lora={"merge": "engine"}))
+
+
+def test_engine_merge_accepts_positive_rank_with_adapter_path():
+    """Positive ``lora_rank`` with an optional ``lora_adapter_path`` resolves cleanly."""
+    settings = resolve_lora_config(
+        _model_config(lora_rank=32, lora_adapter_path="/tmp/adapter", lora={"merge": "engine"})
+    )
+    assert settings.rank == 32
+    assert settings.adapter_path == "/tmp/adapter"
+    assert settings.engine_merge is True
+    assert settings.merge is False
+
+
 def test_adapter_path_conflict_raises():
     with pytest.raises(ValueError, match="adapter_path"):
         resolve_lora_config(_model_config(lora_adapter_path="/a", lora={"merge": False, "adapter_path": "/b"}))

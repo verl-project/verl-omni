@@ -252,8 +252,12 @@ over the four-phase weight-transfer lifecycle (`init_weight_transfer_engine`,
 `start_weight_update`, `update_weights`, `finish_weight_update`, plus
 `update_id`-scoped `abort_weight_update` on error). The rollout worker merges
 `W_base + (B @ A) * scale` in fp32 from a host-resident pristine base bank and
-copies the result in place into live parameter storage, leaving the previous
-policy live if a session fails or aborts. Mode selection is automatic on both
+copies the result in place into live parameter storage. A confirmed pre-commit
+abort preserves the previous policy on that replica, but if a worker commits
+`finish_weight_update` and its reply is lost, the update-ID-scoped abort does
+not reverse the commit and the trainer cannot determine whether the new policy
+was activated. Likewise, multi-replica syncs commit per replica rather than
+providing cross-replica two-phase atomicity. Mode selection is automatic on both
 diffusion (`lora_application="merged"`, `weight_transfer_config={"backend": "omni_lora_ipc"}`)
 and AR stages (`weight_transfer_config` scoped to the policy stage in generated
 deploy configs, with runtime `enable_lora` disabled).

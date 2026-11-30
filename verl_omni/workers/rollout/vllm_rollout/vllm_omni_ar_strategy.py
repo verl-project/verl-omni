@@ -54,9 +54,9 @@ def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
     ``lora["rank"]`` with the ``lora_rank`` fallback; ``lora.merge`` configs
     keep the rollout engine LoRA-free. Returns ``{}`` without trainable LoRA.
     """
-    lora_rank = model_config.lora.get("rank", 0)
+    lora_rank = int(model_config.lora.get("rank", 0) or 0)
     if lora_rank <= 0:
-        lora_rank = model_config.lora_rank
+        lora_rank = int(model_config.lora_rank or 0)
     if model_config.lora.get("merge", False):
         lora_rank = 0
     if lora_rank <= 0:
@@ -288,7 +288,16 @@ class ARStrategy(OmniStrategyBase):
         if self._is_engine_merge():
             # Scope omni_lora_ipc to the policy stage so non-policy stages
             # (e.g. talker, code2wav) are not required to satisfy SupportsMergedLoRA.
-            self._validate_engine_merge_overrides(stage_extras[policy_stage_id], diffusion=False)
+            self._validate_engine_merge_overrides(
+                stage_extras[policy_stage_id],
+                diffusion=False,
+                allowed_weight_transfer_stage_ids=[policy_stage_id],
+            )
+            self._validate_engine_merge_overrides(
+                engine_kwargs,
+                diffusion=False,
+                allowed_weight_transfer_stage_ids=[policy_stage_id],
+            )
             stage_extras[policy_stage_id]["weight_transfer_config"] = {"backend": "omni_lora_ipc"}
             self._weight_transfer_stage_ids = [policy_stage_id]
         else:
@@ -385,7 +394,11 @@ class ARStrategy(OmniStrategyBase):
             if key in engine_args and value is not None:
                 engine_args[key] = value
         if self._is_engine_merge():
-            self._validate_engine_merge_overrides(engine_args, diffusion=False)
+            self._validate_engine_merge_overrides(
+                engine_args,
+                diffusion=False,
+                allowed_weight_transfer_stage_ids=self._weight_transfer_stage_ids,
+            )
             if self._weight_transfer_stage_ids is None:
                 engine_args["weight_transfer_config"] = {"backend": "omni_lora_ipc"}
             else:
