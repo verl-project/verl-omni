@@ -17,11 +17,11 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.tracking import RLInsightLogger
-from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.rollout.replica import RolloutReplicaRegistry
 from verl.workers.rollout.utils import update_prometheus_config
 
 from verl_omni.pipelines.rollout_media import MediaArtifact
+from verl_omni.utils.profiling.llm_server import ProfiledLLMServerManager
 from verl_omni.workers.config import DiffusionRolloutConfig
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
 
@@ -47,7 +47,7 @@ class DiffusionOutput(BaseModel):
     """Extra fields for dynamic addition."""
 
 
-class DiffusionLLMServerManager(LLMServerManager):
+class DiffusionLLMServerManager(ProfiledLLMServerManager):
     """Include diffusion SP ranks without changing verl's rollout lifecycle."""
 
     async def _initialize_llm_servers(self, start_rank: int | None = None):

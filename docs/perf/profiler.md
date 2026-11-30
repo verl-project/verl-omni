@@ -1,5 +1,8 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
+See [independent Nsight integrations](nsight_integrations.md) for the rollout,
+reward, and GPU metrics helper interfaces.
+
 Last updated: 11/26/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream

@@ -56,11 +56,7 @@ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
-from verl.utils.profiler import (
-    build_worker_group_profile_kwargs,
-    create_gpu_metrics_profiler,
-    is_controller_nsys_api_control_enabled,
-)
+from verl.utils.profiler import build_worker_group_profile_kwargs, is_controller_nsys_api_control_enabled
 from verl.utils.py_functional import rename_dict
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
@@ -115,6 +111,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.profiler import ControllerNsightProfiler
+from verl_omni.utils.profiling.ray_profile import create_gpu_metrics_profiler
 from verl_omni.utils.skip import init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (

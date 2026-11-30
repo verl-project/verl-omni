@@ -20,14 +20,12 @@ import ray
 import torch
 from omegaconf import open_dict
 from tensordict import TensorDict
-from verl.experimental.reward_loop import RewardLoopManager
-from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
 from verl.plugin.platform import get_platform
 from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
-from verl.utils.profiler import build_ray_actor_nsight_launch_options, resolve_ray_actor_profiler_config
 
 from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.profiling.nsight import build_ray_actor_nsight_launch_options, resolve_ray_actor_profiler_config
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -39,6 +37,7 @@ from verl_omni.workers.config.reward import (
     validate_reward_model_terms,
 )
 
+from .profiler import ProfiledRewardLoopManager, ProfiledRewardLoopWorker
 from .replica_dispatch import dispatch_reward_groups
 from .reward_model import MultiRewardModelManager
 from .reward_model_executor import (
@@ -61,7 +60,7 @@ def _validate_named_reward_manager_cls(reward_manager_cls) -> None:
         )
 
 
-class OmniRewardLoopWorker(RewardLoopWorker):
+class OmniRewardLoopWorker(ProfiledRewardLoopWorker):
     """RewardLoopWorker with named engine and native reward executors."""
 
     def __init__(
@@ -154,7 +153,7 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         return self._replica.worker_group.world_size
 
 
-class OmniRewardLoopManager(RewardLoopManager):
+class OmniRewardLoopManager(ProfiledRewardLoopManager):
     """RewardLoopManager that can start/stop the profiler on the reward-model rollout servers.
 
     The reward-model servers are the same ``RolloutReplica`` stack as the actor rollout
@@ -164,6 +163,8 @@ class OmniRewardLoopManager(RewardLoopManager):
     computation streams with rollout, or ``compute_rm_score`` in colocate mode. Configured
     via ``reward.reward_model.rollout.profiler``.
     """
+
+    _reward_loop_worker_class = OmniRewardLoopWorker
 
     def __init__(self, config, rm_resource_pool=None, accelerator_resource_pool=None):
         self._score_lock = asyncio.Lock()

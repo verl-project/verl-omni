@@ -18,9 +18,9 @@ from unittest.mock import Mock
 
 import pytest
 from omegaconf import OmegaConf
-from verl.experimental.reward_loop.reward_loop import RewardLoopManager
 
 from verl_omni.reward_loop import reward_loop as omni_module
+from verl_omni.reward_loop.profiler import ProfiledRewardLoopManager as RewardLoopManager
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager
 
 

@@ -34,7 +34,6 @@ from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_NAME,
     VLLM_LORA_PATH,
 )
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
 from vllm.entrypoints.openai.api_server import build_app
 from vllm_omni.engine.arg_utils import OmniEngineArgs, OrchestratorArgs, orchestrator_field_names
 from vllm_omni.entrypoints import AsyncOmni
@@ -43,6 +42,7 @@ from vllm_omni.lora.request import LoRARequest
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 from verl_omni.utils.net_utils import get_non_ephemeral_free_port
+from verl_omni.utils.profiling.vllm import ProfiledVLLMHttpServer, ProfiledVLLMReplica
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig, OmniModelConfig
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
 from verl_omni.workers.rollout.replica import DiffusionOutput
@@ -192,7 +192,7 @@ class _TrackingCliModule:
         return [_TrackingCliCommand(command) for command in self._module.cmd_init()]
 
 
-class vLLMOmniHttpServer(vLLMHttpServer):
+class vLLMOmniHttpServer(ProfiledVLLMHttpServer):
     """vLLM-Omni http server in single node, this is equivalent to launch server with command line:
     ```
     vllm serve --tensor-parallel-size=8 ...
@@ -223,8 +223,8 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     def _validate_configs(self) -> None:
         self._generate_strategy.validate_configs()
 
-    def _post_init(self) -> None:
-        """Initialize backend state."""
+    def _post_init(self, cuda_visible_devices: str) -> None:
+        """Run strategy post-init."""
         _normalize_rollout_logging_level()
         if get_rollout_sequence_parallel_size(self.config) > 1:
             self.replica_world_size = get_rollout_world_size(self.config)
@@ -242,12 +242,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             enable_full_determinism(seed=rollout_seed)
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        self._generate_strategy.post_init(cuda_visible_devices)
         self._lora_request_cache: LoRARequest | None | object = _LORA_REQUEST_CACHE_MISS
         self._lora_resolve_lock = asyncio.Lock()
         # Mirrors the workers' set_pending stash: the bare follow-up
         # update_weights_from_ipc routes as an adapter-delta sync.
         self._pending_lora_delta = False
-        super()._post_init()
+        super()._post_init(cuda_visible_devices)
 
     # -----------------------------------------------------------------------
     # launch_server hooks
@@ -781,7 +782,7 @@ class vLLMOmniServerAdapter(ServerAdapter):
         self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
 
 
-class vLLMOmniReplica(vLLMReplica):
+class vLLMOmniReplica(ProfiledVLLMReplica):
     def __init__(
         self,
         replica_rank: int,
