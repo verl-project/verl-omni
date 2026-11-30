@@ -22,10 +22,8 @@ import pytest
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 
 import verl_omni.pipelines  # noqa: F401  # registers the rollout pipelines
-from verl_omni.pipelines.sd3_flow_grpo import (
-    StableDiffusion3DiffusersPipelineWithLogProb,
-    StableDiffusion3PipelineWithLogProb,
-)
+from verl_omni.pipelines.diffusers_generic import StableDiffusion3DiffusersPipelineWithLogProb
+from verl_omni.pipelines.sd3_flow_grpo import StableDiffusion3PipelineWithLogProb
 from verl_omni.workers.config import DiffusionRolloutConfig
 from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as server_module
 from verl_omni.workers.rollout.vllm_rollout import vllm_omni_diffusion_strategy as strategy_module
