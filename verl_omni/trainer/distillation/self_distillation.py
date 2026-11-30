@@ -199,6 +199,56 @@ def _lookup_row_field(
     return None
 
 
+def _select_best_sibling_demo(
+    idx: int,
+    group_indices: Sequence[int],
+    response_texts: Sequence[str],
+    rewards: Sequence[float],
+    config: SelfDistillationConfig,
+) -> tuple[Optional[int], Optional[float], Optional[str]]:
+    """Pick the highest-reward (then shortest, then earliest) qualifying sibling rollout."""
+    if config.mode not in ("sdpo", "auto"):
+        return None, None, None
+    best_key: Optional[tuple[float, int, int]] = None
+    sibling_idx: Optional[int] = None
+    sibling_reward: Optional[float] = None
+    sibling_demo: Optional[str] = None
+    for cand_idx in group_indices:
+        if config.dont_reprompt_on_self_success and cand_idx == idx:
+            continue
+        cand_reward = float(rewards[cand_idx])
+        if cand_reward < float(config.reward_threshold):
+            continue
+        cand_text = response_texts[cand_idx].strip()
+        if not cand_text:
+            continue
+        # Highest reward first, then shorter response, then earlier index.
+        sort_key = (cand_reward, -len(cand_text), -cand_idx)
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            sibling_idx = cand_idx
+            sibling_reward = cand_reward
+            sibling_demo = cand_text
+    return sibling_idx, sibling_reward, sibling_demo
+
+
+def _resolve_mode_privileged_inputs(
+    mode: str,
+    sibling_demo: Optional[str],
+    feedback_text: Optional[str],
+    reference_text: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Select active (demonstration, feedback, reference) tuple for the configured mode."""
+    if mode == "sdpo":
+        return sibling_demo, feedback_text, None
+    if mode == "opsd":
+        return None, None, reference_text
+    # auto: prefer SDPO sibling/feedback, fall back to OPSD reference.
+    if sibling_demo is not None or feedback_text is not None:
+        return sibling_demo, feedback_text, None
+    return None, None, reference_text
+
+
 def select_teacher_contexts(
     *,
     uids: Sequence[Any],
@@ -240,33 +290,11 @@ def select_teacher_contexts(
 
     decisions: list[TeacherContextDecision] = []
     for idx in range(n):
-        uid = _unwrap_scalar(uids[idx])
-        group_indices = groups[uid]
+        group_indices = groups[_unwrap_scalar(uids[idx])]
+        sibling_idx, sibling_reward, sibling_demo = _select_best_sibling_demo(
+            idx, group_indices, response_texts, rewards, config
+        )
 
-        # 1. Candidate sibling demonstration (SDPO).
-        sibling_idx: Optional[int] = None
-        sibling_reward: Optional[float] = None
-        sibling_demo: Optional[str] = None
-        if config.mode in ("sdpo", "auto"):
-            best_key: Optional[tuple[float, int, int]] = None
-            for cand_idx in group_indices:
-                if config.dont_reprompt_on_self_success and cand_idx == idx:
-                    continue
-                cand_reward = float(rewards[cand_idx])
-                if cand_reward < float(config.reward_threshold):
-                    continue
-                cand_text = response_texts[cand_idx].strip()
-                if not cand_text:
-                    continue
-                # Highest reward first, then shorter response, then earlier index.
-                sort_key = (cand_reward, -len(cand_text), -cand_idx)
-                if best_key is None or sort_key > best_key:
-                    best_key = sort_key
-                    sibling_idx = cand_idx
-                    sibling_reward = cand_reward
-                    sibling_demo = cand_text
-
-        # 2. Candidate environment / verifier feedback (SDPO).
         feedback_text: Optional[str] = None
         if config.mode in ("sdpo", "auto") and config.include_environment_feedback:
             if feedbacks is not None and idx < len(feedbacks):
@@ -278,7 +306,6 @@ def select_teacher_contexts(
                     (reward_extra_infos, extra_infos),
                 )
 
-        # 3. Candidate ground-truth reference solution (OPSD / auto fallback).
         reference_text: Optional[str] = None
         if config.mode in ("opsd", "auto"):
             if reference_solutions is not None and idx < len(reference_solutions):
@@ -290,25 +317,9 @@ def select_teacher_contexts(
                     (reward_models, extra_infos, reward_extra_infos),
                 )
 
-        if config.mode == "sdpo":
-            use_demo = sibling_demo
-            use_fb = feedback_text
-            use_ref = None
-        elif config.mode == "opsd":
-            use_demo = None
-            use_fb = None
-            use_ref = reference_text
-        else:
-            # auto: prefer SDPO sibling/feedback, fall back to OPSD reference.
-            if sibling_demo is not None or feedback_text is not None:
-                use_demo = sibling_demo
-                use_fb = feedback_text
-                use_ref = None
-            else:
-                use_demo = None
-                use_fb = None
-                use_ref = reference_text
-
+        use_demo, use_fb, use_ref = _resolve_mode_privileged_inputs(
+            config.mode, sibling_demo, feedback_text, reference_text
+        )
         privileged = format_privileged_context(
             demonstration=use_demo,
             feedback=use_fb,
@@ -320,13 +331,11 @@ def select_teacher_contexts(
             decisions.append(TeacherContextDecision(has_context=False, source="none"))
             continue
 
-        source_parts: list[str] = []
-        if use_demo is not None:
-            source_parts.append("sibling")
-        if use_ref is not None:
-            source_parts.append("reference")
-        if use_fb is not None:
-            source_parts.append("feedback")
+        source_parts = [
+            label
+            for label, val in (("sibling", use_demo), ("reference", use_ref), ("feedback", use_fb))
+            if val is not None
+        ]
         decisions.append(
             TeacherContextDecision(
                 has_context=True,

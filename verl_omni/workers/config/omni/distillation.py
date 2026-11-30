@@ -265,16 +265,18 @@ class OmniDistillationConfig(DistillationConfig):
 
     self_teacher: SelfDistillationConfig = field(default_factory=SelfDistillationConfig)
 
+    def _resolve_teacher_models(self):
+        if self.self_teacher.enabled:
+            return {}
+        return super()._resolve_teacher_models()
+
     def __post_init__(self) -> None:
         if isinstance(self.self_teacher, Mapping):
             st_kwargs = {k: v for k, v in self.self_teacher.items() if k != "_target_"}
             object.__setattr__(self, "self_teacher", SelfDistillationConfig(**st_kwargs))
-        if not self.enabled:
-            if self.self_teacher.enabled:
-                raise ValueError("distillation.enabled must be True when distillation.self_teacher.enabled is True.")
-            return
-
-        if self.self_teacher.enabled:
+        if not self.enabled and self.self_teacher.enabled:
+            raise ValueError("distillation.enabled must be True when distillation.self_teacher.enabled is True.")
+        if self.enabled and self.self_teacher.enabled:
             if self.nnodes != 0 or self.n_gpus_per_node != 0:
                 raise ValueError(
                     "Self-distillation reuses the policy pool and does not allocate a separate teacher pool; "
@@ -287,7 +289,4 @@ class OmniDistillationConfig(DistillationConfig):
                     f"{self.distillation_loss.loss_mode!r}; use a logprob or top-k loss mode such as "
                     "'kl', 'low_var_kl', or 'forward_kl_topk'."
                 )
-            object.__setattr__(self, "teacher_models", {})
-            return
-
         super().__post_init__()

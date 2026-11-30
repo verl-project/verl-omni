@@ -21,7 +21,7 @@
 #                             (works down to rollout.n=1).
 #   SDPO_MODE=auto:           prefers SDPO sibling/feedback context, falls back to OPSD.
 
-set -x
+set -euxo pipefail
 
 # Make verl_omni available to Ray workers
 export VERL_USE_EXTERNAL_MODULES=verl_omni
