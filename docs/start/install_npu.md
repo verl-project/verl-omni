@@ -1,6 +1,6 @@
 # Installation (NPU)
 
-Last updated: 11/10/2026
+Last updated: 11/30/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -143,9 +143,13 @@ for all supported Ascend devices. The image includes CANN, `torch-npu`,
 
 Pass `BASE_IMAGE` and `SOC_VERSION` from the same row, and set
 `FLA_NPU_PACKAGE` to the row's `flash-linear-attention-npu-<variant>`
-(`a2`/`a3`/`a5`, same version). The Dockerfile has a
-single `FROM`, so the build pulls only that image. Omitting both build args
-uses the A3 row.
+(`a2`/`a3`/`a5`, same version). Both targets share the selected CANN base
+image. The build defaults to A3.
+
+The default target is `runtime`. BuildKit skips the `veomni` stage when
+building `runtime`. The legacy Docker builder also executes that stage.
+To build the VeOmni diffusion image, pass `--target veomni`.
+See the [A5 training example](#minimax-h3-veomni-on-a5).
 
 | Device | `BASE_IMAGE` | `SOC_VERSION` |
 | --- | --- | --- |
@@ -169,6 +173,7 @@ docker build \
   -f docker/Dockerfile.npu \
   --build-arg BASE_IMAGE=$BASE_IMAGE \
   --build-arg SOC_VERSION=$SOC_VERSION \
+  --build-arg FLA_NPU_PACKAGE=flash-linear-attention-npu-a5==26.9.1 \
   -t $IMAGE \
   .
 ```
@@ -244,6 +249,56 @@ docker run -it \
 ```
 
 Inside the container, run the [post-installation checks](#post-installation-verification).
+
+## MiniMax H3 VeOmni on A5
+
+The Dockerfile installs verl-omni from the Git repository and branch selected by
+`VERL_OMNI_REPO` and `VERL_OMNI_REF` (default: upstream `main`). When testing a
+branch, set both build arguments to the repository and branch containing the
+recipe and its dependency groups. The `veomni` target includes the dependencies
+for both H3 rewards, CLAP and ImageBind. ImageBind uses the
+[CC BY-NC-SA 4.0 license](https://github.com/facebookresearch/ImageBind/blob/53680b02d7e37b19b124fa37bae4b6c98c38f5be/LICENSE).
+
+```bash
+docker build -f docker/Dockerfile.npu --target veomni \
+  --build-arg BASE_IMAGE=quay.io/ascend/cann:9.1.0-950-ubuntu22.04-py3.12 \
+  --build-arg SOC_VERSION=ascend950dt_9582 \
+  --build-arg FLA_NPU_PACKAGE=flash-linear-attention-npu-a5==26.9.1 \
+  -t verl-omni:veomni-a5 .
+```
+
+Prepare a host directory with the H3 rollout model at `MiniMax-H3/FL2VA/`
+(including its native `transformer/`), the CLAP checkpoint directory at
+`clap/`, the ImageBind weights at `imagebind_huge.pth`, and the prompt
+files at `data/train.parquet` and `data/test.parquet`. See the
+[H3 recipe](../../examples/flowgrpo_trainer/minimax_h3/README.md) for model and data preparation.
+
+Run one V1 training step on eight A5 NPUs and save its checkpoint to the host.
+The rollout loads Python code from the local H3 VAE checkpoint, so use a trusted
+model directory. Keeping rollout weights on the NPUs avoids allocating pinned
+host memory for them between phases.
+
+```bash
+H3_INPUTS=/absolute/path/to/h3-inputs
+H3_OUTPUTS=/absolute/path/to/h3-outputs
+mkdir -p "$H3_OUTPUTS"
+devices=()
+for i in {0..7}; do devices+=(--device="/dev/davinci$i"); done
+
+docker run --rm --workdir /workspace/src/verl-omni --network host --ipc host "${devices[@]}" \
+  --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
+  -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v "$H3_INPUTS:/inputs:ro" -v "$H3_OUTPUTS:/outputs" \
+  -e MODEL_PATH=/inputs/MiniMax-H3/FL2VA -e DATA_DIR=/inputs/data \
+  -e CLAP_MODEL_PATH=/inputs/clap -e IMAGEBIND_MODEL_PATH=/inputs/imagebind_huge.pth \
+  -e TRAIN_ENGINE=veomni -e NUM_GPUS=8 -e ACTOR_SP=1 -e ROLLOUT_TP=4 -e TEXT_ENCODER_TP=4 \
+  -e WANDB_MODE=offline -e OUTPUT_DIR=/outputs -e TOTAL_TRAINING_STEPS=1 \
+  verl-omni:veomni-a5 bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh \
+  trainer.val_before_train=False trainer.test_freq=-1 trainer.save_freq=1 \
+  +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True \
+  actor_rollout_ref.rollout.free_cache_engine=False
+```
 
 ## Example: Qwen-Image FlowGRPO training in Docker
 

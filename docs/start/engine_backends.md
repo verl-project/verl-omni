@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 11/28/2026
+Last updated: 11/30/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -24,7 +24,9 @@ For CUDA, the `veomni-diffusion` target includes this release:
 docker build -f docker/Dockerfile.cuda --target veomni-diffusion -t verl-omni:veomni-diffusion .
 ```
 
-The `veomni` Docker target and the Qwen3-Omni Thinker recipe use 0.1.12.
+On Ascend, `--target veomni` in `docker/Dockerfile.npu` installs the same diffusion wheel
+and the ImageBind dependencies used by the [MiniMax H3 example](install_npu.md#minimax-h3-veomni-on-a5).
+The CUDA `veomni` target and the Qwen3-Omni Thinker recipe use 0.1.12.
 The pinned verl Thinker engine imports `veomni.models.checkpoint_tensor_loading`,
 which is absent from 0.1.14. Use separate environments for the two backends.
 
@@ -70,7 +72,7 @@ uses the following native VeOmni defaults on every training node:
 | `fused_triton` MoE and `triton` load-balancing loss | `triton` from the installed torch stack; kernels ship in VeOmni |
 
 `kernels` Hub attention and vLLM's internal attention package do not supply the
-local `flash_attn` import used by VeOmni. The shared CI install and Docker
+local `flash_attn` import used by VeOmni. The shared CI install and CUDA Docker
 `veomni` target do not install local FA2; add it before using this recipe.
 FA3, FA4 and Quack are not required by these defaults.
 

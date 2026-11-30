@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 11/27/2026
+Last updated: 11/30/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -130,18 +130,19 @@ trajectories remain fixed-size and never repeat reference rows across SDE steps.
 
 ## Install reward dependencies
 
-The provided launchers enable both CLAP and ImageBind rewards. Install their
-dependencies before training. CLAP uses `transformers` and `torchaudio`, which
+The provided launchers enable both CLAP and ImageBind rewards. The
+[NPU `veomni` target](../../../docs/start/install_npu.md#minimax-h3-veomni-on-a5)
+includes both rewards' dependencies. For other environments, install the reward dependencies from the repository root.
+CLAP uses `transformers` and `torchaudio`, which
 are included in the standard training environment. Its default checkpoint is
 downloaded from `laion/larger_clap_general` unless `CLAP_MODEL_PATH` points to
 a local copy.
 
 ImageBind is distributed separately under the CC-BY-NC-SA 4.0 non-commercial
-license. Install it and its video dependency separately:
+license. Its dependency group installs the matching PyTorchVideo revision.
 
 ```bash
-uv pip install 'git+https://github.com/facebookresearch/ImageBind.git'
-uv pip install 'git+https://github.com/facebookresearch/pytorchvideo.git'
+uv pip install --group imagebind-reward
 ```
 
 Download `imagebind_huge.pth` and set its location:
@@ -305,17 +306,21 @@ parameter and optimizer offload. It sources the Ascend toolkit and ATB
 environments from `ASCEND_HOME_PATH`, which defaults to
 `/usr/local/Ascend/ascend-toolkit`.
 
-To use VeOmni, install `veomni==0.1.14` following the [diffusion backend instructions](../../../docs/start/engine_backends.md)
-on every worker and set `TRAIN_ENGINE=veomni`. The actor loads the native
+To use VeOmni, build the [NPU diffusion image with ImageBind](../../../docs/start/install_npu.md#minimax-h3-veomni-on-a5)
+or follow the [diffusion backend instructions](../../../docs/start/engine_backends.md)
+on every worker. Set `TRAIN_ENGINE=veomni`. The actor loads the native
 transformer weights from `$MODEL_PATH/transformer`. Set `VEOMNI_ACTOR_CONFIG_PATH`
 to override the configuration directory. Actor sequence
-parallelism is 1. This example uses the synchronous V1 trainer on eight NPUs.
+parallelism is 1. This example uses the synchronous V1 trainer on eight NPUs
+and loads the VAE implementation from a trusted local H3 checkpoint.
 
 ```bash
 TRAIN_ENGINE=veomni MODEL_PATH="$MODEL_ROOT/FL2VA" \
 DATA_DIR="$HOME/data/vid_prompt/verl_omni" IMAGEBIND_MODEL_PATH=/path/to/imagebind_huge.pth \
 NUM_GPUS=8 ROLLOUT_TP=4 TEXT_ENCODER_TP=4 ACTOR_SP=1 \
-bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh
+bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh \
+  +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True \
+  actor_rollout_ref.rollout.free_cache_engine=False
 ```
 
 The V1 launcher defaults to 16 NPUs. The V0 VeOmni launcher
