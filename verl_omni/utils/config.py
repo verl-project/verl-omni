@@ -282,8 +282,6 @@ def _validate_true_on_policy(config: Any) -> None:
         if _select(config, path) != expected
     ]
     tp_size = _select(config, "actor_rollout_ref.rollout.tensor_model_parallel_size")
-    if tp_size not in (1, 2):
-        violations.append(f"actor_rollout_ref.rollout.tensor_model_parallel_size={tp_size!r} (requires 1 or 2)")
     actor_tp_size = _select(config, "actor_rollout_ref.model.rollout_tensor_parallel_size")
     if actor_tp_size != tp_size:
         violations.append(

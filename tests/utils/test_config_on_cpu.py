@@ -318,12 +318,13 @@ def test_validate_config_reports_all_true_on_policy_violations():
         validate_config(config)
 
 
-def test_validate_config_accepts_true_on_policy_with_a_two_rank_rollout():
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_validate_config_accepts_true_on_policy_with_a_tensor_parallel_rollout(tp_size):
     validate_config(
         _true_on_policy_config(
             **{
-                "actor_rollout_ref.rollout.tensor_model_parallel_size": 2,
-                "actor_rollout_ref.model.rollout_tensor_parallel_size": 2,
+                "actor_rollout_ref.rollout.tensor_model_parallel_size": tp_size,
+                "actor_rollout_ref.model.rollout_tensor_parallel_size": tp_size,
             }
         )
     )
