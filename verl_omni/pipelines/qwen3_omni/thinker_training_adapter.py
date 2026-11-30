@@ -57,7 +57,12 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
         from .veomni import freeze_modality_towers, validate_thinker_only
 
         validate_thinker_only(module, cls.get_strip_modules(model_config))
-        frozen = freeze_modality_towers(module)
+        overrides = getattr(model_config, "override_config", None) or {}
+        frozen = freeze_modality_towers(
+            module,
+            freeze_vision=overrides.get("freeze_vision_tower", True),
+            freeze_audio=overrides.get("freeze_audio_tower", True),
+        )
         logger.info("Frozen Qwen3-Omni modality towers before optimizer creation: %s", frozen)
 
     @classmethod
@@ -106,7 +111,16 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
             forward/embedding accessors redirected to thinker.
         """
         module = super().configure_model(module, model_config)
-        if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
+        overrides = getattr(model_config, "override_config", None) or {}
+        if "freeze_vision_tower" in overrides or "freeze_audio_tower" in overrides:
+            from .veomni import freeze_modality_towers
+
+            freeze_modality_towers(
+                module,
+                freeze_vision=overrides.get("freeze_vision_tower", False),
+                freeze_audio=overrides.get("freeze_audio_tower", False),
+            )
+        if overrides.get("experts_implementation") == "ascend_grouped_mm":
             from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
 
             enable_ascend_grouped_mm(module.thinker.model)
