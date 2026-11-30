@@ -50,7 +50,7 @@ def _words(speaker: str) -> list[WordTimestamp]:
         # One utterance 0.5-3.0, a 1.2 s pause, then 4.2-5.0; a second utterance 9.0-12.0.
         spans = [(0.5, 1.0), (1.2, 2.0), (2.2, 3.0), (3.9, 4.6), (4.8, 5.2), (9.0, 9.5), (9.7, 12.0)]
     else:
-        spans = [(2.3, 3.1), (4.0, 4.8)]
+        spans = [(2.3, 3.1), (4.0, 4.8), (9.2, 11.0)]
     return [WordTimestamp(text=f"w{i}", start_s=start, end_s=end) for i, (start, end) in enumerate(spans)]
 
 
@@ -71,13 +71,16 @@ def test_mine_episodes_produces_all_three_axes_with_relative_windows():
     # The turn window leads the utterance end by exactly its lead parameter.
     assert turn.event.user_turn_end_s == pytest.approx(3.0)
     interruption = next(spec for spec in specs if spec.axis == AXIS_INTERRUPTION)
-    assert interruption.inject_delay_s is not None
-    assert interruption.interrupt_speech_s is not None
-    # The interrupting clip's onset and end are episode-relative like the other anchors.
-    assert interruption.event.interrupt_speech_onset_s == pytest.approx(0.0)
-    assert interruption.event.interrupt_speech_end_s == pytest.approx(4.7)  # the 0.5-5.2 utterance
-    # Every window is bounded by the mining cap.
-    assert all(spec.end_s - spec.start_s <= 8.0 for spec in specs)
+    assert interruption.inject_delay_s == pytest.approx(0.6)
+    assert interruption.lead_in_end_s == pytest.approx(5.2)
+    assert interruption.interrupt_speech_s == (pytest.approx(9.0), pytest.approx(12.0))
+    # Anchors are relative to the lead-in window, which opens 3 s before the previous utterance ends.
+    assert interruption.event.interrupt_speech_onset_s == pytest.approx(9.0 - (5.2 - 3.0))
+    assert interruption.event.interrupt_speech_end_s == pytest.approx(12.0 - (5.2 - 3.0))
+    # Pause and turn stay inside the mining cap. The interruption lead-in extends its window;
+    # the cap applies to the clip plus its tail.
+    assert all(spec.end_s - spec.start_s <= 8.0 for spec in specs if spec.axis != AXIS_INTERRUPTION)
+    assert interruption.end_s - interruption.interrupt_speech_s[0] <= 8.0
 
 
 def test_mined_specs_roundtrip_through_the_dataset_row():
@@ -89,7 +92,9 @@ def test_mined_specs_roundtrip_through_the_dataset_row():
     assert restored.start_s == spec.start_s
     assert restored.inject_delay_s == spec.inject_delay_s
     interruption = next(spec for spec in specs if spec.axis == AXIS_INTERRUPTION)
-    assert DuplexEpisodeSpec.from_dict(interruption.to_dict()).event == interruption.event
+    restored_interruption = DuplexEpisodeSpec.from_dict(interruption.to_dict())
+    assert restored_interruption.event == interruption.event
+    assert restored_interruption.lead_in_end_s == interruption.lead_in_end_s
 
 
 def test_negative_lead_clamps_to_the_track_start():
@@ -130,8 +135,9 @@ def test_interruption_mining_requires_the_min_clip_length():
     model_words = [WordTimestamp("m", 0.0, 6.0)]
     short = [WordTimestamp("u", 1.0, 2.4)]  # 1.4 s of user speech
     assert mine_interruption_candidates(short, model_words) == []
-    long = [WordTimestamp("u", 1.0, 2.5), WordTimestamp("v", 2.6, 2.9)]  # 1.9 s
+    long = [WordTimestamp("p", 0.0, 0.4), WordTimestamp("u", 2.0, 3.5), WordTimestamp("v", 3.6, 3.9)]
     assert len(mine_interruption_candidates(long, model_words)) == 1
+    assert mine_interruption_candidates(long, model_words)[0].lead_in_end_s == pytest.approx(0.4)
 
 
 def _event(axis: str) -> DuplexEpisodeEvent:

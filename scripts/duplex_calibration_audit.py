@@ -115,20 +115,11 @@ def roll_rewards(args: argparse.Namespace) -> dict[str, list[float]]:
         for index in range(min(args.num_episodes, len(dataset))):
             sample = dataset[index]
             episode = sample["duplex_episode"]
-            run_spec = {
-                "episode_id": episode["episode_id"],
-                "axis": episode["axis"],
-                "seed": sample["duplex_seed"] + index,
-                "chunks": episode["chunks"],
-                "event": episode["event"],
-                "commit": bool(episode.get("commit")),
-                "tail_horizon_s": episode.get("tail_horizon_s", 8.0),
-            }
-            if episode["axis"] == "interruption":
-                run_spec["inject"] = {
-                    "delay_s": episode.get("inject_delay_s", 0.6),
-                    "tail_silence_chunks": episode.get("tail_silence_chunks", 2),
-                }
+            from verl_omni.agent_loop.omni_duplex_agent_loop import duplex_run_spec
+
+            run_spec = duplex_run_spec(
+                episode, seed=int(sample["duplex_seed"]) + index, sampling_params={"temperature": 0.7}
+            )
             session = None
             try:
                 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexStrategy

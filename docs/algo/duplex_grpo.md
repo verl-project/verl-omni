@@ -160,9 +160,15 @@ word-level timestamps). Mining (pure timestamp arithmetic, CPU):
 
 - **pause** — same-speaker silences of 0.6–1.8 s (window: 2 s lead + tail);
 - **turn** — the tail of each user utterance ≥ 1 s (3 s lead, 2 s tail);
-- **interruption** — user utterances ≥ 1.5 s that overlap a model utterance in
-  the corpus; the *live* injection point is the policy's own speak onset plus a
-  delay, so group members may see slightly different overlaps (accepted).
+- **interruption** — a user utterance ≥ 1.5 s that overlaps a model utterance,
+  and whose window opens on the previous user utterance (3 s before that
+  utterance ends) so the policy hears a completed turn before the clip. A
+  first utterance has no predecessor and is not mined. The dataset feeds that
+  lead-in, drops the corpus gap, then injects the clip 0.6 s after the
+  policy's speak onset. The live end anchor is the end of the clip's last
+  speech chunk. On DailyTalk the lead-in requirement leaves 80 interruption
+  episodes in val, so evaluation scores the whole split. The *live* overlap
+  can still differ across the group (accepted).
 
 Episodes are bounded (≤ 8 s mined windows; the session horizon caps the
 tail). At the model's 1 Hz decision cadence a 3–5 s segment holds ~3–5
@@ -200,9 +206,11 @@ anchors stay relative to that clamped window.
 2. **M0 parity** (`scripts/duplex_m0_parity_check.py`): same-seed episodes
    replay deterministically; the captured pre-truncation joint matches the
    same joint evaluated on the actor logits — |delta| ≤ 0.05 nats and
-   mean |delta| ≤ 0.01 nats on the decision tokens
-   (`<|listen|>`, `<|speak|>`, `<|turn_eos|>`, `<|chunk_eos|>`), with the
-   text-token max reported and not gating — including a
+   mean |delta| ≤ 0.01 nats on `<|listen|>`, `<|speak|>`, and `<|turn_eos|>`.
+   `<|chunk_eos|>` is raw `log p0`; bf16 logit jitter of a few tenths moves
+   it past 0.05 nats while the full-vocabulary KL stays under 0.01, so its
+   max is reported and the optional `--raw-logits-dir` tier gates every row.
+   The text-token max is reported and does not gate — including a
    `truncated_interruption` episode; the replay embeds the checkpoint's
    reference-audio block; every forced class maps to mask 0.
 3. **In-loop trip-wires**: the rule scorer emits `duplex_speak_ratio`,
@@ -242,7 +250,7 @@ capture branch) measured cold start ≈ 10 min and step time 324 s then
 350 s (`gen` 210/272 s, `ref` 12 s, `update_actor` 27/32 s). Rewards sat
 at mean −0.668 (min −1, max 0); `actor/kl_loss` 0; advantages mean
 +0.0014; `response_length/mean` 85.1; old-logprob mismatch count 0.
-Budget about 6 min/step, so the recipe default is 100 steps, about
+Budget about 6 min/step, so the recipe default is 160 steps, about
 10–11 h on that node plus about 0.5–1 min per eval. Override
 `TOTAL_TRAINING_STEPS` per launch. Use the balanced parquet
 (`--per-axis-cap auto`).

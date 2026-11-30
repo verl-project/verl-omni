@@ -107,6 +107,8 @@ def test_build_engine_disables_prefix_caching(script_name, monkeypatch, tmp_path
     assert seen["enable_prefix_caching"] is False
     assert seen["model"] == "unused-model"
     assert seen["enforce_eager"] is True
+    assert seen["max_model_len"] == 8192
+    assert seen["max_num_batched_tokens"] == 8192
 
 
 @pytest.mark.parametrize("script_name", ["duplex_calibration_audit", "duplex_m0_parity_check"])
@@ -117,6 +119,7 @@ def test_script_deploy_config_path_defaults_next_to_the_output(script_name, tmp_
     assert path == str(tmp_path / "out.deploy.yaml")
     deploy = yaml.safe_load(Path(path).read_text())
     assert deploy["session_mode"] == "duplex"
+    assert deploy["async_chunk"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +132,8 @@ _TRAIN_DIALOGUES = {f"dd-{index:04d}" for index in range(6)}  # buckets >= 50
 
 def _manifest(path: Path) -> Path:
     """Nine dialogues mining two pauses and two turns each, plus one interruption
-    for the five with model speech overlapping the first user utterance."""
+    for the five whose model speech overlaps the second user utterance. The
+    first utterance is that clip's predecessor."""
     dialogues = []
     for dialogue_id in sorted(_TRAIN_DIALOGUES | _VAL_DIALOGUES):
         with_model_speech = dialogue_id in {"dd-0000", "dd-0002", "dd-0004", "dd-0007", "dd-0019"}
@@ -141,7 +145,7 @@ def _manifest(path: Path) -> Path:
                     {"text": "a", "start_s": start, "end_s": end}
                     for start, end in [(1.0, 2.0), (2.6, 3.0), (6.0, 7.0), (7.7, 8.0)]
                 ],
-                "model_words": [{"text": "m", "start_s": 1.5, "end_s": 2.5}] if with_model_speech else [],
+                "model_words": [{"text": "m", "start_s": 6.2, "end_s": 7.5}] if with_model_speech else [],
             }
         )
     manifest = path / "manifest.jsonl"
@@ -371,6 +375,20 @@ def test_parity_rows_compares_captured_values_and_skips_forced_or_reemit():
     assert parity["text_max_abs_delta"] == pytest.approx(0.3)
     assert parity["num_decision"] == 1
 
+    # chunk_eos is log p0. A residual past 0.05 is reported and does not gate.
+    actions[0] = (0, "sampled", 0.7, captured(0) + 0.2)
+    parity = script._parity_rows(
+        logits,
+        actions,
+        chunk_eos_id=_CHUNK_EOS_ID,
+        forbidden_index=forbidden_index,
+        decision_token_ids=decision_ids | {_CHUNK_EOS_ID},
+    )
+    assert parity["max_abs_delta"] == 0.0
+    assert parity["chunk_eos_max_abs_delta"] == pytest.approx(0.2)
+    assert parity["num_chunk_eos"] == 1
+    assert parity["num_decision"] == 0
+
 
 def test_actor_logits_reads_every_action_token_of_each_unit():
     """One logit row per action token, each read at its predicting position.
@@ -410,7 +428,7 @@ def test_actor_logits_reads_every_action_token_of_each_unit():
 def _barge_in_search(statuses_by_index, axes, **kwargs):
     """Run ``_select_and_roll`` over fake episodes; each index's first roll ends with its scripted status."""
     rolled: list[int] = []
-    dataset = [{"duplex_episode": {"axis": axis}} for axis in axes]
+    dataset = [{"duplex_episode": {"axis": axis, "episode_id": f"ep-{index}"}} for index, axis in enumerate(axes)]
 
     def roll_pair(sample, index):
         rolled.append(index)
@@ -500,3 +518,73 @@ def test_audio_embedding_parity_reports_per_unit_streaming_vs_offline_gaps():
     model_inputs["data"]["audio_features"] = [[np.zeros((80, frames), dtype=np.float32) for frames in (130, 102)]]
     parity = script._audio_embedding_parity(model, model_inputs, has_reference=True)
     assert parity == {"unit0_max_abs": 0.25, "units_ge1_max_abs": None, "per_unit": [0.25]}
+
+
+def test_kl_tier_skips_unless_a_dump_is_required(tmp_path):
+    script = _parity_script()
+    ok, line = script.kl_tier(None, require=False)
+    assert ok
+    assert line == "raw_logits_kl: skipped (pass --raw-logits-dir or --require-kl to enforce)"
+    ok, line = script.kl_tier(None, require=True)
+    assert not ok
+    assert "missing" in line
+    ok, line = script.kl_tier(str(tmp_path), require=True)
+    assert not ok
+    assert "index.jsonl" in line
+
+
+def test_untempered_kl_is_zero_for_equal_rows():
+    import torch
+
+    row = torch.tensor([1.0, 2.0, 0.5])
+    assert _parity_script().untempered_kl(row, row) == pytest.approx(0.0, abs=1e-6)
+    assert _parity_script().untempered_kl(row, torch.tensor([0.0, 1.0, 4.0])) > 0
+
+
+def test_strict_row_kl_passes_an_equal_row_and_names_a_missing_session(tmp_path):
+    import torch
+
+    row = torch.tensor([0.2, 0.4, -0.1])
+    torch.save(row, tmp_path / "s__u000000__s00000001.pt")
+    record = {
+        "session_id": "s",
+        "unit_index": 0,
+        "seq": 1,
+        "epoch": 0,
+        "token_id": 3,
+        "temperature": 0.7,
+        "top_k": 20,
+        "top_p": 0.8,
+        "response_index": 0,
+        "effective_seed": 1,
+        "path": "s__u000000__s00000001.pt",
+        "vocab_size": 3,
+    }
+    (tmp_path / "index.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+    script = _parity_script()
+    ok, line = script.strict_row_kl(str(tmp_path), "s", row.view(1, -1), max_kl=0.01)
+    assert ok, line
+    assert "0.7" in line
+    ok, line = script.strict_row_kl(str(tmp_path), "other", row.view(1, -1), max_kl=0.01)
+    assert not ok
+    assert "other" in line
+    reemit = dict(record, seq=2, path="missing-reemit.pt", action_kind="reemit")
+    (tmp_path / "index.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(reemit) + "\n", encoding="utf-8")
+    ok, line = script.strict_row_kl(str(tmp_path), "s", row.view(1, -1), max_kl=0.01)
+    assert ok, line
+
+
+def test_named_episode_ids_roll_past_the_head_of_the_dataset():
+    axes = ["pause", "turn", "interruption"]
+    rolled, _pairs = _barge_in_search({}, axes, num_episodes=1, max_episodes=1, require_barge_in=False)
+    assert rolled == [0]
+    rolled, pairs = _barge_in_search(
+        {},
+        axes,
+        num_episodes=1,
+        max_episodes=1,
+        require_barge_in=False,
+        episode_ids={"ep-2"},
+    )
+    assert rolled == [2]
+    assert pairs[0][0]["episode_id"] == "ep-2"

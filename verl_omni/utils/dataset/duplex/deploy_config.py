@@ -73,6 +73,9 @@ def duplex_engine_kwargs(
         "gpu_memory_utilization": gpu_memory_utilization,
         "enforce_eager": True,
         "enable_prefix_caching": False,
+        # The training recipe's duplex KV window. A 4096 token budget cannot carry it.
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 8192,
         "deploy_config": deploy_config,
         "stage_init_timeout": stage_init_timeout,
     }
@@ -147,6 +150,8 @@ def write_duplex_deploy_config(path: str | Path, *, tensor_parallel_size: int = 
     stages = adapter.build_stage_configs(pipeline_mode="duplex")
     deploy: dict[str, Any] = {
         "pipeline": adapter.get_pipeline_id(pipeline_mode="duplex"),
+        # Thinker-only duplex has no next stage to stream into.
+        "async_chunk": False,
         **adapter.deploy_config_overrides(pipeline_mode="duplex"),
         "stages": [
             {

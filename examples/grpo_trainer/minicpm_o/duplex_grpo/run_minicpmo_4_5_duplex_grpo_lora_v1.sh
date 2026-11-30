@@ -19,7 +19,7 @@ VAL_FILE="${VAL_FILE:?Set VAL_FILE to the fixed validation episode parquet}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/minicpmo_4_5_duplex_grpo}"
 NUM_GPUS="${NUM_GPUS:-4}"
 SEED="${SEED:-2026}"
-TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-100}"
+TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-160}"
 TEST_FREQ="${TEST_FREQ:-10}"
 SAVE_FREQ="${SAVE_FREQ:-20}"
 RESUME_MODE="${RESUME_MODE:-auto}"
@@ -54,8 +54,9 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   episodes/step and spends them on more groups.
 # - duplex_pg_tokens=control: policy gradient on <|listen|>/<|speak|>/
 #   <|turn_eos|>/<|chunk_eos|> only. The KL term still sees every sampled token.
-# - VAL_MAX_SAMPLES=-1 scores the whole val split. Long runs can set 150 for
-#   intermediate evals.
+# - VAL_MAX_SAMPLES=-1 scores the whole val split. The lead-in requirement
+#   leaves 80 interruption episodes in the DailyTalk val split, so a
+#   150-episode subsample cannot fill that axis.
 # - algorithm.norm_adv_by_std_in_grpo=false: Dr.GRPO group advantage R - mean(R);
 #   the 1 Hz-quantized rewards make 15-tie + 1-outlier groups whose
 #   std-normalized advantages are amplified by sqrt(G).

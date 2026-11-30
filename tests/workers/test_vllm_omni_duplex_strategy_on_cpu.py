@@ -282,6 +282,50 @@ async def test_interruption_injection_waits_for_the_speak_onset():
 
 
 @pytest.mark.asyncio
+async def test_audio_delta_keys_the_interruption_onset(caplog):
+    engine = FakeDuplexOmni(script=["response.output_audio.delta", "session.closed"])
+    strategy = _strategy(engine)
+    spec = _run_spec(
+        axis="interruption",
+        event=interruption_event(),
+        chunks=_chunks(2, speech_from=0),
+        inject={"delay_s": 0.0, "tail_silence_chunks": 0},
+        speak_wait_horizon_s=2.0,
+    )
+    with caplog.at_level(logging.WARNING):
+        try:
+            result = await strategy.run_duplex_episode(spec)
+        finally:
+            _restore(strategy)
+    assert "no speak onset" not in caplog.text
+    assert (result["speech_chunk_start_index"], result["speech_chunk_end_index"]) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_interruption_lead_in_is_fed_before_the_clip_and_does_not_commit():
+    engine = FakeDuplexOmni(script=["response.speak", "response.done", "session.closed"])
+    strategy = _strategy(engine)
+    spec = _run_spec(
+        axis="interruption",
+        commit=True,
+        event=interruption_event(),
+        lead_in_chunks=_chunks(2, speech_from=0),
+        chunks=_chunks(2, speech_from=0),
+        inject={"delay_s": 0.0, "tail_silence_chunks": 0},
+        speak_wait_horizon_s=2.0,
+    )
+    try:
+        result = await strategy.run_duplex_episode(spec)
+    finally:
+        _restore(strategy)
+    handle = engine.handles[0]
+    assert [is_speech for _, is_speech in handle.appends] == [True, True, True, True]
+    # The lead-in is the first two chunks. The one commit is the clip's last speech chunk.
+    assert handle.commit_log == [4]
+    assert (result["speech_chunk_start_index"], result["speech_chunk_end_index"]) == (3, 4)
+
+
+@pytest.mark.asyncio
 async def test_interruption_without_a_speech_chunk_fails_the_episode():
     engine = FakeDuplexOmni(script=["response.speak", "session.closed"])
     strategy = _strategy(engine)
@@ -599,6 +643,7 @@ def test_speak_wait_is_the_episode_horizon():
     # Five 1 s chunks plus the 8 s tail, under the 30 s request.
     assert speak_wait_seconds({"chunks": [None] * 5}) == pytest.approx(13.0)
     assert speak_wait_seconds({"chunks": [None] * 5, "speak_wait_horizon_s": 2.0}) == pytest.approx(2.0)
+    assert speak_wait_seconds({"chunks": [None] * 5, "lead_in_chunks": [None] * 2}) == pytest.approx(15.0)
 
 
 @pytest.mark.asyncio

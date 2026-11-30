@@ -354,8 +354,9 @@ def reanchor_interruption(
     speech, but the driver injects that speech relative to the policy's own
     speak onset. The driver reports the 1-based fed-chunk indices of the
     clip's first speech-carrying chunk and of its last chunk; the i-th fed
-    chunk maps one-to-one onto the i-th client-origin unit, so each anchor
-    becomes that unit's audio-clock start. Non-interruption episodes and
+    chunk maps one-to-one onto the i-th client-origin unit. The onset is that
+    unit's audio-clock start; the end is the end of the closing unit's audio.
+    Non-interruption episodes and
     missing indices pass through unchanged.
 
     Raises:
@@ -369,20 +370,21 @@ def reanchor_interruption(
 
     decisions = trajectory.unit_decisions(listen_token_id=-1)
     intervals = trajectory_audio_intervals(trajectory)
-    client_starts = [
-        interval[0] for decision, interval in zip(decisions, intervals, strict=True) if decision.origin == ORIGIN_CLIENT
+    client_spans = [
+        interval for decision, interval in zip(decisions, intervals, strict=True) if decision.origin == ORIGIN_CLIENT
     ]
     start_index, end_index = int(speech_chunk_start_index), int(speech_chunk_end_index)
     for index in (start_index, end_index):
-        if not 1 <= index <= len(client_starts):
+        if not 1 <= index <= len(client_spans):
             raise ValueError(
                 f"duplex episode {trajectory.session_id}: speech chunk index {index} outside the "
-                f"{len(client_starts)} fed chunks; the driver and the records disagree"
+                f"{len(client_spans)} fed chunks; the driver and the records disagree"
             )
+    # End of the closing chunk's audio, not its start: the start is up to one unit early.
     anchored = replace(
         trajectory.event,
-        interrupt_speech_onset_s=client_starts[start_index - 1],
-        interrupt_speech_end_s=client_starts[end_index - 1],
+        interrupt_speech_onset_s=client_spans[start_index - 1][0],
+        interrupt_speech_end_s=client_spans[end_index - 1][1],
     )
     return DuplexTrajectory.assemble(
         session_id=trajectory.session_id,

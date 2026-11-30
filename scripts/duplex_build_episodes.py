@@ -88,6 +88,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--min-interrupt-s", type=float, default=1.5, help="shortest user utterance mined as an interrupting clip"
     )
+    parser.add_argument("--inject-delay-s", type=float, default=0.6, help="delay after speak onset before the clip")
+    parser.add_argument(
+        "--interruption-lead-s",
+        type=float,
+        default=3.0,
+        help="seconds of the previous utterance kept before an interrupting clip",
+    )
     args = parser.parse_args(argv)
     if args.min_pause_s > args.max_pause_s:
         parser.error(f"--min-pause-s ({args.min_pause_s}) must not exceed --max-pause-s ({args.max_pause_s})")
@@ -119,6 +126,8 @@ def build_rows(manifest_path: Path, args: argparse.Namespace) -> list[dict[str, 
             min_pause_s=args.min_pause_s,
             max_pause_s=args.max_pause_s,
             min_interrupt_s=args.min_interrupt_s,
+            inject_delay_s=args.inject_delay_s,
+            interruption_lead_s=args.interruption_lead_s,
         )
         dialogue_id = str(dialogue["dialogue_id"])
         for spec in specs:

@@ -85,8 +85,8 @@ export VAL_FILE=/path/to/duplex_episodes_val.parquet
 bash run_minicpmo_4_5_duplex_grpo_lora_v1.sh
 ```
 
-Defaults: 4×H800, colocated sync trainer, rollout TP=2, batch 16 segments ×
-16 episodes, 100 steps. Sizing note (RFC §3.8): a 3–5 s segment contains only
+Defaults: 4×H800, colocated sync trainer, rollout TP=2, batch 32 segments ×
+8 episodes, 160 steps. Sizing note (RFC §3.8): a 3–5 s segment contains only
 ~3–5 listen/speak decisions at the model's 1 Hz cadence, hence the larger
 group.
 
@@ -111,7 +111,7 @@ group.
 
 CPU-tested at contract level (`tests/utils/dataset/duplex/`, the strategy and
 agent-loop suites). A 4×H800 run completed steps (about 6 min/step; the
-recipe default is 100 steps). The engine keeps a sampled listen during
+recipe default is 160 steps). The engine keeps a sampled listen during
 user speech. Turn speech scores 0 from 0.3 s to 1 s after the turn
 end, ramps to −1 at 1 s before it, and falls to −1 at 3 s after it; never
 speaking scores −1. Speech on the interruption's onset unit is scored as a yield. M0 tolerances stay
