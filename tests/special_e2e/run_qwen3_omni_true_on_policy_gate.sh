@@ -11,6 +11,7 @@
 # batches and grad_norm is not compared across them.
 # Phase 3: 3 steps with merged LoRA on the attention projections; the same checks as phase 1 at
 # steps 2 and 3.
+# Phase 4: phase 3 with rollout TP=2, checked at all 3 steps.
 #
 # GSPO with GRPO advantages and a bf16 actor, as the true on-policy recipe.
 # ppo_micro_batch_size_per_gpu equals the per-GPU batch, so there is no gradient accumulation.
@@ -124,17 +125,21 @@ run_train recompute trainer.total_training_steps=2 "$@"
 run_train bypass trainer.total_training_steps=1 algorithm.rollout_correction.bypass_mode=true "$@"
 # LoRA B starts at zero, so only the steps after the first update run merged weights that differ from the base;
 # the learning rate is large enough to change them.
-run_train lora trainer.total_training_steps=3 \
-    actor_rollout_ref.model.lora_rank=32 \
-    actor_rollout_ref.model.lora_alpha=64 \
-    actor_rollout_ref.model.lora_dtype=float32 \
-    actor_rollout_ref.model.lora.merge=True \
-    "actor_rollout_ref.model.target_modules=[q_proj,k_proj,v_proj,o_proj]" \
-    actor_rollout_ref.actor.optim.lr=1e-3 \
-    ++actor_rollout_ref.actor.fsdp_config.offload_policy=True \
-    "$@"
+lora_overrides=(
+    actor_rollout_ref.model.lora_rank=32
+    actor_rollout_ref.model.lora_alpha=64
+    actor_rollout_ref.model.lora_dtype=float32
+    actor_rollout_ref.model.lora.merge=True
+    "actor_rollout_ref.model.target_modules=[q_proj,k_proj,v_proj,o_proj]"
+    actor_rollout_ref.actor.optim.lr=1e-3
+    ++actor_rollout_ref.actor.fsdp_config.offload_policy=True
+)
+run_train lora trainer.total_training_steps=3 "${lora_overrides[@]}" "$@"
+# At step 1 the merged weights still equal the base weights, so that step checks the tensor-parallel sums alone.
+run_train lora_tp2 trainer.total_training_steps=3 "${lora_overrides[@]}" \
+    actor_rollout_ref.rollout.tensor_model_parallel_size=2 "$@"
 
-python3 - "${OUTPUT_DIR}/recompute.jsonl" "${OUTPUT_DIR}/bypass.jsonl" "${OUTPUT_DIR}/lora.jsonl" <<'PY'
+python3 - "${OUTPUT_DIR}/recompute.jsonl" "${OUTPUT_DIR}/bypass.jsonl" "${OUTPUT_DIR}/lora.jsonl" "${OUTPUT_DIR}/lora_tp2.jsonl" <<'PY'
 import json
 import math
 import sys
@@ -145,8 +150,8 @@ def load(path):
         return {row["step"]: row["data"] for row in map(json.loads, f)}
 
 
-recompute, bypass, lora = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
-for name, run, steps in (("recompute", recompute, (1, 2)), ("lora", lora, (2, 3))):
+recompute, bypass, lora, lora_tp2 = (load(path) for path in sys.argv[1:])
+for name, run, steps in (("recompute", recompute, (1, 2)), ("lora", lora, (2, 3)), ("lora_tp2", lora_tp2, (1, 2, 3))):
     for step in steps:
         metrics = run[step]
         assert metrics["training/rollout_logprobs_mismatch_count"] == 0, (name, step, metrics)
@@ -156,6 +161,7 @@ assert bypass[1]["actor/old_logprobs_mismatch_count"] == 0, bypass[1]
 assert math.isfinite(bypass[1]["actor/grad_norm"]) and bypass[1]["actor/grad_norm"] > 0, bypass[1]["actor/grad_norm"]
 print("mismatch_count:", [recompute[step]["training/rollout_logprobs_mismatch_count"] for step in (1, 2)])
 print("lora mismatch_count:", [lora[step]["training/rollout_logprobs_mismatch_count"] for step in (2, 3)])
+print("lora TP=2 mismatch_count:", [lora_tp2[step]["training/rollout_logprobs_mismatch_count"] for step in (1, 2, 3)])
 print("update-forward mismatch_count recompute/bypass:", [recompute[step]["actor/old_logprobs_mismatch_count"] for step in (1, 2)], bypass[1]["actor/old_logprobs_mismatch_count"])
 print("grad_norm recompute/bypass:", recompute[1]["actor/grad_norm"], bypass[1]["actor/grad_norm"])
 PY
