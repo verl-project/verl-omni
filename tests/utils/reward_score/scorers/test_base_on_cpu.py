@@ -165,6 +165,35 @@ def test_custom_scorer_package_and_file_orders_execute_once(scorer_package, file
         import_from_spec(f"{other}:CustomScorer")
 
 
+def test_file_first_load_under_nested_namespace_packages(tmp_path, monkeypatch):
+    import sys
+    from uuid import uuid4
+
+    from verl_omni.utils.reward_score.scorers import registry
+
+    namespace = "reward_namespace_" + uuid4().hex
+    package = f"{namespace}.nested"
+    module_name = f"{package}.scorer"
+    source = tmp_path / namespace / "nested" / "scorer.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("def compute_score():\n    return 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source_path = str(source.resolve())
+
+    try:
+        scorer = registry.load_reward_object(source_path, "compute_score")
+        assert scorer.__module__ == module_name
+        assert sys.modules[module_name].compute_score is scorer
+        assert registry.load_reward_object(f"pkg://{module_name}", "compute_score") is scorer
+    finally:
+        module = registry._FILE_MODULES.pop(source_path, None)
+        registry._FILE_LOCKS.pop(source_path, None)
+        if module is not None:
+            sys.modules.pop(module.__name__, None)
+        for name in (module_name, package, namespace):
+            sys.modules.pop(name, None)
+
+
 def test_package_dependency_error_is_not_retried_as_a_standalone_file(scorer_package):
     from verl_omni.utils.reward_score.scorers.registry import import_from_spec
 
