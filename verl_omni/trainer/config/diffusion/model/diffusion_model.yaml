@@ -43,6 +43,14 @@ text_encoder_subfolder: text_encoder
 # Subfolder containing the diffusion transformer weights/config.
 transformer_subfolder: transformer
 
+# Jointly train an AR text encoder with the DiT. When true, main_diffusion
+# selects CompositePolicyGradientRayTrainer; keep false for diffusion-only runs.
+train_ar: false
+
+# Joint training or AR-only training only (requires train_ar=true): skip DiT PG, skip building
+# the DiT training engine, and keep the composite stage on AR.
+freeze_diffusion: false
+
 # Diffusers attention backend.
 # Supported: "native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"
 # GPU default; NPU recipes override with _native_npu. Falls back to native when FA2/FA3 deps are missing.

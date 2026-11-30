@@ -198,7 +198,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
 def _get_trainer_cls(config):
     """Return the trainer class selected by ``algorithm.trainer_type``.
 
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
+    ``actor_rollout_ref.model.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
     """
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":

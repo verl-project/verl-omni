@@ -69,6 +69,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.actor.optim.lr=3e-5 \
     actor_rollout_ref.model.ar.optim.lr=2e-6 \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
@@ -130,7 +131,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     '+reward.reward_functions.dit.name=compute_score_unified_reward' \
     '+reward.reward_functions.dit.weight=1.0' \
     '+reward.reward_functions.dit.on_malformed=zero' \
-    trainer.train_ar=True \
     trainer.logger='["console", "swanlab"]' \
     trainer.project_name=dual_grpo \
     trainer.experiment_name=qwen_image_dualgrpo_lora_async_reward \

@@ -58,10 +58,11 @@ def _make_diffusion_model_config(**ar_overrides) -> DiffusionModelConfig:
     return cfg
 
 
-def _make_composite_engine() -> CompositeFSDPEngine:
+def _make_composite_engine(*, freeze_diffusion: bool = False) -> CompositeFSDPEngine:
     engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
+    engine.freeze_diffusion = freeze_diffusion
     engine.ar_engine = MagicMock(name="ar_engine")
-    engine.dit_engine = MagicMock(name="dit_engine")
+    engine.dit_engine = None if freeze_diffusion else MagicMock(name="dit_engine")
     engine.ar_stage = True
     engine.current_engine = engine.ar_engine
     engine.mode = None
@@ -194,6 +195,14 @@ class TestNextStage:
             engine.next_stage()
         assert engine.ar_stage is True
         assert engine.current_engine is engine.ar_engine
+
+    def test_freeze_diffusion_keeps_ar_stage(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+        for _ in range(3):
+            engine.next_stage()
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
+        assert engine.dit_engine is None
 
 
 class TestDualGRPOBatchSizes:
