@@ -20,16 +20,18 @@ design; this README covers running it.
   *begins* — the clip is injected relative to the policy's own speak onset,
   and a policy that was not speaking when it begins, or never spoke, takes
   the floor score; the harness never cancels model output).
-- **Loss**: GRPO (`adv_estimator=grpo`, group = `rollout.n=16` episodes per
-  segment) in its Dr.GRPO form: group advantage `R − mean(R)` without std
-  division (`algorithm.norm_adv_by_std_in_grpo=false`) and a constant token
+- **Loss**: GRPO (`adv_estimator=grpo`, group = `rollout.n=8` episodes per
+  segment, `train_batch_size=32`) in its Dr.GRPO form: group advantage
+  `R − mean(R)` without std division
+  (`algorithm.norm_adv_by_std_in_grpo=false`) and a constant token
   denominator (`loss_agg_mode=seq-mean-token-sum-norm`,
-  `loss_scale_factor=1024`), so 15-tie + 1-outlier groups on the near-binary
-  1 Hz rewards are not amplified by √G. Text/control-token actions only,
-  validity mask 1 on sampled actions and 0 on forced/re-emitted ones. KL on
-  (β 0.05, `low_var_kl`) against the starting checkpoint; LoRA r=32 with
-  frozen audio/vision towers.
-- **Rewards**: CPU rule rewards from timestamps
+  `loss_scale_factor=128`), so near-tied groups on the 1 Hz rewards are not
+  amplified by √G. The policy gradient rides `<|listen|>` / `<|speak|>` /
+  `<|turn_eos|>` / `<|chunk_eos|>`; the validity mask is 1 on sampled actions
+  and 0 on forced/re-emitted ones, and the KL term (β 0.02, `low_var_kl`)
+  still sees the full response. LoRA r=32 with frozen audio/vision towers.
+- **Rewards**: CPU rule rewards on the audio clock (embedding count / 10 per
+  second), not the engine's emission timestamps.
   (`verl_omni/utils/reward_score/duplex_turn_taking.py`). The scorer also
   emits the trip-wire columns (`duplex_speak_ratio`, `duplex_silence_share`,
   `duplex_duplicate_ngram_share`) and a per-episode `duplex_episode_failed`

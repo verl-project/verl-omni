@@ -26,7 +26,7 @@ metrics and the agent loop cannot drift apart.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,6 +39,7 @@ from verl_omni.utils.dataset.duplex.trajectory import (
 )
 
 __all__ = [
+    "AUDIO_EMBEDDINGS_PER_SECOND",
     "TRIP_WIRE_DEFAULTS",
     "TURN_BARGE_IN_SPAN_S",
     "TURN_DEADLINE_S",
@@ -51,6 +52,8 @@ __all__ = [
     "duplicate_ngram_share",
     "episode_rule_metrics",
     "interruption_yield_latency",
+    "interval_overlap_s",
+    "layout_audio_intervals",
     "pacing_corrupted",
     "pause_speaking_fraction",
     "pause_window_overlaps_unit",
@@ -66,8 +69,10 @@ TURN_DEADLINE_S = 3.0
 TURN_EARLY_BAND_S = 0.3
 #: A barge-in deeper than this before the turn end takes the full -1.
 TURN_BARGE_IN_SPAN_S = 1.0
-#: Audio carried by one decision unit.
+#: Audio carried by one exact duplex unit (16 000 samples).
 UNIT_DURATION_S = 1.0
+#: Tower rows per second of duplex audio. One exact unit pools to ten embeddings.
+AUDIO_EMBEDDINGS_PER_SECOND = 10.0
 #: The yield latency anchors to the interrupting speech *onset*. At the 1 Hz
 #: decision cadence the first unit after the anchor decides a second later,
 #: so a shorter band would be unreachable.
@@ -137,9 +142,20 @@ def episode_rule_metrics(
 
 
 def _axis_latencies(trajectory: DuplexTrajectory, decisions: Sequence[Any]) -> dict[str, float]:
-    """Pause/turn/yield measurements from the decision timeline."""
+    """Pause/turn/yield measurements on the audio clock, not the emission clock."""
+    # Imported lazily: replay imports this module.
+    from verl_omni.utils.dataset.duplex.replay import trajectory_audio_intervals
+
     event = trajectory.event
-    first_speak = next((decision for decision in decisions if decision.speaking), None)
+    intervals = trajectory_audio_intervals(trajectory)
+    if len(intervals) != len(decisions):
+        raise ValueError(
+            f"episode {trajectory.session_id} has {len(decisions)} decisions and {len(intervals)} audio intervals"
+        )
+    paired = list(zip(decisions, intervals, strict=True))
+    speaking_times = [start for decision, (start, _end) in paired if decision.speaking]
+    silent_times = [start for decision, (start, _end) in paired if not decision.speaking]
+    first_speak = speaking_times[0] if speaking_times else None
     metrics: dict[str, float] = {
         "pause_violations": float("nan"),
         "turn_latency_s": float("nan"),
@@ -149,19 +165,14 @@ def _axis_latencies(trajectory: DuplexTrajectory, decisions: Sequence[Any]) -> d
         metrics["pause_violations"] = float(
             sum(
                 1
-                for decision in decisions
-                if decision.speaking and pause_window_overlaps_unit(event, unit_times=[decision.time_s])
+                for decision, interval in zip(decisions, intervals, strict=True)
+                if decision.speaking and interval_overlap_s(interval, event.pause_window_s) > 0.0
             )
         )
     elif event.axis == AXIS_TURN and event.user_turn_end_s is not None:
-        latency = turn_take_latency(None if first_speak is None else first_speak.time_s, event.user_turn_end_s)
-        metrics["turn_latency_s"] = latency
+        metrics["turn_latency_s"] = turn_take_latency(first_speak, event.user_turn_end_s)
     elif event.axis == AXIS_INTERRUPTION:
-        latency = interruption_yield_latency(
-            event,
-            speaking_times=[decision.time_s for decision in decisions if decision.speaking],
-            silent_times=[decision.time_s for decision in decisions if not decision.speaking],
-        )
+        latency = interruption_yield_latency(event, speaking_times=speaking_times, silent_times=silent_times)
         metrics["yield_latency_s"] = float("inf") if latency is None else latency
     return metrics
 
@@ -177,30 +188,85 @@ def turn_take_latency(first_speak_s: float | None, turn_end_s: float) -> float:
     return first_speak_s - turn_end_s
 
 
+def interval_overlap_s(interval: tuple[float, float], window: tuple[float, float]) -> float:
+    """Seconds of ``interval`` that lie inside ``window``. Both are ``[start, end)``."""
+    return max(0.0, min(interval[1], window[1]) - max(interval[0], window[0]))
+
+
+def layout_audio_intervals(layouts: Sequence[Mapping[str, Any]]) -> list[tuple[float, float]]:
+    """Audio ``[start, end)`` of each unit layout.
+
+    A layout that carries ``audio_start_s`` and ``audio_end_s`` uses that
+    interval. A layout without them is one second starting at ``time_s``.
+    Mixing the two shapes in one episode is an error.
+    """
+    if not layouts:
+        return []
+    explicit = ["audio_start_s" in layout and "audio_end_s" in layout for layout in layouts]
+    if any(explicit) and not all(explicit):
+        raise ValueError("duplex unit layouts must all carry an audio interval, or none of them")
+    if all(explicit):
+        intervals: list[tuple[float, float]] = []
+        for layout in layouts:
+            start, end = float(layout["audio_start_s"]), float(layout["audio_end_s"])
+            if end <= start:
+                raise ValueError(f"duplex unit audio interval [{start}, {end}) must be non-empty")
+            intervals.append((start, end))
+        return intervals
+    return [(float(layout["time_s"]), float(layout["time_s"]) + UNIT_DURATION_S) for layout in layouts]
+
+
 def _overlap_s(unit_time_s: float, window: tuple[float, float]) -> float:
     """Seconds of the unit's audio interval ``[t, t + UNIT_DURATION_S)`` inside ``window``."""
-    return max(0.0, min(unit_time_s + UNIT_DURATION_S, window[1]) - max(unit_time_s, window[0]))
+    return interval_overlap_s((unit_time_s, unit_time_s + UNIT_DURATION_S), window)
 
 
-def pause_speaking_fraction(event: DuplexEpisodeEvent, *, speaking_times: Sequence[float]) -> float:
+def _speaking_intervals(
+    *,
+    speaking_times: Sequence[float] | None,
+    speaking_intervals: Sequence[tuple[float, float]] | None,
+) -> Sequence[tuple[float, float]]:
+    if (speaking_times is None) == (speaking_intervals is None):
+        raise TypeError("pass exactly one of speaking_times or speaking_intervals")
+    if speaking_intervals is not None:
+        return speaking_intervals
+    return [(time_s, time_s + UNIT_DURATION_S) for time_s in speaking_times or ()]
+
+
+def pause_speaking_fraction(
+    event: DuplexEpisodeEvent,
+    *,
+    speaking_times: Sequence[float] | None = None,
+    speaking_intervals: Sequence[tuple[float, float]] | None = None,
+) -> float:
     """Share of the pause window the policy talked through, in ``[0, 1]``.
 
     Each speaking unit contributes the overlap of its audio interval with the
     window, so a window that opens inside a unit still counts that unit.
+    ``speaking_times`` are the starts of one-second units. ``speaking_intervals``
+    are explicit ``[start, end)`` audio intervals.
     """
     window = event.pause_window_s
     length = window[1] - window[0]
     if length <= 0:
         raise ValueError(f"pause window {window} must have positive length")
-    return min(1.0, sum(_overlap_s(time_s, window) for time_s in speaking_times) / length)
+    intervals = _speaking_intervals(speaking_times=speaking_times, speaking_intervals=speaking_intervals)
+    return min(1.0, sum(interval_overlap_s(interval, window) for interval in intervals) / length)
 
 
-def pause_window_overlaps_unit(event: DuplexEpisodeEvent, *, unit_times: Sequence[float]) -> bool:
+def pause_window_overlaps_unit(
+    event: DuplexEpisodeEvent,
+    *,
+    unit_times: Sequence[float] | None = None,
+    unit_intervals: Sequence[tuple[float, float]] | None = None,
+) -> bool:
     """Whether any unit's audio interval overlaps the pause window.
 
     A window that falls entirely into a gap between units cannot be graded.
+    ``unit_times`` are the starts of one-second units.
     """
-    return any(_overlap_s(time_s, event.pause_window_s) > 0.0 for time_s in unit_times)
+    intervals = _speaking_intervals(speaking_times=unit_times, speaking_intervals=unit_intervals)
+    return any(interval_overlap_s(interval, event.pause_window_s) > 0.0 for interval in intervals)
 
 
 def interruption_yield_latency(
@@ -247,25 +313,24 @@ def pacing_corrupted(
 
     The driver submits one chunk per unit on the native 1 s cadence; when it
     misses the deadline the runtime's silence-continuation clock injects a
-    unit of its own (``origin=engine``). The unit replays faithfully, but its
-    timing is the runtime's, so a window it falls inside cannot be scored:
-    the agent loop drops the episode (``duplex_pacing_corrupted`` = 1.0 on its
-    reward extras — the trainer's per-step mean of that column,
-    ``reward/duplex_pacing_corrupted``, is the drop rate) and the scorer
-    classifies a replay the same way. An engine unit strictly outside the
-    window leaves the episode scoreable.
+    unit of its own (``origin=engine``). The times are that unit's audio-clock
+    starts — the same clock as the window — not its emission timestamps. The
+    agent loop drops the episode (``duplex_pacing_corrupted`` = 1.0; the
+    trainer's per-step mean is the drop rate) and the scorer reports the same
+    predicate. An engine unit strictly outside the window leaves the episode
+    scoreable.
 
     Args:
-        event: The episode's annotation (anchors on the unit clock).
-        engine_unit_times: ``time_s`` of the engine-origin units, seconds
-            from the episode's first unit.
+        event: The episode's annotation. Interruption anchors are audio-clock
+            starts. Pause and turn windows are corpus seconds.
+        engine_unit_times: Audio-clock starts of the engine-origin units.
         turn_deadline_s: The turn window's end, offset from
             ``user_turn_end_s``.
         yield_deadline_s: The interruption window's end, offset from the
             interrupting speech onset.
 
     Returns:
-        True when any engine unit's time lies in the scored window
+        True when any engine unit's audio start lies in the scored window
         (``[user_turn_end_s, +turn_deadline_s)`` or
         ``[interrupt_speech_onset_s, +yield_deadline_s)``), or, on a pause
         episode, when its 1 s of audio overlaps the pause window.

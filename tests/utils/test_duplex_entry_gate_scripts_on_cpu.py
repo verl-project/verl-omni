@@ -331,31 +331,45 @@ def test_parity_rows_compares_captured_values_and_skips_forced_or_reemit():
         (6, "sampled", 0.7, captured(6)),
         (7, "reemit", 0.7, None),
     ]
+    decision_ids = frozenset({4, 6})
     parity = script._parity_rows(
         logits,
         actions,
         chunk_eos_id=_CHUNK_EOS_ID,
         forbidden_index=forbidden_index,
-        max_abs_nats=0.05,
-        mean_abs_nats=0.01,
+        decision_token_ids=decision_ids,
     )
     assert parity["num_compared"] == 2
+    assert parity["num_decision"] == 2
     assert parity["num_skipped_forced_or_reemit"] == 2
     assert parity["max_abs_delta"] == 0.0
     assert parity["mean_abs_delta"] == 0.0
+    assert parity["text_max_abs_delta"] == 0.0
 
-    # One perturbed captured value breaches the max band.
+    # One perturbed decision token breaches the max band.
     actions[0] = (4, "sampled", 0.7, captured(4) + 0.2)
     parity = script._parity_rows(
         logits,
         actions,
         chunk_eos_id=_CHUNK_EOS_ID,
         forbidden_index=forbidden_index,
-        max_abs_nats=0.05,
-        mean_abs_nats=0.01,
+        decision_token_ids=decision_ids,
     )
     assert parity["max_abs_delta"] == pytest.approx(0.2)
     assert parity["max_abs_delta"] > 0.05
+
+    # A larger residual on a content token is reported and does not gate.
+    actions[2] = (5, "sampled", 0.7, captured(5) + 0.3)
+    parity = script._parity_rows(
+        logits,
+        actions,
+        chunk_eos_id=_CHUNK_EOS_ID,
+        forbidden_index=forbidden_index,
+        decision_token_ids=decision_ids,
+    )
+    assert parity["max_abs_delta"] == pytest.approx(0.2)
+    assert parity["text_max_abs_delta"] == pytest.approx(0.3)
+    assert parity["num_decision"] == 1
 
 
 def test_actor_logits_reads_every_action_token_of_each_unit():

@@ -21,9 +21,24 @@ from verl.utils.device import get_visible_devices_keyword
 from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
 
 from verl_omni.workers.rollout.vllm_rollout.utils import vLLMOmniColocateWorkerExtension
-from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.rollout.vllm_rollout.zmq_utils import (
+    colocate_zmq_handle,
+    make_update_zmq_handle,
+    make_update_zmq_id,
+)
 
 _VISIBLE_DEVICES = get_visible_devices_keyword()
+
+
+def _expected(rank: int) -> str:
+    return colocate_zmq_handle("job", 0, rank)
+
+
+def test_colocate_handle_is_namespaced_by_uid_and_fits_the_socket_path():
+    assert colocate_zmq_handle("job", 0, 1, uid=7) != colocate_zmq_handle("job", 0, 1, uid=8)
+    assert "-u7-" in colocate_zmq_handle("job", 0, 1, uid=7)
+    with pytest.raises(ValueError, match="sockaddr_un"):
+        colocate_zmq_handle("j" * 80, 0, 0, uid=7)
 
 
 def test_update_id_is_unique_when_the_same_step_is_retried():
@@ -204,14 +219,14 @@ def test_stage_local_rank_is_remapped_to_node_local_index():
         {_VISIBLE_DEVICES: "4, 5, 6, 7", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
     )
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-6.sock"
+    assert handle == _expected(6)
 
 
 def test_offset_device_ids_map_back_to_zero_based_local_rank():
     # Offset physical GPUs: stage-local rank remaps to the replica index.
     handle = _get_handle(0, {_VISIBLE_DEVICES: "4,5,6,7", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "4,5,6,7"})
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-0.sock"
+    assert handle == _expected(0)
 
 
 def test_offset_replica_stage_uses_replica_index():
@@ -219,7 +234,7 @@ def test_offset_replica_stage_uses_replica_index():
     # is the replica index (4).
     handle = _get_handle(0, {_VISIBLE_DEVICES: "12,13,14,15", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "8,9,10,11,12,13,14,15"})
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-4.sock"
+    assert handle == _expected(4)
 
 
 def test_full_replica_visible_mapping_is_identity():
@@ -228,25 +243,25 @@ def test_full_replica_visible_mapping_is_identity():
         {_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
     )
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-5.sock"
+    assert handle == _expected(5)
 
 
 def test_raw_rank_is_kept_when_device_lists_are_absent():
     handle = _get_handle(3, {}, clear=True)
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-3.sock"
+    assert handle == _expected(3)
 
 
 def test_raw_rank_is_kept_when_only_replica_list_is_absent():
     handle = _get_handle(3, {_VISIBLE_DEVICES: "0,1,2,3"})
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-3.sock"
+    assert handle == _expected(3)
 
 
 def test_raw_rank_is_kept_when_rank_is_outside_stage_devices():
     handle = _get_handle(3, {_VISIBLE_DEVICES: "0,1", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "0,1,2,3"})
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-3.sock"
+    assert handle == _expected(3)
 
 
 def test_raw_rank_is_kept_when_device_is_not_in_replica_list():
@@ -257,7 +272,7 @@ def test_raw_rank_is_kept_when_device_is_not_in_replica_list():
         {_VISIBLE_DEVICES: "GPU-1234,GPU-5678", "VERL_ZMQ_BASE_VISIBLE_DEVICES": "GPU-1111,GPU-2222"},
     )
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-1.sock"
+    assert handle == _expected(1)
 
 
 def test_device_uuid_is_remapped_by_position_in_replica_list():
@@ -269,4 +284,4 @@ def test_device_uuid_is_remapped_by_position_in_replica_list():
         },
     )
 
-    assert handle == "ipc:///tmp/rl-colocate-zmq-job-replica-0-rank-2.sock"
+    assert handle == _expected(2)

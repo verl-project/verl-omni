@@ -63,15 +63,18 @@ class _Remote:
 
 
 class _FakeRolloutServer:
-    def __init__(self, result: dict[str, Any], *, failures: int = 0):
+    def __init__(self, result: dict[str, Any], *, failures: int = 0, script: list[dict[str, Any]] | None = None):
         self._result = result
         self._failures = failures
+        self._script = list(script) if script is not None else None
         self.episodes: list[dict[str, Any]] = []
         self.released = 0
         self.run_duplex_episode = _Remote(self._run_duplex_episode)
 
     async def _run_duplex_episode(self, run_spec):
         self.episodes.append(run_spec)
+        if self._script is not None:
+            return self._script.pop(0)
         if len(self.episodes) <= self._failures:
             raise DuplexEpisodeError("fake engine failure")
         return self._result
@@ -88,8 +91,13 @@ def _loop(
     response_length: int = 256,
     failures: int = 0,
     model_path: str | None = None,
+    script: list[dict[str, Any]] | None = None,
+    pg_tokens: str | None = None,
 ) -> tuple[OmniDuplexAgentLoop, _FakeRolloutServer]:
-    server = _FakeRolloutServer(server_result, failures=failures)
+    server = _FakeRolloutServer(server_result, failures=failures, script=script)
+    vllm_kwargs: dict[str, Any] = {"pipeline_name": "minicpmo_4_5_duplex"}
+    if pg_tokens is not None:
+        vllm_kwargs["duplex_pg_tokens"] = pg_tokens
     client = _Client(_Router(server))
     loop = OmniDuplexAgentLoop.__new__(OmniDuplexAgentLoop)
     # Bypass AgentLoopBase.__init__ (its continuous-token builder needs a real
@@ -100,13 +108,13 @@ def _loop(
     loop.config = SimpleNamespace(
         actor_rollout_ref=SimpleNamespace(
             rollout=SimpleNamespace(
-                engine_kwargs={"vllm_omni": {"pipeline_name": "minicpmo_4_5_duplex"}},
+                engine_kwargs={"vllm_omni": vllm_kwargs},
             ),
             model=SimpleNamespace(path=model_path),
         )
     )
     loop.rollout_config = SimpleNamespace(
-        engine_kwargs={"vllm_omni": {"pipeline_name": "minicpmo_4_5_duplex"}},
+        engine_kwargs={"vllm_omni": vllm_kwargs},
         response_length=response_length,
     )
     loop.server_manager = client
@@ -160,9 +168,10 @@ async def test_run_maps_one_episode_onto_the_policy_sequence():
     assert output.extra_fields["max_global_steps"] == 4
     # A clean episode enters the drop-rate column at 0.
     assert output.extra_fields["reward_extra_info"] == {"duplex_pacing_corrupted": 0.0}
-    # The trainer's advantage-gate columns: the replay's pg_mask (a turn
-    # episode is ungated, so it equals the response mask) and no exclusion.
-    assert output.extra_fields["advantage_mask"] == payload["pg_mask"] == output.response_mask
+    # The trainer's advantage-gate columns. A turn episode is not window-gated,
+    # and the default control gate keeps listen / chunk_eos, not content tokens.
+    assert output.extra_fields["advantage_mask"] == payload["pg_mask"]
+    assert sum(output.extra_fields["advantage_mask"]) < sum(output.response_mask)
     assert output.extra_fields["advantage_exclude"] is False
     # The server saw the run spec with the seed and the chunks, and without
     # the instructions key (an explicit value silences the engine pipeline).
@@ -204,9 +213,10 @@ async def test_run_rejects_samples_without_the_episode_column():
 async def test_misaligned_trajectory_fails_the_episode():
     result = _server_result()
     result["client_chunks"] = [np.zeros(16000, dtype=np.float32) for _ in range(3)]  # one short
-    loop, _ = _loop(result)
+    loop, server = _loop(result)
     with pytest.raises(Exception, match="client chunks"):
         await loop.run({}, duplex_episode=_episode(), duplex_seed=7)
+    assert len(server.episodes) == 1  # a contract error is not re-driven
 
 
 @pytest.mark.asyncio
@@ -216,6 +226,42 @@ async def test_overlong_episode_fails_loudly_not_with_attributeerror():
     loop, _ = _loop(_server_result(), response_length=5)
     with pytest.raises(ValueError, match="exceeding response_length=5"):
         await loop.run({}, duplex_episode=_episode(), duplex_seed=1, global_steps=2)
+
+
+def _short_capture() -> dict[str, Any]:
+    result = _server_result()
+    result["record_sets"] = listening_then_speaking_wires(listen_units=1, speak_units=0)
+    result["client_chunks"] = [np.zeros(16000, dtype=np.float32) for _ in range(4)]
+    return result
+
+
+@pytest.mark.asyncio
+async def test_partial_capture_is_re_driven_once():
+    good = _server_result()
+    loop, server = _loop(good, script=[_short_capture(), good])
+    output = await loop.run({}, duplex_episode=_episode(), duplex_seed=11)
+    assert output.response_ids
+    assert len(server.episodes) == 2
+    assert output.extra_fields["advantage_exclude"] is False
+    assert loop.server_manager._load_balancer.released_count == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_capture_twice_is_a_mask_zero_episode():
+    short = _short_capture()
+    loop, server = _loop(short, script=[short, short])
+    output = await loop.run({}, duplex_episode=_episode(), duplex_seed=5)
+    assert output.response_ids == [0]
+    assert output.response_mask == [0]
+    assert output.extra_fields["advantage_exclude"] is True
+    assert len(server.episodes) == 2
+
+
+@pytest.mark.asyncio
+async def test_all_pg_tokens_keeps_content_tokens_on_a_turn_episode():
+    loop, _ = _loop(_server_result(), pg_tokens="all")
+    output = await loop.run({}, duplex_episode=_episode(), duplex_seed=11)
+    assert output.extra_fields["advantage_mask"] == output.response_mask
 
 
 @pytest.mark.asyncio
@@ -279,6 +325,24 @@ async def test_actor_model_path_rides_into_the_replay(tmp_path):
     assert len(payload["prompt_ids"]) == 70
     assert payload["ref_audio"]["num_audio_tokens"] == 60
     assert payload["audio_bounds"][0] == [8, 68]
+
+
+def test_duplex_strategy_drops_the_pg_token_knob():
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexStrategy
+
+    strategy = DuplexStrategy.__new__(DuplexStrategy)
+    kwargs = {"duplex_pg_tokens": "control", "output_mode": "duplex"}
+    strategy.preprocess_engine_kwargs(kwargs)
+    assert "duplex_pg_tokens" not in kwargs
+    assert "output_mode" not in kwargs
+    with pytest.raises(ValueError, match="duplex_pg_tokens"):
+        DuplexStrategy.__new__(DuplexStrategy).preprocess_engine_kwargs({"duplex_pg_tokens": "tokens"})
+
+
+def test_pg_tokens_rejects_an_unknown_mode():
+    loop, _ = _loop(_server_result(), pg_tokens="tokens")
+    with pytest.raises(ValueError, match="duplex_pg_tokens"):
+        loop._pg_tokens()
 
 
 def test_resolve_adapter_rejects_non_duplex_pipelines():

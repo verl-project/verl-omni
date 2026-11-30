@@ -49,6 +49,7 @@ from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexStrategy
+from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -794,19 +795,20 @@ class vLLMOmniServerAdapter(ServerAdapter):
 
     def __init__(self, config, model_config, device_mesh, replica_rank: int = -1):
         super().__init__(config, model_config, device_mesh, replica_rank=replica_rank)
-        if get_rollout_sequence_parallel_size(self.config) == 1:
-            return
-
-        rank = int(os.environ["RANK"])
+        if get_rollout_sequence_parallel_size(self.config) != 1:
+            rank = int(os.environ["RANK"])
+            local_world_size = int(os.environ["RAY_LOCAL_WORLD_SIZE"])
+            world_size = get_rollout_world_size(self.config)
+            self.replica_rank = rank // world_size if replica_rank == -1 else replica_rank
+            self.rollout_rank = rank % world_size
+            self.node_rank = self.rollout_rank // local_world_size
+            self._has_server = self.rollout_rank == 0
+        # The parent names the socket from the Ray job id alone, including at
+        # SP=1, so two users on one host bind the same path. Re-derive it here.
         local_world_size = int(os.environ["RAY_LOCAL_WORLD_SIZE"])
-        world_size = get_rollout_world_size(self.config)
-        self.replica_rank = rank // world_size if replica_rank == -1 else replica_rank
-        self.rollout_rank = rank % world_size
-        self.node_rank = self.rollout_rank // local_world_size
-        self._has_server = self.rollout_rank == 0
         local_rank = self.rollout_rank % local_world_size
         job_id = ray.get_runtime_context().get_job_id()
-        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+        self.zmq_handle = colocate_zmq_handle(str(job_id), self.replica_rank, local_rank)
 
 
 class vLLMOmniReplica(vLLMReplica):

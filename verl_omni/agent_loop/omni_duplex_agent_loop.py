@@ -34,9 +34,11 @@ trainer's per-step mean of ``reward/duplex_pacing_corrupted``.
 Two generic ``extra_fields`` columns are the trainer's advantage-gate
 contract (``OmniPPOTrainer._compute_advantage`` → ``apply_advantage_gates``):
 ``advantage_mask`` gates policy-gradient credit per response position (the
-replay's ``pg_mask``: the action tokens of the units overlapping a pause or
-interruption episode's scored window), and ``advantage_exclude`` drops the episode
-from its GRPO group's baseline, which every degenerate output sets.
+replay's ``pg_mask``: decision tokens of the units whose audio overlaps a
+pause or interruption episode's scored window), and ``advantage_exclude``
+drops the episode from its GRPO group's baseline, which every degenerate
+output sets. A capture that is short by more than the close-flush tail is
+re-driven once, the same as an engine failure.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutp
 from verl.utils.profiler import simple_timer
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
-from verl_omni.utils.dataset.duplex.records import ORIGIN_ENGINE
+from verl_omni.utils.dataset.duplex.records import ORIGIN_ENGINE, PartialCaptureError, RecordSetError
 from verl_omni.utils.dataset.duplex.replay import (
     DEFAULT_SESSION_INSTRUCTIONS,
     DUPLEX_REPLAY_KEY,
@@ -158,6 +160,48 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         path = getattr(getattr(model_config, "model", None), "path", None)
         return str(path) if path else None
 
+    def _pg_tokens(self) -> str:
+        """``control`` or ``all``, from ``engine_kwargs.vllm_omni.duplex_pg_tokens``."""
+        engine_kwargs = getattr(self.rollout_config, "engine_kwargs", None) or {}
+        vllm_omni = engine_kwargs.get("vllm_omni") if isinstance(engine_kwargs, Mapping) else None
+        raw = "control"
+        if isinstance(vllm_omni, Mapping) and "duplex_pg_tokens" in vllm_omni:
+            raw = vllm_omni["duplex_pg_tokens"]
+        if raw not in ("control", "all"):
+            raise ValueError(f"engine_kwargs.vllm_omni.duplex_pg_tokens must be 'control' or 'all', got {raw!r}.")
+        return str(raw)
+
+    async def _drive_once(
+        self,
+        server: Any,
+        run_spec: dict[str, Any],
+        episode: dict[str, Any],
+        seed: int,
+    ) -> tuple[dict[str, Any], DuplexTrajectory]:
+        """One server drive plus trajectory assembly.
+
+        A short capture raises :class:`PartialCaptureError` here so the caller
+        can re-drive it. Other record-contract errors propagate.
+        """
+        result = await server.run_duplex_episode.remote(run_spec)
+        client_chunks = [list(chunk) for chunk in result.get("client_chunks") or []]
+        if not client_chunks:
+            client_chunks = [chunk["pcm"] for chunk in run_spec["chunks"]]
+        trajectory = DuplexTrajectory.assemble(
+            session_id=result["session_id"],
+            seed=seed,
+            event=DuplexEpisodeEvent.from_mapping(result["event"] or episode.get("event") or {}),
+            record_set_wires=result["record_sets"],
+            client_audio_chunks=client_chunks,
+        )
+        trajectory = reanchor_interruption(
+            trajectory,
+            speech_chunk_start_index=result.get("speech_chunk_start_index"),
+            speech_chunk_end_index=result.get("speech_chunk_end_index"),
+            seed=seed,
+        )
+        return result, trajectory
+
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         """Drive one episode end to end and map it onto the policy sequence."""
         episode = kwargs.get("duplex_episode")
@@ -183,12 +227,12 @@ class OmniDuplexAgentLoop(AgentLoopBase):
             server_id, server, load_balancer = await self._episode_server(request_id)
             try:
                 try:
-                    result = await server.run_duplex_episode.remote(run_spec)
+                    _, trajectory = await self._drive_once(server, run_spec, episode, seed)
                 except Exception as first_error:
-                    # Failure tolerance: one re-drive with a fresh seed. A
-                    # transient engine failure must not poison the GRPO
-                    # group; the second failure degrades to a mask-0 episode
-                    # below instead of failing the rollout batch.
+                    # One re-drive for a transient engine failure or a short
+                    # capture. A contract error would reproduce, so it surfaces.
+                    if not _capture_retryable(first_error):
+                        raise
                     logger.warning(
                         "duplex episode %s failed (%s: %s); re-driving with a fresh seed",
                         run_spec["episode_id"],
@@ -197,8 +241,10 @@ class OmniDuplexAgentLoop(AgentLoopBase):
                     )
                     seed = (int(kwargs.get("duplex_seed", 0) or 0) + uuid4().int) % (2**63)
                     run_spec = self._run_spec(episode, seed=seed, sampling_params=sampling_params)
-                    result = await server.run_duplex_episode.remote(run_spec)
+                    _, trajectory = await self._drive_once(server, run_spec, episode, seed)
             except Exception as error:
+                if not _capture_retryable(error):
+                    raise
                 logger.error(
                     "duplex episode %s failed twice (%s: %s); emitting a degenerate mask-0 episode",
                     run_spec["episode_id"],
@@ -216,34 +262,16 @@ class OmniDuplexAgentLoop(AgentLoopBase):
             finally:
                 await load_balancer.release_server.remote(server_id=server_id, request_id=request_id)
 
-        # The server reports every chunk it actually fed (interruption episodes
-        # add driver-generated silence around the injected speech); prefer it
-        # over the spec's chunks whenever the server provides the list.
-        client_chunks = [list(chunk) for chunk in result.get("client_chunks") or []]
-        if not client_chunks:
-            client_chunks = [chunk["pcm"] for chunk in run_spec["chunks"]]
-        trajectory = DuplexTrajectory.assemble(
-            session_id=result["session_id"],
-            seed=seed,
-            event=DuplexEpisodeEvent.from_mapping(result["event"] or episode.get("event") or {}),
-            record_set_wires=result["record_sets"],
-            client_audio_chunks=client_chunks,
-        )
-        trajectory = reanchor_interruption(
-            trajectory,
-            speech_chunk_start_index=result.get("speech_chunk_start_index"),
-            speech_chunk_end_index=result.get("speech_chunk_end_index"),
-            seed=seed,
-        )
         replay = self.rollout_adapter.build_duplex_replay(
             trajectory,
             processor=self.processor,
             instructions=instructions,
             model_path=self._actor_model_path(),
+            pg_tokens=self._pg_tokens(),
         )
-        engine_unit_times = [layout.time_s for layout in replay.unit_layouts if layout.origin == ORIGIN_ENGINE]
+        engine_audio_starts = [layout.audio_start_s for layout in replay.unit_layouts if layout.origin == ORIGIN_ENGINE]
         # Default deadlines: the reward's deadline overrides are the scorer's, not the loop's.
-        if pacing_corrupted(trajectory.event, engine_unit_times):
+        if pacing_corrupted(trajectory.event, engine_audio_starts):
             logger.warning(
                 "duplex episode %s: an engine-injected silent unit fell inside the scored window; "
                 "dropping it as a degenerate mask-0 episode",
@@ -379,6 +407,18 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         if not isinstance(output, AgentLoopOutput):
             raise TypeError(f"duplex rollout adapter must return an AgentLoopOutput, got {type(output).__name__}.")
         return output
+
+
+def _capture_retryable(error: BaseException) -> bool:
+    """Whether one fresh-seed re-drive is worth attempting.
+
+    A short capture and an engine failure are transient. Any other record
+    contract error, and an anchor that the fed chunks cannot place, would
+    come back the same and must surface.
+    """
+    if isinstance(error, PartialCaptureError):
+        return True
+    return not isinstance(error, RecordSetError | ValueError)
 
 
 def _episode_global_steps(kwargs: Mapping[str, Any]) -> int | None:
