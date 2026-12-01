@@ -18,9 +18,17 @@ apply_legacy_reward_overrides() {
 import sys
 
 from hydra.core.override_parser.overrides_parser import OverridesParser
+from hydra.core.override_parser.types import ChoiceSweep
 
 value = OverridesParser.create().parse_overrides(sys.argv[1:])[0].value()
-print(isinstance(value, dict) and "reward_functions" in value)
+if isinstance(value, ChoiceSweep):
+    choices = value.list
+    legacy = all(isinstance(choice, dict) and choice.get("scorers") is None for choice in choices) and any(
+        "reward_functions" in choice for choice in choices
+    )
+else:
+    legacy = isinstance(value, dict) and "reward_functions" in value
+print(legacy)
 PY
                 ) || return
                 [[ "$grouped_legacy" == True ]] || continue

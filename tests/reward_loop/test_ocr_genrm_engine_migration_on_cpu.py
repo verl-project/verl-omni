@@ -37,6 +37,8 @@ from unittest.mock import AsyncMock
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from verl import DataProto
 from verl.utils.import_utils import load_extern_object
 
@@ -398,15 +400,15 @@ def _run_capture_env(
     return env
 
 
-def _compose_recipe(
+def _capture_recipe_overrides(
     case: RecipeCase,
     tmp_path: Path,
     *,
     workspace: Path | None = None,
     extra_overrides: tuple[str, ...] = ("trainer.logger=[console]",),
     extra_env: dict[str, str] | None = None,
-):
-    """Run a recipe or harness with a ``python3`` stub and compose its Hydra config."""
+) -> list[str]:
+    """Capture the trainer's arguments from a recipe or nightly harness."""
     recipe = ROOT / case.recipe
     capture_file = tmp_path / f"{case.case_id}.hydra_overrides"
     env = _run_capture_env(
@@ -423,7 +425,20 @@ def _compose_recipe(
     )
     assert capture_file.is_file(), f"{case.recipe} did not invoke the V1 trainer"
     raw = capture_file.read_bytes()
-    overrides = [token.decode() for token in raw.rstrip(b"\0").split(b"\0") if token]
+    return [token.decode() for token in raw.rstrip(b"\0").split(b"\0") if token]
+
+
+def _compose_recipe(
+    case: RecipeCase,
+    tmp_path: Path,
+    *,
+    workspace: Path | None = None,
+    extra_overrides: tuple[str, ...] = ("trainer.logger=[console]",),
+    extra_env: dict[str, str] | None = None,
+):
+    overrides = _capture_recipe_overrides(
+        case, tmp_path, workspace=workspace, extra_overrides=extra_overrides, extra_env=extra_env
+    )
     with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         return compose(config_name="diffusion_trainer", overrides=overrides)
 
@@ -716,6 +731,46 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
         )
     assert list(config.trainer.logger) == ["console"]
     assert config.data.train_files == str(workspace / "data/ocr/sd3/train.parquet")
+
+
+@pytest.mark.parametrize(
+    ("namespace", "choice_function", "neutral_choice"),
+    [
+        pytest.param("reward_functions", False, False, id="legacy-comma"),
+        pytest.param("reward_functions", True, False, id="legacy-choice"),
+        pytest.param("reward_functions", False, True, id="legacy-with-neutral-choice"),
+        pytest.param("scorers", False, False, id="canonical-comma"),
+        pytest.param("scorers", True, False, id="canonical-choice"),
+    ],
+)
+def test_sd35_ocr_grouped_choice_sweep(tmp_path: Path, namespace: str, choice_function: bool, neutral_choice: bool):
+    weights = (0.5, 1.0)
+    mappings = [f"{{{namespace}:{{ocr:{{weight:{weight}}}}}}}" for weight in weights]
+    if neutral_choice:
+        mappings[-1] = "{num_workers:2}"
+    choices = ",".join(mappings)
+    value = f"choice({choices})" if choice_function else choices
+    sweep = f"reward={value}"
+    argv = _capture_recipe_overrides(FLOWGRPO_SD35_CASE, tmp_path, extra_overrides=("--multirun", sweep))
+    assert argv[-2:] == ["--multirun", sweep]
+    argv.remove("--multirun")
+    batches = BasicSweeper.split_arguments(OverridesParser.create().parse_overrides(argv), max_batch_size=None)
+    (jobs,) = batches
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        for overrides, weight in zip(jobs, weights, strict=True):
+            raw_config = compose(config_name="diffusion_trainer", overrides=overrides)
+            config = normalize_reward_config(raw_config)
+            validate_reward_model_terms(config)
+            assert (raw_config.reward.scorers is None) == (namespace == "reward_functions")
+            assert raw_config.reward.custom_reward_function.path is None
+            term = config.reward.reward_functions.ocr
+            assert term.weight == pytest.approx(weight)
+            assert term.path == OCR_SCORER_PATH
+            assert term.name == "compute_score_ocr"
+            assert term.required is True
+            assert term.use_rollout_sampling_params is True
+            if neutral_choice and weight == weights[-1]:
+                assert config.reward.num_workers == 2
 
 
 @pytest.mark.parametrize(
