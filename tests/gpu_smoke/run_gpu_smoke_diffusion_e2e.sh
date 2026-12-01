@@ -96,24 +96,8 @@ run_test 14 "MiniMax-H3 FlowGRPO Ref2VA FSDP-SP v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
     TOTAL_TRAINING_STEPS=1 python3 tests/special_e2e/run_flowgrpo_minimax_h3_tiny.py --task ref2va
 
-run_qwen_image_veomni_lora_e2e() (
-    local smoke_dir
-    smoke_dir=$(mktemp -d) || exit 1
-    trap 'rm -rf -- "${smoke_dir}"' EXIT
-
-    python3 tests/special_e2e/build_qwen_image_tiny_random.py --output-dir "${smoke_dir}/model" || exit 1
-    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" BACKEND=veomni \
-        MODEL_PATH="${smoke_dir}/model" TOKENIZER_PATH="${smoke_dir}/model/tokenizer" \
-        DATA_DIR="${smoke_dir}/data" TOTAL_TRAIN_STEPS=2 \
-        bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh \
-        "${diffusion_trainer_args[@]}" trainer.val_before_train=false \
-        2>&1 | tee "${smoke_dir}/train.log" || exit 1
-    if ! grep -Eq 'training/global_step:2([[:space:],]|$)' "${smoke_dir}/train.log"; then
-        fail "VeOmni LoRA smoke did not finish training step 2."
-        exit 1
-    fi
-)
-
-run_test 15 "Qwen-Image VeOmni LoRA FlowGRPO e2e" run_qwen_image_veomni_lora_e2e
+run_test 15 "Qwen-Image VeOmni LoRA FlowGRPO e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" BACKEND=veomni TOTAL_TRAIN_STEPS=2 \
+    bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh "${diffusion_trainer_args[@]}" trainer.val_before_train=false
 
 gpu_smoke_summary
