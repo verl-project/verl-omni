@@ -1,0 +1,614 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import asyncio
+from types import MethodType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+import torch
+from tensordict import NonTensorData, NonTensorStack, TensorDict
+from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+from verl.protocol import DataProto
+from verl.utils import tensordict_utils as tu
+
+from verl_omni.agent_loop import diffusion_agent_loop_tq
+from verl_omni.agent_loop.diffusion_agent_loop import (
+    DiffusionAgentLoopOutput,
+    DiffusionAgentLoopWorker,
+    _pad_prompt_extra_field,
+    _pad_reference_rows,
+)
+from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
+from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
+from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or_entropy
+from verl_omni.trainer.diffusion.v1 import tq_utils
+
+
+class _FakeRemoteComputeScore:
+    def __init__(self):
+        self.received_data: DataProto | None = None
+
+    async def remote(self, data: DataProto) -> dict:
+        self.received_data = data
+        return {"reward_score": 1.0, "reward_extra_info": {}}
+
+
+class _FakeRewardLoopWorkerHandle:
+    def __init__(self):
+        self.compute_score = _FakeRemoteComputeScore()
+
+
+class _DummyDiffusionAgentLoopWorker:
+    _compute_score = DiffusionAgentLoopWorker._compute_score
+
+    def __init__(self, reward_loop_worker_handle: _FakeRewardLoopWorkerHandle):
+        self.reward_loop_worker_handles = [reward_loop_worker_handle]
+
+
+@pytest.mark.parametrize(
+    ("cache_enabled", "affinity_enabled", "expected_request_id"),
+    [
+        (True, True, "sample-uid"),
+        (True, False, None),
+        (False, True, None),
+    ],
+)
+def test_prompt_cache_routing_affinity(cache_enabled, affinity_enabled, expected_request_id):
+    agent_loop = object.__new__(DiffusionSingleTurnAgentLoop)
+    agent_loop.rollout_config = SimpleNamespace(
+        enable_prompt_embed_cache=cache_enabled,
+        enable_prompt_embed_cache_routing_affinity=affinity_enabled,
+    )
+
+    request_id = agent_loop._get_routing_request_id("sample-uid")
+
+    if expected_request_id is None:
+        assert request_id != "sample-uid"
+    else:
+        assert request_id == expected_request_id
+
+
+def test_prompt_cache_routing_affinity_requires_sample_uid():
+    agent_loop = object.__new__(DiffusionSingleTurnAgentLoop)
+    agent_loop.rollout_config = SimpleNamespace(
+        enable_prompt_embed_cache=True,
+        enable_prompt_embed_cache_routing_affinity=True,
+    )
+
+    first_request_id = agent_loop._get_routing_request_id(None)
+    second_request_id = agent_loop._get_routing_request_id(None)
+
+    assert first_request_id != second_request_id
+
+
+@pytest.mark.asyncio
+async def test_single_turn_agent_forwards_all_multimodal_inputs():
+    agent_loop = object.__new__(DiffusionSingleTurnAgentLoop)
+    agent_loop.rollout_config = SimpleNamespace(
+        enable_prompt_embed_cache=False,
+        enable_prompt_embed_cache_routing_affinity=False,
+    )
+    agent_loop.extra_tokenizer_map = {}
+    agent_loop.mm_processor_kwargs = {"fps": 24}
+    agent_loop.processor = None
+    agent_loop.process_multi_modal_info = AsyncMock(
+        return_value={"images": ["image"], "videos": ["video"], "audios": ["audio"]}
+    )
+    agent_loop.ct_build_initial_tokens = AsyncMock(return_value=[1, 2, 3])
+    agent_loop._assert_mm_supported = lambda _: None
+    agent_loop.server_manager = SimpleNamespace(
+        generate=AsyncMock(
+            return_value=SimpleNamespace(
+                artifacts={},
+                diffusion_output=torch.zeros(1),
+                log_probs=None,
+                num_preempted=None,
+                extra_fields={},
+            )
+        )
+    )
+
+    await agent_loop.run({}, raw_prompt=[{"role": "user", "content": "prompt"}])
+
+    call = agent_loop.server_manager.generate.await_args.kwargs
+    assert call["image_data"] == ["image"]
+    assert call["video_data"] == ["video"]
+    assert call["audio_data"] == ["audio"]
+    assert call["mm_processor_kwargs"] == {"fps": 24}
+
+
+@pytest.mark.asyncio
+async def test_single_turn_agent_accepts_numpy_negative_prompt():
+    agent_loop = object.__new__(DiffusionSingleTurnAgentLoop)
+    agent_loop.rollout_config = SimpleNamespace(
+        enable_prompt_embed_cache=False,
+        enable_prompt_embed_cache_routing_affinity=False,
+    )
+    agent_loop.extra_tokenizer_map = {"text_encoder": object()}
+    agent_loop.mm_processor_kwargs = {}
+    agent_loop.processor = None
+    agent_loop.process_multi_modal_info = AsyncMock(return_value={})
+    agent_loop.ct_build_initial_tokens = AsyncMock(return_value=[1, 2, 3])
+    agent_loop._tokenize_per_encoder = AsyncMock(return_value={"text_encoder": [1, 2, 3]})
+    agent_loop._assert_mm_supported = lambda _: None
+    agent_loop.server_manager = SimpleNamespace(
+        generate=AsyncMock(
+            return_value=SimpleNamespace(
+                diffusion_output=torch.zeros(1),
+                log_probs=None,
+                num_preempted=None,
+                extra_fields={},
+            )
+        )
+    )
+    raw_prompt = [{"role": "user", "content": "prompt"}]
+    raw_negative_prompt = np.array(
+        [
+            {"role": "system", "content": "negative"},
+            {"role": "user", "content": "blurry"},
+        ]
+    )
+
+    await agent_loop.run({}, raw_prompt=raw_prompt, raw_negative_prompt=raw_negative_prompt)
+
+    assert agent_loop.ct_build_initial_tokens.await_count == 2
+    assert agent_loop.ct_build_initial_tokens.await_args_list[1].args[0] is raw_negative_prompt
+    assert agent_loop._tokenize_per_encoder.await_count == 2
+    assert agent_loop._tokenize_per_encoder.await_args_list[1].args[0] is raw_negative_prompt
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_shape"),
+    [
+        ("prompt_embeds", torch.ones(2, 4), (3, 4)),
+        ("negative_prompt_embeds", torch.ones(2, 4), (3, 4)),
+        ("prompt_embeds_mask", torch.ones(2), (3,)),
+        ("negative_prompt_embeds_mask", torch.ones(2), (3,)),
+    ],
+)
+def test_pad_prompt_extra_field_pads_without_truncation(key, value, expected_shape):
+    padded = _pad_prompt_extra_field(key, value, target_length=3)
+
+    assert padded.shape == expected_shape
+    assert torch.equal(padded[:2], value)
+    assert torch.count_nonzero(padded[2:]) == 0
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("prompt_embeds", torch.ones(4, 2)),
+        ("prompt_embeds_mask", torch.ones(4)),
+    ],
+)
+def test_pad_prompt_extra_field_rejects_truncation(key, value):
+    with pytest.raises(ValueError, match="exceeds max_prompt_embed_length=3"):
+        _pad_prompt_extra_field(key, value, target_length=3)
+
+
+def test_reference_rows_are_padded_to_the_global_limit():
+    values = [torch.ones(1, 2, 96), torch.ones(1, 5, 96)]
+    counts = [torch.tensor([[2]]), torch.tensor([[5]])]
+
+    padded, masks = _pad_reference_rows("condition_video_rows", values, counts, target_length=7)
+
+    assert [value.shape for value in padded] == [(1, 7, 96), (1, 7, 96)]
+    assert [mask.sum().item() for mask in masks] == [2, 5]
+    assert torch.count_nonzero(padded[0][:, 2:]) == 0
+    assert torch.count_nonzero(padded[1][:, 5:]) == 0
+
+    outputs = [
+        DataProto(
+            batch=TensorDict(
+                {
+                    "condition_video_rows": value,
+                    "condition_video_rows_mask": mask,
+                    "condition_video_row_count": count,
+                },
+                batch_size=1,
+            )
+        )
+        for value, mask, count in zip(padded, masks, counts, strict=True)
+    ]
+    combined = DataProto.concat(outputs)
+    assert combined.batch["condition_video_rows"].shape == (2, 7, 96)
+    assert combined.batch["condition_video_rows_mask"].sum(dim=1).tolist() == [2, 5]
+
+
+@pytest.mark.parametrize(
+    ("value", "count", "target_length", "message"),
+    [
+        (torch.ones(1, 2, 96), torch.tensor([[1]]), 4, "row count 1 does not match tensor rows 2"),
+        (torch.ones(1, 5, 96), torch.tensor([[5]]), 4, "exceeding max_prompt_embed_length=4"),
+        (torch.ones(2, 2, 96), torch.tensor([[2]]), 4, "must have shape \\[1, rows, width\\]"),
+    ],
+)
+def test_reference_row_padding_rejects_invalid_inputs(value, count, target_length, message):
+    with pytest.raises(ValueError, match=message):
+        _pad_reference_rows("condition_video_rows", [value], [count], target_length)
+
+
+@pytest.mark.asyncio
+async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(monkeypatch):
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    captured = {}
+    img_shapes = [(1, 32, 32), (1, 64, 64)]
+    internal = SimpleNamespace(
+        prompt_ids=torch.tensor([[1, 2]]),
+        response_diffusion_output=torch.zeros(1, 3, 2, 2),
+        response_logprobs=None,
+        reward_score=None,
+        num_turns=2,
+        extra_fields={
+            "condition_image_latents": torch.zeros(1, 4096, 64),
+            "audio": torch.zeros(1, 1, 16),
+            "media_kind": "video",
+            "img_shapes": img_shapes,
+            "audio_sample_rate": 32_000,
+            "unrelated_metadata": "do-not-forward",
+        },
+    )
+
+    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda rows: rows)
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+
+    await worker._write_trajectories_to_tq(
+        [(0, internal)],
+        uid="sample",
+        trajectory={"step": 3},
+        validate=False,
+    )
+
+    field = captured["fields"][0]
+    assert field["extra_fields"] == {
+        "img_shapes": img_shapes,
+        "media_kind": "video",
+        "audio_sample_rate": 32_000,
+        "min_global_steps": 3,
+        "max_global_steps": 3,
+    }
+    assert "unrelated_metadata" not in field["extra_fields"]
+    assert field["condition_image_latents"].shape == (4096, 64)
+    assert field["audio"].shape == (1, 16)
+    assert captured["tags"][0]["response_shape"] == (3, 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
+    """All of a prompt's session rows must land in a single batched TQ put."""
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
+
+    def make_output(*, with_log_probs: bool):
+        return SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=torch.zeros(1, 4) if with_log_probs else None,
+            reward_score=0.5,
+            num_turns=1,
+            extra_fields={"media_kind": "image"},
+        )
+
+    captured = {}
+
+    async def fake_run_agent_loop(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        return make_output(with_log_probs=True)
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        del key, partition_id, tag
+
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+
+    await worker._run_prompt(
+        prompt={"uid": "sample", "agent_name": "diffusion_single_turn_agent"},
+        sampling_params={"global_steps": 3},
+        trajectory={"validate": False, "step": 3},
+        prompt_index=0,
+    )
+
+    assert captured["keys"] == ["sample_0_0", "sample_1_0"]
+    assert captured["partition_id"] == "train"
+    assert len(captured["tags"]) == 2
+    assert all(tag["status"] == "success" for tag in captured["tags"])
+    # One batched put call: the real list_of_dict_to_tensordict stacks the rows.
+    assert captured["fields"].batch_size == (2,)
+    assert "rollout_log_probs" in captured["fields"].keys()
+    assert "rm_scores" in captured["fields"].keys()
+
+
+@pytest.mark.asyncio
+async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkeypatch):
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    puts = []
+
+    def make_internal(with_reward: bool):
+        internal = SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=None,
+            reward_score=0.5 if with_reward else None,
+            num_turns=1,
+            extra_fields={},
+        )
+        return internal
+
+    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda rows: rows)
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        puts.append({"keys": keys, "fields": fields, "tags": tags, "partition_id": partition_id})
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+
+    # Session 1 carries rm_scores, sessions 0/2 do not: rows split by field
+    # signature instead of crashing on missing keys.
+    await worker._write_trajectories_to_tq(
+        [(0, make_internal(False)), (1, make_internal(True)), (2, make_internal(False))],
+        uid="sample",
+        trajectory={"step": 7},
+        validate=False,
+        index=3,
+        gen_batch_seq=5,
+    )
+
+    assert [put["keys"] for put in puts] == [["sample_0_0", "sample_2_0"], ["sample_1_0"]]
+    assert "rm_scores" in puts[1]["fields"][0]
+    assert all("rm_scores" not in put["fields"][0] for put in puts[:1])
+    assert all(tag["global_steps"] == 7 for put in puts for tag in put["tags"])
+    # The prompt identity rides in the tags so the trainer can restore the
+    # v0 prompt-major row order: batch-local position plus the per-run
+    # generation-batch number.
+    assert all(tag["prompt_index"] == 3 for put in puts for tag in put["tags"])
+    assert all(tag["gen_batch_seq"] == 5 for put in puts for tag in put["tags"])
+
+
+def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):
+    img_shapes = [
+        [(1, 32, 32), (1, 64, 64)],
+        [(1, 32, 32), (1, 64, 64)],
+    ]
+
+    monkeypatch.setattr(
+        tq_utils.tq,
+        "kv_batch_get",
+        lambda **kwargs: {
+            "all_latents": torch.zeros(2, 4, 1024, 64),
+            "extra_fields": [
+                {"img_shapes": img_shapes[0], "media_kind": "video", "audio_sample_rate": 32_000},
+                {"img_shapes": img_shapes[1]},
+            ],
+        },
+    )
+
+    data = tq_utils.diffusion_tq_batch_to_dataproto(
+        SimpleNamespace(keys=["sample_0", "sample_1"], partition_id="train")
+    )
+
+    assert data.non_tensor_batch["img_shapes"].tolist() == img_shapes
+    assert data.non_tensor_batch["media_kind"].tolist() == ["video", None]
+    assert data.non_tensor_batch["audio_sample_rate"].tolist() == [32_000, None]
+    assert tu.get(data.to_tensordict(), "img_shapes") == img_shapes
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch):
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
+    lifecycle = []
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        assert key == "sample"
+        assert partition_id == "train"
+        lifecycle.append(tag["status"])
+
+    async def fake_run_agent_loop(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 0:
+            raise RuntimeError("session failed")
+        await asyncio.sleep(0.01)
+        lifecycle.append("sibling_settled")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+
+    written = []
+
+    async def fake_write(outputs, **kwargs):
+        del kwargs
+        lifecycle.append("written")
+        written.append(outputs)
+
+    worker._write_trajectories_to_tq = fake_write
+
+    await worker._run_prompt(
+        prompt={"uid": "sample", "agent_name": "diffusion_single_turn_agent"},
+        sampling_params={},
+        trajectory={"validate": False},
+        prompt_index=0,
+    )
+
+    assert lifecycle == ["running", "sibling_settled", "written", "failure"]
+    assert [session_id for session_id, _output in written[0]] == [1]
+
+
+def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
+    """TQ agent loop worker (rollout.n=2) that records the request seed per (uid, session)."""
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.background_tasks = set()
+    worker.rollout_config = SimpleNamespace(
+        n=2,
+        pipeline={},
+        algo={},
+        calculate_log_probs=False,
+        agent=SimpleNamespace(default_agent_loop="diffusion_single_turn_agent"),
+        val_kwargs=SimpleNamespace(n=2, seed=val_seed, pipeline={}, algo={}),
+    )
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        del key, partition_id, tag
+
+    captured_seeds: dict[tuple[str, int], int | None] = {}
+
+    async def fake_run_agent_loop(self, sampling_params, *, session_id, uid, **kwargs):
+        del self, kwargs
+        captured_seeds[(uid, session_id)] = sampling_params.get("seed")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda cfg: {})
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    return worker, captured_seeds
+
+
+def _seed_test_chunk(fields: dict[str, list[int]], uids: list[str], **non_tensor) -> TensorDict:
+    return TensorDict(
+        {
+            **{name: torch.tensor(values) for name, values in fields.items()},
+            "uid": NonTensorStack(*uids),
+            "global_steps": NonTensorData(1),
+            **{name: NonTensorData(value) for name, value in non_tensor.items()},
+        },
+        batch_size=[len(uids)],
+    )
+
+
+def test_per_rollout_seeds_or_entropy_falls_back_to_entropy():
+    """Without ``rollout_seed`` every row gets a distinct in-range entropy seed."""
+    seeds = per_rollout_seeds_or_entropy({"global_steps": 1}, 4)
+
+    assert len(seeds) == 4
+    assert all(isinstance(seed, int) and 0 <= seed < 2**63 for seed in seeds)
+    assert len(set(seeds)) == 4
+
+
+def test_per_rollout_seeds_or_entropy_derives_when_seeded():
+    """A set ``rollout_seed`` keeps the derived-seed path (global indices honored)."""
+    seeds = per_rollout_seeds_or_entropy({"rollout_seed": 42}, 3, global_indices=[7, 8, 9])
+
+    assert seeds == [derive_rollout_seed(42, idx) for idx in (7, 8, 9)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # One generation batch split across two workers (#561): chunk-local
+        # positions restart at 0, global indices do not.
+        [{"index": [0, 1]}, {"index": [2, 3]}],
+        # The same batch as the trainer now stamps it: with one generation batch
+        # per step the seed index equals ``index``, so seeds match the case above.
+        [
+            {"index": [0, 1], "rollout_seed_index": [0, 1]},
+            {"index": [2, 3], "rollout_seed_index": [2, 3]},
+        ],
+        # One step spanning two generation batches (gen_batch_size < num_prompts,
+        # refills): ``index`` restarts per batch, the step-wide seed index does not.
+        [
+            {"index": [0, 1], "rollout_seed_index": [0, 1]},
+            {"index": [0, 1], "rollout_seed_index": [2, 3]},
+        ],
+    ],
+)
+async def test_generate_sequences_seeds_from_global_prompt_index(monkeypatch, chunks):
+    """Per-request rollout seeds must follow the prompt's position among the step's prompts.
+
+    Each agent worker only sees a chunk of the batch, and one step can span
+    several generation batches; seeding from a position that repeats makes
+    prompts reuse the same seed offsets and roll out duplicated noise. Every
+    layout must seed prompt ``p``, session ``s`` with
+    ``derive_rollout_seed(base, p * n + s)``.
+    """
+    worker, captured_seeds = _seed_capturing_tq_worker(monkeypatch)
+
+    await worker.generate_sequences(_seed_test_chunk(chunks[0], ["a", "b"], rollout_seed=42))
+    await worker.generate_sequences(_seed_test_chunk(chunks[1], ["c", "d"], rollout_seed=42))
+    await asyncio.gather(*worker.background_tasks)
+
+    assert captured_seeds == {
+        (uid, session): derive_rollout_seed(42, position * 2 + session)
+        for position, uid in enumerate("abcd")
+        for session in range(2)
+    }
+    assert len(set(captured_seeds.values())) == 4 * 2  # no duplicated noise across workers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_unseeded_training_gets_entropy_seeds_validation_keeps_val_seed(monkeypatch, validate):
+    """Unseeded training requests carry explicit per-session entropy seeds.
+
+    Without ``rollout.seed`` the requests must not stay unseeded: vLLM-Omni
+    assigns absent seeds via ``random.randint`` in the engine-server process,
+    where Ray-forked replicas share RNG state and draw colliding seeds for
+    unseeded requests routed to different replicas. Validation keeps
+    ``val_kwargs.seed`` even when a base seed is set.
+    """
+    worker, captured_seeds = _seed_capturing_tq_worker(monkeypatch, val_seed=123)
+    non_tensor = {"validate": True, "rollout_seed": 42} if validate else {}
+    chunk = _seed_test_chunk({"index": [0, 1], "rollout_seed_index": [2, 3]}, ["a", "b"], **non_tensor)
+
+    await worker.generate_sequences(chunk)
+    await asyncio.gather(*worker.background_tasks)
+
+    seeds = list(captured_seeds.values())
+    assert set(captured_seeds) == {(uid, session) for uid in "ab" for session in range(2)}
+    if validate:
+        assert captured_seeds == {
+            ("a", 0): 123,
+            ("a", 1): 124,
+            ("b", 0): 123,
+            ("b", 1): 124,
+        }
+    else:
+        assert all(isinstance(seed, int) and 0 <= seed < 2**63 for seed in seeds)
+        assert len(set(seeds)) == 4  # per-session entropy: no duplicated noise across replicas
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_async_reward_data_proto_preserves_validate_meta_info(validate: bool):
+    reward_loop_worker_handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(reward_loop_worker_handle)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2],
+        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
+        metrics=AgentLoopMetrics(),
+    )
+
+    await worker._compute_score(
+        output,
+        prompts=torch.tensor([[1, 2]]),
+        responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
+        kwargs={},
+        validate=validate,
+    )
+
+    received_data = reward_loop_worker_handle.compute_score.received_data
+    assert received_data is not None
+    assert received_data.meta_info == {"validate": validate}

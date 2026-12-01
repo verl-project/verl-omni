@@ -1,0 +1,208 @@
+# Format checks enforced on CI:
+# 1. Comments must appear above each field.
+# 2. There must be a blank line between each field.
+# 3. Inline comments (after a field on the same line) are not allowed.
+# 4. Indentation level is respected for nested fields.
+
+# Target class for this configuration
+_target_: verl_omni.workers.config.diffusion.DiffusionActorConfig
+
+# Number of rollouts per update (mirrors actor rollout_n)
+rollout_n: ${oc.select:actor_rollout_ref.rollout.n,1}
+
+# the abstract actor configs
+# fsdp, fsdp2 or megatron. must be set.
+strategy: ???
+
+# Split each sample into sub-batches of this size for PPO
+ppo_mini_batch_size: 256
+
+# Local per-GPU micro batch size
+ppo_micro_batch_size_per_gpu: null
+
+# PPO clip ratio for the AR token policy loss. DiT FlowGRPO uses diffusion_loss.clip_ratio.
+clip_ratio: 0.2
+
+# Lower clip range for the AR token PPO loss
+clip_ratio_low: 0.2
+
+# Upper clip range for the AR token PPO loss
+clip_ratio_high: 0.2
+
+# Dual-clip cap on the probability ratio when the advantage is negative
+clip_ratio_c: 3.0
+
+# Aggregation mode for the AR token PPO loss
+loss_agg_mode: token-mean
+
+# diffusion loss config
+diffusion_loss:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl_omni.workers.config.diffusion.DiffusionLossConfig
+
+  # Loss function mode: follows actor_rollout_ref.model.algorithm
+  loss_mode: ${oc.select:actor_rollout_ref.model.algorithm,flow_grpo}
+
+  # PPO clip ratio
+  clip_ratio: 0.0001
+
+  # Maximum value to clamp advantages before computing policy loss
+  adv_clip_max: 5.0
+
+  # DiffusionNFT beta for positive and implicit-negative prediction mixing
+  mix_beta: 0.5
+
+  # DiffusionNFT prediction-space reference MSE coefficient
+  ref_kl_coef: 0.0
+
+  # DiffusionNFT minimum adaptive denominator for x0 reconstruction losses
+  adaptive_weight_min: 1e-5
+
+  # DPO inverse temperature for pairwise flow-matching preference loss
+  dpo_beta: 2000.0
+
+  # Flow-DPPO divergence threshold for masking high-KL policy updates
+  kl_mask_threshold: 1e-5
+
+  # Whether Flow-DPPO normalizes mean drift by the scheduler SDE noise scale
+  add_kl_coefficient: true
+
+  # DGPO inverse temperature of the group-level preference weight
+  dgpo_beta: 100.0
+
+  # CRD implicit reward scale.
+  crd_beta: 1.0
+
+  # Minimum reward-adaptive pretrained-reference coefficient.
+  crd_kl_min: 0.0
+
+  # DGPO clip range on the old-policy denoising-loss ratio; 0 disables clipping
+  dgpo_clip_range: 0.01
+
+  # AWM PPO-style clip range on the old-policy flow-matching ratio exp(old_dsm - dsm); 0 disables clipping
+  awm_clip_range: 1e-4
+
+  # AWM coefficient of the velocity-space KL toward the EMA (old) adapter
+  awm_kl_coef: 0.1
+
+  # OmniNFT video loss weight
+  video_weight: 1.0
+
+  # OmniNFT audio loss weight
+  audio_weight: 1.0
+
+  # OmniNFT video prediction-space reference MSE coefficient
+  video_ref_kl_coef: 0.0
+
+  # OmniNFT audio prediction-space reference MSE coefficient
+  audio_ref_kl_coef: 0.0
+
+# Rollout Correction config.  Fields mirror RolloutCorrectionConfig.
+# rollout_is defaults to null (off); override for IS diagnostics.
+rollout_correction:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.trainer.config.algorithm.RolloutCorrectionConfig
+
+  # When True, skip old-log-prob recompute and use rollout_log_probs directly
+  # (2-policy bypass). When False, keep the recompute pass for 3-policy
+  # decoupled mode with IS correction from rollout to old.
+  bypass_mode: ${oc.select:algorithm.rollout_correction.bypass_mode,false}
+
+  # Loss type in bypass mode: "ppo_clip" (IS via PPO ratio)
+  loss_type: ${oc.select:algorithm.rollout_correction.loss_type,ppo_clip}
+
+  # IS aggregation level: null (off), "token" (per-token), or "sequence" (per-sequence)
+  # In bypass ppo_clip mode this controls metrics only (PPO ratio handles IS)
+  rollout_is: ${oc.select:algorithm.rollout_correction.rollout_is,null}
+
+  # IS truncation threshold: float -> TIS upper clamp, "lower_upper" string -> IcePop bounds
+  rollout_is_threshold: ${oc.select:algorithm.rollout_correction.rollout_is_threshold,2.0}
+
+  # Normalize IS weights to mean=1.0 across the batch before applying
+  rollout_is_batch_normalize: ${oc.select:algorithm.rollout_correction.rollout_is_batch_normalize,false}
+
+  # RS aggregation mode: null (off), e.g. "token_k1", "seq_sum_k1", "seq_mean_k1"
+  rollout_rs: ${oc.select:algorithm.rollout_correction.rollout_rs,null}
+
+  # RS threshold spec: K1 modes use "lower_upper" string; K2/K3 use a single upper-bound float
+  rollout_rs_threshold: ${oc.select:algorithm.rollout_correction.rollout_rs_threshold,null}
+
+# loss scale factor for diffusion loss, if applicable. If set to null, it will not be applied.
+loss_scale_factor: null
+
+# Whether to use KL loss
+use_kl_loss: false
+
+# KL loss coefficient when use_kl_loss is enabled. For FlowGRPO
+kl_loss_coef: 0.001
+
+# Whether to add a teacher-anchored distillation loss (online policy distillation)
+use_distill_loss: false
+
+# Distillation loss mode: distill_kl or distill_fm_mse
+distill_loss_mode: distill_kl
+
+# Distillation loss coefficient
+distill_loss_coef: 1.0
+
+# Number of PPO epochs per batch
+ppo_epochs: 1
+
+# Shuffle training data across PPO epochs
+shuffle: false
+
+# The seed used to construct mini-batch
+data_loader_seed: 42
+
+# checkpoint configs
+checkpoint:
+
+  # Target dataclass for this configuration
+  _target_: verl.trainer.config.CheckpointConfig
+
+  # What to include in saved checkpoints
+  save_contents: ['model', 'optimizer', 'extra']
+
+  # Save only LoRA model weights with the FSDP checkpoint saver
+  save_lora_only: false
+
+  # For more flexibility, you can specify the contents to load from the checkpoint.
+  # .xxx refers to the local variable xxx from the same level of hierarchy similar to python pkg
+  load_contents: ${.save_contents}
+
+  # Whether to save checkpoints asynchronously. Only effective for Megatron as of now.
+  async_save: False
+
+# optimizer configs
+optim:
+
+  # Learning rate
+  lr: 1e-6
+
+  # Warmup steps ratio (used if lr_warmup_steps is 0 or negative)
+  lr_warmup_steps_ratio: 0.0
+
+  # Total training steps (must be overridden at runtime)
+  total_training_steps: -1
+
+  # Weight decay
+  weight_decay: 0.01
+
+  # Prioritized. None, 0 or Negative values mean delegating to lr_warmup_steps_ratio.
+  lr_warmup_steps: -1
+
+# AR config
+ar:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl_omni.workers.config.diffusion.actor.DiffusionActorARConfig
+
+  # Whether to calculate entropy for AR loss
+  calculate_entropy: False
+
+  # Entropy coefficient for AR part
+  entropy_coeff: 0.0
+  
+

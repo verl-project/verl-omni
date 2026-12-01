@@ -1,0 +1,231 @@
+# Welcome to VeRL-Omni's documentation!
+
+Last updated: 11/28/2026
+
+[VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
+
+## Scope
+
+VeRL-Omni targets RL post-training for three families of generative models:
+
+1. **Diffusion generative models** for image, video, and audio — e.g., Qwen-Image, Wan2.2.
+2. **Unified multimodal understanding + generation models** — e.g., BAGEL, HunyuanImage-3.0.
+3. **Omni-modality models** that jointly handle text, image, audio, and video — e.g., Qwen3-Omni.
+
+## Key capabilities
+
+- **Specialized rollout** via [vLLM-Omni](https://github.com/vllm-project/vllm-omni) for high-throughput diffusion and multimodal generation.
+- **Flexible reward pipelines** spanning rule-based rewards, model-based rewards, and multimodal reward computation.
+- **Modular training backends** that plug into existing parallelism (FSDP, USP) and other optimizations rather than rebuilding the stack from scratch.
+- **End-to-end examples and benchmarks** validating co-located sync and separate-async RL on the model families above.
+- **High training throughput** — on our reference Qwen-Image FlowGRPO setup, VeRL-Omni achieves **up to ~25% higher end-to-end throughput** than the diffusers-based [`flow_grpo`](https://github.com/yifan123/flow_grpo) reference implementation, driven by vLLM-Omni rollout, FSDP/USP training, and asynchronous reward computation on a dedicated GPU pool.
+
+See {doc}`start/models` for the full model catalogue and which algorithms run on each model.
+
+```{toctree}
+:maxdepth: 2
+:caption: Getting Started
+
+start/install.md
+start/engine_backends.md
+start/install_npu.md
+start/install_rocm.md
+start/install_xpu.md
+start/install_mlu.md
+start/models.md
+start/flowgrpo_quickstart.md
+start/diffusion_v1.md
+start/multi_node_training.md
+start/model_merger.md
+start/metrics.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Configuration
+
+examples/config.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Advanced Features
+
+advanced/diffusion_media_artifacts.md
+advanced/multi_turn_image_agents.md
+algo/async_reward.md
+algo/named_reward_models.md
+advanced/fsdp2_reward_models.md
+algo/rollout_correction.md
+algo/separate_async_omni.md
+start/rollout_batching.md
+start/http_scorer.md
+start/rl_insight.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Algorithms
+
+algo/flowgrpo.md
+algo/flowdppo.md
+algo/diffusion_dpo.md
+algo/diffusionnft.md
+algo/dgpo.md
+algo/crd.md
+algo/grpo_guard.md
+algo/mixgrpo.md
+algo/diffusion_opd.md
+algo/omni_opd.md
+algo/deterministic_post_training.md
+algo/true_on_policy.md
+algo/performance.md
+```
+
+<!-- Examples grouped by task: overview router, image-generation algorithm
+     pages, per-model image pages, video/audio, unified multimodal,
+     omni-modality. The check_example_docs_symlinks sanity test requires every
+     symlinked example page to stay inside this single toctree. -->
+```{toctree}
+:maxdepth: 2
+:caption: Examples
+
+examples/overview.md
+examples/flowgrpo_trainer.md
+examples/flowdppo_trainer.md
+examples/dpo_trainer.md
+examples/minicpm/dpo_trainer_minicpm.md
+examples/dancegrpo_trainer.md
+examples/flux1/dancegrpo_trainer_flux1.md
+examples/grpoguard_trainer.md
+examples/mixgrpo_trainer.md
+examples/diffusionnft_trainer.md
+examples/omninft_trainer.md
+examples/dgpo_trainer.md
+examples/crd_trainer.md
+examples/awm_trainer.md
+examples/dualgrpo_trainer.md
+examples/diffusionopd_trainer.md
+examples/flowgrpo_trainer_sd35_drm.md
+examples/qwen_image/flowgrpo_trainer_qwen_image.md
+examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
+examples/ltx2/flowgrpo_trainer_ltx2.md
+examples/ltx2/omninft_trainer_ltx2.md
+examples/ltx2/diffusionopd_trainer_ltx2.md
+examples/minimax_h3/flowgrpo_trainer_minimax_h3.md
+examples/minimax_h3_image/flowgrpo_trainer_minimax_h3_image.md
+examples/minimax_h3/diffusionnft_trainer_minimax_h3.md
+examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md
+examples/boogu_image/flowgrpo_trainer_boogu_image.md
+examples/boogu_image/diffusionnft_trainer_boogu_image.md
+examples/bagel/flowgrpo_trainer_bagel.md
+examples/gspo_trainer.md
+examples/qwen3_omni/gspo_trainer_qwen3_omni.md
+examples/dapo_trainer.md
+examples/stage_skip.md
+examples/qwen3_tts/grpo_trainer_qwen3_tts.md
+examples/minicpm_o/opd_trainer_minicpm_o.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Performance Tuning Guide
+
+perf/tuning_guide.md
+perf/offline_microbatch_tuner.md
+perf/diffusion_mfu.md
+perf/profiler.md
+perf/diffusion_consistency.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Hardware Support
+
+start/flowgrpo_quickstart_npu.md
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: API Reference
+
+api/trainer.rst
+api/workers.rst
+api/rollout.rst
+api/reward.rst
+api/pipelines.rst
+api/utils.rst
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Developer Guide
+
+contributing/editing-agent-instructions.md
+contributing/ci_cd.md
+contributing/pr_lint_checks.md
+contributing/testing_guide.md
+contributing/integrating_prompt_embedding_cache.md
+contributing/integrating_an_omni_model.md
+contributing/integrating_a_diffusion_model.md
+contributing/integrating_an_i2i_diffusion_model.md
+contributing/integrating_a_non_diffusers_model.md
+contributing/integrating_a_stepwise_continuous_batching_model.md
+contributing/integrating_a_new_policy_gradient_algorithm_for_diffusion_model.md
+contributing/integrating_a_new_direct_preference_algorithm_for_diffusion_model.md
+contributing/integrating_a_reward_scorer.md
+contributing/gpu_smoke_tests.md
+contributing/npu_smoke_tests.md
+contributing/common_pitfalls.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Community
+
+community/governance.md
+```
+
+## Contribution
+
+VeRL-Omni is free software; you can redistribute it and/or modify it under the terms
+of the Apache License 2.0. We welcome contributions.
+Join us on [GitHub](https://github.com/verl-project/verl-omni) for discussions.
+
+See the [project roadmap](https://github.com/verl-project/verl-omni/issues/700) for planned work.
+
+### Code Linting and Formatting
+
+Lint setup and the commands to run it are in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting).
+
+### Adding CI tests
+
+If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Do not edit workflow YAML.
+
+| Workflow | When to use |
+|---|---|
+| `cpu_unit_tests.yml` | New tests that run without a GPU (file name must end with `_on_cpu.py`) |
+| `gpu_smoke.yml` | GPU-requiring tests for trainer, worker, rollout, or agent-loop changes |
+| `sanity.yml` | Static / import-level checks under `tests/special_sanity/` |
+
+For GPU smoke tests, see {doc}`contributing/gpu_smoke_tests` for how to register
+tests in the right group and run them locally.
+
+#### Triggering CI on pull requests
+
+Most PR workflows are label-driven. Add a label whose name contains `ci` to run
+the matching checks:
+
+| Label | Effect |
+|---|---|
+| `auto-lint` | Persistent PR lint (`pr-lint.yml`) and CI-policy (`protect-ci-checks.yml`) checks on every push (not removed on push) |
+| `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
+| `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
+| `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
+| `ready-for-ci` | PR lint (`pr-lint.yml`), CI-policy (`protect-ci-checks.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
+| `ci-npu` | Full NPU smoke suite (8 NPUs) |
+| `ci-npu-core` | Core NPU smoke tests; currently the rollout test |
+| `ci-npu-e2e` | NPU end-to-end smoke tests for FlowGRPO and DanceGRPO |
+
+Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
+label after each update.

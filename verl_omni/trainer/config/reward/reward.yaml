@@ -1,0 +1,146 @@
+# configs for the reward computation
+
+# specify the default per-component configs
+defaults:
+
+  # per-role profiler config for the reward-model rollout servers,
+  # inheriting from trainer/config/profiler/profiler.yaml
+  - ../profiler@reward_model.rollout.profiler: profiler
+
+  # load the reference default config, then apply the fields in the current yaml
+  - _self_
+
+# we launch num_workers reward managers to parallelize the reward computation
+num_workers: 8
+
+# custom reward function definition
+custom_reward_function:
+  # The path to the file containing your customized reward function.
+  # If not specified, pre-implemented reward functions will be used.
+  path: null
+  # The name of the reward function within the specified file. Default is 'compute_score'.
+  name: compute_score
+  # Deprecated since v0.4.0; use reward.accelerator_workers.enabled instead.
+  use_accelerator: false
+
+# Bind legacy custom reward workers to bundles in the trainer-selected
+# accelerator pool. Native named models select this automatically; this switch
+# only preserves an explicit path for existing custom reward functions.
+accelerator_workers:
+  enabled: false
+
+# Multi-reward configuration (dict-based, mutually exclusive with custom_reward_function).
+# Keys are user-chosen names used for metric logging (e.g., "ocr", "jpeg").
+# Each entry uses path/name/weight; preserve_components requires required=true and ignores weight.
+reward_functions: {}
+
+# Explicit scorer entries with nested kwargs; projected onto reward_functions at launch.
+# Null keeps the legacy reward configuration unchanged.
+scorers: null
+
+# At values above 1, maximum concurrent independent sub-reward calls per
+# reward worker across all samples. Serial barrier terms do not use this cap
+# and retain cross-sample concurrency. The default preserves legacy per-sample
+# sequential execution. A term must opt in with independent: true to overlap
+# with adjacent eligible terms. Cancelling a serial synchronous scorer does
+# not wait for its executor thread to finish.
+multi_reward_concurrency: 1
+
+# Named reward models. See docs/algo/named_reward_models.md for configuration
+# and extension instructions.
+models: {}
+
+# Aggregation method for multi-reward: "weighted_sum" or "preserve_components".
+aggregation: weighted_sum
+
+# reward manager configuration
+reward_manager:
+  _target_: verl.workers.config.reward_model.RewardManagerConfig
+  source: importlib
+  # VisualRewardManager (single-scorer path) is deprecated since v0.4.0;
+  # use MultiVisualRewardManager with reward.reward_functions instead.
+  name: VisualRewardManager
+  module:
+    _target_: verl.trainer.config.config.ModuleConfig
+    path: pkg://verl_omni.reward_loop.reward_manager
+
+# Inference config for reward models,
+# support both discriminative and generative models
+reward_model:
+  enable: False
+
+  # Select the parent pool for the existing reward_model and named engine models.
+  # If true, use a dedicated reward_pool; otherwise, use global_pool.
+  # MultiRewardModelManager splits the selected parent pool per named model.
+  enable_resource_pool: False
+  n_gpus_per_node: 8
+  nnodes: 0
+
+  model_path: null
+  rollout:
+    _target_: verl.workers.config.RolloutConfig
+
+    # Keep reward-server traces out of the actor rollout replicas' directories:
+    # the trace subdirectory is named agent_loop_rollout_replica_{rank} for both.
+    profiler:
+      save_path: ${oc.select:global_profiler.save_path,outputs/profile}/reward_model
+
+    name: ???
+    dtype: bfloat16
+    gpu_memory_utilization: 0.5
+    enforce_eager: true
+    cudagraph_capture_sizes: null
+    free_cache_engine: true
+    data_parallel_size: 1
+    expert_parallel_size: 1
+    tensor_model_parallel_size: 2
+    pipeline_model_parallel_size: 1
+    max_num_batched_tokens: 8192
+    max_model_len: null
+    max_num_seqs: 1024
+    load_format: auto
+    layered_summon: false
+    scheduling_policy: fcfs
+    multi_stage_wake_up: false
+    engine_kwargs: {}
+    limit_images: null
+    enable_chunked_prefill: true
+    enable_prefix_caching: true
+    disable_log_stats: true
+    skip_tokenizer_init: false
+    ignore_eos: false
+    temperature: 1.0
+    top_k: -1
+    top_p: 1
+    do_sample: true
+    n: 1
+    seed: 42
+    full_determinism: false
+
+    prompt_length: 2048
+    response_length: 2048
+
+    quantization:
+      _target_: verl.workers.config.RolloutQuantizationConfig
+      linear: null
+      moe: null
+      ignore: []
+      config_file: null
+    mtp: null
+    disaggregation:
+      enabled: false
+      prefill_replicas: 1
+      decode_replicas: 1
+      decode_tensor_model_parallel_size: null
+      transfer_backend: nixl
+      bootstrap_port: null
+      ib_device: null
+
+# Cloud/local sandbox fusion configuration for custom reward logic
+sandbox_fusion:
+  # Cloud /local function URL for sandbox execution
+  url: null
+  # Max concurrent requests allowed to sandbox
+  max_concurrent: 64
+  # Max memory limit for each sandbox process in MB
+  memory_limit_mb: 1024

@@ -1,0 +1,245 @@
+# Format checks enforced on CI:
+# 1. Comments must appear above each field.
+# 2. There must be a blank line between each field.
+# 3. Inline comments (after a field on the same line) are not allowed.
+# 4. Indentation level is respected for nested fields.
+
+# Target class for this configuration
+_target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
+
+# path to the huggingface model
+path: ~/models/Qwen/Qwen-Image
+
+# RL algorithm name
+algorithm: flow_grpo
+
+# path to the huggingface tokenizer. In case it is not the same as path
+tokenizer_path: null
+
+# Optional per-text-encoder tokenizers for models with multiple text encoders
+extra_tokenizers: null
+
+# whether to use shared memory for model loading
+use_shm: False
+
+# whether to trust remote code.
+trust_remote_code: False
+
+# custom chat template for the model
+custom_chat_template: null
+
+# whether to use external libs for the model
+external_lib: null
+
+# whether to enable gradient checkpointing.
+enable_gradient_checkpointing: True
+
+# Optional model config path. If null, backends use <path>/<transformer_subfolder>.
+config_path: null
+
+# Subfolder containing the diffusion text encoder weights/config.
+text_encoder_subfolder: text_encoder
+
+# Subfolder containing the diffusion transformer weights/config.
+transformer_subfolder: transformer
+
+# Diffusers attention backend.
+# Supported: "native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"
+# GPU default; NPU recipes override with _native_npu. Falls back to native when FA2/FA3 deps are missing.
+attn_backend: _flash_3_varlen_hub
+
+# Whether to compile repeated diffusion transformer blocks before FSDP2 sharding.
+# Currently requires Ulysses SP=1 because SP collectives inside a full block graph,
+# checkpoint recomputation, and FSDP2 DP collectives need distributed ordering validation.
+use_regional_compile: False
+
+# Keyword arguments forwarded to Diffusers ``compile_repeated_blocks``.
+regional_compile_options:
+
+  # Compiler backend used for regional compilation.
+  backend: inductor
+
+  # Compiler mode; default avoids CUDA graph capture during the first rollout.
+  mode: default
+
+  # Allow intentional eager boundaries around unsupported third-party code.
+  fullgraph: False
+
+  # Text masks, resolutions, and frame counts commonly produce input-dependent shapes.
+  # Workloads that guarantee fixed shapes can override this for stronger specialization.
+  dynamic: True
+
+# Set to positive value to enable LoRA (e.g., 32)
+lora_rank: 0
+
+# LoRA scaling factor
+lora_alpha: 64
+
+# Lora initialization method.
+lora_init_weights: gaussian
+
+# Target modules for LoRA adaptation
+target_modules: all-linear
+
+# Target parameters for LoRA adaptation
+target_parameters: null
+
+# Exclude modules from LoRA adaptation
+exclude_modules: null
+
+# LoRA (Low-Rank Adaptation) configuration
+lora:
+
+  # whether to merge LoRA into base weights before transferring to vllm_omni
+  merge: False
+
+# Path to pre-trained LoRA adapter to load for continued training
+lora_adapter_path: null
+
+# Named LoRA policy states required by the algorithm. "reference" disables adapters.
+policy_state_adapters: ["default"]
+
+# Convert LoRA parameters to a target dtype for numerical stability (e.g., "fp32", "bf16").
+# Default null means no conversion.
+lora_dtype: null
+
+# FSDP layer name prefixes for LoRA parameter layered summon.
+fsdp_layer_prefixes: ["transformer_blocks."]
+
+# AR use only
+use_remove_padding: False
+
+# MTP
+mtp: 
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.MtpConfig
+
+  # Whether to enable MTP
+  enable: False
+
+# TransferQueue fields read by the V1 actor/ref workers when worker_side_trajectory is enabled
+trajectory_fields:
+
+  # Config dataclass for the worker read projection
+  _target_: verl_omni.workers.config.diffusion.DiffusionTrajectoryFieldsConfig
+
+  # Pipeline tensors that must be present on every sampled row
+  required: []
+
+  # Pipeline tensors read when present on all sampled rows
+  optional: []
+
+# Pipeline configuration for diffusion model generation
+pipeline:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl_omni.workers.config.diffusion.DiffusionPipelineConfig
+
+  # image/video height
+  height: ${oc.select:actor_rollout_ref.rollout.pipeline.height,512}
+
+  # image/video width
+  width: ${oc.select:actor_rollout_ref.rollout.pipeline.width,512}
+
+  # inference steps
+  num_inference_steps: ${oc.select:actor_rollout_ref.rollout.pipeline.num_inference_steps,10}
+
+  # Additional named rollout artifacts required by rewards/logging
+  requested_outputs: ${oc.select:actor_rollout_ref.rollout.pipeline.requested_outputs,null}
+
+  # Classifier-free guidance scale
+  true_cfg_scale: ${oc.select:actor_rollout_ref.rollout.pipeline.true_cfg_scale,1.0}
+
+  # Maximum text-encoder token sequence length
+  max_sequence_length: ${oc.select:actor_rollout_ref.rollout.pipeline.max_sequence_length,512}
+
+  # Distilled guidance scale
+  guidance_scale: ${oc.select:actor_rollout_ref.rollout.pipeline.guidance_scale,null}
+
+  # CFG for the frozen pretrained anchor in forward-process training.
+  reference_guidance_scale: ${oc.select:actor_rollout_ref.rollout.pipeline.reference_guidance_scale,4.5}
+
+  # Reference-image resize short edge for compatible pipelines
+  reference_image_short_edge: ${oc.select:actor_rollout_ref.rollout.pipeline.reference_image_short_edge,null}
+
+  # Wan2.2 video number of frames
+  num_frames: ${oc.select:actor_rollout_ref.rollout.pipeline.num_frames,1}
+
+  # Audio-video frame rate
+  frame_rate: ${oc.select:actor_rollout_ref.rollout.pipeline.frame_rate,24.0}
+
+  # Task label forwarded to the vLLM-Omni request `task`, pipeline-specific
+  task: ${oc.select:actor_rollout_ref.rollout.pipeline.task,null}
+
+  # Keyframe frame positions for pipelines that accept them
+  frame_indices: ${oc.select:actor_rollout_ref.rollout.pipeline.frame_indices,null}
+
+  # MiniMax H3 video-stream sigma-schedule shift
+  video_flow_shift: ${oc.select:actor_rollout_ref.rollout.pipeline.video_flow_shift,12.0}
+
+# Rollout Algorithm configuration
+algo:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl_omni.workers.config.diffusion.DiffusionRolloutAlgoConfig
+
+  # Magnitude of SDE noise injected inside the active window
+  noise_level: ${oc.select:actor_rollout_ref.rollout.algo.noise_level,1.0}
+
+  # SDE variant: "sde" or "cps"
+  sde_type: ${oc.select:actor_rollout_ref.rollout.algo.sde_type,sde}
+
+  # Number of denoising steps selected from sde_window_range; null = all steps
+  sde_window_size: ${oc.select:actor_rollout_ref.rollout.algo.sde_window_size,null}
+
+  # [start, end) range of eligible denoising steps; null = entire trajectory
+  sde_window_range: ${oc.select:actor_rollout_ref.rollout.algo.sde_window_range,null}
+
+  # Whether selected SDE steps must form one consecutive window
+  sde_contiguous: ${oc.select:actor_rollout_ref.rollout.algo.sde_contiguous,true}
+
+# AR part model configuration
+ar:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl_omni.workers.config.diffusion.DiffusionModelARConfig
+
+  # Other configs, e.g., attn_implementation
+  override_config: {}
+
+  # Partial overlay on the DiT optimizer. Null inherits that field from actor.optim.
+  optim:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.workers.config.diffusion.DiffusionModelAROptimizerConfig
+
+    # Learning rate. Null inherits actor.optim.lr.
+    lr: null
+
+    # Weight decay. Null inherits actor.optim.weight_decay.
+    weight_decay: null
+
+    # Adam betas. Null inherits actor.optim.betas.
+    betas: null
+
+    # Gradient clip norm. Null inherits actor.optim.clip_grad.
+    clip_grad: null
+
+    # Warmup steps ratio. Null inherits actor.optim.lr_warmup_steps_ratio.
+    lr_warmup_steps_ratio: null
+
+    # Warmup steps. Null inherits actor.optim.lr_warmup_steps.
+    lr_warmup_steps: null
+
+    # Scheduler type ("constant" or "cosine"). Null inherits actor.optim.lr_scheduler_type.
+    lr_scheduler_type: null
+
+    # Minimum LR ratio for cosine schedule. Null inherits actor.optim.min_lr_ratio.
+    min_lr_ratio: null
+
+    # Number of cosine cycles. Null inherits actor.optim.num_cycles.
+    num_cycles: null
+
+    # Extra kwargs forwarded to the optimizer constructor. Null inherits actor.optim.override_optimizer_config.
+    override_optimizer_config: null

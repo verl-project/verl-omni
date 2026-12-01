@@ -1,0 +1,299 @@
+name: gpu_smoke
+
+on:
+  push:
+    branches:
+      - main
+      - v0.*
+    paths:
+      - "verl_omni/**"
+      - "tests/gpu_smoke/**"
+      - "tests/agent_loop/**"
+      - "tests/reward_loop/**"
+      - "tests/workers/**"
+      - "tests/special_e2e/**"
+      - "pyproject.toml"
+      - .github/workflows/gpu_smoke.yml
+      - .github/qwen_tts_pin.txt
+      - .github/vllm_omni_pin.txt
+      - .github/verl_pin.txt
+      - .github/boogu_image_pin.txt
+      - .github/actions/gpu-smoke-prepare/**
+      - .github/actions/gpu-smoke-upload-logs/**
+  pull_request:
+    branches:
+      - main
+      - v0.*
+    types: [labeled]
+    paths:
+      - "verl_omni/**"
+      - "tests/gpu_smoke/**"
+      - "tests/agent_loop/**"
+      - "tests/reward_loop/**"
+      - "tests/workers/**"
+      - "tests/special_e2e/**"
+      - "pyproject.toml"
+      - .github/workflows/gpu_smoke.yml
+      - .github/qwen_tts_pin.txt
+      - .github/vllm_omni_pin.txt
+      - .github/verl_pin.txt
+      - .github/boogu_image_pin.txt
+      - .github/actions/gpu-smoke-prepare/**
+      - .github/actions/gpu-smoke-upload-logs/**
+
+# Cancel jobs on the same ref if a new one is triggered
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Declare permissions just read content and PR file metadata.
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130"
+  DYNAMIC_RUNNER_ENDPOINT: "https://sd7upeujs1b9g1a958pn0.apigateway-cn-beijing.volceapi.com/runner"
+
+jobs:
+  pr_lint:
+    if: >-
+      github.repository_owner == 'verl-project' &&
+      github.event_name == 'pull_request' &&
+      (contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
+       contains(github.event.pull_request.labels.*.name, 'ci-core') ||
+       contains(github.event.pull_request.labels.*.name, 'ci-e2e-omni') ||
+       contains(github.event.pull_request.labels.*.name, 'ci-e2e-diffusion'))
+    uses: ./.github/workflows/pr-lint.yml
+    with:
+      bypass_label_gate: true
+
+  setup_runner:
+    # Pull request label mapping:
+    #   ready-for-ci               -> diff-selected GPU smoke groups in parallel, up to 8 GPUs
+    #   ci-core                    -> key module coverage on one 2-GPU runner
+    #   ci-e2e-omni                -> omni trainer e2e coverage on one 2-GPU runner
+    #   ci-e2e-diffusion           -> diffusion trainer e2e coverage on one 4-GPU runner
+    # Push events also run all groups on one 8-GPU runner.
+    needs: pr_lint
+    if: >-
+      !cancelled() && github.repository_owner == 'verl-project' &&
+      (github.event_name == 'push' || needs.pr_lint.result == 'success')
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.resolve-mode.outputs.mode }}
+      groups-json: ${{ steps.resolve-groups.outputs.groups-json }}
+      group-count: ${{ steps.resolve-groups.outputs.group-count }}
+      total-gpus: ${{ steps.resolve-groups.outputs.total-gpus }}
+      runner-size: ${{ steps.resolve-groups.outputs.runner-size }}
+      runner-label: ${{ steps.create-runner.outputs.runner-label }}
+      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
+    steps:
+      - id: resolve-mode
+        run: |
+          mode="none"
+          pr_labels="${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}"
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            mode="all"
+          elif [[ ",${pr_labels}," == *",ready-for-ci,"* ]]; then
+            mode="all"
+          elif [[ ",${pr_labels}," == *",ci-core,"* ]]; then
+            mode="ci-core"
+          elif [[ ",${pr_labels}," == *",ci-e2e-omni,"* ]]; then
+            mode="ci-e2e-omni"
+          elif [[ ",${pr_labels}," == *",ci-e2e-diffusion,"* ]]; then
+            mode="ci-e2e-diffusion"
+          fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: steps.resolve-mode.outputs.mode != 'none'
+      - id: resolve-groups
+        if: steps.resolve-mode.outputs.mode != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode="${{ steps.resolve-mode.outputs.mode }}"
+
+          if [[ "${mode}" == "all" && "${{ github.event_name }}" == "pull_request" ]]; then
+            gh api \
+              "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+              --paginate \
+              --jq '.[].filename' > changed_files.txt
+            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --changed-files-file changed_files.txt)"
+          elif [[ "${mode}" == "all" ]]; then
+            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --all)"
+          else
+            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --groups "${mode}")"
+          fi
+
+          echo "Resolved GPU smoke plan: ${plan_json}"
+          echo "groups-json=${plan_json}" >> "$GITHUB_OUTPUT"
+          PLAN_JSON="${plan_json}" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          plan = json.loads(os.environ["PLAN_JSON"])
+          print(f"group-count={plan['group_count']}")
+          print(f"total-gpus={plan['total_gpus']}")
+          print(f"runner-size={plan['runner_size']}")
+          PY
+      - id: create-runner
+        if: steps.resolve-mode.outputs.mode != 'none'
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "create"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-image: "${{ env.IMAGE }}"
+
+  gpu_smoke:
+    needs: setup_runner
+    if: needs.setup_runner.outputs.mode != 'none'
+    runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
+    timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
+    env:
+      # Match verl gpu_unit_tests.yml: uppercase-only proxy keys. GitHub Actions
+      # treats env names as case-insensitive, so http_proxy duplicates HTTP_PROXY.
+      HTTP_PROXY: "http://100.68.174.87:3128"
+      HTTPS_PROXY: "http://100.68.174.87:3128"
+      NO_PROXY: "localhost,127.0.0.1,hf-mirror.com"
+      HF_ENDPOINT: "https://hf-mirror.com"
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      UV_LINK_MODE: copy
+      UV_SYSTEM_PYTHON: "1"
+      UV_BREAK_SYSTEM_PACKAGES: "1"
+      PIP_BREAK_SYSTEM_PACKAGES: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Keep the uv cache on the runner's persistent HOME
+        run: |
+          echo "HOME=${HOME} (uv cache baked into the image: ${UV_CACHE_DIR})"
+          echo "UV_CACHE_DIR=${HOME}/.cache/uv" | tee -a "${GITHUB_ENV}"
+      - uses: ./.github/actions/gpu-smoke-prepare
+      - name: Run selected GPU smoke tests
+        env:
+          GPU_SMOKE_GROUPS_JSON: ${{ needs.setup_runner.outputs.groups-json }}
+        run: |
+          mode="${{ needs.setup_runner.outputs.mode }}"
+          ray stop --force || true
+          set -euo pipefail
+          mkdir -p logs/gpu_smoke/parallel
+
+          python3 - <<'PY' > /tmp/gpu_smoke_groups.tsv
+          import json
+          import os
+
+          plan = json.loads(os.environ["GPU_SMOKE_GROUPS_JSON"])
+          for group in plan["groups"]:
+              port_start, port_end = group["ray_master_port_range"]
+              port_range = f"{port_start},{port_end}"
+              print(f"{group['name']}\t{group['devices']}\t{group['num_gpus']}\t{group['script']}\t{port_range}")
+          PY
+
+          if [[ ! -s /tmp/gpu_smoke_groups.tsv ]]; then
+            echo "No GPU smoke groups selected for mode: ${mode}"
+            exit 1
+          fi
+
+          group_count="${{ needs.setup_runner.outputs.group-count }}"
+          failed=0
+          failed_names=()
+
+          if [[ "${group_count}" -eq 1 ]]; then
+            # Single group (ci-core / ci-e2e-omni / ci-e2e-diffusion): run in
+            # foreground with tee so logs stream live in the Actions UI.
+            while IFS=$'\t' read -r name devices num_gpus script ray_master_port_range; do
+              logfile="logs/gpu_smoke/parallel/${name}.log"
+              echo "Starting ${name} on CUDA_VISIBLE_DEVICES=${devices}; RAY_MASTER_PORT_RANGE=${ray_master_port_range}; log=${logfile}"
+              if RAY_MASTER_PORT_RANGE="${ray_master_port_range}" GPU_SMOKE_SKIP_RAY_STOP=1 bash "${script}" \
+                --num-gpus "${num_gpus}" \
+                --cuda-visible-devices "${devices}" \
+                2>&1 | tee "${logfile}"; then
+                echo "[PASS] ${name}"
+              else
+                echo "[FAIL] ${name}"
+                failed=1
+                failed_names+=("${name}")
+              fi
+            done < /tmp/gpu_smoke_groups.tsv
+          else
+            pids=()
+            names=()
+
+            run_group() {
+              local name="$1"
+              local devices="$2"
+              local num_gpus="$3"
+              local script="$4"
+              local ray_master_port_range="$5"
+              local logfile="logs/gpu_smoke/parallel/${name}.log"
+
+              echo "Starting ${name} on CUDA_VISIBLE_DEVICES=${devices}; RAY_MASTER_PORT_RANGE=${ray_master_port_range}; log=${logfile}"
+              # Keep artifact logs raw while prefixing only the live Actions UI stream.
+              (
+                RAY_MASTER_PORT_RANGE="${ray_master_port_range}" GPU_SMOKE_SKIP_RAY_STOP=1 bash "${script}" \
+                  --num-gpus "${num_gpus}" \
+                  --cuda-visible-devices "${devices}" \
+                  2>&1 | tee "${logfile}" | sed -u "s/^/[${name}] /"
+              ) &
+              pids+=("$!")
+              names+=("${name}")
+            }
+
+            while IFS=$'\t' read -r name devices num_gpus script ray_master_port_range; do
+              run_group "${name}" "${devices}" "${num_gpus}" "${script}" "${ray_master_port_range}"
+            done < /tmp/gpu_smoke_groups.tsv
+
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "[PASS] ${names[$i]}"
+              else
+                echo "[FAIL] ${names[$i]}"
+                failed=1
+                failed_names+=("${names[$i]}")
+              fi
+            done
+          fi
+
+          echo ""
+          if [[ "${failed}" -eq 0 ]]; then
+            echo "===== All GPU smoke groups passed; skipping parallel logs ====="
+            echo "Full logs are uploaded as workflow artifacts under logs/gpu_smoke/"
+          elif [[ "${group_count}" -gt 1 ]]; then
+            echo "===== GPU smoke logs (failed groups only) ====="
+            for name in "${failed_names[@]}"; do
+              logfile="logs/gpu_smoke/parallel/${name}.log"
+              if [[ -f "${logfile}" ]]; then
+                echo "::group::${logfile}"
+                sed -u "s/^/[${name}] /" "${logfile}" || true
+                echo "::endgroup::"
+              else
+                echo "::warning::Missing GPU smoke log: ${logfile}"
+              fi
+            done
+            echo "Full logs for all groups are uploaded as workflow artifacts under logs/gpu_smoke/"
+          else
+            echo "Full logs are uploaded as workflow artifacts under logs/gpu_smoke/"
+          fi
+
+          ray stop --force || true
+          exit "${failed}"
+
+      - if: always()
+        uses: ./.github/actions/gpu-smoke-upload-logs
+
+  cleanup:
+    runs-on: ubuntu-latest
+    needs:
+      - setup_runner
+      - gpu_smoke
+    if: always()
+    steps:
+      - id: destroy-runner
+        if: needs.setup_runner.outputs.mlp-task-id != ''
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "destroy"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-task-id: "${{ needs.setup_runner.outputs.mlp-task-id }}"
