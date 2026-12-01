@@ -14,11 +14,11 @@
 """CPU regression checks for the V1 OCR GenRM named-engine migration.
 
 Maintained V1 OCR recipes and test harnesses register a named
-``reward.models.<name>`` engine and bind ``reward.reward_functions.<term>`` to
-it instead of using the deprecated ``reward.reward_model.enable=True`` +
-``reward.custom_reward_function`` path. This suite composes every V1 OCR shell
-entry without a GPU and checks its engine, placement, offload lifecycle, judge
-output budget, scorer loadability, and reward-term bindings.
+``reward.models.<name>`` engine instead of using the deprecated
+``reward.reward_model.enable=True`` + ``reward.custom_reward_function`` path.
+This suite composes every V1 OCR shell entry without a GPU and checks its
+engine, placement, offload lifecycle, judge output budget, scorer loadability,
+reward-term bindings, and explicit-scorer compatibility.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from verl_omni.utils.reward_score.genrm_ocr import DEFAULT_GRM_PROMPT
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
     RewardModelSpec,
+    normalize_reward_config,
     parse_reward_model_config,
     resolve_reward_model_name,
     reward_is_enabled,
@@ -424,7 +425,7 @@ def _compose_recipe(
 
 
 @pytest.mark.parametrize("case", RECIPES, ids=lambda case: case.case_id)
-def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: Path):
+def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp_path: Path):
     recipe_text = (ROOT / case.recipe).read_text()
     assert "reward.custom_reward_function" not in recipe_text
     assert "reward.reward_model.enable=True" not in recipe_text
@@ -432,7 +433,11 @@ def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: 
     assert "reward.reward_model.rollout." not in recipe_text
     assert "+reward.models." in recipe_text
 
-    config = _compose_recipe(case, tmp_path)
+    raw_config = _compose_recipe(case, tmp_path)
+    if case is FLOWGRPO_SD35_CASE:
+        assert not raw_config.reward.reward_functions
+        assert list(raw_config.reward.scorers) == ["ocr"]
+    config = normalize_reward_config(raw_config)
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == case.trainer_mode
 
@@ -623,24 +628,42 @@ async def test_mopd_ocr_scores_ground_truth_at_inherited_budget(tmp_path: Path, 
     assert metrics["reward/mixed/genrm_response"] == ground_truth
 
 
+@pytest.mark.parametrize("override_form", ["default", "explicit", "legacy"])
 @pytest.mark.parametrize("executor_override", [None, "mp"])
 def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     tmp_path: Path,
+    override_form: str,
     executor_override: str | None,
 ):
     workspace = tmp_path / "workspace with spaces"
     overrides = ["trainer.logger=[console]"]
+    if override_form == "explicit":
+        overrides.extend(["reward.scorers.ocr.weight=0.5", "reward.scorers.ocr.required=False"])
+    elif override_form == "legacy":
+        overrides.extend(["reward.reward_functions.ocr.weight=0.5", "reward.reward_functions.ocr.required=False"])
     if executor_override is not None:
         overrides.append(
             f"++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.distributed_executor_backend={executor_override}"
         )
 
-    config = _compose_recipe(
+    raw_config = _compose_recipe(
         FLOWGRPO_SD35_CASE,
         tmp_path,
         workspace=workspace,
         extra_overrides=tuple(overrides),
     )
+    if override_form == "legacy":
+        assert raw_config.reward.get("scorers") is None
+        assert raw_config.reward.custom_reward_function.name == "_multi_reward_placeholder"
+    else:
+        assert not raw_config.reward.reward_functions
+        assert list(raw_config.reward.scorers) == ["ocr"]
+        assert raw_config.reward.scorers.ocr.path == OCR_SCORER_PATH
+        assert raw_config.reward.scorers.ocr.name == "compute_score_ocr"
+        assert raw_config.reward.scorers.ocr.weight == pytest.approx(0.5 if override_form == "explicit" else 1.0)
+        assert raw_config.reward.scorers.ocr.required is (override_form == "default")
+        assert raw_config.reward.scorers.ocr.use_rollout_sampling_params is True
+    config = normalize_reward_config(raw_config)
 
     validate_reward_model_terms(config)
     model = parse_reward_model_config("ocr", config.reward.models.ocr)
@@ -651,8 +674,10 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     assert model.rollout["response_length"] == EXPECTED_MAX_TOKENS
     assert config.reward.reward_model.enable is False
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
+    assert config.reward.reward_functions.ocr.path == OCR_SCORER_PATH
     assert config.reward.reward_functions.ocr.name == "compute_score_ocr"
-    assert config.reward.reward_functions.ocr.required is True
+    assert config.reward.reward_functions.ocr.weight == pytest.approx(0.5 if override_form != "default" else 1.0)
+    assert config.reward.reward_functions.ocr.required is (override_form == "default")
     assert config.reward.reward_functions.ocr.use_rollout_sampling_params is True
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == "sync"
