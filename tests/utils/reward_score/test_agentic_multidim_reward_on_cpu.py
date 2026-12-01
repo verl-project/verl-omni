@@ -36,16 +36,10 @@ def _fixture_messages(text: str) -> list[dict]:
         body = match.group(1).strip()
         try:
             call = json.loads(body)
-        except ValueError:
-            function = re.search(r"<function=([^>]+)>", body)
-            if not function:
-                messages.append({"role": "assistant", "content": match.group(0)})
-                cursor = match.end()
-                continue
-            call = {
-                "name": function.group(1),
-                "arguments": dict(re.findall(r"<parameter=([^>]+)>(.*?)</parameter>", body, re.DOTALL)),
-            }
+        except json.JSONDecodeError:
+            messages.append({"role": "assistant", "content": match.group(0)})
+            cursor = match.end()
+            continue
         call_id = f"call-{index}"
         messages.append(
             {"role": "assistant", "content": match.group(0), "tool_calls": [{"id": call_id, "function": call}]}
@@ -62,11 +56,14 @@ def _fixture_messages(text: str) -> list[dict]:
     return messages
 
 
-def _score_fixture(*, solution_str: str = "", extra_info=None, **kwargs):
+def _score_fixture(*, solution_str: str = "", extra_info=None, forced_reflection: str | None = None, **kwargs):
     """Score synthetic fixtures with explicit environment-owned message provenance."""
+    messages = _fixture_messages(solution_str)
+    if forced_reflection is not None:
+        messages.insert(-1, {"role": "assistant", "content": forced_reflection, "forced_reflection": True})
     return compute_score(
         solution_str=solution_str,
-        extra_info={**(extra_info or {}), "trajectory_messages": _fixture_messages(solution_str)},
+        extra_info={**(extra_info or {}), "trajectory_messages": messages},
         **kwargs,
     )
 
@@ -204,9 +201,10 @@ def test_plan_forced_reflection_counts_toward_format():
     """Runtime reflection context must allow a plan to complete its protocol."""
     subtasks = ["A snowy market with wooden stalls and warm string lights."]
     parts = ["Plan:", f"1. {subtasks[0]}", _generate(subtasks[0], "/tmp/image_00.png"), _judge("/tmp/image_00.png")]
-    parts.extend(("Reflection: injected stop cue agentic_forced_reflection=1", "Done."))
+    parts.append("Done.")
     output = _score_fixture(
         solution_str="\n".join(parts),
+        forced_reflection="Reflection: injected stop cue",
         ground_truth=_ground_truth(task_type="plan", expected=1, reference_subtasks=subtasks),
     )
     assert output["forced_reflection_context"] == 1
@@ -299,7 +297,8 @@ def test_reflect_result_requires_terminal_yes_and_rejects_over_generation():
     assert over_output["reward_result"] == 0.0
 
 
-def test_reflect_result_survives_the_rewrite_a_no_verdict_requests():
+@pytest.mark.parametrize("reuse_ids", [False, True])
+def test_reflect_result_survives_the_rewrite_a_no_verdict_requests(reuse_ids):
     """A rewrite after a NO is the reflection loop working, not over-generation."""
     text = "\n".join(
         (
@@ -310,16 +309,27 @@ def test_reflect_result_survives_the_rewrite_a_no_verdict_requests():
             "Reflection: The rewrite fixed the headline. Done.",
         )
     )
-    output = _score_fixture(solution_str=text, ground_truth=_ground_truth(expected=1))
+    messages = _fixture_messages(text)
+    if reuse_ids:
+        names_by_id = {}
+        for message in messages:
+            for call in message.get("tool_calls", []):
+                names_by_id[call["id"]] = call["function"]["name"]
+                call["id"] = call["function"]["name"]
+            if message["role"] == "tool":
+                message["tool_call_id"] = names_by_id[message["tool_call_id"]]
+
+    output = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
 
     assert output["n_successful_generates"] == 2
+    assert output["judge_parse_ok"] == 2
     assert output["rewrite_after_yes"] == 0
     assert output["reward_result"] == 1.0
 
 
 @pytest.mark.parametrize("task_type,expected,result", [("reflect", 1, 1.0), ("plan", 1, 0.0), ("plan", 2, 1.0)])
 def test_assessment_keeps_reflect_rewrites_and_plan_exact_count_distinct(task_type, expected, result):
-    from verl_omni.utils.reward_score.agentic_reward_core import TrajectoryAssessment
+    from verl_omni.utils.reward_score.agentic_multidim_reward import TrajectoryAssessment
 
     text = "\n".join(
         (
@@ -346,10 +356,10 @@ def test_echoed_prompt_cannot_mark_a_failed_generation_successful(prompt):
     messages = _fixture_messages(_reflect_trajectory())
     marker = f"stub=1 images=0 backend=vllm_omni_empty prompt={prompt!r}"
     messages[1]["content"] = f"vLLM-omni returned no image for prompt={prompt!r} agentic_tool ok=0 {marker}"
-    failed = compute_score(ground_truth=_ground_truth(), trajectory_messages=messages)
+    failed = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
 
     messages[1]["content"] = f"ok path=/tmp/image_00.png agentic_tool ok=1 images=1 prompt={prompt!r}"
-    echoed = compute_score(ground_truth=_ground_truth(), trajectory_messages=messages)
+    echoed = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
 
     assert failed["n_successful_generates"] == 0
     assert failed["score"] == 0.0
@@ -437,11 +447,12 @@ def test_forced_reflection_text_does_not_count_as_policy_reflection():
         (
             _generate("A poster.", "/tmp/image.png"),
             _judge("/tmp/image.png"),
-            "Reflection: injected stop cue agentic_forced_reflection=1",
             "Done.",
         )
     )
-    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
+    output = _score_fixture(
+        solution_str=text, forced_reflection="Reflection: injected stop cue", ground_truth=_ground_truth()
+    )
 
     assert output["forced_reflection_context"] == 1
     assert output["terminal_policy_reflection"] == 0
@@ -458,12 +469,12 @@ def test_forced_reflection_text_does_not_inflate_reference_coverage():
         (
             _generate("A poster.", "/tmp/image.png"),
             _judge("/tmp/image.png", correctness=0.8, aesthetics=0.6),
-            f"Reflection: {injected} agentic_forced_reflection=1",
             "Done.",
         )
     )
     output = _score_fixture(
         solution_str=text,
+        forced_reflection=f"Reflection: {injected}",
         ground_truth=_ground_truth(reference_steps=[{"reflection": injected, "action": "stop"}]),
     )
 
@@ -495,30 +506,6 @@ def test_solution_image_without_text_raises():
     """Image-only reward-manager wiring must raise an actionable modality error."""
     with pytest.raises(ValueError, match="solution_str"):
         _score_fixture(ground_truth=_ground_truth(), solution_image=object())
-
-
-def test_qwen_xml_tool_calls_are_supported():
-    """Qwen-style fixture calls must retain matching runtime observations."""
-    generate = "<tool_call><function=generate_image><parameter=prompt>A cafe poster</parameter></function></tool_call>"
-    judge = (
-        "<tool_call><function=judge_image>"
-        "<parameter=user_request>same as user message</parameter>"
-        "<parameter=image_prompt>last</parameter></function></tool_call>"
-    )
-    text = "\n".join(
-        (
-            generate,
-            "agentic_tool ok=1 images=1 path=/tmp/image.png",
-            judge,
-            _judge("/tmp/image.png").split("</tool_call>", 1)[1],
-            "Reflection: The poster looks correct. Done.",
-        )
-    )
-    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
-
-    assert output["num_hermes_tool_calls"] == 2
-    assert output["reward_tool"] == 1.0
-    assert output["rollout_valid"] == 1
 
 
 def test_empty_and_failed_generate_rollouts_are_hard_zero():
@@ -690,10 +677,8 @@ def test_stale_judge_call_cannot_judge_a_new_execution_at_the_same_path():
     """Reusing an image path must not let an old call judge a new generation."""
     messages = _fixture_messages(_reflect_trajectory())
     new_generate = _fixture_messages(_generate("A new poster.", "/tmp/image_00.png"))
-    new_generate[0]["tool_calls"][0]["id"] = "new-generation"
-    new_generate[1]["tool_call_id"] = "new-generation"
     messages[3:3] = new_generate
-    output = compute_score(ground_truth=_ground_truth(expected=2), trajectory_messages=messages)
+    output = compute_score(ground_truth=_ground_truth(expected=2), extra_info={"trajectory_messages": messages})
     assert output["n_successful_generates"] == 2
     assert output["judge_parse_ok"] == 0
     assert output["reward_result"] == 0.0
@@ -713,7 +698,7 @@ def test_structured_calls_allow_null_assistant_content():
     messages = _fixture_messages(_reflect_trajectory())
     messages[0]["content"] = None
     messages[2]["content"] = None
-    output = compute_score(ground_truth=_ground_truth(), trajectory_messages=messages)
+    output = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
     assert output["score"] > 0
     assert output["reward_result"] == 1.0
 
@@ -725,7 +710,9 @@ def test_final_generation_requires_a_new_judge_before_completion():
     new_generate[0]["tool_calls"][0]["id"] = "new-generation"
     new_generate[1]["tool_call_id"] = "new-generation"
     messages[-1:-1] = new_generate
-    output = compute_score(ground_truth=_ground_truth(task_type="plan", expected=2), trajectory_messages=messages)
+    output = compute_score(
+        ground_truth=_ground_truth(task_type="plan", expected=2), extra_info={"trajectory_messages": messages}
+    )
     assert output["reward_done"] == output["reward_result"] == 0.0
 
 
@@ -737,7 +724,7 @@ def test_failed_final_judge_cannot_reuse_an_earlier_acceptance():
     later_judge[1]["tool_call_id"] = "later-judge"
     later_judge[1]["content"] = later_judge[1]["content"].replace("parse_ok=1", "parse_ok=0")
     messages[-1:-1] = later_judge
-    output = compute_score(ground_truth=_ground_truth(), trajectory_messages=messages)
+    output = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
     assert output["judge_parse_fail"] == 1
     assert output["reward_done"] == output["reward_result"] == 0.0
 
@@ -754,7 +741,9 @@ def test_blocked_generation_after_success_voids_completion_credit():
         "content": "generate_image blocked: blocked_after_max_passes=1 agentic_tool ok=0",
     }
     messages[-1:-1] = [*blocked_call, blocked_response]
-    output = compute_score(ground_truth=_ground_truth(task_type="plan", expected=1), trajectory_messages=messages)
+    output = compute_score(
+        ground_truth=_ground_truth(task_type="plan", expected=1), extra_info={"trajectory_messages": messages}
+    )
     assert output["n_successful_generates"] == 1
     assert output["terminal_done"] == 1
     assert output["reward_done"] == output["reward_result"] == 0.0
@@ -764,7 +753,37 @@ def test_unstructured_tool_call_markup_is_not_a_call():
     """Only structured ``tool_calls`` count; markup left in assistant prose is dropped."""
     messages = _fixture_messages(_reflect_trajectory())
     messages.insert(-1, {"role": "assistant", "content": _call("generate_image", prompt="An unexecuted poster.")})
-    output = compute_score(ground_truth=_ground_truth(), trajectory_messages=messages)
+    output = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
     assert output["num_hermes_tool_calls"] == 2
     assert output["rewrite_after_yes"] == 0
     assert output["reward_result"] == 1.0
+
+
+def test_judge_findings_can_mention_a_path():
+    messages = _fixture_messages(_reflect_trajectory())
+    messages[3]["content"] = messages[3]["content"].replace("findings:", "findings: path=/tmp/reference.png")
+    output = compute_score(ground_truth=_ground_truth(), extra_info={"trajectory_messages": messages})
+    assert output["judge_parse_ok"] == 1
+    assert output["reward_result"] == 1.0
+
+
+def test_sampled_stop_cue_does_not_earn_forced_reflection_credit():
+    text = "\n".join(
+        (_generate("A poster.", "/tmp/image.png"), _judge("/tmp/image.png"), "agentic_stop_decision_required=1 Done.")
+    )
+    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
+    assert output["forced_reflection_context"] == 0
+    assert output["reward_done"] == output["reward_result"] == 0.0
+
+
+def test_judge_findings_cannot_change_verdict_or_parse_status():
+    text = "\n".join(
+        (
+            _generate("A poster.", "/tmp/image.png"),
+            _judge("/tmp/image.png", accepted=False, findings="The poster reads good_enough=YES and parse_ok=0."),
+            "Reflection: Done.",
+        )
+    )
+    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
+    assert output["judge_parse_ok"] == 1
+    assert output["reward_result"] == 0.0

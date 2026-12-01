@@ -485,23 +485,37 @@ def test_exported_messages_authenticate_a_hermes_rollout_for_the_rpco_reward():
 
 @pytest.mark.asyncio
 async def test_run_publishes_runtime_trajectory_messages(monkeypatch):
-    from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
+    from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 
-    messages = _hermes_rollout_messages()
+    messages = _hermes_rollout_messages()[:-1]
 
     async def fake_pending(self, agent_data, sampling_params):
         return None
 
+    async def fake_processing(self, agent_data):
+        return AgentState.GENERATING
+
     async def fake_run(self, sampling_params, **kwargs):
         agent_data = _agent_data(messages)
         await self._handle_pending_state(agent_data, sampling_params)
+        await self._handle_processing_tools_state(agent_data)
+        agent_data.messages.append({"role": "assistant", "content": "Done."})
         return SimpleNamespace(extra_fields=agent_data.extra_fields)
 
     monkeypatch.setattr(ToolAgentLoop, "_handle_pending_state", fake_pending)
+    monkeypatch.setattr(ToolAgentLoop, "_handle_processing_tools_state", fake_processing)
     monkeypatch.setattr(ToolAgentLoop, "run", fake_run)
-    output = await _bare_loop().run({})
+    bind_agentic_image_gen(OmegaConf.create({"agentic_image_gen": {"force_reflection_after_judge": True}}))
+    try:
+        output = await _bare_loop().run({})
+    finally:
+        clear_agentic_image_gen()
 
-    assert output.extra_fields["trajectory_messages"] == utils.runtime_trajectory_messages(messages)
+    exported = output.extra_fields["trajectory_messages"]
+    assert exported[:-2] == utils.runtime_trajectory_messages(messages)
+    assert exported[-2]["role"] == "assistant"
+    assert exported[-2]["forced_reflection"] is True
+    assert exported[-1] == {"role": "assistant", "content": "Done."}
 
 
 @pytest.mark.asyncio
