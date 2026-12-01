@@ -1,6 +1,6 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
-Last updated: 11/12/2026.
+Last updated: 12/01/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -297,7 +297,8 @@ Generation runs in vLLM-Omni server processes, so it needs its own profiler,
 driven by `actor_rollout_ref.rollout.profiler`. The trainer starts/stops it
 around the generation phase of each step in `global_profiler.steps`, and the
 servers record through vLLM's built-in torch profiler (`discrete=True` is
-required — the server rejects continuous mode):
+required — with `False` the server silently skips profiling and writes no
+trace):
 
 ```bash
 global_profiler.tool=torch \

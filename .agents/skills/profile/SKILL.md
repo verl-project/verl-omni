@@ -36,8 +36,11 @@ Mode constraints enforced at config load (fail-fast, not warnings):
 - Diffusion V1 rejects rollout profiling combined with
   `global_profiler.profile_continuous_steps=True`; actor-only continuous
   windows remain allowed.
-- Rollout and reward servers always require `tool_config.torch.discrete=True`
-  — the vLLM-Omni servers reject continuous mode.
+
+Not enforced anywhere, so check it by hand: rollout and reward server
+profiling needs `tool_config.torch.discrete=True`. With `False` the server's
+profiling gate stays off, start/stop are silently skipped, and no server trace
+is written.
 
 ## Step 1 — Pick the tool by the question
 
@@ -53,28 +56,32 @@ A profiler answers "where is the time/memory in this step". MFU answers "how
 efficient is this config vs another on the same setup" — it is a metric, not a
 trace, and it over-estimates LoRA (it counts the full DiT forward+backward).
 
-## Step 2 — Profile ONE lightweight step, never a full run
+## Step 2 — Profile a few lightweight steps, never a full run
 
 A full FlowGRPO step trace is hundreds of MB and slow to open. Every `examples/`
 recipe forwards `"$@"` to the same `diffusion_trainer` config and Hydra resolves
 duplicates last-wins, so **append** footprint overrides instead of editing the
 script — shrink `rollout.n`, `pipeline.num_inference_steps`, resolution, and
-batch (see the guide's lightweight recipe). For diffusion V1 `sync` the
-ready-made lightweight launcher is
-`examples/flowgrpo_trainer/sd35/profile_sd35_medium_ocr_lora_v1.sh` (runs 5
-steps, records only steps 3–4 after warmup).
+batch (see the guide's lightweight recipe).
 
-Always pin these, or profiling is silently skipped:
+One step is the floor; pin these so nothing skips it:
 
 ```bash
 trainer.total_training_steps=1 trainer.save_freq=-1 trainer.test_freq=-1 \
 trainer.resume_mode=disable global_profiler.steps=[1]
 ```
 
-The last step force-triggers save/validation when `save_freq`/`test_freq` > 0,
-and a leftover checkpoint auto-resumes past the profiled step. For continuous
-captures, an interior step is the steady-state sample (the first carries
-profiler startup, the last closes the window).
+Prefer a short run that records only interior steps, after warmup. For
+continuous captures an interior step is the steady-state sample (the first
+carries profiler startup, the last closes the window). For diffusion V1 `sync`
+the ready-made lightweight launcher is
+`examples/flowgrpo_trainer/sd35/profile_sd35_medium_ocr_lora_v1.sh` (runs 5
+steps, records only steps 3–4 after warmup).
+
+Keep `save_freq` / `test_freq` / `resume_mode` pinned in every case: the last
+step force-triggers save/validation when `save_freq`/`test_freq` > 0, and a
+leftover checkpoint auto-resumes past the profiled step, so profiling silently
+never runs.
 
 ## Step 3 — Enable the profiler on the process that owns the phase
 
@@ -97,10 +104,13 @@ These keys already exist in the composed config, so override with plain
 
 `*.rollout.profiler.ranks` are global ranks within the rollout workers, not
 replica IDs or device IDs: for replica world size `W = TP * DP * PP`, rank `r`
-selects replica `r // W`. In diffusion V1 `separate_async`, standalone rollout
-ranks start at `H * W` after the hybrid replicas. Concurrent NPU collectors
-must sit on physically disjoint devices — check actual placement, not just
-rank numbers.
+selects replica `r // W`. In diffusion V1 `separate_async` the standalone
+replicas follow the `H` hybrid (colocated) replicas, so their ranks start at
+`H * W`. Derive `H` from the launcher as actor GPUs ÷ `W`
+(`trainer.nnodes * trainer.n_gpus_per_node / W` under the default pool) and put
+that number in the capture plan before selecting ranks. Concurrent NPU
+collectors must sit on physically disjoint devices — check actual placement,
+not just rank numbers.
 
 ## Routing examples
 
