@@ -19,6 +19,7 @@ This adapter supplies prompt-only modality masks and converts fused expert
 weights to the per-expert layout used by vLLM-Omni for full-weight updates.
 """
 
+import importlib
 import inspect
 import logging
 from collections.abc import Iterable, Iterator
@@ -73,9 +74,9 @@ def patch_veomni_causal_mask_kwargs() -> bool:
         "veomni.models.transformers.qwen3_omni_moe.generated.patched_modeling_qwen3_omni_moe_gpu",
     )
     try:
-        from veomni.models.transformers.qwen3_omni_moe.generated import (
-            patched_modeling_qwen3_omni_moe_gpu as veomni_modeling,
-        )
+        # Import by full dotted path so a missing child module surfaces as
+        # ModuleNotFoundError(name=<child>) instead of a from-import ImportError.
+        veomni_modeling = importlib.import_module(generated_modules[1])
     except ModuleNotFoundError as exc:
         if exc.name not in generated_modules:
             raise
