@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Per-step time attribution for the async diffusion V1 trainers (issue #712).
+"""Per-step time attribution for the async diffusion V1 trainers.
 
 Reads one metrics dict per training step and answers "where did the seconds
 go" from the always-on metrics alone -- no trace file needed:

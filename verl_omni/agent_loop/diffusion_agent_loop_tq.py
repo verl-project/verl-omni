@@ -325,8 +325,18 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 tag["gen_batch_seq"] = int(gen_batch_seq)
             rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
 
-        # Payload bytes must ride the payload put itself: tags stamped only
-        # into local dicts after that call never reach the TQ controller.
+        return await self._put_row_groups(rows, partition_id)
+
+    async def _put_row_groups(
+        self,
+        rows: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]],
+        partition_id: str,
+    ) -> list[tuple[list[str], float]]:
+        """Stamp payload bytes on each row's tag, then put each stackable group.
+
+        Payload bytes must ride the payload put itself: tags stamped only
+        into local dicts after that call never reach the TQ controller.
+        """
         from verl_omni.trainer.diffusion.v1.async_profiling import TQ_PAYLOAD_BYTES_TAG
 
         put_groups: list[tuple[list[str], float]] = []

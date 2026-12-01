@@ -192,8 +192,8 @@ def diffusion_tq_batch_to_dataproto(
             it surfaces as ``timing_s/tq_get``) and the bytes actually fetched
             accumulate into ``tq_get_bytes`` -- measured on the returned
             payload at this boundary, so bytes and seconds always describe the
-            same reads (issue #712 transfer accounting). The caller owns
-            exporting ``tq_get_bytes``; it is not a timing value.
+            same reads. The caller owns exporting ``tq_get_bytes``; it is not
+            a timing value.
 
     Returns:
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and

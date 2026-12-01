@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Always-on accounting for the async diffusion V1 trainers (issue #712).
+"""Always-on accounting for the async diffusion V1 trainers.
 
 :class:`ProfiledReplayBufferAsync` decomposes ``sample()`` wall time into
 generation-bound wait, detection latency, TransferQueue metadata sync, and

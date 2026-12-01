@@ -283,8 +283,8 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
         standalone_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        # Timed variant reports the per-phase weight-sync breakdown (issue #712)
-        # through the metrics dict update_weights already returns.
+        # Timed variant reports the per-phase weight-sync breakdown through
+        # the metrics dict update_weights already returns.
         self.standalone_checkpoint_manager = TimedOmniCheckpointEngineManager(
             config=standalone_ckpt_config,
             actor_wg=self.actor_rollout_wg,

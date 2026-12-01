@@ -720,7 +720,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def _record_async_sample_profile(self, metrics: dict, timing_raw: dict, batch_meta: KVBatchMeta) -> None:
         """Fold the async sample-wait decomposition and rollout-side TQ write
-        stats into this step's metrics (issue #712).
+        stats into this step's metrics.
 
         A sync-mode buffer has no ``last_sample_timing``; that read defaults
         to empty.

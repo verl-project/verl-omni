@@ -621,8 +621,7 @@ decoupled from the step (the trainer samples already-generated data from the
 replay buffer) and the interesting time is spent waiting or moving payloads
 between roles. The async diffusion V1 trainers therefore emit a decomposition
 of every step as plain metrics -- always on, at negligible cost (timers that
-were already being taken, promoted to the metrics dict; see
-[issue #712](https://github.com/verl-project/verl-omni/issues/712)).
+were already being taken, promoted to the metrics dict).
 
 | Metric | Meaning |
 |--------|---------|
