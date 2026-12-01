@@ -16,15 +16,18 @@ which combinations are validated versus unverified.
 
 Read them off the launcher before choosing anything: the `python -m
 verl_omni.trainer.*` line plus its `trainer.use_v1=` and
-`trainer.v1.trainer_mode=` overrides — `main_diffusion_v1` without
-`trainer.use_v1=True` falls back to the legacy trainer and takes the legacy
-rules. Recipes and caveats are mode-specific; transferring one from another
-mode by memory is the top source of empty captures and wrong support claims.
+`trainer.v1.trainer_mode=` overrides. `trainer.use_v1` defaults to `true` in
+`diffusion_trainer.yaml`, so `main_diffusion_v1` runs V1 unless the launcher
+sets `trainer.use_v1=False` explicitly — only that opt-out selects the legacy
+trainer and its rules. Decide from the composed value, not from whether an
+override is present. Recipes and caveats are mode-specific; transferring one
+from another mode by memory is the top source of empty captures and wrong
+support claims.
 
 | Entrypoint | Selected by | Step-based profiling support |
 | --- | --- | --- |
-| `main_diffusion` (legacy) | `main_diffusion` called directly, or `main_diffusion_v1` with `trainer.use_v1` unset or `False` — it falls back to the legacy trainer | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
-| `main_diffusion_v1` | `trainer.use_v1=True`; mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run |
+| `main_diffusion` (legacy) | `main_diffusion` called directly, or `main_diffusion_v1` with an explicit `trainer.use_v1=False` — it falls back to the legacy trainer | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
+| `main_diffusion_v1` | `trainer.use_v1=True` (the default); mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run |
 | `main_omni` (PPO V1) | every omni run except offline DPO (`algorithm.sample_source=offline` + `algorithm.trainer_type=direct_preference`) | `npu` documented (recipe 7); other tools come from upstream verl's PPO V1 — check `profiler.md` and the upstream guides before claiming them |
 
 Label every plan item **validated / unverified / unsupported**, and re-check
