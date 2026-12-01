@@ -430,12 +430,13 @@ under `reward.reward_model.rollout.profiler` (recipe 6).
 
 `actor_rollout_ref.rollout.profiler.ranks` contains global
 ranks within the rollout workers, not replica IDs or physical device IDs.
-For replica world size `W = TP * DP * PP`, selecting rank `r` selects replica
-`r // W`; collection may
+For replica world size `W = TP * DP * PP * SP` — diffusion rollout multiplies
+in `SP = ulysses_degree * ring_degree`, 1 otherwise — selecting rank `r`
+selects replica `r // W`; collection may
 include all devices of that replica. In diffusion V1 `separate_async`, with
 `H` hybrid replicas preceding the
 standalone replicas, standalone ranks begin at `H * W`. For example, eight
-hybrid devices with `TP=2, DP=PP=1` occupy ranks 0–7: actor rank `[0]` and
+hybrid devices with `TP=2, DP=PP=1, SP=1` occupy ranks 0–7: actor rank `[0]` and
 standalone rollout rank `[8]` select disjoint devices, provided the resource
 pools are placed accordingly. Check actual replica placement; equal or unequal
 rank numbers across roles alone do not prove physical-device overlap.

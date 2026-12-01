@@ -15,14 +15,16 @@ which combinations are validated versus unverified.
 ## Step 0 — Identify the entrypoint and trainer mode first
 
 Read them off the launcher before choosing anything: the `python -m
-verl_omni.trainer.*` line and any `trainer.v1.trainer_mode=` override. Recipes
-and caveats are mode-specific; transferring one from another mode by memory is
-the top source of empty captures and wrong support claims.
+verl_omni.trainer.*` line plus its `trainer.use_v1=` and
+`trainer.v1.trainer_mode=` overrides — `main_diffusion_v1` without
+`trainer.use_v1=True` falls back to the legacy trainer and takes the legacy
+rules. Recipes and caveats are mode-specific; transferring one from another
+mode by memory is the top source of empty captures and wrong support claims.
 
 | Entrypoint | Selected by | Step-based profiling support |
 | --- | --- | --- |
-| `main_diffusion` (legacy) | diffusion launchers that call it directly | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
-| `main_diffusion_v1` | `trainer.use_v1=True`; mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` for worker-side capture only |
+| `main_diffusion` (legacy) | `main_diffusion` called directly, or `main_diffusion_v1` with `trainer.use_v1` unset or `False` — it falls back to the legacy trainer | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
+| `main_diffusion_v1` | `trainer.use_v1=True`; mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run |
 | `main_omni` (PPO V1) | every omni run except offline DPO (`algorithm.sample_source=offline` + `algorithm.trainer_type=direct_preference`) | `npu` documented (recipe 7); other tools come from upstream verl's PPO V1 — check `profiler.md` and the upstream guides before claiming them |
 
 Label every plan item **validated / unverified / unsupported**, and re-check
@@ -46,7 +48,7 @@ and no server trace is written.
 
 | The question you are answering | Tool | Where it is documented |
 | --- | --- | --- |
-| Where does the step's wall-clock go? (phase overlap, Python control flow, rank straggler) | `nsys` | recipes 4 (legacy: controller + workers; diffusion V1: workers only), 4a (legacy only) |
+| Where does the step's wall-clock go? (phase overlap, Python control flow, rank straggler) | `nsys` | recipes 4 (legacy: step-scoped controller + workers; diffusion V1: step-scoped workers, whole-run controller report), 4a (legacy only) |
 | Which ops/kernels dominate, and CPU vs CUDA / NPU? | `torch` / `npu` | recipes 1, 2 / recipe 7 |
 | What is holding GPU memory / who OOMs? | `torch_memory` | recipe 3 |
 | Is config B more compute-efficient than A? | MFU (no profiler) | `docs/perf/diffusion_mfu.md` — read `perf/mfu/actor`, **relative** only |
@@ -92,7 +94,7 @@ an empty trace. Trainer steps drive start/stop for every role below.
 | Phase | Config key | Artifacts land in |
 | --- | --- | --- |
 | actor train / backward | `actor_rollout_ref.actor.profiler` | `{save_path}` |
-| ref log-prob | `actor_rollout_ref.ref.profiler` | `{save_path}` |
+| ref log-prob | `actor_rollout_ref.ref.profiler` — with LoRA, `actor_rollout_ref.actor.profiler`: the reference is the actor without the adapter, so the phase runs on the actor group | `{save_path}` |
 | generation | `actor_rollout_ref.rollout.profiler` | `{save_path}/agent_loop_rollout_replica_{replica_rank}` |
 | reward scoring | `reward.reward_model.rollout.profiler` | `{save_path}/reward_model/agent_loop_rollout_replica_{replica_rank}` |
 
@@ -104,15 +106,16 @@ These keys already exist in the composed config, so override with plain
 `key=value` — a `+key=value` append fails with "An item is already at ...".
 
 `*.rollout.profiler.ranks` are global ranks within the rollout workers, not
-replica IDs or device IDs: for replica world size `W = TP * DP * PP`, rank `r`
-selects replica `r // W`, and that replica index — not the global rank you
-selected — names the `agent_loop_rollout_replica_*` directory. In diffusion V1
-`separate_async` the standalone replicas follow the `H` hybrid (colocated)
-replicas, so their ranks start at `H * W`. Derive `H` from the launcher as
-actor GPUs ÷ `W` (`trainer.nnodes * trainer.n_gpus_per_node / W` under the
-default pool) and put that number in the capture plan before selecting ranks.
-Concurrent NPU collectors must sit on physically disjoint devices — check
-actual placement, not just rank numbers.
+replica IDs or device IDs. Replica world size is `W = TP * DP * PP * SP`, with
+`SP = ulysses_degree * ring_degree` for diffusion rollout (1 for omni and by
+default): rank `r` selects replica `r // W`, and that replica index — not the
+global rank you selected — names the `agent_loop_rollout_replica_*` directory.
+In diffusion V1 `separate_async` the standalone replicas follow the `H` hybrid
+(colocated) replicas, so their ranks start at `H * W`. Derive `H` from the
+launcher as actor GPUs ÷ `W` (`trainer.nnodes * trainer.n_gpus_per_node / W`
+under the default pool) and put that number in the capture plan before
+selecting ranks. Concurrent NPU collectors must sit on physically disjoint
+devices — check actual placement, not just rank numbers.
 
 ## Routing examples
 
@@ -131,10 +134,13 @@ actual placement, not just rank numbers.
 - **Omni PPO V1, NPU, colocated actor + rollout** — recipe 7 with an omni
   launcher (e.g.
   `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh`).
-- **nsys timelines** — recipe 4: legacy diffusion records controller and
-  workers; diffusion V1 records worker ranks only (controller `capture-range`
-  is rejected). Recipe 4a's controller window is legacy-only. Omni requests go
-  to upstream verl's PPO V1 guides, not these diffusion recipes.
+- **nsys timelines** — recipe 4: legacy diffusion step-scopes both the
+  controller and the workers; diffusion V1 step-scopes the worker ranks only.
+  The V1 controller still writes a report, but for the whole TaskRunner
+  lifetime, because controller `capture-range` is rejected — keep it for the
+  timeline, just do not expect step boundaries in it. Recipe 4a's aligned
+  controller window is legacy-only. Omni requests go to upstream verl's PPO V1
+  guides, not these diffusion recipes.
 
 ## Capture plan — the handoff
 
