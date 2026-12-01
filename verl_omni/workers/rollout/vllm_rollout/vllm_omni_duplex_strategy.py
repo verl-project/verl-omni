@@ -338,12 +338,13 @@ class DuplexStrategy(ARStrategy):
 
         Pause/turn episodes feed their user-track window straight through.
         An interruption with a lead-in feeds that completed turn first, with
-        no commit. It then waits for the policy to speak, holds silence for
-        ``inject.delay_s``, feeds the clip (the commit rides its last speech
-        chunk), then ``inject.tail_silence_chunks`` of silence. A row without
-        a lead-in keeps the previous inject path. The harness never cancels
-        model output, so yielding stays the model's own decision. A model
-        that never speaks within the horizon still gets the speech fed.
+        no commit. Silence keeps going at the 1 s cadence until the policy
+        speaks: the engine emits that decision only after the unit's audio is
+        appended, so an unfed wait can never observe a floor-take that happens
+        after the lead-in. The clip then waits ``inject.delay_s``, and the
+        commit rides its last speech chunk. A row without a lead-in keeps the
+        previous inject path. A model that never speaks within the horizon
+        still gets the speech fed.
 
         Returns:
             For interruption episodes, ``(start, end)``: the 1-based indices,
@@ -385,8 +386,9 @@ class DuplexStrategy(ARStrategy):
                     "is_speech chunk; the mined window must overlap the user's words"
                 )
             delay = float(inject.get("delay_s", 0.0))
+            clock = [schedule]
             try:
-                onset = await self._await_speak_onset(speak_onset, run_spec)
+                onset = await self._feed_silence_until_speak(session, speak_onset, run_spec, fed_chunks, clock)
             except DuplexEpisodeError:
                 logger.warning(
                     "duplex episode %s: no speak onset within the horizon; feeding the "
@@ -394,14 +396,19 @@ class DuplexStrategy(ARStrategy):
                     run_spec["episode_id"],
                 )
                 onset = loop.time()
-            # Pre-onset silence keeps the session's input clock at the cadence.
-            while loop.time() < onset + delay - _DUPLEX_CHUNK_SECONDS / 2:
-                await self._submit_at(
-                    session, {"pcm": _silence_chunk(), "is_speech": False}, schedule, run_spec, fed_chunks
-                )
-                schedule += _DUPLEX_CHUNK_SECONDS
-                schedule = max(schedule, loop.time())
-            schedule = max(schedule, onset + delay)
+            schedule = clock[0]
+            # A slot past the inject instant is dropped. The clip starts at
+            # the onset plus the requested delay.
+            if schedule > onset + delay:
+                schedule = onset + delay
+            else:
+                while schedule < onset + delay - _DUPLEX_CHUNK_SECONDS / 2:
+                    await self._submit_at(
+                        session, {"pcm": _silence_chunk(), "is_speech": False}, schedule, run_spec, fed_chunks
+                    )
+                    schedule += _DUPLEX_CHUNK_SECONDS
+                    schedule = max(schedule, loop.time())
+                schedule = max(schedule, onset + delay)
             # Both anchors ride the fed-chunk index: the clip's first and last
             # speech-carrying chunks open and close the speech (the tail is silence).
             speech_chunk_span = (len(fed_chunks) + speech_indices[0] + 1, len(fed_chunks) + last_speech_index + 1)
@@ -413,18 +420,40 @@ class DuplexStrategy(ARStrategy):
                 schedule += _DUPLEX_CHUNK_SECONDS
         return speech_chunk_span
 
-    async def _await_speak_onset(self, speak_onset: dict[str, float], run_spec: Mapping[str, Any]) -> float:
-        """Wait for the policy's first speak decision, bounded by the horizon."""
-        horizon = speak_wait_seconds(run_spec)
-        deadline = asyncio.get_running_loop().time() + horizon
+    async def _feed_silence_until_speak(
+        self,
+        session: Any,
+        speak_onset: dict[str, float],
+        run_spec: Mapping[str, Any],
+        fed_chunks: list[list[float]],
+        clock: list[float],
+    ) -> float:
+        """Feed silence on each due slot until the policy speaks, or the horizon ends.
+
+        The speak decision for a unit is emitted only after that unit's audio
+        has been appended. An unfed wait cannot observe a floor-take that
+        happens on the first silent unit after the lead-in.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + speak_wait_seconds(run_spec)
         while "at" not in speak_onset:
-            if asyncio.get_running_loop().time() >= deadline:
+            now = loop.time()
+            if now >= deadline:
                 raise DuplexEpisodeError(
-                    f"duplex episode {run_spec['episode_id']} never spoke within {horizon}s; "
-                    "cannot key interruption injection to a speak onset"
+                    f"duplex episode {run_spec['episode_id']} never spoke within "
+                    f"{speak_wait_seconds(run_spec)}s; cannot key interruption injection to a speak onset"
                 )
-            await asyncio.sleep(0.05)
-        return speak_onset["at"]
+            if now >= clock[0]:
+                await self._submit_at(
+                    session, {"pcm": _silence_chunk(), "is_speech": False}, clock[0], run_spec, fed_chunks
+                )
+                # append_audio queues the speak. Yield before the next slot is
+                # reserved, or the clip waits out a chunk the onset already closed.
+                await asyncio.sleep(0)
+                clock[0] += _DUPLEX_CHUNK_SECONDS
+                continue
+            await asyncio.sleep(min(0.05, clock[0] - now, deadline - now))
+        return float(speak_onset["at"])
 
     async def _submit_at(
         self,

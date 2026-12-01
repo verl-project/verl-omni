@@ -285,6 +285,55 @@ def test_duplicate_ngram_share_flags_repetition():
     assert varied["duplicate_ngram_share"] == 0.0
 
 
+def _trajectory_with_content(unit_tokens):
+    """One speaking unit per token triple ``(decision, content, terminator)``."""
+    units = [list(tokens) for tokens in unit_tokens]
+    flat = [token for tokens in units for token in tokens]
+    offsets = [0]
+    for tokens in units:
+        offsets.append(offsets[-1] + len(tokens))
+    wires = listening_then_speaking_wires()
+    wire = wires[0]
+    wire["units"] = [
+        {"action": (tokens[0], "sampled", -0.3), "emission_ns": 1_000_000_000 + index * 1_000_000_000}
+        for index, tokens in enumerate(units)
+    ]
+    wire["token_ids"] = flat
+    wire["logprobs"] = [-0.3] * len(flat)
+    wire["action_kinds"] = ["sampled"] * len(flat)
+    wire["reason_codes"] = [""] * len(flat)
+    wire["stream_names"] = ["content"] * len(flat)
+    wire["unit_offsets"] = offsets
+    wire["stage_ids"] = [0] * len(units)
+    wire["input_modalities"] = ["audio"] * len(units)
+    wire["input_origins"] = ["client"] * len(units)
+    wire["input_commit_ns"] = [None] * len(units)
+    wire["emission_ns"] = [1_000_000_000 + index * 1_000_000_000 for index in range(len(units))]
+    wire["sampling_params"] = [{"temperature": 0.7, "top_k": 100, "top_p": 0.8}] * len(units)
+    wire["terminators"] = [[] for _ in units]
+    return DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=_event(AXIS_PAUSE),
+        record_set_wires=[wire],
+        client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in units],
+    )
+
+
+def test_duplicate_ngram_share_reads_content_not_the_decision_token():
+    speak, chunk_eos = 151667, 151665
+    repeated = episode_rule_metrics(
+        _trajectory_with_content([speak, word, chunk_eos] for word in [7, 7, 7, 7]),
+        listen_token_id=LISTEN_TOKEN_ID,
+    )
+    varied = episode_rule_metrics(
+        _trajectory_with_content([speak, word, chunk_eos] for word in [10, 11, 12, 13]),
+        listen_token_id=LISTEN_TOKEN_ID,
+    )
+    assert repeated["duplicate_ngram_share"] > 0.4
+    assert varied["duplicate_ngram_share"] == 0.0
+
+
 def test_calibration_gate_requires_a_mid_band_reward_on_both_sides():
     # Rule rewards live in [-1, 0]: a floored base model floors an axis and a
     # saturated one leaves the group no variance to learn from.
