@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""UniRL 原始划分、指令、ID、参考图和现有编辑 reward 的数据合约。"""
+"""Check UniRL split membership, instructions, IDs, reference images, and reward metadata."""
 
 import copy
 import importlib.util
@@ -103,7 +103,7 @@ def test_conversion_preserves_splits_order_and_repeated_images(tmp_path):
     from datasets import Dataset
 
     train = [sample(tmp_path, identifier=f"train:{index}", prompt=f"Edit {index}.") for index in range(35)]
-    # 发布者可能在不同划分复用同一原图；保持这些记录，不自行去重。
+    # The published splits can share a source image.
     test = [sample(tmp_path, identifier="test:0", prompt="<image>\nRemove the hat.")]
     test.append(copy.deepcopy(test[0]))
     for split, records in [("train", train), ("test", test)]:

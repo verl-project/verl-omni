@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Qwen-Image 2.1 LoRA NFT；encoder、VAE 和 reward 模型冻结。
 set -euo pipefail
 
 : "${QWEN21_MODEL_PATH:?Set the local path of the pinned Qwen-Image 2.1 checkpoint}"

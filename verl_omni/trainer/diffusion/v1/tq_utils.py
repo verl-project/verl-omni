@@ -422,14 +422,14 @@ class DiffusionStepSidecar:
 
 
 def sort_diffusion_tq_keys(keys: list[str], tags: list[dict[str, Any]] | None = None) -> list[int]:
-    """按生成批次、prompt 位置和 session/output 返回统一的 TQ 行顺序。
+    """Order trajectories by generation batch, prompt position, session, and output.
 
     Args:
-        keys: ``KVBatchMeta.keys`` 中的轨迹键。
-        tags: 与 keys 对齐的 tags；缺少位置标签的旧数据继续按 uid 排序。
+        keys: Trajectory keys from ``KVBatchMeta.keys``.
+        tags: Tags aligned with the keys. Rows without position tags use UID order.
 
     Returns:
-        可同时重排 keys 和 tags 的索引；完整位置标签不依赖随机 uid。
+        Indices for reordering both keys and tags.
     """
     if tags is not None and len(tags) not in (0, len(keys)):
         raise ValueError("TransferQueue tags must align with trajectory keys.")

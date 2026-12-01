@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen-Image 2.1 的 NFT 目标区域预测。"""
+"""Predict target image tokens for Qwen-Image 2.1 DiffusionNFT."""
 
 import json
 import shutil
@@ -28,14 +28,14 @@ from .common import align_prompt_tags, condition_target_latents, image_shapes, j
 
 @DiffusionModelBase.register("QwenImage21Pipeline", algorithm="diffusion_nft")
 class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
-    """复用 NFT forward noising，按 2.1 布局计算目标尾部预测。"""
+    """Use NFT forward noising and predict the target suffix in the Qwen-Image 2.1 layout."""
 
     # The timestep embedding uses these precomputed FP32 frequencies before the BF16 projections.
     preserve_buffer_names = ("time_text_embed.time_proj.freqs",)
 
     @classmethod
     def prepare_processor_files(cls, model_path: str) -> str:
-        """复用现有 processor 准备接口，从 encoder 配置补齐 AutoProcessor 的类型信息。"""
+        """Supply the encoder configuration that AutoProcessor needs to identify the model."""
         processor_dir = Path(model_path) / "processor"
         if not processor_dir.is_dir():
             raise FileNotFoundError(f"Qwen-Image 2.1 processor directory not found: {processor_dir}")
@@ -50,7 +50,7 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
 
     @classmethod
     def build_scheduler(cls, model_config):
-        """NFT 使用 rollout 的 timestep；这里只读取 checkpoint 的 flow 时间标度。"""
+        """Read the flow time scale from the checkpoint. NFT uses timesteps from rollout."""
         scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(model_config.local_path, subfolder="scheduler")
         if scheduler.config.num_train_timesteps != 1000:
             raise ValueError("Qwen-Image 2.1 requires a 1000-step training time scale.")
@@ -58,12 +58,12 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
 
     @classmethod
     def preserve_fp32_modules(cls) -> bool:
-        """由 FSDP 混合精度管理参数，避免单个 wrap unit 混合参数 dtype。"""
+        """Let FSDP manage mixed precision so each wrap unit has a single parameter dtype."""
         return False
 
     @classmethod
     def validate_engine_config(cls, engine_config) -> None:
-        """首版限制为已验证的 FSDP2 与无 sequence parallel 路径。"""
+        """Require FSDP2 with sequence parallelism disabled."""
         if engine_config.strategy != "fsdp2" or engine_config.ulysses_sequence_parallel_size != 1:
             raise ValueError("Qwen-Image 2.1 NFT requires FSDP2 with ulysses_sequence_parallel_size=1.")
 
@@ -125,7 +125,7 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
 
     @classmethod
     def forward(cls, module, model_config, model_inputs, negative_model_inputs=None):
-        """先裁剪目标尾部，再进行无 norm rescale 的 CFG。"""
+        """Slice the target suffix before applying classifier-free guidance without norm rescaling."""
 
         def predict(inputs):
             inputs = dict(inputs)

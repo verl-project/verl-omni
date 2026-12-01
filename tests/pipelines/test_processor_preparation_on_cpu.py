@@ -181,7 +181,7 @@ class TestProcessorPreparationHook:
 
 @pytest.fixture
 def processor_checkpoint(tmp_path, monkeypatch):
-    """只替换外部模型加载，保留配置、registry 和 agent 的生产控制流。"""
+    """Stub model loading while exercising the registry and agent setup."""
     processor_dir = tmp_path / "processor"
     processor_dir.mkdir()
     (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "QwenImage21Pipeline"}))

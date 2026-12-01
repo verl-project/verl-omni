@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""通过已有 agent registry 接入 Qwen-Image 2.1 的原生分词与参考图预处理。"""
+"""Prepare Qwen-Image 2.1 prompts and reference images for rollout."""
 
 from verl.experimental.agent_loop.agent_loop import register
 
@@ -22,15 +22,15 @@ from .prompt import prepare_reference_media, tokenize_prompt
 
 @register("qwen_image_21_diffusion_single_turn_agent")
 class QwenImage21DiffusionSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
-    """复用通用 run()，仅替换现有媒体准备和 Continuous Token 扩展点。"""
+    """Use the diffusion agent loop with model-specific media preparation and tokenization."""
 
     async def process_multi_modal_info(self, messages):
-        """解码后缩放参考图；同一批图传给正负提示词和 rollout。"""
+        """Resize decoded references once for both prompt branches and rollout."""
         media = await super().process_multi_modal_info(messages)
         return await self.loop.run_in_executor(None, prepare_reference_media, media)
 
     async def ct_build_initial_tokens(self, messages, tools=None, images=None, videos=None, audios=None):
-        """使用模型原生模板分词，不截断图像 slot。"""
+        """Apply the model template and preserve all image slots."""
         if tools:
             raise ValueError("Qwen-Image 2.1 does not accept tool messages.")
         media = {"images": images, "videos": videos, "audios": audios}
@@ -49,6 +49,6 @@ class QwenImage21DiffusionSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
         mm_processor_kwargs=None,
         remove_system_prompt=False,
     ):
-        """保持旧入口与 Continuous Token 使用同一条模型分词路径。"""
+        """Use the same tokenizer for the legacy and continuous-token entry points."""
         del mm_processor_kwargs, remove_system_prompt
         return await self.ct_build_initial_tokens(messages, tools, images, videos, audios)

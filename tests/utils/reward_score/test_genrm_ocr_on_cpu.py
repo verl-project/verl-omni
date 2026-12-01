@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OCR 接收 RGBA 时仅对白底评分预览做转换，不修改原始产物。"""
+"""Test OCR scoring on white-background previews and preservation of source RGBA pixels."""
 
 import asyncio
 import base64

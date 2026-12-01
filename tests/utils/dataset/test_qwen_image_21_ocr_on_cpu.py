@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""验证 OCR 数据转换不替换样本、标签或数据划分。"""
+"""Check that OCR conversion preserves samples, labels, and split membership."""
 
 from types import SimpleNamespace
 

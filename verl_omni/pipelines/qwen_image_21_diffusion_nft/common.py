@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen-Image 2.1 的训练与采样条件合约。"""
+"""Shared conditioning layouts for Qwen-Image 2.1 training and rollout."""
 
 import torch
 
 
 def align_prompt_tags(tags: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """对齐 engine 去除全局 padding 后的 embedding 长度，不丢弃有效图像 slot。"""
+    """Align image slots with embeddings after the engine removes batch padding."""
     if tags.ndim != 2 or mask.ndim != 2 or tags.shape[0] != mask.shape[0] or tags.shape[1] < mask.shape[1]:
         raise ValueError("Prompt tags cannot align with the unpadded embedding mask.")
     if bool(tags[:, mask.shape[1] :].bool().any()):
@@ -26,7 +26,7 @@ def align_prompt_tags(tags: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
 
 def image_shapes(condition_shapes: torch.Tensor, target_shapes: torch.Tensor) -> list[list[tuple[int, int, int]]]:
-    """将 (B, 4, 3) 条件形状和 (B, 3) 目标形状转换成上游布局。"""
+    """Convert (B, 4, 3) reference shapes and (B, 3) target shapes to the pipeline layout."""
     if condition_shapes.ndim != 3 or condition_shapes.shape[1:] != (4, 3):
         raise ValueError("condition_image_shapes must have shape (B, 4, 3).")
     if target_shapes.shape != (condition_shapes.shape[0], 3):
@@ -49,7 +49,7 @@ def image_shapes(condition_shapes: torch.Tensor, target_shapes: torch.Tensor) ->
 
 
 def joint_image_mask(tags: torch.Tensor, text_mask: torch.Tensor, shapes: list, target_tokens: int) -> torch.Tensor:
-    """合并 (B, L) 的条件图 slot 标记与目标 slot，拒绝丢失或错位的条件。"""
+    """Combine (B, L) reference slot masks with target slots and check their alignment."""
     if tags.shape != text_mask.shape or tags.ndim != 2 or tags.shape[0] != len(shapes):
         raise ValueError("prompt_token_tags must align with the prompt embedding mask.")
     if bool((tags.bool() & ~text_mask.bool()).any()):
@@ -63,7 +63,7 @@ def joint_image_mask(tags: torch.Tensor, text_mask: torch.Tensor, shapes: list, 
 
 
 def condition_target_latents(target: torch.Tensor, conditions: torch.Tensor, shapes: list) -> torch.Tensor:
-    """组装 (B, condition_tokens + target_tokens, C)，不改变条件值。"""
+    """Pack condition and target rows into a (B, condition_tokens + target_tokens, C) tensor."""
     if target.ndim != 3 or conditions.ndim != 3:
         raise ValueError("Target and condition latents must have shape (B, tokens, channels).")
     if target.shape[0] != conditions.shape[0] or target.shape[2] != conditions.shape[2]:

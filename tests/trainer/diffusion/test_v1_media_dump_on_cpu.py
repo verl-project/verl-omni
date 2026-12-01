@@ -360,7 +360,6 @@ def test_v1_rollout_dump_preserves_reader_order_and_forwards_media_metadata(monk
     captured = {}
     trainer._dump_generations = lambda **kwargs: captured.update(kwargs)
 
-    # 真实 TQ reader 已排序；dump 必须保持读出的媒体、分数与文本同序。
     audio = torch.stack((torch.full((1, 4), 1.0), torch.full((1, 4), 2.0)))
     data = _FakeData(
         batch={

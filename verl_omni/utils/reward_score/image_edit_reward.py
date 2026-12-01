@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""以原始参考图、编辑指令和生成图评估编辑成功率与内容保持程度。"""
+"""Score edit success and content preservation against the instruction and reference images."""
 
 import asyncio
 import json
@@ -41,7 +41,7 @@ JUDGE_PROMPT = (
 
 
 def parse_edit_scores(response: str) -> dict[str, float]:
-    """拒绝无效评分；不截断越界值，也不把服务错误当作零奖励。"""
+    """Parse the two judge scores as finite numbers in [0, 1]."""
     if not isinstance(response, str):
         raise ValueError("The image-edit judge must return JSON text.")
     scores = json.loads(response)
@@ -59,7 +59,7 @@ def parse_edit_scores(response: str) -> dict[str, float]:
 
 
 def _reference_uri(reference: dict) -> str:
-    """将与 actor 共用的原图 bytes 转换为白底评分预览。"""
+    """Composite the actor's original reference image over white for the judge."""
     if not isinstance(reference, dict) or not isinstance(reference.get("bytes"), bytes):
         raise ArtifactContractError("Each reference image requires original encoded bytes.")
     payload = reference["bytes"]
@@ -84,13 +84,13 @@ async def compute_score_image_edit(
     model_name: str | None = None,
     sampling_params: dict | None = None,
 ) -> dict:
-    """通过 VisualRewardManager 的现有 extra_info 通道接收 1–4 张参考图。"""
+    """Score a generated image using one to four ordered reference images from extra_info."""
     if not model_name or not reward_router_address:
         raise ValueError("Image-edit scoring requires an explicit reward model and router address.")
     if not isinstance(ground_truth, str) or not ground_truth.strip():
         raise ArtifactContractError("Image-edit ground_truth must contain the editing instruction.")
     references = extra_info.get("reference_images")
-    # Arrow 的 list 列在 RLHFDataset 中可能还原为 NumPy object array。
+    # Arrow list columns can reach the scorer as NumPy object arrays.
     if not isinstance(references, list | tuple | np.ndarray) or not 1 <= len(references) <= 4:
         raise ArtifactContractError("Image-edit scoring requires 1–4 ordered reference images; use OCR for T2I.")
     frames = visual_reward_frames(solution_image, extra_info)

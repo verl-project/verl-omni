@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""在 agent 中执行一次上游 2.1 提示词格式化和分词。"""
+"""Format and tokenize Qwen-Image 2.1 prompts in the agent."""
 
 from diffusers.image_processor import VaeImageProcessor
 from PIL import Image
@@ -19,7 +19,7 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import calcu
 
 
 def prepare_reference_media(media):
-    """先缩放一次参考图，使 agent 的 image slots 与 rollout 的 VAE 条件使用相同尺寸。"""
+    """Resize references once so prompt image slots and VAE conditions use the same dimensions."""
     if media.get("videos") or media.get("audios"):
         raise ValueError("Qwen-Image 2.1 accepts text and up to four reference images.")
     images = media.get("images") or []
@@ -38,7 +38,7 @@ def prepare_reference_media(media):
 
 
 def tokenize_prompt(messages, media, processor):
-    """对已经缩放的参考图执行一次原生模板分词，保持 image slots 与媒体顺序。"""
+    """Tokenize the model template with resized references in their original order."""
     if processor is None:
         raise ValueError("Qwen-Image 2.1 requires the checkpoint's processor subfolder.")
     if len(messages) != 1 or messages[0]["role"] != "user":

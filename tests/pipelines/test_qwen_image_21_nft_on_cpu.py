@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""2.1 的条件布局、目标裁剪与 CFG 合约。"""
+"""Test Qwen-Image 2.1 conditioning layouts, target slicing, and classifier-free guidance."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -30,7 +30,6 @@ from verl_omni.pipelines.qwen_image_21_diffusion_nft.prompt import prepare_refer
 
 
 def batch(nrefs, condition_shape=(2, 2), target_shape=(2, 2)):
-    """使用不同形状的固定条件和目标值，暴露错误拼接或加噪。"""
     condition_tokens = condition_shape[0] * condition_shape[1]
     target_tokens = target_shape[0] * target_shape[1]
     conditions = torch.zeros(1, 4, 3, dtype=torch.long)
@@ -56,7 +55,6 @@ def batch(nrefs, condition_shape=(2, 2), target_shape=(2, 2)):
 
 
 def test_public_package_registers_both_adapters():
-    """通过公共包和 registry 查找，防止漏掉 __init__ 导入。"""
     assert DiffusionModelBase.get_class_by_name("QwenImage21Pipeline", "diffusion_nft") is QwenImage21DiffusionNFT
     assert VllmOmniPipelineBase.get_class("QwenImage21Pipeline", "diffusion_nft") is QwenImage21DiffusionNFTPipeline
 
@@ -87,7 +85,7 @@ def test_target_only_noising_and_tail_prediction(nrefs, condition_shape, target_
 
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
 def test_cfg_preserves_conditions_and_has_no_norm_rescale(nrefs):
-    """正负分支只改变文本条件，均先裁剪目标再应用标准 CFG。"""
+    """Apply guidance to the target tokens after slicing both predictions."""
     data, embeds, mask = batch(nrefs)
     cfg = SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=2.0))
     module = Mock(config=SimpleNamespace(in_channels=64))
@@ -284,7 +282,7 @@ def test_rollout_uses_token_ids_without_tokenizing_again(batch_size, copies):
 
 @pytest.mark.parametrize("reference_counts", [(1, 1), (0, 2), (2, 0)])
 def test_rollout_rejects_cross_request_image_slot_mismatch(reference_counts):
-    """整批 slot 总数正确也不能把第二条请求的图像特征填进第一条。"""
+    """Check image slots per request even when the batch totals match."""
     from PIL import Image
 
     pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
@@ -326,7 +324,7 @@ def test_condition_rows_survive_padding_and_nested_transport(rows):
 
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
 def test_rollout_splits_training_metadata_with_its_request(nrefs):
-    """两个请求各生成两个样本时，latent、embedding 和条件不能串到另一请求。"""
+    """Keep each request's latents, embeddings, and conditions together across samples."""
     from vllm_omni.diffusion.data import DiffusionOutput
 
     from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import (
