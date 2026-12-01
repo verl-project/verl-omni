@@ -95,8 +95,6 @@ dev = [
 ocr = [
     "Levenshtein",
 ]
-
-[dependency-groups]
 veomni = ["veomni==0.1.12"]
 
 # -------------------------------
