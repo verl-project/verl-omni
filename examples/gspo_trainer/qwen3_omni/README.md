@@ -20,6 +20,7 @@ defaults and accept CLI overrides.
 | NExT-QA full-parameter | FSDP2 / NPU | [NExT-QA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh) |
 | AudioMCQ full-parameter, separate-async | Megatron / GPU | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
 | AVQA image+audio full-parameter, separate-async | Megatron / GPU | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
+| AVQA image+audio, H200 4+4 preset | Megatron or FSDP2 / GPU | [Shared AVQA recipe](run_qwen3_omni_avqa.sh) |
 | Original AVQA video+audio full-parameter, separate-async | Megatron / GPU | [AVQA video](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
 | Geo3K full-parameter, separate-async | Megatron / GPU | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
 
@@ -186,6 +187,27 @@ disabled. The old development `fully_async_policy` run does not validate these
 V1 lifecycle paths or Decoupled PPO (`bypass_mode=false`). A successful toy smoke
 establishes structural coverage, not full-model learning or TP4 numerical
 parity; evaluate the need for a new full-model run after reviewing the changes.
+
+## Shared AVQA recipe on eight H200 GPUs
+
+Both backends use four actor GPUs, four standalone rollout GPUs, and the same
+AVQA GSPO data and sampling settings. Each preset configures its own sharding,
+recomputation, and offload. Both freeze the audio and vision encoders and
+compute old-policy log-probabilities explicitly.
+
+Set `MODEL_PATH`, `TRAIN_FILE`, and `VAL_FILE` to the model checkpoint, the
+decontaminated image-and-audio training parquet, and the fixed validation parquet
+from the AVQA setup below. Set `OUTPUT_DIR` to keep resolved settings, logs,
+and evaluation outputs together.
+
+```bash
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_avqa.sh megatron
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_avqa.sh fsdp2
+```
+
+`AVQA_CONFIG_ONLY=1` resolves the configuration without starting training.
+`TOTAL_TRAINING_STEPS` and `TEST_FREQ` control the training and evaluation
+budgets. Review the Megatron-specific dependency notes before using that preset.
 
 ## AVQA image+audio full-parameter Megatron separate-async
 
