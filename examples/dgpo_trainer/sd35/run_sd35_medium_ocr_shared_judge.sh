@@ -18,7 +18,7 @@ ocr_test_path=$WORKSPACE/data/ocr/sd3/test.parquet
 
 model_name=${MODEL_PATH:-stabilityai/stable-diffusion-3.5-medium}
 reward_model_name=${REWARD_MODEL_PATH:-Qwen/Qwen2.5-VL-3B-Instruct}
-reward_function_path=verl_omni/utils/reward_score/genrm_ocr.py
+reward_function_path=pkg://verl_omni.utils.reward_score.genrm_ocr
 custom_chat_template='{% for message in messages %}{% if message['\''role'\''] == '\''user'\'' %}{{ message['\''content'\''] }}{% endif %}{% endfor %}'
 custom_user_prompt=${CUSTOM_USER_PROMPT:-"Read the text in this image and output it exactly, with nothing else."}
 
@@ -132,6 +132,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +reward.models.judge.n_gpus_per_node=$NUM_GPUS_REWARD \
     +reward.models.judge.nnodes=1 \
     +reward.models.judge.rollout.name=vllm \
+    +reward.models.judge.rollout.response_length=256 \
     +reward.models.judge.rollout.gpu_memory_utilization=0.85 \
     +reward.models.judge.rollout.tensor_model_parallel_size=1 \
     +reward.models.judge.rollout.enforce_eager=False \

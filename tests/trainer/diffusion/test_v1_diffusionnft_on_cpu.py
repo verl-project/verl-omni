@@ -57,13 +57,26 @@ def test_nft_initializes_old_adapter_before_first_weight_sync(monkeypatch):
     events = []
     trainer.actor_rollout_wg = MagicMock()
     trainer.actor_rollout_wg.copy_adapter.side_effect = lambda **kwargs: events.append("copy")
-    trainer.checkpoint_manager = SimpleNamespace(update_weights=lambda step: events.append("sync"))
-    monkeypatch.setattr(trainer, "_setup", lambda: None)
+    trainer.checkpoint_manager = SimpleNamespace(
+        sleep_replicas=lambda: None, update_weights=lambda step: events.append("sync")
+    )
+    trainer.resource_pool_manager = SimpleNamespace(create_resource_pool=lambda: None, resource_pool_dict={})
+    for method in (
+        "_init_tokenizer",
+        "_init_dataloader",
+        "_init_dump_executor",
+        "_init_resource_pool_mgr",
+        "_normalize_dynamic_bsz_config",
+        "_init_colocated_workers",
+        "_init_online_rollout_stack",
+    ):
+        monkeypatch.setattr(trainer, method, MagicMock())
+    monkeypatch.setattr(trainer, "_load_checkpoint", lambda: events.append("load"))
 
     trainer.init()
 
     trainer.actor_rollout_wg.copy_adapter.assert_called_once_with(source="default", target="old")
-    assert events == ["copy", "sync"]
+    assert events == ["copy", "load", "sync"]
 
 
 @pytest.mark.parametrize("step,refresh", [(1, None), (2, "copy"), (76, "ema")])
@@ -146,8 +159,8 @@ def test_nft_tq_rows_and_old_policy_schedule(monkeypatch, step, refresh):
     assert (sent.batch["reward_prob"][[1, 2]] < 0.5).all()
     assert "old_log_probs" not in sent.batch
     assert "ref_noise_pred" not in sent.batch
-    assert write.call_args.kwargs["keys"] == sorted_keys
-    torch.testing.assert_close(write.call_args.kwargs["fields"]["sample_level_scores"], sorted_rewards)
+    write.assert_not_called()
+    assert trainer._step_sidecar.get_sample_level_scores(meta) == pytest.approx(rewards.squeeze(-1).tolist())
     assert metrics["old_policy/update_applied"] == float(refresh is not None)
     assert events == ["actor", *([refresh] if refresh else []), "sync"]
     if refresh == "copy":

@@ -60,6 +60,9 @@ if [ "$DEVICE" = "npu" ]; then
     source $ASCEND_HOME_PATH/set_env.sh
     source $ASCEND_HOME_PATH/../nnal/atb/set_env.sh
 
+    # Ascend cannot unpickle the default DataProto payloads across Ray actors.
+    export VERL_DATAPROTO_SERIALIZATION_METHOD=numpy
+
     NUM_GPUS=${NUM_GPUS:-16}
     ROLLOUT_TP=${ROLLOUT_TP:-4}
     REWARD_DEVICE="npu"
@@ -68,6 +71,7 @@ if [ "$DEVICE" = "npu" ]; then
     FSDP_STRATEGY="fsdp"
     ATTN_BACKEND="native"
     ROLLOUT_ATTN_BACKEND="TORCH_SDPA"
+    RESUME_MODE=disable
 else
     DETECTED_GPUS=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l)
     NUM_GPUS=${NUM_GPUS:-${DETECTED_GPUS:-8}}
@@ -78,10 +82,26 @@ else
     FSDP_STRATEGY="fsdp2"
     ATTN_BACKEND="_flash_3_varlen_hub"
     ROLLOUT_ATTN_BACKEND="FLASH_ATTN_3_HUB"
+    RESUME_MODE=auto
 fi
 
 CLAP_MODEL_PATH=${CLAP_MODEL_PATH:-laion/larger_clap_general}
 IMAGEBIND_MODEL_PATH=${IMAGEBIND_MODEL_PATH:-$repo_root/.checkpoints/imagebind_huge.pth}
+
+reward_scorer_args=(
+    "+reward.scorers.clap.path=$repo_root/verl_omni/utils/reward_score/clap.py"
+    '+reward.scorers.clap.name=compute_score'
+    '+reward.scorers.clap.weight=1.0'
+    "+reward.scorers.clap.kwargs.device=${REWARD_DEVICE}:0"
+    "+reward.scorers.clap.kwargs.model_name_or_path=$CLAP_MODEL_PATH"
+    '+reward.scorers.imagebind.path=pkg://verl_omni.utils.reward_score.imagebind'
+    '+reward.scorers.imagebind.name=compute_score_native'
+    '+reward.scorers.imagebind.weight=1.0'
+    '+reward.scorers.imagebind.model=imagebind'
+    '+reward.scorers.imagebind.kwargs.mode=audio_video'
+)
+source "$repo_root/examples/flowgrpo_trainer/reward_overrides.sh" || exit 1
+apply_legacy_reward_overrides "$@"
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.device=$DEVICE \
@@ -154,21 +174,14 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16 \
     reward.num_workers=1 \
     reward.reward_model.enable=False \
-    reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
-    reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-    "+reward.reward_functions.clap.path=$repo_root/verl_omni/utils/reward_score/clap.py" \
-    '+reward.reward_functions.clap.name=compute_score' \
-    '+reward.reward_functions.clap.weight=1.0' \
-    "+reward.reward_functions.clap.device=${REWARD_DEVICE}:0" \
-    "+reward.reward_functions.clap.model_name_or_path=$CLAP_MODEL_PATH" \
-    "+reward.reward_functions.imagebind.path=$repo_root/verl_omni/utils/reward_score/imagebind.py" \
-    '+reward.reward_functions.imagebind.name=compute_score' \
-    '+reward.reward_functions.imagebind.weight=1.0' \
-    "+reward.reward_functions.imagebind.device=${REWARD_DEVICE}:1" \
-    "+reward.reward_functions.imagebind.model_name_or_path=$IMAGEBIND_MODEL_PATH" \
-    '+reward.reward_functions.imagebind.mode=audio_video' \
+    "${reward_scorer_args[@]}" \
+    '+reward.models.imagebind.backend=native' \
+    "+reward.models.imagebind.model_path=$IMAGEBIND_MODEL_PATH" \
+    '+reward.models.imagebind.offload=false' \
+    '+reward.models.imagebind.placement.devices=[1]' \
+    '+reward.models.imagebind.executor.model=verl_omni.utils.reward_score.imagebind:ImageBindModel' \
     reward.aggregation=weighted_sum \
     trainer.logger='["console","wandb"]' \
     trainer.project_name=flow_grpo \
@@ -179,6 +192,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=$NUM_GPUS \
     trainer.nnodes=1 \
+    trainer.resume_mode=$RESUME_MODE \
     trainer.save_freq=20 \
     trainer.test_freq=20 \
     trainer.total_epochs=15 \
