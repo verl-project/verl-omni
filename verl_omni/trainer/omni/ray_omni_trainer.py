@@ -25,7 +25,9 @@ from typing import Optional
 import numpy as np
 import ray
 import torch
+import transfer_queue as tq
 from omegaconf import OmegaConf, open_dict
+from tensordict import TensorDict
 from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -64,6 +66,46 @@ from verl_omni.workers.config import OmniModelConfig
 
 sys_logger = logging.getLogger(__name__)
 
+
+def _duplex_teacher_columns(log_probs, input_ids):
+    """Pass the teacher forward's nested outputs through as the loss's teacher columns.
+
+    Both columns cover the full prompt+response sequence and stay nested — the
+    TransferQueue's storage layout (``kv_batch_get`` returns nested tensors and
+    the reference-policy path puts nested back, e.g. ``response_from_nested``),
+    and the distillation loss slices the response part itself via
+    ``no_padding_2_padding`` (``.values()`` + offsets), which requires nested.
+
+    Fails closed : on non-nested inputs, on any disagreement
+    between the two columns' sequence boundaries, or on a non-finite teacher
+    score. A broken replay alignment must never be trained on: the teacher's
+    plain log-probabilities at non-action positions are finite by construction,
+    so any NaN/Inf means the scored replay is not the one the student acted on.
+    """
+    if not log_probs.is_nested or not input_ids.is_nested:
+        raise RuntimeError(
+            "duplex teacher columns must stay nested (the TransferQueue's storage layout): "
+            f"log_probs nested={log_probs.is_nested}, input_ids nested={input_ids.is_nested}"
+        )
+    if not torch.equal(log_probs.offsets(), input_ids.offsets()):
+        raise RuntimeError(
+            f"duplex teacher columns disagree: logprob offsets {log_probs.offsets().tolist()} vs ids offsets "
+            f"{input_ids.offsets().tolist()}"
+        )
+    values = log_probs.values()
+    if values.numel() and not torch.isfinite(values).all():
+        raise RuntimeError(
+            "duplex teacher produced non-finite log-probabilities; the replay alignment is broken and the "
+            "batch must not be trained on"
+        )
+    return TensorDict(
+        {
+            "teacher_logprobs": log_probs,
+            "teacher_ids": input_ids.to(torch.int64),
+        },
+        batch_size=log_probs.shape[0],
+    )
+
 __all__ = ["OmniPPOTrainerSync", "OmniDirectPreferenceRayTrainer"]
 
 
@@ -84,6 +126,141 @@ class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):
         for role in (Role.ActorRolloutRef, Role.ActorRollout):
             if role in self.role_worker_mapping:
                 self.role_worker_mapping[role] = ray.remote(ActorRolloutRefWorker)
+
+        # Duplex OPD: the teacher is a training-side worker
+        # on the distillation pool, so the pool needs our worker class. verl's
+        # base already mapped Role.TeacherModel -> "teacher_pool" because the
+        # distillation group is enabled; only the worker class is missing.
+        if self._duplex_opd_enabled():
+            self.role_worker_mapping[Role.TeacherModel] = ray.remote(ActorRolloutRefWorker)
+
+    def _duplex_opd_enabled(self) -> bool:
+        """True when the run is a duplex rollout with on-policy distillation.
+
+        Duplex batches carry ``duplex_replay`` payloads whose actions are scored
+        under the engine's two-stage measure; an engine-side teacher loop
+        cannot reproduce that measure, so distillation on a duplex run always
+        routes to the trainer-side teacher .
+        """
+        if not is_distillation_enabled(self.config.get("distillation")):
+            return False
+        agent_cfg = self.config.actor_rollout_ref.rollout.get("agent", None)
+        if not agent_cfg:
+            return False
+        return any(
+            agent_cfg.get(key, None) == "omni_duplex_agent" for key in ("default_agent_loop", "agent_loop")
+        )
+
+    def _setup(self):
+        duplex_opd = self._duplex_opd_enabled()
+        if duplex_opd:
+            # Suppress verl's engine teacher manager: it would spin vLLM servers
+            # that cannot score duplex actions. The training-side teachers are
+            # built on the same distillation pool after the base setup.
+            self.use_teacher_policy = False
+        super()._setup()
+        if duplex_opd:
+            # super()'s engine-teacher else-branch nulled the distillation
+            # config; the loss dispatch and the teacher worker still need it.
+            self.distillation_config = omega_conf_to_dataclass(self.config.distillation)
+            self._init_duplex_teacher_workers()
+
+    def _init_duplex_teacher_workers(self):
+        """Spawn the frozen duplex teachers as training-side worker groups."""
+        from verl.workers.config import DistillationConfig
+
+        distillation_config: DistillationConfig = self.distillation_config
+        if len(distillation_config.teacher_models) != 1:
+            raise ValueError(
+                "Duplex OPD currently supports exactly one teacher; got "
+                f"{sorted(distillation_config.teacher_models)}."
+            )
+        teacher_pool = self.resource_pool_manager.get_resource_pool(Role.TeacherModel)
+        key = next(iter(distillation_config.teacher_models))
+        self.duplex_teacher_key = key
+        teacher_cls = RayClassWithInitArgs(
+            cls=self.role_worker_mapping[Role.TeacherModel],
+            config=self.config.actor_rollout_ref,
+            distillation_config=self.config.get("distillation"),
+            role=str(Role.TeacherModel),
+            teacher_key=key,
+        )
+        worker_dict_cls = create_colocated_worker_cls(class_dict={str(Role.TeacherModel): teacher_cls})
+        wg_dict = RayWorkerGroup(
+            resource_pool=teacher_pool,
+            ray_cls_with_init=worker_dict_cls,
+            device_name=self.config.trainer.device,
+        )
+        spawn_wg = wg_dict.spawn(prefix_set=[str(Role.TeacherModel)])
+        self.duplex_teacher_wg = spawn_wg[str(Role.TeacherModel)]
+        self.duplex_teacher_wg.init_model()
+        sys_logger.info("duplex OPD training-side teacher worker group initialized")
+
+    def get_teacher_client(self):
+        """No engine teacher for duplex OPD: the trainer scores the replay.
+
+        The base agent-loop worker asserts the teacher-client keys match the
+        configured teachers when distillation is enabled; a client mapping of
+        ``{key: None}`` satisfies that check, and the duplex agent-loop worker
+        replaces the manager before any client is used (its
+        ``_compute_teacher_logprobs`` never reaches an engine).
+
+        The keys come from the *parsed* distillation config — the dataclass
+        re-keys ``teacher_models`` by each teacher's ``key`` field (a single
+        teacher with ``key=null`` resolves to ``"default"``), so the raw
+        OmegaConf entry names would not match what the worker-side manager
+        constructs from.
+        """
+        if self._duplex_opd_enabled():
+            distillation = omega_conf_to_dataclass(self.config.distillation)
+            return {key: None for key in distillation.teacher_models}
+        return super().get_teacher_client()
+
+    def _compute_duplex_teacher_logprobs(self, batch, metrics):
+        """Score the batch's duplex replay under the frozen teacher .
+
+        The teacher worker runs the same replay forward the actor consumes; its
+        two-stage log-probabilities land in the TransferQueue as ``log_probs``
+        and are republished here as the ``teacher_logprobs`` / ``teacher_ids``
+        columns verl's distillation loss reads. Both columns cover the full
+        prompt+response sequence, matching the engine-side teacher path's
+        convention (the loss slices the response part itself).
+        """
+        batch.extra_info.update(
+            {
+                "calculate_entropy": False,
+                "compute_loss": False,
+                "temperature": self.config.actor_rollout_ref.rollout.temperature,
+                "teacher_key": self.duplex_teacher_key,
+            }
+        )
+        self.duplex_teacher_wg.compute_teacher_logprobs(batch)
+        sys_logger.info("duplex teacher scored %s samples (two-stage joint on the replay)", len(batch))
+
+        data = tq.kv_batch_get(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=["log_probs", "input_ids"],
+        )
+        data = _duplex_teacher_columns(
+            log_probs=data.pop("log_probs"),
+            input_ids=data.pop("input_ids"),
+        )
+        tq.kv_batch_put(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            fields=data,
+        )
+        # The batch meta's field list was fixed when the batch entered the
+        # trainer, and every dispatch filters the worker-side fetch through
+        # it — new columns must be registered there too or the update's
+        # micro-batches never see them.
+        fields = getattr(batch, "fields", None)
+        if isinstance(fields, list):
+            for name in ("teacher_logprobs", "teacher_ids"):
+                if name not in fields:
+                    fields.append(name)
+        return batch
 
     def _ensure_teacher_unembeds(self):
         if getattr(self, "_teacher_unembeds", None) is not None:
@@ -108,6 +285,10 @@ class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):
         flag False but still need the full ``student_logits`` tensor in the
         processor, so expand the trigger to ``use_topk or use_hidden_states``.
         """
+        if getattr(self, "duplex_teacher_wg", None) is not None:
+            # Duplex OPD : the teacher scores the same replay the
+            # actor is about to consume, before the loss reads the columns.
+            batch = self._compute_duplex_teacher_logprobs(batch, metrics)
         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
             self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
         )

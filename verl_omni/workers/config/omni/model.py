@@ -99,6 +99,10 @@ class OmniModelConfig(BaseConfig):
     enable_gradient_checkpointing: bool = True
     enable_activation_offload: bool = False
     use_remove_padding: bool = True
+    # Fully frozen model (training-side distillation teacher): every parameter
+    # gets requires_grad=False at configure time, so FSDP2's unsharded-subtree
+    # contract (frozen towers) holds without LoRA's peft freezing.
+    frozen_model: bool = False
 
     # fsdp / megatron lora related
     lora_rank: int = 0
