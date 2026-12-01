@@ -40,6 +40,10 @@ Configure from a recipe through the scorer keyword contract:
     reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.squim
     reward.custom_reward_function.name=compute_score
     +reward.custom_reward_function.reward_kwargs.device=cpu
+
+For executor-managed batching, lifecycle, and device placement, the
+:class:`~verl_omni.utils.reward_score.scorers.squim.SQUIMScorer` wraps this
+module's math; the free function stays for single-shot scoring.
 """
 
 from __future__ import annotations
@@ -120,6 +124,60 @@ def _extract_waveform(solution_audio) -> tuple[torch.Tensor, int]:
     return tensor, int(sample_rate)
 
 
+def _validate_weights(weights: dict[str, float] | None) -> dict[str, float]:
+    """Validate the per-metric weights; ``None`` means uniform."""
+    if weights is None:
+        weights = {name: 1.0 for name in _METRIC_RANGES}
+    if set(weights) != set(_METRIC_RANGES):
+        raise ValueError(f"SQUIM weights keys must be exactly {sorted(_METRIC_RANGES)}, got {sorted(weights)}.")
+    for name, weight in weights.items():
+        if isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(float(weight)):
+            raise ValueError(f"SQUIM weight for {name!r} must be a finite number, got {weight!r}.")
+        if float(weight) < 0.0:
+            raise ValueError(f"SQUIM weight for {name!r} must be non-negative, got {weight!r}.")
+    total = sum(float(weight) for weight in weights.values())
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"SQUIM weights must sum to a finite positive value, got {total}.")
+    return weights
+
+
+def _score_prepared(waveform: torch.Tensor, weights: dict[str, float], model, device) -> dict[str, float]:
+    """Score one prepared 16 kHz mono waveform under a loaded SQUIM model.
+
+    Shared by the free :func:`compute_score` and the stateful
+    ``SQUIMScorer``: the silence floor, the forward, and the
+    normalization/weighting live here so both callers score identically.
+    The caller owns model access serialization.
+    """
+    # The model's RMS normalization divides by the waveform energy, so pure
+    # silence is undefined; score it as the range floors instead of crashing.
+    if not waveform.any():
+        return {
+            "score": 0.0,
+            "squim_stoi": _STOI_RANGE[0],
+            "squim_pesq": _PESQ_RANGE[0],
+            "squim_sisdr": _SISDR_RANGE_DB[0],
+        }
+
+    with torch.inference_mode():
+        stoi, pesq, sisdr = model(waveform.unsqueeze(0).to(device))
+    values = {
+        "stoi": float(stoi.reshape(-1)[0]),
+        "pesq": float(pesq.reshape(-1)[0]),
+        "sisdr": float(sisdr.reshape(-1)[0]),
+    }
+    if not all(math.isfinite(value) for value in values.values()):
+        raise ValueError(f"SQUIM produced non-finite predictions: {values}.")
+    total = sum(float(weight) for weight in weights.values())
+    score = sum(_normalize_metric(name, value) * float(weights[name]) for name, value in values.items()) / total
+    return {
+        "score": score,
+        "squim_stoi": values["stoi"],
+        "squim_pesq": values["pesq"],
+        "squim_sisdr": values["sisdr"],
+    }
+
+
 def compute_score(
     solution_audio: tuple | list,
     ground_truth: str | None = None,
@@ -149,18 +207,7 @@ def compute_score(
         ``squim_stoi`` / ``squim_pesq`` / ``squim_sisdr``.
     """
     del ground_truth, extra_info, data_source, kwargs
-    if weights is None:
-        weights = {name: 1.0 for name in _METRIC_RANGES}
-    if set(weights) != set(_METRIC_RANGES):
-        raise ValueError(f"SQUIM weights keys must be exactly {sorted(_METRIC_RANGES)}, got {sorted(weights)}.")
-    for name, weight in weights.items():
-        if isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(float(weight)):
-            raise ValueError(f"SQUIM weight for {name!r} must be a finite number, got {weight!r}.")
-        if float(weight) < 0.0:
-            raise ValueError(f"SQUIM weight for {name!r} must be non-negative, got {weight!r}.")
-    total = sum(float(weight) for weight in weights.values())
-    if not math.isfinite(total) or total <= 0.0:
-        raise ValueError(f"SQUIM weights must sum to a finite positive value, got {total}.")
+    weights = _validate_weights(weights)
 
     waveform, sample_rate = _extract_waveform(solution_audio)
     if sample_rate != _TARGET_SAMPLE_RATE:
@@ -169,30 +216,7 @@ def compute_score(
     # resampling can also produce) fail deep inside the bundle.
     if waveform.numel() < _MODEL_MIN_SAMPLES:
         raise ValueError(f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz).")
-    # The model's RMS normalization divides by the waveform energy, so pure
-    # silence is undefined; score it as the range floors instead of crashing.
-    if not waveform.any():
-        return {
-            "score": 0.0,
-            "squim_stoi": _STOI_RANGE[0],
-            "squim_pesq": _PESQ_RANGE[0],
-            "squim_sisdr": _SISDR_RANGE_DB[0],
-        }
 
     model, _ = _cached_model(device)
-    with torch.inference_mode(), _MODEL_CACHE_LOCK:
-        stoi, pesq, sisdr = model(waveform.unsqueeze(0).to(device))
-    values = {
-        "stoi": float(stoi.reshape(-1)[0]),
-        "pesq": float(pesq.reshape(-1)[0]),
-        "sisdr": float(sisdr.reshape(-1)[0]),
-    }
-    if not all(math.isfinite(value) for value in values.values()):
-        raise ValueError(f"SQUIM produced non-finite predictions: {values}.")
-    score = sum(_normalize_metric(name, value) * float(weights[name]) for name, value in values.items()) / total
-    return {
-        "score": score,
-        "squim_stoi": values["stoi"],
-        "squim_pesq": values["pesq"],
-        "squim_sisdr": values["sisdr"],
-    }
+    with _MODEL_CACHE_LOCK:
+        return _score_prepared(waveform, weights, model, device)
