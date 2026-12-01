@@ -16,6 +16,7 @@
 # them here so the @register decorator fires when the agent_loop package is
 # imported. Do not re-export the classes from the pipeline package __init__
 # (import cycle).
+from verl_omni.pipelines.ltx2_dual_grpo.agent_loop import LTX2CompositeSingleTurnAgentLoop
 from verl_omni.pipelines.ltx2_flow_grpo.agent_loop import LTX2DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.minimax_h3_diffusion_nft.agent_loop import MiniMaxH3DiffusionSingleTurnAgentLoop
 
@@ -37,6 +38,7 @@ __all__ = [
     "CompositeSingleTurnAgentLoop",
     "DiffusionSingleTurnAgentLoop",
     "OmniSingleTurnAgentLoop",
+    "LTX2CompositeSingleTurnAgentLoop",
     "LTX2DiffusionSingleTurnAgentLoop",
     "MiniMaxH3DiffusionSingleTurnAgentLoop",
 ]

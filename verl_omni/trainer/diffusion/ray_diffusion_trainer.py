@@ -2114,13 +2114,18 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     def _extract_ar_reward_tensor(self, batch_reward: Any, ar_batch: DataProto, avg_size: int) -> Any:
         if "rm_scores" not in ar_batch.batch.keys():
-            assert "reward/ar" in batch_reward.non_tensor_batch.keys(), (
-                "`ar` must be used as reward function name for "
-                "ar reward computation when using MultiVisualRewardManager"
+            # A dedicated ``ar`` term (weight 0) is averaged and removed from the diffusion
+            # metrics. Without it, the AR advantage is the mean of the combined reward and
+            # the per-sample diffusion metrics stay in place.
+            detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
+            reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
+            assert reward_key in batch_reward.non_tensor_batch.keys(), (
+                "AR reward needs reward/ar, or reward/combined when no separate AR term is configured"
             )
 
-            # extract raw scores for prompt-image pairs
-            reward_scores = batch_reward.non_tensor_batch.pop("reward/ar")
+            reward_scores = batch_reward.non_tensor_batch[reward_key]
+            if detach_from_diffusion:
+                batch_reward.non_tensor_batch.pop(reward_key)
 
             # compute average score for each raw-refined prompt pairs
             num_rewards = ar_batch.batch["responses"].shape[0]
@@ -2128,16 +2133,20 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
             )
             reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-            reward_tensor = torch.from_numpy(reward_mean).float()
-            ar_batch.batch["rm_scores"] = reward_tensor
-            ar_batch.non_tensor_batch["reward/ar"] = reward_mean
+            ar_batch.batch["rm_scores"] = torch.from_numpy(reward_mean).float()
+            ar_batch.non_tensor_batch[reward_key] = reward_mean
 
-            batch_reward.meta_info["reward_extra_keys"].remove("reward/ar")
+            if detach_from_diffusion:
+                batch_reward.meta_info["reward_extra_keys"].remove(reward_key)
             all_reward_keys = list(batch_reward.meta_info["reward_extra_keys"])
-            reward_extra_keys = ["reward/ar"]
+            reward_extra_keys = [reward_key]
+            sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
             for key in all_reward_keys:
-                if key.startswith("reward/ar/"):
-                    sub_scores = batch_reward.non_tensor_batch.pop(key)
+                if key.startswith(sub_prefix):
+                    sub_scores = batch_reward.non_tensor_batch[key]
+                    if detach_from_diffusion:
+                        batch_reward.non_tensor_batch.pop(key)
+                        batch_reward.meta_info["reward_extra_keys"].remove(key)
                     is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
                     if is_number:
                         if sub_scores.ndim == 1:
@@ -2146,9 +2155,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     else:
                         sub_reward = sub_scores[::avg_size]
                     ar_batch.non_tensor_batch[key] = sub_reward
-
                     reward_extra_keys.append(key)
-                    batch_reward.meta_info["reward_extra_keys"].remove(key)
             ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
     @SkipManager.annotate(role="actor_update")

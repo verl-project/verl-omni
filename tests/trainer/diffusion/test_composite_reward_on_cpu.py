@@ -104,3 +104,30 @@ class TestExtractARRewardsFromColocateBatch:
 
         with pytest.raises(AssertionError, match="reward_scores shape"):
             self.dummy_trainer._extract_ar_reward_tensor(batch_reward, ar_batch, avg_size=4)
+
+    def test_combined_reward_is_averaged_and_kept_on_diffusion_samples(self):
+        num_ar = 2
+        rollout_n = 2
+        combined = np.array([1.0, 3.0, 2.0, 4.0], dtype=np.float32)
+        clap = np.array([0.5, 1.5, 1.0, 3.0], dtype=np.float32)
+        batch_reward = DataProto.from_dict(
+            tensors={"rm_scores": torch.tensor(combined).unsqueeze(-1)},
+            non_tensors={
+                "reward/combined": combined.copy(),
+                "reward/clap": clap.copy(),
+            },
+        )
+        batch_reward.meta_info["reward_extra_keys"] = ["reward/combined", "reward/clap"]
+        ar_batch = DataProto.from_dict(
+            tensors={"responses": torch.zeros(num_ar, 4, dtype=torch.long)},
+        )
+
+        self.dummy_trainer._extract_ar_reward_tensor(batch_reward, ar_batch, avg_size=rollout_n)
+
+        assert ar_batch.batch["rm_scores"][0].item() == pytest.approx(2.0)
+        assert ar_batch.batch["rm_scores"][1].item() == pytest.approx(3.0)
+        assert ar_batch.non_tensor_batch["reward/clap"][0].item() == pytest.approx(1.0)
+        assert ar_batch.non_tensor_batch["reward/clap"][1].item() == pytest.approx(2.0)
+        np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/combined"], combined)
+        np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/clap"], clap)
+        assert "reward/combined" in batch_reward.meta_info["reward_extra_keys"]
