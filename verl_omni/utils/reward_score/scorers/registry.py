@@ -272,8 +272,14 @@ def _source_module(path: Path) -> ModuleType | None:
             elif loaded is not None:
                 break
             else:
-                spec = importlib.machinery.PathFinder.find_spec(name, search)
-                search = spec.submodule_search_locations if spec is not None else None
+                # A dotted namespace spec requires its parent to be loaded.
+                search_locations = None if search is None else list(search)
+                spec = importlib.machinery.PathFinder.find_spec(parts[length - 1], search_locations)
+                search = (
+                    list(spec.submodule_search_locations)
+                    if spec is not None and spec.submodule_search_locations is not None
+                    else None
+                )
             if length < len(parts) and search is None:
                 break
         else:

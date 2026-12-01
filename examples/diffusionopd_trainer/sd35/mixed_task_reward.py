@@ -31,7 +31,9 @@ from verl_omni.utils.reward_score.pickscore_reward import compute_score_pickscor
 _PICKSCORE_DEVICE = os.environ.get("PICKSCORE_DEVICE", get_device_name())
 
 
-async def compute_score_mixed(data_source, solution_image, ground_truth, extra_info, **kwargs):
+async def compute_score_mixed(
+    data_source, solution_image, ground_truth, extra_info, reward_model_tokenizer=None, **kwargs
+):
     """Route one sample to the scorer of its task, keyed on ``data_source``."""
     if "geneval" in data_source:
         return {"score": 0.0, "pickscore_raw": float("nan"), "genrm_response": ""}
@@ -40,5 +42,7 @@ async def compute_score_mixed(data_source, solution_image, ground_truth, extra_i
             data_source, solution_image, ground_truth, extra_info, device=_PICKSCORE_DEVICE
         )
         return {"score": result["score"], "pickscore_raw": result["pickscore_raw"], "genrm_response": ""}
-    result = await compute_score_ocr(data_source, solution_image, ground_truth, extra_info, **kwargs)
+    result = await compute_score_ocr(
+        data_source, solution_image, ground_truth, extra_info, reward_model_tokenizer=reward_model_tokenizer, **kwargs
+    )
     return {"score": result["score"], "pickscore_raw": float("nan"), "genrm_response": result.get("genrm_response", "")}
