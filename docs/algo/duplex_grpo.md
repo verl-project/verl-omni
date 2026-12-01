@@ -1,6 +1,6 @@
 # Streaming duplex GRPO (MiniCPM-o 4.5)
 
-Last updated: 11/30/2026.
+Last updated: 12/01/2026.
 
 Streaming **full-duplex GRPO** over real duplex sessions — the trainer side of
 [RFC #905](https://github.com/verl-project/verl-omni/issues/905), consuming
@@ -164,11 +164,12 @@ word-level timestamps). Mining (pure timestamp arithmetic, CPU):
   and whose window opens on the previous user utterance (3 s before that
   utterance ends) so the policy hears a completed turn before the clip. A
   first utterance has no predecessor and is not mined. The dataset feeds that
-  lead-in, drops the corpus gap, then injects the clip 0.6 s after the
-  policy's speak onset. The live end anchor is the end of the clip's last
-  speech chunk. On DailyTalk the lead-in requirement leaves 80 interruption
-  episodes in val, so evaluation scores the whole split. The *live* overlap
-  can still differ across the group (accepted).
+  lead-in, drops the corpus gap, then keeps feeding silence at the 1 s cadence
+  until the policy speaks, and injects the clip 0.6 s after that onset. The
+  engine emits the floor-take only after that unit's audio is appended. The
+  live end anchor is the end of the clip's last speech chunk. On DailyTalk the
+  lead-in requirement leaves 80 interruption episodes in val, so evaluation
+  scores the whole split. The *live* overlap can still differ across the group.
 
 Episodes are bounded (≤ 8 s mined windows; the session horizon caps the
 tail). At the model's 1 Hz decision cadence a 3–5 s segment holds ~3–5
@@ -267,9 +268,9 @@ The gate scripts
 build an engine with `enable_prefix_caching=false` and score through the
 same media normalization as training.
 
-The rollout strategy sets `duplex_session.max_sessions` to twice
-`rollout.agent.num_workers`, so a worker can open the next episode while
-the previous session is still closing. `VERL_OMNI_DUPLEX_MAX_SESSIONS`
+The rollout strategy sets `duplex_session.max_sessions` to four times
+`rollout.agent.num_workers`, so a burst of opens is not refused while earlier
+sessions are still closing. `VERL_OMNI_DUPLEX_MAX_SESSIONS`
 remains the cap the standalone deploy writer uses. The reward manager is
 verl's registered `naive` (`reward.reward_manager.source=register`).
 An interruption episode waits for the first speak for at most its feed

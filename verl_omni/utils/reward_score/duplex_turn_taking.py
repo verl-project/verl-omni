@@ -185,8 +185,10 @@ def _trip_wire_metrics(replay: Mapping[str, Any], layouts: Sequence[Mapping[str,
     """The per-episode trip-wire columns (telemetry's shared definitions).
 
     Args:
-        replay: The replay payload; a speaking unit's action token is read at
-            its ``action_position`` inside ``response_ids``.
+        replay: The replay payload. A speaking unit's content tokens are
+            ``action_token_ids`` after the decision token and before the unit
+            terminator. A unit that records only its decision token falls back
+            to ``response_ids[action_position]``.
         layouts: The unit layouts (must be non-empty).
 
     Returns:
@@ -198,6 +200,14 @@ def _trip_wire_metrics(replay: Mapping[str, Any], layouts: Sequence[Mapping[str,
     content_stream: list[int] = []
     for layout in layouts:
         if not layout.get("speaking"):
+            continue
+        tokens = [int(token) for token in (layout.get("action_token_ids") or ())]
+        if len(tokens) >= 3:
+            # Decision token, then content, then the unit terminator.
+            content_stream.extend(tokens[1:-1])
+            continue
+        if len(tokens) == 2:
+            content_stream.append(tokens[1])
             continue
         position = int(layout.get("action_position", -1))
         if not 0 <= position < len(response_ids):

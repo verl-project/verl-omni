@@ -165,7 +165,7 @@ class MiniCPMODuplexRolloutAdapter(MiniCPMORolloutAdapter):
 
         Capture publishes only on model runner v2. ``DUPLEX_MAX_SESSIONS_ENV``
         is the admission cap when no rollout config is in scope. The AR
-        strategy overwrites only ``duplex_session.max_sessions`` to twice
+        strategy overwrites only ``duplex_session.max_sessions`` to four times
         ``rollout.agent.num_workers`` when it writes the training deploy; the
         pending-output budget keys stay as written here.
         """

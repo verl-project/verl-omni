@@ -58,6 +58,7 @@ class FakeHandle:
         self._engine = engine
         self._script = list(script)
         self._queue: asyncio.Queue = asyncio.Queue()
+        self._after_append: list[tuple[int, _Event]] = []
         self.closed = False
         self.appends: list[tuple[bytes, bool]] = []
         self.append_times: list[float] = []
@@ -68,7 +69,11 @@ class FakeHandle:
         #: In-flight collection attempts — the driver must make none.
         self.collect_calls = 0
         for item in self._script:
-            self._queue.put_nowait(item if isinstance(item, _Event) else _Event(item))
+            if isinstance(item, tuple) and item and item[0] == "after_append":
+                _, count, event_type = item
+                self._after_append.append((int(count), _Event(str(event_type))))
+            else:
+                self._queue.put_nowait(item if isinstance(item, _Event) else _Event(item))
 
     async def submit(self, command):  # noqa: ARG002 - the fake records via helpers
         return None
@@ -79,6 +84,10 @@ class FakeHandle:
         assert format == "pcm_f32le" and sample_rate_hz == 16000
         self.appends.append((audio, bool(is_speech)))
         self.append_times.append(asyncio.get_running_loop().time())
+        due = [event for count, event in self._after_append if count == len(self.appends)]
+        self._after_append = [(count, event) for count, event in self._after_append if count != len(self.appends)]
+        for event in due:
+            self._queue.put_nowait(event)
 
     async def commit(self, **kwargs):
         self.commits += 1
@@ -302,6 +311,56 @@ async def test_audio_delta_keys_the_interruption_onset(caplog):
 
 
 @pytest.mark.asyncio
+async def test_speak_after_the_lead_in_is_observed_while_silence_is_fed(caplog):
+    # The speak event exists only after the third append. An unfed wait never
+    # reaches that append and logs the onset warning.
+    engine = FakeDuplexOmni(script=[("after_append", 3, "response.speak")])
+    strategy = _strategy(engine)
+    spec = _run_spec(
+        axis="interruption",
+        event=interruption_event(),
+        lead_in_chunks=_chunks(2, speech_from=0),
+        chunks=_chunks(2, speech_from=0),
+        inject={"delay_s": 0.0, "tail_silence_chunks": 0},
+        speak_wait_horizon_s=2.0,
+    )
+    with caplog.at_level(logging.WARNING):
+        try:
+            await strategy.run_duplex_episode(spec)
+        finally:
+            _restore(strategy)
+    flags = [is_speech for _, is_speech in engine.handles[0].appends]
+    assert flags[:2] == [True, True]
+    assert False in flags[2:]
+    assert any(flags[flags.index(False) + 1 :])
+    assert "no speak onset" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_clip_starts_at_onset_plus_delay_at_the_one_second_cadence(caplog):
+    engine = FakeDuplexOmni(script=[("after_append", 3, "response.speak")])
+    strategy = _strategy(engine, cadence=1.0)
+    spec = _run_spec(
+        axis="interruption",
+        event=interruption_event(),
+        lead_in_chunks=_chunks(2, speech_from=0),
+        chunks=_chunks(2, speech_from=0),
+        inject={"delay_s": 0.6, "tail_silence_chunks": 0},
+        speak_wait_horizon_s=8.0,
+    )
+    with caplog.at_level(logging.WARNING):
+        try:
+            await strategy.run_duplex_episode(spec)
+        finally:
+            _restore(strategy)
+    handle = engine.handles[0]
+    assert [is_speech for _, is_speech in handle.appends] == [True, True, False, True, True]
+    onset = handle.event_times["response.speak"]
+    assert handle.append_times[3] == pytest.approx(onset + 0.6, abs=0.05)
+    assert "no speak onset" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_interruption_lead_in_is_fed_before_the_clip_and_does_not_commit():
     engine = FakeDuplexOmni(script=["response.speak", "response.done", "session.closed"])
     strategy = _strategy(engine)
@@ -375,9 +434,9 @@ async def test_interruption_delay_reanchors_to_the_speak_onset():
         for time, (_, is_speech) in zip(handle.append_times, handle.appends, strict=False)
         if not is_speech and time < first_speech_time
     ]
-    # ~delay/cadence pre-onset silences (zero would be the clock-base mixup;
-    # the onset wait itself polls at 50 ms, hence the wide band).
-    assert 5 <= len(silence_times) <= 16
+    # ~delay/cadence pre-onset silences, plus any silence the onset wait itself
+    # fed so the engine could emit the speak. Zero would be the clock-base mixup.
+    assert 5 <= len(silence_times) <= 24
     # The interrupting speech starts no earlier than onset + delay.
     assert first_speech_time - onset_time >= 0.1
     # The end index is the clip's last speech-carrying chunk: the clip's own

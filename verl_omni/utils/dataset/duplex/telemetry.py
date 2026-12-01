@@ -129,7 +129,17 @@ def episode_rule_metrics(
     if num_units == 0:
         raise ValueError(f"episode {trajectory.session_id} has no unit decisions to measure")
     speaking = sum(1 for decision in decisions if decision.speaking)
-    content_stream = [decision.action_token_id for decision in decisions if decision.speaking]
+    content_stream: list[int] = []
+    for decision in decisions:
+        if not decision.speaking:
+            continue
+        tokens = list(decision.action_token_ids)
+        if len(tokens) >= 3:
+            content_stream.extend(tokens[1:-1])
+        elif len(tokens) == 2:
+            content_stream.append(tokens[1])
+        else:
+            content_stream.append(decision.action_token_id)
     duplicate_share = duplicate_ngram_share(content_stream, ngram=ngram)
     metrics: dict[str, float] = {
         "num_units": float(num_units),

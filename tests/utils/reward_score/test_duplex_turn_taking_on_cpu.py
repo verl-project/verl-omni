@@ -209,8 +209,35 @@ def test_trip_wire_columns_and_episode_failed_flag():
     assert clean["duplex_silence_share"] == pytest.approx(2 / 3)
     assert clean["duplex_duplicate_ngram_share"] == 0.0
     assert clean["duplex_episode_failed"] == 0.0
-    # Only the speak content stream feeds the repetition check; listen tokens
-    # (every unit carries one) must not manufacture repeated n-grams.
+
+
+def test_trip_wire_ngram_ignores_the_repeated_decision_token():
+    speak, chunk_eos = 151667, 151665
+    words = [10, 11, 12, 13]
+    response: list[int] = []
+    layouts = []
+    for index, word in enumerate(words):
+        start = len(response)
+        response.extend([speak, word, chunk_eos])
+        layouts.append(
+            {
+                "time_s": float(index),
+                "speaking": True,
+                "action_position": start,
+                "action_token_ids": [speak, word, chunk_eos],
+                "origin": "client",
+            }
+        )
+    replay = {
+        "event": {"axis": "pause", "pause_window_s": [0.0, 1.0]},
+        "response_ids": response,
+        "unit_layouts": layouts,
+    }
+    result = compute_score_duplex_turn_taking("dailytalk", "", "", extra_info={"duplex_replay": replay})
+    assert result["duplex_duplicate_ngram_share"] == 0.0
+
+
+def test_listen_units_do_not_manufacture_repeated_ngrams():
     listen_heavy = compute_score_duplex_turn_taking(
         "dailytalk", "", "", extra_info={"duplex_replay": _replay("turn", [False, False, False, False])}
     )
