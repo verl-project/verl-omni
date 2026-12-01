@@ -704,12 +704,12 @@ def test_legacy_keys_without_position_tags_keep_numeric_session_order(tags):
     assert tq_utils.sort_diffusion_tq_keys(keys, tags) == [3, 2, 1, 0]
 
 
-@pytest.mark.parametrize("tags", [[], [{}, {}]])
+@pytest.mark.parametrize("tags", [[{}, {}], [{"uid": "b"}, {"uid": "a"}]])
 def test_canonicalize_falls_back_when_legacy_tags_have_no_position_fields(tags):
     meta = KVBatchMeta(partition_id="train", keys=["b_0_0", "a_0_0"], tags=tags)
     ordered = tq_utils.canonicalize_diffusion_tq_meta(meta)
     assert list(ordered.keys) == ["a_0_0", "b_0_0"]
-    assert ordered.tags == meta.tags
+    assert ordered.tags == [tags[1], tags[0]]
 
 
 def test_rejects_misaligned_nonempty_tags():

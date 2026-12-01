@@ -135,6 +135,8 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             [torch.ones(item.shape[0], device=item.device, dtype=torch.long) for item in hidden], batch_first=True
         )
         tags = pad_sequence(tags, batch_first=True)
+        if num_images_per_prompt == 1:
+            return embeds, masks, tags
         return tuple(item.repeat_interleave(num_images_per_prompt, dim=0) for item in (embeds, masks, tags))
 
     @torch.no_grad()

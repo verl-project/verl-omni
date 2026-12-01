@@ -222,7 +222,8 @@ def test_agent_formats_upstream_prompt_and_tokenizes_once(nrefs):
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
-def test_rollout_uses_token_ids_without_tokenizing_again(batch_size):
+@pytest.mark.parametrize("copies", [1, 2])
+def test_rollout_uses_token_ids_without_tokenizing_again(batch_size, copies):
     from PIL import Image
 
     from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import (
@@ -270,12 +271,12 @@ def test_rollout_uses_token_ids_without_tokenizing_again(batch_size):
         expected_masks.append([1, 1, 1, 0])
         expected_ids.append([0, 1, 2, 42, 3, 42])
         expected_token_types.append([0, 0, 0, 1, 0, 1])
-    embeds, mask, tags = pipeline.encode_prompt(prompts, images, num_images_per_prompt=2)
+    embeds, mask, tags = pipeline.encode_prompt(prompts, images, num_images_per_prompt=copies)
     assert not pipeline.processor.called
     pipeline.processor.image_processor.assert_called_once()
-    torch.testing.assert_close(embeds[:, :, 0], torch.tensor(expected_embeds).repeat_interleave(2, dim=0))
-    torch.testing.assert_close(tags, torch.tensor(expected_tags).repeat_interleave(2, dim=0))
-    torch.testing.assert_close(mask, torch.tensor(expected_masks).repeat_interleave(2, dim=0))
+    torch.testing.assert_close(embeds[:, :, 0], torch.tensor(expected_embeds).repeat_interleave(copies, dim=0))
+    torch.testing.assert_close(tags, torch.tensor(expected_tags).repeat_interleave(copies, dim=0))
+    torch.testing.assert_close(mask, torch.tensor(expected_masks).repeat_interleave(copies, dim=0))
     assert not pipeline.text_encoder.model.language_model.norm._forward_hooks
     torch.testing.assert_close(pipeline.text_encoder.seen["input_ids"], torch.tensor(expected_ids))
     torch.testing.assert_close(pipeline.text_encoder.seen["mm_token_type_ids"], torch.tensor(expected_token_types))

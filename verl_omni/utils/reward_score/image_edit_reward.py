@@ -128,6 +128,22 @@ async def compute_score_image_edit(
             "model": model_name,
             "messages": [{"role": "system", "content": JUDGE_PROMPT}, {"role": "user", "content": content}],
             **params,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "image_edit_scores",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "edit_success": {"type": "number", "minimum": 0, "maximum": 1},
+                            "preservation": {"type": "number", "minimum": 0, "maximum": 1},
+                        },
+                        "required": ["edit_success", "preservation"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
         },
     )
     if not result.choices or result.choices[0].finish_reason != "stop":

@@ -96,6 +96,15 @@ def test_manager_forwards_reference_images_in_order(monkeypatch, count):
     assert result["reward_extra_info"]["reference_count"] == count
     assert requests[0]["model"] == "/models/Qwen3-VL-8B-Instruct"
     assert requests[0]["temperature"] == 0.0
+    response_format = requests[0]["response_format"]
+    assert response_format["type"] == "json_schema"
+    judge_schema = response_format["json_schema"]
+    assert judge_schema["strict"] is True
+    schema = judge_schema["schema"]
+    assert set(schema["required"]) == {"edit_success", "preservation"}
+    assert schema["additionalProperties"] is False
+    for field in schema["required"]:
+        assert schema["properties"][field] == {"type": "number", "minimum": 0, "maximum": 1}
     torch.testing.assert_close(generated, original)
 
 

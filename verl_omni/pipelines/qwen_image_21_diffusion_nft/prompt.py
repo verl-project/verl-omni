@@ -25,6 +25,8 @@ def prepare_reference_media(media):
     images = media.get("images") or []
     if len(images) > 4:
         raise ValueError("Qwen-Image 2.1 accepts at most four reference images.")
+    if not images:
+        return media
     resizer = VaeImageProcessor(vae_scale_factor=16, do_convert_rgb=True)
     resized = []
     for image in images:
@@ -32,7 +34,7 @@ def prepare_reference_media(media):
             raise TypeError("Agent image decoding must produce PIL images.")
         width, height = calculate_dimensions(1024 * 1024, image.width / image.height)
         resized.append(resizer.resize(image, height=height, width=width))
-    return {**media, "images": resized} if images else media
+    return {**media, "images": resized}
 
 
 def tokenize_prompt(messages, media, processor):
