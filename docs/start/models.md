@@ -465,6 +465,13 @@ weights by default; override with `reward_kwargs.weights.{stoi,pesq,sisdr}`). Th
 28 MB bundle downloads into the torch cache on first use; set `TORCH_HOME` on
 air-gapped clusters.
 
+The same math is also registered as the class-based `squim` scorer for
+executor-managed batching, device placement, and lifecycle: select it with
+`reward.scorers.<term>.model=squim` and
+`reward.scorers.<term>.name=compute_score_squim_batched`, with weights through
+`reward.scorers.<term>.kwargs.weights`; per-request `weights` override the
+constructor default.
+
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.
 
