@@ -21,13 +21,13 @@ the top source of empty captures and wrong support claims.
 
 | Entrypoint | Selected by | Step-based profiling support |
 | --- | --- | --- |
-| `main_diffusion` (legacy v0) | diffusion launchers that call it directly | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
-| `main_diffusion_v1` | `trainer.use_v1=True`; mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch` and `npu` validated; `nsys` unverified — the V1 launch path under nsys never worked, fix under review (#839) |
+| `main_diffusion` (legacy) | diffusion launchers that call it directly | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
+| `main_diffusion_v1` | `trainer.use_v1=True`; mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` for worker-side capture only |
 | `main_omni` (PPO V1) | every omni run except offline DPO (`algorithm.sample_source=offline` + `algorithm.trainer_type=direct_preference`) | `npu` documented (recipe 7); other tools come from upstream verl's PPO V1 — check `profiler.md` and the upstream guides before claiming them |
 
 Label every plan item **validated / unverified / unsupported**, and re-check
-`profiler.md` before claiming support — the matrix has moved twice recently
-(#641, #852).
+`profiler.md` before claiming support — the matrix moves often (#641, #852,
+#839).
 
 Mode constraints enforced at config load (fail-fast, not warnings):
 
@@ -46,7 +46,7 @@ is written.
 
 | The question you are answering | Tool | Where it is documented |
 | --- | --- | --- |
-| Where does the step's wall-clock go? (phase overlap, Python control flow, rank straggler) | `nsys` | `docs/perf/profiler.md` recipes 4, 4a — legacy v0 only |
+| Where does the step's wall-clock go? (phase overlap, Python control flow, rank straggler) | `nsys` | recipes 4 (legacy: controller + workers; diffusion V1: workers only), 4a (legacy only) |
 | Which ops/kernels dominate, and CPU vs CUDA / NPU? | `torch` / `npu` | recipes 1, 2 / recipe 7 |
 | What is holding GPU memory / who OOMs? | `torch_memory` | recipe 3 |
 | Is config B more compute-efficient than A? | MFU (no profiler) | `docs/perf/diffusion_mfu.md` — read `perf/mfu/actor`, **relative** only |
@@ -129,11 +129,10 @@ not just rank numbers.
 - **Omni PPO V1, NPU, colocated actor + rollout** — recipe 7 with an omni
   launcher (e.g.
   `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh`).
-  Collecting both roles in one colocated run needs a verl revision containing
-  verl#7722; the repo's current verl pin predates it (recipe 7's
-  prerequisites have the details).
-- **nsys controller / worker timelines** — recipes 4 and 4a are legacy-v0
-  paths. Do not route V1 or omni requests to them.
+- **nsys timelines** — recipe 4: legacy diffusion records controller and
+  workers; diffusion V1 records worker ranks only (controller `capture-range`
+  is rejected). Recipe 4a's controller window is legacy-only. Omni requests go
+  to upstream verl's PPO V1 guides, not these diffusion recipes.
 
 ## Capture plan — the handoff
 
@@ -145,8 +144,7 @@ time becomes an empty trace at collection time.
 
 ## Gotchas (each has bitten a real run)
 
-- **`nsys` output path**: fixed by Ray (see Step 3), not `save_path`; on V1
-  additionally unverified end-to-end (#839).
+- **`nsys` output path**: fixed by Ray (see Step 3), not `save_path`.
 - **Report hygiene**: reports may embed env vars such as `HF_TOKEN` unless
   `discard-environment` is set — scrub before sharing.
 - **Do not hand-roll** `torch.profiler` / timers inside adapter or pipeline
@@ -163,7 +161,7 @@ time becomes an empty trace at collection time.
 <!--
 MAINTAINER GUIDE — this file must stay a mode-aware router. Recheck the
 support matrix whenever entrypoints, trainer modes, or profiler validation
-status change (e.g. #839 for V1 nsys, #712 for async profiling), and keep the
+status change (e.g. #712 for async profiling), and keep the
 recipes, commands, and config reference in docs/perf/profiler.md — link, do
 not copy.
 -->
