@@ -49,6 +49,9 @@ class OmniPPOTrainer(PPOTrainer):
     Must be the first base so this ``_setup`` precedes ``PPOTrainer._setup`` in the MRO.
     """
 
+    def _init_actor_model(self):
+        self.actor_rollout_wg.init_model()
+
     def _setup(self):
         # Faithful copy of verl's PPOTrainer._setup; deltas are DIFF-marked.
         self._init_tokenizer()
@@ -156,7 +159,7 @@ class OmniPPOTrainer(PPOTrainer):
 
         # 6. initialize actor and ref model engine
         self.actor_rollout_wg = all_wg[str(actor_role)]
-        self.actor_rollout_wg.init_model()
+        self._init_actor_model()
         logger.info("actor and ref model engine initialized")
 
         if self.use_reference_policy and not self.ref_in_actor:

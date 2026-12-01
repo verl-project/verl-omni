@@ -14,9 +14,11 @@
 """Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import ray
+from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -65,14 +67,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         elif Role.ActorRollout in self.role_worker_mapping:
             self.role_worker_mapping[Role.ActorRollout] = ray.remote(OmniDetachActorWorker)
 
-    def _setup(self):
-        # Faithful copy of verl's PPOTrainerSeparateAsync._setup; super() lands on
-        # OmniPPOTrainer._setup (rendezvous port ranges) instead of PPOTrainer._setup.
-        super()._setup()
-
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
+    def _standalone_config(self):
         # Standalone replicas have dedicated GPUs; keep their memory budget
         # separate from the hybrid replicas that share GPUs with training.
         standalone_config = deepcopy(self.config)
@@ -80,9 +75,43 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
         if standalone_memory is not None:
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
-        )
+        return standalone_config
+
+    def _init_actor_model(self):
+        pool = getattr(self, "_standalone_startup_pool", None)
+        if pool is not None:
+            # Actor placement already owns its GPUs. With no hybrid replicas,
+            # standalone replicas have a separate GPU pool and start at rank zero.
+            self._standalone_startup = pool.submit(
+                LLMServerManager.create, config=self._standalone_config(), start_rank=0
+            )
+        super()._init_actor_model()
+
+    def _setup(self):
+        # super() lands on OmniPPOTrainer._setup, which handles rendezvous port ranges.
+        parallel = OmegaConf.select(self.config, "trainer.v1.separate_async.parallel_init_standalone", default=False)
+        if parallel and self._enable_hybrid_replicas:
+            raise ValueError("parallel_init_standalone requires dedicated rollout without hybrid replicas")
+        if parallel:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="standalone-rollout") as pool:
+                self._standalone_startup_pool = pool
+                self._standalone_startup = None
+                try:
+                    super()._setup()
+                    self.standalone_server_manager = self._standalone_startup.result()
+                except BaseException:
+                    if self._standalone_startup is not None:
+                        self._standalone_startup.cancel()
+                    raise
+                finally:
+                    self._standalone_startup_pool = None
+                    self._standalone_startup = None
+        else:
+            super()._setup()
+            self.standalone_server_manager = LLMServerManager.create(
+                config=self._standalone_config(), start_rank=len(self.llm_server_manager.rollout_replicas)
+            )
+        # Checkpoint wiring and first sync run only once both pools are ready.
         rollout_config = self.config.actor_rollout_ref.rollout
         if rollout_config.prometheus.enable:
             server_addresses = (

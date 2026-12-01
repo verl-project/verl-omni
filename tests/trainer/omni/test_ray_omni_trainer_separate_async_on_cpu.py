@@ -16,8 +16,11 @@
 """
 
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from hydra import compose, initialize_config_dir
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
@@ -105,6 +108,51 @@ def test_init_tokenizer_wires_omni_model_config():
 
     assert trainer.tokenizer == "fake_tok"
     assert trainer.processor == "fake_proc"
+
+
+@pytest.mark.parametrize("failed_pool", [None, "actor", "rollout"])
+def test_parallel_startup_waits_for_both_pools(monkeypatch, failed_pool):
+    config = _compose_config(["+trainer.v1.separate_async.parallel_init_standalone=true"])
+    trainer = object.__new__(OmniPPOTrainerSeparateAsync)
+    trainer.config = config
+    trainer._enable_hybrid_replicas = False
+    actor_started, rollout_started = Event(), Event()
+    server = MagicMock()
+
+    def init_actor():
+        actor_started.set()
+        assert rollout_started.wait(timeout=3)
+        if failed_pool == "actor":
+            raise RuntimeError("actor startup failed")
+
+    def init_rollout(*, config, start_rank):
+        assert start_rank == 0
+        assert config is not trainer.config
+        rollout_started.set()
+        assert actor_started.wait(timeout=3)
+        if failed_pool == "rollout":
+            raise RuntimeError("rollout startup failed")
+        return server
+
+    def parent_setup(self):
+        self.actor_rollout_wg = SimpleNamespace(init_model=init_actor)
+        self._init_actor_model()
+        self.llm_server_manager = SimpleNamespace(rollout_replicas=[])
+
+    manager = MagicMock()
+    monkeypatch.setattr(OmniPPOTrainer, "_setup", parent_setup)
+    monkeypatch.setattr(ray_omni_trainer_separate_async.LLMServerManager, "create", init_rollout)
+    monkeypatch.setattr(ray_omni_trainer_separate_async, "OmniCheckpointEngineManager", manager)
+    if failed_pool:
+        with pytest.raises(RuntimeError, match=f"{failed_pool} startup failed"):
+            trainer._setup()
+        manager.assert_not_called()
+        assert not hasattr(trainer, "standalone_server_manager")
+    else:
+        trainer._setup()
+        assert trainer.standalone_server_manager is server
+        manager.assert_called_once()
+    assert trainer._standalone_startup is None
 
 
 class TestLoraAwareWiring:
