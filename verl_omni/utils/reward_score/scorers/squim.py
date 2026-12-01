@@ -18,7 +18,6 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-import torchaudio
 
 from verl_omni.utils.reward_score import squim as _frozen
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
@@ -64,6 +63,8 @@ class SQUIMScorer(RewardScorer):
                 weights = _frozen._validate_weights(request.get("weights", self.weights))
                 waveform, sample_rate = _frozen._extract_waveform(request.get("solution_audio"))
                 if sample_rate != _frozen._TARGET_SAMPLE_RATE:
+                    import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
+
                     waveform = torchaudio.functional.resample(
                         waveform, sample_rate, _frozen._TARGET_SAMPLE_RATE
                     )

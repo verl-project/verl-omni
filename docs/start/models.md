@@ -466,11 +466,26 @@ weights by default; override with `reward_kwargs.weights.{stoi,pesq,sisdr}`). Th
 air-gapped clusters.
 
 The same math is also registered as the class-based `squim` scorer for
-executor-managed batching, device placement, and lifecycle: select it with
-`reward.scorers.<term>.model=squim` and
-`reward.scorers.<term>.name=compute_score_squim_batched`, with weights through
-`reward.scorers.<term>.kwargs.weights`; per-request `weights` override the
-constructor default.
+executor-managed batching, device placement, and lifecycle. The named form
+needs the multi-reward manager, a scorer entry whose function is the batched
+entry point, and the named native deployment the entry binds to:
+
+```bash
+reward.reward_manager.source=importlib \
+reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
+reward.reward_manager.name=MultiVisualRewardManager \
++reward.scorers.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
++reward.scorers.quality.name=compute_score_squim_batched \
++reward.scorers.quality.weight=1.0 \
++reward.scorers.quality.required=true \
++reward.scorers.quality.model=squim \
++reward.models.squim.backend=native \
++reward.models.squim.executor.model=squim
+```
+
+Weights live in two places: the deployment's `reward.models.squim.executor.kwargs.weights`
+sets the constructor default, and `reward.scorers.quality.kwargs.weights`
+overrides it per request.
 
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.

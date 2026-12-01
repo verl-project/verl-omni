@@ -53,8 +53,6 @@ import numbers
 import threading
 
 import torch
-import torchaudio
-from torchaudio.models.squim.objective import PESQRange
 
 __all__ = ["compute_score"]
 
@@ -63,22 +61,48 @@ _MIN_WAVEFORM_SAMPLES = 16  # rejects garbage before resampling
 _MODEL_MIN_SAMPLES = 64  # the bundle's convolution window
 
 _STOI_RANGE = (0.0, 1.0)
-# SQUIM predicts wideband PESQ (ITU-T P.862.2), whose range differs from the
-# narrowband [-0.5, 4.5]; read it from the bundle instead of hardcoding it.
-_PESQ_RANGE = (float(PESQRange[0]), float(PESQRange[1]))
 _SISDR_RANGE_DB = (-20.0, 30.0)
+_PESQ_RANGE: tuple[float, float] | None = None
 
-_METRIC_RANGES = {
-    "stoi": _STOI_RANGE,
-    "pesq": _PESQ_RANGE,
-    "sisdr": _SISDR_RANGE_DB,
-}
+
+def _pesq_range() -> tuple[float, float]:
+    """SQUIM predicts wideband PESQ (ITU-T P.862.2), whose range differs from
+    the narrowband [-0.5, 4.5]; read it from the bundle instead of hardcoding
+    it. Resolved lazily — ``torchaudio`` is an optional extra, so importing
+    this module must not require it."""
+    global _PESQ_RANGE
+    if _PESQ_RANGE is None:
+        from torchaudio.models.squim.objective import PESQRange
+
+        _PESQ_RANGE = (float(PESQRange[0]), float(PESQRange[1]))
+    return _PESQ_RANGE
+
+
+def _metric_ranges() -> dict[str, tuple[float, float]]:
+    return {
+        "stoi": _STOI_RANGE,
+        "pesq": _pesq_range(),
+        "sisdr": _SISDR_RANGE_DB,
+    }
+
+
+def _silence_floor() -> dict[str, float]:
+    """The floor scores pure silence returns — the model's RMS normalization
+    divides by the waveform energy, so silence never reaches it."""
+    return {
+        "score": 0.0,
+        "squim_stoi": _STOI_RANGE[0],
+        "squim_pesq": _pesq_range()[0],
+        "squim_sisdr": _SISDR_RANGE_DB[0],
+    }
 
 _MODEL_CACHE: dict[str, tuple] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
 def _load_model(device: str):
+    import torchaudio  # the omni extra; deferred so plain imports stay lean
+
     from torchaudio.pipelines import SQUIM_OBJECTIVE
 
     model = SQUIM_OBJECTIVE.get_model()
@@ -95,7 +119,7 @@ def _cached_model(device: str):
 
 
 def _normalize_metric(name: str, value: float) -> float:
-    low, high = _METRIC_RANGES[name]
+    low, high = _metric_ranges()[name]
     return min(max((value - low) / (high - low), 0.0), 1.0)
 
 
@@ -127,9 +151,9 @@ def _extract_waveform(solution_audio) -> tuple[torch.Tensor, int]:
 def _validate_weights(weights: dict[str, float] | None) -> dict[str, float]:
     """Validate the per-metric weights; ``None`` means uniform."""
     if weights is None:
-        weights = {name: 1.0 for name in _METRIC_RANGES}
-    if set(weights) != set(_METRIC_RANGES):
-        raise ValueError(f"SQUIM weights keys must be exactly {sorted(_METRIC_RANGES)}, got {sorted(weights)}.")
+        weights = {name: 1.0 for name in _metric_ranges()}
+    if set(weights) != set(_metric_ranges()):
+        raise ValueError(f"SQUIM weights keys must be exactly {sorted(_metric_ranges())}, got {sorted(weights)}.")
     for name, weight in weights.items():
         if isinstance(weight, bool) or not isinstance(weight, int | float) or not math.isfinite(float(weight)):
             raise ValueError(f"SQUIM weight for {name!r} must be a finite number, got {weight!r}.")
@@ -149,15 +173,8 @@ def _score_prepared(waveform: torch.Tensor, weights: dict[str, float], model, de
     normalization/weighting live here so both callers score identically.
     The caller owns model access serialization.
     """
-    # The model's RMS normalization divides by the waveform energy, so pure
-    # silence is undefined; score it as the range floors instead of crashing.
     if not waveform.any():
-        return {
-            "score": 0.0,
-            "squim_stoi": _STOI_RANGE[0],
-            "squim_pesq": _PESQ_RANGE[0],
-            "squim_sisdr": _SISDR_RANGE_DB[0],
-        }
+        return _silence_floor()
 
     with torch.inference_mode():
         stoi, pesq, sisdr = model(waveform.unsqueeze(0).to(device))
@@ -211,11 +228,16 @@ def compute_score(
 
     waveform, sample_rate = _extract_waveform(solution_audio)
     if sample_rate != _TARGET_SAMPLE_RATE:
+        import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
+
         waveform = torchaudio.functional.resample(waveform, sample_rate, _TARGET_SAMPLE_RATE)
     # The model's convolutions use a 64-sample window; shorter inputs (which
     # resampling can also produce) fail deep inside the bundle.
     if waveform.numel() < _MODEL_MIN_SAMPLES:
         raise ValueError(f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz).")
+    # Silence scores the floors without loading any weights.
+    if not waveform.any():
+        return _silence_floor()
 
     model, _ = _cached_model(device)
     with _MODEL_CACHE_LOCK:

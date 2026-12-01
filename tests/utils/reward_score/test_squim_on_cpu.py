@@ -19,6 +19,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -124,7 +126,7 @@ def test_rejects_non_integer_numpy_sample_rate():
 
 
 def test_normalizes_each_metric_over_its_range():
-    pesq_low, pesq_high = squim._PESQ_RANGE  # wideband P.862.2 bounds from the bundle
+    pesq_low, pesq_high = squim._pesq_range()  # wideband P.862.2 bounds from the bundle
     assert pesq_high > pesq_low > 0.0
     assert pesq_low == pytest.approx(1.0)
     assert pesq_high > 4.5
@@ -139,7 +141,7 @@ def test_normalizes_each_metric_over_its_range():
 
 
 def test_compute_score_uniform_weights(stub_model):
-    pesq_top = squim._PESQ_RANGE[1]
+    pesq_top = squim._pesq_range()[1]
     stub_model(stoi=1.0, pesq=pesq_top, sisdr=30.0)
     result = squim.compute_score((_WAVE, 16_000))
     assert result["score"] == pytest.approx(1.0)
@@ -151,7 +153,7 @@ def test_compute_score_uniform_weights(stub_model):
 def test_compute_score_averages_normalized_metrics(stub_model):
     stub_model(stoi=0.5, pesq=2.0, sisdr=5.0)
     result = squim.compute_score((_WAVE, 16_000))
-    pesq_part = (2.0 - squim._PESQ_RANGE[0]) / (squim._PESQ_RANGE[1] - squim._PESQ_RANGE[0])
+    pesq_part = (2.0 - squim._pesq_range()[0]) / (squim._pesq_range()[1] - squim._pesq_range()[0])
     expected = (0.5 + pesq_part + (5.0 + 20.0) / 50) / 3
     assert result["score"] == pytest.approx(expected)
 
@@ -199,11 +201,13 @@ def test_compute_score_absorbs_forwarded_kwargs(stub_model):
     assert 0.0 <= result["score"] <= 1.0
 
 
-def test_silent_audio_returns_floor_score_without_model():
+def test_silent_audio_returns_floor_score_without_model(stub_model):
+    model = stub_model(0.5, 3.0, 10.0)
     result = squim.compute_score((np.zeros(1600, dtype=np.float32), 16_000))
+    assert model.calls == []
     assert result["score"] == 0.0
     assert result["squim_stoi"] == squim._STOI_RANGE[0]
-    assert result["squim_pesq"] == squim._PESQ_RANGE[0]
+    assert result["squim_pesq"] == squim._pesq_range()[0]
     assert result["squim_sisdr"] == squim._SISDR_RANGE_DB[0]
 
 
@@ -223,3 +227,31 @@ def test_weight_sum_overflow_rejected(stub_model):
             (_WAVE, 16_000),
             weights={"stoi": huge, "pesq": huge, "sisdr": huge},
         )
+
+
+def test_squim_modules_defer_torchaudio_imports():
+    """The omni extra stays optional: the SQUIM modules must not import it eagerly.
+
+    ``verl_omni.utils.reward_score.squim`` and the registered scorer run on
+    every package import (the scorers registry is part of ``verl_omni``'s
+    import surface), so a module-level ``import torchaudio`` would make the
+    extra mandatory for every workflow. Static check: no module-level import
+    of torchaudio in either file. (Upstream transformers itself probes
+    torchaudio availability, so an interpreter-level check cannot isolate
+    this contract.)
+    """
+    import ast
+
+    from verl_omni.utils.reward_score import squim as frozen_module
+    from verl_omni.utils.reward_score.scorers import squim as scorer_module
+
+    for module in (frozen_module, scorer_module):
+        tree = ast.parse(Path(module.__file__).read_text())
+        for node in tree.body:
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            offender = [n for n in names if n == "torchaudio" or n.startswith("torchaudio.")]
+            assert not offender, f"{module.__name__} imports torchaudio at module level: {offender}"

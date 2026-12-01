@@ -86,7 +86,7 @@ def test_silence_returns_the_floors(stub_load):
     (result,) = scorer.score_batch([{"solution_audio": (np.zeros(2048, dtype=np.float32), 16_000)}])
     assert result["score"] == 0.0
     assert result["squim_stoi"] == pytest.approx(frozen._STOI_RANGE[0])
-    assert result["squim_pesq"] == pytest.approx(frozen._PESQ_RANGE[0])
+    assert result["squim_pesq"] == pytest.approx(frozen._pesq_range()[0])
     assert result["squim_sisdr"] == pytest.approx(frozen._SISDR_RANGE_DB[0])
 
 
