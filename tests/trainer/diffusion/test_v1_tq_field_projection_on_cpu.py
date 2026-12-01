@@ -302,7 +302,7 @@ def test_rollout_dump_fetches_only_dump_fields(monkeypatch):
     assert "prompt_embeds" not in captured["select_fields"]
     assert "old_log_probs" not in captured["select_fields"]
     assert len(dumps) == 1
-    # get_data 模拟已排序的读取结果，dump 不能再次重排或回退到零分。
+    # get_data returns rows in canonical order.
     assert dumps[0]["scores"] == [3.0, 7.0]
 
 
@@ -589,7 +589,7 @@ def test_dump_artifact_prefix_matches_rollout_media():
 
 
 def _install_storage(monkeypatch, uid_numbers, *, positional_tags=True):
-    """只替换 TQ I/O；保留真实读取、组装、写回及展示代码。"""
+    """Exercise the data path with an in-memory TransferQueue."""
     rows, keys, tags = {}, [], []
     for prompt, number in enumerate(uid_numbers):
         uid = f"{number:08x}-0000-4000-8000-000000000000"
@@ -626,7 +626,7 @@ def _install_storage(monkeypatch, uid_numbers, *, positional_tags=True):
         "get_client",
         lambda: SimpleNamespace(kv_retrieve_meta=lambda **kwargs: SimpleNamespace(field_names=list(rows[keys[0]]))),
     )
-    # 非自逆排列使第二次重排无法偶然抵消；顺序与 UUID、prompt 都无关。
+    # A non-self-inverse permutation exposes an accidental second sort.
     permutation = [(index * 7 + 5) % len(keys) for index in range(len(keys))]
     meta = KVBatchMeta(
         partition_id="train",
@@ -648,7 +648,6 @@ def test_uuid_changes_preserve_data_reward_writeback_and_four_rank_rows(monkeypa
         canonical_data = tq_utils.diffusion_tq_batch_to_dataproto(ordered)
         torch.testing.assert_close(canonical_data.batch["responses"], data.batch["responses"])
 
-        # 实际 batch64/DP4 的连续分片，每张卡都必须收到同样的16条轨迹。
         dp_rows.append([chunk["prompts"].tolist() for chunk in data.batch.chunk(4, dim=0)])
         rewards = torch.arange(64, dtype=torch.float32).unsqueeze(-1) + 100
         data.batch["sample_level_scores"] = rewards

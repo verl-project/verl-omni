@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Processor/encoder 与 DiT LoRA 双端一致性；需要本地 checkpoint 和 NVIDIA GPU。
+"""Compare actor and rollout encodings and LoRA predictions on a GPU with a local checkpoint.
 
-运行：QWEN21_MODEL_PATH=/models/Qwen-Image-2.1 python -m pytest -q \
+Run: QWEN21_MODEL_PATH=/models/Qwen-Image-2.1 python -m pytest -q \
 tests/pipelines/test_qwen_image_21_consistency.py
-参考图、DiT 输入和非零 LoRA 由 fixture 生成，不评估生成质量或收敛。
+The fixtures supply reference images, DiT inputs, and nonzero LoRA weights.
 """
 
 import gc
@@ -40,7 +40,6 @@ from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter i
 
 @pytest.fixture(scope="module")
 def reference_images():
-    """提供颜色和尺寸各异的四张固定参考图。"""
     return [
         Image.new("RGB", (96 + 32 * index, 80 + 16 * index), color)
         for index, color in enumerate(((220, 30, 30), (30, 180, 50), (30, 70, 220), (210, 180, 30)))
@@ -49,7 +48,6 @@ def reference_images():
 
 @pytest.fixture(scope="module")
 def encoder_pipeline():
-    """只加载真实 encoder，保持权重固定并在测试结束后释放。"""
     model_path = os.environ.get("QWEN21_MODEL_PATH")
     if not model_path or not Path(model_path).is_dir():
         pytest.fail("Set QWEN21_MODEL_PATH to an existing local Qwen-Image-2.1 checkpoint.")
@@ -68,7 +66,7 @@ def encoder_pipeline():
         .requires_grad_(False)
         .to("cuda")
     )
-    # 只装配 encode_prompt 所需属性，避免为 encoder 对比额外加载 DiT/VAE。
+    # The encoder comparison only needs the prompt encoder and its processor.
     pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.device = torch.device("cuda")
@@ -99,7 +97,7 @@ def encoder_pipeline():
 @pytest.mark.parametrize("order", [[], [0], [0, 1], [0, 1, 2], [0, 1, 2, 3], [3, 2, 1, 0]])
 @torch.no_grad()
 def test_token_id_encoder_matches_upstream_text(encoder_pipeline, reference_images, order):
-    """单次分词路径与上游文本路径的 encoder 输入及输出必须完全相同。"""
+    """Check that both prompt paths produce identical encoder inputs and outputs."""
     pipeline = encoder_pipeline
     processor = pipeline.processor
     texts = ["Arrange the objects on a wooden table.", "Create a balanced composition in soft daylight."]
@@ -192,7 +190,7 @@ def _prediction_errors(expected, actual):
 
 @torch.no_grad()
 def test_dit_lora_first_load_replacement_and_unload(record_property):
-    """固定同一基座和输入，分别验证首次加载、同 ID 替换与零卸载残差。"""
+    """Compare initial load, same-ID replacement, and unload against a fixed base model."""
     from diffusers import QwenImage21Transformer2DModel
     from peft import LoraConfig
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -241,7 +239,7 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
     )
     assert actor.time_text_embed.time_proj.freqs.dtype == torch.float32
     architecture = dict(actor.config)
-    # 保留 CPU 基座供真实 loader 使用；两端顺序占用 GPU，避免同时加载两份真实 DiT。
+    # Keep the base weights on CPU so only one full DiT occupies the GPU at a time.
     base_weights = {name: value.detach().cpu() for name, value in actor.state_dict().items()}
     actor = actor.eval().requires_grad_(False).to("cuda")
     cases = [(count, 32) for count in range(5)] + [(4, 64)]

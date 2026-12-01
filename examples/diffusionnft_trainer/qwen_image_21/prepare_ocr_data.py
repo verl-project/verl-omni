@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""将现有 Flow-GRPO OCR parquet 转成 Qwen-Image 2.1 的单 user 数据合约。"""
+"""Convert Flow-GRPO OCR data to single-user messages for Qwen-Image 2.1."""
 
 import argparse
 from pathlib import Path
@@ -26,7 +26,7 @@ LEGACY_SYSTEM_PROMPT = (
 
 
 def convert_record(row):
-    """保留原提示词、目标文字与样本编号，只移除旧模型专用的 system message。"""
+    """Remove the legacy system message and preserve the prompt, target text, and sample ID."""
     messages = row["prompt"]
     if len(messages) == 2 and messages[0] == {"role": "system", "content": LEGACY_SYSTEM_PROMPT}:
         messages = messages[1:]
@@ -38,7 +38,7 @@ def convert_record(row):
 
 
 def main(args):
-    """保留 train/val 划分，写入训练使用的 parquet。"""
+    """Write separate training and validation Parquet files."""
     args.output_dir.mkdir(parents=True, exist_ok=False)
     for split, source in (("train", args.train), ("val", args.val)):
         dataset = Dataset.from_parquet(str(source)).map(convert_record)

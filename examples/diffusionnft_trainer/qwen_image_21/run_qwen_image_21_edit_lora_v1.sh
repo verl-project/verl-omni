@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# 单图/多参考图编辑沿用 OCR 的 LoRA、FSDP2、V1 同步配置。
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

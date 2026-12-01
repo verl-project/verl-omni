@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""将 UniRL 原始 train/test JSONL 转为编辑训练 parquet，保留全部记录和原图。"""
+"""Convert UniRL train and test records to Parquet with their original reference images."""
 
 import argparse
 import json
@@ -26,7 +26,7 @@ UNIRL_DATASET = "Tencent-Hunyuan/UniRL"
 
 
 def convert_record(sample: dict, input_dir: Path, split: str, source_index: int) -> dict:
-    """适配现有 RLHFDataset 和编辑 reward 合约，不改变原始指令或参考图。"""
+    """Preserve the instruction and reference images for the actor and edit scorer."""
     instruction = sample["prompt"]
     metadata = sample["metadata"]
     if not isinstance(instruction, str) or not instruction.strip():
@@ -57,7 +57,7 @@ def convert_record(sample: dict, input_dir: Path, split: str, source_index: int)
         "data_source": "unirl/image_edit",
         "prompt": [{"role": "user", "content": prompt}],
         "negative_prompt": [{"role": "user", "content": " "}],
-        # RLHFDataset 会改写 actor 的 image dict；reward 保留独立的原图 dict。
+        # RLHFDataset mutates the actor image dictionary. The scorer needs a separate copy.
         "images": [dict(reference) for reference in references],
         "reward_model": {"style": "model", "ground_truth": instruction},
         "extra_info": {
@@ -73,7 +73,7 @@ def convert_record(sample: dict, input_dir: Path, split: str, source_index: int)
 
 
 def convert_split(input_dir: Path, output_dir: Path, split: str) -> int:
-    """按原始顺序分批写入，避免在内存中保留整个图片数据集。"""
+    """Write records in source order and keep one batch of images in memory."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -102,7 +102,7 @@ def convert_split(input_dir: Path, output_dir: Path, split: str) -> int:
 
 
 def main(args) -> None:
-    """直接转换发布者的 train/test 划分，不抽样、不去重或重新划分。"""
+    """Convert both published splits with their original membership and order."""
     args.output_dir.mkdir(parents=True, exist_ok=False)
     counts = {split: convert_split(args.input_dir, args.output_dir, split) for split in ("train", "test")}
     print(f"Wrote {counts['train']} training and {counts['test']} test records to {args.output_dir}")

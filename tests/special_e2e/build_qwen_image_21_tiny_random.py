@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""离线构造 Qwen-Image 2.1 tiny checkpoint，供 NFT 在线训练 smoke 使用。
+"""Build a random Qwen-Image 2.1 checkpoint for the NFT smoke test.
 
-运行：python -m tests.special_e2e.build_qwen_image_21_tiny_random --output-dir DIR
-保留 64-channel、16× VAE、RGBA 和 Qwen3-VL 图像 slot 合约，所有权重随机初始化。
+Run: python -m tests.special_e2e.build_qwen_image_21_tiny_random --output-dir DIR
+The checkpoint preserves the 64-channel latent layout, 16x VAE scale, RGBA output, and Qwen3-VL image slots.
 """
 
 import argparse
@@ -35,7 +35,7 @@ from tests.special_e2e.build_qwen_image_tiny_random import _build_tiny_chatml_to
 
 
 def build_transformer(seed=12071):
-    """在线 smoke 与 FSDP 数值测试共用同一个 tiny DiT。"""
+    """Build the tiny DiT shared by the smoke and FSDP tests."""
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         return QwenImage21Transformer2DModel(
@@ -50,7 +50,7 @@ def build_transformer(seed=12071):
 
 
 def build(output_dir: Path):
-    """保存可独立加载的组件；拒绝覆盖已有 checkpoint。"""
+    """Write independently loadable components to a new checkpoint directory."""
     output_dir.mkdir(parents=True, exist_ok=False)
     tokenizer = _build_tiny_chatml_tokenizer()
     processor = Qwen3VLProcessor(
@@ -123,7 +123,7 @@ def build(output_dir: Path):
             "num_position_embeddings": 256,
         },
     )
-    # 上游按 checkpoint dtype 加载 encoder；其 embeddings 必须匹配 BF16 rollout DiT。
+    # The encoder loads at checkpoint dtype. Its embeddings must match the BF16 rollout DiT.
     Qwen3VLForConditionalGeneration(config).to(torch.bfloat16).save_pretrained(output_dir / "text_encoder")
     FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000).save_pretrained(output_dir / "scheduler")
     (output_dir / "model_index.json").write_text(

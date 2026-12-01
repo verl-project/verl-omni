@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen-Image 2.1 的 token-ID rollout 与 NFT 数据输出。"""
+"""Roll out tokenized Qwen-Image 2.1 prompts and return NFT training inputs."""
 
 import torch
 from PIL import Image
@@ -38,7 +38,7 @@ install_rollout_postprocessor(pipeline_qwen_image_21, "get_qwen_image_21_post_pr
 
 @VllmOmniPipelineBase.register("QwenImage21Pipeline", algorithm="diffusion_nft")
 class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
-    """复用上游 VAE、scheduler 和权重 loader；训练请求只接收已分词的提示。"""
+    """Generate NFT trajectories from agent-tokenized prompts with the upstream pipeline."""
 
     supports_request_batch = True
     supports_step_execution = False
@@ -57,9 +57,9 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
         max_sequence_length=None,
         prompt_name="prompt",
     ):
-        """复用 agent 的 token IDs，只运行图像 processor 和冻结的 Qwen3-VL。"""
+        """Encode agent token IDs and reference images with the frozen Qwen3-VL encoder."""
         if not all(isinstance(item, dict) for item in prompt):
-            # 上游 dummy warm-up 没有 agent；真实请求在 forward 中拒绝此路径。
+            # Upstream warm-up uses plain text before the agent starts.
             return super().encode_prompt(
                 prompt, images_per_prompt, num_images_per_prompt, max_sequence_length, prompt_name
             )
@@ -105,7 +105,7 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             tokens_per_request = torch.stack(
                 [counts.sum() for counts in tokens_per_image.split([len(images or []) for images in images_per_prompt])]
             ).to(image_mask.device)
-            # Encoder 只核对整批总数；逐请求核对，避免一条请求使用另一条的图像特征。
+            # The encoder checks batch totals, but each request needs its own matching image slots.
             if not torch.equal(image_mask.sum(-1), tokens_per_request):
                 raise ValueError("Image slots must match the processor grid for each request.")
             kwargs["pixel_values"] = image_inputs["pixel_values"].to(self.device, self.text_encoder.dtype)
@@ -141,7 +141,7 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch):
-        """输出最终目标 latent、冻结条件和双端一致性所需的空间信息。"""
+        """Return target latents, frozen conditions, and spatial layouts for NFT training."""
         if req.is_dummy_run():
             return super().forward(req)
         prompts = []

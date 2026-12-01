@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""编辑 scorer 的参考图顺序、透明度、严格解析与真实 manager 参数合约。"""
+"""Test edit scorer inputs, alpha compositing, score parsing, and reward manager arguments."""
 
 import asyncio
 import base64

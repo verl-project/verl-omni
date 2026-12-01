@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Qwen-Image 2.1 NFT：V1 sync + FSDP2 + vLLM-Omni 在线训练 smoke。
-# LoRA；NUM_REFERENCE_IMAGES=0..4，0 为 T2I。
-# 随机权重、合成数据和已有的内容均值 reward；无需下载真实模型。
+# NUM_REFERENCE_IMAGES selects text-to-image (0) or editing (1 to 4).
+# The smoke test uses random weights, synthetic data, and a mean-pixel reward.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,7 +24,6 @@ trap 'rm -rf -- "$work_dir"' EXIT
 model_path="$work_dir/model"
 python3 -m tests.special_e2e.build_qwen_image_21_tiny_random --output-dir "$model_path"
 
-# 复用已有 dummy prompts 和图片生成，只适配单 user 及多图占位符。
 python3 - "$work_dir" "$NUM_GPUS" "$TOTAL_TRAIN_STEPS" "$NUM_REFERENCE_IMAGES" <<'PY'
 import sys
 from pathlib import Path
