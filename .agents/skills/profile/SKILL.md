@@ -38,9 +38,9 @@ Mode constraints enforced at config load (fail-fast, not warnings):
   windows remain allowed.
 
 Not enforced anywhere, so check it by hand: rollout and reward server
-profiling needs `tool_config.torch.discrete=True`. With `False` the server's
-profiling gate stays off, start/stop are silently skipped, and no server trace
-is written.
+profiling needs its `tool_config.<tool>.discrete=True` (`torch` or `npu`). With
+`False` the server's profiling gate stays off, start/stop are silently skipped,
+and no server trace is written.
 
 ## Step 1 — Pick the tool by the question
 
@@ -59,10 +59,11 @@ trace, and it over-estimates LoRA (it counts the full DiT forward+backward).
 ## Step 2 — Profile a few lightweight steps, never a full run
 
 A full FlowGRPO step trace is hundreds of MB and slow to open. Every `examples/`
-recipe forwards `"$@"` to the same `diffusion_trainer` config and Hydra resolves
-duplicates last-wins, so **append** footprint overrides instead of editing the
-script — shrink `rollout.n`, `pipeline.num_inference_steps`, resolution, and
-batch (see the guide's lightweight recipe).
+recipe forwards `"$@"` to its trainer config (`diffusion_trainer` or
+`omni_trainer`) and Hydra resolves duplicates last-wins, so **append** footprint
+overrides instead of editing the script — shrink `rollout.n`,
+`pipeline.num_inference_steps`, resolution, and batch (see the guide's
+lightweight recipe).
 
 One step is the floor; pin these so nothing skips it:
 
@@ -92,8 +93,8 @@ an empty trace. Trainer steps drive start/stop for every role below.
 | --- | --- | --- |
 | actor train / backward | `actor_rollout_ref.actor.profiler` | `{save_path}` |
 | ref log-prob | `actor_rollout_ref.ref.profiler` | `{save_path}` |
-| generation | `actor_rollout_ref.rollout.profiler` | `{save_path}/agent_loop_rollout_replica_{rank}` |
-| reward scoring | `reward.reward_model.rollout.profiler` | `{save_path}/reward_model/agent_loop_rollout_replica_{rank}` |
+| generation | `actor_rollout_ref.rollout.profiler` | `{save_path}/agent_loop_rollout_replica_{replica_rank}` |
+| reward scoring | `reward.reward_model.rollout.profiler` | `{save_path}/reward_model/agent_loop_rollout_replica_{replica_rank}` |
 
 `nsys` is the exception: Ray writes `*.nsys-rep` under
 `/tmp/ray/session_latest/logs/nsight/` on each node (fixed by Ray) — only
@@ -104,13 +105,14 @@ These keys already exist in the composed config, so override with plain
 
 `*.rollout.profiler.ranks` are global ranks within the rollout workers, not
 replica IDs or device IDs: for replica world size `W = TP * DP * PP`, rank `r`
-selects replica `r // W`. In diffusion V1 `separate_async` the standalone
-replicas follow the `H` hybrid (colocated) replicas, so their ranks start at
-`H * W`. Derive `H` from the launcher as actor GPUs ÷ `W`
-(`trainer.nnodes * trainer.n_gpus_per_node / W` under the default pool) and put
-that number in the capture plan before selecting ranks. Concurrent NPU
-collectors must sit on physically disjoint devices — check actual placement,
-not just rank numbers.
+selects replica `r // W`, and that replica index — not the global rank you
+selected — names the `agent_loop_rollout_replica_*` directory. In diffusion V1
+`separate_async` the standalone replicas follow the `H` hybrid (colocated)
+replicas, so their ranks start at `H * W`. Derive `H` from the launcher as
+actor GPUs ÷ `W` (`trainer.nnodes * trainer.n_gpus_per_node / W` under the
+default pool) and put that number in the capture plan before selecting ranks.
+Concurrent NPU collectors must sit on physically disjoint devices — check
+actual placement, not just rank numbers.
 
 ## Routing examples
 

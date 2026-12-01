@@ -312,7 +312,8 @@ actor_rollout_ref.rollout.profiler.tool_config.torch.discrete=True
 
 `ranks` selects global ranks within the rollout workers; the owning replicas
 collect traces. Each profiled replica writes its trace to
-`{save_path}/agent_loop_rollout_replica_{rank}`, next to the actor traces.
+`{save_path}/agent_loop_rollout_replica_{replica_rank}` (named by the replica
+index, not the selected global rank), next to the actor traces.
 For diffusion V1 rollout collection, keep
 `global_profiler.profile_continuous_steps=False`. V1 rejects continuous-step profiling
 when rollout profiling is enabled and profiling steps are configured;
@@ -342,8 +343,8 @@ The trainer starts/stops it around the phase where the servers actually
 score: the generation phase when reward computation streams with the rollout
 (`reward.reward_model.enable_resource_pool=True`), or the reward phase in
 colocate mode. Each profiled replica writes to
-`{save_path}/reward_model/agent_loop_rollout_replica_{rank}`, keeping reward
-traces apart from the actor rollout ones.
+`{save_path}/reward_model/agent_loop_rollout_replica_{replica_rank}`,
+keeping reward traces apart from the actor rollout ones.
 
 ### 7. Ascend NPU profiling (`npu`)
 
@@ -400,7 +401,7 @@ bash "$RECIPE" \
 The example selects actor rank 0 and the rollout replica that owns global rank 0.
 A tensor-parallel rollout engine collects across its whole replica. Profiling
 output is saved under `./outputs/profile`, with rollout output in a
-`agent_loop_rollout_replica_{rank}` subdirectory. To collect all ranks, set
+`agent_loop_rollout_replica_{replica_rank}` subdirectory. To collect all ranks, set
 `all_ranks=True` separately for each role. Profiling is disabled by default;
 select the global steps and explicitly enable each role to collect traces.
 These fields already exist, so use plain `key=value` overrides without a `+` prefix.
