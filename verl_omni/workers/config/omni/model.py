@@ -96,6 +96,8 @@ class OmniModelConfig(BaseConfig):
     override_config: dict = field(default_factory=dict)
 
     # training flags
+    # Freeze the media encoders in adapters that expose this option.
+    freeze_encoder_towers: bool = False
     enable_gradient_checkpointing: bool = True
     enable_activation_offload: bool = False
     use_remove_padding: bool = True
