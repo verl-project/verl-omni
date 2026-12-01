@@ -15,7 +15,7 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -222,3 +222,71 @@ def test_causal_mask_shim_leaves_compatible_signature_unchanged():
     ):
         assert not adapter.patch_veomni_causal_mask_kwargs()
         assert modeling.create_causal_mask is create_causal_mask
+
+
+def test_causal_mask_shim_is_noop_when_generated_module_is_absent(monkeypatch):
+    def create_causal_mask(config, inputs_embeds):
+        return config, inputs_embeds
+
+    for key in [name for name in sys.modules if name == "veomni" or name.startswith("veomni.")]:
+        monkeypatch.delitem(sys.modules, key, raising=False)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.masking_utils",
+        SimpleNamespace(create_causal_mask=create_causal_mask),
+    )
+    for name in (
+        "veomni",
+        "veomni.models",
+        "veomni.models.transformers",
+        "veomni.models.transformers.qwen3_omni_moe",
+    ):
+        pkg = ModuleType(name)
+        pkg.__path__ = []
+        monkeypatch.setitem(sys.modules, name, pkg)
+    monkeypatch.setitem(sys.modules, "veomni.models.transformers.qwen3_omni_moe.generated", None)
+
+    assert not adapter.patch_veomni_causal_mask_kwargs()
+
+
+def test_causal_mask_shim_reraises_when_veomni_is_missing(monkeypatch):
+    def create_causal_mask(config, inputs_embeds):
+        return config, inputs_embeds
+
+    for key in [name for name in sys.modules if name == "veomni" or name.startswith("veomni.")]:
+        monkeypatch.delitem(sys.modules, key, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.masking_utils",
+        SimpleNamespace(create_causal_mask=create_causal_mask),
+    )
+    monkeypatch.setitem(sys.modules, "veomni", None)
+
+    with pytest.raises(ModuleNotFoundError) as exc_info:
+        adapter.patch_veomni_causal_mask_kwargs()
+    assert exc_info.value.name in {"veomni", "veomni.models"}
+
+
+def test_causal_mask_shim_reraises_transitive_missing_dependency(monkeypatch):
+    def create_causal_mask(config, inputs_embeds):
+        return config, inputs_embeds
+
+    class _BrokenGeneratedModule(ModuleType):
+        def __getattr__(self, name):
+            raise ModuleNotFoundError("No module named 'flash_attn'", name="flash_attn")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.masking_utils",
+        SimpleNamespace(create_causal_mask=create_causal_mask),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "veomni.models.transformers.qwen3_omni_moe.generated",
+        _BrokenGeneratedModule("veomni.models.transformers.qwen3_omni_moe.generated"),
+    )
+
+    with pytest.raises(ModuleNotFoundError) as exc_info:
+        adapter.patch_veomni_causal_mask_kwargs()
+    assert exc_info.value.name == "flash_attn"
