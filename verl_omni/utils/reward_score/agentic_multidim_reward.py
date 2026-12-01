@@ -52,10 +52,7 @@ TOOL_OBS_LINE_RE = re.compile(
     r")\b.*$"
 )
 REFLECTION_RE = re.compile(r"\bReflection\s*:", re.IGNORECASE)
-BLOCKED_RE = re.compile(
-    r"\b(?:blocked_after_yes|blocked_after_max_passes)=1\b|generate_image blocked:",
-    re.IGNORECASE,
-)
+_BLOCKED_GENERATE_RE = re.compile(r"^generate_image blocked:", re.IGNORECASE)
 _GENERATE_OK_RE = re.compile(r"\bagentic_tool\s+ok=1\b", re.IGNORECASE)
 _PATH_RE = re.compile(r"\bpath=([^\s'\"]+)", re.IGNORECASE)
 _JUDGE_PATH_RE = re.compile(r"^[ \t]*path=([^\s'\"]+)", re.IGNORECASE | re.MULTILINE)
@@ -152,8 +149,7 @@ class Trajectory:
             replaced by spaces to preserve their offsets.
         observations: Matched runtime tool responses that passed provenance checks.
         forced_reflection_ends: End offsets of runtime-injected reflection turns.
-        blocked: Whether a block marker appeared in a runtime tool response, or in
-            the input text when runtime messages were not supplied.
+        blocked: Whether a matched generation response reported a block.
     """
 
     text: str
@@ -194,7 +190,7 @@ class TrajectoryAssessment:
         """Resolve provenance, calls, verdicts, and the final policy decision."""
         trajectory = resolve_runtime_trajectory(messages)
         if trajectory is None:
-            trajectory = Trajectory(text, (), bool(BLOCKED_RE.search(text)))
+            trajectory = Trajectory(text, (), False)
         calls = extract_tool_calls(trajectory.text)
         judges = trusted_judges(trajectory.observations)
         last_generate = max((obs.end for obs in trajectory.observations if obs.name == "generate_image"), default=0)
@@ -207,7 +203,7 @@ class TrajectoryAssessment:
             _decision=terminal_decision(trajectory, terminal_judges),
             _successful_generates=sum(obs.name == "generate_image" for obs in trajectory.observations),
             _judge_failed=sum(obs.name == "judge_image" for obs in trajectory.observations) - len(judges),
-            _blocked=trajectory.blocked or bool(BLOCKED_RE.search(trajectory.text)),
+            _blocked=trajectory.blocked,
             _rewrites_after_yes=generates_after_first_yes(calls, judges),
         )
 
@@ -261,7 +257,8 @@ class TrajectoryAssessment:
         names = [tool_name(call) for _, _, call in self._calls]
         generate_indices = [index for index, name in enumerate(names) if name == "generate_image"]
         judge_indices = [index for index, name in enumerate(names) if name == "judge_image"]
-        plan_lines = extract_plan_lines(text)
+        first_call_start = self._calls[0][0] if self._calls else len(text)
+        plan_lines = extract_plan_lines(text[:first_call_start])
         submission_images = (
             sum(obs.name == "generate_image" and obs.end < self._judges[0].end for obs in self._trajectory.observations)
             if task_type == "reflect" and self._judges
@@ -318,8 +315,7 @@ def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
     latest successful ``generate_image`` image, both when called and when answered.
     Tool-call markup inside assistant ``content`` is dropped: only structured
     ``tool_calls`` are re-rendered, so policy-authored markup cannot pose as a call.
-    A runtime block marker in any tool response sets ``blocked``, including the
-    responses that are not trusted as observations.
+    A matched generation refusal sets ``blocked``.
     """
     if not isinstance(messages, list):
         return None
@@ -360,7 +356,6 @@ def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
             parts.append(content + "\n")
             position += len(content) + 1
         elif role == "tool":
-            blocked = blocked or bool(BLOCKED_RE.search(content))
             call_id = message.get("tool_call_id")
             queue = pending.get(call_id) if isinstance(call_id, str) else None
             if not queue:
@@ -368,8 +363,11 @@ def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
             name, image_at_call = queue.popleft()
             if message.get("name", name) != name:
                 continue
-            status = _PROMPT_ECHO_RE.sub("", content)
             if name == "generate_image":
+                status = _PROMPT_ECHO_RE.sub("", content)
+                if _BLOCKED_GENERATE_RE.match(status.lstrip()):
+                    blocked = True
+                    continue
                 paths = _PATH_RE.findall(status)
                 if not _GENERATE_OK_RE.search(status):
                     continue

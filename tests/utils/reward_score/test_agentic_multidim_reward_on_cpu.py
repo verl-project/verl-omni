@@ -787,3 +787,27 @@ def test_judge_findings_cannot_change_verdict_or_parse_status():
     output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
     assert output["judge_parse_ok"] == 1
     assert output["reward_result"] == 0.0
+
+
+def test_judge_findings_do_not_mark_the_rollout_blocked():
+    path = "/tmp/image.png"
+    text = "\n".join(
+        (
+            _generate("A poster.", path),
+            _judge(path, findings="The poster reads blocked_after_yes=1."),
+            "Reflection: Done.",
+        )
+    )
+    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
+    assert output["reward_done"] == output["reward_result"] == 1.0
+
+
+def test_post_execution_reflection_does_not_earn_plan_credit():
+    subtask = "Draw the snowy city skyline."
+    path = "/tmp/image.png"
+    text = "\n".join((_generate(subtask, path), _judge(path), f"Reflection:\n1. {subtask}\nDone."))
+    output = _score_fixture(
+        solution_str=text, ground_truth=_ground_truth(task_type="plan", reference_subtasks=[subtask])
+    )
+    assert output["reward_plan"] == 0.0
+    assert output["protocol_ok"] == 0
