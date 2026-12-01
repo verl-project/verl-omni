@@ -65,13 +65,10 @@ class SQUIMScorer(RewardScorer):
                 if sample_rate != _frozen._TARGET_SAMPLE_RATE:
                     import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
 
-                    waveform = torchaudio.functional.resample(
-                        waveform, sample_rate, _frozen._TARGET_SAMPLE_RATE
-                    )
+                    waveform = torchaudio.functional.resample(waveform, sample_rate, _frozen._TARGET_SAMPLE_RATE)
                 if waveform.numel() < _frozen._MODEL_MIN_SAMPLES:
                     raise ValueError(
-                        f"SQUIM scorer received too short a waveform "
-                        f"({waveform.numel()} samples at 16 kHz)."
+                        f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz)."
                     )
                 results[index] = _frozen._score_prepared(waveform, weights, self.model, self.device)
             except Exception as error:  # noqa: BLE001 — per-request isolation is the contract
@@ -81,13 +78,13 @@ class SQUIMScorer(RewardScorer):
 
 async def compute_score_squim_batched(
     data_source: str,
-    ground_truth: str,
+    ground_truth: str | None,
     extra_info: dict,
-    reward_model,
+    reward_model: Any,
     *,
-    solution_audio=None,
-    batch=None,
-    **kwargs,
+    solution_audio: tuple | list | None = None,
+    batch: Any | None = None,
+    **kwargs: Any,
 ) -> dict:
     """Submit one sample to the batched SQUIM scorer hosted by ``reward_model``.
 

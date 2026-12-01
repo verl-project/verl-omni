@@ -23,8 +23,8 @@ from verl_omni.utils.reward_score.scorers.base import RewardScorer
 # Importing a scorer module registers it; add each new scorer module here.
 from verl_omni.utils.reward_score.scorers.clap import CLAPScorer
 from verl_omni.utils.reward_score.scorers.pickscore import PickScoreScorer
-from verl_omni.utils.reward_score.scorers.squim import SQUIMScorer
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers, register_scorer
+from verl_omni.utils.reward_score.scorers.squim import SQUIMScorer
 
 __all__ = [
     "CLAPScorer",

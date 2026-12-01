@@ -1,6 +1,0 @@
-{
-  "tests/utils/reward_score/test_talker_length_control_reward_on_cpu.py::test_score_peaks_at_target_length[20-0.5]": true,
-  "tests/utils/reward_score/test_talker_length_control_reward_on_cpu.py::test_score_peaks_at_target_length[160-0.5]": true,
-  "tests/pipelines/test_minicpm_talker_adapter_on_cpu.py::TestConditioning::test_sum_of_embeddings": true,
-  "tests/workers/rollout/rollout_vllm/test_vllm_omni_strategy_on_cpu.py": true
-}

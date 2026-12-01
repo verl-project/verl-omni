@@ -96,13 +96,12 @@ def _silence_floor() -> dict[str, float]:
         "squim_sisdr": _SISDR_RANGE_DB[0],
     }
 
+
 _MODEL_CACHE: dict[str, tuple] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
 def _load_model(device: str):
-    import torchaudio  # the omni extra; deferred so plain imports stay lean
-
     from torchaudio.pipelines import SQUIM_OBJECTIVE
 
     model = SQUIM_OBJECTIVE.get_model()
