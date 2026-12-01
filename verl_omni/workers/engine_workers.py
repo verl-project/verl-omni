@@ -19,14 +19,14 @@ import os
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from itertools import chain
 from typing import Optional
 
 import torch
 from codetiming import Timer
-from omegaconf import DictConfig, open_dict
+from omegaconf import MISSING, DictConfig, open_dict
 from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -54,6 +54,7 @@ from verl.workers.config import (
     RolloutConfig,
     TrainingWorkerConfig,
 )
+from verl.workers.config.distillation import DistillationTeacherModelConfig
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
 from verl.workers.utils.losses import ppo_loss
@@ -611,6 +612,116 @@ def build_teacher_training_config(
     return teacher_training_config
 
 
+def _duplex_agent_loop_selected(rollout_cfg: DictConfig) -> bool:
+    """True when the rollout runs the duplex agent loop.
+
+    The duplex loop is the marker that batches carry ``duplex_replay``
+    payloads: only then do forwards need the two-stage log-probability
+    measure a training-side teacher must reproduce.
+    """
+    agent_cfg = rollout_cfg.get("agent", None) if rollout_cfg is not None else None
+    if not agent_cfg:
+        return False
+    for key in ("default_agent_loop", "agent_loop"):
+        value = agent_cfg.get(key, None)
+        if value == "omni_duplex_agent":
+            return True
+    return False
+
+
+def build_omni_teacher_training_config(
+    config: DictConfig,
+    model_config: OmniModelConfig,
+    teacher_model_config: DistillationTeacherModelConfig,
+) -> TrainingWorkerConfig:
+    """Derive the frozen omni AR teacher's training config from the ref-shaped scoring config.
+
+    The duplex teacher scores the same replay the actor consumes: its
+    ``TrainingWorker`` keeps the student's model layout — the
+    stage, the dense (non-packed) layout, the token budgets — but re-derives
+    everything checkpoint-owned from the teacher's path: weights, tokenizer,
+    processor, and HF config all load from the teacher directory, because the
+    two-stage log-probability measure resolves its forbidden token ids through
+    the teacher's own files. Training-only knobs (LoRA, MTP) are dropped — the
+    teacher is frozen. The engine/optimizer/checkpoint blocks come from the
+    ref-shaped scoring config, exactly like the frozen reference policy.
+    """
+    # Normalize the ref block's log_prob_* keys the way the reference-policy
+    # construction does (init_model's ref branch): the raw schema stores the
+    # scoring knobs as ``log_prob_*`` and FSDPActorConfig rejects them.
+    with open_dict(config.ref):
+        config.ref.ppo_mini_batch_size = config.actor.ppo_mini_batch_size
+        config.ref.ppo_micro_batch_size_per_gpu = config.ref.pop("log_prob_micro_batch_size_per_gpu", None)
+        config.ref.ppo_micro_batch_size = config.ref.pop("log_prob_micro_batch_size", None)
+        config.ref.use_dynamic_bsz = config.ref.pop("log_prob_use_dynamic_bsz", False)
+        config.ref.ppo_max_token_len_per_gpu = config.ref.pop("log_prob_max_token_len_per_gpu", None)
+        # The omni adapters leave their frozen encoder towers unsharded
+        # (``get_fsdp_ignored_module_names``) — an FSDP2-only layout — so the
+        # teacher engine must run fsdp2 whatever the ref block says. The model
+        # itself is fully frozen (``frozen_model``: the adapter freezes every
+        # parameter at configure time, so the unsharded towers satisfy FSDP2's
+        # frozen-required contract without LoRA's peft freezing). And the
+        # teacher owns its dedicated GPUs: keep it resident there — param
+        # offload juggles devices around the forward_only engine's to() no-op
+        # and strands the replay's mel features off the (auto-loaded) weights'
+        # device.
+        config.ref.strategy = "fsdp2"
+        config.ref.fsdp_config.param_offload = False
+        config.ref.fsdp_config.optimizer_offload = False
+    teacher_config = omega_conf_to_dataclass(config.ref)
+    re_derived = {
+        # Resolved from the teacher's path by ``OmniModelConfig.__post_init__``.
+        "path",
+        "local_path",
+        "hf_config_path",
+        "local_hf_config_path",
+        "tokenizer_path",
+        "local_tokenizer_path",
+        "tokenizer",
+        "processor",
+        "hf_config",
+        "architecture",
+        "architectures",
+        "share_embeddings_and_output_weights",
+        # The teacher is frozen: no LoRA targeting, no adapters, no MTP.
+        "lora_rank",
+        "lora_alpha",
+        "lora",
+        "lora_adapter_path",
+        "target_modules",
+        "target_parameters",
+        "exclude_modules",
+        "policy_state_adapters",
+        "mtp",
+    }
+    carried = {}
+    for field_info in fields(model_config):
+        if field_info.name in re_derived:
+            continue
+        value = getattr(model_config, field_info.name)
+        if value is MISSING:
+            continue
+        carried[field_info.name] = value
+    carried["path"] = teacher_model_config.model_path
+    carried["frozen_model"] = True
+    teacher_model_cfg = OmniModelConfig(**carried)
+    teacher_config.model_config = teacher_model_cfg
+    teacher_training_config = TrainingWorkerConfig(
+        model_type=teacher_model_cfg.get("model_type", "language_model"),
+        model_config=teacher_model_cfg,
+        engine_config=teacher_config.engine,
+        optimizer_config=teacher_config.optim,
+        checkpoint_config=teacher_config.checkpoint,
+    )
+    teacher_training_config.engine_config.infer_micro_batch_size_per_gpu = resolve_teacher_infer_micro_batch_size(
+        config
+    )
+    teacher_training_config.engine_config.use_remove_padding = teacher_model_cfg.get("use_remove_padding", False)
+    teacher_training_config.engine_config.use_dynamic_bsz = teacher_config.use_dynamic_bsz
+    teacher_training_config.engine_config.infer_max_token_len_per_gpu = teacher_config.ppo_max_token_len_per_gpu
+    return teacher_training_config
+
+
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """Hybrid worker that includes actor model, rollout and optional ref model.
     For standalone actor or rollout, use ActorWorker or BaseRollout respectively.
@@ -676,6 +787,52 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def _build_duplex_teacher(self, model_config) -> None:
+        """Build this worker's frozen duplex-teacher TrainingWorkers (role: ``teacher``).
+
+        Wraps the ref-shaped scoring config, loads each teacher checkpoint,
+        and moves the unsharded encoder towers to the worker's device — the
+        CPUOffloadPolicy the forward_only engine config forces streams the
+        managed params per forward but leaves the towers wherever weight
+        loading put them.
+        """
+        if self.config.actor.strategy not in ("fsdp", "fsdp2"):
+            raise NotImplementedError(
+                f"The duplex distillation teacher supports fsdp/fsdp2, got {self.config.actor.strategy!r}."
+            )
+        distillation_config = omega_conf_to_dataclass(self.distillation_config)
+        if distillation_config.nnodes == 0:
+            raise ValueError(
+                "The duplex distillation teacher needs its own resource pool "
+                "(distillation.nnodes > 0); the in-actor layout is not supported."
+            )
+        teacher_models = distillation_config.teacher_models
+        if self.teacher_key is not None:
+            teacher_models = {self.teacher_key: teacher_models[self.teacher_key]}
+        for key, teacher_model_config in teacher_models.items():
+            teacher_training_config = build_omni_teacher_training_config(
+                config=self.config,
+                model_config=model_config,
+                teacher_model_config=teacher_model_config,
+            )
+            teacher = TrainingWorker(config=teacher_training_config)
+            teacher.reset()
+            self._move_unsharded_towers_to_device(teacher)
+            self.teachers[key] = teacher
+        # all teachers share the worker's DP layout, so one mesh serves every teacher
+        self.set_dispatch_collect(mesh_name="teacher", **next(iter(self.teachers.values())).get_dispatch_collect())
+
+    @staticmethod
+    def _move_unsharded_towers_to_device(teacher: TrainingWorker) -> None:
+        """Move the encoder towers the omni adapters keep unsharded onto the GPU."""
+        from verl.utils.device import get_device_id
+
+        device = get_device_id()
+        for tower_name in ("apm", "vpm", "resampler"):
+            tower = getattr(teacher.engine.module, tower_name, None)
+            if tower is not None:
+                tower.to(device)
+
     def init_model(self):
         model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
             self.config.model
@@ -862,6 +1019,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.set_dispatch_collect(
                     mesh_name="teacher", **next(iter(self.teachers.values())).get_dispatch_collect()
                 )
+        # 2.6 build the frozen training-side teacher for duplex AR on-policy
+        # distillation: the engine-side teacher loop cannot
+        # produce the two-stage masked measure duplex actions need, so a
+        # dedicated ``teacher``-role worker scores the same replay trainer-side.
+        elif (
+            self.distillation_enabled
+            and model_config.get("model_type", "language_model") == "omni_model"
+            and _duplex_agent_loop_selected(self.config.rollout)
+        ):
+            if "teacher" in self.role:
+                self._build_duplex_teacher(model_config)
 
         # Rollout weight-sync knobs. Initialized for every role, not only when
         # "rollout" is in self.role: with a separate rollout, update_weights()
@@ -942,6 +1110,39 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_routing_replay_flag(enabled=False)
     def infer_teacher_batch(self, data: TensorDict) -> TensorDict:
         teacher_key = tu.pop(data, key="teacher_key")
+        output = self.teachers[teacher_key].infer_batch(data=data)
+        return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="teacher"))
+    @DistProfiler.annotate(color="olive", role="duplex_teacher_logprobs")
+    @_with_routing_replay_flag(enabled=False)
+    def compute_teacher_logprobs(self, data: TensorDict) -> TensorDict:
+        """Score a duplex batch under the frozen teacher's two-stage joint.
+
+        The duplex AR teacher path: the same replay the
+        actor consumes — prompt, response, audio bounds, and the
+        ``duplex_replay`` payloads riding the non-tensor columns — goes through
+        the teacher's own forward. The pipeline hooks apply unchanged: the
+        teacher's audio tower encodes the replay's mel clips and
+        ``prepare_model_outputs`` converts the teacher logits to the engine's
+        two-stage joint at every masked response position, so the teacher and
+        the student are measured under the same probability-processing
+        convention. No gradient flows through the teacher.
+        """
+        if not self.teachers:
+            raise RuntimeError(
+                "compute_teacher_logprobs reached a worker with no teacher built; the duplex OPD "
+                "teacher requires a distillation resource pool (distillation.nnodes > 0)."
+            )
+        teacher_key = tu.pop(data, key="teacher_key", default=None)
+        if teacher_key is None:
+            if len(self.teachers) != 1:
+                raise ValueError(
+                    f"Multiple teachers configured ({sorted(self.teachers)}) but no teacher_key routed the batch; "
+                    "set distillation.teacher_key."
+                )
+            teacher_key = next(iter(self.teachers))
+        tu.assign_non_tensor(data, compute_loss=False, calculate_entropy=False)
         output = self.teachers[teacher_key].infer_batch(data=data)
         return output.cpu() if output is not None else None
 

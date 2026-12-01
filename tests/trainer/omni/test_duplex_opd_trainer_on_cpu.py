@@ -1,0 +1,215 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU contracts for the duplex OPD trainer wiring."""
+
+import pytest
+import torch
+from hydra import compose, initialize_config_module
+from tensordict import TensorDict
+
+from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync, _duplex_teacher_columns
+
+DUPLEX_OVERRIDES = [
+    "actor_rollout_ref.rollout.agent.default_agent_loop=omni_duplex_agent",
+    "distillation.enabled=true",
+]
+
+
+def _trainer_with_overrides(overrides):
+    with initialize_config_module(config_module="verl_omni.trainer.config", version_base=None):
+        config = compose(config_name="omni_trainer", overrides=overrides)
+    trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
+    trainer.config = config
+    return trainer
+
+
+def test_duplex_opd_gate_requires_distillation_and_the_duplex_loop():
+    duplex = _trainer_with_overrides(DUPLEX_OVERRIDES)
+    assert duplex._duplex_opd_enabled() is True
+
+    plain_agent = _trainer_with_overrides(
+        [
+            "actor_rollout_ref.rollout.agent.default_agent_loop=omni_agent",
+            "distillation.enabled=true",
+        ]
+    )
+    assert plain_agent._duplex_opd_enabled() is False
+
+    no_distillation = _trainer_with_overrides(
+        ["actor_rollout_ref.rollout.agent.default_agent_loop=omni_duplex_agent"]
+    )
+    assert no_distillation._duplex_opd_enabled() is False
+
+
+def test_get_teacher_client_hands_the_duplex_worker_a_keyed_stub():
+    trainer = _trainer_with_overrides(
+        DUPLEX_OVERRIDES + ["distillation.teacher_models.teacher_model.model_path=/models/teacher-omni"]
+    )
+    clients = trainer.get_teacher_client()
+    # The keys follow the PARSED dataclass (a single teacher with key=null
+    # resolves to "default"), not the raw OmegaConf entry name — the
+    # worker-side manager constructs from the parsed form.
+    from verl.utils.config import omega_conf_to_dataclass
+
+    parsed = omega_conf_to_dataclass(trainer.config.distillation)
+    assert set(clients.keys()) == set(parsed.teacher_models.keys()) == {"default"}
+    assert all(client is None for client in clients.values())
+
+
+def test_duplex_teacher_columns_pass_nested_forward_output_through():
+    log_probs = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7]),
+        offsets=torch.tensor([0, 4, 7]),
+    )
+    input_ids = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([1, 2, 3, 4, 5, 6, 7]),
+        offsets=torch.tensor([0, 4, 7]),
+    )
+
+    columns = _duplex_teacher_columns(log_probs, input_ids)
+
+    assert set(columns.keys()) == {"teacher_logprobs", "teacher_ids"}
+    # Full prompt+response coverage, nested, one value per position — the
+    # layout the distillation loss's no_padding_2_padding consumes.
+    assert columns["teacher_logprobs"].is_nested
+    assert columns["teacher_ids"].is_nested
+    assert columns["teacher_ids"].dtype == torch.int64
+    assert columns.batch_size == (2,)
+    torch.testing.assert_close(columns["teacher_logprobs"].values(), log_probs.values())
+    torch.testing.assert_close(columns["teacher_ids"].values(), torch.tensor([1, 2, 3, 4, 5, 6, 7]))
+    assert torch.equal(columns["teacher_logprobs"].offsets(), torch.tensor([0, 4, 7]))
+
+
+def test_duplex_teacher_columns_reject_dense_and_misaligned_inputs():
+    with pytest.raises(RuntimeError, match="must stay nested"):
+        _duplex_teacher_columns(torch.zeros(2, 5), torch.zeros(2, 5, dtype=torch.int64))
+
+    log_probs = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([-0.1, -0.2, -0.3, -0.4, -0.5]),
+        offsets=torch.tensor([0, 2, 5]),
+    )
+    input_ids = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([1, 2, 3, 4, 5]),
+        offsets=torch.tensor([0, 3, 5]),
+    )
+    with pytest.raises(RuntimeError, match="columns disagree"):
+        _duplex_teacher_columns(log_probs, input_ids)
+
+
+def test_duplex_teacher_columns_fail_closed_on_nonfinite_score():
+    log_probs = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([0.0, float("nan"), 0.0, 0.0]),
+        offsets=torch.tensor([0, 2, 4]),
+    )
+    input_ids = torch.nested.nested_tensor_from_jagged(
+        torch.tensor([1, 2, 3, 4]),
+        offsets=torch.tensor([0, 2, 4]),
+    )
+    with pytest.raises(RuntimeError, match="non-finite"):
+        _duplex_teacher_columns(log_probs, input_ids)
+
+
+def test_duplex_opd_recipe_agent_loop_manager_is_addressable():
+    from verl_omni.agent_loop.duplex_opd_agent_loop import DuplexOPDAgentLoopManagerTQ
+
+    assert DuplexOPDAgentLoopManagerTQ.__name__ == "DuplexOPDAgentLoopManagerTQ"
+    # The recipe selects it by fully-qualified name; keep the path in sync.
+    import verl_omni.agent_loop.duplex_opd_agent_loop as module
+
+    assert f"{module.__name__}.{DuplexOPDAgentLoopManagerTQ.__name__}" == (
+        "verl_omni.agent_loop.duplex_opd_agent_loop.DuplexOPDAgentLoopManagerTQ"
+    )
+
+
+def test_duplex_agent_loop_worker_never_requests_an_engine_teacher():
+    import asyncio
+
+    from verl_omni.agent_loop.duplex_opd_agent_loop import DuplexOPDAgentLoopWorker
+
+    worker = DuplexOPDAgentLoopWorker.__new__(DuplexOPDAgentLoopWorker)
+
+    # The hook is a deliberate no-op on every path — the teacher columns come
+    # from the trainer, so the rollout must never touch an engine teacher.
+    for distillation_enabled in (True, False):
+        for validate in (True, False):
+            worker.distillation_enabled = distillation_enabled
+            asyncio.run(
+                worker._compute_teacher_logprobs(
+                    output=None, prompt_ids=[1], response_ids=[2], validate=validate, sample_kwargs=None
+                )
+            )
+
+    # The stub manager behind it still fails loudly if anything reaches for an
+    # engine teacher.
+    from verl_omni.agent_loop.duplex_opd_agent_loop import _NoEngineTeacherManager
+
+    stub = _NoEngineTeacherManager()
+    with pytest.raises(NotImplementedError, match="training-side"):
+        stub.compute_teacher_logprobs_single(sequence_ids=[1])
+
+
+@pytest.mark.parametrize("same_policy", [False, True])
+def test_duplex_opd_loss_trains_only_sampled_actions(same_policy):
+    """The duplex OPD objective on a duplex-shaped batch.
+
+    A 2-token prompt plus a 6-token response window: positions 0/2/3 carry
+    sampled actions (a `<|listen|>` decision, two content tokens), positions
+    1/4/5 are structural or forced context (`<unit>`/placeholders, a forced
+    token). The teacher differs from the student at one sampled position —
+    the gradient must appear only there, exactly as the replay's
+    ``response_mask`` (1 for sampled actions) dictates.
+    """
+    from types import SimpleNamespace
+
+    from verl.trainer.distillation.losses import distillation_loss
+    from verl.workers.config import ActorConfig, DistillationLossConfig
+
+    student = torch.tensor([-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8], requires_grad=True)
+    teacher = student.detach().clone().reshape(8, 1)
+    if not same_policy:
+        # Response position 3 (teacher index 4) is a sampled action where the
+        # teacher assigns +0.4 more log-probability than the student.
+        teacher[4, 0] = -0.1
+    teacher.requires_grad_()
+    data = TensorDict(
+        {
+            "prompts": torch.tensor([[11, 12]]),
+            "responses": torch.tensor([[13, 14, 15, 16, 17, 18]]),
+            "attention_mask": torch.ones(1, 8, dtype=torch.long),
+            "response_mask": torch.tensor([[True, False, True, True, False, False]]),
+            "old_log_probs": student.detach()[1:7].reshape(1, 6),
+            "teacher_logprobs": teacher,
+            "dp_size": 1,
+            "batch_num_tokens": 1,
+            "global_batch_size": 1,
+        },
+        batch_size=[],
+    )
+    config = ActorConfig(strategy="fsdp2", rollout_n=1, ppo_micro_batch_size_per_gpu=1, loss_agg_mode="token-mean")
+    distillation = SimpleNamespace(
+        distillation_loss=DistillationLossConfig(
+            loss_mode="kl",
+            use_policy_gradient=True,
+            use_task_rewards=False,
+        )
+    )
+    loss, _ = distillation_loss(config, distillation, {"log_probs": student}, data)
+    loss.backward()
+    expected = torch.zeros(8)
+    if not same_policy:
+        # Only the sampled action moves: the gradient is the negated
+        # teacher-student log-probability gap, nowhere else.
+        expected[4] = -0.4
+    torch.testing.assert_close(student.grad, expected)
+    assert teacher.grad is None

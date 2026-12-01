@@ -138,6 +138,13 @@ class MiniCPMThinkerAdapter(OmniModelBase):
         module.prepare_inputs_for_generation = module.llm.prepare_inputs_for_generation
         # Wrap the inner decoder layers, so each becomes its own FSDP unit.
         module._no_split_modules = ["Qwen3DecoderLayer", "MiniCPMODecoderLayer"]
+        # A fully frozen model (the training-side distillation teacher) freezes
+        # everything at configure time: the unsharded-tower layout this adapter
+        # declares requires frozen parameters, and without LoRA nothing else
+        # would freeze them.
+        if model_config.get("frozen_model", False):
+            for parameter in module.parameters():
+                parameter.requires_grad_(False)
         return module
 
     @classmethod
