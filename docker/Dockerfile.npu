@@ -1,7 +1,7 @@
 # One base image per build. Defaults are the A3 row in
 # docs/start/install_npu.md. Pass BASE_IMAGE and SOC_VERSION together.
 ARG BASE_IMAGE=quay.io/ascend/cann:9.1.0-a3-ubuntu22.04-py3.12
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS base
 
 ARG SOC_VERSION=ascend910_9391
 ENV SOC_VERSION=${SOC_VERSION}
@@ -212,3 +212,18 @@ RUN echo "export VLLM_WORKER_MULTIPROC_METHOD=spawn" \
 WORKDIR /workspace
 
 CMD ["/bin/bash"]
+
+FROM base AS veomni
+RUN cd /workspace/src/verl-omni && \
+    python3 -m pip list --format=freeze | \
+    grep -Ei '^(torch|torchvision|torchaudio|torch[-_]npu|triton[-_]ascend|transformers)==' > /tmp/npu-constraints.txt && \
+    python3 -m pip install -c /tmp/npu-constraints.txt --group imagebind-reward \
+        diffusers==0.43.0 'peft>=0.22.0' 'blobfile>=3.0.0' timm && \
+    python3 -m pip install --no-deps --group veomni-diffusion && \
+    rm /tmp/npu-constraints.txt
+
+# Non-interactive trainers and their workers do not source /root/.bashrc.
+ENV LD_PRELOAD=libjemalloc.so.2${LD_PRELOAD:+:${LD_PRELOAD}}
+
+# Keep the general runtime as the default target.
+FROM base AS runtime

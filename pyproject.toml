@@ -96,6 +96,14 @@ ocr = [
     "Levenshtein",
 ]
 
+[dependency-groups]
+veomni-diffusion = ["veomni==0.1.14"]
+imagebind-reward = [
+    # imagebind.data imports pkg_resources.
+    "setuptools<82",
+    "imagebind @ git+https://github.com/facebookresearch/ImageBind.git@53680b02d7e37b19b124fa37bae4b6c98c38f5be",
+]
+
 # -------------------------------
 # tool.ruff - Linting configuration
 # -------------------------------
