@@ -59,7 +59,7 @@ train_batch_size=$((mini_bsz * n_resp_per_prompt))
 
 python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --local_save_dir "${DATA_DIR}" \
-    --train_size "${train_batch_size}" \
+    --train_size "$((train_batch_size * TOTAL_TRAIN_STEPS))" \
     --val_size 4 \
     --data_sources jpeg_compressibility
 
