@@ -46,7 +46,12 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopWorker,
     _InternalDiffusionAgentLoopOutput,
 )
-from verl_omni.agent_loop.utils import maybe_per_rollout_seeds
+from verl_omni.agent_loop.utils import (
+    derive_validation_seed,
+    maybe_per_rollout_seeds,
+    maybe_validation_seeds,
+    per_rollout_seeds_or_entropy,
+)
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
 AR_REWARD_KEY = "reward/ar"
@@ -191,6 +196,22 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
             sampling_params["repetition_penalty"] = config.val_kwargs.ar.repetition_penalty
             sampling_params["response_length"] = config.val_kwargs.ar.response_length
             sampling_params["ar_logprobs"] = False
+
+            if config.val_kwargs.seed is not None:
+                repeat_indices = batch.non_tensor_batch.get("_val_repeat_idx")
+                if repeat_indices is not None:
+                    ar_repeat_indices = np.asarray(repeat_indices, dtype=np.int64).reshape(-1)
+                else:
+                    ar_repeat_indices = np.zeros(len(batch), dtype=np.int64)
+                ar_seeds = maybe_validation_seeds(config.val_kwargs.seed, len(batch), ar_repeat_indices)
+                dit_repeat_indices = (ar_repeat_indices[:, None] * diffusion_n + np.arange(diffusion_n)).reshape(-1)
+                per_rollout_seeds = [
+                    derive_validation_seed(config.val_kwargs.seed, int(idx)) for idx in dit_repeat_indices
+                ]
+            elif diffusion_n > 1 or getattr(config.val_kwargs, "m", 1) > 1:
+                # Mirror unseeded training below: DiT repeats draw fresh entropy seeds so
+                # replicas do not collide, while AR sampling keeps unseeded behavior.
+                per_rollout_seeds = maybe_validation_seeds(None, len(batch) * diffusion_n, val_n=2)
         else:
             sampling_params["global_steps"] = batch.meta_info["global_steps"]
             # Trainer sets one global id per AR row. Expand to diffusion_n DiT rows so
@@ -201,7 +222,13 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
             if global_indices is not None:
                 ar_global_indices = np.asarray(global_indices, dtype=np.int64).reshape(-1)
                 dit_global_indices = (ar_global_indices[:, None] * diffusion_n + np.arange(diffusion_n)).reshape(-1)
-            per_rollout_seeds = maybe_per_rollout_seeds(batch.meta_info, len(batch) * diffusion_n, dit_global_indices)
+            # Unseeded DiT rows fall back to per-row entropy seeds so engine-side
+            # default seeding cannot collide across replicas; AR sampling keeps the
+            # trainer-seeded-or-unseeded behavior (AR rollout diversity does not go
+            # through vLLM-Omni's request seeding).
+            per_rollout_seeds = per_rollout_seeds_or_entropy(
+                batch.meta_info, len(batch) * diffusion_n, dit_global_indices
+            )
             ar_seeds = maybe_per_rollout_seeds(batch.meta_info, len(batch), ar_global_indices)
 
         if "agent_name" not in batch.non_tensor_batch:
@@ -391,7 +418,7 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
     ) -> None:
         """Populate AR ``rm_scores`` from per-image ``reward/ar`` in diffusion reward extras.
 
-        Mirrors ``PolicyGradientRayTrainer._extract_ar_reward_tensor`` for a single AR row
+        Mirrors ``CompositePolicyGradientRayTrainer._extract_ar_reward_tensor`` for a single AR row
         and ``len(diffusion_internals)`` diffusion samples.
         """
         if output.ar_reward_score is not None or self.reward_loop_worker_handles is None or not diffusion_internals:
