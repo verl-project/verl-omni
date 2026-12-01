@@ -27,12 +27,13 @@ support claims.
 | Entrypoint | Selected by | Step-based profiling support |
 | --- | --- | --- |
 | `main_diffusion` (legacy) | `main_diffusion` called directly, or `main_diffusion_v1` with an explicit `trainer.use_v1=False` — it falls back to the legacy trainer | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
-| `main_diffusion_v1` | `trainer.use_v1=True` (the default); mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run |
+| `main_diffusion_v1` | `trainer.use_v1=True` (the default); mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run; `torch_memory` unverified |
 | `main_omni` (PPO V1) | every omni run except offline DPO (`algorithm.sample_source=offline` + `algorithm.trainer_type=direct_preference`) | `npu` documented (recipe 7); other tools come from upstream verl's PPO V1 — check `profiler.md` and the upstream guides before claiming them |
 
 Label every plan item **validated / unverified / unsupported**, and re-check
 `profiler.md` before claiming support — the matrix moves often (#641, #852,
-#839).
+#839). A combination neither this table nor the guide states is
+**unverified**, not supported.
 
 Mode constraints enforced at config load (fail-fast, not warnings):
 
@@ -165,7 +166,7 @@ time becomes an empty trace at collection time.
 
 ## Further reading
 
-- `docs/perf/profiler.md` — authoritative config surface, recipes, support matrix.
+- `docs/perf/profiler.md` — authoritative config surface and recipes. It has no matrix of its own: the per-trainer support matrix is Step 0 above, re-checked against the guide's per-recipe validation notes (recipe 4 carries the diffusion V1 statement).
 - `docs/perf/diffusion_mfu.md` — MFU reporting and adding an estimator.
 - `docs/start/rl_insight.md` — online observability dashboards.
 
