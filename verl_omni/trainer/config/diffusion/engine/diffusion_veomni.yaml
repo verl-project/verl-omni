@@ -69,7 +69,10 @@ cross_entropy_loss_implementation: eager
 # RMSNorm backend selector.
 rms_norm_implementation: eager
 
-# SwiGLU backend selector.
+# Gated MLP backend selector.
+gated_mlp_implementation: eager
+
+# SwiGLU backend selector (deprecated alias for gated_mlp_implementation).
 swiglu_mlp_implementation: eager
 
 # Rotary position embedding backend selector.

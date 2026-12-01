@@ -20,6 +20,7 @@ without downloading weights. Requires the GPU training environment with VeOmni.
 import argparse
 import os
 import tempfile
+from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,13 +30,63 @@ from build_qwen3_omni_tiny_random import _build_tiny_config
 from tensordict import TensorDict
 from transformers import AutoConfig
 from veomni.arguments import OpsImplementationConfig
-from veomni.distributed.parallel_state import init_parallel_state
+from veomni.distributed import parallel_state
 from veomni.models.auto import build_foundation_model
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
 from verl.workers.config import VeOmniEngineConfig, VeOmniOptimizerConfig
 
 from verl_omni.workers.engine.veomni.omni_impl import OmniVeOmniEngine
+
+
+def _init_parallel_state() -> None:
+    """Initialize 2-GPU EP=2 FSDP2 parallel state across VeOmni 0.1.12 and 0.1.14+."""
+    if hasattr(parallel_state, "init_parallel_state_from_config"):
+        from veomni.arguments import AcceleratorConfig, FSDPConfig
+
+        accelerator = AcceleratorConfig(
+            dp_replicate_size=1,
+            dp_shard_size=2,
+            ep_size=2,
+            ulysses_size=1,
+            fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
+        )
+        parallel_state.init_parallel_state_from_config(accelerator, name=None)
+        return
+    parallel_state.init_parallel_state(dp_size=2, dp_replicate_size=1, dp_shard_size=2, extra_parallel_sizes=(2,))
+
+
+def _build_engine_ops_kwargs(
+    ops: OpsImplementationConfig,
+    attn_implementation: str,
+    engine_config_cls: type = VeOmniEngineConfig,
+) -> dict[str, str]:
+    """Forward non-None VeOmni op defaults into VeOmniEngineConfig across 0.1.12 and 0.1.14+."""
+    engine_fields = {f.name for f in fields(engine_config_cls)}
+    kwargs: dict[str, str] = {"attn_implementation": attn_implementation}
+    for name in (
+        "moe_implementation",
+        "cross_entropy_loss_implementation",
+        "rms_norm_implementation",
+        "rotary_pos_emb_implementation",
+        "load_balancing_loss_implementation",
+    ):
+        value = getattr(ops, name, None)
+        if value is not None and name in engine_fields:
+            kwargs[name] = value
+
+    for source, fallback in (
+        ("gated_mlp_implementation", "swiglu_mlp_implementation"),
+        ("swiglu_mlp_implementation", "gated_mlp_implementation"),
+    ):
+        value = getattr(ops, source, None)
+        if value is None:
+            continue
+        target = source if source in engine_fields else fallback
+        if target in engine_fields:
+            kwargs[target] = value
+        break
+    return kwargs
 
 
 def _build_checkpoint(path):
@@ -98,20 +149,15 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
         enable_gradient_checkpointing=True,
         enable_activation_offload=False,
     )
-    # Use VeOmni's native defaults rather than verl's conservative eager
-    # defaults for the Qwen3 ops. The CPU checkpoint fixture above is separate.
+    # Forward non-None VeOmni op defaults (v0.1.12); on v0.1.14+, unset (None)
+    # op selectors fall back to VeOmniEngineConfig's str defaults ("eager").
+    # The CPU checkpoint fixture above is separate.
     ops = OpsImplementationConfig(attn_implementation=attn_implementation, moe_implementation=moe_implementation)
     engine = OmniVeOmniEngine(
         model_config=model_config,
         engine_config=VeOmniEngineConfig(
             expert_parallel_size=2,
-            attn_implementation=attn_implementation,
-            moe_implementation=ops.moe_implementation,
-            cross_entropy_loss_implementation=ops.cross_entropy_loss_implementation,
-            rms_norm_implementation=ops.rms_norm_implementation,
-            swiglu_mlp_implementation=ops.swiglu_mlp_implementation,
-            rotary_pos_emb_implementation=ops.rotary_pos_emb_implementation,
-            load_balancing_loss_implementation=ops.load_balancing_loss_implementation,
+            **_build_engine_ops_kwargs(ops, attn_implementation=attn_implementation),
         ),
         optimizer_config=VeOmniOptimizerConfig(lr=1e-5, total_training_steps=2),
         checkpoint_config=CheckpointConfig(),
@@ -217,7 +263,7 @@ def main():
     try:
         if dist.get_world_size() != 2:
             raise ValueError("This backend smoke test requires exactly two GPUs on one node.")
-        init_parallel_state(dp_size=2, dp_replicate_size=1, dp_shard_size=2, extra_parallel_sizes=(2,))
+        _init_parallel_state()
         with tempfile.TemporaryDirectory(prefix="qwen3-veomni-smoke-") as local_dir:
             shared = [local_dir if dist.get_rank() == 0 else None]
             dist.broadcast_object_list(shared, src=0)
