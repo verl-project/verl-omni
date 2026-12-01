@@ -382,6 +382,108 @@ class ARStrategy(OmniStrategyBase):
             return self._weight_sync_stage_ids
         return None
 
+    def _prepare_prompt(
+        self,
+        request: OmniRolloutRequest,
+        prompt_ids: list[int],
+        multi_modal_data: dict[str, Any],
+        mm_processor_kwargs: Optional[dict[str, Any]],
+    ) -> tuple[Optional[dict[str, Any]], list[int]]:
+        """Run the rollout adapter's prompt preparation and validate its output.
+
+        Returns the adapter-prepared prompt (``None`` when the adapter does not
+        prepare one) and the effective token ids the engine will see.
+        """
+        prompt = None
+        if self._rollout_adapter is not None:
+            prompt = self._rollout_adapter.prepare_engine_prompt(
+                prompt_ids=prompt_ids,
+                model_config=self.server.model_config,
+                multi_modal_data=multi_modal_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+            if prompt is not None:
+                if not isinstance(prompt, dict):
+                    raise TypeError(f"An omni rollout adapter must return a dict or None, got {type(prompt).__name__}.")
+                if "prompt_token_ids" not in prompt:
+                    raise RuntimeError("An adapter-prepared omni prompt must contain prompt_token_ids.")
+        effective_prompt_ids = prompt["prompt_token_ids"] if prompt is not None else prompt_ids
+        return prompt, effective_prompt_ids
+
+    def _require_teacher_transport(self, return_hidden: Any) -> bool:
+        """Fail at request time when the installed vllm-omni cannot serve the opt-in.
+
+        Without this, the request would run and only fail later in the trainer
+        with "Teacher returned no teacher_hidden_states", which points at the
+        patch instead of the engine.
+        """
+        return_hidden = bool(return_hidden)
+        if return_hidden and hidden_states_transport() is None:
+            raise RuntimeError(
+                "return_hidden_states was requested, but the installed vllm-omni cannot return teacher hidden "
+                "states: it has neither the native per-request opt-in (OmniEngineCoreRequest.return_hidden_states "
+                "on its worker-v2 AR runner) nor the V1 AR runners that verl_omni patches. Use a vllm-omni build "
+                "with the native opt-in, or the revision verl_omni pins."
+            )
+        return return_hidden
+
+    def _prepare_policy_params(
+        self,
+        sampling_params: dict[str, Any],
+        num_prompt_tokens: int,
+    ) -> tuple[SamplingParams, SamplingParams | list[Any], bool, int]:
+        """Resolve max_tokens and build engine-side sampling params for the request.
+
+        Returns the per-request ``SamplingParams``, the engine-side params (one
+        entry per stage on multi-output pipelines), whether the request opts
+        into teacher hidden-state return, and the resolved max_tokens.
+        """
+        max_possible_tokens = self.server.config.max_model_len - num_prompt_tokens
+        if "max_tokens" in sampling_params:
+            max_tokens = sampling_params.pop("max_tokens")
+        elif "max_new_tokens" in sampling_params:
+            max_tokens = sampling_params.pop("max_new_tokens")
+        else:
+            max_tokens = min(
+                self.server.config.response_length,
+                self.server.config.prompt_length + self.server.config.response_length - num_prompt_tokens,
+            )
+        max_tokens = max(0, min(max_tokens, max_possible_tokens))
+
+        logprobs = sampling_params.pop("logprobs", None)
+        if logprobs is True:
+            sampling_params["logprobs"] = 0
+        elif isinstance(logprobs, int) and not isinstance(logprobs, bool):
+            sampling_params["logprobs"] = logprobs
+        else:
+            sampling_params["logprobs"] = None
+        sampling_params.setdefault("repetition_penalty", getattr(self.server.config, "repetition_penalty", 1.0))
+        if getattr(self.server.config, "full_determinism", False):
+            sampling_params.setdefault("seed", getattr(self.server.config, "seed", 42))
+        return_hidden = self._require_teacher_transport(sampling_params.pop("return_hidden_states", False))
+        policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
+        if self._rollout_output_modalities is not None or self._num_stages > 1:
+            # A multi-stage engine requires one sampling-params entry per stage,
+            # even when only the last stage is final (e.g. the MiniCPM-o
+            # thinker->talker bridge): the engine errors on a single object.
+            default_stage_sampling_params = self.server.engine.default_sampling_params_list
+            if len(default_stage_sampling_params) <= 1 or self._policy_stage_index >= len(
+                default_stage_sampling_params
+            ):
+                raise RuntimeError("A multi-output omni rollout requires per-stage sampling parameters.")
+            params = list(default_stage_sampling_params)
+            params[self._policy_stage_index] = copy.copy(params[self._policy_stage_index])
+            for field in {"max_tokens", *sampling_params} - self._policy_sampling_constraints.keys():
+                setattr(params[self._policy_stage_index], field, getattr(policy_params, field))
+        else:
+            params = policy_params
+        if return_hidden:
+            policy_stage_params = params[self._policy_stage_index] if isinstance(params, list) else params
+            extra_args = dict(policy_stage_params.extra_args or {})
+            extra_args[RETURN_FLAG_KEY] = True
+            policy_stage_params.extra_args = extra_args
+        return policy_params, params, return_hidden, max_tokens
+
     def preprocess_input(
         self,
         request: OmniRolloutRequest,
@@ -409,24 +511,8 @@ class ARStrategy(OmniStrategyBase):
             if processor is not None and hasattr(processor, "dedup_pad_tokens"):
                 prompt_ids = processor.dedup_pad_tokens(prompt_ids)
 
-        prompt = None
-        adapter_prepared_prompt = False
-        if self._rollout_adapter is not None:
-            prompt = self._rollout_adapter.prepare_engine_prompt(
-                prompt_ids=prompt_ids,
-                model_config=self.server.model_config,
-                multi_modal_data=multi_modal_data,
-                mm_processor_kwargs=mm_processor_kwargs,
-            )
-            adapter_prepared_prompt = prompt is not None
-        if prompt is not None:
-            if not isinstance(prompt, dict):
-                raise TypeError(f"An omni rollout adapter must return a dict or None, got {type(prompt).__name__}.")
-            if "prompt_token_ids" not in prompt:
-                raise RuntimeError("An adapter-prepared omni prompt must contain prompt_token_ids.")
-            effective_prompt_ids = prompt["prompt_token_ids"]
-        else:
-            effective_prompt_ids = prompt_ids
+        prompt, effective_prompt_ids = self._prepare_prompt(request, prompt_ids, multi_modal_data, mm_processor_kwargs)
+        adapter_prepared_prompt = prompt is not None
         max_possible_tokens = self.server.config.max_model_len - len(effective_prompt_ids)
         if max_possible_tokens <= 0:
             raise ValueError(
@@ -434,53 +520,9 @@ class ARStrategy(OmniStrategyBase):
                 f"({self.server.config.max_model_len}), leaving no space for generation."
             )
 
-        if "max_tokens" in sampling_params:
-            max_tokens = sampling_params.pop("max_tokens")
-        elif "max_new_tokens" in sampling_params:
-            max_tokens = sampling_params.pop("max_new_tokens")
-        else:
-            max_tokens = min(
-                self.server.config.response_length,
-                self.server.config.prompt_length + self.server.config.response_length - len(effective_prompt_ids),
-            )
-        max_tokens = max(0, min(max_tokens, max_possible_tokens))
-
-        logprobs = sampling_params.pop("logprobs", None)
-        if logprobs is True:
-            sampling_params["logprobs"] = 0
-        elif isinstance(logprobs, int) and not isinstance(logprobs, bool):
-            sampling_params["logprobs"] = logprobs
-        else:
-            sampling_params["logprobs"] = None
-        sampling_params.setdefault("repetition_penalty", getattr(self.server.config, "repetition_penalty", 1.0))
-        if getattr(self.server.config, "full_determinism", False):
-            sampling_params.setdefault("seed", getattr(self.server.config, "seed", 42))
-        return_hidden = bool(sampling_params.pop("return_hidden_states", False))
-        if return_hidden and hidden_states_transport() is None:
-            # Fail here, with the cause, instead of later in the trainer with
-            # "Teacher returned no teacher_hidden_states".
-            raise RuntimeError(
-                "return_hidden_states was requested, but the installed vllm-omni cannot return teacher hidden "
-                "states: it has neither the native per-request opt-in (OmniEngineCoreRequest.return_hidden_states "
-                "on its worker-v2 AR runner) nor the V1 AR runners that verl_omni patches. Use a vllm-omni build "
-                "with the native opt-in, or the revision verl_omni pins."
-            )
-        policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
-        if self._rollout_output_modalities is not None or self._num_stages > 1:
-            # A multi-stage engine requires one sampling-params entry per stage,
-            # even when only the last stage is final (e.g. the MiniCPM-o
-            # thinker->talker bridge): the engine errors on a single object.
-            default_stage_sampling_params = self.server.engine.default_sampling_params_list
-            if len(default_stage_sampling_params) <= 1 or self._policy_stage_index >= len(
-                default_stage_sampling_params
-            ):
-                raise RuntimeError("A multi-output omni rollout requires per-stage sampling parameters.")
-            params = list(default_stage_sampling_params)
-            params[self._policy_stage_index] = copy.copy(params[self._policy_stage_index])
-            for field in {"max_tokens", *sampling_params} - self._policy_sampling_constraints.keys():
-                setattr(params[self._policy_stage_index], field, getattr(policy_params, field))
-        else:
-            params = policy_params
+        policy_params, params, return_hidden, max_tokens = self._prepare_policy_params(
+            sampling_params, len(effective_prompt_ids)
+        )
 
         if prompt is None:
             prompt = {"prompt_token_ids": prompt_ids}
@@ -495,11 +537,6 @@ class ARStrategy(OmniStrategyBase):
             # A teacher scores the request's own ids; the engine re-expands media itself,
             # so run_generation checks that it scored exactly these.
             prompt[_SCORED_PROMPT_IDS_KEY] = list(request.prompt.token_ids)
-        if return_hidden:
-            policy_stage_params = params[self._policy_stage_index] if isinstance(params, list) else params
-            extra_args = dict(policy_stage_params.extra_args or {})
-            extra_args[RETURN_FLAG_KEY] = True
-            policy_stage_params.extra_args = extra_args
         return prompt, params
 
     async def run_generation(
