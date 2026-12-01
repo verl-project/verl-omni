@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+import sys
 import warnings
 from collections import ChainMap
 from dataclasses import dataclass
@@ -346,6 +347,8 @@ _PYTHON_CAPTURE_SHIM = (
     "shift 2; "
     'elif [[ "${1:-}" == */tests/nightly/run.py ]]; then '
     "shift 1; "
+    'elif [[ "${1:-}" == "-" && "${2:-}" == *reward=* ]]; then '
+    '"$HYDRA_PYTHON" "$@"; return; '
     "else return 0; fi; "
     'if [[ -n "${HYDRA_CAPTURE_DIR:-}" ]]; then '
     'idx=$(find "${HYDRA_CAPTURE_DIR}" -maxdepth 1 -name "*.overrides" | wc -l | tr -d " "); '
@@ -370,6 +373,7 @@ def _run_capture_env(
     resolved_workspace = workspace if workspace is not None else tmp_path / "workspace"
     env = {
         **{k: v for k, v in os.environ.items() if k != "REWARD_MODEL_PATH"},
+        "HYDRA_PYTHON": sys.executable,
         "OCR_WORKSPACE": str(resolved_workspace),
         "FA3": "0",
         "ATTN_BACKEND": "native",
@@ -628,19 +632,43 @@ async def test_mopd_ocr_scores_ground_truth_at_inherited_budget(tmp_path: Path, 
     assert metrics["reward/mixed/genrm_response"] == ground_truth
 
 
-@pytest.mark.parametrize("override_form", ["default", "explicit", "legacy"])
+@pytest.mark.parametrize(
+    ("reward_overrides", "legacy"),
+    [
+        pytest.param((), False, id="default"),
+        pytest.param(("reward.scorers.ocr.weight=0.5", "reward.scorers.ocr.required=False"), False, id="explicit"),
+        pytest.param(
+            ("reward.reward_functions.ocr.weight=0.5", "reward.reward_functions.ocr.required=False"),
+            True,
+            id="legacy",
+        ),
+        pytest.param(("reward={scorers:{ocr:{weight:0.5,required:false}}}",), False, id="explicit-grouped"),
+        pytest.param(("reward={reward_functions:{ocr:{weight:0.5,required:false}}}",), True, id="legacy-grouped"),
+        pytest.param(
+            (
+                "~reward.reward_functions.ocr",
+                f"+reward.scorers.ocr.path={OCR_SCORER_PATH}",
+                "+reward.scorers.ocr.name=compute_score_ocr",
+                "+reward.scorers.ocr.weight=0.5",
+                "+reward.scorers.ocr.required=false",
+                "+reward.scorers.ocr.use_rollout_sampling_params=true",
+            ),
+            False,
+            id="replace-legacy",
+        ),
+    ],
+)
 @pytest.mark.parametrize("executor_override", [None, "mp"])
 def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     tmp_path: Path,
-    override_form: str,
+    reward_overrides: tuple[str, ...],
+    legacy: bool,
     executor_override: str | None,
 ):
     workspace = tmp_path / "workspace with spaces"
-    overrides = ["trainer.logger=[console]"]
-    if override_form == "explicit":
-        overrides.extend(["reward.scorers.ocr.weight=0.5", "reward.scorers.ocr.required=False"])
-    elif override_form == "legacy":
-        overrides.extend(["reward.reward_functions.ocr.weight=0.5", "reward.reward_functions.ocr.required=False"])
+    overrides = ["trainer.logger=[console]", *reward_overrides]
+    expected_weight = 0.5 if reward_overrides else 1.0
+    expected_required = not reward_overrides
     if executor_override is not None:
         overrides.append(
             f"++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.distributed_executor_backend={executor_override}"
@@ -652,19 +680,19 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
         workspace=workspace,
         extra_overrides=tuple(overrides),
     )
-    if override_form == "legacy":
+    if legacy:
         assert raw_config.reward.get("scorers") is None
-        assert raw_config.reward.custom_reward_function.name == "_multi_reward_placeholder"
     else:
         assert not raw_config.reward.reward_functions
         assert list(raw_config.reward.scorers) == ["ocr"]
         assert raw_config.reward.scorers.ocr.path == OCR_SCORER_PATH
         assert raw_config.reward.scorers.ocr.name == "compute_score_ocr"
-        assert raw_config.reward.scorers.ocr.weight == pytest.approx(0.5 if override_form == "explicit" else 1.0)
-        assert raw_config.reward.scorers.ocr.required is (override_form == "default")
+        assert raw_config.reward.scorers.ocr.weight == pytest.approx(expected_weight)
+        assert raw_config.reward.scorers.ocr.required is expected_required
         assert raw_config.reward.scorers.ocr.use_rollout_sampling_params is True
     config = normalize_reward_config(raw_config)
 
+    assert raw_config.reward.custom_reward_function.path is None
     validate_reward_model_terms(config)
     model = parse_reward_model_config("ocr", config.reward.models.ocr)
     assert model.backend == "engine"
@@ -676,8 +704,8 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
     assert config.reward.reward_functions.ocr.path == OCR_SCORER_PATH
     assert config.reward.reward_functions.ocr.name == "compute_score_ocr"
-    assert config.reward.reward_functions.ocr.weight == pytest.approx(0.5 if override_form != "default" else 1.0)
-    assert config.reward.reward_functions.ocr.required is (override_form == "default")
+    assert config.reward.reward_functions.ocr.weight == pytest.approx(expected_weight)
+    assert config.reward.reward_functions.ocr.required is expected_required
     assert config.reward.reward_functions.ocr.use_rollout_sampling_params is True
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == "sync"

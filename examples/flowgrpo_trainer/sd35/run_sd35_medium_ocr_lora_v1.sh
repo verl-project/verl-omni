@@ -50,7 +50,7 @@ reward_scorer_args=(
     '+reward.scorers.ocr.use_rollout_sampling_params=True'
 )
 source "${script_path%/*}/../reward_overrides.sh" || exit 1
-apply_legacy_reward_overrides "$@"
+legacy_reward_placeholder=0 apply_legacy_reward_overrides "$@"
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.train_files="$ocr_train_path" \

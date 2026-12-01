@@ -3,7 +3,7 @@
 # Switch the launcher's defaults when the caller uses a legacy Hydra key. Keep
 # caller arguments intact so Hydra still interprets their operators and values.
 apply_legacy_reward_overrides() {
-    local override key index
+    local override key index grouped_legacy
     for override in "$@"; do
         key=${override%%=*}
         key=${key#++}
@@ -11,19 +11,38 @@ apply_legacy_reward_overrides() {
         key=${key#"~"}
         case "$key" in
             reward.reward_functions|reward.reward_functions.*)
-                for index in "${!reward_scorer_args[@]}"; do
-                    override=${reward_scorer_args[index]}
-                    key=${override%%=*}
-                    key=${key/+reward.scorers./+reward.reward_functions.}
-                    key=${key/.kwargs./.}
-                    reward_scorer_args[index]="${key}=${override#*=}"
-                done
-                reward_scorer_args+=(
-                    reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi
-                    reward.custom_reward_function.name=_multi_reward_placeholder
-                )
-                return
+                ;;
+            reward)
+                [[ "$override" == *=* && "$override" != "~"* ]] || continue
+                grouped_legacy=$(python3 - "$override" <<'PY'
+import sys
+
+from hydra.core.override_parser.overrides_parser import OverridesParser
+
+value = OverridesParser.create().parse_overrides(sys.argv[1:])[0].value()
+print(isinstance(value, dict) and "reward_functions" in value)
+PY
+                ) || return
+                [[ "$grouped_legacy" == True ]] || continue
+                ;;
+            *)
+                continue
                 ;;
         esac
+
+        for index in "${!reward_scorer_args[@]}"; do
+            override=${reward_scorer_args[index]}
+            key=${override%%=*}
+            key=${key/+reward.scorers./+reward.reward_functions.}
+            key=${key/.kwargs./.}
+            reward_scorer_args[index]="${key}=${override#*=}"
+        done
+        if [[ "${legacy_reward_placeholder:-1}" == 1 ]]; then
+            reward_scorer_args+=(
+                reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi
+                reward.custom_reward_function.name=_multi_reward_placeholder
+            )
+        fi
+        return
     done
 }
