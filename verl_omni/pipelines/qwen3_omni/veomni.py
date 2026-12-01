@@ -59,16 +59,31 @@ def patch_veomni_causal_mask_kwargs() -> bool:
 
     This shim is specific to VeOmni 0.1.12's generated GPU model: the masked
     signature was re-verified at Transformers 5.19.0, and end-to-end behavior
-    was last validated at Transformers 5.14.1. It is not a general
-    compatibility layer for other signatures.
+    was last validated at Transformers 5.14.1. When VeOmni uses standalone
+    modeling without the ``generated`` package (0.1.14+), this function is a
+    no-op.
 
     Returns True when the shim was installed, False when it is unnecessary.
     """
 
     from transformers.masking_utils import create_causal_mask
-    from veomni.models.transformers.qwen3_omni_moe.generated import (
-        patched_modeling_qwen3_omni_moe_gpu as veomni_modeling,
+
+    generated_modules = (
+        "veomni.models.transformers.qwen3_omni_moe.generated",
+        "veomni.models.transformers.qwen3_omni_moe.generated.patched_modeling_qwen3_omni_moe_gpu",
     )
+    try:
+        from veomni.models.transformers.qwen3_omni_moe.generated import (
+            patched_modeling_qwen3_omni_moe_gpu as veomni_modeling,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name not in generated_modules:
+            raise
+        logger.debug(
+            "Skipping VeOmni Qwen3-Omni create_causal_mask shim because %s is absent.",
+            exc.name,
+        )
+        return False
 
     supported = set(inspect.signature(create_causal_mask).parameters)
     if "cache_position" in supported:
