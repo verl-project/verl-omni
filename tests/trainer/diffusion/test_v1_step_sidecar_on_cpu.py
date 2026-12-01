@@ -479,3 +479,46 @@ def test_standalone_rollout_dump_falls_back_to_queue_scores(queue):
 
     assert trainer._dump_generations.call_args.kwargs["scores"] == [13.0, 28.0]
     assert trainer._dump_generations.call_args.kwargs["reward_extra_infos_dict"]["uid"] == meta.keys
+
+
+def test_sidecar_record_metrics_and_dump_preserve_canonical_order_over_random_uid(queue):
+    # prompt_index=0 gets uid="zzz" and prompt_index=1 gets uid="aaa", so
+    # lexicographical uid order disagrees with canonical (gen_batch_seq, prompt_index) order.
+    trainer = _trainer()
+    meta = _seed_rollouts(queue, ["aaa_1_0", "zzz_0_0", "aaa_0_0", "zzz_1_0"], [21, 10, 20, 11])
+    meta = KVBatchMeta(
+        partition_id=meta.partition_id,
+        keys=meta.keys,
+        tags=[
+            {**meta.tags[0], "gen_batch_seq": 0, "prompt_index": 1},
+            {**meta.tags[1], "gen_batch_seq": 0, "prompt_index": 0},
+            {**meta.tags[2], "gen_batch_seq": 0, "prompt_index": 1},
+            {**meta.tags[3], "gen_batch_seq": 0, "prompt_index": 0},
+        ],
+    )
+    canonical = tq_utils.canonicalize_diffusion_tq_meta(meta)
+    expected_keys = ["zzz_0_0", "zzz_1_0", "aaa_0_0", "aaa_1_0"]
+    assert list(canonical.keys) == expected_keys
+
+    data = trainer._read_training_batch(canonical)
+    assert data.non_tensor_batch["uid"].tolist() == ["zzz", "zzz", "aaa", "aaa"]
+    assert data.batch["prompts"].squeeze(-1).tolist() == [10, 11, 20, 21]
+    data.batch["sample_level_rewards"] = data.batch["rm_scores"].clone()
+    data.batch["sample_level_scores"] = data.batch["rm_scores"].clone()
+
+    sidecar = tq_utils.DiffusionStepSidecar()
+    sidecar.record(canonical, data, "policy_gradient")
+
+    for candidate in (canonical, meta):
+        metrics_data = sidecar.build_metrics_dataproto(candidate)
+        assert metrics_data is not None
+        assert metrics_data.non_tensor_batch["uid"].tolist() == ["zzz", "zzz", "aaa", "aaa"]
+        assert metrics_data.batch["sample_level_scores"].squeeze(-1).tolist() == [10.0, 11.0, 20.0, 21.0]
+
+        trainer._step_sidecar = sidecar
+        trainer._dump_generations.reset_mock()
+        trainer._log_rollout_data(candidate, {}, "/tmp/rollouts")
+        dump_kwargs = trainer._dump_generations.call_args.kwargs
+        assert dump_kwargs["inputs"] == ["10", "11", "20", "21"]
+        assert dump_kwargs["scores"] == [10.0, 11.0, 20.0, 21.0]
+        assert dump_kwargs["reward_extra_infos_dict"]["uid"] == expected_keys

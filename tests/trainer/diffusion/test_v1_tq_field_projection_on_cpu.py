@@ -139,6 +139,80 @@ def test_canonicalize_breaks_prompt_index_ties_by_gen_batch_seq_not_uid():
     assert list(ordered.keys) == ["zzz_0_0", "aaa_0_0", "mmm_0_0"]
 
 
+def test_tq_read_and_write_preserve_canonical_order_over_random_uid(monkeypatch):
+    # Random uuid4 prompt UIDs can sort opposite to dataset prompt_index order.
+    # Read, write-back, and worker-side key projection must all preserve
+    # (gen_batch_seq, prompt_index, session, output) instead of re-sorting by uid.
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["aaa_1_0", "zzz_0_0", "aaa_0_0", "zzz_1_0"],
+        tags=[
+            {"gen_batch_seq": 0, "prompt_index": 1},
+            {"gen_batch_seq": 0, "prompt_index": 0},
+            {"gen_batch_seq": 0, "prompt_index": 1},
+            {"gen_batch_seq": 0, "prompt_index": 0},
+        ],
+    )
+    expected_keys = ["zzz_0_0", "zzz_1_0", "aaa_0_0", "aaa_1_0"]
+    ordered = tq_utils.canonicalize_diffusion_tq_meta(meta)
+    assert list(ordered.keys) == expected_keys
+
+    get_calls = []
+    put_calls = []
+
+    def fake_get(**kwargs):
+        get_calls.append(kwargs["keys"])
+        n = len(kwargs["keys"])
+        return {
+            "prompts": torch.zeros(n, 2, dtype=torch.int64),
+            "responses": torch.zeros(n, 2, dtype=torch.int64),
+            "rm_scores": torch.zeros(n, 1, dtype=torch.float32),
+            "all_timesteps": torch.zeros(n, 2, dtype=torch.int64),
+            "uid": [k.split("_")[0] for k in kwargs["keys"]],
+        }
+
+    def fake_put(**kwargs):
+        put_calls.append(kwargs["keys"])
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", fake_get)
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_put", fake_put)
+
+    # Both canonicalized and uncanonicalized tagged metadata must resolve to the same canonical order.
+    for candidate in (ordered, meta):
+        get_calls.clear()
+        put_calls.clear()
+        data = tq_utils.diffusion_tq_batch_to_dataproto(candidate)
+        assert get_calls == [expected_keys]
+        assert data.non_tensor_batch["uid"].tolist() == ["zzz", "zzz", "aaa", "aaa"]
+
+        data.batch["advantages"] = torch.arange(4, dtype=torch.float32)
+        tq_utils.put_dataproto_fields_to_tq(candidate, data, ["advantages"])
+        assert put_calls == [expected_keys]
+
+    trainer = SimpleNamespace(
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        worker_side_trajectory=True,
+    )
+    projected = trainer_base_module.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, ordered)
+    assert projected.non_tensor_batch[trainer_base_module.DIFFUSION_TQ_KEYS].tolist() == expected_keys
+
+
+def test_sort_diffusion_tq_meta_keys_falls_back_to_uid_without_position_tags():
+    untagged = SimpleNamespace(keys=["zzz_0_0", "aaa_1_0", "aaa_0_0"], partition_id="train")
+    assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
+
+    partial = KVBatchMeta(
+        partition_id="train",
+        keys=["legacy_b_0_0", "zzz_0_0", "legacy_a_0_0"],
+        tags=[{}, {"gen_batch_seq": 0, "prompt_index": 0}, {"prompt_index": 0}],
+    )
+    assert [partial.keys[i] for i in tq_utils.sort_diffusion_tq_meta_keys(partial)] == [
+        "zzz_0_0",
+        "legacy_a_0_0",
+        "legacy_b_0_0",
+    ]
+
+
 def test_canonicalize_passthrough_for_singleton_batches():
     meta = SimpleNamespace(partition_id="val", keys=["only_0_0"], tags=[{"prompt_index": 0}])
 

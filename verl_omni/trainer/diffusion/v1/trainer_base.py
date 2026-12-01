@@ -105,7 +105,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_dump_tq_fields,
     diffusion_metric_tq_fields,
     diffusion_tq_batch_to_dataproto,
-    sort_diffusion_tq_keys,
+    sort_diffusion_tq_meta_keys,
 )
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
@@ -681,7 +681,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
             raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
-        order = sort_diffusion_tq_keys(list(batch_meta.keys))
+        order = sort_diffusion_tq_meta_keys(batch_meta)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
         return batch
 
@@ -1951,7 +1951,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             media_kinds = _resolve_rollout_media_field(data, tool_extra, "media_kind")
             previews = previews_from_batch(data)
 
-            sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys))
+            sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
             if sidecar_scores is None:
                 if previews is not None:
                     previews = [previews[i] for i in sort_idx]
