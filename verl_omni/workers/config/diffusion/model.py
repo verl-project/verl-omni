@@ -80,7 +80,11 @@ class DiffusionModelAROptimizerConfig(BaseConfig):
 
 @dataclass
 class DiffusionModelARConfig(BaseConfig):
-    # LoRA configs reuse diffusion model's
+    # LoRA configs reuse diffusion model's.
+    # Target modules default to the same list; set this when the text encoder's module names differ.
+
+    # LoRA modules on the text encoder. None reuses DiffusionModelConfig.target_modules.
+    target_modules: Optional[Any] = None
 
     override_config: dict[str, Any] = field(default_factory=dict)
 

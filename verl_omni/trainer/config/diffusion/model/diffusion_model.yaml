@@ -213,6 +213,9 @@ ar:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.workers.config.diffusion.DiffusionModelARConfig
 
+  # LoRA modules on the text encoder. Null reuses model.target_modules.
+  target_modules: null
+
   # Other configs, e.g., attn_implementation
   override_config: {}
 

@@ -135,6 +135,18 @@ class TestBuildARHfModelConfig:
         assert hf_cfg.exclude_modules == ".*visual.*"
         assert hf_cfg.lora.get("merge") is True
 
+    def test_ar_target_modules_override_the_dit_list(self):
+        engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
+        dm_cfg = _make_diffusion_model_config(target_modules=["q_proj", "k_proj"])
+        object.__setattr__(dm_cfg, "local_path", self.tmp_dir)
+        object.__setattr__(dm_cfg, "target_modules", ["attn1.to_q"])
+        local_te_dir = os.path.join(self.tmp_dir, "text_encoder")
+        self.config.save_pretrained(local_te_dir)
+
+        hf_cfg = engine.build_ar_hf_model_config(dm_cfg)
+
+        assert hf_cfg.target_modules == ["q_proj", "k_proj"]
+
     def test_respects_custom_text_encoder_subfolder(self):
         engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
         dm_cfg = _make_diffusion_model_config()

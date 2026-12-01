@@ -114,7 +114,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
     "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.pickscore_reward" \
     '+reward.reward_functions.ar.name=compute_score_pickscore' \
-    '+reward.reward_functions.ar.weight=0.0' \
+    '+reward.reward_functions.ar.weight=1.0' \
     '+reward.reward_functions.ar.device=cuda:0' \
     trainer.logger='["console", "swanlab"]' \
     trainer.project_name=dual_grpo \

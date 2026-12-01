@@ -1660,6 +1660,9 @@ class CompositeFSDPEngine(BaseEngine):
         """Build an HF config pointing at the diffusion pipeline text-encoder subfolder."""
         subfolder = getattr(diffusion_model_config, "text_encoder_subfolder", None) or self.AR_CHECKPOINT_SUBDIR
         text_encoder_path = os.path.join(diffusion_model_config.local_path, subfolder)
+        ar_target_modules = getattr(diffusion_model_config.ar, "target_modules", None)
+        if ar_target_modules is None:
+            ar_target_modules = getattr(diffusion_model_config, "target_modules", None)
         return HFModelConfig(
             path=text_encoder_path,
             trust_remote_code=diffusion_model_config.trust_remote_code,
@@ -1667,7 +1670,7 @@ class CompositeFSDPEngine(BaseEngine):
             enable_gradient_checkpointing=diffusion_model_config.enable_gradient_checkpointing,
             lora_rank=diffusion_model_config.lora_rank,
             lora_alpha=diffusion_model_config.lora_alpha,
-            target_modules=diffusion_model_config.target_modules,
+            target_modules=ar_target_modules,
             target_parameters=diffusion_model_config.target_parameters,
             exclude_modules=diffusion_model_config.exclude_modules,
             lora_adapter_path=getattr(diffusion_model_config, "lora_adapter_path", None),
@@ -1970,6 +1973,7 @@ class CompositeFSDPEngine(BaseEngine):
 
         if self.dit_engine is None:
             dit_params = None
+            dit_peft = None
         else:
             dit_params, dit_peft = self.dit_engine.get_per_tensor_param(
                 layered_summon=layered_summon,
