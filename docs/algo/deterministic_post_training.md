@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 11/30/2026.
+Last updated: 12/03/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -136,6 +136,10 @@ The reward router (verl's `NaiveRouter`) is least-loaded; under `VERL_FULL_DETER
 
 `do_sample` is **not** a valid vLLM `SamplingParams` key (silently ignored), so it is not passed. `max_tokens` is always supplied (default `4096`) so generation length is stable.
 
+### 5. Canonical TransferQueue row order (V1 diffusion)
+
+Each V1 diffusion prompt gets a fresh random `uuid4` `uid` per run. Every TransferQueue consumer (`canonicalize_diffusion_tq_meta`, `diffusion_tq_batch_to_dataproto`, `put_dataproto_fields_to_tq`, `DiffusionStepSidecar`, `_read_training_batch`, `_log_rollout_data`) orders multi-row batches by `(gen_batch_seq, prompt_index, session, output)` instead of `uid`, preventing cross-run row permutations that otherwise shift fp32 reduction order and minibatch composition.
+
 ### VLM scoring path
 
 Enabling the RM requires an explicit `reward.custom_reward_function` — the trainer raises `ValueError` when `reward.reward_model.enable=true` without one. Use the OCR GRM scorer (`verl_omni/utils/reward_score/genrm_ocr.py::compute_score_ocr`) or provide your own scorer via `path`/`name`.
@@ -201,6 +205,9 @@ pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_determinism_on_cpu.py \
 
 # GPU actor-rollout two-run replay (2 GPUs)
 pytest tests/agent_loop/test_diffusion_rollout_seed_gpu.py -v -s -k full_determinism
+
+# Ascend NPU FlowGRPO V1 two-run E2E determinism smoke (4 or 8 NPUs)
+NUM_NPUS=4 bash tests/special_e2e/run_flowgrpo_qwen_image_v1_determinism_npu.sh
 
 # GPU GRM reward determinism
 pytest tests/reward_loop/test_visual_reward_manager.py -v -s -k deterministic_reward_reproducibility
