@@ -97,7 +97,7 @@ ocr = [
 ]
 
 [dependency-groups]
-veomni-diffusion = ["veomni==0.1.12"]
+veomni = ["veomni==0.1.12"]
 
 # -------------------------------
 # tool.ruff - Linting configuration

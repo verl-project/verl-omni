@@ -19,7 +19,7 @@ needs the kernels listed below.
 
 ```bash
 # Run from the verl-omni checkout to use its pinned release.
-uv pip install --no-deps --group veomni-diffusion
+uv pip install --no-deps --group veomni
 uv pip install torchcodec librosa soundfile av audioread
 ```
 
