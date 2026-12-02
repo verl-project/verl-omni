@@ -54,79 +54,84 @@ def stub_model(monkeypatch):
 
     def install(stoi: float, pesq: float, sisdr: float) -> _StubModel:
         model = _StubModel(stoi, pesq, sisdr)
-        monkeypatch.setattr(squim, "_cached_model", lambda device: (model, None))
+        scorer = squim.SQUIMScorer.__new__(squim.SQUIMScorer)
+        scorer.weights = squim._validate_weights(None)
+        scorer.model = model
+        scorer.device = torch.device("cpu")
+        monkeypatch.setattr(squim, "_single_shot_scorer", lambda device: scorer)
         return model
 
     return install
 
 
-def test_extracts_mono_waveform_and_rate():
+def test_prepares_a_mono_waveform():
     waveform = np.linspace(-0.5, 0.5, 64, dtype=np.float32)
-    tensor, rate = squim._extract_waveform((waveform, 16_000))
+    tensor = squim._prepare_waveform((waveform, 16_000))
     assert isinstance(tensor, torch.Tensor)
     assert tensor.shape == (64,)
-    assert rate == 16_000
 
 
-def test_extracts_channel_singleton_dimensions():
-    tensor, rate = squim._extract_waveform((np.zeros((1, 1, 32), dtype=np.float32), 24_000))
-    assert tensor.shape == (32,)
-    assert rate == 24_000
+def test_prepares_channel_singleton_dimensions_and_resamples():
+    tensor = squim._prepare_waveform((np.zeros((1, 1, 96), dtype=np.float32), 24_000))
+    assert tensor.shape == (64,)  # 96 samples at 24 kHz downsample to 64 at 16 kHz
 
 
 def test_rejects_stereo_waveform():
     with pytest.raises(ValueError, match="mono waveform"):
-        squim._extract_waveform((np.zeros((2, 64), dtype=np.float32), 16_000))
+        squim._prepare_waveform((np.zeros((2, 64), dtype=np.float32), 16_000))
 
 
 def test_rejects_malformed_solution_audio():
     with pytest.raises(TypeError):
-        squim._extract_waveform("not-a-tuple")
+        squim._prepare_waveform("not-a-tuple")
     with pytest.raises(TypeError):
-        squim._extract_waveform((np.zeros(32, dtype=np.float32),))
+        squim._prepare_waveform((np.zeros(32, dtype=np.float32),))
 
 
 def test_rejects_short_nonfinite_or_bad_rate():
     with pytest.raises(ValueError):
-        squim._extract_waveform((np.zeros(8, dtype=np.float32), 16_000))
+        squim._prepare_waveform((np.zeros(8, dtype=np.float32), 16_000))
     bad = np.zeros(64, dtype=np.float32)
     bad[7] = float("nan")
     with pytest.raises(ValueError):
-        squim._extract_waveform((bad, 16_000))
+        squim._prepare_waveform((bad, 16_000))
     with pytest.raises(TypeError):
-        squim._extract_waveform((np.zeros(64, dtype=np.float32), "16k"))
-    with pytest.raises(ValueError):
-        squim._extract_waveform((np.zeros(64, dtype=np.float32), 0))
+        squim._prepare_waveform((np.zeros(64, dtype=np.float32), "16k"))
+    with pytest.raises(TypeError):  # the sample rate must be a positive integer
+        squim._prepare_waveform((np.zeros(64, dtype=np.float32), 0))
 
 
 def test_accepts_numpy_scalar_sample_rate():
-    tensor, rate = squim._extract_waveform((np.zeros(64, dtype=np.float32), np.int64(16_000)))
+    tensor = squim._prepare_waveform((np.zeros(64, dtype=np.float32), np.int64(16_000)))
     assert tensor.shape == (64,)
-    assert rate == 16_000
 
 
 def test_rejects_non_integer_numpy_sample_rate():
     with pytest.raises(TypeError):
-        squim._extract_waveform((np.zeros(64, dtype=np.float32), np.float64(16_000.5)))
+        squim._prepare_waveform((np.zeros(64, dtype=np.float32), np.float64(16_000.5)))
 
 
-def test_normalizes_each_metric_over_its_range():
-    pesq_low, pesq_high = squim._pesq_range()  # wideband P.862.2 bounds from the bundle
+def test_normalizes_each_metric_over_its_range(stub_model):
+    pesq_low, pesq_high = squim._ranges()["pesq"]  # wideband P.862.2 bounds from the bundle
     assert pesq_high > pesq_low > 0.0
     assert pesq_low == pytest.approx(1.0)
     assert pesq_high > 4.5
-    assert squim._normalize_metric("stoi", 0.0) == 0.0
-    assert squim._normalize_metric("stoi", 1.0) == 1.0
-    assert squim._normalize_metric("pesq", pesq_low) == pytest.approx(0.0)
-    assert squim._normalize_metric("pesq", pesq_high) == pytest.approx(1.0)
-    assert squim._normalize_metric("sisdr", -20.0) == pytest.approx(0.0)
-    assert squim._normalize_metric("sisdr", 30.0) == pytest.approx(1.0)
-    assert squim._normalize_metric("stoi", 2.0) == 1.0  # clamped
-    assert squim._normalize_metric("pesq", -10.0) == 0.0  # clamped
+    # The clamped linear map lives inside _score_prepared: predictions at the
+    # range edges land on 0/1 and out-of-range values clamp into the interval.
+    weights = squim._validate_weights(None)
+    device = torch.device("cpu")
+    top = stub_model(stoi=1.0, pesq=pesq_high, sisdr=30.0)
+    assert squim._score_prepared(torch.from_numpy(_WAVE), weights, top, device)["score"] == pytest.approx(1.0)
+    floor = stub_model(stoi=0.0, pesq=pesq_low, sisdr=-20.0)
+    assert squim._score_prepared(torch.from_numpy(_WAVE), weights, floor, device)["score"] == pytest.approx(0.0)
+    clamped = stub_model(stoi=2.0, pesq=-10.0, sisdr=99.0)
+    assert squim._score_prepared(torch.from_numpy(_WAVE), weights, clamped, device)["score"] == pytest.approx(
+        2.0 / 3.0
+    )  # stoi/pesq/sisdr clamp to 1/0/1
 
 
 def test_compute_score_uniform_weights(stub_model):
-    pesq_top = squim._pesq_range()[1]
+    pesq_top = squim._ranges()["pesq"][1]
     stub_model(stoi=1.0, pesq=pesq_top, sisdr=30.0)
     result = squim.compute_score((_WAVE, 16_000))
     assert result["score"] == pytest.approx(1.0)
@@ -138,7 +143,7 @@ def test_compute_score_uniform_weights(stub_model):
 def test_compute_score_averages_normalized_metrics(stub_model):
     stub_model(stoi=0.5, pesq=2.0, sisdr=5.0)
     result = squim.compute_score((_WAVE, 16_000))
-    pesq_part = (2.0 - squim._pesq_range()[0]) / (squim._pesq_range()[1] - squim._pesq_range()[0])
+    pesq_part = (2.0 - squim._ranges()["pesq"][0]) / (squim._ranges()["pesq"][1] - squim._ranges()["pesq"][0])
     expected = (0.5 + pesq_part + (5.0 + 20.0) / 50) / 3
     assert result["score"] == pytest.approx(expected)
 
@@ -191,9 +196,9 @@ def test_silent_audio_returns_floor_score_without_model(stub_model):
     result = squim.compute_score((np.zeros(1600, dtype=np.float32), 16_000))
     assert model.calls == []
     assert result["score"] == 0.0
-    assert result["squim_stoi"] == squim._STOI_RANGE[0]
-    assert result["squim_pesq"] == squim._pesq_range()[0]
-    assert result["squim_sisdr"] == squim._SISDR_RANGE_DB[0]
+    assert result["squim_stoi"] == squim._ranges()["stoi"][0]
+    assert result["squim_pesq"] == squim._ranges()["pesq"][0]
+    assert result["squim_sisdr"] == squim._ranges()["sisdr"][0]
 
 
 def test_too_short_after_resampling_rejected(stub_model):

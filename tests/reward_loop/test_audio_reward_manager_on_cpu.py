@@ -305,11 +305,15 @@ def test_run_single_routes_squim_scorer(monkeypatch):
         def __call__(self, waveform):
             return (
                 torch.tensor([1.0]),
-                torch.tensor([squim_scorer._pesq_range()[1]]),
+                torch.tensor([squim_scorer._ranges()["pesq"][1]]),
                 torch.tensor([30.0]),
             )
 
-    monkeypatch.setattr(squim_scorer, "_cached_model", lambda device: (_StubModel(), None))
+    scorer = squim_scorer.SQUIMScorer.__new__(squim_scorer.SQUIMScorer)
+    scorer.weights = squim_scorer._validate_weights(None)
+    scorer.model = _StubModel()
+    scorer.device = torch.device("cpu")
+    monkeypatch.setattr(squim_scorer, "_single_shot_scorer", lambda device: scorer)
     manager = _manager(squim_scorer.compute_score)
     result = manager.loop.run_until_complete(manager.run_single(_data(np.ones(24_000, dtype=np.float32))))
 

@@ -452,41 +452,18 @@ To use SQUIM with the Qwen3-TTS GRPO recipe, replace the HTTP scorer overrides w
 
 ```bash
 reward.reward_manager.source=importlib \
-reward.reward_manager.name=MultiAudioRewardManager \
 reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
+reward.reward_manager.name=MultiAudioRewardManager \
 +reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
 +reward.reward_functions.quality.name=compute_score \
 +reward.reward_functions.quality.required=true
 ```
 
-`MultiAudioRewardManager` forwards a mono `(T,)` waveform and its integer sample rate;
-the scorer resamples to 16 kHz and maps STOI/PESQ/SI-SDR into `[0, 1]` (uniform
-weights by default; override with `reward.reward_functions.quality.weights.{stoi,pesq,sisdr}`). The
-28 MB bundle downloads into the torch cache on first use; set `TORCH_HOME` on
-air-gapped clusters.
-
-The single-shot `compute_score` above and the class-based `squim` scorer live in
-one file (`verl_omni/utils/reward_score/scorers/squim.py`); the class path adds
-executor-managed batching, device placement, and lifecycle. The named form
-needs the multi-reward manager, a scorer entry whose function is the batched
-entry point, and the named native deployment the entry binds to:
-
-```bash
-reward.reward_manager.source=importlib \
-reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-reward.reward_manager.name=MultiAudioRewardManager \
-+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
-+reward.reward_functions.quality.name=compute_score_squim_batched \
-+reward.reward_functions.quality.weight=1.0 \
-+reward.reward_functions.quality.required=true \
-+reward.reward_functions.quality.model=squim \
-+reward.models.squim.backend=native \
-+reward.models.squim.executor.model=pkg://verl_omni.utils.reward_score.scorers.squim:SQUIMScorer
-```
-
-Weights live in two places: the deployment's `reward.models.squim.executor.kwargs.weights`
-sets the constructor default, and `reward.reward_functions.quality.weights`
-overrides it per request.
+The scorer resamples to 16 kHz and maps STOI/PESQ/SI-SDR into `[0, 1]` (weights:
+`reward.reward_functions.quality.weights`, uniform by default); the 28 MB bundle
+downloads into the torch cache (`TORCH_HOME`). See
+[Named Reward Models](../algo/named_reward_models.md) for the executor-managed
+`SQUIMScorer` form.
 
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.

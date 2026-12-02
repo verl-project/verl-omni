@@ -28,6 +28,14 @@ from verl_omni.utils.reward_score.scorers.squim import (
 )
 
 
+def _direct(model):
+    scorer = SQUIMScorer.__new__(SQUIMScorer)
+    scorer.weights = squim_module._validate_weights(None)
+    scorer.model = model
+    scorer.device = torch.device("cpu")
+    return scorer
+
+
 class _StubModel(torch.nn.Module):
     """Deterministic stand-in for the torchaudio SQUIM objective bundle."""
 
@@ -56,7 +64,7 @@ def _tone(samples: int = 2048) -> np.ndarray:
 def stub_load(monkeypatch):
     def install(stoi: float, pesq: float, sisdr: float) -> _StubModel:
         model = _StubModel(stoi, pesq, sisdr)
-        monkeypatch.setattr(squim_module, "_load_model", lambda device: (model, None))
+        monkeypatch.setattr(squim_module, "_load_model", lambda device: model)
         return model
 
     return install
@@ -69,7 +77,7 @@ def test_scorer_is_registered():
 
 def test_score_batch_matches_the_free_function(stub_load, monkeypatch):
     model = stub_load(0.9, 3.0, 5.0)
-    monkeypatch.setattr(squim_module, "_cached_model", lambda device: (model, None))
+    monkeypatch.setattr(squim_module, "_single_shot_scorer", lambda device: _direct(model))
     scorer = SQUIMScorer()
     scorer.load("cpu")
     request = {
@@ -93,9 +101,9 @@ def test_silence_returns_the_floors(stub_load):
     scorer.load("cpu")
     (result,) = scorer.score_batch([{"solution_audio": (np.zeros(2048, dtype=np.float32), 16_000)}])
     assert result["score"] == 0.0
-    assert result["squim_stoi"] == pytest.approx(squim_module._STOI_RANGE[0])
-    assert result["squim_pesq"] == pytest.approx(squim_module._pesq_range()[0])
-    assert result["squim_sisdr"] == pytest.approx(squim_module._SISDR_RANGE_DB[0])
+    assert result["squim_stoi"] == pytest.approx(squim_module._ranges()["stoi"][0])
+    assert result["squim_pesq"] == pytest.approx(squim_module._ranges()["pesq"][0])
+    assert result["squim_sisdr"] == pytest.approx(squim_module._ranges()["sisdr"][0])
 
 
 def test_per_request_weights_and_failure_isolation(stub_load):
