@@ -47,10 +47,7 @@ def _load_script(name: str):
     return module
 
 
-# ---------------------------------------------------------------------------
-# Deploy-config generation (scripts/duplex_calibration_audit.py,
-# scripts/duplex_m0_parity_check.py)
-# ---------------------------------------------------------------------------
+# Deploy-config generation (scripts/duplex_calibration_audit.py, scripts/duplex_m0_parity_check.py)
 
 
 def test_write_duplex_deploy_config_produces_the_thinker_only_duplex_layout(tmp_path, monkeypatch):
@@ -123,9 +120,7 @@ def test_script_deploy_config_path_defaults_next_to_the_output(script_name, tmp_
     assert deploy["async_chunk"] is False
 
 
-# ---------------------------------------------------------------------------
 # Episode build (scripts/duplex_build_episodes.py)
-# ---------------------------------------------------------------------------
 
 _VAL_DIALOGUES = {"dd-0007", "dd-0012", "dd-0019"}  # crc32 buckets 44, 42, 26: held out at 5%
 _TRAIN_DIALOGUES = {f"dd-{index:04d}" for index in range(6)}  # buckets >= 50
@@ -235,10 +230,8 @@ def test_calibration_script_exposes_the_two_sided_gate():
     assert script._parse_args([*argv, "--max-mean-ratio", "0.9"]).max_mean_ratio == pytest.approx(0.9)
 
 
-# ---------------------------------------------------------------------------
-# Parity: the two-stage pre-truncation measure (verl_omni/utils/dataset/duplex/policy_measure.py,
-# compared against the capture by scripts/duplex_m0_parity_check.py)
-# ---------------------------------------------------------------------------
+# Parity: the two-stage pre-truncation measure (policy_measure.py, compared against
+# the capture by scripts/duplex_m0_parity_check.py)
 
 # Vocab of 8 ids: 0 = chunk_eos, 1 = tts_pad, 2 = bad, 3-7 = content.
 _CHUNK_EOS_ID = 0

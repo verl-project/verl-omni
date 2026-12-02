@@ -14,8 +14,8 @@
 """Contract test: the trainer-side wire mirror vs the installed vLLM-Omni.
 
 Runs only when the installed vLLM-Omni provides the duplex action-capture
-surface (vllm-project/vllm-omni#10627); at the verl-omni pin it skips, and
-the pin-compat story is issue #919's third PR. When it runs, it pins the
+surface; at the verl-omni pin it skips, and the pin-compat story is
+owned by the pin-policy issue. When it runs, it pins the
 mirror to the real implementation: vocabulary, wire round-trip, and the
 capture path's own validation semantics, and the engine ledger's unit folding
 against the trainer's trajectory view.
@@ -30,7 +30,7 @@ from verl_omni.utils.dataset.duplex.trajectory import AXIS_TURN, DuplexEpisodeEv
 
 pytest.importorskip(
     "vllm_omni.protocol.duplex.action_records",
-    reason="installed vLLM-Omni predates the action-capture surface (see verl-omni #919)",
+    reason="installed vLLM-Omni predates the action-capture surface (see the pin-policy issue)",
 )
 
 from vllm_omni.protocol.duplex import action_records as upstream  # noqa: E402

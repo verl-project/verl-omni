@@ -2,10 +2,9 @@
 
 Last updated: 12/04/2026.
 
-Streaming **full-duplex GRPO** over real duplex sessions — the trainer side of
-[RFC #905](https://github.com/verl-project/verl-omni/issues/905), consuming
-the duplex action-capture and policy log-probability surface of
-[vllm-omni #10627](https://github.com/vllm-project/vllm-omni/pull/10627).
+Streaming **full-duplex GRPO** over real duplex sessions — the trainer side
+of the full-duplex RL RFC, consuming the duplex action-capture and policy
+log-probability surface of the vLLM-Omni capture pull request.
 Goal: capability verification at PoC scale (one 4×H800 node) — time-aligned
 trajectory capture, actor/rollout log-probability parity on streaming
 actions, event-driven loss masking, temporal rule rewards, and weight sync
@@ -314,7 +313,7 @@ CPU tests cover the whole contract surface
 (`tests/utils/dataset/duplex/`, the strategy / agent-loop / adapter suites);
 the wire mirror is cross-checked against the installed upstream capture
 implementation whenever it is available (`test_contract_on_cpu.py` skips at
-the pin — see [#919](https://github.com/verl-project/verl-omni/issues/919)).
+the pin while the capture surface is not in it).
 
 ## Compatibility and the vLLM-Omni pin
 
@@ -322,12 +321,12 @@ The engine surface this consumes ships in vllm-omni #10627, and the speech-gated
 pinned vLLM-Omni revision stays turn-based; every duplex path imports the
 capture surface lazily and fails loudly (with the required revision named)
 when it is missing, so pinned installs keep working for everything else. The
-pin bump itself is deliberately out of scope here — issue
-[#919](https://github.com/verl-project/verl-omni/issues/919) owns it.
+pin bump itself is deliberately out of scope here — the pin-policy issue
+owns it.
 
 ## Scope and future work
 
 PoC scope: audio-only episodes, replay (no closed-loop user), rule rewards,
 GRPO. Future work on the same trajectory contract: duplex DPO, streaming
-duplex OPD (#566), LLM-judge rewards, backchannel axis, vision-in-episodes,
+duplex OPD, LLM-judge rewards, backchannel axis, vision-in-episodes,
 long-lived sessions across weight sync, scale-up corpora.

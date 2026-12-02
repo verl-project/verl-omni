@@ -110,7 +110,7 @@ def _media_ref(block: dict, kind: str) -> str:
     return ref
 
 
-def _load_minicpm_audio(path: str, sampling_rate: int) -> np.ndarray:
+def load_minicpm_audio(path: str, sampling_rate: int) -> np.ndarray:
     """Load one audio clip as float32 mono at ``sampling_rate``."""
     import soundfile as sf
 
@@ -149,3 +149,7 @@ def _load_minicpm_media(messages: list[dict], sampling_rate: int) -> tuple[list[
             elif kind == "video":
                 raise ValueError("MiniCPMORLHFDataset does not support video rows; AVQA training is image+audio only.")
     return images, audios
+
+
+#: Internal historical name; new imports use :func:`load_minicpm_audio`.
+_load_minicpm_audio = load_minicpm_audio

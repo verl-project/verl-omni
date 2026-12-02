@@ -25,6 +25,8 @@ training forwards evaluate this one definition on the trainer-side logits.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch.nn.functional import log_softmax, softmax
 
@@ -55,7 +57,7 @@ def _special_token_id(tokenizer, token: str) -> int:
     return token_id
 
 
-def resolve_forbidden_token_ids(tokenizer) -> list[int]:
+def resolve_forbidden_token_ids(tokenizer: Any) -> list[int]:
     """The engine's native forbidden set: ``[tts_pad, *bad_token_ids, chunk_eos]``.
 
     Resolved from the checkpoint's tokenizer — the same composition as

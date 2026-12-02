@@ -46,9 +46,7 @@ def test_duplex_opd_gate_requires_distillation_and_the_duplex_loop():
     )
     assert plain_agent._duplex_opd_enabled() is False
 
-    no_distillation = _trainer_with_overrides(
-        ["actor_rollout_ref.rollout.agent.default_agent_loop=omni_duplex_agent"]
-    )
+    no_distillation = _trainer_with_overrides(["actor_rollout_ref.rollout.agent.default_agent_loop=omni_duplex_agent"])
     assert no_distillation._duplex_opd_enabled() is False
 
 
@@ -213,3 +211,60 @@ def test_duplex_opd_loss_trains_only_sampled_actions(same_policy):
         expected[4] = -0.4
     torch.testing.assert_close(student.grad, expected)
     assert teacher.grad is None
+
+
+def test_all_masked_opd_microbatch_returns_finite_zero_loss():
+    """A two-row microbatch of fully masked rows survives the actual OPD loss.
+
+    Failed or pacing-corrupted duplex episodes are retained as rows whose
+    ``response_mask`` is all zero, and a GPU microbatch can consist entirely
+    of them. The omni loss entry returns a finite, gradient-connected zero
+    (verl's estimator reduces the masked selection with min()/max() and raises
+    on the empty tensor), so every FSDP rank runs the same forward/backward.
+    """
+    from types import SimpleNamespace
+
+    from verl.trainer.distillation.losses import distillation_loss
+    from verl.workers.config import ActorConfig, DistillationLossConfig
+
+    from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+
+    student = torch.tensor([-0.3, -0.5, -0.7, -0.2], requires_grad=True)
+    data = TensorDict(
+        {
+            "prompts": torch.tensor([[11, 12]]),
+            "responses": torch.tensor([[13, 14]]),
+            "attention_mask": torch.ones(2, 4, dtype=torch.long),
+            # Both rows are the failure-tolerance shape: one structural
+            # position, masked out — no sampled action anywhere.
+            "response_mask": torch.tensor([[False], [False]]),
+            "old_log_probs": student.detach()[1:3].reshape(1, 2),
+            "teacher_logprobs": torch.zeros(4, 1),
+            "dp_size": 1,
+            "batch_num_tokens": 1,
+            "global_batch_size": 1,
+        },
+        batch_size=[],
+    )
+    config = ActorConfig(strategy="fsdp2", rollout_n=1, ppo_micro_batch_size_per_gpu=1, loss_agg_mode="token-mean")
+    distillation = SimpleNamespace(
+        distillation_loss=DistillationLossConfig(
+            loss_mode="kl",
+            use_policy_gradient=True,
+            use_task_rewards=False,
+        )
+    )
+
+    loss, metrics = omni_distillation_ppo_loss(config, distillation, {"log_probs": student}, data)
+
+    assert torch.isfinite(loss)
+    assert loss.item() == 0.0
+    assert metrics["distillation/no_action_microbatch"] == 1.0
+    loss.backward()
+    assert student.grad is not None
+    assert torch.count_nonzero(student.grad) == 0  # zero gradient on every rank
+
+    # The same batch through verl's unguarded entry is the crash the guard
+    # prevents (min() over an empty masked selection).
+    with pytest.raises(RuntimeError):
+        distillation_loss(config, distillation, {"log_probs": student.detach()}, data)
