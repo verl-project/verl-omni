@@ -454,7 +454,7 @@ To use SQUIM with the Qwen3-TTS GRPO recipe, replace the HTTP scorer overrides w
 reward.reward_manager.source=importlib \
 reward.reward_manager.name=AudioRewardManager \
 reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.squim \
+reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.scorers.squim \
 reward.custom_reward_function.name=compute_score \
 +reward.custom_reward_function.reward_kwargs.device=cpu
 ```
@@ -465,7 +465,8 @@ weights by default; override with `reward_kwargs.weights.{stoi,pesq,sisdr}`). Th
 28 MB bundle downloads into the torch cache on first use; set `TORCH_HOME` on
 air-gapped clusters.
 
-The same math is also registered as the class-based `squim` scorer for
+The single-shot `compute_score` above and the class-based `squim` scorer live in
+one file (`verl_omni/utils/reward_score/scorers/squim.py`); the class path adds
 executor-managed batching, device placement, and lifecycle. The named form
 needs the multi-reward manager, a scorer entry whose function is the batched
 entry point, and the named native deployment the entry binds to:

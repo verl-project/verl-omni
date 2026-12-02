@@ -17,9 +17,13 @@ import numpy as np
 import pytest
 import torch
 
-from verl_omni.utils.reward_score import squim as frozen
+from verl_omni.utils.reward_score.scorers import squim as squim_module
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers
-from verl_omni.utils.reward_score.scorers.squim import SQUIMScorer, compute_score_squim_batched
+from verl_omni.utils.reward_score.scorers.squim import (
+    SQUIMScorer,
+    compute_score,
+    compute_score_squim_batched,
+)
 
 
 class _StubModel(torch.nn.Module):
@@ -48,7 +52,7 @@ def _tone(samples: int = 2048) -> np.ndarray:
 def stub_load(monkeypatch):
     def install(stoi: float, pesq: float, sisdr: float) -> _StubModel:
         model = _StubModel(stoi, pesq, sisdr)
-        monkeypatch.setattr(frozen, "_load_model", lambda device: (model, None))
+        monkeypatch.setattr(squim_module, "_load_model", lambda device: (model, None))
         return model
 
     return install
@@ -61,7 +65,7 @@ def test_scorer_is_registered():
 
 def test_score_batch_matches_the_free_function(stub_load, monkeypatch):
     model = stub_load(0.9, 3.0, 5.0)
-    monkeypatch.setattr(frozen, "_cached_model", lambda device: (model, None))
+    monkeypatch.setattr(squim_module, "_cached_model", lambda device: (model, None))
     scorer = SQUIMScorer()
     scorer.load("cpu")
     request = {
@@ -71,7 +75,7 @@ def test_score_batch_matches_the_free_function(stub_load, monkeypatch):
         "extra_info": {},
     }
     (result,) = scorer.score_batch([request])
-    expected = frozen.compute_score((_tone(), 16_000), device="cpu")
+    expected = compute_score((_tone(), 16_000), device="cpu")
     assert isinstance(result, dict)
     assert result["score"] == pytest.approx(expected["score"])
     assert result["squim_stoi"] == pytest.approx(expected["squim_stoi"])
@@ -85,9 +89,9 @@ def test_silence_returns_the_floors(stub_load):
     scorer.load("cpu")
     (result,) = scorer.score_batch([{"solution_audio": (np.zeros(2048, dtype=np.float32), 16_000)}])
     assert result["score"] == 0.0
-    assert result["squim_stoi"] == pytest.approx(frozen._STOI_RANGE[0])
-    assert result["squim_pesq"] == pytest.approx(frozen._pesq_range()[0])
-    assert result["squim_sisdr"] == pytest.approx(frozen._SISDR_RANGE_DB[0])
+    assert result["squim_stoi"] == pytest.approx(squim_module._STOI_RANGE[0])
+    assert result["squim_pesq"] == pytest.approx(squim_module._pesq_range()[0])
+    assert result["squim_sisdr"] == pytest.approx(squim_module._SISDR_RANGE_DB[0])
 
 
 def test_per_request_weights_and_failure_isolation(stub_load):

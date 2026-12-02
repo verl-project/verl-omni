@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,18 +27,7 @@ _WAVE = np.linspace(-0.5, 0.5, 1600, dtype=np.float32)
 
 pytest.importorskip("torchaudio")
 
-
-def _load_module():
-    path = Path(__file__).parents[3] / "verl_omni/utils/reward_score/squim.py"
-    spec = importlib.util.spec_from_file_location("squim_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-squim = _load_module()
+import verl_omni.utils.reward_score.scorers.squim as squim  # noqa: E402
 
 
 class _StubModel:
@@ -240,10 +227,7 @@ def test_squim_modules_defer_torchaudio_imports():
     """
     import ast
 
-    from verl_omni.utils.reward_score import squim as frozen_module
-    from verl_omni.utils.reward_score.scorers import squim as scorer_module
-
-    for module in (frozen_module, scorer_module):
+    for module in (squim,):
         tree = ast.parse(Path(module.__file__).read_text())
         for node in tree.body:
             names = []
