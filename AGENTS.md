@@ -84,6 +84,11 @@ Add `[BREAKING]` prefix if the PR breaks any API (CLI arguments, config, functio
 
 ### Commit messages
 
+Before creating or amending any commit for a PR, you **must** run the
+[ai-slop skill](.agents/skills/ai-slop/SKILL.md) on the exact changes going into
+that commit. Every PR commit must have the trailer `Comment-Cleanup: done`.
+Add it only after the review is complete.
+
 Add attribution using commit trailers:
 
 ```text
