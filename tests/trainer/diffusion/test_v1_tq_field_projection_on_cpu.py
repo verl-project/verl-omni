@@ -58,7 +58,11 @@ def test_tq_conversion_forwards_field_projection_and_unpacks_extra_fields(monkey
     selected = ["sample_level_rewards", "uid", "extra_fields"]
 
     data = tq_utils.diffusion_tq_batch_to_dataproto(
-        SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+        KVBatchMeta(
+            keys=["first_0_0", "second_0_0"],
+            tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+            partition_id="train",
+        ),
         select_fields=selected,
     )
 
@@ -79,7 +83,6 @@ def test_canonicalize_orders_rows_prompt_major_and_keeps_tag_alignment():
             "aaa_2_0",
             "bbb_0_0",
             "aaa_0_0",
-            "legacy",
             "bbb_1_0",
             "aaa_1_0",
         ],
@@ -87,7 +90,6 @@ def test_canonicalize_orders_rows_prompt_major_and_keeps_tag_alignment():
             {"gen_batch_seq": 7, "prompt_index": 0, "seq_len": 1},
             {"gen_batch_seq": 7, "prompt_index": 1, "seq_len": 2},
             {"gen_batch_seq": 7, "prompt_index": 0, "seq_len": 3},
-            {"seq_len": 4},
             {"gen_batch_seq": 7, "prompt_index": 1, "seq_len": 5},
             {"gen_batch_seq": 7, "prompt_index": 0, "seq_len": 6},
         ],
@@ -103,10 +105,9 @@ def test_canonicalize_orders_rows_prompt_major_and_keeps_tag_alignment():
         "aaa_2_0",
         "bbb_0_0",
         "bbb_1_0",
-        "legacy",
     ]
     # Tags travel with their keys so later tag-indexed consumers stay aligned.
-    assert [tag["seq_len"] for tag in ordered.tags] == [3, 6, 1, 2, 5, 4]
+    assert [tag["seq_len"] for tag in ordered.tags] == [3, 6, 1, 2, 5]
     assert ordered.partition_id == "train"
     # fields/extra_info ride along on the reordered copy.
     assert ordered.fields == ["prompts", "responses"]
@@ -197,45 +198,21 @@ def test_tq_read_and_write_preserve_canonical_order_over_random_uid(monkeypatch)
     assert projected.non_tensor_batch[trainer_base_module.DIFFUSION_TQ_KEYS].tolist() == expected_keys
 
 
-def test_sort_diffusion_tq_meta_keys_falls_back_to_uid_without_position_tags(monkeypatch, caplog):
-    monkeypatch.setattr(tq_utils, "_UID_ORDER_FALLBACK_WARNED_PARTITIONS", set())
+@pytest.mark.parametrize(
+    ("tags", "missing_key"),
+    [
+        ([{}, {}], "first_0_0"),
+        ([{"gen_batch_seq": 0, "prompt_index": 0}, {"prompt_index": 1}], "second_0_0"),
+        ([{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0}], "second_0_0"),
+    ],
+)
+def test_sort_diffusion_tq_meta_keys_raises_without_position_tags(tags, missing_key):
+    meta = KVBatchMeta(partition_id="train", keys=["first_0_0", "second_0_0"], tags=tags)
 
-    # Fully tagged batches and singletons must not warn.
-    tagged = KVBatchMeta(
-        partition_id="train",
-        keys=["aaa_0_0", "zzz_0_0"],
-        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
-    )
-    singleton = SimpleNamespace(keys=["only_0_0"], partition_id="train")
-    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
-        assert tq_utils.sort_diffusion_tq_meta_keys(tagged) == [1, 0]
-        assert tq_utils.sort_diffusion_tq_meta_keys(singleton) == [0]
-    assert caplog.records == []
-
-    # Missing tags triggers a one-time warning per partition and falls back to uid order.
-    untagged = SimpleNamespace(keys=["zzz_0_0", "aaa_1_0", "aaa_0_0"], partition_id="train")
-    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
-        assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
-        assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
-    assert len(caplog.records) == 1
-    assert "3/3 rows" in caplog.text and "partition='train'" in caplog.text
-
-    # Partial tags on another partition keep tagged rows ahead of legacy rows and warn once with missing count.
-    caplog.clear()
-    partial = KVBatchMeta(
-        partition_id="val",
-        keys=["legacy_b_0_0", "zzz_0_0", "legacy_a_0_0"],
-        tags=[{}, {"gen_batch_seq": 0, "prompt_index": 0}, {"prompt_index": 0}],
-    )
-    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
-        assert [partial.keys[i] for i in tq_utils.sort_diffusion_tq_meta_keys(partial)] == [
-            "zzz_0_0",
-            "legacy_a_0_0",
-            "legacy_b_0_0",
-        ]
-        tq_utils.sort_diffusion_tq_meta_keys(partial)
-    assert len(caplog.records) == 1
-    assert "2/3 rows" in caplog.text and "partition='val'" in caplog.text
+    with pytest.raises(ValueError, match=missing_key):
+        tq_utils.sort_diffusion_tq_meta_keys(meta)
+    with pytest.raises(ValueError, match=missing_key):
+        tq_utils.canonicalize_diffusion_tq_meta(meta)
 
 
 def test_canonicalize_passthrough_for_singleton_batches():
@@ -337,7 +314,11 @@ def test_metric_projection_is_subset_of_persisted_and_rollout_fields(algorithm):
 )
 def test_put_reward_extra_info_names_invalid_column(columns, error):
     key = "reward/clap/errors"
-    meta = KVBatchMeta(keys=["a_0_0", "b_0_0"], tags=[{}, {}], partition_id="train")
+    meta = KVBatchMeta(
+        keys=["a_0_0", "b_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+        partition_id="train",
+    )
     data = DataProto.from_dict(tensors={"rm_scores": torch.tensor([0.0, 1.0])}, meta_info={"reward_extra_keys": [key]})
     for name, values in columns.items():
         data.non_tensor_batch[name] = np.array(values, dtype=object)
@@ -365,10 +346,11 @@ def test_rollout_dump_fetches_only_dump_fields(monkeypatch):
 
     def get_data(batch_meta, pad_token_id, select_fields):
         captured.update(select_fields=select_fields, pad_token_id=pad_token_id)
-        # Mimic kv_batch_get's field selection: return only requested fields.
+        order = tq_utils.sort_diffusion_tq_meta_keys(batch_meta)
+        # Mimic diffusion_tq_batch_to_dataproto: canonical row order + field selection.
         return DataProto.from_dict(
-            tensors={name: value for name, value in tensors.items() if name in select_fields},
-            non_tensors={name: value for name, value in non_tensors.items() if name in select_fields},
+            tensors={name: value[order] for name, value in tensors.items() if name in select_fields},
+            non_tensors={name: value[order] for name, value in non_tensors.items() if name in select_fields},
         )
 
     monkeypatch.setattr(trainer_base_module, "diffusion_tq_batch_to_dataproto", get_data)
@@ -381,11 +363,11 @@ def test_rollout_dump_fetches_only_dump_fields(monkeypatch):
         config=SimpleNamespace(trainer={}),
         _dump_generations=lambda **kwargs: dumps.append(kwargs),
     )
-    batch_meta = SimpleNamespace(
+    batch_meta = KVBatchMeta(
         keys=["prompt_1_0", "prompt_0_0"],
         tags=[
-            {"is_padding": False, "response_shape": (3, 8, 8)},
-            {"is_padding": False, "response_shape": (3, 8, 8)},
+            {"gen_batch_seq": 0, "prompt_index": 0, "is_padding": False, "response_shape": (3, 8, 8)},
+            {"gen_batch_seq": 0, "prompt_index": 0, "is_padding": False, "response_shape": (3, 8, 8)},
         ],
         partition_id="train",
     )
@@ -401,9 +383,10 @@ def test_rollout_dump_fetches_only_dump_fields(monkeypatch):
     assert "prompt_embeds" not in captured["select_fields"]
     assert "old_log_probs" not in captured["select_fields"]
     assert len(dumps) == 1
-    # Rows are sorted by uid (prompt_0_0 first); the persisted
+    # Rows are sorted canonically (prompt_0_0 first); the persisted
     # sample_level_scores are dumped, not the [0.0, 0.0] no-scores fallback.
     assert dumps[0]["scores"] == [7.0, 3.0]
+    assert dumps[0]["reward_extra_infos_dict"]["uid"] == ["prompt_0_0", "prompt_1_0"]
 
 
 @pytest.mark.parametrize("policy_gradient", [True, False])
@@ -664,7 +647,11 @@ def test_rollout_dump_projection_restores_media_artifacts(monkeypatch, preview_n
 
     monkeypatch.setattr(tq_utils.tq, "kv_batch_get", get_fields)
     _stub_tq_stored_fields(monkeypatch, stored)
-    batch_meta = SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train")
+    batch_meta = KVBatchMeta(
+        keys=["first_0_0", "second_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+        partition_id="train",
+    )
 
     select_fields = tq_utils.diffusion_dump_tq_fields(batch_meta)
     assert f"media_artifact__{preview_name}" in select_fields

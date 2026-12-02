@@ -33,8 +33,6 @@ from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-_UID_ORDER_FALLBACK_WARNED_PARTITIONS: set[str | None] = set()
-
 
 def diffusion_persisted_tq_fields(
     algorithm: Literal["policy_gradient", "direct_preference"],
@@ -420,18 +418,6 @@ class DiffusionStepSidecar:
         return len(self._rows)
 
 
-def sort_diffusion_tq_keys(keys: list[str]) -> list[int]:
-    """Return indices that sort TransferQueue keys in rollout order.
-
-    Args:
-        keys: TransferQueue row keys from ``KVBatchMeta.keys``.
-
-    Returns:
-        Permutation indices that reorder ``keys`` by ``(uid, rollout, output)``.
-    """
-    return sorted(range(len(keys)), key=lambda i: _parse_tq_key(keys[i]))
-
-
 def _parse_tq_key(key: str) -> tuple[str, int, int]:
     """Split a ``{uid}_{session}_{output}`` TransferQueue key."""
     parts = key.rsplit("_", 2)
@@ -443,53 +429,32 @@ def _parse_tq_key(key: str) -> tuple[str, int, int]:
     return key, 0, 0
 
 
-def _warn_uid_order_fallback(missing_count: int, total: int, partition_id: str | None) -> None:
-    """Emit a one-time warning per partition when batch ordering falls back to random uid order."""
-    if partition_id in _UID_ORDER_FALLBACK_WARNED_PARTITIONS:
-        return
-    _UID_ORDER_FALLBACK_WARNED_PARTITIONS.add(partition_id)
-    logger.warning(
-        "TransferQueue batch ordering fell back to uid order for %d/%d rows (partition=%r) because "
-        "(gen_batch_seq, prompt_index) tags are missing. Prompt UIDs use uuid4 per run, so cross-run "
-        "row order and minibatch composition are not deterministic for untagged rows.",
-        missing_count,
-        total,
-        partition_id,
-    )
-
-
 def sort_diffusion_tq_meta_keys(batch_meta: KVBatchMeta) -> list[int]:
     """Return canonical row indices for ``batch_meta``.
 
-    Uses ``(gen_batch_seq, prompt_index, session, output)`` when tags carry
-    both batch-position coordinates (matching ``canonicalize_diffusion_tq_meta``)
-    so cross-run ordering does not depend on random ``uuid4`` prompt UIDs, and
-    falls back to ``(uid, session, output)`` (logging a one-time warning when
-    multiple rows are reordered) when tags are absent or incomplete.
+    Orders rows by ``(gen_batch_seq, prompt_index, session, output)`` so
+    cross-run ordering matches v0 prompt-major order and does not depend on
+    random ``uuid4`` prompt UIDs.
+
+    Raises:
+        ValueError: Any row tag in a multi-row batch lacks
+            ``gen_batch_seq`` or ``prompt_index``.
     """
-    keys = list(batch_meta.keys)
+    keys = batch_meta.keys
     if len(keys) < 2:
         return list(range(len(keys)))
 
-    tags = getattr(batch_meta, "tags", None)
-    if tags is None or len(tags) != len(keys):
-        _warn_uid_order_fallback(len(keys), len(keys), getattr(batch_meta, "partition_id", None))
-        return sort_diffusion_tq_keys(keys)
-
-    sort_keys: list[tuple] = []
-    missing_count = 0
-    for key, tag in zip(keys, tags, strict=True):
-        uid, session, output = _parse_tq_key(key)
-        prompt_index = tag.get("prompt_index") if isinstance(tag, dict) else None
-        gen_batch_seq = tag.get("gen_batch_seq") if isinstance(tag, dict) else None
-        if prompt_index is None or gen_batch_seq is None:
-            missing_count += 1
-            sort_keys.append((1, uid, session, output))
-        else:
-            sort_keys.append((0, int(gen_batch_seq), int(prompt_index), session, output))
-
-    if missing_count:
-        _warn_uid_order_fallback(missing_count, len(keys), getattr(batch_meta, "partition_id", None))
+    sort_keys: list[tuple[int, int, int, int]] = []
+    for key, tag in zip(keys, batch_meta.tags, strict=True):
+        gen_batch_seq = tag.get("gen_batch_seq")
+        prompt_index = tag.get("prompt_index")
+        if gen_batch_seq is None or prompt_index is None:
+            raise ValueError(
+                f"TransferQueue row {key!r} is missing (gen_batch_seq, prompt_index) tags "
+                f"required for canonical ordering (partition={batch_meta.partition_id!r}, tag={tag!r})"
+            )
+        _, session, output = _parse_tq_key(key)
+        sort_keys.append((int(gen_batch_seq), int(prompt_index), session, output))
 
     return sorted(range(len(keys)), key=sort_keys.__getitem__)
 
@@ -505,8 +470,8 @@ def canonicalize_diffusion_tq_meta(batch_meta: KVBatchMeta) -> KVBatchMeta:
     prompt_index)`` — the per-run generation-batch number plus the position
     inside it — which stays unique across every path that can mix batches in
     one sample (DAPO speculative refills, incomplete-group replacement,
-    multi-chunk generation dispatches). Rows whose tag predates the pair fall
-    back to uid order, which varies across runs when prompt UIDs are uuid4.
+    multi-chunk generation dispatches). Multi-row batches missing either tag
+    raise ``ValueError``.
     """
     if len(batch_meta.keys) < 2:
         return batch_meta

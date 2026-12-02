@@ -383,7 +383,11 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
 
     try:
         assert DiffusionModelBase.peek_class(*key) is _ContractUnseenAdapter
-        meta = KVBatchMeta(keys=["p1_0_0", "p0_0_0"], tags=[{}, {}], partition_id="train")
+        meta = KVBatchMeta(
+            keys=["p1_0_0", "p0_0_0"],
+            tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
+            partition_id="train",
+        )
         trainer = SimpleNamespace(worker_side_trajectory=True, tokenizer=SimpleNamespace(pad_token_id=0))
 
         projected = trainer_base.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, meta)

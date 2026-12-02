@@ -1952,17 +1952,9 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             previews = previews_from_batch(data)
 
             sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
-            if sidecar_scores is None:
-                if previews is not None:
-                    previews = [previews[i] for i in sort_idx]
-                inputs = [inputs[i] for i in sort_idx]
-                outputs = outputs[torch.tensor(sort_idx)]
-                gts = [gts[i] for i in sort_idx]
-                audios = [audios[i] for i in sort_idx]
-                audio_sample_rates = [audio_sample_rates[i] for i in sort_idx]
-                media_kinds = [media_kinds[i] for i in sort_idx]
             # The converter orders rollout rows canonically, while sidecar scores follow batch_meta.keys.
-            scores = [scores[i] for i in sort_idx]
+            if sidecar_scores is not None:
+                scores = [scores[i] for i in sort_idx]
             reward_extra_infos_dict = {"uid": [batch_meta.keys[i] for i in sort_idx]}
             self._dump_generations(
                 inputs=inputs,
