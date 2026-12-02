@@ -90,6 +90,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import (
@@ -538,6 +539,7 @@ class BaseRayDiffusionTrainer(ABC):
             drop_last=True,
             collate_fn=collate_fn,
             sampler=train_sampler,
+            generator=determinism_generator(self.config),
         )
 
         val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
@@ -551,6 +553,7 @@ class BaseRayDiffusionTrainer(ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=collate_fn,
+            generator=determinism_generator(self.config),
         )
 
         assert len(self.train_dataloader) >= 1, "Train dataloader is empty!"
