@@ -139,8 +139,8 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     moe_implementation: str = "eager"
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
-    gated_mlp_implementation: str = "eager"
-    swiglu_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Optional[str] = None
+    swiglu_mlp_implementation: Optional[str] = None
     rotary_pos_emb_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"
     rms_norm_gated_implementation: str = "eager"
@@ -153,17 +153,6 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
             raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
         if self.ulysses_parallel_size != 1:
             raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
-        if (
-            self.gated_mlp_implementation != "eager"
-            and self.swiglu_mlp_implementation != "eager"
-            and self.gated_mlp_implementation != self.swiglu_mlp_implementation
-        ):
-            raise ValueError(
-                "Conflicting VeOmni gated MLP settings: "
-                f"gated_mlp_implementation={self.gated_mlp_implementation!r} and "
-                f"swiglu_mlp_implementation={self.swiglu_mlp_implementation!r}. "
-                "Set gated_mlp_implementation only (or matching values)."
-            )
 
 
 @dataclass

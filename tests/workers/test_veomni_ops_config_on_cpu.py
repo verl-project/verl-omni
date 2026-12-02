@@ -41,6 +41,11 @@ def _install_package_stubs(monkeypatch, names: tuple[str, ...]) -> dict[str, Mod
         pkg.__path__ = [str(_ROOT / name.replace(".", "/"))]
         monkeypatch.setitem(sys.modules, name, pkg)
         modules[name] = pkg
+        if "." in name:
+            parent_name, attr_name = name.rsplit(".", 1)
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                monkeypatch.setattr(parent, attr_name, pkg, raising=False)
     return modules
 
 
@@ -109,15 +114,7 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
             prepare_model_inputs=MagicMock(),
         ),
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "verl_omni.workers.config",
-        SimpleNamespace(
-            DiffusionModelConfig=object,
-            VeOmniDiffusionEngineConfig=diffusion_actor_module.VeOmniDiffusionEngineConfig,
-            VeOmniDiffusionOptimizerConfig=diffusion_actor_module.VeOmniDiffusionOptimizerConfig,
-        ),
-    )
+    monkeypatch.setattr(sys.modules["verl_omni.workers.config"], "DiffusionModelConfig", object, raising=False)
     monkeypatch.setitem(
         sys.modules,
         "veomni.distributed.offloading",
@@ -201,30 +198,96 @@ def test_diffusion_engine_config_accepts_gated_and_legacy_mlp_aliases(diffusion_
     cfg_cls = diffusion_actor_module.VeOmniDiffusionEngineConfig
 
     default_cfg = cfg_cls()
-    assert default_cfg.gated_mlp_implementation == "eager"
-    assert default_cfg.swiglu_mlp_implementation == "eager"
+    assert default_cfg.gated_mlp_implementation is None
+    assert default_cfg.swiglu_mlp_implementation is None
 
-    assert cfg_cls(gated_mlp_implementation="liger_kernel").gated_mlp_implementation == "liger_kernel"
-    assert cfg_cls(swiglu_mlp_implementation="liger_kernel").swiglu_mlp_implementation == "liger_kernel"
-    matching = cfg_cls(gated_mlp_implementation="liger_kernel", swiglu_mlp_implementation="liger_kernel")
-    assert matching.gated_mlp_implementation == "liger_kernel"
+    canonical = cfg_cls(gated_mlp_implementation="liger_kernel")
+    assert canonical.gated_mlp_implementation == "liger_kernel"
+    assert canonical.swiglu_mlp_implementation is None
 
-    with pytest.raises(ValueError, match="Conflicting VeOmni gated MLP settings"):
-        cfg_cls(gated_mlp_implementation="liger_kernel", swiglu_mlp_implementation="triton")
+    legacy = cfg_cls(swiglu_mlp_implementation="liger_kernel")
+    assert legacy.gated_mlp_implementation is None
+    assert legacy.swiglu_mlp_implementation == "liger_kernel"
+
+    overridden = cfg_cls(gated_mlp_implementation="eager", swiglu_mlp_implementation="liger_kernel")
+    assert overridden.gated_mlp_implementation == "eager"
+    assert overridden.swiglu_mlp_implementation == "liger_kernel"
 
 
-def test_diffusion_veomni_yaml_composes_gated_mlp_field(diffusion_actor_module):
+@pytest.mark.parametrize(
+    ("ops_cls", "target_field"),
+    [
+        (_OpsV0112, "swiglu_mlp_implementation"),
+        (_OpsV0114, "gated_mlp_implementation"),
+    ],
+    ids=["veomni-0.1.12", "veomni-0.1.14"],
+)
+@pytest.mark.parametrize(
+    ("extra_overrides", "expected_gated", "expected_swiglu", "expected_mlp"),
+    [
+        ([], None, None, "eager"),
+        (
+            ["actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel"],
+            None,
+            "liger_kernel",
+            "liger_kernel",
+        ),
+        (
+            [
+                "actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel",
+                "actor_rollout_ref.actor.veomni_config.gated_mlp_implementation=eager",
+            ],
+            "eager",
+            "liger_kernel",
+            "eager",
+        ),
+        (
+            [
+                "actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel",
+                "actor_rollout_ref.actor.veomni_config.gated_mlp_implementation=triton",
+            ],
+            "triton",
+            "liger_kernel",
+            "triton",
+        ),
+    ],
+    ids=["default", "legacy-only", "inherited-legacy-overridden-to-eager", "inherited-legacy-overridden-to-triton"],
+)
+def test_diffusion_veomni_yaml_composes_and_resolves_mlp_overrides(
+    monkeypatch,
+    diffusion_actor_module,
+    diffusion_engine_cls,
+    ops_cls,
+    target_field,
+    extra_overrides,
+    expected_gated,
+    expected_swiglu,
+    expected_mlp,
+):
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
-        cfg = compose(config_name="diffusion_trainer", overrides=["diffusion/model_engine=veomni_diffusion"])
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=["diffusion/model_engine=veomni_diffusion", *extra_overrides],
+        )
 
     actor_engine_cfg = cfg.actor_rollout_ref.actor.veomni_config
     ref_engine_cfg = cfg.actor_rollout_ref.ref.veomni_config
-    assert actor_engine_cfg.gated_mlp_implementation == "eager"
-    assert actor_engine_cfg.swiglu_mlp_implementation == "eager"
-    assert ref_engine_cfg.gated_mlp_implementation == "eager"
+    assert actor_engine_cfg.gated_mlp_implementation == expected_gated
+    assert actor_engine_cfg.swiglu_mlp_implementation == expected_swiglu
+    assert ref_engine_cfg.gated_mlp_implementation is None
+    assert ref_engine_cfg.swiglu_mlp_implementation is None
+
     parsed = omega_conf_to_dataclass(actor_engine_cfg)
     assert isinstance(parsed, diffusion_actor_module.VeOmniDiffusionEngineConfig)
-    assert parsed.gated_mlp_implementation == "eager"
+    assert parsed.gated_mlp_implementation == expected_gated
+    assert parsed.swiglu_mlp_implementation == expected_swiglu
+
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=ops_cls))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = parsed
+    ops = engine._build_ops_config()
+    assert isinstance(ops, ops_cls)
+    assert getattr(ops, target_field) == expected_mlp
 
 
 @pytest.mark.parametrize(
@@ -239,9 +302,11 @@ def test_diffusion_veomni_yaml_composes_gated_mlp_field(diffusion_actor_module):
     ("engine_overrides", "expected_mlp"),
     [
         ({}, "eager"),
+        ({"gated_mlp_implementation": "eager"}, "eager"),
         ({"gated_mlp_implementation": "liger_kernel"}, "liger_kernel"),
         ({"swiglu_mlp_implementation": "liger_kernel"}, "liger_kernel"),
-        ({"gated_mlp_implementation": "liger_kernel", "swiglu_mlp_implementation": "liger_kernel"}, "liger_kernel"),
+        ({"gated_mlp_implementation": "eager", "swiglu_mlp_implementation": "liger_kernel"}, "eager"),
+        ({"gated_mlp_implementation": "triton", "swiglu_mlp_implementation": "liger_kernel"}, "triton"),
     ],
 )
 def test_build_ops_config_bridges_gated_and_swiglu_fields(
@@ -263,17 +328,22 @@ def test_build_ops_config_bridges_gated_and_swiglu_fields(
     assert ops.attn_implementation == "eager"
 
 
-def test_build_ops_config_rejects_conflicting_non_default_mlp_fields(monkeypatch, diffusion_engine_cls):
+def test_build_ops_config_canonical_overrides_legacy_on_plain_config_stub(monkeypatch, diffusion_engine_cls):
     monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsV0114))
     engine = object.__new__(diffusion_engine_cls)
+
     engine.engine_config = SimpleNamespace(
         attn_implementation="eager",
-        gated_mlp_implementation="liger_kernel",
-        swiglu_mlp_implementation="triton",
+        swiglu_mlp_implementation="liger_kernel",
     )
+    assert engine._build_ops_config().gated_mlp_implementation == "liger_kernel"
 
-    with pytest.raises(ValueError, match="Conflicting VeOmni gated MLP settings"):
-        engine._build_ops_config()
+    engine.engine_config = SimpleNamespace(
+        attn_implementation="eager",
+        gated_mlp_implementation="eager",
+        swiglu_mlp_implementation="liger_kernel",
+    )
+    assert engine._build_ops_config().gated_mlp_implementation == "eager"
 
 
 def test_build_ops_config_allows_minimal_stub_without_mlp_fields(monkeypatch, diffusion_engine_cls):
