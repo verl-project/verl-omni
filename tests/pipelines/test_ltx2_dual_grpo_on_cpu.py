@@ -14,6 +14,7 @@
 """CPU tests for the LTX-2.3 DualGRPO adapters and launch contract."""
 
 import asyncio
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -38,8 +39,18 @@ from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23F
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase, VllmOmniPipelineBase
 
 
-def _config():
-    return SimpleNamespace(architecture="LTX2Pipeline", algorithm="dual_grpo", external_lib=None)
+def _config(*, task=None):
+    pipeline = SimpleNamespace(task=task)
+    return SimpleNamespace(architecture="LTX2Pipeline", algorithm="dual_grpo", external_lib=None, pipeline=pipeline)
+
+
+def _module_with_gemma3_vision() -> torch.nn.Module:
+    module = torch.nn.Module()
+    module.model = torch.nn.Module()
+    module.model.vision_tower = torch.nn.Linear(4, 4)
+    module.model.multi_modal_projector = torch.nn.Linear(4, 4)
+    module.model.language_model = torch.nn.Linear(4, 4)
+    return module
 
 
 def test_ltx2_dual_grpo_adapters_register_without_replacing_flow_grpo():
@@ -49,6 +60,46 @@ def test_ltx2_dual_grpo_adapters_register_without_replacing_flow_grpo():
     assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "dual_grpo") is LTX23PipelineWithDualLogProb
     assert DiffusionModelBase.peek_class("LTX2Pipeline", "flow_grpo") is LTX23FlowGRPO
     assert LTX23DualGRPOAR.get_fsdp_ignored_module_names(cfg) == []
+
+
+@pytest.mark.parametrize("task", [None, "t2av"])
+def test_configure_ar_module_strips_gemma3_vision_for_t2av(task):
+    module = _module_with_gemma3_vision()
+    DiffusionModelARBase.maybe_configure_module(module, _config(task=task))
+    assert not hasattr(module.model, "vision_tower")
+    assert not hasattr(module.model, "multi_modal_projector")
+    assert isinstance(module.model.language_model, torch.nn.Linear)
+
+
+def test_configure_ar_module_keeps_gemma3_vision_for_ti2va():
+    module = _module_with_gemma3_vision()
+    vision = module.model.vision_tower
+    projector = module.model.multi_modal_projector
+    DiffusionModelARBase.maybe_configure_module(module, _config(task="ti2va"))
+    assert module.model.vision_tower is vision
+    assert module.model.multi_modal_projector is projector
+
+
+def test_configure_ar_module_warns_when_gemma3_vision_is_missing(caplog):
+    module = torch.nn.Module()
+    module.model = torch.nn.Module()
+    module.model.language_model = torch.nn.Linear(4, 4)
+    logger_name = "verl_omni.pipelines.ltx2_dual_grpo.ar_training_adapter"
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        DiffusionModelARBase.maybe_configure_module(module, _config(task="t2av"))
+    assert "vision submodules not found" in caplog.text
+    assert isinstance(module.model.language_model, torch.nn.Linear)
+
+
+def test_unregistered_algorithms_leave_gemma3_vision_alone():
+    cfg = SimpleNamespace(architecture="LTX2Pipeline", algorithm="flow_grpo", external_lib=None)
+    assert DiffusionModelARBase.peek_class(cfg) is None
+    module = _module_with_gemma3_vision()
+    vision = module.model.vision_tower
+    projector = module.model.multi_modal_projector
+    DiffusionModelARBase.maybe_configure_module(module, cfg)
+    assert module.model.vision_tower is vision
+    assert module.model.multi_modal_projector is projector
 
 
 def test_revised_prompt_falls_back_to_the_full_trace():
@@ -119,9 +170,7 @@ def test_ar_generation_returns_one_revised_prompt(monkeypatch):
     score = torch.zeros(1, 2, 6)
     score[0, 0, 3] = 2.0
     score[0, 1, 4] = 2.0
-    pipeline.text_encoder.generate.return_value = SimpleNamespace(
-        sequences=response, scores=[score[:, 0], score[:, 1]]
-    )
+    pipeline.text_encoder.generate.return_value = SimpleNamespace(sequences=response, scores=[score[:, 0], score[:, 1]])
     monkeypatch.setattr(
         "verl_omni.pipelines.ltx2_dual_grpo.vllm_omni_rollout_adapter.get_response_mask",
         lambda **kwargs: torch.ones(1, 2, dtype=torch.long),
@@ -143,9 +192,9 @@ def test_ar_generation_returns_one_revised_prompt(monkeypatch):
 @pytest.mark.parametrize(
     ("script_name", "task", "freeze"),
     [
-        ("run_ltx2_3_t2av_lora.sh", None, None),
-        ("run_ltx2_3_t2av_ar_lora_grpo.sh", None, "True"),
-        ("run_ltx2_3_ti2va_lora.sh", "ti2va", None),
+        ("run_ltx2_3_t2av_lora.sh", None, "false"),
+        ("run_ltx2_3_t2av_ar_lora_grpo.sh", None, "true"),
+        ("run_ltx2_3_ti2va_lora.sh", "ti2va", "true"),
     ],
 )
 def test_ltx2_dual_launcher_uses_flowgrpo_combined_reward(tmp_path, script_name, task, freeze):
@@ -154,14 +203,17 @@ def test_ltx2_dual_launcher_uses_flowgrpo_combined_reward(tmp_path, script_name,
     python = tmp_path / "python3"
     python.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$LTX_TEST_ARGS"\n')
     python.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "OUTPUT_DIR": str(tmp_path / "output"),
+        "LTX_TEST_ARGS": str(args_path),
+    }
+    if freeze is not None:
+        env["LTX_FREEZE_DIFFUSION"] = freeze
     subprocess.run(
         ["bash", str(script)],
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "OUTPUT_DIR": str(tmp_path / "output"),
-            "LTX_TEST_ARGS": str(args_path),
-        },
+        env=env,
         check=True,
         capture_output=True,
         text=True,

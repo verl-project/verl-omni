@@ -92,7 +92,7 @@ class LTX23PipelineWithDualLogProb(LTX23PipelineWithLogProb):
             attention_mask = torch.ones_like(prompt_ids)
         else:
             attention_mask = _as_batch(attention_mask, device)
-        
+
         seed = ar_kwargs.pop("seed", None)
         pad_id = self.tokenizer.pad_token_id
         if pad_id is None:
@@ -112,7 +112,7 @@ class LTX23PipelineWithDualLogProb(LTX23PipelineWithLogProb):
             if seed is not None:
                 _seed_rollout_device(int(seed), device)
             outputs = self.text_encoder.generate(**generate_kwargs)
-        
+
         max_new_tokens = ar_kwargs["max_new_tokens"]
         sequences = outputs.sequences
         pad_count = prompt_ids.shape[1] + max_new_tokens - sequences.shape[1]
