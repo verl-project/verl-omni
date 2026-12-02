@@ -128,7 +128,7 @@ async def compute_score_squim_batched(
     data_source: str,
     ground_truth: str | None,
     extra_info: dict,
-    reward_model,
+    reward_model: Any,
     *,
     solution_audio: tuple | list | None = None,
     **kwargs: Any,
@@ -151,8 +151,7 @@ async def compute_score_squim_batched(
     return await reward_model.score(request)
 
 
-# ---- shared per-sample path -------------------------------------------------
-
+# Shared per-sample path used by both entries.
 _TARGET_SAMPLE_RATE = 16_000
 _MIN_WAVEFORM_SAMPLES = 16  # rejects garbage before resampling
 _MODEL_MIN_SAMPLES = 64  # the bundle's convolution window
