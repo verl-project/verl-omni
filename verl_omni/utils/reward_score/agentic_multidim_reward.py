@@ -31,7 +31,7 @@ import json
 import math
 import re
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -67,7 +67,7 @@ def compute_score(
     extra_info: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, float | str | int | None]:
-    """Compute the RFC #302 stage-3 reward and its complete metric schema.
+    """Score an image-generation trajectory and return its reward metrics.
 
     Args:
         data_source: Unused; kept for the verl ``compute_score`` signature.
@@ -307,6 +307,37 @@ def message_text(content: Any) -> str | None:
     return None
 
 
+def _structured_tool_calls(calls: list[Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        call_id = call.get("id")
+        function = call.get("function")
+        if isinstance(call_id, str) and call_id and isinstance(function, dict):
+            yield call_id, function
+
+
+def _generation_result(content: str) -> tuple[bool, str | None]:
+    status = _PROMPT_ECHO_RE.sub("", content)
+    if _BLOCKED_GENERATE_RE.match(status.lstrip()):
+        return True, None
+    paths = _PATH_RE.findall(status)
+    if _GENERATE_OK_RE.search(status) and len(paths) == 1 and paths[0].lower().endswith(".png"):
+        return False, paths[0]
+    return False, None
+
+
+def _take_tool_call(
+    message: Mapping[str, Any], pending: Mapping[str, deque[tuple[str, tuple[int, str] | None]]]
+) -> tuple[str, tuple[int, str] | None] | None:
+    call_id = message.get("tool_call_id")
+    queue = pending.get(call_id) if isinstance(call_id, str) else None
+    if not queue:
+        return None
+    call = queue.popleft()
+    return call if message.get("name", call[0]) == call[0] else None
+
+
 def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
     """Separate policy text from runtime observations, binding call and image IDs.
 
@@ -343,37 +374,23 @@ def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
             if not isinstance(tool_calls, list):
                 continue
             content = TOOL_CALL_RE.sub("", content)
-            for call in tool_calls:
-                if not isinstance(call, dict):
-                    continue
-                call_id = call.get("id")
-                function = call.get("function")
-                if not isinstance(call_id, str) or not call_id or not isinstance(function, dict):
-                    continue
+            for call_id, function in _structured_tool_calls(tool_calls):
                 name = tool_name(function)
                 content += f"\n<tool_call>{json.dumps(function)}</tool_call>"
                 pending[call_id].append((name, latest_image))
             parts.append(content + "\n")
             position += len(content) + 1
         elif role == "tool":
-            call_id = message.get("tool_call_id")
-            queue = pending.get(call_id) if isinstance(call_id, str) else None
-            if not queue:
+            call = _take_tool_call(message, pending)
+            if call is None:
                 continue
-            name, image_at_call = queue.popleft()
-            if message.get("name", name) != name:
-                continue
+            name, image_at_call = call
             if name == "generate_image":
-                status = _PROMPT_ECHO_RE.sub("", content)
-                if _BLOCKED_GENERATE_RE.match(status.lstrip()):
-                    blocked = True
+                refused, path = _generation_result(content)
+                blocked |= refused
+                if path is None:
                     continue
-                paths = _PATH_RE.findall(status)
-                if not _GENERATE_OK_RE.search(status):
-                    continue
-                if len(paths) != 1 or not paths[0].lower().endswith(".png"):
-                    continue
-                latest_image = (position, paths[0])
+                latest_image = (position, path)
             elif name == "judge_image":
                 paths = _JUDGE_PATH_RE.findall(content)
                 if latest_image is None or image_at_call != latest_image or paths != [latest_image[1]]:
