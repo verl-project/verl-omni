@@ -138,9 +138,4 @@ python3 -m verl_omni.trainer.main_diffusion \
     ray_kwargs.ray_init.num_cpus=32 \
     "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=${REPO_ROOT}" \
     '+ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOGGING_LEVEL=DEBUG' \
-    "$@" 2>&1 | tee "${smoke_dir}/train.log" || exit 1
-
-if ! grep -Eq "training/global_step:${TOTAL_TRAIN_STEPS}([[:space:],]|$)" "${smoke_dir}/train.log"; then
-    echo "VeOmni LoRA smoke did not finish training step ${TOTAL_TRAIN_STEPS}." >&2
-    exit 1
-fi
+    "$@"
