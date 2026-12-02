@@ -155,13 +155,7 @@ pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 
 For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
 
-The capture fixture in `tools/consistency_checking/sd3/` is a separate, lighter check: it runs a standalone rollout and a first actor forward from fixed prompts with constant `sde_window_size` / `sde_window_range`, so it does not exercise the step-seeded window. Compare two such saved batches with:
-
-```bash
-python tools/consistency_checking/sd3/compare_runs.py /path/batch-a /path/batch-b
-```
-
-Each argument is a directory containing `actor_batch.pt` or the file itself. Captured tensors compare bitwise by default (dtype must match); pass `--atol KEY=VALUE` for tensors allowed to drift within a declared tolerance.
+Trainer-run trajectory latents and log-probs are not compared by a documented procedure yet; the CPU contract test above covers latents and log-probs bitwise at the scheduler step.
 
 ## Side Effects
 
