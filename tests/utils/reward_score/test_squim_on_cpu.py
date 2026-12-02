@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 
 import numpy as np
 import pytest
@@ -214,26 +214,21 @@ def test_weight_sum_overflow_rejected(stub_model):
         )
 
 
-def test_squim_modules_defer_torchaudio_imports():
-    """The omni extra stays optional: the SQUIM modules must not import it eagerly.
+def test_importing_the_scorer_does_not_require_torchaudio():
+    """The omni extra stays optional: importing the scorer must not load it.
 
-    ``verl_omni.utils.reward_score.squim`` and the registered scorer run on
-    every package import (the scorers registry is part of ``verl_omni``'s
-    import surface), so a module-level ``import torchaudio`` would make the
-    extra mandatory for every workflow. Static check: no module-level import
-    of torchaudio in either file. (Upstream transformers itself probes
-    torchaudio availability, so an interpreter-level check cannot isolate
-    this contract.)
+    The subprocess poisons ``sys.modules["torchaudio"]`` and then imports the
+    module — exercising the real deferral contract (an eager import anywhere
+    in the chain fails the probe) without needing a torchaudio-less install.
     """
-    import ast
+    import subprocess
+    import sys
 
-    for module in (squim,):
-        tree = ast.parse(Path(module.__file__).read_text())
-        for node in tree.body:
-            names = []
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module]
-            offender = [n for n in names if n == "torchaudio" or n.startswith("torchaudio.")]
-            assert not offender, f"{module.__name__} imports torchaudio at module level: {offender}"
+    probe_code = "import sys\nsys.modules['torchaudio'] = None\nimport verl_omni.utils.reward_score.scorers.squim\n"
+    probe = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+    )
+    assert probe.returncode == 0, probe.stderr

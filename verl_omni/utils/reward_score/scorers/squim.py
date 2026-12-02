@@ -13,11 +13,13 @@
 # limitations under the License.
 """SQUIM no-reference audio quality scorer.
 
-Scores a generated waveform with torchaudio's SQUIM objective predictor
-("Rethinking Audio Quality Assessment for Text-to-Speech", Dey et al.,
-IEEE Signal Processing Letters 2024): a wav2vec2-based model that predicts
-three no-reference quality impairments — STOI, PESQ and SI-SDR — from the
-audio alone. Each metric is mapped into [0, 1] over its standard range
+Scores a generated waveform with torchaudio's ``SQUIM_OBJECTIVE``
+predictor (Rosenzweig et al., "Better than Average: Paired Evaluation of
+N-tier ML Models in the Wild", Interspeech 2024; the underlying predictor
+is SQUIM, Kumar et al., "Torchaudio-Squim: Objective Quality Assessment
+for Speech on Intel CPUs", 2023 — a convolutional encoder with DPRNN and
+Transformer branches): it predicts three no-reference quality
+impairments — STOI, PESQ and SI-SDR — from the audio alone. Each metric is mapped into [0, 1] over its standard range
 (the PESQ range follows the bundle's wideband P.862.2 bounds) and the
 score is the weighted mean (uniform by default). Silent audio returns the
 floors (score 0.0) without loading any weights.
@@ -158,8 +160,7 @@ def _validate_weights(weights: dict[str, float] | None) -> dict[str, float]:
 def _score_prepared(waveform: torch.Tensor, weights: dict[str, float], model, device) -> dict[str, float]:
     """Score one prepared 16 kHz mono waveform under a loaded SQUIM model.
 
-    Shared by the free :func:`compute_score` and the stateful
-    ``SQUIMScorer``: the silence floor, the forward, and the
+    Shared by this module's single-shot and batched entry points: the silence floor, the forward, and the
     normalization/weighting live here so both callers score identically.
     The caller owns model access serialization.
     """
@@ -183,6 +184,23 @@ def _score_prepared(waveform: torch.Tensor, weights: dict[str, float], model, de
         "squim_pesq": values["pesq"],
         "squim_sisdr": values["sisdr"],
     }
+
+
+def _prepare_waveform(solution_audio) -> torch.Tensor:
+    """Validate, resample to 16 kHz, and length-check one waveform.
+
+    Shared by the single-shot and batched paths: the model's convolutions
+    use a 64-sample window, so shorter inputs (which resampling can also
+    produce) fail deep inside the bundle.
+    """
+    waveform, sample_rate = _extract_waveform(solution_audio)
+    if sample_rate != _TARGET_SAMPLE_RATE:
+        import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
+
+        waveform = torchaudio.functional.resample(waveform, sample_rate, _TARGET_SAMPLE_RATE)
+    if waveform.numel() < _MODEL_MIN_SAMPLES:
+        raise ValueError(f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz).")
+    return waveform
 
 
 def compute_score(
@@ -216,16 +234,7 @@ def compute_score(
     del ground_truth, extra_info, data_source, kwargs
     weights = _validate_weights(weights)
 
-    waveform, sample_rate = _extract_waveform(solution_audio)
-    if sample_rate != _TARGET_SAMPLE_RATE:
-        import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
-
-        waveform = torchaudio.functional.resample(waveform, sample_rate, _TARGET_SAMPLE_RATE)
-    # The model's convolutions use a 64-sample window; shorter inputs (which
-    # resampling can also produce) fail deep inside the bundle.
-    if waveform.numel() < _MODEL_MIN_SAMPLES:
-        raise ValueError(f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz).")
-    # Silence scores the floors without loading any weights.
+    waveform = _prepare_waveform(solution_audio)
     if not waveform.any():
         return _silence_floor()
 
@@ -254,9 +263,9 @@ class SQUIMScorer(RewardScorer):
     supports_cpu_offload = True
 
     def __init__(self, weights: dict[str, float] | None = None) -> None:
-        # Configuration only — validated per use so a bad default fails at
-        # the first request with the frozen module's precise message.
-        self.weights = weights
+        # Validated here (not per use) so a bad default fails at construction,
+        # before the executor loads weights or starts the microbatcher.
+        self.weights = _validate_weights(weights)
 
     def load(self, device: Any) -> None:
         target = torch.device(device)
@@ -269,15 +278,7 @@ class SQUIMScorer(RewardScorer):
         for index, request in enumerate(batch):
             try:
                 weights = _validate_weights(request.get("weights", self.weights))
-                waveform, sample_rate = _extract_waveform(request.get("solution_audio"))
-                if sample_rate != _TARGET_SAMPLE_RATE:
-                    import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
-
-                    waveform = torchaudio.functional.resample(waveform, sample_rate, _TARGET_SAMPLE_RATE)
-                if waveform.numel() < _MODEL_MIN_SAMPLES:
-                    raise ValueError(
-                        f"SQUIM scorer received too short a waveform ({waveform.numel()} samples at 16 kHz)."
-                    )
+                waveform = _prepare_waveform(request.get("solution_audio"))
                 results[index] = _score_prepared(waveform, weights, self.model, self.device)
             except Exception as error:  # noqa: BLE001 — per-request isolation is the contract
                 results[index] = error
@@ -291,7 +292,6 @@ async def compute_score_squim_batched(
     reward_model: Any,
     *,
     solution_audio: tuple | list | None = None,
-    batch: Any | None = None,
     **kwargs: Any,
 ) -> dict:
     """Submit one sample to the batched SQUIM scorer hosted by ``reward_model``.
@@ -306,7 +306,6 @@ async def compute_score_squim_batched(
         "solution_audio": solution_audio,
         "ground_truth": ground_truth,
         "extra_info": extra_info,
-        "batch": batch,
     }
     request.update(kwargs)
     return await reward_model.score(request)

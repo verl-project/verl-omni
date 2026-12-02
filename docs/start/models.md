@@ -446,22 +446,22 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |
 | Whisper large-v3-turbo | `openai/whisper-large-v3-turbo` | Audio (ASR CER) | Qwen3-TTS Hindi GRPO | External JSON audio scorer |
 | JPEG incompressibility | Rule-based | Image stats | Any diffusion model | No model process needed |
-| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `AudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
+| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
 
 To use SQUIM with the Qwen3-TTS GRPO recipe, replace the HTTP scorer overrides with:
 
 ```bash
 reward.reward_manager.source=importlib \
-reward.reward_manager.name=AudioRewardManager \
+reward.reward_manager.name=MultiAudioRewardManager \
 reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.scorers.squim \
-reward.custom_reward_function.name=compute_score \
-+reward.custom_reward_function.reward_kwargs.device=cpu
++reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
++reward.reward_functions.quality.name=compute_score \
++reward.reward_functions.quality.required=true
 ```
 
-`AudioRewardManager` forwards a mono `(T,)` waveform and its integer sample rate;
+`MultiAudioRewardManager` forwards a mono `(T,)` waveform and its integer sample rate;
 the scorer resamples to 16 kHz and maps STOI/PESQ/SI-SDR into `[0, 1]` (uniform
-weights by default; override with `reward_kwargs.weights.{stoi,pesq,sisdr}`). The
+weights by default; override with `reward.reward_functions.quality.weights.{stoi,pesq,sisdr}`). The
 28 MB bundle downloads into the torch cache on first use; set `TORCH_HOME` on
 air-gapped clusters.
 
@@ -474,18 +474,18 @@ entry point, and the named native deployment the entry binds to:
 ```bash
 reward.reward_manager.source=importlib \
 reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-reward.reward_manager.name=MultiVisualRewardManager \
-+reward.scorers.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
-+reward.scorers.quality.name=compute_score_squim_batched \
-+reward.scorers.quality.weight=1.0 \
-+reward.scorers.quality.required=true \
-+reward.scorers.quality.model=squim \
+reward.reward_manager.name=MultiAudioRewardManager \
++reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
++reward.reward_functions.quality.name=compute_score_squim_batched \
++reward.reward_functions.quality.weight=1.0 \
++reward.reward_functions.quality.required=true \
++reward.reward_functions.quality.model=squim \
 +reward.models.squim.backend=native \
-+reward.models.squim.executor.model=squim
++reward.models.squim.executor.model=pkg://verl_omni.utils.reward_score.scorers.squim:SQUIMScorer
 ```
 
 Weights live in two places: the deployment's `reward.models.squim.executor.kwargs.weights`
-sets the constructor default, and `reward.scorers.quality.kwargs.weights`
+sets the constructor default, and `reward.reward_functions.quality.weights`
 overrides it per request.
 
 For end-to-end instructions on setting up each reward, see the respective

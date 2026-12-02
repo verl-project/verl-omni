@@ -17,6 +17,8 @@ import numpy as np
 import pytest
 import torch
 
+pytest.importorskip("torchaudio")
+
 from verl_omni.utils.reward_score.scorers import squim as squim_module
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers
 from verl_omni.utils.reward_score.scorers.squim import (
@@ -34,8 +36,10 @@ class _StubModel(torch.nn.Module):
         self.stoi = stoi
         self.pesq = pesq
         self.sisdr = sisdr
+        self.calls: list[tuple[torch.Size, ...]] = []
 
     def forward(self, waveform: torch.Tensor):
+        self.calls.append(tuple(waveform.shape))
         return (
             torch.tensor([self.stoi]),
             torch.tensor([self.pesq]),
@@ -119,7 +123,9 @@ def test_resamples_non_native_rates(stub_load):
     (result,) = scorer.score_batch([{"solution_audio": (_tone(4096), 8_000)}])
     assert isinstance(result, dict)
     assert 0.0 <= result["score"] <= 1.0
-    assert model
+    # The stub records the resampled length the model actually scored.
+    (shape,) = model.calls
+    assert shape[-1] == 8192  # 4096 @ 8 kHz -> 16 kHz; leading dim is the batch
 
 
 def test_lifecycle_hooks_keep_weights_managed(stub_load):
