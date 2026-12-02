@@ -165,6 +165,18 @@ class DuplexEpisodeDataset(Dataset):
     def __len__(self) -> int:
         return len(self.dataframe)
 
+    def episode_id(self, index: int) -> str:
+        """The row's episode id, parsed without loading media or building chunks.
+
+        ``__getitem__`` can raise on an episode whose window runs past its own
+        trajectory; selection by id must not pay for materializing such rows.
+        """
+        from verl_omni.utils.dataset.duplex.mining import DuplexEpisodeSpec
+
+        row = self.dataframe.iloc[index].to_dict()
+        spec = DuplexEpisodeSpec.from_dict(row["episode"] if isinstance(row["episode"], Mapping) else row)
+        return str(spec.episode_id)
+
     def _waveform(self, reference: str) -> np.ndarray:
         if reference not in self._waveform_cache:
             if len(self._waveform_cache) >= _WAVEFORM_CACHE_LIMIT:

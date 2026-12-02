@@ -15,7 +15,7 @@
 
 A rollout episode is a real duplex session in vLLM-Omni. The engine seals one
 :class:`DuplexActionRecordSet` per response or listening scope (RFC verl-omni
-#905 §3.2); :class:`DuplexTrajectory` assembles those scopes in order and adds
+the full-duplex RL RFC §3.2); :class:`DuplexTrajectory` assembles those scopes in order and adds
 the trainer's own view: the raw media it fed (one PCM chunk per client unit),
 the episode's event annotation (which timing axis the segment exercises), and
 the derived per-unit decision timeline the rule rewards and telemetry read.
@@ -55,7 +55,7 @@ __all__ = [
     "reanchor_interruption",
 ]
 
-#: Event axes of the replayed two-track corpus (RFC #905 §3.1).
+#: Event axes of the replayed two-track corpus (the RFC).
 AXIS_PAUSE = "pause"
 AXIS_TURN = "turn"
 AXIS_INTERRUPTION = "interruption"
@@ -222,7 +222,9 @@ class DuplexTrajectory:
                     continue
                 action = actions[0]
                 emission = record.emission_ns
-                time_s = (emission - t0) / 1e9 if emission is not None and t0 is not None else float(record.unit_index)
+                # unit_index restarts per scope; the timestamp-less fallback uses the
+                # episode-wide decision ordinal so later scopes stay later in time.
+                time_s = (emission - t0) / 1e9 if emission is not None and t0 is not None else float(len(decisions))
                 decisions.append(
                     DuplexUnitDecision(
                         unit_index=record.unit_index,

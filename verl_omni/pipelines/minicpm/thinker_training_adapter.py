@@ -124,6 +124,8 @@ class MiniCPMThinkerAdapter(OmniModelBase):
             The configured module with the TTS stage stripped, remote-code
             patches installed, and the text accessors re-exposed.
         """
+        # Parity-gate callers configure a bare model with no OmniModelConfig.
+        model_config = model_config or {}
         # Base strips each submodule named by get_strip_modules (the TTS stage).
         module = super().configure_model(module, model_config)
         # Whole-model dtype casts must not quantize the non-persistent RoPE frequencies.
@@ -294,6 +296,11 @@ class MiniCPMThinkerAdapter(OmniModelBase):
         chunk_eos_id, forbidden_index = cls._resolve_duplex_forbidden_ids(model_config, logits.device)
         cu_seqlens = micro_batch["input_ids"].offsets().to(logits.device)
         response_lengths = micro_batch["response_mask"].offsets().diff().to(logits.device)
+        # A zero-unit failure episode contributes zero-length response rows; with no
+        # response position anywhere in the micro-batch there is nothing to re-measure,
+        # and the chunked torch.cat below would receive an empty sequence.
+        if int(response_lengths.sum()) == 0:
+            return model_output
         # Response position r of sample i is predicted by the logit one token earlier: packed row
         # off_i + seq_len_i − resp_len_i − 1 + r (response_from_nested's shift), padded column
         # seq_len_i − resp_len_i − 1 + r.

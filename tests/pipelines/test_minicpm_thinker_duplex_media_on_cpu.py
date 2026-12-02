@@ -378,6 +378,38 @@ class TestPrepareModelOutputs:
         assert output["log_probs"].is_nested and output["log_probs"].offsets().tolist() == [0, 7, 12]
         assert output["entropy"] is verl_output["entropy"]
 
+    def test_zero_length_response_rows_return_verl_output_unchanged(self):
+        """A zero-unit failure episode leaves whole rows with no response positions.
+
+        The hook returns the engine's log-probabilities unchanged instead of feeding
+        an empty chunk list to ``torch.cat``.
+        """
+        generator = torch.Generator().manual_seed(2)
+        prompt_lengths = [3, 2]
+        tokens = [torch.randint(0, _VOCAB, (length,), generator=generator) for length in prompt_lengths]
+        input_ids = torch.nested.nested_tensor_from_jagged(
+            torch.cat(tokens), torch.tensor([0, prompt_lengths[0], sum(prompt_lengths)])
+        )
+        response_mask = torch.nested.nested_tensor_from_jagged(
+            torch.tensor([], dtype=torch.float32), torch.tensor([0, 0, 0])
+        )
+        micro_batch = TensorDict(
+            {"input_ids": input_ids, "response_mask": response_mask, "temperature": torch.tensor(_TEMPERATURES)},
+            batch_size=[2],
+        )
+        tu.assign_non_tensor(micro_batch, use_remove_padding=False)
+        micro_batch[DUPLEX_REPLAY_KEY] = NonTensorStack.from_list([NonTensorData({"audio_bounds": []})] * 2)
+        logits = torch.randn(2, max(prompt_lengths), _VOCAB, generator=torch.Generator().manual_seed(3))
+        log_probs = torch.nested.nested_tensor_from_jagged(
+            torch.zeros(sum(prompt_lengths)), torch.tensor([0, prompt_lengths[0], sum(prompt_lengths)])
+        )
+        verl_output = {"log_probs": log_probs}
+
+        output = _hook(logits, verl_output, micro_batch, _model_config())
+
+        assert output["log_probs"] is log_probs
+        assert torch.equal(output["log_probs"].values(), torch.zeros(sum(prompt_lengths)))
+
     def test_old_ref_and_update_forwards_score_identically_under_the_same_weights(self):
         micro_batch, _ = _duplex_micro_batch(seed=0)
         logits = _batch_logits()

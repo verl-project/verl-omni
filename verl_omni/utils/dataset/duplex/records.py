@@ -33,7 +33,7 @@ the two files must stay in lockstep, guarded by that contract test.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
@@ -165,6 +165,19 @@ def _require_int(value: Any, what: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise RecordSetError(f"duplex action record field {what!r} must be an integer, got {type(value).__name__}")
     return value
+
+
+def _decode_logprob_column(raw_logprobs: Iterable[Any]) -> list[float | None]:
+    """Decode the wire logprob column into floats with ``None`` for absent entries."""
+    logprobs: list[float | None] = []
+    for value in raw_logprobs:
+        if value is None:
+            logprobs.append(None)
+        elif isinstance(value, bool) or not isinstance(value, int | float):
+            raise RecordSetError("duplex action logprobs entries must be numbers or null")
+        else:
+            logprobs.append(float(value))
+    return logprobs
 
 
 def _require_str(value: Any, what: str) -> str:
@@ -314,6 +327,54 @@ class DuplexActionRecordSet:
                 inside the namespaced ``model`` extension pass through
                 untouched, mirroring the engine.
         """
+        version, status, session_id, response_id = cls._decode_universal(payload)
+        token_ids, logprobs, kinds = cls._decode_token_columns(payload)
+        units = cls._decode_unit_columns(payload, len(token_ids))
+        streams = tuple(
+            DuplexActionStream(
+                name=_require_str(stream["name"], "streams[].name"),
+                stage=_require_int(stream["stage"], "streams[].stage"),
+                modality=_require_str(stream["modality"], "streams[].modality"),
+            )
+            for stream in payload.get("streams") or ()
+        )
+        model = payload.get("model") or {}
+        if not isinstance(model, Mapping):
+            raise RecordSetError("duplex action record 'model' extension must be an object")
+        effective_seed = payload.get("effective_seed")
+        if effective_seed is not None and (isinstance(effective_seed, bool) or not isinstance(effective_seed, int)):
+            raise RecordSetError("duplex action record effective_seed must be an integer or null")
+        return cls(
+            session_id=session_id,
+            response_id=response_id,
+            epoch=_require_int(payload["epoch"], "epoch"),
+            turn_id=_require_int(payload["turn_id"], "turn_id"),
+            status=status,
+            schema_version=version,
+            token_ids=token_ids,
+            logprobs=tuple(logprobs),
+            action_kinds=kinds,
+            reason_codes=tuple(str(v) for v in payload.get("reason_codes") or ()) or ("",) * len(token_ids),
+            stream_names=tuple(str(v) for v in payload.get("stream_names") or ()) or ("",) * len(token_ids),
+            unit_offsets=units["unit_offsets"],
+            stage_ids=tuple(_require_int(v, "stage_ids[]") for v in payload.get("stage_ids") or ()),
+            input_modalities=tuple(
+                _require_str(v, "input_modalities[]") for v in payload.get("input_modalities") or ()
+            ),
+            input_origins=units["input_origins"],
+            input_commit_ns=units["input_commit_ns"],
+            emission_ns=units["emission_ns"],
+            sampling_params=units["sampling_params"],
+            terminators=units["terminators"],
+            model_actions=units["model_actions"],
+            effective_seed=effective_seed,
+            streams=streams,
+            model=dict(model),
+        )
+
+    @classmethod
+    def _decode_universal(cls, payload: Mapping[str, Any]) -> tuple[Any, str, str, str | None]:
+        """Validate the payload shell: mapping shape, schema version, status and ids."""
         if not isinstance(payload, Mapping):
             raise RecordSetError(f"duplex action record payload must be a mapping, got {type(payload).__name__}")
         missing = {"session_id", "epoch", "turn_id", "status"} - set(payload)
@@ -333,17 +394,15 @@ class DuplexActionRecordSet:
         response_id = payload.get("response_id")
         if response_id is not None and not isinstance(response_id, str):
             raise RecordSetError("duplex action record response_id must be a string or null")
+        return version, status, session_id, response_id
 
+    @classmethod
+    def _decode_token_columns(
+        cls, payload: Mapping[str, Any]
+    ) -> tuple[tuple[int, ...], list[float | None], tuple[str, ...]]:
+        """Validate the parallel token/logprob/kind columns and their per-entry rules."""
         token_ids = tuple(_require_int(v, "token_ids[]") for v in payload.get("token_ids") or ())
-        raw_logprobs = payload.get("logprobs") or ()
-        logprobs: list[float | None] = []
-        for value in raw_logprobs:
-            if value is None:
-                logprobs.append(None)
-            elif isinstance(value, bool) or not isinstance(value, int | float):
-                raise RecordSetError("duplex action logprobs entries must be numbers or null")
-            else:
-                logprobs.append(float(value))
+        logprobs = _decode_logprob_column(payload.get("logprobs") or ())
         kinds = tuple(_require_str(v, "action_kinds[]") for v in payload.get("action_kinds") or ())
         if not (len(token_ids) == len(logprobs) == len(kinds)):
             raise RecordSetError(
@@ -365,12 +424,16 @@ class DuplexActionRecordSet:
             column = payload.get(name) or ()
             if len(column) not in (0, len(token_ids)):
                 raise RecordSetError(f"duplex action record column {name!r} length {len(column)} != {len(token_ids)}")
+        return token_ids, logprobs, kinds
 
+    @classmethod
+    def _decode_unit_columns(cls, payload: Mapping[str, Any], num_tokens: int) -> dict[str, Any]:
+        """Validate the per-unit columns; absent optional ones become padded defaults."""
         unit_offsets = tuple(_require_int(v, "unit_offsets[]") for v in payload.get("unit_offsets") or ())
-        if not unit_offsets or unit_offsets[0] != 0 or unit_offsets[-1] != len(token_ids):
+        if not unit_offsets or unit_offsets[0] != 0 or unit_offsets[-1] != num_tokens:
             raise RecordSetError(
                 f"duplex action record unit_offsets {unit_offsets} must start at 0 and end at the token count "
-                f"{len(token_ids)}"
+                f"{num_tokens}"
             )
         for left, right in pairwise(unit_offsets):
             if right <= left:
@@ -429,49 +492,16 @@ class DuplexActionRecordSet:
             )
         elif any(entry is not None and not isinstance(entry, Mapping) for unit in model_actions for entry in unit):
             raise RecordSetError("duplex action record column 'model_actions' entries must be objects or null")
-        streams = tuple(
-            DuplexActionStream(
-                name=_require_str(stream["name"], "streams[].name"),
-                stage=_require_int(stream["stage"], "streams[].stage"),
-                modality=_require_str(stream["modality"], "streams[].modality"),
-            )
-            for stream in payload.get("streams") or ()
-        )
-        model = payload.get("model") or {}
-        if not isinstance(model, Mapping):
-            raise RecordSetError("duplex action record 'model' extension must be an object")
-        effective_seed = payload.get("effective_seed")
-        if effective_seed is not None and (isinstance(effective_seed, bool) or not isinstance(effective_seed, int)):
-            raise RecordSetError("duplex action record effective_seed must be an integer or null")
-        return cls(
-            session_id=session_id,
-            response_id=response_id,
-            epoch=_require_int(payload["epoch"], "epoch"),
-            turn_id=_require_int(payload["turn_id"], "turn_id"),
-            status=status,
-            schema_version=version,
-            token_ids=token_ids,
-            logprobs=tuple(logprobs),
-            action_kinds=kinds,
-            reason_codes=tuple(str(v) for v in payload.get("reason_codes") or ()) or ("",) * len(token_ids),
-            stream_names=tuple(str(v) for v in payload.get("stream_names") or ()) or ("",) * len(token_ids),
-            unit_offsets=unit_offsets,
-            stage_ids=tuple(_require_int(v, "stage_ids[]") for v in payload.get("stage_ids") or ()),
-            input_modalities=tuple(
-                _require_str(v, "input_modalities[]") for v in payload.get("input_modalities") or ()
-            ),
-            input_origins=origins,
-            input_commit_ns=input_commit_ns,
-            emission_ns=emission_ns,
-            sampling_params=sampling_params,
-            terminators=terminators,
-            model_actions=tuple(
-                tuple({} if entry is None else dict(entry) for entry in unit) for unit in model_actions
-            ),
-            effective_seed=effective_seed,
-            streams=streams,
-            model=dict(model),
-        )
+        model_actions = tuple(tuple({} if entry is None else dict(entry) for entry in unit) for unit in model_actions)
+        return {
+            "unit_offsets": unit_offsets,
+            "input_origins": origins,
+            "input_commit_ns": input_commit_ns,
+            "emission_ns": emission_ns,
+            "sampling_params": sampling_params,
+            "terminators": terminators,
+            "model_actions": model_actions,
+        }
 
 
 def validate_record_sets(record_sets: Sequence[DuplexActionRecordSet], *, session_id: str) -> None:

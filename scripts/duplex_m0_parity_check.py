@@ -86,8 +86,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--stage-init-timeout",
         type=int,
-        default=stage_init_timeout_from_env(),
-        help="per-stage init timeout in seconds (env VERL_OMNI_DUPLEX_STAGE_INIT_TIMEOUT)",
+        default=None,
+        help="per-stage init timeout in seconds "
+        "(env VERL_OMNI_DUPLEX_STAGE_INIT_TIMEOUT applies when the flag is absent)",
     )
     parser.add_argument(
         "--deploy-config",
@@ -110,7 +111,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="comma-separated episode ids; rolls that set instead of the first --num-episodes",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # The env default is read only when the flag is absent: an explicitly passed
+    # timeout must not crash on an unrelated broken VERL_OMNI_DUPLEX_STAGE_INIT_TIMEOUT.
+    if args.stage_init_timeout is None:
+        args.stage_init_timeout = stage_init_timeout_from_env()
+    # A non-finite KL bound can never be exceeded, so it would wave any dump through.
+    if not math.isfinite(args.max_kl_nats):
+        raise SystemExit(f"--max-kl-nats must be a finite number, got {args.max_kl_nats!r}")
+    return args
 
 
 def _duplex_deploy_config_path(args: argparse.Namespace) -> str:
@@ -144,6 +153,7 @@ def _select_and_roll(
     max_episodes: int,
     require_barge_in: bool,
     episode_ids: set[str] | None = None,
+    episode_id_of=None,
 ) -> list:
     """Roll the first ``num_episodes``; with ``require_barge_in`` keep going until one barges in.
 
@@ -157,6 +167,9 @@ def _select_and_roll(
         num_episodes: Episodes rolled unconditionally.
         max_episodes: Dataset index bound of the barge-in search.
         require_barge_in: Whether to search beyond ``num_episodes``.
+        episode_id_of: ``index -> episode id`` resolved without building the episode;
+            when given with ``episode_ids``, unselected rows are skipped before
+            ``dataset[index]`` can raise on their own windows.
 
     Returns:
         The ``(first, second)`` result pairs, in dataset order.
@@ -167,6 +180,8 @@ def _select_and_roll(
             saw_barge_in = any(first.get("status") == STATUS_TRUNCATED_INTERRUPTION for first, _ in pairs)
             if not require_barge_in or saw_barge_in or index >= max_episodes:
                 break
+        if episode_ids is not None and episode_id_of is not None and episode_id_of(index) not in episode_ids:
+            continue
         sample = dataset[index]
         episode_id = str(sample["duplex_episode"]["episode_id"])
         if episode_ids is not None:
@@ -188,23 +203,25 @@ def _roll_episodes(args: argparse.Namespace) -> list[dict]:
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexStrategy
 
     engine = _build_engine(args)
-    dataset = DuplexEpisodeDataset([args.episodes])
-    driver = DuplexStrategy.__new__(DuplexStrategy)
-    driver.server = type("S", (), {"engine": engine})()
-
-    def roll_pair(sample: dict, index: int) -> tuple[dict, dict]:
-        episode = sample["duplex_episode"]
-        from verl_omni.agent_loop.omni_duplex_agent_loop import duplex_run_spec
-
-        run_spec = duplex_run_spec(
-            episode, seed=int(sample["duplex_seed"]) + index, sampling_params={"temperature": 0.7}
-        )
-        return asyncio.run(driver.run_duplex_episode(run_spec)), asyncio.run(driver.run_duplex_episode(run_spec))
-
-    episode_ids = None
-    if args.episode_ids:
-        episode_ids = {item.strip() for item in args.episode_ids.split(",") if item.strip()}
+    # Dataset construction can fail on a malformed parquet; the engine still has
+    # to be shut down so its GPU memory is released.
     try:
+        dataset = DuplexEpisodeDataset([args.episodes])
+        driver = DuplexStrategy.__new__(DuplexStrategy)
+        driver.server = type("S", (), {"engine": engine})()
+
+        def roll_pair(sample: dict, index: int) -> tuple[dict, dict]:
+            episode = sample["duplex_episode"]
+            from verl_omni.agent_loop.omni_duplex_agent_loop import duplex_run_spec
+
+            run_spec = duplex_run_spec(
+                episode, seed=int(sample["duplex_seed"]) + index, sampling_params={"temperature": 0.7}
+            )
+            return asyncio.run(driver.run_duplex_episode(run_spec)), asyncio.run(driver.run_duplex_episode(run_spec))
+
+        episode_ids = None
+        if args.episode_ids:
+            episode_ids = {item.strip() for item in args.episode_ids.split(",") if item.strip()}
         pairs = _select_and_roll(
             dataset,
             roll_pair,
@@ -212,6 +229,7 @@ def _roll_episodes(args: argparse.Namespace) -> list[dict]:
             max_episodes=args.max_episodes,
             require_barge_in=args.require_barge_in,
             episode_ids=episode_ids,
+            episode_id_of=dataset.episode_id,
         )
     finally:
         engine.shutdown()
@@ -496,20 +514,32 @@ def main(argv: list[str] | None = None) -> int:
             print(kl_line, file=sys.stderr)
             print("M0 parity gate FAILED", file=sys.stderr)
             return 1
-    from verl_omni.pipelines.minicpm.duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
-    from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMO, MiniCPMThinkerAdapter
-    from verl_omni.utils.dataset.duplex.trajectory import DuplexEpisodeEvent, DuplexTrajectory
 
     # The stage process reads this at import. A fresh directory is empty until
     # the rolls write index.jsonl, so the dump check runs after the rolls.
     if args.raw_logits_dir:
         os.environ["VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR"] = args.raw_logits_dir
     pairs = _roll_episodes(args)
+    # The dump tier names the launch configuration; the pair count the roll outcome.
     kl_ok, kl_line = kl_tier(args.raw_logits_dir, require=args.require_kl)
     if not kl_ok:
         print(kl_line, file=sys.stderr)
         print("M0 parity gate FAILED", file=sys.stderr)
         return 1
+    if not pairs:
+        # An empty selection is a misconfiguration, not a pass; checked before the
+        # trainer-side model is loaded so it fails fast.
+        print(
+            f"no episodes were rolled (num_episodes={args.num_episodes}, episode_ids={args.episode_ids!r}); "
+            "the gate needs at least one episode",
+            file=sys.stderr,
+        )
+        print("M0 parity gate FAILED", file=sys.stderr)
+        return 1
+    from verl_omni.pipelines.minicpm.duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
+    from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMO, MiniCPMThinkerAdapter
+    from verl_omni.utils.dataset.duplex.trajectory import DuplexEpisodeEvent, DuplexTrajectory
+
     report: dict = {"episodes": [], "max_abs_nats": args.max_abs_nats, "mean_abs_nats": args.mean_abs_nats}
     saw_barge_in = False
     barge_in_episode_id = None

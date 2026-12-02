@@ -786,7 +786,92 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Manual control of load/offload"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def _assign_actor_engine_config(
+        self, actor_training_config: TrainingWorkerConfig, model_config, is_diffusion: bool
+    ) -> None:
+        """Fill the actor engine's micro-batch knobs from the rollout/actor config."""
+        if is_diffusion:
+            # Diffusion models don't use dynamic batching or token packing.
+            # Only micro_batch_size_per_gpu configs are needed.
+            actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                self.config.actor.ppo_micro_batch_size_per_gpu
+            )
+            actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
+            if actor_infer_micro_bsz is None:
+                actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
+            actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
+            assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
+                "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
+                "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
+            )
+        else:
+            actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
+            rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
+            assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
+
+            # assign engine configs
+            actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
+            actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
+                "log_prob_max_token_len_per_gpu", None
+            )
+            actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
+                "log_prob_micro_batch_size_per_gpu", None
+            )
+            actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
+                "ppo_max_token_len_per_gpu", None
+            )
+            actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                self.config.actor.ppo_micro_batch_size_per_gpu
+            )
+            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+
+            if actor_use_dynamic_bsz:
+                assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
+                assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
+            else:
+                assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
+                assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+
+    def _build_reference_policy(self, model_config, is_diffusion: bool) -> None:
+        """Build this worker's frozen reference TrainingWorker (role: ``ref``)."""
+        ref_config: ActorConfig | DiffusionActorConfig = omega_conf_to_dataclass(self.config.ref)
+
+        # The ref model does not need to enable MTP; force it to false.
+        ref_config.model_config = deepcopy(model_config)
+        if ref_config.model_config.get("model_type", "language_model") == "omni_model":
+            ref_config.model_config.trainer_type = self.config.actor.get("trainer_type", "policy_gradient")
+        ref_config.model_config.mtp = MtpConfig(enable=False)
+
+        # construct TrainingWorkerConfig
+        ref_training_config = TrainingWorkerConfig(
+            model_type=ref_config.model_config.get("model_type", "language_model"),
+            model_config=ref_config.model_config,
+            engine_config=ref_config.engine,
+            optimizer_config=ref_config.optim,
+            checkpoint_config=ref_config.checkpoint,
+            profiler_config=ref_config.profiler,
+        )
+
+        # assign engine configs
+        ref_infer_micro_bsz = self.config.ref.ppo_micro_batch_size_per_gpu
+        if ref_infer_micro_bsz is None and is_diffusion:
+            # prepare_micro_batches requires a finite micro-batch; align with actor training micro-batch.
+            ref_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
+        ref_training_config.engine_config.infer_micro_batch_size_per_gpu = ref_infer_micro_bsz
+        ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+        if is_diffusion:
+            assert ref_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
+                "Diffusion ref infer_batch requires ref.log_prob_micro_batch_size_per_gpu or "
+                "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
+            )
+        else:
+            ref_training_config.engine_config.use_dynamic_bsz = self.config.ref.use_dynamic_bsz
+            ref_training_config.engine_config.infer_max_token_len_per_gpu = self.config.ref.ppo_max_token_len_per_gpu
+
+        self.ref = TrainingWorker(config=ref_training_config)
+        self.ref.reset()
+        self.set_dispatch_collect(mesh_name="ref", **self.ref.get_dispatch_collect())
+
     def _build_duplex_teacher(self, model_config) -> None:
         """Build this worker's frozen duplex-teacher TrainingWorkers (role: ``teacher``).
 
@@ -833,6 +918,65 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if tower is not None:
                 tower.to(device)
 
+    def _select_actor_loss_fn(self, actor_config, distillation_config, is_diffusion: bool):
+        """Pick the actor's training loss: diffusion, omni DPO, distillation, or plain PPO."""
+        # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
+        actor_model_type = actor_config.model_config.get("model_type", "language_model")
+        if is_diffusion:
+            return partial(diffusion_loss, config=actor_config)
+        if actor_model_type == "omni_model" and getattr(actor_config, "trainer_type", "policy_gradient") == (
+            "direct_preference"
+        ):
+            return partial(omni_loss, config=actor_config)
+        if self.distillation_enabled:
+            # Duplex OPD batches route through the omni entry for every
+            # loss mode: it adds the all-masked-microbatch guard (failed
+            # duplex episodes are retained as fully masked rows) on top of
+            # verl's loss.
+            from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+
+            if distillation_config.distillation_loss.loss_mode in HIDDEN_STATE_LOSS_MODES or (
+                _duplex_agent_loop_selected(self.config.rollout)
+            ):
+                return partial(
+                    omni_distillation_ppo_loss,
+                    config=actor_config,
+                    distillation_config=distillation_config,
+                )
+            return partial(distillation_ppo_loss, config=actor_config, distillation_config=distillation_config)
+        return partial(ppo_loss, config=actor_config)
+
+    def _build_diffusion_teachers(self, model_config) -> None:
+        """Build this worker's frozen diffusion-teacher TrainingWorkers (role: ``teacher``)."""
+        distillation_config = omega_conf_to_dataclass(self.distillation_config)
+        teacher_in_actor = distillation_config.nnodes == 0
+        if "teacher" in self.role or ("actor" in self.role and teacher_in_actor):
+            if self.config.actor.strategy not in ("fsdp", "fsdp2"):
+                raise NotImplementedError(
+                    f"The diffusion distillation teacher supports fsdp/fsdp2, got {self.config.actor.strategy!r}."
+                )
+            student_scheduler_config = build_scheduler(model_config).config
+            teacher_models = distillation_config.teacher_models
+            if self.teacher_key is not None:
+                teacher_models = {self.teacher_key: teacher_models[self.teacher_key]}
+            for key, teacher_model_config in teacher_models.items():
+                teacher_training_config = build_teacher_training_config(
+                    config=self.config,
+                    model_config=model_config,
+                    teacher_model_config=teacher_model_config,
+                )
+                teacher = TrainingWorker(config=teacher_training_config)
+                teacher.reset()
+                if teacher.engine.scheduler.config != student_scheduler_config:
+                    raise ValueError(
+                        "Teacher and student resolved different scheduler configs; the teacher must replay "
+                        "the student's trajectories on the same noise schedule."
+                    )
+                self.teachers[key] = teacher
+            # all teachers share the worker's DP layout, so one mesh serves every teacher
+            self.set_dispatch_collect(mesh_name="teacher", **next(iter(self.teachers.values())).get_dispatch_collect())
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
         model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
             self.config.model
@@ -858,45 +1002,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     self.config.ref.ppo_max_token_len_per_gpu = self.config.ref.pop(
                         "log_prob_max_token_len_per_gpu", None
                     )
-            ref_config: ActorConfig | DiffusionActorConfig = omega_conf_to_dataclass(self.config.ref)
-
-            # The ref model does not need to enable MTP; force it to false.
-            ref_config.model_config = deepcopy(model_config)
-            if ref_config.model_config.get("model_type", "language_model") == "omni_model":
-                ref_config.model_config.trainer_type = self.config.actor.get("trainer_type", "policy_gradient")
-            ref_config.model_config.mtp = MtpConfig(enable=False)
-
-            # construct TrainingWorkerConfig
-            ref_training_config = TrainingWorkerConfig(
-                model_type=ref_config.model_config.get("model_type", "language_model"),
-                model_config=ref_config.model_config,
-                engine_config=ref_config.engine,
-                optimizer_config=ref_config.optim,
-                checkpoint_config=ref_config.checkpoint,
-                profiler_config=ref_config.profiler,
-            )
-
-            # assign engine configs
-            ref_infer_micro_bsz = self.config.ref.ppo_micro_batch_size_per_gpu
-            if ref_infer_micro_bsz is None and is_diffusion:
-                # prepare_micro_batches requires a finite micro-batch; align with actor training micro-batch.
-                ref_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
-            ref_training_config.engine_config.infer_micro_batch_size_per_gpu = ref_infer_micro_bsz
-            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
-            if is_diffusion:
-                assert ref_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
-                    "Diffusion ref infer_batch requires ref.log_prob_micro_batch_size_per_gpu or "
-                    "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
-                )
-            else:
-                ref_training_config.engine_config.use_dynamic_bsz = self.config.ref.use_dynamic_bsz
-                ref_training_config.engine_config.infer_max_token_len_per_gpu = (
-                    self.config.ref.ppo_max_token_len_per_gpu
-                )
-
-            self.ref = TrainingWorker(config=ref_training_config)
-            self.ref.reset()
-            self.set_dispatch_collect(mesh_name="ref", **self.ref.get_dispatch_collect())
+            self._build_reference_policy(model_config, is_diffusion)
 
         # 2. build actor model
         if "actor" in self.role:
@@ -917,77 +1023,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 profiler_config=actor_config.profiler,
             )
 
-            if is_diffusion:
-                # Diffusion models don't use dynamic batching or token packing.
-                # Only micro_batch_size_per_gpu configs are needed.
-                actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                    self.config.actor.ppo_micro_batch_size_per_gpu
-                )
-                actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
-                if actor_infer_micro_bsz is None:
-                    actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
-                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
-                assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
-                    "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
-                    "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
-                )
-            else:
-                actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
-                rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
-                assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
-
-                # assign engine configs
-                actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
-                actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
-                    "log_prob_max_token_len_per_gpu", None
-                )
-                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
-                    "log_prob_micro_batch_size_per_gpu", None
-                )
-                actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
-                    "ppo_max_token_len_per_gpu", None
-                )
-                actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                    self.config.actor.ppo_micro_batch_size_per_gpu
-                )
-                actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
-
-                if actor_use_dynamic_bsz:
-                    assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
-                    assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
-                else:
-                    assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
-                    assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
-            actor_model_type = actor_config.model_config.get("model_type", "language_model")
-            # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
-            if is_diffusion:
-                self.loss_fn = partial(diffusion_loss, config=actor_config)
-            elif (
-                actor_model_type == "omni_model"
-                and getattr(actor_config, "trainer_type", "policy_gradient") == "direct_preference"
-            ):
-                self.loss_fn = partial(omni_loss, config=actor_config)
-            elif self.distillation_enabled:
-                # Duplex OPD batches route through the omni entry for every
-                # loss mode: it adds the all-masked-microbatch guard (failed
-                # duplex episodes are retained as fully masked rows) on top of
-                # verl's loss.
-                from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
-
-                if distillation_config.distillation_loss.loss_mode in HIDDEN_STATE_LOSS_MODES or (
-                    _duplex_agent_loop_selected(self.config.rollout)
-                ):
-                    self.loss_fn = partial(
-                        omni_distillation_ppo_loss,
-                        config=actor_config,
-                        distillation_config=distillation_config,
-                    )
-                else:
-                    self.loss_fn = partial(
-                        distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
-                    )
-            else:
-                self.loss_fn = partial(ppo_loss, config=actor_config)
+            self._assign_actor_engine_config(actor_training_config, model_config, is_diffusion)
+            self.loss_fn = self._select_actor_loss_fn(actor_config, distillation_config, is_diffusion)
             self.actor = TrainingWorker(config=actor_training_config)
             self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
@@ -995,35 +1032,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2.5 build frozen teachers for diffusion on-policy distillation
         if self.distillation_enabled and is_diffusion:
-            distillation_config = omega_conf_to_dataclass(self.distillation_config)
-            teacher_in_actor = distillation_config.nnodes == 0
-            if "teacher" in self.role or ("actor" in self.role and teacher_in_actor):
-                if self.config.actor.strategy not in ("fsdp", "fsdp2"):
-                    raise NotImplementedError(
-                        f"The diffusion distillation teacher supports fsdp/fsdp2, got {self.config.actor.strategy!r}."
-                    )
-                student_scheduler_config = build_scheduler(model_config).config
-                teacher_models = distillation_config.teacher_models
-                if self.teacher_key is not None:
-                    teacher_models = {self.teacher_key: teacher_models[self.teacher_key]}
-                for key, teacher_model_config in teacher_models.items():
-                    teacher_training_config = build_teacher_training_config(
-                        config=self.config,
-                        model_config=model_config,
-                        teacher_model_config=teacher_model_config,
-                    )
-                    teacher = TrainingWorker(config=teacher_training_config)
-                    teacher.reset()
-                    if teacher.engine.scheduler.config != student_scheduler_config:
-                        raise ValueError(
-                            "Teacher and student resolved different scheduler configs; the teacher must replay "
-                            "the student's trajectories on the same noise schedule."
-                        )
-                    self.teachers[key] = teacher
-                # all teachers share the worker's DP layout, so one mesh serves every teacher
-                self.set_dispatch_collect(
-                    mesh_name="teacher", **next(iter(self.teachers.values())).get_dispatch_collect()
-                )
+            self._build_diffusion_teachers(model_config)
         # 2.6 build the frozen training-side teacher for duplex AR on-policy
         # distillation: the engine-side teacher loop cannot
         # produce the two-stage masked measure duplex actions need, so a

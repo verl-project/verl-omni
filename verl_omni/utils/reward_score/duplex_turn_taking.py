@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Per-axis temporal rule rewards for streaming duplex GRPO (RFC #905 §3.5).
+"""Per-axis temporal rule rewards for streaming duplex GRPO (the RFC).
 
 CPU rule rewards computed from timestamps only — no VAD model, no judge: the
 pause axis penalizes the share of the tagged pause window the policy talked
