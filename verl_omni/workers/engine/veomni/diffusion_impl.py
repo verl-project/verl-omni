@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import gc
 import logging
 import os
@@ -30,6 +31,7 @@ from veomni.distributed.offloading import (
     offload_model_to_cpu,
     offload_optimizer,
 )
+from veomni.distributed.parallel_state import use_parallel_state
 from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models import build_foundation_model
 from veomni.optim import build_lr_scheduler, build_optimizer
@@ -56,6 +58,21 @@ from verl_omni.workers.engine.veomni.patch import _apply_attention_backend, _veo
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
+
+
+def _in_engine_parallel_state(method):
+    """Run ``method`` with this engine's ``ParallelState`` as VeOmni's global state.
+
+    VeOmni's build, forward and grad-norm code reads the global state, which is the
+    first engine's when actor and reference engines share a process.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with use_parallel_state(self._parallel_state):
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda"])
@@ -117,9 +134,16 @@ class VeOmniDiffusionEngine(BaseEngine):
             dp_replicate_size = dp_size // fsdp_size
             dp_shard_size = fsdp_size
 
+        # Unnamed, and kept per engine: a colocated reference engine may use another fsdp_size.
         if hasattr(parallel_state, "init_parallel_state_from_config"):
             from veomni.arguments import AcceleratorConfig, FSDPConfig
 
+            # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
+            env_world_size = int(os.getenv("WORLD_SIZE", "1"))
+            if env_world_size != world_size:
+                raise ValueError(
+                    f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks."
+                )
             accelerator = AcceleratorConfig(
                 dp_replicate_size=dp_replicate_size,
                 dp_shard_size=dp_shard_size,
@@ -128,24 +152,24 @@ class VeOmniDiffusionEngine(BaseEngine):
                 init_device=self.engine_config.init_device,
                 fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
             )
-            # Unnamed like verl's VeOmniEngine, so actor and ref engines in one process do not share "base".
-            parallel_state.init_parallel_state_from_config(accelerator, name=None)
+            state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
         else:
             # veomni<0.1.13 has no init_parallel_state_from_config; remove with the 0.1.12 pin.
-            parallel_state.init_parallel_state(
+            state = parallel_state.init_parallel_state(
                 dp_size=dp_size,
                 dp_replicate_size=dp_replicate_size,
                 dp_shard_size=dp_shard_size,
                 extra_parallel_sizes=(self.engine_config.expert_parallel_size,),
                 ulysses_size=self.engine_config.ulysses_parallel_size,
                 dp_mode="fsdp2",
+                name=None,
             )
 
-        ps = parallel_state.get_parallel_state()
-        self.device_mesh = ps.device_mesh
+        self._parallel_state = state
+        self.device_mesh = state.device_mesh
         self.ulysses_device_mesh = None
         self.ulysses_sequence_parallel_size = self.engine_config.ulysses_parallel_size
-        self.use_ulysses_sp = ps.sp_enabled
+        self.use_ulysses_sp = state.sp_enabled
 
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
@@ -206,6 +230,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             lora_config["lora_adapter"] = self.model_config.lora_adapter_path
         return lora_config
 
+    @_in_engine_parallel_state
     def _build_model_optimizer(self):
         from veomni.arguments import MixedPrecisionConfig, OptimizerConfig
 
@@ -356,24 +381,16 @@ class VeOmniDiffusionEngine(BaseEngine):
         return EngineEvalModeCtx(self, **kwargs)
 
     def get_data_parallel_rank(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_rank
+        return self._parallel_state.dp_rank
 
     def get_data_parallel_size(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_size
+        return self._parallel_state.dp_size
 
     def get_data_parallel_group(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_group
+        return self._parallel_state.dp_group
 
     def is_mp_src_rank_with_outputs(self):
-        from veomni.distributed import parallel_state
-
-        ps = parallel_state.get_parallel_state()
+        ps = self._parallel_state
         return ps.sp_rank == 0 if ps.sp_enabled else True
 
     @staticmethod
@@ -497,6 +514,7 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         return loss, output
 
+    @_in_engine_parallel_state
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
@@ -565,6 +583,7 @@ class VeOmniDiffusionEngine(BaseEngine):
     def optimizer_zero_grad(self):
         self.optimizer.zero_grad()
 
+    @_in_engine_parallel_state
     def optimizer_step(self):
         assert self.optimizer_config.clip_grad is not None
 

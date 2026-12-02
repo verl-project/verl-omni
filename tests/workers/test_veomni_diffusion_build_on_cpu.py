@@ -141,12 +141,100 @@ def test_device_mesh_is_built_with_the_installed_veomni_api(single_rank_process_
     assert engine.device_mesh is parallel_state.get_parallel_state().device_mesh
     assert engine.device_mesh.size() == 1
     assert engine.use_ulysses_sp is False
+    with pytest.raises(ValueError, match="not registered"):
+        parallel_state.get_parallel_state_by_name("base")
+
+
+def test_world_size_env_must_match_the_process_group(single_rank_process_group, monkeypatch):
+    parallel_state = single_rank_process_group
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    engine = make_veomni_engine()
+    engine.engine_config = VeOmniDiffusionEngineConfig()
+
     if hasattr(parallel_state, "init_parallel_state_from_config"):
-        # Unnamed like verl's VeOmniEngine, so a second engine cannot be handed this one's state.
-        with pytest.raises(ValueError, match="not registered"):
-            parallel_state.get_parallel_state_by_name("base")
+        # AcceleratorConfig derives dp_size from $WORLD_SIZE.
+        with pytest.raises(ValueError, match="WORLD_SIZE=2"):
+            engine._init_device_mesh()
     else:
-        assert parallel_state.get_parallel_state_by_name("base") is parallel_state.get_parallel_state()
+        engine._init_device_mesh()
+        assert engine.get_data_parallel_size() == 1
+
+
+def _check_colocated_engines_keep_their_own_topology(rank, directory, rendezvous):
+    from datetime import timedelta
+
+    from tensordict import TensorDict
+    from veomni.distributed import parallel_state
+
+    os.environ.update({"RANK": str(rank), "WORLD_SIZE": "2"})
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90)
+    )
+    try:
+        seen = []
+
+        def record(label):
+            seen.append((label, parallel_state.get_parallel_state().dp_shard_size))
+
+        def fake_parallelize(module, **_):
+            record("build")
+            return module
+
+        veomni_impl.build_foundation_model = lambda **_: _ToyTransformer()
+        veomni_impl.build_parallelize_model = fake_parallelize
+        veomni_impl.build_scheduler = lambda model_config: None
+        veomni_impl.prepare_micro_batches = lambda **_: (record("forward_backward") or [], None)
+
+        engines = {}
+        for role, fsdp_size in (("ref", 2), ("actor", 1)):
+            engine = make_veomni_engine()
+            for name, value in {
+                "local_path": str(directory),
+                "transformer_subfolder": "transformer",
+                "config_path": None,
+                "enable_gradient_checkpointing": True,
+            }.items():
+                object.__setattr__(engine.model_config, name, value)
+            engine.engine_config = VeOmniDiffusionEngineConfig(fsdp_size=fsdp_size, forward_only=role == "ref")
+            engine.optimizer_config = VeOmniDiffusionOptimizerConfig(lr=1e-3, total_training_steps=1)
+            engine._init_device_mesh()
+            engine._build_model_optimizer()
+            engines[role] = engine
+
+        batch = TensorDict({"all_timesteps": torch.zeros(1, 1)}, batch_size=[1])
+        actor = engines["actor"]
+        actor.module.clip_grad_norm_ = lambda max_norm: record("optimizer_step") or torch.tensor(0.0)
+        actor.optimizer_step()
+        actor.forward_backward_batch(batch, None)
+        engines["ref"].forward_backward_batch(batch, None, forward_only=True)
+
+        assert seen == [
+            ("build", 2),
+            ("build", 1),
+            ("optimizer_step", 1),
+            ("forward_backward", 1),
+            ("forward_backward", 2),
+        ], seen
+        for role, replicate, shard in (("ref", 1, 2), ("actor", 2, 1)):
+            state = engines[role]._parallel_state
+            assert engines[role].device_mesh.size() == 2
+            assert (state.dp_replicate_size, state.dp_shard_size) == (replicate, shard)
+            # FSDP shards over the last dimension of fsdp_mesh (HSDP adds dp_replicate in front).
+            assert state.fsdp_mesh.shape[-1] == shard
+    finally:
+        parallel_state.clear_parallel_state()
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
+def test_colocated_engines_keep_their_own_topology(tmp_path):
+    """A reference engine built first must not hand its FSDP layout to the actor."""
+    (tmp_path / "transformer").mkdir()
+    torch.multiprocessing.spawn(
+        _check_colocated_engines_keep_their_own_topology,
+        args=(tmp_path, (tmp_path / "gloo").as_uri()),
+        nprocs=2,
+    )
 
 
 @pytest.mark.parametrize(("mixed_precision", "dtype"), [(True, "float32"), (False, "bfloat16")])
