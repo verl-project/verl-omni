@@ -18,15 +18,21 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.base_config import BaseConfig
 from verl.utils.device import get_device_name
 
 # Shared verbatim so the launch notices and the manager-level warning cannot drift.
+DEPRECATED_AUDIO_MANAGER_MESSAGE = (
+    "AudioRewardManager is deprecated since v0.4.0 and will be removed in a future release. "
+    "Set reward.reward_manager.name=MultiAudioRewardManager and configure scorers under "
+    "reward.reward_functions. See docs/algo/named_reward_models.md."
+)
 DEPRECATED_USE_ACCELERATOR_MESSAGE = (
     "reward.custom_reward_function.use_accelerator is deprecated since v0.4.0 and will be removed "
     "in a future release. Set reward.accelerator_workers.enabled instead."
@@ -38,8 +44,10 @@ DEPRECATED_VISUAL_MANAGER_MESSAGE = (
 )
 
 __all__ = [
+    "DEPRECATED_AUDIO_MANAGER_MESSAGE",
     "DEPRECATED_USE_ACCELERATOR_MESSAGE",
     "DEPRECATED_VISUAL_MANAGER_MESSAGE",
+    "REWARD_TERM_METADATA_KEYS",
     "EngineRewardModelConfig",
     "NativeRewardModelConfig",
     "NativeRewardFSDPConfig",
@@ -54,6 +62,7 @@ __all__ = [
     "has_fsdp_reward_models",
     "has_reward_models",
     "is_engine_backend",
+    "normalize_reward_config",
     "parse_reward_model_placement",
     "parse_reward_model_config",
     "resolve_reward_model_name",
@@ -63,11 +72,140 @@ __all__ = [
     "streaming_reward_enabled",
     "to_mapping",
     "validate_reward_model_terms",
+    "validate_reward_weight_sum",
     "warn_deprecated_reward_config",
 ]
 
 _ENGINE_BACKENDS = {"engine"}
 _NATIVE_BACKENDS = {"native"}
+REWARD_TERM_METADATA_KEYS = frozenset(
+    {
+        "path",
+        "name",
+        "model",
+        "weight",
+        "required",
+        "independent",
+        "routing_weights",
+        "use_rollout_sampling_params",
+    }
+)
+_SCORER_FIELDS = REWARD_TERM_METADATA_KEYS | {"kwargs"}
+
+
+def _same_typed_value(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if left is right:
+        return True
+    if not left == right:
+        return False
+    if isinstance(left, Mapping):
+        if len(left) != len(right):
+            return False
+        remaining = list(right.items())
+        for key, value in left.items():
+            for index, (other_key, other_value) in enumerate(remaining):
+                if _same_typed_value(key, other_key):
+                    if not _same_typed_value(value, other_value):
+                        return False
+                    remaining.pop(index)
+                    break
+            else:
+                return False
+        return True
+    if isinstance(left, list | tuple):
+        return len(left) == len(right) and all(
+            _same_typed_value(left_value, right_value) for left_value, right_value in zip(left, right, strict=True)
+        )
+    return True
+
+
+def normalize_reward_config(config: DictConfig | dict[str, Any]) -> DictConfig | dict[str, Any]:
+    """Project explicit scorer entries onto the existing multi-reward manager config.
+
+    Resolve the selected subtree while it is still attached to its original parent,
+    so both relative and absolute interpolations retain their Hydra meaning.
+    Legacy configurations are returned unchanged.
+    """
+    reward = config.get("reward")
+    if reward is None or "scorers" not in reward or reward.get("scorers") is None:
+        return config
+
+    scorers = reward.get("scorers")
+    if not isinstance(scorers, DictConfig | Mapping) or not scorers:
+        raise ValueError("reward.scorers must be a non-empty mapping")
+    manager = reward.get("reward_manager") or {}
+    module = manager.get("module") if isinstance(manager, Mapping) else None
+    if (
+        not isinstance(manager, Mapping)
+        or not isinstance(module, Mapping)
+        or manager.get("name") != "MultiVisualRewardManager"
+        or manager.get("source") != "importlib"
+        or module.get("path") != "pkg://verl_omni.reward_loop.reward_manager"
+    ):
+        raise ValueError(
+            "reward.scorers requires reward.reward_manager.name=MultiVisualRewardManager, "
+            "reward.reward_manager.source=importlib, and "
+            "reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager"
+        )
+    custom = reward.get("custom_reward_function") or {}
+    if custom.get("path"):
+        raise ValueError("reward.scorers conflicts with reward.custom_reward_function.path")
+
+    entries = (
+        OmegaConf.to_container(scorers, resolve=True, throw_on_missing=True)
+        if isinstance(scorers, DictConfig)
+        else deepcopy(scorers)
+    )
+    projected = {}
+    for term, entry in entries.items():
+        if not isinstance(term, str) or not term:
+            raise ValueError("reward.scorers names must be non-empty strings")
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"reward.scorers.{term} must be a mapping")
+        unknown = set(entry) - _SCORER_FIELDS
+        if unknown:
+            raise ValueError(f"reward.scorers.{term} has unknown fields: {sorted(unknown)}")
+        for field_name in ("path", "name"):
+            if not isinstance(entry.get(field_name), str) or not entry[field_name]:
+                raise ValueError(f"reward.scorers.{term}.{field_name} must be a non-empty string")
+        kwargs = entry.get("kwargs")
+        if kwargs is None:
+            kwargs = {}
+        if not isinstance(kwargs, Mapping):
+            raise ValueError(f"reward.scorers.{term}.kwargs must be a mapping or null")
+        reserved = set(kwargs) & _SCORER_FIELDS
+        if reserved:
+            raise ValueError(f"reward.scorers.{term}.kwargs contains reserved fields: {sorted(reserved)}")
+        projected[term] = {**{key: value for key, value in entry.items() if key != "kwargs"}, **kwargs}
+
+    existing = reward.get("reward_functions")
+    if existing:
+        existing_entries = (
+            OmegaConf.to_container(existing, resolve=True, throw_on_missing=True)
+            if isinstance(existing, DictConfig)
+            else existing
+        )
+        if (
+            not isinstance(existing_entries, Mapping)
+            or not _same_typed_value(list(existing_entries), list(projected))
+            or any(
+                not isinstance(existing_entry, Mapping)
+                or not _same_typed_value(dict(existing_entry), dict(projected_entry))
+                for existing_entry, projected_entry in zip(existing_entries.values(), projected.values(), strict=True)
+            )
+        ):
+            raise ValueError("reward.scorers conflicts with reward.reward_functions")
+        return config
+
+    normalized = deepcopy(config)
+    if isinstance(normalized, DictConfig):
+        with open_dict(normalized.reward):
+            normalized.reward.reward_functions = projected
+    else:
+        normalized["reward"]["reward_functions"] = projected
+    return normalized
 
 
 @dataclass
@@ -438,6 +576,15 @@ def resolve_reward_model_name(term_name: str, term, models) -> str | None:
     return model_name
 
 
+def validate_reward_weight_sum(terms) -> None:
+    """Check the weight sum of a complete recipe before splitting its terms across workers."""
+    total_weight = sum(float(term.get("weight", 1.0)) for term in terms.values())
+    if total_weight <= 0:
+        raise ValueError(
+            f"Total weight of reward functions must be > 0, got {total_weight}. Check reward.reward_functions config."
+        )
+
+
 def validate_reward_model_terms(config) -> None:
     """Validate named-model references before allocating model resources."""
     models = get_reward_model_entries(config)
@@ -456,7 +603,10 @@ def validate_reward_model_terms(config) -> None:
             raise ValueError("Native FSDP requires synchronous V1 diffusion training")
         if config.reward.get("streaming", {}).get("enabled", False):
             raise ValueError("Native FSDP does not support streaming rewards")
-    for term_name, term in (config.reward.get("reward_functions", {}) or {}).items():
+    terms = config.reward.get("reward_functions", {}) or {}
+    if terms:
+        validate_reward_weight_sum(terms)
+    for term_name, term in terms.items():
         model_name = resolve_reward_model_name(term_name, term, models)
         if model_name is None:
             continue
@@ -524,9 +674,12 @@ def warn_deprecated_reward_config(config) -> None:
     reward_model = reward.get("reward_model", {}) or {}
     if custom_reward.get("use_accelerator", False):
         warnings.warn(DEPRECATED_USE_ACCELERATOR_MESSAGE, DeprecationWarning, stacklevel=3)
-    visual_manager = reward_manager.get("name") == "VisualRewardManager"
+    manager_name = reward_manager.get("name")
+    visual_manager = manager_name == "VisualRewardManager"
     if visual_manager:
         warnings.warn(DEPRECATED_VISUAL_MANAGER_MESSAGE, DeprecationWarning, stacklevel=3)
+    elif manager_name == "AudioRewardManager":
+        warnings.warn(DEPRECATED_AUDIO_MANAGER_MESSAGE, DeprecationWarning, stacklevel=3)
     if visual_manager and reward_model.get("enable", False) and not reward.get("reward_functions"):
         warnings.warn(
             "The single global reward model (reward.reward_model.enable=true with one "
