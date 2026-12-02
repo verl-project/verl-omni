@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import zlib
 from collections import defaultdict
 from pathlib import Path
@@ -531,6 +532,68 @@ def test_kl_tier_skips_unless_a_dump_is_required(tmp_path):
     ok, line = script.kl_tier(str(tmp_path), require=True)
     assert not ok
     assert "index.jsonl" in line
+
+
+def _strict_argv(tmp_path: Path) -> list[str]:
+    raw_dir = tmp_path / "raw_logits"
+    raw_dir.mkdir(exist_ok=True)
+    return [
+        "--model",
+        "model",
+        "--episodes",
+        "episodes.parquet",
+        "--output",
+        str(tmp_path / "m0_parity.json"),
+        "--raw-logits-dir",
+        str(raw_dir),
+        "--require-kl",
+    ]
+
+
+def test_strict_tier_rolls_before_it_checks_the_dump(tmp_path, monkeypatch):
+    """The engine writes ``index.jsonl`` while the episodes roll.
+
+    An empty ``--raw-logits-dir`` at startup is the normal state of a strict launch, so the tier must
+    roll first and fail closed only on a dump that is still empty afterwards.
+    """
+    script = _parity_script()
+    raw_dir = tmp_path / "raw_logits"
+    events: list[str] = []
+    real_kl_tier = script.kl_tier
+
+    def recording_kl_tier(raw_dir_arg, *, require):
+        events.append("kl_tier")
+        return real_kl_tier(raw_dir_arg, require=require)
+
+    class Rolled(Exception):
+        pass
+
+    def roll_then_dump(args):
+        events.append("roll")
+        assert os.environ.get("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR") == str(raw_dir)
+        (raw_dir / "index.jsonl").write_text(json.dumps({"session_id": "s", "unit_index": 0, "seq": 0}) + "\n")
+        raise Rolled()
+
+    monkeypatch.setattr(script, "kl_tier", recording_kl_tier)
+    monkeypatch.setattr(script, "_roll_episodes", roll_then_dump)
+    try:
+        with pytest.raises(Rolled):
+            script.main(_strict_argv(tmp_path))
+        assert events == ["roll"]
+    finally:
+        os.environ.pop("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", None)
+
+
+def test_strict_tier_fails_closed_when_the_dump_stays_empty(tmp_path, monkeypatch, capsys):
+    """A strict launch whose rolls produced no dump fails, and names the missing index."""
+    script = _parity_script()
+    monkeypatch.setattr(script, "_roll_episodes", lambda args: [])
+    try:
+        assert script.main(_strict_argv(tmp_path)) == 1
+        assert "no index.jsonl" in capsys.readouterr().err
+        assert not (tmp_path / "m0_parity.json").exists()
+    finally:
+        os.environ.pop("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", None)
 
 
 def test_untempered_kl_is_zero_for_equal_rows():

@@ -74,9 +74,11 @@ def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
 def duplex_session_capacity(config: Any) -> int | None:
     """Four session slots per ``rollout.agent.num_workers``, or ``None`` when the count is missing.
 
-    Two slots (one live episode and one closing) was exhausted on about three
-    quarters of opens: workers start together, and a closing session keeps its
-    slot until the drain finishes.
+    Two slots were exhausted on about three quarters of opens. Four per worker
+    is 64 sessions on the 16-worker recipe. A 10-step probe at 64 sessions
+    still lost first rows (112 ``action_capture_incomplete`` lines per step).
+    The same probe at 16 sessions was clean and slower (203 s versus 145 s).
+    The cap stays four until that pre-emission backlog is fixed.
     """
     agent = getattr(config, "agent", None)
     workers = getattr(agent, "num_workers", None)

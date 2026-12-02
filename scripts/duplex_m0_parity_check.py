@@ -49,6 +49,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -489,16 +490,26 @@ def _parity_rows(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.require_kl and not args.raw_logits_dir:
+        kl_ok, kl_line = kl_tier(None, require=True)
+        if not kl_ok:
+            print(kl_line, file=sys.stderr)
+            print("M0 parity gate FAILED", file=sys.stderr)
+            return 1
+    from verl_omni.pipelines.minicpm.duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
+    from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMO, MiniCPMThinkerAdapter
+    from verl_omni.utils.dataset.duplex.trajectory import DuplexEpisodeEvent, DuplexTrajectory
+
+    # The stage process reads this at import. A fresh directory is empty until
+    # the rolls write index.jsonl, so the dump check runs after the rolls.
+    if args.raw_logits_dir:
+        os.environ["VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR"] = args.raw_logits_dir
+    pairs = _roll_episodes(args)
     kl_ok, kl_line = kl_tier(args.raw_logits_dir, require=args.require_kl)
     if not kl_ok:
         print(kl_line, file=sys.stderr)
         print("M0 parity gate FAILED", file=sys.stderr)
         return 1
-    from verl_omni.pipelines.minicpm.duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
-    from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMO, MiniCPMThinkerAdapter
-    from verl_omni.utils.dataset.duplex.trajectory import DuplexEpisodeEvent, DuplexTrajectory
-
-    pairs = _roll_episodes(args)
     report: dict = {"episodes": [], "max_abs_nats": args.max_abs_nats, "mean_abs_nats": args.mean_abs_nats}
     saw_barge_in = False
     barge_in_episode_id = None

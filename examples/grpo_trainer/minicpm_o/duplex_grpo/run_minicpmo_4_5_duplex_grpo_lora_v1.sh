@@ -64,6 +64,10 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   is 8097 tokens (96-id prefix + 8000-id high watermark + the sample slot);
 #   the earlier 4096 batched-token budget could not carry it, and max_model_len
 #   binds the window geometry, not the model's 40960 context.
+# - Sampling: rollouts at temperature 1.2 / top_p 1.0 / top_k 100; every
+#   validation pass (in-training and val_only) at temperature 0.7 / top_p 0.8.
+#   Both reach the engine. val_kwargs.top_k stays verl's default (-1, the
+#   full vocabulary).
 # - actor_rollout_ref.rollout.enable_prefix_caching=false: duplex sessions own
 #   their KV lifecycle; block-level prefix reuse across sessions is not sound
 #   under paced appends.
@@ -166,7 +170,8 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_pg_tokens=control \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
     actor_rollout_ref.rollout.val_kwargs.do_sample=true \
-    actor_rollout_ref.rollout.val_kwargs.temperature=1.2 \
+    actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
+    actor_rollout_ref.rollout.val_kwargs.top_p=0.8 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.ref.strategy=fsdp \
     "actor_rollout_ref.ref.fsdp_config.fsdp_size=${NUM_GPUS}" \
