@@ -204,7 +204,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +reward.models.preference_mix.backend=native \
     +reward.models.preference_mix.offload=false \
     "+reward.models.preference_mix.placement.devices=$REWARD_DEVICES" \
-    +reward.models.preference_mix.executor.model=pkg://verl_omni.utils.reward_score.scorers.preference_mix:PreferenceMixScorer \
+    +reward.models.preference_mix.executor.model=pkg://verl_omni.utils.reward_score.preference_mix_reward:PreferenceMixNativeModel \
     "+reward.models.preference_mix.executor.kwargs.hpsv2_pretrained_path=$HPSV2_PRETRAINED_PATH" \
     "+reward.models.preference_mix.executor.kwargs.hpsv2_checkpoint_path=$CUSTOM_REWARD_MODEL_PATH" \
     "+reward.models.preference_mix.executor.kwargs.dtype=$REWARD_DTYPE" \
@@ -213,8 +213,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     "+reward.models.preference_mix.executor.kwargs.clipscore_model_path=$CLIPSCORE_MODEL" \
     +reward.models.preference_mix.executor.kwargs.max_batch_size=$REWARD_BATCH_SIZE \
     +reward.reward_functions.preference_mix.model=preference_mix \
-    +reward.reward_functions.preference_mix.path=pkg://verl_omni.utils.reward_score.scorers.preference_mix \
-    +reward.reward_functions.preference_mix.name=compute_score_preference_mix_batched \
+    +reward.reward_functions.preference_mix.path=pkg://verl_omni.utils.reward_score.preference_mix_reward \
+    +reward.reward_functions.preference_mix.name=compute_score_preference_mix \
     +reward.reward_functions.preference_mix.weight=1.0 \
     +reward.reward_functions.preference_mix.required=true \
     +reward.reward_functions.preference_mix.hpsv2_weight=$HPSV2_WEIGHT \
