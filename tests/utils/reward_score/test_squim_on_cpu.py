@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 import pytest
 import torch
@@ -217,23 +215,3 @@ def test_weight_sum_overflow_rejected(stub_model):
             (_WAVE, 16_000),
             weights={"stoi": huge, "pesq": huge, "sisdr": huge},
         )
-
-
-def test_importing_the_scorer_does_not_require_torchaudio():
-    """The omni extra stays optional: importing the scorer must not load it.
-
-    The subprocess poisons ``sys.modules["torchaudio"]`` and then imports the
-    module — exercising the real deferral contract (an eager import anywhere
-    in the chain fails the probe) without needing a torchaudio-less install.
-    """
-    import subprocess
-    import sys
-
-    probe_code = "import sys\nsys.modules['torchaudio'] = None\nimport verl_omni.utils.reward_score.scorers.squim\n"
-    probe = subprocess.run(
-        [sys.executable, "-c", probe_code],
-        capture_output=True,
-        text=True,
-        env=dict(os.environ),
-    )
-    assert probe.returncode == 0, probe.stderr

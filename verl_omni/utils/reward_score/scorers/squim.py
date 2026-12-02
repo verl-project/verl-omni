@@ -42,9 +42,6 @@ __all__ = ["SQUIMScorer", "compute_score", "compute_score_squim_batched"]
 
 def compute_score(
     solution_audio: tuple | list,
-    ground_truth: str | None = None,
-    extra_info: dict | None = None,
-    data_source: str | None = None,
     *,
     device: str = "cpu",
     weights: dict[str, float] | None = None,
@@ -55,9 +52,6 @@ def compute_score(
     Args:
         solution_audio: ``(waveform, sample_rate)`` from the audio reward
             manager — a mono float waveform and its integer sample rate.
-        ground_truth: Unused, part of the scorer contract.
-        extra_info: Manager-injected metadata (unused here).
-        data_source: The dataset source (unused, part of the contract).
         device: Inference device for the SQUIM model ("cpu", "cuda:0", ...).
         weights: Per-metric weights over {"stoi", "pesq", "sisdr"}; the
             normalized metrics are averaged with these weights (uniform when
@@ -93,7 +87,7 @@ class SQUIMScorer(RewardScorer):
         weights: Default per-metric weights over ``{"stoi", "pesq",
             "sisdr"}`` (uniform when unset); per-request ``weights`` override
             it. ``max_batch_size`` stays ``None`` — the model takes one
-            waveform per forward here, since padding clips to a common
+            waveform per forward here, padding clips to a common
             length would change the predictions.
     """
 
@@ -114,7 +108,7 @@ class SQUIMScorer(RewardScorer):
         for index, request in enumerate(batch):
             try:
                 waveform = _prepare_waveform(request.get("solution_audio"))
-                weights = _validate_weights(request.get("weights", self.weights))
+                weights = _validate_weights(request["weights"]) if "weights" in request else self.weights
                 if not waveform.any():
                     results[index] = _silence_floor()
                     continue
@@ -138,7 +132,8 @@ async def compute_score_squim_batched(
     ``reward_model`` is the native executor of the named model whose
     ``executor.model`` resolves to :class:`SQUIMScorer`; concurrent
     submissions are packed into batches. Configured via
-    ``reward_functions.<key>.path`` and ``.name`` plus ``model=squim``; the
+    ``reward_functions.<key>.path`` and ``.name`` plus ``model=<name>`` (the
+    deployment's name in the config, not a fixed literal); the
     constructor takes ``weights`` through ``executor.kwargs``.
     """
     request = {
