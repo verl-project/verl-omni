@@ -968,10 +968,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ):
                 self.loss_fn = partial(omni_loss, config=actor_config)
             elif self.distillation_enabled:
-                loss_mode = distillation_config.distillation_loss.loss_mode
-                if loss_mode in HIDDEN_STATE_LOSS_MODES:
-                    from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+                # Duplex OPD batches route through the omni entry for every
+                # loss mode: it adds the all-masked-microbatch guard (failed
+                # duplex episodes are retained as fully masked rows) on top of
+                # verl's loss.
+                from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
 
+                if distillation_config.distillation_loss.loss_mode in HIDDEN_STATE_LOSS_MODES or (
+                    _duplex_agent_loop_selected(self.config.rollout)
+                ):
                     self.loss_fn = partial(
                         omni_distillation_ppo_loss,
                         config=actor_config,

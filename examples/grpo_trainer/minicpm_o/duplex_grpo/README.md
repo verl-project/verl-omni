@@ -1,9 +1,9 @@
 # MiniCPM-o 4.5 streaming duplex GRPO (LoRA, 4×H800 colocated)
 
 Streaming full-duplex GRPO over replayed two-track event episodes — the
-trainer side of [RFC verl-omni #905](https://github.com/verl-project/verl-omni/issues/905),
+trainer side of the full-duplex RL RFC,
 consuming the duplex action-capture surface of
-[vllm-omni #10627](https://github.com/vllm-project/vllm-omni/pull/10627).
+the vLLM-Omni capture pull request.
 See [the duplex GRPO doc](../../../docs/algo/duplex_grpo.md) for the full
 design; this README covers running it.
 
@@ -47,9 +47,8 @@ design; this README covers running it.
 ## Prerequisites
 
 1. **A vLLM-Omni build with the capture surface** — verl-omni's pinned
-   revision is turn-based (issue
-   [#919](https://github.com/verl-project/verl-omni/issues/919) owns the pin
-   policy). For this experiment, override the pin in your training env:
+   revision is turn-based (the pin-policy issue owns the bump). For this
+   experiment, override the pin in your training env:
 
    ```bash
    uv pip install --no-deps "vllm-omni @ git+https://github.com/vllm-project/vllm-omni@<capture-revision>"

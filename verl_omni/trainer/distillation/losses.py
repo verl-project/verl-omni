@@ -139,7 +139,18 @@ def omni_distillation_ppo_loss(
     data_format: str = "thd",
 ):
     """Same entry as verl's ``distillation_ppo_loss``: logits processor + final
-    policy loss, with hidden modes dispatched to the chunked nitrobrew kernel."""
+    policy loss, with hidden modes dispatched to the chunked nitrobrew kernel,
+    and a guard for a microbatch whose rows are all fully masked.
+
+    The duplex failure-tolerance path retains failed or pacing-corrupted
+    episodes as fully masked rows; a microbatch can consist entirely of them.
+    Verl's estimator then reduces the masked selection with ``min()``/``max()``
+    and raises on the empty tensor, aborting the actor update. The guard
+    returns a finite, gradient-connected zero loss instead, so every FSDP rank
+    runs the same forward/backward and stays synchronized."""
+    if data is not None and not _has_valid_response_positions(data):
+        return _zero_action_loss(model_output)
+
     loss_mode = distillation_config.distillation_loss.loss_mode
     use_hidden = loss_mode in HIDDEN_STATE_LOSS_MODES
 
@@ -155,3 +166,21 @@ def omni_distillation_ppo_loss(
         student_logits,
         data_format,
     )
+
+
+def _has_valid_response_positions(data) -> bool:
+    """Whether the microbatch carries at least one unmasked response position."""
+    response_mask = data["response_mask"]
+    valid = response_mask.to_padded_tensor(False) if response_mask.is_nested else response_mask
+    return bool(valid.any())
+
+
+def _zero_action_loss(model_output: dict) -> tuple[torch.Tensor, dict[str, float]]:
+    """A finite zero loss for an all-masked microbatch, connected to the graph.
+
+    Multiplying the (already computed) log-probabilities by zero keeps the
+    autograd path intact — backward produces zero gradients on every rank, so
+    the FSDP all-reduce sees identical work and the update continues.
+    """
+    zero = model_output["log_probs"].sum() * 0.0
+    return zero, {"distillation/no_action_microbatch": 1.0}

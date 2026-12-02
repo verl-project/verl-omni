@@ -248,9 +248,7 @@ def test_count_mismatch_fails_closed():
         )
 
 
-# ---------------------------------------------------------------------------
 # prepare_model_outputs: the two-stage log-probability hook
-# ---------------------------------------------------------------------------
 
 _VOCAB = 16
 _CHUNK_EOS, _TTS_PAD, _BAD = 5, 6, 7

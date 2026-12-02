@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Minimal Full-Duplex-Bench v1 rule-metric harness (RFC #905 §3.7).
+"""Minimal Full-Duplex-Bench v1 rule-metric harness.
 
 Restricted to FDB-v1's rule-based timing metrics — pause-violation rate, turn
 latency distribution, and barge-in yield latency (from the interrupting

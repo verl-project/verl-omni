@@ -50,9 +50,9 @@ _WAVEFORM_CACHE_LIMIT = 8
 
 def _load_user_track(reference: str, sample_rate: int = _SAMPLE_RATE) -> np.ndarray:
     """Load the user track as float32 mono at the stream rate."""
-    from verl_omni.utils.dataset.omni_rl_datasets import _load_minicpm_audio
+    from verl_omni.utils.dataset.omni_rl_datasets import load_minicpm_audio
 
-    return _load_minicpm_audio(reference, sample_rate)
+    return load_minicpm_audio(reference, sample_rate)
 
 
 def build_episode_chunks(
