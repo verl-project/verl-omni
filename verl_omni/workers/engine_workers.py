@@ -18,7 +18,7 @@ import math
 import os
 import time
 from collections.abc import Callable
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -105,17 +105,21 @@ async def _timed_await(name: str, timings: dict, coro):
         timings[name] = time.perf_counter() - start
 
 
-async def _drain_weight_sync_tasks(*tasks: asyncio.Task | None, cancel_task: asyncio.Task | None = None) -> None:
-    if cancel_task is not None and not cancel_task.done():
-        cancel_task.cancel()
-    started = [task for task in (*tasks, cancel_task) if task is not None]
-    if not started:
-        return
-    drain = asyncio.gather(*started, return_exceptions=True)
-    # Repeated cancellation must not interrupt the drain before the allocator is restored.
-    while not drain.done():
-        with suppress(asyncio.CancelledError):
-            await asyncio.shield(drain)
+def _restore_expandable_segments_on_exit(fn):
+    """Disable expandable segments during naive weight sync and always restore on exit."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, global_steps: int = None, mode: str = "auto"):
+        effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
+        if effective_mode != "naive":
+            return await fn(self, global_steps=global_steps, mode=mode)
+        set_expandable_segments(False)
+        try:
+            return await fn(self, global_steps=global_steps, mode=mode)
+        finally:
+            set_expandable_segments(True)
+
+    return wrapper
 
 
 def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
@@ -1170,6 +1174,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @_restore_expandable_segments_on_exit
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
         """Update weights from trainer to rollout.
 
@@ -1245,19 +1250,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         timings: dict[str, float] = {}
         update_weights_start = time.perf_counter()
 
-        set_expandable_segments(False)
-        try:
-            await self._update_weights_naive(global_steps, timings)
-        finally:
-            set_expandable_segments(True)
-
-        timings["update_weights_total"] = time.perf_counter() - update_weights_start
-        logger.debug(
-            "update_weights timing (ms): %s",
-            {k: round(v * 1000, 2) for k, v in timings.items()},
-        )
-
-    async def _update_weights_naive(self, global_steps: int | None, timings: dict[str, float]) -> None:
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
         # Read adapter metadata without triggering a collective parameter gather,
@@ -1278,175 +1270,171 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # cannot safely coexist on a capacity-bound colocated GPU.
         release_actor_before_resume = use_lora_fast_path and self.actor.engine.is_param_offload_enabled
 
-        async def resume_weights() -> None:
-            await _timed_await("resume_weights", timings, self.rollout.resume(tags=["weights"]))
-
+        # 2. Resume early only when the actor need not be released first. Keep
+        #    the existing overlap for all other paths.
         resume_weights_task = None
-        gather_task = None
+        if self.config.rollout.free_cache_engine and not release_actor_before_resume:
+            resume_weights_task = asyncio.create_task(
+                _timed_await("resume_weights", timings, self.rollout.resume(tags=["weights"]))
+            )
+
+        # 3. sync weights.
+        offloaded = False
         offload_task = None
-        try:
-            # 2. Resume early only when the actor need not be released first. Keep
-            #    the existing overlap for all other paths.
-            if self.config.rollout.free_cache_engine and not release_actor_before_resume:
-                resume_weights_task = asyncio.create_task(resume_weights())
+        kv_cache_resumed = False
+        if use_lora_fast_path:
+            torch_device = get_torch_device()
+            device_index = torch_device.current_device() if torch_device.is_available() else None
 
-            # 3. sync weights.
-            kv_cache_resumed = False
-            if use_lora_fast_path:
-                torch_device = get_torch_device()
-                device_index = torch_device.current_device() if torch_device.is_available() else None
+            def run_on_caller_device(operation):
+                if device_index is not None:
+                    get_torch_device().set_device(device_index)
+                return operation(timings)
 
-                def run_on_caller_device(operation):
-                    if device_index is not None:
-                        get_torch_device().set_device(device_index)
-                    return operation(timings)
+            if release_actor_before_resume:
+                # Gather and release belong to one thread, which must finish even
+                # if its awaiting coroutine is cancelled. A worker thread does not
+                # inherit the caller's current accelerator device.
+                def gather_then_offload(timings):
+                    try:
+                        return self._gather_lora_weights(timings)
+                    finally:
+                        self._offload_actor_and_empty_cache(timings)
 
-                if release_actor_before_resume:
-                    lora_weights, peft_config = await self._gather_and_offload_lora_weights(run_on_caller_device)
-                    log_gpu_memory_usage("After actor offload before resume weights", logger=logger)
-                    if self.config.rollout.free_cache_engine:
-                        # The actor is released and the IPC bucket holds only the adapter, so the cache
-                        # fits now; one server wake handshake replaces two on every sync.
-                        await _timed_await("resume_weights", timings, self.rollout.resume(tags=["weights", "kv_cache"]))
-                        kv_cache_resumed = True
-                else:
-                    # Preserve gather/resume and offload/IPC overlap when the actor
-                    # does not offload parameters.
-                    gather_task = asyncio.create_task(
-                        asyncio.to_thread(run_on_caller_device, self._gather_lora_weights)
-                    )
-                    if resume_weights_task is not None:
-                        await asyncio.shield(resume_weights_task)
+                gather_task = asyncio.create_task(asyncio.to_thread(run_on_caller_device, gather_then_offload))
+                try:
                     lora_weights, peft_config = await asyncio.shield(gather_task)
-                    offload_task = asyncio.create_task(
-                        asyncio.to_thread(run_on_caller_device, self._offload_actor_and_empty_cache)
-                    )
-                log_gpu_memory_usage("After resume weights", logger=logger)
-
-                await self._sync_lora_weights(lora_weights, peft_config, global_steps, timings, kv_cache_resumed)
+                except asyncio.CancelledError as cancelled:
+                    # Shielding keeps the thread alive; drain it before this RPC
+                    # exits, including when cancellation is requested again.
+                    while not gather_task.done():
+                        try:
+                            await asyncio.shield(gather_task)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    worker_error = gather_task.exception()
+                    if worker_error is not None:
+                        raise cancelled from worker_error
+                    raise
+                offloaded = True
+                log_gpu_memory_usage("After actor offload before resume weights", logger=logger)
+                if self.config.rollout.free_cache_engine:
+                    # The actor is released and the IPC bucket holds only the adapter, so the cache
+                    # fits now; one server wake handshake replaces two on every sync.
+                    await _timed_await("resume_weights", timings, self.rollout.resume(tags=["weights", "kv_cache"]))
+                    kv_cache_resumed = True
             else:
-                # Normal path: resume rollout weight memory, gather actor params and
-                # sync via the standard bucketed-IPC pipeline.
+                # Preserve gather/resume and offload/IPC overlap when the actor
+                # does not offload parameters.
+                gather_task = asyncio.create_task(asyncio.to_thread(run_on_caller_device, self._gather_lora_weights))
                 if resume_weights_task is not None:
-                    await asyncio.shield(resume_weights_task)
-                log_gpu_memory_usage("After resume weights", logger=logger)
+                    await resume_weights_task
+                lora_weights, peft_config = await gather_task
+                offload_task = asyncio.create_task(
+                    asyncio.to_thread(run_on_caller_device, self._offload_actor_and_empty_cache)
+                )
+            log_gpu_memory_usage("After resume weights", logger=logger)
 
-                # First adapter sync: the base weights must land before the deltas so
-                # the rollout never holds a PEFT wrapper without weights.
-                if plan.send_peft_config:
-                    per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
-                        layered_summon=self.layered_summon,
-                        base_sync_done=False,
-                        adapter_name=self.rollout_adapter,
-                    )
-                    await self.rollout.update_weights(
-                        per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps
-                    )
+            try:
+                # Use ZMQ IPC to transfer LoRA weights, bypassing Ray serialization.
+                # Broadcast only the update id. Each vLLM worker combines it with its
+                # rank-local base handle, preserving the one-sender/one-receiver route.
+                sync_start = time.perf_counter()
+                # update_weights is dispatched ONE_TO_ALL, so every actor rank advances
+                # this sequence exactly once for the same LoRA update.
+                zmq_update_id = make_update_zmq_id(global_steps, self._zmq_update_seq)
+                self._zmq_update_seq += 1
+                zmq_handle = make_update_zmq_handle(self.rollout.zmq_handle, zmq_update_id)
+                future = await self.rollout._execute_method(
+                    "update_weights_from_ipc",
+                    non_block=True,
+                    kwargs={
+                        "peft_config": peft_config,
+                        "base_sync_done": True,
+                        "use_shm": self.rollout.use_shm,
+                        "zmq_update_id": zmq_update_id,
+                    },
+                )
+                # The sender allocates and IPC-maps a device buffer of the bucket size on every sync;
+                # size it to the adapter payload rather than the full-weight bucket the config carries.
+                lora_mb = math.ceil(sum(t.numel() * t.element_size() for t in lora_weights.values()) / (1 << 20))
+                configured_mb = self.config.rollout.checkpoint_engine.update_weights_bucket_megabytes
+                bucket_size_mb = max(1, min(configured_mb, lora_mb))
+                sender = BucketedWeightSender(
+                    zmq_handle=zmq_handle,
+                    bucket_size_mb=bucket_size_mb,
+                    use_shm=self.rollout.use_shm,
+                )
+                with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
+                    await sender.async_send_weights(lora_weights.items())
+                    if future is not None:
+                        await future
+                # Mirror ServerAdapter.update_weights: reset caches and stamp the weight version.
+                if self.rollout.rollout_rank == 0 and self.rollout._ensure_server_handle():
+                    await self.rollout.server_handle.clear_kv_cache.remote()
+                    if global_steps is not None:
+                        await self.rollout.server_handle.set_global_steps.remote(global_steps)
+                timings["update_weights_sync"] = time.perf_counter() - sync_start
+            except BaseException:
+                if kv_cache_resumed:
+                    # Sleep the rollout again so a failed sync cannot generate on stale weights.
+                    await self.rollout.release()
+                raise
+        else:
+            # Normal path: resume rollout weight memory, gather actor params and
+            # sync via the standard bucketed-IPC pipeline.
+            if resume_weights_task is not None:
+                await resume_weights_task
+            log_gpu_memory_usage("After resume weights", logger=logger)
 
-                # sync weights: For SGLang, we need base first (when needed), then adapter/merged
-                per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+            # First adapter sync: the base weights must land before the deltas so
+            # the rollout never holds a PEFT wrapper without weights.
+            if plan.send_peft_config:
+                per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
                     layered_summon=self.layered_summon,
-                    base_sync_done=True,
+                    base_sync_done=False,
                     adapter_name=self.rollout_adapter,
                 )
+                await self.rollout.update_weights(
+                    per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps
+                )
 
-                with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
-                    await self.rollout.update_weights(
-                        per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
-                    )
-
-            log_gpu_memory_usage("After update_weights", logger=logger)
-
-            # 4. Offload if not already done. The capacity-bound LoRA path released
-            #    the actor before resume; the original overlap path awaits here.
-            if offload_task is not None:
-                await asyncio.shield(offload_task)
-            elif not release_actor_before_resume:
-                self._offload_actor_and_empty_cache(timings)
-            log_gpu_memory_usage("After offload model to cpu", logger=logger)
-
-            # 5. resume kv_cache
-            if self.config.rollout.free_cache_engine and not kv_cache_resumed:
-                await _timed_await("resume_kv_cache", timings, self.rollout.resume(tags=["kv_cache"]))
-            log_gpu_memory_usage("After resume kv_cache", logger=logger)
-
-            self.base_sync_done = True
-        except BaseException:
-            await _drain_weight_sync_tasks(gather_task, offload_task, cancel_task=resume_weights_task)
-            raise
-
-    async def _gather_and_offload_lora_weights(
-        self, run_on_caller_device: Callable
-    ) -> tuple[dict[str, torch.Tensor], dict | None]:
-        # Keep gather and release on the same worker thread, even during cancellation.
-        def gather_then_offload(timings):
-            try:
-                return self._gather_lora_weights(timings)
-            finally:
-                self._offload_actor_and_empty_cache(timings)
-
-        gather_task = asyncio.create_task(asyncio.to_thread(run_on_caller_device, gather_then_offload))
-        try:
-            return await asyncio.shield(gather_task)
-        except asyncio.CancelledError as cancelled:
-            await _drain_weight_sync_tasks(gather_task)
-            if not gather_task.cancelled() and (worker_error := gather_task.exception()) is not None:
-                raise cancelled from worker_error
-            raise
-
-    async def _sync_lora_weights(
-        self,
-        lora_weights: dict[str, torch.Tensor],
-        peft_config: dict | None,
-        global_steps: int | None,
-        timings: dict[str, float],
-        kv_cache_resumed: bool,
-    ) -> None:
-        try:
-            # Use ZMQ IPC to transfer LoRA weights, bypassing Ray serialization.
-            # Broadcast only the update id. Each vLLM worker combines it with its
-            # rank-local base handle, preserving the one-sender/one-receiver route.
-            sync_start = time.perf_counter()
-            # update_weights is dispatched ONE_TO_ALL, so every actor rank advances
-            # this sequence exactly once for the same LoRA update.
-            zmq_update_id = make_update_zmq_id(global_steps, self._zmq_update_seq)
-            self._zmq_update_seq += 1
-            zmq_handle = make_update_zmq_handle(self.rollout.zmq_handle, zmq_update_id)
-            future = await self.rollout._execute_method(
-                "update_weights_from_ipc",
-                non_block=True,
-                kwargs={
-                    "peft_config": peft_config,
-                    "base_sync_done": True,
-                    "use_shm": self.rollout.use_shm,
-                    "zmq_update_id": zmq_update_id,
-                },
+            # sync weights: For SGLang, we need base first (when needed), then adapter/merged
+            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+                layered_summon=self.layered_summon,
+                base_sync_done=True,
+                adapter_name=self.rollout_adapter,
             )
-            # The sender allocates and IPC-maps a device buffer of the bucket size on every sync;
-            # size it to the adapter payload rather than the full-weight bucket the config carries.
-            lora_mb = math.ceil(sum(t.numel() * t.element_size() for t in lora_weights.values()) / (1 << 20))
-            configured_mb = self.config.rollout.checkpoint_engine.update_weights_bucket_megabytes
-            bucket_size_mb = max(1, min(configured_mb, lora_mb))
-            sender = BucketedWeightSender(
-                zmq_handle=zmq_handle,
-                bucket_size_mb=bucket_size_mb,
-                use_shm=self.rollout.use_shm,
-            )
+
             with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
-                await sender.async_send_weights(lora_weights.items())
-                if future is not None:
-                    await future
-            # Mirror ServerAdapter.update_weights: reset caches and stamp the weight version.
-            if self.rollout.rollout_rank == 0 and self.rollout._ensure_server_handle():
-                await self.rollout.server_handle.clear_kv_cache.remote()
-                if global_steps is not None:
-                    await self.rollout.server_handle.set_global_steps.remote(global_steps)
-            timings["update_weights_sync"] = time.perf_counter() - sync_start
-        except BaseException:
-            if kv_cache_resumed:
-                # Sleep the rollout again so a failed sync cannot generate on stale weights.
-                await self.rollout.release()
-            raise
+                await self.rollout.update_weights(
+                    per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
+                )
+
+        log_gpu_memory_usage("After update_weights", logger=logger)
+
+        # 4. Offload if not already done. The capacity-bound LoRA path released
+        #    the actor before resume; the original overlap path awaits here.
+        if offload_task is not None:
+            await offload_task
+        elif not offloaded:
+            self._offload_actor_and_empty_cache(timings)
+        log_gpu_memory_usage("After offload model to cpu", logger=logger)
+
+        # 5. resume kv_cache
+        if self.config.rollout.free_cache_engine and not kv_cache_resumed:
+            await _timed_await("resume_kv_cache", timings, self.rollout.resume(tags=["kv_cache"]))
+        log_gpu_memory_usage("After resume kv_cache", logger=logger)
+
+        self.base_sync_done = True
+
+        timings["update_weights_total"] = time.perf_counter() - update_weights_start
+        logger.debug(
+            "update_weights timing (ms): %s",
+            {k: round(v * 1000, 2) for k, v in timings.items()},
+        )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
