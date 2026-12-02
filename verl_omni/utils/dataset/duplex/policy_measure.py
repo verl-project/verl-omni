@@ -91,7 +91,14 @@ def _boundary_probability(logits: torch.Tensor, chunk_eos_id: int) -> torch.Tens
     return softmax(logits, dim=-1)[..., chunk_eos_id].clamp(min=_P0_FLOOR, max=_P0_CEILING)
 
 
-def two_stage_logprob(logits_row, token_id: int, *, chunk_eos_id: int, forbidden_index, temperature: float) -> float:
+def two_stage_logprob(
+    logits_row: torch.Tensor,
+    token_id: int,
+    *,
+    chunk_eos_id: int,
+    forbidden_index: torch.Tensor,
+    temperature: float,
+) -> float:
     """The two-stage joint's pre-truncation log-probability of ``token_id``.
 
     Stage 1 draws the boundary: ``log P(chunk_eos)`` on the raw softmax of the

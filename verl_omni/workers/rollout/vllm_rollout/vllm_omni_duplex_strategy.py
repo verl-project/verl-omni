@@ -68,7 +68,7 @@ logger.setLevel(logging.INFO)
 _DUPLEX_SAMPLE_RATE = 16000
 _DUPLEX_CHUNK_SECONDS = 1.0
 #: How long an episode may run past its last fed chunk before the driver
-#: closes the session (bounded episodes, RFC #905 §3.1: segment + tail).
+#: closes the session (bounded episodes, the RFC: segment + tail).
 _DEFAULT_TAIL_HORIZON_S = 8.0
 #: Bound on collect_action_records draining after close (terminal cache).
 _TERMINAL_DRAIN_TIMEOUT_S = 10.0

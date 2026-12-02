@@ -274,7 +274,7 @@ class OmniPPOTrainer(PPOTrainer):
 
         logger.info("all initialize finished, ready to fit")
 
-    # ------------------------------ metrics ------------------------------
+    # metrics
 
     def _compute_metrics(self, batch: KVBatchMeta, metrics: dict, timing_raw: dict, global_steps: int, epoch) -> None:
         """verl's per-step metrics plus the reward scorer's numeric extras."""
@@ -300,7 +300,7 @@ class OmniPPOTrainer(PPOTrainer):
         ]
         return _reward_extra_step_metrics(reward_extra_infos)
 
-    # ------------------------------ advantage ------------------------------
+    # advantage
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """verl's advantage computation, then the agent loop's advantage gates.

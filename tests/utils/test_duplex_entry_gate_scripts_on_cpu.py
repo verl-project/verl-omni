@@ -569,24 +569,23 @@ def test_strict_tier_rolls_before_it_checks_the_dump(tmp_path, monkeypatch):
 
     monkeypatch.setattr(script, "kl_tier", recording_kl_tier)
     monkeypatch.setattr(script, "_roll_episodes", roll_then_dump)
-    try:
-        with pytest.raises(Rolled):
-            script.main(_strict_argv(tmp_path))
-        assert events == ["roll"]
-    finally:
-        os.environ.pop("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", None)
+    # main() exports the dump dir through the environment; monkeypatch's teardown
+    # restores whatever the variable held before the test, instead of deleting it.
+    monkeypatch.delenv("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", raising=False)
+    with pytest.raises(Rolled):
+        script.main(_strict_argv(tmp_path))
+    assert events == ["roll"]
 
 
 def test_strict_tier_fails_closed_when_the_dump_stays_empty(tmp_path, monkeypatch, capsys):
     """A strict launch whose rolls produced no dump fails, and names the missing index."""
     script = _parity_script()
     monkeypatch.setattr(script, "_roll_episodes", lambda args: [])
-    try:
-        assert script.main(_strict_argv(tmp_path)) == 1
-        assert "no index.jsonl" in capsys.readouterr().err
-        assert not (tmp_path / "m0_parity.json").exists()
-    finally:
-        os.environ.pop("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", None)
+    # Same teardown-restore contract as the roll test above.
+    monkeypatch.delenv("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", raising=False)
+    assert script.main(_strict_argv(tmp_path)) == 1
+    assert "no index.jsonl" in capsys.readouterr().err
+    assert not (tmp_path / "m0_parity.json").exists()
 
 
 def test_untempered_kl_is_zero_for_equal_rows():
@@ -644,3 +643,79 @@ def test_named_episode_ids_roll_past_the_head_of_the_dataset():
     )
     assert rolled == [2]
     assert pairs[0][0]["episode_id"] == "ep-2"
+
+
+def test_named_episode_ids_skip_unselected_rows_before_loading():
+    """Selection resolves ids without building the episodes: an unselected row that would
+    raise on load (a window past its own trajectory) must never be materialized."""
+    loaded: list[int] = []
+
+    class _Dataset:
+        def __len__(self):
+            return 3
+
+        def episode_id(self, index):
+            return f"ep-{index}"
+
+        def __getitem__(self, index):
+            loaded.append(index)
+            if index != 2:
+                raise AssertionError("an unselected episode was loaded")
+            return {"duplex_episode": {"axis": "pause", "episode_id": f"ep-{index}"}}
+
+    def roll_pair(sample, index):
+        result = {"episode_id": "ep-2", "status": "completed"}
+        return result, result
+
+    dataset = _Dataset()
+    pairs = _parity_script()._select_and_roll(
+        dataset,
+        roll_pair,
+        num_episodes=1,
+        max_episodes=1,
+        require_barge_in=False,
+        episode_ids={"ep-2"},
+        episode_id_of=dataset.episode_id,
+    )
+    assert loaded == [2]
+    assert pairs[0][0]["episode_id"] == "ep-2"
+
+
+def test_a_selection_that_rolls_nothing_fails_the_gate(tmp_path, monkeypatch, capsys):
+    """``--num-episodes 0`` with no episode ids is a misconfiguration, not a pass."""
+    script = _parity_script()
+    monkeypatch.setattr(script, "_roll_episodes", lambda args: [])
+    monkeypatch.delenv("VLLM_OMNI_DUPLEX_RAW_LOGITS_DIR", raising=False)
+    argv = _strict_argv(tmp_path) + ["--num-episodes", "0"]
+    # The dump tier checks only for the index file's presence; give it one so the
+    # empty-selection gate is the one that fires.
+    raw_dir = Path(argv[argv.index("--raw-logits-dir") + 1])
+    (raw_dir / "index.jsonl").write_text("", encoding="utf-8")
+
+    assert script.main(argv) == 1
+    stderr = capsys.readouterr().err
+    assert "no episodes were rolled" in stderr
+    assert "M0 parity gate FAILED" in stderr
+    assert not (tmp_path / "m0_parity.json").exists()
+
+
+def test_non_finite_kl_bound_is_rejected():
+    script = _parity_script()
+    with pytest.raises(SystemExit, match="finite"):
+        script._parse_args(["--model", "m", "--episodes", "e", "--max-kl-nats", "nan"])
+    args = script._parse_args(["--model", "m", "--episodes", "e", "--max-kl-nats", "0.01"])
+    assert args.max_kl_nats == 0.01
+
+
+def test_stage_init_timeout_env_applies_only_when_the_flag_is_absent(monkeypatch):
+    script = _parity_script()
+    monkeypatch.setenv(script_stage_init_env_name(), "1234")
+    assert script._parse_args(["--model", "m", "--episodes", "e"]).stage_init_timeout == 1234
+    args = script._parse_args(["--model", "m", "--episodes", "e", "--stage-init-timeout", "77"])
+    assert args.stage_init_timeout == 77
+
+
+def script_stage_init_env_name() -> str:
+    from verl_omni.utils.dataset.duplex.deploy_config import STAGE_INIT_TIMEOUT_ENV
+
+    return STAGE_INIT_TIMEOUT_ENV

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Duplex degeneracy trip-wire definitions (RFC verl-omni #905 §3.5).
+"""Duplex degeneracy trip-wire definitions (the full-duplex RL RFC §3.5).
 
 Rule-reward degeneracy — silence collapse, repetitive speech — is the
 documented failure mode of duplex RL, so the thresholds are defined once
@@ -82,7 +82,7 @@ YIELD_DEADLINE_S = 3.0
 
 @dataclass(frozen=True, slots=True)
 class DuplexTripWires:
-    """Pre-registered degeneracy thresholds (RFC #905 §3.6)."""
+    """Pre-registered degeneracy thresholds (the RFC)."""
 
     #: Maximum share of repeated 3-grams in the content-token stream.
     duplicate_ngram_share_max: float = 0.4
