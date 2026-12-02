@@ -324,6 +324,33 @@ def test_colocated_rewards_merge_streaming_diagnostics_and_dump_scores(queue):
     assert dumped["reward_extra_infos_dict"]["uid"] == ["p_0_0", "p_1_0"]
 
 
+@pytest.mark.parametrize("projected", [False, True])
+def test_position_tag_order_aligns_dump_and_metric_rows(queue, projected):
+    trainer = _trainer()
+    trainer.worker_side_trajectory = projected
+    meta = _seed_rollouts(queue, ["a_0_0", "z_0_0", "b_0_0"], [30, 10, 20])
+    for index, tag in zip([2, 0, 1], meta.tags, strict=True):
+        tag.update(gen_batch_seq=0, prompt_index=index)
+    keys = ["z_0_0", "b_0_0", "a_0_0"]
+    data = trainer._read_training_batch(meta)
+    if projected:
+        assert data.non_tensor_batch[DIFFUSION_TQ_KEYS].tolist() == keys
+    trainer._log_rollout_data(meta, {}, "/tmp/rollouts")
+    expected = [10, 20, 30]
+    assert trainer._dump_generations.call_args.kwargs["scores"] == expected
+
+    data.batch["sample_level_scores"] = data.batch["rm_scores"] + 1
+    data.batch["sample_level_rewards"] = data.batch["rm_scores"]
+    trainer._record_step_sidecar(meta, data, "direct_preference")
+    snapshot = trainer._step_sidecar.build_metrics_dataproto(meta)
+    assert snapshot.batch["sample_level_rewards"].flatten().tolist() == expected
+    trainer._log_rollout_data(meta, {}, "/tmp/rollouts")
+    dumped = trainer._dump_generations.call_args.kwargs
+    assert dumped["inputs"] == ["10", "20", "30"]
+    assert dumped["scores"] == [11, 21, 31]
+    assert dumped["reward_extra_infos_dict"]["uid"] == keys
+
+
 def test_worker_side_projected_rows_use_explicit_keys(queue):
     trainer = _trainer()
     trainer.worker_side_trajectory = True

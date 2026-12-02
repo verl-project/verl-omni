@@ -681,7 +681,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
             raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
-        order = sort_diffusion_tq_keys(list(batch_meta.keys))
+        order = sort_diffusion_tq_keys(list(batch_meta.keys), batch_meta.tags)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
         return batch
 
@@ -1931,8 +1931,9 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             )
             inputs = self.tokenizer.batch_decode(data.batch["prompts"], skip_special_tokens=True)
             outputs = data.batch["responses"]
+            sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys), getattr(batch_meta, "tags", None))
             if sidecar_scores is not None:
-                scores = sidecar_scores
+                scores = [sidecar_scores[i] for i in sort_idx]
             elif "sample_level_scores" in data.batch:
                 scores = data.batch["sample_level_scores"].sum(-1).cpu().tolist()
             elif "rm_scores" in data.batch:
@@ -1951,18 +1952,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             media_kinds = _resolve_rollout_media_field(data, tool_extra, "media_kind")
             previews = previews_from_batch(data)
 
-            sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys))
-            if sidecar_scores is None:
-                if previews is not None:
-                    previews = [previews[i] for i in sort_idx]
-                inputs = [inputs[i] for i in sort_idx]
-                outputs = outputs[torch.tensor(sort_idx)]
-                gts = [gts[i] for i in sort_idx]
-                audios = [audios[i] for i in sort_idx]
-                audio_sample_rates = [audio_sample_rates[i] for i in sort_idx]
-                media_kinds = [media_kinds[i] for i in sort_idx]
-            # The converter orders rollout rows canonically, while sidecar scores follow batch_meta.keys.
-            scores = [scores[i] for i in sort_idx]
             reward_extra_infos_dict = {"uid": [batch_meta.keys[i] for i in sort_idx]}
             self._dump_generations(
                 inputs=inputs,

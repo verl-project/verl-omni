@@ -1,0 +1,57 @@
+# Qwen-Image 2.1 DiffusionNFT LoRA
+
+Train LoRA adapters for text-to-image OCR or image editing with one to four ordered reference images.
+Only the DiT adapters receive updates. The base DiT, Qwen3-VL encoder, VAE, and reward model stay frozen.
+
+## Model setup
+
+Use a checkpoint with `processor`, `text_encoder`, `transformer`, `vae`, and `scheduler` directories.
+If `processor/config.json` is missing, the launcher needs write access to copy it from `text_encoder/config.json`.
+See [GPU dependencies](../../../pyproject.toml) for the current package versions.
+
+The 200-step experiments used PyTorch 2.13.0+cu130, vLLM 0.30.0, Transformers 5.14.1, and a vLLM-Omni
+wheel built from `f35e1b592eeb5377b14dc5764e39089aa5321df6` with Diffusers pinned to 0.41.0.
+
+## Prepare data
+
+Run the commands from the repository root. Set the model paths for both tasks:
+
+```bash
+recipe=examples/diffusionnft_trainer/qwen_image_21
+export QWEN21_MODEL_PATH=/models/Qwen-Image-2.1
+export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
+```
+
+For OCR, convert the Flow-GRPO OCR Parquet files to single-user prompts. The converter preserves targets and splits.
+
+```bash
+python "$recipe/prepare_ocr_data.py" --train /data/ocr/train.parquet \
+    --val /data/ocr/test.parquet --output-dir /data/qwen21-ocr
+export QWEN21_TRAIN_DATA=/data/qwen21-ocr/train.parquet
+export QWEN21_VAL_DATA=/data/qwen21-ocr/val.parquet
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr
+bash "$recipe/run_qwen_image_21_ocr_lora_v1.sh"
+```
+
+For editing, place `train.jsonl`, `test.jsonl`, and the images under one directory. Use the relative image paths in
+`media[].uri`. The [UniRL editing split](https://github.com/Tencent-Hunyuan/UniRL/tree/d38b677ad642d3c7c86b1625850d86a6c406f6f1/datasets/image_edit)
+contains 19,000 training and 1,000 test records, each with one reference image. Conversion preserves record order, IDs,
+and the original image bytes for both the actor and judge. The judge scores each output using
+`sqrt(edit_success * preservation)`.
+
+```bash
+python "$recipe/prepare_edit_data.py" --input-dir /data/unirl --output-dir /data/qwen21-edit
+export QWEN21_TRAIN_DATA=/data/qwen21-edit/train.parquet
+export QWEN21_VAL_DATA=/data/qwen21-edit/test.parquet
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-edit
+bash "$recipe/run_qwen_image_21_edit_lora_v1.sh"
+```
+
+Both launchers default to four GPUs, FSDP2 with BF16 and CPU offload, 512 × 512 images, 40 sampling steps, and
+20 updates. LoRA uses rank 64 and alpha 128 on the query, key, value, and output projections. Set
+`QWEN21_RESOLUTION` or `QWEN21_UPDATES` to override the defaults. Append Hydra overrides to the launcher command.
+
+## Smoke test
+
+Run `bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh` for two trainer steps with random weights and synthetic
+data. Set `NUM_REFERENCE_IMAGES=0` for text-to-image or `1` through `4` for editing.

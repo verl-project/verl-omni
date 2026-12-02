@@ -96,4 +96,12 @@ run_test 14 "MiniMax-H3 FlowGRPO Ref2VA FSDP-SP v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
     TOTAL_TRAINING_STEPS=1 python3 tests/special_e2e/run_flowgrpo_minimax_h3_tiny.py --task ref2va
 
+run_test 15 "Qwen-Image 2.1 DiffusionNFT LoRA T2I e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" NUM_REFERENCE_IMAGES=0 \
+    bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh "${diffusion_trainer_args[@]}"
+
+run_test 16 "Qwen-Image 2.1 DiffusionNFT LoRA editing e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" NUM_REFERENCE_IMAGES=1 \
+    bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh "${diffusion_trainer_args[@]}"
+
 gpu_smoke_summary
