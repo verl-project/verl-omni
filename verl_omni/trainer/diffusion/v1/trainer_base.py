@@ -108,6 +108,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     sort_diffusion_tq_meta_keys,
 )
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
@@ -1073,6 +1074,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             drop_last=True,
             collate_fn=get_collate_fn(self.config.data),
             sampler=create_rl_sampler(self.config.data, self.train_dataset),
+            generator=determinism_generator(self.config),
         )
         self.train_dataloader_it = None
         # Per-run monotonic generation-batch number; pairs with the batch-local
@@ -1089,6 +1091,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=get_collate_fn(self.config.data),
+            generator=determinism_generator(self.config),
         )
 
         self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size

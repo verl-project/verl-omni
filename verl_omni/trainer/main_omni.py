@@ -50,6 +50,7 @@ from verl_omni.utils.config import (
 from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
+from verl_omni.utils.determinism import prepare_determinism
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -351,6 +352,8 @@ def uses_v1_trainer(config) -> bool:
 def run_omni(config, task_runner_class=None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
+    OmegaConf.resolve(config)
+    prepare_determinism(config)
     warn_deprecated_reward_config(config)
     enable_rl_insight(config)
 
