@@ -42,38 +42,30 @@ def _resolve_dtype(dtype: str | torch.dtype) -> torch.dtype:
     return resolved
 
 
-class PreferenceMixNativeModel:
-    """One managed native deployment containing all three preference models."""
-
-    def __init__(
+class _PreferenceMixEncoders:
+    def _load_encoders(
         self,
         hpsv2_pretrained_path: str,
         hpsv2_checkpoint_path: str,
-        device=None,
-        dtype: str | torch.dtype = "bfloat16",
-        pickscore_model_path: str = PICKSCORE_MODEL_PATH,
-        pickscore_processor_path: str = PICKSCORE_PROCESSOR_PATH,
-        clipscore_model_path: str = CLIPSCORE_MODEL_PATH,
-        max_batch_size: int = 16,
-    ):
-        # Owned so close() can wait for a batch whose awaiting consumer was cancelled.
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preference-mix")
-        self._batcher = RequestBatcher(self._infer_requests, max_batch_size=max_batch_size, executor=self._executor)
-        self.device = torch.device(device or "cpu")
+        device: torch.device,
+        dtype: str | torch.dtype,
+        pickscore_model_path: str,
+        pickscore_processor_path: str,
+        clipscore_model_path: str,
+    ) -> None:
         model_dtype = _resolve_dtype(dtype)
-        self.hpsv2 = _HPSv2Scorer(hpsv2_pretrained_path, hpsv2_checkpoint_path, self.device)
+        self.hpsv2 = _HPSv2Scorer(hpsv2_pretrained_path, hpsv2_checkpoint_path, device)
         self.pickscore = _PickScoreInferencer(
-            device=self.device,
+            device=device,
             dtype=model_dtype,
             model_path=pickscore_model_path,
             processor_path=pickscore_processor_path,
         )
         self.clipscore = CLIPScoreInferencer(
-            device=self.device,
+            device=device,
             dtype=model_dtype,
             model_path=clipscore_model_path,
         )
-        self._closed = False
 
     def _infer_requests(self, requests) -> list[dict[str, torch.Tensor]]:
         prompts = [prompt for prompt, _ in requests]
@@ -95,6 +87,41 @@ class PreferenceMixNativeModel:
             for index in range(len(requests))
         ]
 
+    def _release_encoders(self) -> None:
+        for name in ("hpsv2", "pickscore", "clipscore"):
+            if hasattr(self, name):
+                delattr(self, name)
+
+
+class PreferenceMixNativeModel(_PreferenceMixEncoders):
+    """Legacy managed native deployment for existing configs."""
+
+    def __init__(
+        self,
+        hpsv2_pretrained_path: str,
+        hpsv2_checkpoint_path: str,
+        device=None,
+        dtype: str | torch.dtype = "bfloat16",
+        pickscore_model_path: str = PICKSCORE_MODEL_PATH,
+        pickscore_processor_path: str = PICKSCORE_PROCESSOR_PATH,
+        clipscore_model_path: str = CLIPSCORE_MODEL_PATH,
+        max_batch_size: int = 16,
+    ):
+        # Owned so close() can wait for a batch whose awaiting consumer was cancelled.
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preference-mix")
+        self._batcher = RequestBatcher(self._infer_requests, max_batch_size=max_batch_size, executor=self._executor)
+        self.device = torch.device(device or "cpu")
+        self._load_encoders(
+            hpsv2_pretrained_path,
+            hpsv2_checkpoint_path,
+            self.device,
+            dtype,
+            pickscore_model_path,
+            pickscore_processor_path,
+            clipscore_model_path,
+        )
+        self._closed = False
+
     async def infer(self, prompts, images):
         prompts = list(prompts)
         images = list(images)
@@ -108,9 +135,7 @@ class PreferenceMixNativeModel:
         self._closed = True
         await self._batcher.stop()
         await asyncio.to_thread(self._executor.shutdown, wait=True)
-        for name in ("hpsv2", "pickscore", "clipscore"):
-            if hasattr(self, name):
-                delattr(self, name)
+        self._release_encoders()
         gc.collect()
         accelerator = getattr(torch, self.device.type, None)
         empty_cache = getattr(accelerator, "empty_cache", None)
@@ -134,8 +159,19 @@ async def compute_score_preference_mix(
     del data_source
     image = decoded_reward_image(solution_image, extra_info, scorer="Preference-mix reward")
     outputs = await reward_model.infer(prompts=[ground_truth or ""], images=[image])
-    output = outputs[0]
+    return _score_preference_mix(
+        outputs[0], hpsv2_weight, pickscore_weight, clipscore_weight, pickscore_divisor, clipscore_scale
+    )
 
+
+def _score_preference_mix(
+    output: dict[str, torch.Tensor],
+    hpsv2_weight: float,
+    pickscore_weight: float,
+    clipscore_weight: float,
+    pickscore_divisor: float,
+    clipscore_scale: float,
+) -> dict[str, float]:
     hpsv2 = torch.nn.functional.cosine_similarity(
         output["hpsv2_text_embedding"].unsqueeze(0).float(),
         output["hpsv2_image_embedding"].unsqueeze(0).float(),

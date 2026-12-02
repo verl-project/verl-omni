@@ -145,6 +145,10 @@ CUSTOM_REWARD_MODEL_PATH=/path/to/HPS_v2.1_compressed.pt \
 bash examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh
 ```
 
+Each reward replica loads all three encoders on its assigned GPU. The native reward
+executor groups requests up to `REWARD_BATCH_SIZE` (16 by default) and reports the
+combined score and individual metrics under `reward/preference_mix`.
+
 The recipe samples from a dataset capped at 5,760 Pick-a-Pic v1 prompts; the default 60-step
 run consumes 1,440 prompt groups (24 per step). Validation uses 256 fixed prompts with a fixed
 seed.
