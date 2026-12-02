@@ -23,7 +23,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from itertools import chain
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from codetiming import Timer
@@ -103,6 +103,28 @@ async def _timed_await(name: str, timings: dict, coro):
         return await coro
     finally:
         timings[name] = time.perf_counter() - start
+
+
+def _resolve_update_weights_mode(mode: str, rollout_config: Any) -> str:
+    """Resolve ``"auto"`` weight-update mode lazily from the configured checkpoint backend."""
+    return mode if mode != "auto" else rollout_config.checkpoint_engine.backend
+
+
+def _restore_expandable_segments_on_exit(fn):
+    """Disable expandable segments during naive weight sync and always restore on exit."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, global_steps: int = None, mode: str = "auto"):
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
+        if effective_mode != "naive":
+            return await fn(self, global_steps=global_steps, mode=mode)
+        set_expandable_segments(False)
+        try:
+            return await fn(self, global_steps=global_steps, mode=mode)
+        finally:
+            set_expandable_segments(True)
+
+    return wrapper
 
 
 def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
@@ -1157,6 +1179,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @_restore_expandable_segments_on_exit
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
         """Update weights from trainer to rollout.
 
@@ -1183,7 +1206,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """
 
         # Resolve mode: "auto" falls back to config, explicit values take precedence
-        effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
 
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if effective_mode != "naive":
@@ -1232,7 +1255,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         timings: dict[str, float] = {}
         update_weights_start = time.perf_counter()
 
-        set_expandable_segments(False)
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
         # Read adapter metadata without triggering a collective parameter gather,
@@ -1412,7 +1434,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
-        set_expandable_segments(True)
 
         timings["update_weights_total"] = time.perf_counter() - update_weights_start
         logger.debug(
