@@ -117,9 +117,10 @@ def test_ineligible_router_uses_existing_old_log_prob_rpc(build_trainer, monkeyp
     assert "reuse_proximal_anchor" not in batch.extra_info
 
 
-def test_other_omni_architecture_uses_existing_old_log_prob_rpc(build_trainer, monkeypatch):
+@pytest.mark.parametrize("architecture", ["MiniCPMO", "UnregisteredArchitecture"])
+def test_other_omni_architecture_uses_existing_old_log_prob_rpc(build_trainer, monkeypatch, architecture):
     trainer = build_trainer("+trainer.reuse_proximal_anchor=true")
-    trainer._model_architecture = "OtherOmniForConditionalGeneration"
+    trainer._model_architecture = architecture
     batch = KVBatchMeta(partition_id="train", keys=["0", "1"], tags=[{}, {}])
     original = Mock(return_value=batch)
     monkeypatch.setattr(PPOTrainerSeparateAsync, "_compute_old_log_prob", original)

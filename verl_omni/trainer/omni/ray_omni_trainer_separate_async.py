@@ -35,6 +35,7 @@ from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.rollout.utils import update_prometheus_config
 from verl.workers.utils.padding import response_from_nested, response_to_nested
 
+from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
@@ -68,7 +69,6 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             actor.strategy != "megatron"
             or model.get("model_type") != "omni_model"
             or model.get("model_stage") != "thinker"
-            or self._model_architecture != "Qwen3OmniMoeForConditionalGeneration"
             or actor.get("trainer_type", "policy_gradient") != "policy_gradient"
             or actor.policy_loss.loss_mode not in {"vanilla", "gspo"}
             or algorithm.adv_estimator != "grpo"
@@ -92,6 +92,10 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             or not len(batch)
             or len(batch) != actor.ppo_mini_batch_size * rollout.n
         ):
+            return False
+
+        adapter = OmniModelBase.peek_class(self._model_architecture, model.model_stage)
+        if adapter is None or not adapter.supports_proximal_anchor_reuse:
             return False
 
         engine = actor.megatron
