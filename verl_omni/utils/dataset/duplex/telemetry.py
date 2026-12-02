@@ -226,11 +226,6 @@ def layout_audio_intervals(layouts: Sequence[Mapping[str, Any]]) -> list[tuple[f
     return [(float(layout["time_s"]), float(layout["time_s"]) + UNIT_DURATION_S) for layout in layouts]
 
 
-def _overlap_s(unit_time_s: float, window: tuple[float, float]) -> float:
-    """Seconds of the unit's audio interval ``[t, t + UNIT_DURATION_S)`` inside ``window``."""
-    return interval_overlap_s((unit_time_s, unit_time_s + UNIT_DURATION_S), window)
-
-
 def _speaking_intervals(
     *,
     speaking_times: Sequence[float] | None,

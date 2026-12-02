@@ -90,7 +90,7 @@ def build_duplex_gate_engine(
     stage_init_timeout: int,
 ) -> Any:
     """Construct the standalone gate ``DuplexOmni`` from :func:`duplex_engine_kwargs`."""
-    from verl_omni.pipelines.minicpm.duplex_rollout_adapter import require_duplex_vllm_omni
+    from verl_omni.utils.dataset.duplex.engine_pin import require_duplex_vllm_omni
 
     return require_duplex_vllm_omni()(
         **duplex_engine_kwargs(

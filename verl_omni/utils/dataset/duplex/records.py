@@ -65,7 +65,7 @@ __all__ = [
 #: Wire-record schema of the engine → trainer container this mirror reads.
 ACTION_CAPTURE_RECORD_VERSION = 1
 
-# ---- Action kinds ----
+# Action kinds.
 #: Drawn from the policy distribution (including post-interruption tokens).
 ACTION_SAMPLED = "sampled"
 #: Engine/env-resolved rather than sampled; ``reason`` names the forcing class.
@@ -74,7 +74,7 @@ ACTION_FORCED = "forced"
 ACTION_REEMIT = "reemit"
 ACTION_KINDS = frozenset({ACTION_SAMPLED, ACTION_FORCED, ACTION_REEMIT})
 
-# ---- Record-set statuses ----
+# Record-set statuses.
 STATUS_COMPLETED = "completed"
 STATUS_TRUNCATED_CLOSE = "truncated_close"
 STATUS_TRUNCATED_INTERRUPTION = "truncated_interruption"
@@ -86,7 +86,7 @@ RECORD_STATUSES = frozenset(
 #: set carries only the post-drain units.
 STATUS_IN_PROGRESS = "in_progress"
 
-# ---- Input origins ----
+# Input origins.
 #: Fed by the consumer of the session (the trainer's rollout driver).
 ORIGIN_CLIENT = "client"
 #: Injected by the runtime's silence-continuation clock.

@@ -149,7 +149,7 @@ class DuplexStrategy(ARStrategy):
     @staticmethod
     def engine_client_cls() -> type:
         """``DuplexOmni``, imported lazily so the pin stays importable."""
-        from verl_omni.pipelines.minicpm.duplex_rollout_adapter import require_duplex_vllm_omni
+        from verl_omni.utils.dataset.duplex.engine_pin import require_duplex_vllm_omni
 
         return require_duplex_vllm_omni()
 

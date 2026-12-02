@@ -382,7 +382,7 @@ def reanchor_interruption(
                 f"duplex episode {trajectory.session_id}: speech chunk index {index} outside the "
                 f"{len(client_spans)} fed chunks; the driver and the records disagree"
             )
-    # End of the closing chunk's audio, not its start: the start is up to one unit early.
+    # Anchor at the closing chunk's audio end, not its start: the start runs up to one unit early.
     anchored = replace(
         trajectory.event,
         interrupt_speech_onset_s=client_spans[start_index - 1][0],
