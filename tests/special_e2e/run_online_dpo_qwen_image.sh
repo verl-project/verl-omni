@@ -29,11 +29,14 @@ max_prompt_length=256
 
 # Smoke: pin local FLASH_ATTN (product default remains FLASH_ATTN_3_HUB).
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
-ATTN_BACKEND=_flash_3_varlen_hub
-ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
-    ATTN_BACKEND=native
-    ROLLOUT_ATTN_BACKEND=TORCH_SDPA
+if [[ -z "${ATTN_BACKEND:-}" || -z "${ROLLOUT_ATTN_BACKEND:-}" ]]; then
+    if python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+        ATTN_BACKEND=${ATTN_BACKEND:-_flash_3_varlen_hub}
+        ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-FLASH_ATTN}
+    else
+        ATTN_BACKEND=${ATTN_BACKEND:-native}
+        ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-TORCH_SDPA}
+    fi
 fi
 
 # Online DPO needs at least two candidates per prompt for win/reject pairing.
@@ -56,8 +59,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.val_files="${VAL_FILES}" \
     data.train_batch_size=${train_batch_size} \
     data.max_prompt_length=${max_prompt_length} \
-    actor_rollout_ref.model.path=${MODEL_PATH} \
-    actor_rollout_ref.model.tokenizer_path=${TOKENIZER_PATH} \
+    actor_rollout_ref.model.path="${MODEL_PATH}" \
+    actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.model.algorithm=dpo \
@@ -91,15 +94,23 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     reward.num_workers=1 \
-    reward.reward_model.enable=True \
-    reward.reward_model.model_path=${REWARD_MODEL_PATH} \
-    reward.reward_model.rollout.name=${REWARD_ENGINE} \
-    reward.reward_model.rollout.tensor_model_parallel_size=${REWARD_TP} \
-    reward.reward_model.rollout.gpu_memory_utilization=0.4 \
-    reward.reward_model.rollout.prompt_length=${max_prompt_length} \
-    reward.reward_model.rollout.response_length=32 \
-    reward.custom_reward_function.path=verl_omni/utils/reward_score/genrm_ocr.py \
-    reward.custom_reward_function.name=compute_score_ocr \
+    reward.reward_model.enable=False \
+    reward.reward_manager.name=MultiVisualRewardManager \
+    +reward.models.ocr.backend=engine \
+    +reward.models.ocr.offload=True \
+    +reward.models.ocr.model_path="${REWARD_MODEL_PATH}" \
+    +reward.models.ocr.n_gpus_per_node=${NUM_GPUS} \
+    +reward.models.ocr.nnodes=1 \
+    +reward.models.ocr.rollout.name=${REWARD_ENGINE} \
+    +reward.models.ocr.rollout.tensor_model_parallel_size=${REWARD_TP} \
+    +reward.models.ocr.rollout.gpu_memory_utilization=0.4 \
+    +reward.models.ocr.rollout.prompt_length=${max_prompt_length} \
+    +reward.models.ocr.rollout.response_length=32 \
+    +reward.reward_functions.ocr.path=pkg://verl_omni.utils.reward_score.genrm_ocr \
+    +reward.reward_functions.ocr.name=compute_score_ocr \
+    +reward.reward_functions.ocr.weight=1.0 \
+    +reward.reward_functions.ocr.required=True \
+    +reward.reward_functions.ocr.use_rollout_sampling_params=True \
     trainer.logger=console \
     trainer.project_name=verl-test \
     trainer.experiment_name=qwen-image-online-dpo-ocr-v1-sync-e2e \

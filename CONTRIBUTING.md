@@ -17,7 +17,7 @@ Looking for ways to dive in? Check out these issues:
 - [Good first issues](https://github.com/verl-project/verl-omni/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22)
 - [Call for contribution](https://github.com/verl-project/verl-omni/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22call%20for%20contribution%22)
 
-Furthermore, you can learn the development plan and roadmap via the [RFC: Multi-modal Generation RL 2026Q2 Roadmap](https://github.com/verl-project/verl/issues/5755) and the [RFC: Q3 Road Map](https://github.com/verl-project/verl-omni/issues/97).
+Furthermore, you can learn the development plan and roadmap via the [RFC: Multi-modal Generation RL 2026Q2 Roadmap](https://github.com/verl-project/verl/issues/5755) and the [Q4 Road Map](https://github.com/verl-project/verl-omni/issues/700).
 
 ## Developing
 
@@ -39,6 +39,14 @@ pre-commit run --all-files
 pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
+Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
+sanity hooks, and incremental `check-pr-lint`) and `Protect CI checks`, while
+the persistent `auto-lint` label re-runs them automatically on every push;
+labeled GPU or NPU workflows also run `Lint` before allocating accelerator
+runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
+see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
+baseline semantics, and checker regression command.
+
 ## Testing
 
 Our test suites run on GitHub Actions. Check these [workflows](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) for details.
@@ -47,14 +55,24 @@ Our test suites run on GitHub Actions. Check these [workflows](https://github.co
 
 If possible, please add CI test(s) for your new feature:
 
-1. Find the most relevant workflow yml file under `.github/workflows/`.
-2. Add related path patterns to the `paths` section if not already included.
+1. CPU unit tests: add `tests/<module>/test_*_on_cpu.py` (auto-collected by
+   the CPU CI job) or a check under `tests/special_sanity/` — no workflow edit
+   needed.
+2. GPU/NPU smoke: register the script in `tests/gpu_smoke/run_gpu_smoke_*.sh`
+   (GPU) or `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
+   GPU group patterns in
+   `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
+   (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
+   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
+   `.github/workflows/` — CI infrastructure changes need maintainer approval.
 3. Minimize the workload of the test script(s) (see existing scripts for examples).
 
 ## Building the Docs
 
+The doc CI job is [`.github/workflows/doc.yml`](.github/workflows/doc.yml). Locally, with [`uv`](docs/start/install.md) already installed:
+
 ```bash
-pip install -e .
+uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e .
 pip install -r docs/requirements-docs.txt
 
 cd docs
@@ -88,14 +106,18 @@ pairs or online DiffusionNFT-style forward-process training), follow:
 
 Additional guides:
 
+- [How to Integrate a Reward Scorer](docs/contributing/integrating_a_reward_scorer.md)
 - [How to Integrate an Image-to-Image Diffusion Model](docs/contributing/integrating_an_i2i_diffusion_model.md)
 - [How to Integrate a Non-Diffusers Model for FlowGRPO Training](docs/contributing/integrating_a_non_diffusers_model.md)
 - [How to Add a New Omni Model](docs/contributing/integrating_an_omni_model.md)
 - [How to Add Continuous Batching (Step-Execution) Support for a Diffusion Model](docs/contributing/integrating_a_stepwise_continuous_batching_model.md)
 - [Testing Guide](docs/contributing/testing_guide.md)
 - [GPU Smoke Tests](docs/contributing/gpu_smoke_tests.md)
+- [NPU Smoke Tests](docs/contributing/npu_smoke_tests.md)
 - [CI/CD Layers](docs/contributing/ci_cd.md)
+- [PR Lint Checks](docs/contributing/pr_lint_checks.md)
 - [Common Pitfalls](docs/contributing/common_pitfalls.md)
+- [Integrating the Diffusion Prompt-Embedding Cache](docs/contributing/integrating_prompt_embedding_cache.md)
 
 ## Governance
 

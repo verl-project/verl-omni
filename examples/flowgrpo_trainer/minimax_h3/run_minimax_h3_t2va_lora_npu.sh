@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # MiniMax H3 T2VA LoRA FlowGRPO with CLAP and ImageBind rewards (Ascend NPU).
+# Defaults below are 16 NPUs with ROLLOUT_TP=4. On Atlas A5, NUM_GPUS=8 and
+# ROLLOUT_TP=2 is enough; TEXT_ENCODER_TP follows ROLLOUT_TP.
 set -x
 
 export WANDB_MODE=${WANDB_MODE:-online}
@@ -132,12 +134,16 @@ python3 -m verl_omni.trainer.main_diffusion \
     '+reward.reward_functions.clap.required=true' \
     "+reward.reward_functions.clap.device=$REWARD_DEVICE:0" \
     "+reward.reward_functions.clap.model_name_or_path=$CLAP_MODEL_PATH" \
-    "+reward.reward_functions.imagebind.path=$repo_root/verl_omni/utils/reward_score/imagebind.py" \
-    '+reward.reward_functions.imagebind.name=compute_score' \
+    '+reward.models.imagebind.backend=native' \
+    "+reward.models.imagebind.model_path=$IMAGEBIND_MODEL_PATH" \
+    '+reward.models.imagebind.offload=false' \
+    '+reward.models.imagebind.placement.devices=[1]' \
+    '+reward.models.imagebind.executor.model=verl_omni.utils.reward_score.imagebind:ImageBindModel' \
+    '+reward.reward_functions.imagebind.path=pkg://verl_omni.utils.reward_score.imagebind' \
+    '+reward.reward_functions.imagebind.name=compute_score_native' \
     '+reward.reward_functions.imagebind.weight=1.0' \
     '+reward.reward_functions.imagebind.required=true' \
-    "+reward.reward_functions.imagebind.device=$REWARD_DEVICE:1" \
-    "+reward.reward_functions.imagebind.model_name_or_path=$IMAGEBIND_MODEL_PATH" \
+    '+reward.reward_functions.imagebind.model=imagebind' \
     '+reward.reward_functions.imagebind.mode=audio_video' \
     reward.aggregation=weighted_sum \
     trainer.logger='["console","wandb"]' \

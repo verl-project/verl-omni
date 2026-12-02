@@ -138,6 +138,28 @@ The trainer reads `parameter_sync_step` from `v1.separate_async` (the key the
 parent validates and syncs on), not from a mode-specific stub. The MMK12
 example sets `parameter_sync_step=8` so `128 == 8 * 16`.
 
+For full-parameter Qwen3-Omni Thinker on Megatron with one optimizer update, add
+`+trainer.reuse_proximal_anchor=true` to opt in. The update forward supplies
+both the differentiable policy log-probs and the detached PPO anchor. The
+trainer switches back to the usual old-policy forward when the batch or
+recipe is ineligible.
+
+The fast path requires `parameter_sync_step=1`, one full PPO mini-batch, one
+epoch, no shuffle, and GRPO with vanilla PPO or GSPO. Use matching fixed
+train and log-prob micro-batches, frozen modality towers, zero transformer
+dropout, no routing replay, and PP=CP=1. The actor must use BF16 training and
+Transformer Engine fused routing (`moe_router_fusion=true`),
+`moe_token_dispatcher_type=alltoall`, and `moe_router_load_balancing_type=none`.
+The trainer falls back for other routing configurations and quantized training.
+Reference/critic training,
+distillation, rollout bypass, importance sampling and rejection sampling use
+the standard path. Rollout-vs-actor diagnostics still use the rollout
+log-probs. `actor/proximal_anchor_reused` records whether reuse was selected.
+The old-vs-update mismatch count on that path compares the same forward.
+The ratio on this path is one. The unfused Megatron top-k path can order experts
+differently in the no-grad and training forwards, affecting log-probs and clipping.
+Requiring the fused router keeps both forwards on the same routing implementation.
+
 MiniCPM-o 4.5 runs the same trainer with the AVQA recipe (2 trainer + 2
 rollout GPUs as **two TP=1 replicas**; fall back to one TP=2 replica by
 overriding `rollout.tensor_model_parallel_size` if the multi-replica shape
@@ -237,49 +259,6 @@ bash tests/special_e2e/run_gspo_qwen3_omni_thinker_lora_v1_separate_async_smoke.
 For a parity check against the synchronous baseline, run the same recipe with
 `trainer.v1.trainer_mode=omni_sync` and compare reward curves; at
 `parameter_sync_step=1` they should overlap within noise.
-
-## Optional proximal actor reuse
-
-For qualified one-update Megatron steps, an opt-in training-step extension can
-reuse the actor forward pass as the detached proximal policy anchor. Set
-`trainer.v1.step_extension=proximal_actor_reuse` with
-`trainer.v1.trainer_mode=omni_separate_async`. The default is `null`, which
-keeps the native path. The earlier
-`+trainer.v1.reuse_proximal_actor_forward=true` spelling is also accepted.
-
-The extension keeps the existing PPO/GSPO objective and its importance ratios.
-It falls back to the native old-policy forward for unsupported configurations,
-including expert parallelism greater than one and multiple updates per batch.
-The AVQA Megatron example defaults to expert parallelism four, so enabling the
-extension on that unchanged recipe does not activate this optimization.
-Unsupported trainer modes fail at launch rather than silently ignoring the
-setting. A single-update smoke does not establish multi-step convergence parity.
-
-For an explicit EP1 variant, use
-`examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_proximal_reuse.sh`.
-It reuses the image+audio AVQA launcher, keeps its clipping and response budgets,
-and selects the extension with one PPO epoch and no actor minibatch shuffle.
-The base recipe supplies equal training/minibatch sizes and
-`parameter_sync_step=1`. Required paths and GPU layout are the same as the base
-recipe; caller Hydra overrides remain last.
-The variant defaults `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0` for the driver and
-Ray workers, as required by the Transformer Engine attention qualification.
-An explicit environment override is preserved; setting it to `1` disables
-reuse qualification for that attention backend.
-
-```bash
-MODEL_PATH=/path/to/Qwen3-Omni \
-TRAIN_FILE=/path/to/train.parquet \
-VAL_FILE=/path/to/validation.parquet \
-AVQA_CONFIG_ONLY=1 \
-bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_proximal_reuse.sh
-```
-
-Remove `AVQA_CONFIG_ONLY=1` to train. Configuration composition checks the launch
-arguments but does not qualify actor numerics. Check the runtime
-`training/proximal_anchor_reuse` metric: selecting the extension alone does not
-guarantee reuse. EP>1, multiple updates and other unsupported settings still
-use the native path; this example does not extend their numerical support.
 
 ## Limitations
 

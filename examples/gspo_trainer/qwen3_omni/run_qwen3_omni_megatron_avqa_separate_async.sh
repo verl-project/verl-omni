@@ -36,7 +36,7 @@ mkdir -p "$OUTPUT_BASE"
 RUN_DIR=$(mktemp -d "$OUTPUT_BASE/run.XXXXXX")
 echo "AVQA artifacts: $RUN_DIR"
 
-export VERL_USE_EXTERNAL_MODULES=verl_omni
+export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
 export TENSORBOARD_DIR="$RUN_DIR/tensorboard"
 export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
@@ -68,7 +68,6 @@ args=(
   actor_rollout_ref.actor.megatron.expert_tensor_parallel_size=1
   actor_rollout_ref.actor.megatron.param_offload=true
   actor_rollout_ref.actor.megatron.optimizer_offload=true
-  actor_rollout_ref.actor.megatron.grad_offload=true
   # Match the checkpoint: train/eval log-probs must not differ due to dropout.
   +actor_rollout_ref.actor.megatron.override_transformer_config.attention_dropout=0.0
   +actor_rollout_ref.actor.megatron.override_transformer_config.hidden_dropout=0.0
@@ -96,7 +95,7 @@ args=(
   +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.limit_mm_per_prompt.video=0
   algorithm.adv_estimator=grpo
   algorithm.rollout_correction.bypass_mode=false
-  +ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES=verl_omni
+  '+ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES=${oc.env:VERL_USE_EXTERNAL_MODULES,verl_omni}'
   '+ray_kwargs.ray_init.runtime_env.env_vars.TENSORBOARD_DIR=${oc.env:TENSORBOARD_DIR}'
   '+ray_kwargs.ray_init.runtime_env.env_vars.CUDA_DEVICE_MAX_CONNECTIONS=${oc.env:CUDA_DEVICE_MAX_CONNECTIONS,1}'
   '+ray_kwargs.ray_init.runtime_env.env_vars.RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO="0"'
@@ -129,7 +128,7 @@ args=(
   "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
   ++data.mm_processor_kwargs.sampling_rate=16000
   ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.limit_mm_per_prompt.audio=1
-  "reward.custom_reward_function.path=$REPO_ROOT/verl_omni/utils/reward_score/choice_reward.py"
+  reward.custom_reward_function.path=verl_omni/utils/reward_score/choice_reward.py
   "$@"
 )
 printf '%q ' "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" > "${RUN_DIR}/command.txt"

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # MiniMax-H3 T2VA DiffusionNFT LoRA on 16 Ascend NPUs with two FSDP8 groups.
+# Defaults below are 16 NPUs with ROLLOUT_TP=4. On Atlas A5, NUM_GPUS=8 and
+# ROLLOUT_TP=2 is enough; TEXT_ENCODER_TP follows ROLLOUT_TP.
 set -e
 
 ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit}
@@ -37,8 +39,7 @@ bash "$SCRIPT_DIR/run_minimax_h3_t2va_lora.sh" \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
     '~reward.reward_functions.clap' \
-    ++reward.reward_functions.imagebind.device=npu:1 \
-    ++reward.reward_functions.imagebind.model_name_or_path="$IMAGEBIND_MODEL_PATH" \
+    reward.models.imagebind.model_path="$IMAGEBIND_MODEL_PATH" \
     ++reward.reward_functions.imagebind.required=true \
     ++reward.reward_functions.imagebind.mode=all \
     '++reward.reward_functions.imagebind.weights={audio_video:0.2,text_audio:0.0,text_video:0.8}' \

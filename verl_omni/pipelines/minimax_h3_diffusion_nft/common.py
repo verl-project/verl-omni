@@ -15,6 +15,7 @@
 
 import inspect
 import json
+import math
 import os
 import threading
 import types
@@ -160,7 +161,7 @@ def _h3_masked_forward(
     return_dict: bool = True,
     attention_mask: torch.Tensor | None = None,
 ):
-    """Diffusers 0.40 ``MiniMaxH3Transformer3DModel.forward`` plus a block attention mask."""
+    """Diffusers 0.40/0.41 ``MiniMaxH3Transformer3DModel.forward`` plus a block attention mask."""
     from diffusers.models.modeling_utils import get_parameter_dtype
     from diffusers.models.transformers.transformer_minimax_h3 import (
         MINIMAX_H3_MODALITY_NUM,
@@ -218,7 +219,7 @@ def _install_h3_attention_mask_forward(module: torch.nn.Module) -> None:
     block_params = tuple(inspect.signature(MiniMaxH3TransformerBlock.forward).parameters)
     if forward_params != _H3_FORWARD_PARAMETERS or block_params != _H3_BLOCK_FORWARD_PARAMETERS:
         raise RuntimeError(
-            "MiniMax H3 SP padding was validated against the Diffusers 0.40 transformer forward; "
+            "MiniMax H3 SP padding was validated against the Diffusers 0.40 and 0.41 transformer forward; "
             f"found forward={forward_params} and block={block_params}. Revalidate the masked forward."
         )
     module.forward = types.MethodType(apply_lora_scale("attention_kwargs")(_h3_masked_forward), module)
@@ -259,7 +260,9 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
     import vllm_omni.model_executor.models.minimax_h3.encoder_processing as _h3_encoder_processing
     from vllm_omni.model_executor.models.minimax_h3 import preprocessing as _h3_preprocessing
 
-    def _scaled_shape(image: Any) -> tuple[int, int]:
+    def _scaled_shape(image: Any, *, max_area: int | None = None) -> tuple[int, int]:
+        # Mirrors vLLM-Omni's resolve_minimax_h3_reference_image_shape signature: the Ref2VA
+        # encoder passes max_area on every call (None unless the request is timeline-guided).
         width, height = image.size
         ratio = width / height
         if not 0.4 <= ratio <= 2.5:
@@ -271,6 +274,9 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
                 f"reference image dimensions must be in [256, 5760] pixels, got {width}x{height}"
             )
         scale = short_edge / min(width, height)
+        if max_area is not None:
+            # Keep vLLM-Omni's cap: a guided reference must not exceed the output canvas area.
+            scale = min(scale, math.sqrt(max_area / (width * height)))
         return (
             _h3_preprocessing._align_multiple(width * scale, _h3_preprocessing.MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE),
             _h3_preprocessing._align_multiple(height * scale, _h3_preprocessing.MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE),

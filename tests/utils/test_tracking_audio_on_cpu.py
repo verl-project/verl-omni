@@ -62,13 +62,14 @@ def test_export_video_encodes_rgb_and_audio_in_one_ffmpeg_invocation(monkeypatch
     commands = []
     output = torch.arange(5 * 3 * 8 * 10, dtype=torch.uint8).reshape(5, 3, 8, 10)
 
-    def fake_ffmpeg(command, *, input, check):
-        assert check is True
+    def fake_ffmpeg(command, **kwargs):
+        assert kwargs["check"] is True
+        assert "input" not in kwargs
         commands.append(command)
         expected_rgb = output.permute(0, 2, 3, 1).contiguous().numpy().tobytes()
-        assert isinstance(input, memoryview)
-        assert input.tobytes() == expected_rgb
-        second_input = command.index("-i", command.index("-i") + 1)
+        first_input = command.index("-i")
+        assert Path(command[first_input + 1]).read_bytes() == expected_rgb
+        second_input = command.index("-i", first_input + 1)
         with wave.open(command[second_input + 1], "rb") as wav_file:
             assert wav_file.getframerate() == 48_000
             assert wav_file.getnchannels() == 1
@@ -128,7 +129,7 @@ def test_video_tensor_to_rgb24_requires_canonical_or_declared_layout(monkeypatch
     frames, width, height = tracking._video_tensor_to_rgb24(canonical_artifact)
 
     assert (width, height) == (5, 4)
-    assert frames.tobytes() == canonical.permute(0, 2, 3, 1).contiguous().numpy().tobytes()
+    assert b"".join(frame.tobytes() for frame in frames) == canonical.permute(0, 2, 3, 1).contiguous().numpy().tobytes()
 
 
 def test_export_video_pads_odd_dimensions_and_preserves_video_when_audio_is_short(monkeypatch, tmp_path):

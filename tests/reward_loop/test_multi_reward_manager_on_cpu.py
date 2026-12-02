@@ -49,6 +49,10 @@ def reward_dict_result(data_source, ground_truth):
     return {"score": 1.0, "detail": "perfect"}
 
 
+def reward_configured_score(score, as_dict):
+    return {"score": score, "detail": "invalid"} if as_dict else score
+
+
 def reward_raises(data_source, solution_image, ground_truth, extra_info):
     """Always raises to test error handling."""
     raise ValueError("intentional failure")
@@ -86,6 +90,10 @@ async def reward_uses_named_engine_router(reward_router_address, model_name):
     return {"score": 0.6, "backend": "engine-function"}
 
 
+async def reward_captures_model_tokenizer(reward_model_tokenizer):
+    return {"score": 0.5, "tokens": reward_model_tokenizer.encode("one two", add_special_tokens=False)}
+
+
 async def reward_captures_ocr_request(
     data_source,
     solution_image,
@@ -111,10 +119,28 @@ async def reward_captures_sampling_params(**kwargs):
     return {"score": 0.5, "has_sampling_params": "sampling_params" in kwargs}
 
 
+def build_ocr_user_prompt() -> str:
+    """Return an OCR user prompt loaded through pkg://."""
+    return "Prompt from the test-module builder."
+
+
 async def reward_uses_legacy_router(reward_router_address, model_name, sampling_params):
     assert reward_router_address == "legacy-router"
     assert model_name == "legacy-model"
     assert sampling_params == {"max_tokens": 321, "seed": 17}
+    return 0.65
+
+
+async def reward_uses_tuned_legacy_router(reward_router_address, model_name, sampling_params):
+    assert reward_router_address == "legacy-router"
+    assert model_name == "legacy-model"
+    assert sampling_params == {
+        "max_tokens": 321,
+        "top_k": 5,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 17,
+    }
     return 0.65
 
 
@@ -134,8 +160,22 @@ class _NativeModelExecutor:
 
 
 class _EngineRouterClient:
+    tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: text.split())
+
     def reward_kwargs(self):
         return {"reward_router_address": "engine-router", "model_name": "ocr-model"}
+
+
+class _EngineRouterClientWithoutTokenizer(_EngineRouterClient):
+    @property
+    def tokenizer(self):
+        raise AssertionError("the tokenizer loads only for a scorer that declares it")
+
+
+class _EngineRouterClientWithBrokenTokenizer(_EngineRouterClient):
+    @property
+    def tokenizer(self):
+        raise OSError("no tokenizer files")
 
 
 # ---------------------------------------------------------------------------
@@ -268,18 +308,16 @@ class TestMultiRewardManagerRunSingle:
     def test_fallback_ocr_preserves_upstream_sampling_and_explicit_overrides(
         self, monkeypatch, deterministic, explicit_sampling
     ):
-        from verl_omni.utils.reward_score import genrm_ocr
+        from verl_omni.utils.reward_score import genrm_ocr, vlm_as_a_judge
 
         requests = []
 
-        async def chat_complete(router_address, chat_complete_request):
+        async def chat_complete(router_address, chat_complete_request, session=None):
             assert router_address == "engine-router"
             requests.append(chat_complete_request)
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="hello"))])
 
-        monkeypatch.setenv("GENRM_OCR_SEED", "777")
-        monkeypatch.delenv("GENRM_OCR_MAX_TOKENS", raising=False)
-        monkeypatch.setattr(genrm_ocr, "_chat_complete", chat_complete)
+        monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", chat_complete)
         entry = {"path": "pkg://verl_omni.utils.reward_score.genrm_ocr", "name": "compute_score_ocr"}
         if explicit_sampling is not None:
             entry["sampling_params"] = explicit_sampling
@@ -330,17 +368,15 @@ class TestMultiRewardManagerRunSingle:
     def test_existing_named_ocr_preserves_scorer_defaults_unless_recipe_opts_in(
         self, monkeypatch, deterministic, inherit
     ):
-        from verl_omni.utils.reward_score import genrm_ocr
+        from verl_omni.utils.reward_score import genrm_ocr, vlm_as_a_judge
 
         requests = []
 
-        async def chat_complete(router_address, chat_complete_request):
+        async def chat_complete(router_address, chat_complete_request, session=None):
             requests.append(chat_complete_request)
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="test"))])
 
-        monkeypatch.setenv("GENRM_OCR_SEED", "777")
-        monkeypatch.delenv("GENRM_OCR_MAX_TOKENS", raising=False)
-        monkeypatch.setattr(genrm_ocr, "_chat_complete", chat_complete)
+        monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", chat_complete)
         entry = {"path": "pkg://verl_omni.utils.reward_score.genrm_ocr", "name": "compute_score_ocr"}
         if inherit:
             entry["use_rollout_sampling_params"] = True
@@ -367,8 +403,7 @@ class TestMultiRewardManagerRunSingle:
         )
         manager.loop.run_until_complete(manager.run_single(data))
         previous, current = requests
-        assert previous["max_tokens"] == 4096
-        assert previous["seed"] == 777
+        assert previous["max_tokens"] == 256
         if not inherit:
             assert current == previous
         else:
@@ -377,6 +412,64 @@ class TestMultiRewardManagerRunSingle:
                 assert current["seed"] == 42
             else:
                 assert "seed" not in current
+
+    def test_genrm_ocr_user_prompt_is_per_reward_term(self, monkeypatch):
+        from verl_omni.utils.reward_score import genrm_ocr, vlm_as_a_judge
+
+        requests = []
+
+        async def chat_complete(router_address, chat_complete_request, session=None):
+            requests.append(chat_complete_request)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="hello"))])
+
+        monkeypatch.setattr(vlm_as_a_judge, "_post_chat_completion", chat_complete)
+        scorer_path = "pkg://verl_omni.utils.reward_score.genrm_ocr"
+        config = _make_config(
+            {
+                "ocr_default": {
+                    "model": "ocr_engine",
+                    "path": scorer_path,
+                    "name": "compute_score_ocr",
+                },
+                "ocr_literal": {
+                    "model": "ocr_engine",
+                    "path": scorer_path,
+                    "name": "compute_score_ocr",
+                    "user_prompt": "Read the text in this image.",
+                },
+                "ocr_pkg": {
+                    "model": "ocr_engine",
+                    "path": scorer_path,
+                    "name": "compute_score_ocr",
+                    "user_prompt": "pkg://tests.reward_loop.test_multi_reward_manager_on_cpu.build_ocr_user_prompt",
+                },
+            }
+        )
+        config.reward.models = OmegaConf.create({"ocr_engine": {"backend": "engine"}})
+        manager = MultiVisualRewardManager(config, MagicMock(), compute_score=None)
+        manager.set_reward_executors({"ocr_engine": _EngineRouterClient()}, None)
+        data = _make_single_data()
+        item = data[0]
+
+        manager.loop.run_until_complete(
+            genrm_ocr.compute_score_ocr(
+                data_source="test",
+                solution_image=item.batch["responses"],
+                ground_truth="hello",
+                extra_info=_reward_extra_info(item),
+                reward_router_address="engine-router",
+                model_name="ocr-model",
+            )
+        )
+        manager.loop.run_until_complete(manager.run_single(data))
+
+        baseline, default, literal, package = requests
+        assert default == baseline
+        assert default["messages"][0] == {"role": "system", "content": "You are a helpful assistant."}
+        assert default["messages"][1]["content"][1] == {"type": "text", "text": genrm_ocr.DEFAULT_GRM_PROMPT}
+        assert literal["messages"][1]["content"][1]["text"] == "Read the text in this image."
+        assert package["messages"][1]["content"][1]["text"] == "Prompt from the test-module builder."
+        assert all(request["messages"][0] == default["messages"][0] for request in requests)
 
     def test_named_engine_preserves_explicit_scorer_sampling_params(self):
         explicit = {"max_tokens": 7, "temperature": 0.2}
@@ -591,6 +684,41 @@ class TestMultiRewardManagerRunSingle:
         assert result["reward_extra_info"]["reward/bad"] == pytest.approx(0.0)
         assert result["reward_extra_info"]["reward/bad/errors"] == 1
 
+    @pytest.mark.parametrize(
+        ("score", "as_dict", "required"),
+        [(float("nan"), True, False), (float("inf"), False, True), (-float("inf"), False, False)],
+        ids=["optional-dict-nan", "required-scalar-inf", "optional-scalar-negative-inf"],
+    )
+    def test_nonfinite_score_uses_term_failure_policy(self, score, as_dict, required):
+        manager = _build_manager(
+            {
+                "good": {"path": DUMMY_REWARDS_PATH, "name": "reward_fixed_score", "weight": 2.0},
+                "bad": {
+                    "path": DUMMY_REWARDS_PATH,
+                    "name": "reward_configured_score",
+                    "score": score,
+                    "as_dict": as_dict,
+                    "weight": 3.0,
+                    "required": required,
+                },
+            }
+        )
+        data = _make_single_data()
+        if required:
+            with pytest.raises(RuntimeError, match="Required sub-reward 'bad' failed: Reward score must be finite"):
+                manager.loop.run_until_complete(manager.run_single(data))
+            return
+
+        assert manager.loop.run_until_complete(manager.run_single(data)) == {
+            "reward_score": 1.0,
+            "reward_extra_info": {
+                "reward/good": 0.5,
+                "reward/bad": 0.0,
+                "reward/bad/errors": 1,
+                "reward/combined": 1.0,
+            },
+        }
+
     def test_async_reward_function(self):
         """Async reward functions are awaited correctly."""
         reward_fns = {
@@ -669,6 +797,76 @@ class TestMultiRewardManagerRunSingle:
         assert result["reward_score"] == pytest.approx(0.6)
         assert result["reward_extra_info"]["reward/ocr/backend"] == "engine-function"
 
+    def test_engine_reward_function_receives_the_model_tokenizer_it_declares(self):
+        manager = _build_manager(
+            {
+                "ocr": {
+                    "model": "ocr_engine",
+                    "path": DUMMY_REWARDS_PATH,
+                    "name": "reward_captures_model_tokenizer",
+                    "weight": 1.0,
+                },
+            }
+        )
+        manager.set_reward_executors({"ocr_engine": _EngineRouterClient()}, None)
+
+        result = manager.loop.run_until_complete(manager.run_single(_make_single_data()))
+
+        assert result["reward_extra_info"]["reward/ocr/tokens"] == ["one", "two"]
+
+    def test_optional_engine_reward_survives_a_tokenizer_that_fails_to_load(self):
+        manager = _build_manager(
+            {
+                "ocr": {
+                    "model": "ocr_engine",
+                    "path": DUMMY_REWARDS_PATH,
+                    "name": "reward_captures_model_tokenizer",
+                    "weight": 1.0,
+                    "required": False,
+                },
+            }
+        )
+        manager.set_reward_executors({"ocr_engine": _EngineRouterClientWithBrokenTokenizer()}, None)
+
+        result = manager.loop.run_until_complete(manager.run_single(_make_single_data()))
+
+        assert result["reward_score"] == 0.0
+        assert result["reward_extra_info"]["reward/ocr/errors"] == 1
+
+    def test_required_engine_reward_fails_on_a_tokenizer_that_fails_to_load(self):
+        manager = _build_manager(
+            {
+                "ocr": {
+                    "model": "ocr_engine",
+                    "path": DUMMY_REWARDS_PATH,
+                    "name": "reward_captures_model_tokenizer",
+                    "weight": 1.0,
+                    "required": True,
+                },
+            }
+        )
+        manager.set_reward_executors({"ocr_engine": _EngineRouterClientWithBrokenTokenizer()}, None)
+
+        with pytest.raises(RuntimeError, match="Required sub-reward 'ocr' failed: no tokenizer files"):
+            manager.loop.run_until_complete(manager.run_single(_make_single_data()))
+
+    def test_engine_reward_function_without_a_tokenizer_argument_does_not_load_one(self):
+        manager = _build_manager(
+            {
+                "ocr": {
+                    "model": "ocr_engine",
+                    "path": DUMMY_REWARDS_PATH,
+                    "name": "reward_uses_named_engine_router",
+                    "weight": 1.0,
+                },
+            }
+        )
+        manager.set_reward_executors({"ocr_engine": _EngineRouterClientWithoutTokenizer()}, None)
+
+        result = manager.loop.run_until_complete(manager.run_single(_make_single_data()))
+
+        assert result["reward_score"] == pytest.approx(0.6)
+
     def test_jpeg_reward_via_file_path(self):
         """JPEG reward loaded via file path must not fail on relative imports."""
         reward_fns = {
@@ -726,6 +924,61 @@ class TestMultiRewardManagerRunSingle:
 
         assert result["reward_score"] == pytest.approx(0.65)
 
+    def test_legacy_visual_router_forwards_tuned_rollout_sampling(self):
+        config = _make_config(
+            {"legacy": {"path": DUMMY_REWARDS_PATH, "name": "reward_uses_tuned_legacy_router", "weight": 1.0}}
+        )
+        config.reward.reward_model.model_path = "legacy-model"
+        config.reward.reward_model.rollout.response_length = 321
+        config.reward.reward_model.rollout.temperature = 0.0
+        config.reward.reward_model.rollout.top_p = 1.0
+        config.reward.reward_model.rollout.top_k = 5
+        config.reward.reward_model.rollout.full_determinism = True
+        config.reward.reward_model.rollout.seed = 17
+        manager = MultiVisualRewardManager(
+            config,
+            MagicMock(),
+            compute_score=None,
+            reward_router_address="legacy-router",
+            reward_model_tokenizer=MagicMock(),
+        )
+
+        result = manager.loop.run_until_complete(manager.run_single(_make_single_data()))
+
+        assert result["reward_score"] == pytest.approx(0.65)
+
+    def test_rollout_sampling_keeps_scorer_defaults_unless_tuned(self):
+        from verl_omni.reward_loop.reward_manager.visual import _sampling_params_from_rollout
+
+        defaults = OmegaConf.create(
+            {
+                "response_length": 32,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "full_determinism": False,
+            }
+        )
+        assert _sampling_params_from_rollout(defaults) == {"max_tokens": 32}
+
+        tuned = OmegaConf.create(
+            {
+                "response_length": 32,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 5,
+                "full_determinism": True,
+                "seed": 7,
+            }
+        )
+        assert _sampling_params_from_rollout(tuned) == {
+            "max_tokens": 32,
+            "top_k": 5,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "seed": 7,
+        }
+
 
 class TestMultiRewardManagerInit:
     def test_shared_manager_is_an_input_agnostic_base(self):
@@ -735,6 +988,10 @@ class TestMultiRewardManagerInit:
     def test_empty_reward_functions_raises(self):
         with pytest.raises(ValueError, match="non-empty"):
             _build_manager({})
+
+    def test_nonfinite_weight_is_rejected(self):
+        with pytest.raises(ValueError, match="Reward function 'bad' weight must be finite"):
+            _build_manager({"bad": {"path": DUMMY_REWARDS_PATH, "name": "reward_fixed_score", "weight": float("nan")}})
 
     def test_loads_sub_rewards(self):
         reward_fns = {
@@ -935,7 +1192,8 @@ _CLAP_RECIPES = [
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recipe", _CLAP_RECIPES, ids=lambda path: str(path.relative_to(_REPO_ROOT)))
 async def test_existing_clap_recipe_config_accepts_stereo_without_layout(recipe, monkeypatch):
-    entry = dict(re.findall(r"reward\.reward_functions\.clap\.(\w+)=([^'\"\s]+)", recipe.read_text()))
+    pattern = r"reward\.(?:reward_functions\.clap\.|scorers\.clap\.(?:kwargs\.)?)(\w+)=([^'\"\s]+)"
+    entry = dict(re.findall(pattern, recipe.read_text()))
     assert "audio_layout" not in entry
     entry["path"] = entry["path"].replace("$repo_root", str(_REPO_ROOT))
     entry["device"] = "cpu"

@@ -17,10 +17,24 @@ from tensordict import TensorDict
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
 from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
+from verl.workers.utils.padding import response_from_nested
 
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.omni.omni_algos import get_omni_loss_fn
 from verl_omni.workers.config import DiffusionActorConfig, OmniActorConfig
+
+
+def ppo_loss_with_proximal_anchor(loss_function, *, model_output, data, dp_group=None):
+    """Supply the detached response log-probs from the single optimizer update."""
+    if "old_log_probs" in data or "rollout_is_weights" in data:
+        raise ValueError("Proximal anchor reuse requires fresh inputs without an existing anchor or IS weights.")
+    batch = data.clone(recurse=False)
+    batch["old_log_probs"] = response_from_nested(model_output["log_probs"].detach(), data["response_mask"])
+    config = loss_function.keywords["config"]
+    if not config.calculate_entropy and config.entropy_coeff == 0.0:
+        # Entropy is still returned for diagnostics. Keep the native training loss unchanged.
+        model_output = {key: value for key, value in model_output.items() if key != "entropy"}
+    return loss_function(model_output=model_output, data=batch, dp_group=dp_group)
 
 
 def _apply_bypass_rc(
@@ -80,6 +94,14 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
 
     # Rollout Correction bypass mode only applies to log-prob policy-gradient losses.
     if "log_probs" in loss_func.required_model_output_keys:
+        if model_output["log_probs"].is_nested or data["old_log_probs"].is_nested:  # for trainable AR
+            from verl.workers.utils.padding import no_padding_2_padding
+
+            if model_output["log_probs"].is_nested:
+                model_output["log_probs"] = no_padding_2_padding(model_output["log_probs"], data)
+            if data["old_log_probs"].is_nested:
+                data["old_log_probs"] = no_padding_2_padding(data["old_log_probs"], data)
+
         log_prob = model_output["log_probs"]
         old_log_prob = data["old_log_probs"]
         rc_cfg = config.rollout_correction
@@ -120,7 +142,8 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
         metrics["distill_coef"] = config.distill_loss_coef
 
     gradient_accumulation_steps = tu.get_non_tensor_data(data, "gradient_accumulation_steps", default=None)
-    loss_value = loss_value / gradient_accumulation_steps
+    if gradient_accumulation_steps:  # diffusion only
+        loss_value = loss_value / gradient_accumulation_steps
 
     sp_size = tu.get_non_tensor_data(data, "sp_size", default=None)
     if sp_size > 1:

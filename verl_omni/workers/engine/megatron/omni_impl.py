@@ -9,21 +9,16 @@ import verl.utils.torch_functional as verl_F
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.device import get_device_id
-from verl.utils.megatron_utils import (
-    get_megatron_module_device,
-    load_megatron_model_to_gpu,
-    offload_megatron_model_to_cpu,
-)
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.utils.losses import ppo_loss
 
 from verl_omni.pipelines.model_base import OmniModelBase
-from verl_omni.workers.utils.parameter_revision import ParameterTrackingMixin
-from verl_omni.workers.utils.training_output import detach_microbatch_outputs
+from verl_omni.workers.utils.losses import ppo_loss_with_proximal_anchor
 
 
 @EngineRegistry.register(model_type="omni_model", backend="megatron")
-class OmniMegatronEngine(ParameterTrackingMixin, MegatronEngineWithLMHead):
+class OmniMegatronEngine(MegatronEngineWithLMHead):
     """Use verl's LM flow with the registered pipeline's Megatron model call."""
 
     def __init__(self, model_config, engine_config, optimizer_config, checkpoint_config):
@@ -32,55 +27,20 @@ class OmniMegatronEngine(ParameterTrackingMixin, MegatronEngineWithLMHead):
         self.model_forward = self.model_adapter_cls.get_megatron_forward()
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
-    def save_checkpoint(
-        self,
-        local_path: str,
-        hdfs_path: str | None = None,
-        global_step: int = 0,
-        max_ckpt_to_keep: int | None = None,
-        **kwargs,
-    ) -> None:
-        """Preserve native checkpoint ordering while tracking device moves."""
-        tracker = getattr(self, "_parameter_revision", None)
-        if tracker is None:
-            return super().save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep, **kwargs)
-        # The native checkpoint entry calls free movement helpers, bypassing
-        # the tracked to() method. Storage errors alone do not poison weights.
-        with tracker.access():
-            origin_module_device = get_megatron_module_device(self.module)
-            if self._is_offload_param or origin_module_device == "cpu":
-                with tracker.device_transition():
-                    load_megatron_model_to_gpu(self.module, load_grad=True)
-            self.checkpoint_mananager.save_checkpoint(
-                local_path=local_path,
-                hdfs_path=hdfs_path,
-                global_step=global_step,
-                max_ckpt_to_keep=max_ckpt_to_keep,
-            )
-            torch.distributed.barrier()
-            if self._is_offload_param:
-                with tracker.device_transition():
-                    offload_megatron_model_to_cpu(self.module)
-
-    def supports_detached_training_output(self):
-        """Qualify the tested engine and its supported training configuration.
-
-        A subclass must explicitly opt in after qualifying its own output
-        semantics; inheriting this implementation alone is not sufficient.
-        """
-        return (
-            type(self) is OmniMegatronEngine
-            and not self.engine_config.forward_only
-            and not self.engine_config.dynamic_context_parallel
-        )
+    @property
+    def supports_training_model_output(self):
+        """Use the inherited detached, row-ordered Megatron training outputs."""
+        return not self.engine_config.dynamic_context_parallel
 
     def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
-        result = super().postprocess_micro_batch_func(
-            output, data, forward_only, loss_function, local_cp_size=local_cp_size
-        )
-        if not forward_only and tu.get_non_tensor_data(data, "return_model_output", default=False):
-            return detach_microbatch_outputs(result)
-        return result
+        """Supply the proximal anchor to the existing loss for eligible training batches."""
+        if tu.get_non_tensor_data(data, key="reuse_proximal_anchor", default=False):
+            if not self.tf_config.moe_router_fusion:
+                raise ValueError("Proximal anchor reuse requires an active Megatron fused MoE router.")
+            if forward_only or not isinstance(loss_function, partial) or loss_function.func is not ppo_loss:
+                raise ValueError("Proximal anchor reuse requires the native PPO training loss.")
+            loss_function = partial(ppo_loss_with_proximal_anchor, loss_function)
+        return super().postprocess_micro_batch_func(output, data, forward_only, loss_function, local_cp_size)
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         """Use verl's non-fused LM flow, selecting Omni's direct BSHD model call."""
@@ -118,6 +78,7 @@ class OmniMegatronEngine(ParameterTrackingMixin, MegatronEngineWithLMHead):
             calculate_entropy=calculate_entropy,
             distillation_use_topk=distillation_use_topk,
             distillation_only=distillation_only,
+            score_centering=False,
             logits_processor_func=logits_processor_func,
             batch=batch,
             data_format="bshd",

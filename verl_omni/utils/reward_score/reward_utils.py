@@ -16,11 +16,33 @@
 
 import base64
 import math
+from collections.abc import Callable
+from functools import lru_cache
 from io import BytesIO
 from numbers import Real
 
+import numpy as np
 import torch
 from PIL import Image
+
+
+@lru_cache
+def resolve_prompt_builder(spec: str) -> Callable:
+    """Resolve a ``pkg://<module>.<function>`` prompt builder spec."""
+    if not isinstance(spec, str) or not spec.startswith("pkg://"):
+        raise ValueError(f"Prompt builder spec must start with 'pkg://', got {spec!r}")
+    module_name, separator, object_name = spec.removeprefix("pkg://").rpartition(".")
+    if not separator or not module_name or not object_name:
+        raise ValueError(f"Prompt builder spec must be 'pkg://<module>.<function>', got {spec!r}")
+    try:
+        from verl.utils.import_utils import load_extern_object
+
+        builder = load_extern_object(f"pkg://{module_name}", object_name)
+    except Exception as error:
+        raise ValueError(f"Failed to load prompt builder from {spec!r}: {error}") from error
+    if not callable(builder):
+        raise ValueError(f"Prompt builder from {spec!r} is not callable")
+    return builder
 
 
 def audio_info_from_batch(extra_info: dict | None, batch, *, scorer: str) -> dict:
@@ -56,6 +78,8 @@ def get_audio(extra_info: dict, *, audio_layout: str | None = None) -> tuple[tor
     audio = extra_info.get("audio")
     if audio is None:
         raise KeyError("Audio reward requires decoded audio in extra_info['audio'].")
+    if isinstance(audio, np.ndarray) and audio.dtype == object:
+        audio = np.asarray(audio, dtype=np.float32)
     audio = torch.as_tensor(audio).detach().float().cpu()
     if audio.numel() == 0 or not torch.isfinite(audio).all():
         raise ValueError("Audio reward requires non-empty audio containing only finite samples.")
@@ -77,6 +101,8 @@ def get_audio(extra_info: dict, *, audio_layout: str | None = None) -> tuple[tor
     if isinstance(sample_rate, torch.Tensor):
         if sample_rate.numel() != 1:
             raise ValueError("Audio sample rate must be a scalar positive integer.")
+        sample_rate = sample_rate.item()
+    if isinstance(sample_rate, np.ndarray) and sample_rate.size == 1:
         sample_rate = sample_rate.item()
     if sample_rate is None:
         raise KeyError("Audio reward requires extra_info['audio_sample_rate'].")

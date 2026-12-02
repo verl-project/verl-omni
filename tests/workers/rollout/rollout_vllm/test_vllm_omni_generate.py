@@ -36,6 +36,7 @@ from transformers import AutoTokenizer
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.rollout.replica import RolloutMode
 
+from tests.utils.gpu_test_topology import empty_gpu_cache
 from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil, visual_reward_frames
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer
@@ -246,7 +247,7 @@ def _launch_server(*, step_execution: bool = False, algorithm: str = "flow_grpo"
             "env_vars": {
                 "TOKENIZERS_PARALLELISM": "true",
                 "NCCL_DEBUG": "WARN",
-                "VLLM_LOGGING_LEVEL": "WARN",
+                "VLLM_LOGGING_LEVEL": "WARNING",
             }
         },
         ignore_reinit_error=True,
@@ -279,8 +280,7 @@ def _launch_server(*, step_execution: bool = False, algorithm: str = "flow_grpo"
 def _shutdown_server() -> None:
     ray.shutdown()
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_gpu_cache()
 
 
 @pytest.fixture(scope="module")
@@ -311,7 +311,6 @@ def _generate_concurrent(
     server,
     prompts: list[str],
     *,
-    logprobs_first_only: bool = True,
     sampling_overrides: dict[str, Any] | None = None,
 ) -> list[DiffusionOutput]:
     sampling_overrides = sampling_overrides or {}
@@ -323,7 +322,7 @@ def _generate_concurrent(
             "true_cfg_scale": 1.0,
             "height": _SMOKE_SIZE,
             "width": _SMOKE_SIZE,
-            "logprobs": (i == 0) if logprobs_first_only else True,
+            "logprobs": True,
             **sampling_overrides,
         }
         refs.append(
@@ -373,24 +372,12 @@ def _assert_valid_diffusion_output(output: DiffusionOutput, *, index: int, expec
             assert len(lp) > 0
 
 
-@pytest.mark.skip(reason="Mixed-logprobs request batching is not critical for now; rollout always disables it.")
-def test_generate(init_server):
-    """Concurrent generate() covering basic output, logprobs, and multi-request correctness."""
-    results = _generate_concurrent(init_server, _PROMPTS, logprobs_first_only=True)
-
-    for i, output in enumerate(results):
-        _assert_valid_diffusion_output(output, index=i, expect_logprobs=(i == 0))
-
-    print(f"All {len(_PROMPTS)} concurrent requests returned valid DiffusionOutput")
-
-
 @pytest.mark.parametrize("output_type", ["image", "latent"])
 def test_generate_request_level_batch(init_server, output_type):
     """Concurrent generate under request-level batching (max_num_seqs>1 + wait_ms)."""
     results = _generate_concurrent(
         init_server,
         _PROMPTS,
-        logprobs_first_only=False,
         sampling_overrides={"output_type": output_type, "requested_outputs": ["image_preview", "image_latent"]},
     )
 
