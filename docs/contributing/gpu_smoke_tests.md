@@ -100,7 +100,7 @@ Smoke tests need a working CUDA environment, Ray, and the pinned `verl` /
 
 ```bash
 uv pip install vllm==0.33.0 --torch-backend=auto
-uv pip install -e ".[gpu,audio,omni,dev]" --torch-backend=auto
+uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]" --torch-backend=auto
 ```
 
 Run `ray stop --force` before starting if a previous Ray session is still active.
