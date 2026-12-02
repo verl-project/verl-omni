@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 11/17/2026.
+Last updated: 11/30/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -37,11 +37,12 @@ into these runners:
 | 20 | e2e | Qwen-Image online DPO V1 sync | tests/special_e2e/run_online_dpo_qwen_image_npu.sh | 8 |
 | 21 | e2e | Qwen-Image DiffusionNFT V1 sync | tests/special_e2e/run_diffusionnft_qwen_image_npu.sh | 8 |
 | 22 | e2e | Qwen-Image FlowGRPO V1 separate-async | tests/special_e2e/run_flowgrpo_qwen_image_v1_separate_async_npu.sh | 8 |
-| 23 | e2e | OPD V1 sync with colocated teachers | tests/special_e2e/run_diffusion_teacher_smoke_npu.sh (SMOKE=sync) | 8 |
+| 23 | e2e | MiniMax-H3 T2VA with managed ImageBind | tests/special_e2e/run_minimax_h3_imagebind_smoke.sh npu | 8 |
 | 24 | e2e | OPD V1 separate-async with standalone teachers | tests/special_e2e/run_diffusion_teacher_smoke_npu.sh (SMOKE=async) | 8 |
 | 25 | e2e | Bagel PickScore LoRA FlowGRPO | tests/special_e2e/run_flowgrpo_bagel_pickscore_npu.sh | 8 |
 | 26 | e2e | Qwen-Image synchronous separate FlowGRPO | tests/special_e2e/run_flowgrpo_qwen_image_separate_npu.sh | 8 |
-| 34 | e2e | MiniMax-H3 T2VA FlowGRPO | tests/special_e2e/run_flowgrpo_minimax_h3_npu.sh | 8 |
+| 34 | e2e | MiniMax-H3 T2VA FlowGRPO with a stub reward | tests/special_e2e/run_flowgrpo_minimax_h3_npu.sh | 8 |
+| 36 | e2e | OPD V1 sync with colocated teachers | tests/special_e2e/run_diffusion_teacher_smoke_npu.sh (SMOKE=sync) | 8 |
 
 Test IDs stay stable across companion PRs, so gaps are intentional. Core
 entries collect pytest cases; e2e entries run trainer workloads. These are
@@ -123,7 +124,12 @@ when needed. The test must complete training and exit 0.
 ### Qwen-Image V1 trainer variants
 
 Entry 19 requires `qwen-vl-utils==0.0.14`; the e2e workflow installs it.
-Grouped entries 18-22 choose their own local fixtures. To reuse an existing
+Entry 23 reuses the tiny H3 checkpoint at `$HOME/models/tiny-random/minimax-h3`
+or builds it offline on CPU when missing. Set `H3_TINY_MODEL_DIR` to use a
+different cache. If the cache is incomplete, the test builds in the run directory.
+The H3 training step checks that the managed ImageBind scores distinguish
+rollouts in a prompt group and produce a finite, nonzero actor gradient.
+Grouped entries 18-23 choose their own fixtures. To reuse an existing
 image-edit checkpoint, invoke its launcher directly:
 
 ```bash
@@ -137,11 +143,11 @@ the training steps.
 
 ### Teacher and model trainer variants
 
-Entries 23-26 reuse the GPU teacher, Bagel/PickScore and synchronous separate
+The OPD teacher, Bagel/PickScore and synchronous separate entries reuse the GPU
 trainer workloads, with native Ascend attention and independent model/data
 paths. Teacher and reward processes retain their original workload assertions.
-Entry 34 generates a local tiny MiniMax-H3 T2VA checkpoint with attention
-geometry supported by Ascend and runs the original FlowGRPO training steps.
+Entry 34 runs one H3 T2VA FlowGRPO step with a local tiny checkpoint and a
+stub reward. Entry 23 covers the managed ImageBind reward.
 These are execution smokes, not generation-quality or convergence checks.
 
 Run them through the e2e group after configuring the runtime below. Each

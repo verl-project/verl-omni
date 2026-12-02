@@ -295,12 +295,14 @@ def test_two_shards_execute_every_registered_case_exactly_once(shell_runtime, gr
         assert result.returncode == 0, result.stdout + result.stderr
         rows = re.findall(r"^(\d+)\s+(PASS|FAIL)\s+", (log_dir / "summary.log").read_text(), re.M)
         assert rows and all(status == "PASS" for _, status in rows)
-        selections.append({int(case_id) for case_id, _ in rows})
+        executed = {int(case_id) for case_id, _ in rows}
+        assert len(executed) == len(rows), f"Duplicate {group} ID in shard {index}: {rows}"
+        selections.append(executed)
     assert not selections[0] & selections[1]
     assert selections[0] | selections[1] == registered
     expected_first = {
         "core": {0, 3, 4, 5, 6, 12, 28, 30},
-        "e2e": {20, 22, 23, 24, 26, 34},
+        "e2e": {20, 22, 24, 26, 34, 36},
     }
     assert selections[0] == expected_first[group]
 

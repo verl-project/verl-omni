@@ -447,7 +447,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
     def on_step_end(self):
-        # _stop_profiling() already moved this step's flag to prev_step_profile.
+        # _on_profiling_step_end() already moved this step's flag to prev_step_profile.
         if self.prev_step_profile:
             self._stop_rollout_profiling()
 
@@ -572,9 +572,6 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self.checkpoint_manager.abort_replicas(reject_request=True)
         self.checkpoint_manager.sleep_replicas()
         self.current_mode = HybridEngineMode.TRAINER
-
-    def _colocated_replicas_asleep(self) -> bool:
-        return self.current_mode == HybridEngineMode.TRAINER  # switch_to_rollout wakes and weight-syncs them
 
     def add_replicas_to_balancer(self):
         global_load_balancer = self.standalone_server_manager.global_load_balancer

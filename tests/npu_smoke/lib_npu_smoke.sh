@@ -123,7 +123,7 @@ run_test() {
     local shard=$((id % 2))
     # Balance measured startup-heavy workloads while retaining stable test IDs.
     case "${NPU_SMOKE_GROUP}:${id}" in
-        core:3|core:5|core:14|e2e:2|e2e:18|e2e:23) shard=$((1 - shard)) ;;
+        core:3|core:5|core:14|e2e:2|e2e:18) shard=$((1 - shard)) ;;
     esac
     if [[ -n "${NPU_SMOKE_SHARD_INDEX:-}" ]] && (( shard != NPU_SMOKE_SHARD_INDEX )); then
         log "[${id}] Assigned to the other NPU smoke shard."

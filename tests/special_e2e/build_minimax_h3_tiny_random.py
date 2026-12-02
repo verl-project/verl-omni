@@ -18,9 +18,8 @@ The checkpoint is suitable for T2VA, image-conditioned FL2VA, and
 reference-conditioned Ref2VA GPU smoke runs. It never reads, copies, or
 symlinks a real MiniMax-H3 checkpoint.
 
-By default it starts from a pinned ``tiny-random/minimax-h3`` snapshot for the
-tiny DiT weights and processor metadata. ``--offline`` instead generates
-deterministic random weights with the same geometry and a local processor.
+By default it starts from a pinned ``tiny-random/minimax-h3`` snapshot. With
+``--offline`` it initializes the tiny DiT and processor metadata locally.
 vLLM-Omni's native MiniMax-H3 pipeline differs
 from that Diffusers checkpoint in three relevant ways:
 
@@ -101,7 +100,6 @@ _PATCH_VOLUME = 4  # MiniMax-H3 uses a (1, 2, 2) video patch.
 _CHECKPOINT_FORMAT_VERSION = 6
 _VLLM_TEXT_VOCAB_SIZE = 512
 _VLLM_TEXT_NUM_LAYERS = 1
-_OFFLINE_SOURCE = "local-random-v1"
 
 # Diffusers-format field -> vLLM-Omni fused-arch field. Keys with the same name
 # in both schemas are copied unchanged below.
@@ -468,94 +466,73 @@ def _download_hf_tiny(cache_dir: str | None) -> Path:
     )
 
 
-def _write_offline_source(source: Path) -> None:
-    """Recreate the pinned tiny geometry with deterministic local random weights."""
+def _write_offline_source(root: Path) -> None:
+    """Initialize the small Diffusers components used by the NPU smoke on CPU."""
     from diffusers import MiniMaxH3Transformer3DModel
-    from transformers import Qwen2TokenizerFast, Qwen2VLImageProcessor, Qwen3VLProcessor, Qwen3VLVideoProcessor
 
-    # Match tiny-random/minimax-h3@9018dbdc, without downloading its weights.
-    transformer_config = dict(
-        in_channels=8,
-        audio_in_channels=8,
-        num_layers=2,
-        num_refiner_layers=1,
-        hidden_size=64,
-        num_attention_heads=2,
-        attention_head_dim=32,
-        ffn_dim=128,
-        text_dim=32,
-        freq_dim=64,
-        time_embed_hidden_dim=64,
-        time_embed_dim=32,
-        rope_freq_dim=4,
-        patch_size=(1, 2, 2),
-        rope_theta=10000.0,
-        norm_eps=1e-5,
-        qk_norm_eps=1e-5,
-        final_norm_eps=1e-5,
-    )
     with torch.random.fork_rng(devices=[]):
-        for index, name in enumerate(("transformer", "transformer_ref")):
-            torch.manual_seed(_SEED + index)
-            MiniMaxH3Transformer3DModel(**transformer_config).to(dtype=torch.bfloat16).save_pretrained(source / name)
-    text_config = Qwen3VLTextConfig(
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        rms_norm_eps=1e-6,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 5000000,
-            "mrope_interleaved": True,
-            "mrope_section": [2, 1, 1],
+        torch.manual_seed(_SEED)
+        dit = MiniMaxH3Transformer3DModel(
+            in_channels=_VIDEO_LATENT_CHANNELS,
+            audio_in_channels=_AUDIO_LATENT_CHANNELS,
+            hidden_size=64,
+            num_attention_heads=2,
+            attention_head_dim=32,
+            num_layers=2,
+            num_refiner_layers=1,
+            ffn_dim=128,
+            text_dim=32,
+            freq_dim=64,
+            time_embed_hidden_dim=64,
+            time_embed_dim=32,
+            rope_freq_dim=4,
+        )
+        dit.save_pretrained(root / "transformer")
+    _copy_tree(root / "transformer", root / "transformer_ref")
+    config = Qwen3VLConfig(
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 5000000,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "patch_size": 16,
+            "out_hidden_size": 32,
+            "deepstack_visual_indexes": [],
         },
     )
-    vision_config = Qwen3VLVisionConfig(
-        hidden_size=64,
-        intermediate_size=128,
-        depth=1,
-        num_heads=4,
-        in_channels=3,
-        patch_size=16,
-        spatial_merge_size=2,
-        temporal_patch_size=2,
-        out_hidden_size=32,
+    config.save_pretrained(root / "text_encoder")
+    (root / "tokenizer").mkdir()
+    (root / "tokenizer/chat_template.jinja").write_text(
+        "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' }}"
+        "{% if m.content is string %}{{ m.content }}{% else %}{% for c in m.content %}"
+        "{% if c.type == 'text' %}{{ c.text }}{% elif c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+        "{% elif c.type == 'video' %}<|vision_start|><|video_pad|><|vision_end|>{% endif %}{% endfor %}{% endif %}"
+        "{{ '<|im_end|>\\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
     )
-    Qwen3VLConfig(text_config=text_config, vision_config=vision_config).save_pretrained(source / "text_encoder")
-    # H3 consumes raw prompt token IDs; this template is tokenizer metadata only.
-    chat_template = (
-        "{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\\n' "
-        "+ message['content'] + '<|im_end|>\\n' }}{% endfor %}"
-        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+    (root / "processor").mkdir()
+    (root / "processor/processor_config.json").write_text(
+        json.dumps(
+            {
+                "processor_class": "Qwen3VLProcessor",
+                "image_processor": {"image_processor_type": "Qwen2VLImageProcessor", "patch_size": 16},
+                "video_processor": {"video_processor_type": "Qwen3VLVideoProcessor", "patch_size": 16},
+            }
+        )
     )
-    template_path = source / "chat_template.jinja"
-    template_path.write_text(chat_template)
-    _write_vllm_tokenizer(source / "tokenizer", template_path)
-    tokenizer = Qwen2TokenizerFast.from_pretrained(source / "tokenizer", local_files_only=True)
-    processor = Qwen3VLProcessor(
-        tokenizer=tokenizer,
-        image_processor=Qwen2VLImageProcessor(
-            patch_size=16,
-            temporal_patch_size=2,
-            merge_size=2,
-            size={"longest_edge": 16777216, "shortest_edge": 65536},
-            image_mean=[0.5, 0.5, 0.5],
-            image_std=[0.5, 0.5, 0.5],
-        ),
-        video_processor=Qwen3VLVideoProcessor(
-            patch_size=16,
-            temporal_patch_size=2,
-            merge_size=2,
-            size={"longest_edge": 25165824, "shortest_edge": 4096},
-            image_mean=[0.5, 0.5, 0.5],
-            image_std=[0.5, 0.5, 0.5],
-        ),
-        chat_template=chat_template,
-    )
-    processor.save_pretrained(source / "processor")
 
 
 def _expanded_transformer_config(source: Path, *, text_hidden_size: int) -> dict:
@@ -710,7 +687,7 @@ def _write_partition(
     return component_dir
 
 
-def _checkpoint_is_complete(output_dir: Path) -> bool:
+def _checkpoint_is_complete(output_dir: Path, *, offline: bool = False) -> bool:
     required = (
         output_dir / "tiny_checkpoint.json",
         output_dir / "FL2VA" / "model_index.json",
@@ -736,11 +713,26 @@ def _checkpoint_is_complete(output_dir: Path) -> bool:
     )
     if not all(path.is_file() for path in required):
         return False
+    if offline:
+        runtime_files = (
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/chat_template.jinja",
+            "processor/config.json",
+            "processor/processor_config.json",
+            "processor/tokenizer_config.json",
+            "processor/chat_template.jinja",
+            "video_vae/tiny_h3_video_vae.py",
+            "video_vae/tiny_video_vae.pt",
+            "audio_vae/tiny_h3_audio_vae.py",
+            "audio_vae/tiny_audio_vae.pt",
+        )
+        if not all((output_dir / part / file).is_file() for part in ("FL2VA", "Ref2VA") for file in runtime_files):
+            return False
     try:
         metadata = json.loads((output_dir / "tiny_checkpoint.json").read_text())
     except (OSError, ValueError):
         return False
-    return metadata.get("format_version") == _CHECKPOINT_FORMAT_VERSION
+    return isinstance(metadata, dict) and metadata.get("format_version") == _CHECKPOINT_FORMAT_VERSION
 
 
 def ensure_tiny_minimax_h3_checkpoint(
@@ -753,36 +745,35 @@ def ensure_tiny_minimax_h3_checkpoint(
 ) -> str:
     """Build the self-contained checkpoint, or return an existing complete one.
 
-    ``offline`` generates weights locally with the pinned source's geometry.
-    It refuses to replace paths that do not belong to this offline builder.
-    ``source_fl2va`` is retained for backward compatibility and is ignored.
+    ``source_fl2va`` is accepted for backward compatibility with the original
+    H3 smoke runner and is deliberately ignored.
     """
     del source_fl2va
     output = Path(os.path.expanduser(output_dir))
-    if skip_if_exists and _checkpoint_is_complete(output):
+    if skip_if_exists and _checkpoint_is_complete(output, offline=offline):
         print(f"tiny MiniMax-H3 checkpoint already present at {output}", flush=True)
         return str(output)
 
     if offline:
-        if output.is_symlink():
-            raise ValueError(f"Refusing to rebuild the symlink {output}.")
-        if output.exists() and any(output.iterdir()):
-            marker = output / "tiny_checkpoint.json"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            staging = Path(tmp)
+            _write_offline_source(staging)
+            built = staging / "checkpoint"
+            _assemble_checkpoint(built, staging)
+            # Publish only complete checkpoints and never overwrite a shared cache.
             try:
-                owned = json.loads(marker.read_text()).get("source") == _OFFLINE_SOURCE
-            except (OSError, ValueError):
-                owned = False
-            if not owned:
-                raise ValueError(f"Refusing to replace a directory not created by the offline H3 builder: {output}")
-        with tempfile.TemporaryDirectory(prefix="minimax-h3-source-") as source_dir:
-            hf_root = Path(source_dir)
-            _write_offline_source(hf_root)
-            return _build_checkpoint_from_source(output, hf_root, source=_OFFLINE_SOURCE)
-    return _build_checkpoint_from_source(output, _download_hf_tiny(hf_cache_dir), source=_HF_TINY_REVISION)
+                built.rename(output)
+            except OSError:
+                if not _checkpoint_is_complete(output, offline=True):
+                    raise
+    else:
+        _assemble_checkpoint(output, _download_hf_tiny(hf_cache_dir))
+    print(f"self-contained tiny MiniMax-H3 checkpoint assembled at {output}", flush=True)
+    return str(output)
 
 
-def _build_checkpoint_from_source(output: Path, hf_root: Path, *, source: str) -> str:
-    """Assemble the native rollout partitions and actor weights from one tiny source."""
+def _assemble_checkpoint(output: Path, hf_root: Path) -> None:
     source_qwen_config = Qwen3VLConfig.from_pretrained(
         hf_root / "text_encoder",
         local_files_only=True,
@@ -790,8 +781,6 @@ def _build_checkpoint_from_source(output: Path, hf_root: Path, *, source: str) -
     if output.exists():
         shutil.rmtree(output)
     output.mkdir(parents=True)
-    if source == _OFFLINE_SOURCE:
-        (output / "tiny_checkpoint.json").write_text(json.dumps({"source": source}) + "\n")
 
     _write_partition(
         output,
@@ -825,7 +814,6 @@ def _build_checkpoint_from_source(output: Path, hf_root: Path, *, source: str) -
         json.dumps(
             {
                 "format_version": _CHECKPOINT_FORMAT_VERSION,
-                "source": source,
                 "text_hidden_size": int(source_qwen_config.text_config.hidden_size),
                 "text_num_attention_heads": int(source_qwen_config.text_config.num_attention_heads),
                 "text_num_key_value_heads": int(source_qwen_config.text_config.num_key_value_heads),
@@ -837,23 +825,32 @@ def _build_checkpoint_from_source(output: Path, hf_root: Path, *, source: str) -
         + "\n"
     )
 
-    print(f"self-contained tiny MiniMax-H3 checkpoint assembled at {output}", flush=True)
-    return str(output)
-
 
 def main() -> None:
-    """Build the requested tiny checkpoint from a downloaded or offline source."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--hf-cache-dir", default=None)
-    parser.add_argument("--force", action="store_true", help="Rebuild even if the checkpoint is complete.")
-    parser.add_argument("--offline", action="store_true", help="Generate the tiny weights locally without downloads.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="Initialize tiny weights locally without Hub access.")
+    mode.add_argument("--offline-cache", type=Path, help="Use this shared cache for an offline run-local output.")
+    mode.add_argument("--force", action="store_true", help="Rebuild even if the checkpoint is complete.")
     args = parser.parse_args()
+    output = Path(args.output_dir).expanduser()
+    cache = args.offline_cache
+    if cache is not None:
+        cache = cache.expanduser()
+        # Use run-local storage if the shared path contains an incomplete checkpoint.
+        if _checkpoint_is_complete(cache, offline=True) or not (cache.exists() or cache.is_symlink()):
+            built = ensure_tiny_minimax_h3_checkpoint(str(cache), offline=True)
+            if output.resolve() != Path(built).resolve():
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.symlink_to(Path(built).resolve(), target_is_directory=True)
+            return
     ensure_tiny_minimax_h3_checkpoint(
-        args.output_dir,
+        str(output),
         hf_cache_dir=args.hf_cache_dir,
         skip_if_exists=not args.force,
-        offline=args.offline,
+        offline=args.offline or cache is not None,
     )
 
 

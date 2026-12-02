@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ascend port of the GPU MiniMax-H3 T2VA FlowGRPO smoke.
+# Run the tiny H3 T2VA FlowGRPO trainer with the smoke reward on Ascend.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -13,9 +13,9 @@ fi
 if [[ "${NPU_SMOKE_SKIP_GLOBAL_CLEANUP:-0}" == 1 ]]; then
     trainer_args+=("+ray_kwargs.ray_init.address=local")
 fi
-run_test 23 "Diffusion OPD V1 sync colocated teachers e2e" \
+run_test 36 "Diffusion OPD V1 sync colocated teachers e2e" \
     env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
-        DATA_DIR="${LOG_DIR}/test23_data" \
+        DATA_DIR="${LOG_DIR}/test36_data" \
     SMOKE=sync bash tests/special_e2e/run_diffusion_teacher_smoke_npu.sh
 run_test 24 "Diffusion OPD V1 separate-async standalone teachers e2e" \
     env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
@@ -61,5 +61,8 @@ run_test 22 "FlowGRPO V1 separate-async trainer e2e" \
     env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
         DATA_DIR="${LOG_DIR}/test22_data" \
     bash tests/special_e2e/run_flowgrpo_qwen_image_v1_separate_async_npu.sh
+run_test 23 "MiniMax-H3 FlowGRPO T2VA with managed ImageBind v1 sync trainer e2e" \
+    env -u MODEL_PATH NUM_NPUS="${NUM_NPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
+    bash tests/special_e2e/run_minimax_h3_imagebind_smoke.sh npu
 cleanup_runtime
 print_summary
