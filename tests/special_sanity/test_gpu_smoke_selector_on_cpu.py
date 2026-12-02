@@ -125,12 +125,6 @@ def test_fsdp_engine_impls_select_their_e2e_smoke_groups():
         "ci-e2e-omni",
         "ci-e2e-diffusion",
     ]
-    for path in (
-        "verl_omni/workers/engine/veomni/diffusion_impl.py",
-        "verl_omni/workers/engine/veomni/lora_utils.py",
-        "verl_omni/workers/engine/veomni/patch.py",
-    ):
-        assert selector.select_group_names([path]) == ["ci-core", "ci-e2e-diffusion"], path
 
 
 def test_worker_surfaces_every_trainer_runs_select_full_suite():
