@@ -53,6 +53,7 @@ __all__ = [
     "DiffusersRolloutSpec",
     "PipeView",
     "TrajectoryLayout",
+    "negative_prompt_texts",
 ]
 
 
@@ -97,6 +98,7 @@ class DiffusersRolloutSpec:
         broadcast: Shipped names whose transformer kwarg has no batch axis (expanded to the batch).
         cfg_needs_negative: CFG runs only with negative embeddings (diffusers' ``do_true_cfg``). SD3 instead
             encodes an empty negative prompt itself.
+        num_inference_steps: Denoising steps when the request leaves them unset.
         max_sequence_length: Text length when the request leaves it unset.
         same_noise_ids: ``prompts -> token ids per request`` that seed the initial noise, so one prompt's
             generations start from the same noise; ``None`` keeps the per-request generators.
@@ -111,6 +113,7 @@ class DiffusersRolloutSpec:
     distilled_guidance_default: float | None = None
     broadcast: tuple[str, ...] = ()
     cfg_needs_negative: bool = True
+    num_inference_steps: int = 28
     max_sequence_length: int = 512
     same_noise_ids: Callable[[list], list[list[int]] | None] | None = None
 
@@ -158,6 +161,12 @@ FLUX_DANCE_GRPO_LAYOUT = TrajectoryLayout(
 )
 
 
+def negative_prompt_texts(prompts: list) -> list[str] | None:
+    """Each request's ``negative_prompt`` text (``""`` when unset), or ``None`` when no request sets one."""
+    texts = ["" if isinstance(prompt, str) else (prompt.get("negative_prompt") or "") for prompt in prompts]
+    return texts if any(texts) else None
+
+
 class _SD3View(SD3TokenIdPromptMixin, PipeView):
     pass
 
@@ -178,12 +187,14 @@ def _sd3_encode(view: PipeView, prompts: list, do_cfg: bool, max_sequence_length
         max_sequence_length=max_sequence_length,
     )
     negative = sd3_extra_prompt_ids(prompts, key="negative_extra_prompt_ids") if do_cfg else None
-    if negative is not None:  # else diffusers encodes "" itself, as the native adapter does
+    if negative is not None:
         kwargs["negative_prompt_embeds"], kwargs["negative_pooled_prompt_embeds"] = sd3.encode_prompt_from_token_ids(
             clip_prompt_ids=negative[SD3_CLIP_TOKENS_KEY],
             t5_prompt_ids=negative[SD3_T5_TOKENS_KEY],
             max_sequence_length=max_sequence_length,
         )
+    elif do_cfg and (texts := negative_prompt_texts(prompts)) is not None:
+        kwargs["negative_prompt"] = texts
     return kwargs
 
 
@@ -213,10 +224,12 @@ def _qwen_image_encode(view: PipeView, prompts: list, do_cfg: bool, max_sequence
         ids, attention_mask=mask, max_sequence_length=max_sequence_length
     )
     negative_ids, negative_mask = _qwen_image_rows(view, prompts, "negative_") if do_cfg else (None, None)
-    if negative_ids is not None:  # else no true CFG, as in diffusers and the native adapter
+    if negative_ids is not None:
         kwargs["negative_prompt_embeds"], kwargs["negative_prompt_embeds_mask"] = qwen.encode_prompt(
             negative_ids, attention_mask=negative_mask, max_sequence_length=max_sequence_length
         )
+    elif do_cfg and (texts := negative_prompt_texts(prompts)) is not None:
+        kwargs["negative_prompt"] = texts
     return kwargs
 
 
@@ -257,6 +270,8 @@ QWEN_IMAGE_SPEC = DiffusersRolloutSpec(
     cfg_kwarg="true_cfg_scale",
     cfg_source="true_cfg_scale",
     cfg_default=4.0,
+    num_inference_steps=50,
+    max_sequence_length=1024,
 )
 # diffusers pipeline_flux.py: distilled guidance embedding, no true CFG (as the native DanceGRPO adapter).
 FLUX_SPEC = DiffusersRolloutSpec(
@@ -270,5 +285,6 @@ FLUX_SPEC = DiffusersRolloutSpec(
     encode_token_ids=_flux_encode,
     distilled_guidance_default=3.5,
     broadcast=("text_ids", "image_ids"),
+    num_inference_steps=16,
     same_noise_ids=_flux_t5_ids,
 )

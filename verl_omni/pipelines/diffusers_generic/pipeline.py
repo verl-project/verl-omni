@@ -60,6 +60,7 @@ from .specs import (
     DiffusersRolloutSpec,
     PipeView,
     TrajectoryLayout,
+    negative_prompt_texts,
 )
 
 __all__ = [
@@ -183,7 +184,7 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         output_type = sampling.output_type or (sampling.extra_args or {}).get("output_type") or "image"
         requested = requested_outputs_for_batch(batch)
         decode = output_type != "latent" or "image_preview" in requested
-        num_steps = sampling.num_inference_steps or 28
+        num_steps = sampling.num_inference_steps or self.rollout_spec.num_inference_steps
         call = {
             "height": sampling.height or self.default_sample_size * self.vae_scale_factor,
             "width": sampling.width or self.default_sample_size * self.vae_scale_factor,
@@ -245,10 +246,8 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
                 )
             return None
         text_kwargs: dict[str, Any] = {"prompt": texts}
-        if do_cfg:
-            text_kwargs["negative_prompt"] = [
-                "" if isinstance(prompt, str) else (prompt.get("negative_prompt") or "") for prompt in prompts
-            ]
+        if do_cfg and (negative := negative_prompt_texts(prompts)) is not None:
+            text_kwargs["negative_prompt"] = negative
         return text_kwargs
 
     def _request_generators(self, batch: DiffusionRequestBatch) -> list[torch.Generator]:

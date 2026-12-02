@@ -575,6 +575,45 @@ def test_dance_grpo_keeps_log_probs_when_the_request_turns_them_off(pipes):
     assert out.trajectory_log_probs.shape == out.trajectory_timesteps.shape
 
 
+@pytest.mark.parametrize("model,cfg", [("sd3", 4.5), ("qwen", 4.0)])
+def test_negative_text_is_encoded_when_negative_ids_are_absent(pipes, model, cfg):
+    pipe = pipes[model]
+    with_ids = _request(model, pipe, 0, PROMPTS[0], SEEDS[0], cfg=cfg)
+    text_only = _request(model, pipe, 0, PROMPTS[0], SEEDS[0], cfg=cfg)
+    if model == "qwen":
+        del text_only.prompt["negative_prompt_ids"], text_only.prompt["negative_prompt_mask"]
+    else:
+        del text_only.prompt["extra_args"]["negative_extra_prompt_ids"]
+    text_only.prompt["negative_prompt"] = "blurry"
+    expected, out = _run(pipe, [with_ids])[0], _run(pipe, [text_only])[0]
+    shipped = out.output["metadata"]["prompt_embeddings"]
+    # The native adapters encode the negative text in this case, so both backends run CFG against it.
+    for name, tensor in expected.output["metadata"]["prompt_embeddings"].items():
+        if name.startswith("negative_") and tensor is not None:
+            torch.testing.assert_close(shipped[name], tensor, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(out.trajectory_latents, expected.trajectory_latents, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("model,steps,max_sequence_length", [("sd3", 28, 256), ("qwen", 50, 1024), ("flux", 16, 512)])
+def test_unset_steps_and_text_length_take_the_native_adapter_defaults(
+    pipes, monkeypatch, model, steps, max_sequence_length
+):
+    pipe = pipes[model]
+    request = _request(model, pipe, 0, PROMPTS[0], SEEDS[0])
+    request.sampling_params.num_inference_steps = None
+    request.sampling_params.max_sequence_length = None
+    calls = []
+
+    def call_pipeline(call, state):
+        calls.append(call)
+        raise InterruptedError
+
+    monkeypatch.setattr(pipe, "_call_pipeline", call_pipeline)
+    with pytest.raises(InterruptedError):
+        _run(pipe, [request])
+    assert (calls[0]["num_inference_steps"], calls[0]["max_sequence_length"]) == (steps, max_sequence_length)
+
+
 def test_token_ids_without_encoder_ids_are_refused(pipes):
     pipe = pipes["flux"]
     request = OmniDiffusionRequest(
