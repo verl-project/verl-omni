@@ -197,20 +197,45 @@ def test_tq_read_and_write_preserve_canonical_order_over_random_uid(monkeypatch)
     assert projected.non_tensor_batch[trainer_base_module.DIFFUSION_TQ_KEYS].tolist() == expected_keys
 
 
-def test_sort_diffusion_tq_meta_keys_falls_back_to_uid_without_position_tags():
-    untagged = SimpleNamespace(keys=["zzz_0_0", "aaa_1_0", "aaa_0_0"], partition_id="train")
-    assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
+def test_sort_diffusion_tq_meta_keys_falls_back_to_uid_without_position_tags(monkeypatch, caplog):
+    monkeypatch.setattr(tq_utils, "_UID_ORDER_FALLBACK_WARNED_PARTITIONS", set())
 
-    partial = KVBatchMeta(
+    # Fully tagged batches and singletons must not warn.
+    tagged = KVBatchMeta(
         partition_id="train",
+        keys=["aaa_0_0", "zzz_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
+    )
+    singleton = SimpleNamespace(keys=["only_0_0"], partition_id="train")
+    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
+        assert tq_utils.sort_diffusion_tq_meta_keys(tagged) == [1, 0]
+        assert tq_utils.sort_diffusion_tq_meta_keys(singleton) == [0]
+    assert caplog.records == []
+
+    # Missing tags triggers a one-time warning per partition and falls back to uid order.
+    untagged = SimpleNamespace(keys=["zzz_0_0", "aaa_1_0", "aaa_0_0"], partition_id="train")
+    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
+        assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
+        assert tq_utils.sort_diffusion_tq_meta_keys(untagged) == [2, 1, 0]
+    assert len(caplog.records) == 1
+    assert "3/3 rows" in caplog.text and "partition='train'" in caplog.text
+
+    # Partial tags on another partition keep tagged rows ahead of legacy rows and warn once with missing count.
+    caplog.clear()
+    partial = KVBatchMeta(
+        partition_id="val",
         keys=["legacy_b_0_0", "zzz_0_0", "legacy_a_0_0"],
         tags=[{}, {"gen_batch_seq": 0, "prompt_index": 0}, {"prompt_index": 0}],
     )
-    assert [partial.keys[i] for i in tq_utils.sort_diffusion_tq_meta_keys(partial)] == [
-        "zzz_0_0",
-        "legacy_a_0_0",
-        "legacy_b_0_0",
-    ]
+    with caplog.at_level(logging.WARNING, logger=tq_utils.logger.name):
+        assert [partial.keys[i] for i in tq_utils.sort_diffusion_tq_meta_keys(partial)] == [
+            "zzz_0_0",
+            "legacy_a_0_0",
+            "legacy_b_0_0",
+        ]
+        tq_utils.sort_diffusion_tq_meta_keys(partial)
+    assert len(caplog.records) == 1
+    assert "2/3 rows" in caplog.text and "partition='val'" in caplog.text
 
 
 def test_canonicalize_passthrough_for_singleton_batches():
