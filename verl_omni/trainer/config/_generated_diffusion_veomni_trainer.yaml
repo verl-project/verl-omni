@@ -47,7 +47,8 @@ actor_rollout_ref:
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
-      swiglu_mlp_implementation: eager
+      gated_mlp_implementation: null
+      swiglu_mlp_implementation: null
       rotary_pos_emb_implementation: eager
       load_balancing_loss_implementation: eager
       rms_norm_gated_implementation: eager
@@ -179,7 +180,8 @@ actor_rollout_ref:
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
-      swiglu_mlp_implementation: eager
+      gated_mlp_implementation: null
+      swiglu_mlp_implementation: null
       rotary_pos_emb_implementation: eager
       load_balancing_loss_implementation: eager
       rms_norm_gated_implementation: eager
