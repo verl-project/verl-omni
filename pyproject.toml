@@ -37,7 +37,7 @@ dependencies = [
     "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
     "torchdata",
     # Mirrors vllm-omni's requirements/common.txt bound at the pinned commit.
-    "transformers>=5.16.1,<5.20.0",
+    "transformers>=5.16.1,<5.23.0",
     "wandb",
     "swanlab>=0.10.3",
     "soundfile>=0.12.1",
@@ -49,8 +49,8 @@ dependencies = [
     "mathruler",
     "tensorboard",
     "TransferQueue==0.1.11",
-    "vllm==0.33.0",
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@6039984e397d3b4b28afd4538fa0207594e3ecba",
+    "vllm==0.34.0",
+    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@631f273e7b424a2a6344db69bda678127d30999f",
     "verl @ git+https://github.com/verl-project/verl.git@2b4ed6826a39205838d0ca004bdd942334dbe4b6",
 ]
 
