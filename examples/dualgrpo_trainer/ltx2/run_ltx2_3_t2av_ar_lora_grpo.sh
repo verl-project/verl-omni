@@ -8,6 +8,7 @@ set -x
 
 LTX_TASK=${LTX_TASK:-t2av}
 LTX_FREEZE_DIFFUSION=${LTX_FREEZE_DIFFUSION:-true}
+EXP_NAME=${EXP_NAME:-ltx2_3_t2av_ar_lora_grpo}
 
 WORKSPACE=${WORKSPACE:-$HOME}
 MODEL_PATH=${MODEL_PATH:-dg845/LTX-2.3-Diffusers}
@@ -33,7 +34,7 @@ fi
 train_path=$DATA_DIR/train.parquet
 test_path=$DATA_DIR/test.parquet
 
-output_dir=${OUTPUT_DIR:-outputs/ltx2_3_t2av_ar_lora_grpo}
+output_dir=${OUTPUT_DIR:-outputs/$EXP_NAME}
 checkpoint_dir=$output_dir/checkpoints
 run_timestamp=$(date +"%Y%m%d_%H%M")
 log_file=$output_dir/logs/$run_timestamp/${NODE_RANK:-0}.log
@@ -57,6 +58,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.model_type=diffusion_composite_model \
     actor_rollout_ref.model.path="$MODEL_PATH" \
     actor_rollout_ref.model.algorithm=dual_grpo \
+    algorithm.trainer_type=composite_policy_gradient \
     actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.freeze_diffusion=$LTX_FREEZE_DIFFUSION \
     actor_rollout_ref.model.use_remove_padding=True \
@@ -68,6 +70,10 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.ar.target_modules=all-linear \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.model.ar.optim.lr=2e-6 \
+    actor_rollout_ref.actor.optim.weight_decay=1e-4 \
+    actor_rollout_ref.actor.optim.betas="[0.9,0.999]" \
+    actor_rollout_ref.actor.optim.override_optimizer_config="{eps: 1e-8}" \
+    actor_rollout_ref.actor.optim.clip_grad=1.0 \
     actor_rollout_ref.model.fsdp_layer_prefixes="['transformer_blocks.']" \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.ppo_mini_batch_size=8 \
@@ -148,11 +154,11 @@ python3 -m verl_omni.trainer.main_diffusion \
     reward.aggregation=weighted_sum \
     trainer.logger='["console","swanlab"]' \
     trainer.project_name=dual_grpo \
-    trainer.experiment_name=ltx2_3_t2av_ar_lora_grpo \
+    trainer.experiment_name=$EXP_NAME \
     trainer.default_local_dir=$checkpoint_dir \
     trainer.log_val_generations=4 \
     trainer.video_fps=24 \
-    trainer.val_before_train=True \
+    trainer.val_before_train=False \
     trainer.n_gpus_per_node="$NUM_GPUS" \
     trainer.nnodes=1 \
     trainer.save_freq=50 \

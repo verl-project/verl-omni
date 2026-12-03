@@ -21,10 +21,10 @@ no separate `ar` reward term. The trainer averages that combined score over the
 `n` samples of each reasoning trace and uses the mean as the Gemma outcome
 reward. DiT training uses the per-sample combined score.
 
-- **AR + DiT joint LoRA** (`run_ltx2_3_t2av_lora.sh`): Gemma and the LTX
+- **AR + DiT joint training** (`run_ltx2_3_t2av_lora.sh`): Gemma and the LTX
   transformer both receive DualGRPO updates. Defaults are `rollout.m=4` and
   `rollout.n=4`.
-- **AR-only LoRA** (`run_ltx2_3_t2av_ar_lora_grpo.sh`): as known as prompt rewriter training,
+- **AR-only training** (`run_ltx2_3_*_ar*_grpo.sh`): as known as prompt rewriter training,
   sets `actor_rollout_ref.model.freeze_diffusion=True`, so only Gemma is updated.
   Rollout still samples audio-video for scoring. The wrapper raises
   `rollout.m=8` and sets `rollout.n=1` so each rewrite is scored once.
@@ -39,7 +39,8 @@ Use the same VidProM prompt split and parquet conversion as the LTX FlowGRPO
 recipe. Follow
 [Prepare data](../../flowgrpo_trainer/ltx2/README.md#prepare-data)
 in FlowGRPO recipe, then point `DATA_DIR` at
-`$WORKSPACE/data/vid_prompt/verl_omni` (T2AV default).
+`$WORKSPACE/data/vid_prompt/verl_omni` for T2AV task,
+or `$WORKSPACE/data/ltx2_ti2va/verl_omni` for TI2VA task.
 
 ## Install reward dependencies
 
@@ -55,21 +56,26 @@ Here are the training examples:
 ### AR + DiT joint T2AV
 
 ```bash
-bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh
+bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh # LoRA
 ```
 
-### AR-only T2AV
+### AR-only T2AV or TI2VA
 
 ```bash
-bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo.sh
+# T2AV
+bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo.sh # LoRA
+bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_grpo.sh # full weight
+
+# TI2VA
+bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_ti2va_ar_lora_grpo.sh # LoRA
 ```
 
-Both recipes default to 4 GPUs and rollout tensor parallel size 2. Accept
+All recipes default to 4 GPUs and rollout tensor parallel size 2. Accept
 `WORKSPACE`, `MODEL_PATH`, `DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`,
 `TOTAL_TRAINING_STEPS`, and `WANDB_MODE` through environment variables. Extra
 Hydra overrides can be appended to either command.
 
-Default geometry is 256×384, 81 frames, 24 fps, 24 training steps and 5
+Default geometry is 256×384, 81 frames, 24 fps, 100 training steps and 5
 validation steps, with three non-contiguous CPS transitions from
 `[0, 10)`. Outputs land under `OUTPUT_DIR`, including checkpoints and
 timestamped logs.
