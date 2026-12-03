@@ -34,6 +34,7 @@ def _compose_config(*overrides):
 def _frozen_diffusion_config(*overrides):
     """Shipped diffusion config with AR-only training and no load_format override."""
     return _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
         "actor_rollout_ref.model.train_ar=true",
         "actor_rollout_ref.model.freeze_diffusion=true",
         *overrides,
@@ -118,6 +119,7 @@ def test_frozen_diffusion_rejects_dummy_load_formats(load_format):
 
 def test_freeze_diffusion_still_requires_train_ar():
     config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
         "actor_rollout_ref.model.freeze_diffusion=true",
         "actor_rollout_ref.rollout.load_format=safetensors",
     )

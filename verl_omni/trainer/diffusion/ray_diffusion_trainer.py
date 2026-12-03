@@ -123,19 +123,21 @@ def validate_composite_policy_gradient_config(config) -> None:
 
     ``algorithm.trainer_type=composite_policy_gradient`` selects the composite trainer
     and requires ``actor_rollout_ref.model.train_ar=true``.
-    ``actor_rollout_ref.model.freeze_diffusion`` only applies to that composite path.
-    Freezing the DiT also requires a non-dummy ``actor_rollout_ref.rollout.load_format``.
+    ``actor_rollout_ref.model.freeze_diffusion`` only applies on that composite path and
+    also requires a non-dummy ``actor_rollout_ref.rollout.load_format``.
     """
     trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
+    if trainer_type != "composite_policy_gradient":
+        return
     train_ar = bool(OmegaConf.select(config, "actor_rollout_ref.model.train_ar", default=False))
     freeze_diffusion = bool(OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False))
-    if trainer_type == "composite_policy_gradient" and not train_ar:
+    if freeze_diffusion and not train_ar:
+        raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
+    if not train_ar:
         raise ValueError(
             "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
         )
-    if freeze_diffusion and not train_ar:
-        raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
-    if train_ar and freeze_diffusion:
+    if freeze_diffusion:
         # Require pretrained DiT weights when weight sync cannot supply them.
         # ``str(None)`` is ``"None"`` and would slip past a substring check.
         load_format = OmegaConf.select(config, "actor_rollout_ref.rollout.load_format", default="dummy")

@@ -219,7 +219,7 @@ def _run_ltx2_launcher(tmp_path, script_name, *, env_updates=None):
     ],
 )
 def test_ltx2_dual_launcher_uses_flowgrpo_combined_reward(tmp_path, script_name, task, freeze):
-    env_updates = {}
+    env_updates = {"LTX_TASK": task or "t2av"}
     if freeze is not None:
         env_updates["LTX_FREEZE_DIFFUSION"] = freeze
     overrides = _run_ltx2_launcher(tmp_path, script_name, env_updates=env_updates)
