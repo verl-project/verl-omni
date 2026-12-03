@@ -449,6 +449,71 @@ def test_deploy_config_omits_expert_parallel_by_default(monkeypatch):
     assert all("enable_expert_parallel" not in stage for stage in deploy["stages"])
 
 
+def _run_duplex_write_deploy_config(monkeypatch, *, num_workers=16, max_num_seqs=16):
+    """Generate the training deploy for a one-stage duplex pipeline with a session capacity."""
+    fake_self = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            tensor_model_parallel_size=2,
+            agent=types.SimpleNamespace(num_workers=num_workers),
+            max_model_len=8192,
+            max_num_batched_tokens=8192,
+            max_num_seqs=max_num_seqs,
+        ),
+        model_config=types.SimpleNamespace(lora={}, lora_rank=0),
+    )
+
+    class Adapter(OmniRolloutPipelineBase):
+        @classmethod
+        def build_stage_configs(cls, pipeline_mode="duplex"):
+            return [
+                types.SimpleNamespace(
+                    stage_id=0,
+                    execution_type=StageExecutionType.LLM_AR,
+                    final_output=True,
+                    final_output_type="text",
+                    sampling_constraints={},
+                )
+            ]
+
+        @classmethod
+        def get_pipeline_id(cls, pipeline_mode="duplex"):
+            return "minicpmo_4_5_duplex"
+
+        @classmethod
+        def get_stage_engine_extras(cls, stage_id, pipeline_mode="duplex"):
+            return {}
+
+        @classmethod
+        def deploy_config_overrides(cls, pipeline_mode="duplex"):
+            return {"session_mode": "duplex", "model_runner": "v2"}
+
+    monkeypatch.setenv(get_visible_devices_keyword(), "0,1,2,3")
+    engine_kwargs: dict = {"max_num_seqs": max_num_seqs, "max_model_len": 8192, "max_num_batched_tokens": 8192}
+    ARStrategy(fake_self)._write_deploy_config(engine_kwargs, "minicpmo_4_5_duplex", Adapter, "duplex")
+    with open(engine_kwargs["deploy_config"]) as handle:
+        return yaml.safe_load(handle), engine_kwargs
+
+
+def test_duplex_stage_runner_table_follows_the_session_capacity(monkeypatch):
+    """The stage's ``max_num_seqs`` must hold every session the deploy admits.
+
+    A parked session keeps its runner slot until the next step frees it, so a
+    table of 16 against 64 sessions overflows on the first wave.
+    """
+    deploy, engine_kwargs = _run_duplex_write_deploy_config(monkeypatch, num_workers=16, max_num_seqs=16)
+    assert deploy["duplex_session"]["max_sessions"] == 64
+    assert deploy["stages"][0]["engine_extras"]["max_num_seqs"] == 64
+    assert engine_kwargs["max_num_seqs"] is None
+    assert engine_kwargs["max_model_len"] == 8192
+
+
+def test_duplex_stage_runner_table_is_left_alone_without_a_capacity(monkeypatch):
+    """No worker count in the config: the stage keeps the rollout's max_num_seqs."""
+    deploy, engine_kwargs = _run_duplex_write_deploy_config(monkeypatch, num_workers=0, max_num_seqs=16)
+    assert deploy["stages"][0]["engine_extras"].get("max_num_seqs") is None
+    assert engine_kwargs["max_num_seqs"] == 16
+
+
 def test_duplex_session_capacity_follows_agent_workers():
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import (
         apply_duplex_session_capacity,
