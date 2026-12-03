@@ -83,6 +83,20 @@ def test_recipe_locks_rollout_and_validation_sampling(tmp_path):
     assert _value(overrides, "actor_rollout_ref.rollout.val_kwargs.top_k") is None
 
 
+def test_recipe_runs_stage_zero_with_cuda_graphs_in_the_memory_budget(tmp_path):
+    """Stage 0 runs compiled with CUDA graphs inside the colocated actor's memory budget.
+
+    Eager stage 0 has a 17 ms floor per step at batch 1. Graphs at
+    ``gpu_memory_utilization=0.45`` held 80 GB per GPU and the actor's log-prob
+    forward ran out of memory. 0.35 leaves about 3 GiB free at the actor's peak.
+    Synchronous scheduling drops one scheduler step per listening unit.
+    """
+    overrides = _recipe_overrides(tmp_path)
+    assert _value(overrides, "actor_rollout_ref.rollout.enforce_eager") == "false"
+    assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
+    assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling") == "false"
+
+
 def test_recipe_forwards_trailing_overrides_after_its_own(tmp_path):
     """A caller's overrides come last, so hydra applies them over the recipe's locks."""
     override = "actor_rollout_ref.rollout.val_kwargs.temperature=1.2"
