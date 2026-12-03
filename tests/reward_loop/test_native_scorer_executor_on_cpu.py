@@ -21,7 +21,7 @@ import pytest
 import torch
 
 from verl_omni.reward_loop import reward_model_executor as executor_module
-from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
+from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor, build_native_reward_executors
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import register_scorer
 from verl_omni.workers.config.reward import NativeRewardModelExecutorConfig, RewardModelSpec
@@ -554,3 +554,52 @@ def test_executor_config_rejects_bare_registered_names(model):
 )
 def test_executor_config_accepts_import_specs(model):
     assert NativeRewardModelExecutorConfig(model=model).model == model
+
+
+@pytest.mark.asyncio
+async def test_colocated_scorer_forward_waits_for_cancelled_peer_to_settle(monkeypatch):
+    monkeypatch.setattr(NativeRewardExecutor, "_placement_device", lambda self: torch.device("cpu"))
+    workers = build_native_reward_executors(
+        {
+            name: RewardModelSpec(name=name, backend="native", executor_config={"model": f"{_TEST_MODULE}:{model}"})
+            for name, model in (("first", "GatedScorer"), ("second", "AsyncGatedScorer"))
+        }
+    )
+    first, second = workers.values()
+    await asyncio.gather(first.wake_up(), second.wake_up())
+    first_call = asyncio.create_task(first.score({"i": 1}))
+    second_call = None
+    try:
+        await asyncio.wait_for(first._model.entered.wait(), timeout=5)
+        second_call = asyncio.create_task(second.score({"i": 2}))
+        async with asyncio.timeout(5):
+            while second.get_runtime_stats()["accepted_requests"] < 1:
+                await asyncio.sleep(0)
+        first_call.cancel()
+        await asyncio.sleep(0)
+        assert not first_call.done()
+        assert not second._model.entered.is_set()
+
+        first._model.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first_call
+        await asyncio.wait_for(second._model.entered.wait(), timeout=5)
+        second._model.release.set()
+        assert await second_call == {"score": 2}
+    finally:
+        first._model.release.set()
+        second._model.release.set()
+        await asyncio.gather(*(task for task in (first_call, second_call) if task is not None), return_exceptions=True)
+        await asyncio.gather(first.close(), second.close())
+
+
+@pytest.mark.asyncio
+async def test_colocated_executor_rejects_a_legacy_infer_adapter():
+    executors = build_native_reward_executors(
+        {
+            name: RewardModelSpec(name=name, backend="native", executor_config={"model": f"{_TEST_MODULE}:{model}"})
+            for name, model in (("scorer", "FakeScorer"), ("legacy", "LegacyModel"))
+        }
+    )
+    with pytest.raises(TypeError, match="Co-located native model 'legacy' must implement RewardScorer"):
+        await executors["legacy"].wake_up()
