@@ -11,6 +11,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
+from verl.utils.profiler import DistProfiler
 
 from verl_omni.workers.engine_workers import TrainingWorker
 
@@ -30,7 +31,7 @@ def worker():
         use_fused_kernels=False,
     )
     worker.loss_fn = Mock()
-    worker.profiler = Mock()
+    worker.profiler = DistProfiler(rank=0)
     worker.engine = SimpleNamespace(
         get_data_parallel_group=lambda: None,
         get_data_parallel_size=lambda: 1,
