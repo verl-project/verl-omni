@@ -64,6 +64,9 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   is 8097 tokens (96-id prefix + 8000-id high watermark + the sample slot);
 #   the earlier 4096 batched-token budget could not carry it, and max_model_len
 #   binds the window geometry, not the model's 40960 context.
+# - enforce_eager=false and gpu_memory_utilization=0.35: stage 0 uses CUDA
+#   graphs; 0.45 OOMs the colocated actor, 0.35 leaves about 3 GiB free.
+# - async_scheduling=false: the thinker samples in the step that schedules it.
 # - Sampling: rollouts at temperature 1.2 / top_p 1.0 / top_k 100; every
 #   validation pass (in-training and val_only) at temperature 0.7 / top_p 0.8.
 #   Both reach the engine. val_kwargs.top_k stays verl's default (-1, the
@@ -148,7 +151,7 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.rollout.top_k=100 \
     actor_rollout_ref.rollout.dtype=bfloat16 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=2 \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.45 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.35 \
     actor_rollout_ref.rollout.max_num_seqs=16 \
     actor_rollout_ref.rollout.max_model_len=8192 \
     actor_rollout_ref.rollout.max_num_batched_tokens=8192 \
@@ -157,7 +160,7 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.rollout.free_cache_engine=false \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.layered_summon=true \
-    actor_rollout_ref.rollout.enforce_eager=true \
+    actor_rollout_ref.rollout.enforce_eager=false \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \
     "actor_rollout_ref.rollout.agent.num_workers=${NUM_AGENT_WORKERS}" \
     actor_rollout_ref.rollout.agent.default_agent_loop=omni_duplex_agent \
@@ -166,6 +169,7 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name=minicpmo_4_5_duplex \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_mode=duplex \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_chunk=false \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling=false \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800 \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_pg_tokens=control \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
