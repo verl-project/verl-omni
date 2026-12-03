@@ -28,6 +28,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionT
 class _FakeTransferQueue:
     def __init__(self, items):
         self.items = {"train": items, "val": {}}
+        self._next_prompt_index = 0
 
     def kv_list(self):
         return deepcopy(self.items)
@@ -44,12 +45,16 @@ class _FakeTransferQueue:
         trajectories: int,
         global_steps: int = 1,
     ):
+        prompt_index = self._next_prompt_index
+        self._next_prompt_index += 1
         self.items["train"][uid] = {"is_prompt": True, "status": status, "global_steps": global_steps}
         for session_id in range(trajectories):
             self.items["train"][f"{uid}_{session_id}_0"] = {
                 "is_prompt": False,
                 "global_steps": global_steps,
                 "seq_len": 1,
+                "gen_batch_seq": 0,
+                "prompt_index": prompt_index,
             }
 
 

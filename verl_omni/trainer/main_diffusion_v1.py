@@ -32,9 +32,11 @@ from verl_omni.workers.config.reward import (
     get_reward_model_entries,
     get_streaming_reward_config,
     has_fsdp_reward_models,
+    normalize_reward_config,
     parse_reward_model_config,
     streaming_reward_enabled,
     validate_reward_model_terms,
+    warn_deprecated_reward_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,8 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
                 settings, model paths, and training hyperparameters.
         task_runner_class: For recipe to change TaskRunner.
     """
+    config = normalize_reward_config(config)
+    warn_deprecated_reward_config(config)
     streaming_reward_enabled(config)
     if get_streaming_reward_config(config).enabled:
         manager_class_fqn = OmegaConf.select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class")
@@ -243,6 +247,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
 

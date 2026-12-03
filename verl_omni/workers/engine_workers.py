@@ -17,12 +17,13 @@ import logging
 import math
 import os
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from itertools import chain
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from codetiming import Timer
@@ -74,6 +75,7 @@ from verl_omni.workers.config import (
 )
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig
 from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES
+from verl_omni.workers.diffusion_tq import materialize_diffusion_trajectory
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
@@ -103,6 +105,28 @@ async def _timed_await(name: str, timings: dict, coro):
         timings[name] = time.perf_counter() - start
 
 
+def _resolve_update_weights_mode(mode: str, rollout_config: Any) -> str:
+    """Resolve ``"auto"`` weight-update mode lazily from the configured checkpoint backend."""
+    return mode if mode != "auto" else rollout_config.checkpoint_engine.backend
+
+
+def _restore_expandable_segments_on_exit(fn):
+    """Disable expandable segments during naive weight sync and always restore on exit."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, global_steps: int = None, mode: str = "auto"):
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
+        if effective_mode != "naive":
+            return await fn(self, global_steps=global_steps, mode=mode)
+        set_expandable_segments(False)
+        try:
+            return await fn(self, global_steps=global_steps, mode=mode)
+        finally:
+            set_expandable_segments(True)
+
+    return wrapper
+
+
 def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     from verl.workers.engine.base import BaseEngine
 
@@ -128,6 +152,18 @@ def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     peft_model = get_peft_model_from_engine(engine)
     if peft_model is not None:
         yield peft_model
+
+
+def _with_materialized_trajectory(func):
+    """Run the worker's trajectory materializer before actor/ref computation."""
+
+    @functools.wraps(func)
+    def wrapper(self, data: TensorDict, *args, **kwargs):
+        if self._trajectory_materializer is not None:
+            data = self._trajectory_materializer(data)
+        return func(self, data, *args, **kwargs)
+
+    return wrapper
 
 
 def _with_routing_replay_flag(enabled: bool):
@@ -636,6 +672,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.ref: TrainingWorker = None
         self.teachers: dict[str, TrainingWorker] = {}
         self.rollout: BaseRollout = None
+        self._trajectory_materializer: Callable[[TensorDict], TensorDict] | None = None
         assert self.role in ["actor", "rollout", "ref", "teacher", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
@@ -685,6 +722,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             "diffusion_composite_model",
             "diffusion_dpo_model",
             "diffusion_nft_model",
+        )
+        self._trajectory_materializer = (
+            partial(materialize_diffusion_trajectory, fields=model_config.get("trajectory_fields"))
+            if is_diffusion
+            else None
         )
 
         # 1. build reference model
@@ -932,6 +974,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="ref"))
     @DistProfiler.annotate(color="olive", role="infer_ref_batch")
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=False)
     def infer_ref_batch(self, data: TensorDict) -> TensorDict:
         output = self.ref.infer_batch(data=data)
@@ -947,6 +990,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="blue", role="infer_actor_batch")
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def infer_actor_batch(self, data: TensorDict) -> TensorDict:
         output = self.actor.infer_batch(data)
@@ -988,6 +1032,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
         tu.assign_non_tensor(data, enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False))
@@ -1134,6 +1179,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @_restore_expandable_segments_on_exit
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
         """Update weights from trainer to rollout.
 
@@ -1160,7 +1206,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """
 
         # Resolve mode: "auto" falls back to config, explicit values take precedence
-        effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
 
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if effective_mode != "naive":
@@ -1209,7 +1255,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         timings: dict[str, float] = {}
         update_weights_start = time.perf_counter()
 
-        set_expandable_segments(False)
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
         # Read adapter metadata without triggering a collective parameter gather,
@@ -1389,7 +1434,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
-        set_expandable_segments(True)
 
         timings["update_weights_total"] = time.perf_counter() - update_weights_start
         logger.debug(

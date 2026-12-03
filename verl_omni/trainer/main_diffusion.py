@@ -27,14 +27,22 @@ from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
+    CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
+    use_composite_policy_gradient,
     validate_separate_config,
 )
 from verl_omni.utils.config import resolve_lora_config, validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
-from verl_omni.workers.config.reward import reward_pool_is_separate, reward_role_required, streaming_reward_enabled
+from verl_omni.workers.config.reward import (
+    normalize_reward_config,
+    reward_pool_is_separate,
+    reward_role_required,
+    streaming_reward_enabled,
+    warn_deprecated_reward_config,
+)
 
 
 def _count_controller_capture_ranges(profile_steps: list[int], profile_continuous_steps: bool) -> int:
@@ -135,8 +143,10 @@ def run_diffusion(config, task_runner_class=None) -> None:
                 settings, model paths, and training hyperparameters.
         task_runner_class: For recipe to change TaskRunner.
     """
+    config = normalize_reward_config(config)
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
+    warn_deprecated_reward_config(config)
     streaming_reward_enabled(config)
     validate_separate_config(config)
     enable_rl_insight(config)
@@ -188,9 +198,14 @@ def run_diffusion(config, task_runner_class=None) -> None:
 
 
 def _get_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type``."""
+    """Return the trainer class selected by ``algorithm.trainer_type``.
+
+    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
+    """
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
+        if use_composite_policy_gradient(config):
+            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         return DirectPreferenceRayTrainer

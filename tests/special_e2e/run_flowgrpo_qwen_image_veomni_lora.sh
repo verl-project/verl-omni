@@ -5,15 +5,17 @@
 #   parquet load -> vllm_omni rollout -> jpeg_compressibility rule reward ->
 #   flow_grpo -> VeOmni LoRA actor update -> adapter weight sync.
 #
-# Requires: veomni>=0.1.12 (veomni.lora), tiny Qwen-Image at
-#   ~/models/tiny-random/Qwen-Image (hf: tiny-random/Qwen-Image)
+# Requires veomni>=0.1.12 (veomni.lora) for BACKEND=veomni.
+# Set MODEL_PATH to reuse a tiny checkpoint instead of building one offline.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "${REPO_ROOT}"
+
+smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/veomni-lora-smoke.XXXXXX")
+trap 'rm -rf -- "${smoke_dir}"' EXIT
 NUM_GPUS=${NUM_GPUS:-2}
-MODEL_PATH=${MODEL_PATH:-${HOME}/models/tiny-random/Qwen-Image}
-TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer}
-DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_diffusion}
+DATA_DIR=${DATA_DIR:-${smoke_dir}/data}
 dummy_train_path=${TRAIN_FILES:-${DATA_DIR}/train.parquet}
 dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-2}
@@ -57,23 +59,29 @@ micro_bsz_per_gpu=1
 mini_bsz=$((micro_bsz_per_gpu * NUM_GPUS))
 train_batch_size=$((mini_bsz * n_resp_per_prompt))
 
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    MODEL_PATH="${smoke_dir}/model"
+    python3 tests/special_e2e/build_qwen_image_tiny_random.py --output-dir "${MODEL_PATH}" || exit 1
+fi
+TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer}
+
 python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --local_save_dir "${DATA_DIR}" \
-    --train_size "${train_batch_size}" \
+    --train_size "$((train_batch_size * TOTAL_TRAIN_STEPS))" \
     --val_size 4 \
-    --data_sources jpeg_compressibility
+    --data_sources jpeg_compressibility || exit 1
 
 python3 -m verl_omni.trainer.main_diffusion \
     trainer.use_v1=false \
     "${engine_args[@]}" \
     algorithm.adv_estimator=flow_grpo \
-    data.train_files=${dummy_train_path} \
-    data.val_files=${dummy_test_path} \
+    "data.train_files=${dummy_train_path}" \
+    "data.val_files=${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
     data.max_prompt_length=${max_prompt_length} \
     actor_rollout_ref.model.algorithm=flow_grpo \
-    actor_rollout_ref.model.path=${MODEL_PATH} \
-    actor_rollout_ref.model.tokenizer_path=${TOKENIZER_PATH} \
+    "actor_rollout_ref.model.path=${MODEL_PATH}" \
+    "actor_rollout_ref.model.tokenizer_path=${TOKENIZER_PATH}" \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.model.lora_rank=8 \
     actor_rollout_ref.model.lora_alpha=16 \

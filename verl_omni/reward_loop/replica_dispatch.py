@@ -92,12 +92,12 @@ async def dispatch_reward_groups(
             # Remote work can outlive a cancelled await; keep its ownership until completion.
             stopped = True
             cancellation = exc
-    for result in results:
-        if isinstance(result, ArtifactContractError):
-            raise result
+    fatal = next((result for result in results if isinstance(result, ArtifactContractError)), None)
+    if fatal is not None:
+        raise fatal
     if cancellation is not None:
         raise cancellation
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    failure = next((result for result in results if isinstance(result, BaseException)), None)
+    if failure is not None:
+        raise failure
     return {name: values[: len(data)] for name, values in outputs.items()}

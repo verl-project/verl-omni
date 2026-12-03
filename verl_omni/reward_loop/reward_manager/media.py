@@ -42,6 +42,7 @@ def _metadata_mapping(value):
 def _reward_extra_info(data_item) -> dict:
     """Copy metadata and project generated media, rejecting conflicting sources."""
     extra_info = _metadata_mapping(data_item.non_tensor_batch.get("extra_info"))
+    audio_layout = extra_info.get("audio_layout")
     tool_extra_fields = _metadata_mapping(data_item.non_tensor_batch.get("tool_extra_fields"))
     tensor_fields = data_item.batch if data_item.batch is not None else {}
     artifact_keys = {
@@ -65,11 +66,8 @@ def _reward_extra_info(data_item) -> dict:
     extra_info.update({key: value for key, value in tool_extra_fields.items() if key not in generated_media_keys})
     for key in generated_media_keys:
         tool_value = tool_extra_fields.get(key)
-        value = tensor_fields.get(key)
-        if value is None:
-            value = data_item.non_tensor_batch.get(key)
-        if value is None:
-            value = tool_value
+        candidates = (tensor_fields.get(key), data_item.non_tensor_batch.get(key), tool_value)
+        value = next((candidate for candidate in candidates if candidate is not None), None)
         if value is None:
             continue
         if tool_value is not None and tool_value is not value:
@@ -86,4 +84,14 @@ def _reward_extra_info(data_item) -> dict:
         raise ArtifactContractError(str(error)) from error
     if artifacts:
         extra_info["media_artifacts"] = artifacts
+    if "audio" not in artifacts and extra_info.get("audio") is not None:
+        for fields in (tensor_fields, data_item.non_tensor_batch, tool_extra_fields):
+            declared_layout = fields.get("audio_layout")
+            if declared_layout is None:
+                continue
+            if audio_layout is not None and not np.array_equal(audio_layout, declared_layout):
+                raise ArtifactContractError("Conflicting rollout media field 'audio_layout'")
+            audio_layout = declared_layout
+        if audio_layout is not None:
+            extra_info["audio_layout"] = audio_layout
     return extra_info
