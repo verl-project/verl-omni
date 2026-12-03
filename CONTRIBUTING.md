@@ -40,8 +40,8 @@ pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
 Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
-sanity hooks, and incremental `check-pr-lint`) and `Protect CI checks`, while
-the persistent `auto-lint` label re-runs them automatically on every push;
+sanity hooks, CI-policy enforcement, and incremental `check-pr-lint`), while
+the persistent `auto-lint` label re-runs it automatically on every push;
 labeled GPU or NPU workflows also run `Lint` before allocating accelerator
 runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,

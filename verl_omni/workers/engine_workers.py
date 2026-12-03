@@ -417,7 +417,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
             )
             mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size()
 
-        # make iterator
+        return_model_output = tu.get(data, key="return_model_output", default=False)
+        if return_model_output and (
+            epochs != 1
+            or not 0 < batch_size_per_dp == mini_batch_size_per_gpu
+            or dataloader_kwargs.get("shuffle", False)
+            or set(dataloader_kwargs) - {"shuffle"}
+        ):
+            raise ValueError("Returning training model output requires one sequential optimizer batch.")
         dataloader = tu.make_iterator(
             data,
             mini_batch_size=mini_batch_size_per_gpu,
@@ -474,7 +481,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
                             )
                     append_to_dict(metrics, output)
 
-                output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
+                if return_model_output:
+                    output = output_lst[0]
+                    tu.assign_non_tensor_data(output, key="metrics", val=metrics)
+                else:
+                    output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
                 output = None
         return output
@@ -484,6 +495,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
     def train_batch(self, data: TensorDict) -> TensorDict:
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
+        return_model_output = tu.get(data, key="return_model_output", default=False)
+        if return_model_output and not getattr(self.engine, "supports_training_model_output", False):
+            raise ValueError("This engine does not support returning detached training model output.")
         # global_token_num should be a list of number of tokens of each seq in this batch
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
@@ -512,8 +526,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
             Timer(name="train_batch", logger=None) as timer,
         ):
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
-            # containing loss, model_output and metrics
-            # for training, we only care about loss and metrics
         delta_time = timer.last
 
         update_lr_scheduler = tu.get(data, key="update_lr_scheduler", default=False)
@@ -524,8 +536,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
             lr = None
 
         if self.engine.is_mp_src_rank_with_outputs():
-            # we don't need model_output in training. Maybe we change out mind later
-            output.pop("model_output")
+            model_output = output.pop("model_output")
+            if return_model_output:
+                # The engine already detached these outputs before the pipeline schedule stored them.
+                output["model_output"] = {
+                    key: model_output[key] for key in ("log_probs", "entropy") if key in model_output
+                }
             if lr is not None:
                 output["metrics"]["lr"] = lr
             final_output = self._postprocess_output(
