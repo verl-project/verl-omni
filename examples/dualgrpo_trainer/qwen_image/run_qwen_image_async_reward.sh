@@ -65,6 +65,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.actor.optim.lr=3e-5 \
     actor_rollout_ref.model.ar.optim.lr=5e-6 \
+    algorithm.trainer_type=composite_policy_gradient \
     actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \

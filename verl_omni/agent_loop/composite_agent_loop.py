@@ -425,7 +425,11 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
 
         ar_reward_extra_info: dict[str, Any] = {AR_REWARD_KEY: ar_reward_score}
         sub_prefix = AR_REWARD_KEY if detach_from_diffusion else "reward/"
-        for key in reward_extra_infos[0].keys():
+
+        # extract shared keys from all reward_extra_infos,
+        # some images may have reward/<name>/errors while others don't.
+        shared_keys = [key for key in reward_extra_infos[0] if all(key in info for info in reward_extra_infos)]
+        for key in shared_keys:
             if key == reward_key or not key.startswith(sub_prefix):
                 continue
             sub_scores = np.array([info[key] for info in reward_extra_infos], dtype=object)

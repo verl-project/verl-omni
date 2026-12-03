@@ -43,12 +43,15 @@ text_encoder_subfolder: text_encoder
 # Subfolder containing the diffusion transformer weights/config.
 transformer_subfolder: transformer
 
-# Jointly train an AR text encoder with the DiT. When true, main_diffusion
-# selects CompositePolicyGradientRayTrainer; keep false for diffusion-only runs.
+# Jointly train an AR text encoder with the DiT. Required with
+# algorithm.trainer_type=composite_policy_gradient, which selects
+# CompositePolicyGradientRayTrainer. Keep false for diffusion-only runs.
 train_ar: false
 
 # Joint training or AR-only training only (requires train_ar=true): skip DiT PG, skip building
-# the DiT training engine, and keep the composite stage on AR.
+# the DiT training engine, and keep the composite stage on AR. Weight sync then exports only
+# text_encoder.*, so rollout.load_format must be non-dummy (for example safetensors) and the
+# rollout must load pretrained DiT weights itself.
 freeze_diffusion: false
 
 # Diffusers attention backend.

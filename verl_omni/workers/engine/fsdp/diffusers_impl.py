@@ -2067,7 +2067,10 @@ class CompositeFSDPEngine(BaseEngine):
             return nullcontext()
 
         ar_ctx = self.ar_engine.disable_adapter()
-        if self.dit_engine is not None:
+        # freeze_diffusion: no DiT engine — AR PEFT only.
+        if self.dit_engine is None:
+            return ar_ctx
+        else:
             dit_ctx = self.dit_engine.disable_adapter()
 
         class _CombinedAdapterCtx:
