@@ -34,7 +34,11 @@ one engine-resident session per episode next to the engine process:
   answers ``action_capture_not_retained`` and re-sort the scopes
   chronologically by ``(epoch, turn_id, emission_ns)``;
 - close every session before returning, so the engine's weight-sync fence
-  (``weight_sync_sessions_open``) is never tripped by this driver.
+  (``weight_sync_sessions_open``) is never tripped by this driver;
+- bound the concurrently open sessions per worker process
+  (``VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER``, unbounded by default).
+  Keep ``workers × bound ≤ duplex_session.max_sessions`` so a gathered batch
+  waits for an open slot instead of racing ``capacity_exhausted``.
 
 The whole episode runs server-side to keep the 1 s submits off verl's
 cross-process transport; the agent loop makes one Ray call per episode batch.
@@ -45,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import struct
 from collections.abc import Mapping
 from typing import Any
@@ -71,6 +76,8 @@ _TERMINAL_DRAIN_MAX_SCOPES = 64
 #: session slots; retry ``capacity_exhausted`` opens instead of failing episodes.
 _DUPLEX_OPEN_RETRY_S = 2.0
 _DUPLEX_OPEN_WAIT_S = 180.0
+#: Per-process cap on concurrently open duplex sessions. Unset means unbounded.
+_DUPLEX_OPEN_BOUND_ENV = "VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER"
 
 
 class DuplexEpisodeError(RuntimeError):
@@ -85,6 +92,23 @@ def speak_wait_seconds(run_spec: Mapping[str, Any]) -> float:
     feed_s = len(chunks) * _DUPLEX_CHUNK_SECONDS
     tail_s = float(run_spec.get("tail_horizon_s", _DEFAULT_TAIL_HORIZON_S))
     return min(requested, feed_s + tail_s)
+
+
+def _max_open_sessions_per_worker() -> int | None:
+    """Per-process cap on concurrently open duplex sessions, or ``None`` when unset.
+
+    A malformed value fails the episode. Unset or empty means unbounded.
+    """
+    raw = os.environ.get(_DUPLEX_OPEN_BOUND_ENV, "")
+    if not raw.strip():
+        return None
+    try:
+        bound = int(raw)
+    except ValueError:
+        raise ValueError(f"{_DUPLEX_OPEN_BOUND_ENV} must be an integer, got {raw!r}") from None
+    if bound < 1:
+        raise ValueError(f"{_DUPLEX_OPEN_BOUND_ENV} must be >= 1, got {bound}")
+    return bound
 
 
 def _pcm_f32le_bytes(samples: Any) -> bytes:
@@ -112,6 +136,12 @@ class DuplexStrategy(ARStrategy):
 
     #: The duplex engine patches nothing on the model runner.
     patches_model_runner = False
+
+    def __init__(self, server: Any) -> None:
+        super().__init__(server)
+        # One gate per process loop. Created on first use so import stays sync.
+        self._open_slot_gate: asyncio.Semaphore | None = None
+        self._open_slot_gate_loop: asyncio.AbstractEventLoop | None = None
 
     @staticmethod
     def engine_client_cls() -> type:
@@ -176,6 +206,7 @@ class DuplexStrategy(ARStrategy):
         speech_chunk_span: tuple[int, int] | None = None
         session = None
         consumer: asyncio.Task | None = None
+        slot_held = False
         try:
             # No ``instructions`` key: an explicit value silences the engine's
             # native duplex pipeline (zero ``response.listen`` events, empty
@@ -194,6 +225,8 @@ class DuplexStrategy(ARStrategy):
                 session_config["top_p"] = float(run_spec["top_p"])
             if run_spec.get("top_k") is not None:
                 session_config["top_k"] = int(run_spec["top_k"])
+            await self._acquire_open_slot(episode_id)
+            slot_held = True
             session = await self._open_session_with_slot_wait(duplex_omni, session_config)
             speak_onset: dict[str, float] = {}
             consumer = asyncio.create_task(self._consume_events(session, speak_onset, episode_id))
@@ -245,6 +278,9 @@ class DuplexStrategy(ARStrategy):
                     await asyncio.to_thread(self._drain_terminal, duplex_omni, session.session_id)
                 except Exception:
                     logger.exception("duplex episode %s: terminal drain failed", episode_id)
+            if slot_held:
+                slot_held = False
+                self._release_open_slot()
         if not record_wires:
             raise DuplexEpisodeError(
                 f"duplex episode {episode_id} produced no action-record scopes; capture must be on"
@@ -269,6 +305,26 @@ class DuplexStrategy(ARStrategy):
                 "requires output_mode=duplex from engine start"
             )
         return engine
+
+    async def _acquire_open_slot(self, episode_id: str) -> None:
+        """Wait for one open-session slot when the per-worker bound is set."""
+        bound = _max_open_sessions_per_worker()
+        if bound is None:
+            return
+        loop = asyncio.get_running_loop()
+        gate = self._open_slot_gate
+        if gate is None or self._open_slot_gate_loop is not loop:
+            gate = asyncio.Semaphore(bound)
+            self._open_slot_gate = gate
+            self._open_slot_gate_loop = loop
+        if gate.locked():
+            logger.debug("duplex episode %s: waiting for an open-session slot (bound %d)", episode_id, bound)
+        await gate.acquire()
+
+    def _release_open_slot(self) -> None:
+        """Release the open-session slot this episode held."""
+        if self._open_slot_gate is not None:
+            self._open_slot_gate.release()
 
     async def _open_session_with_slot_wait(self, duplex_omni: Any, config: Mapping[str, Any]) -> Any:
         """Open a session, retrying ``capacity_exhausted`` until the deadline.

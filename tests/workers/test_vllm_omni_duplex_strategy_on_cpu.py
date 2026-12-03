@@ -102,6 +102,7 @@ class FakeHandle:
             return
         self.closed = True
         self.close_reason = reason
+        self._engine.concurrent_opens -= 1
         self._queue.put_nowait(_Event("session.closed"))
 
     async def events(self):
@@ -130,8 +131,8 @@ class _RecordSet:
 class FakeDuplexOmni:
     """Engine fake: opens scripted sessions; the terminal cache drains post-close.
 
-    ``terminal_wires`` holds the sealed scopes most-recent-first (the engine's
-    drain order); ``open_errors`` replays one error per ``open_session`` call
+    ``terminal_wires`` is the template copied into each session's cache at
+    open. ``open_errors`` replays one error per ``open_session`` call
     (``None`` entries open normally).
     """
 
@@ -150,8 +151,11 @@ class FakeDuplexOmni:
         self.open_errors = list(open_errors) if open_errors is not None else []
         self.handles: list[FakeHandle] = []
         self.open_configs: list[dict] = []
+        self.terminal_caches: dict[str, list[dict]] = {}
         #: ``(session_id, session_closed_at_call)`` per terminal-cache collect.
         self.terminal_collect_log: list[tuple[str, bool]] = []
+        self.concurrent_opens = 0
+        self.max_concurrent_opens = 0
 
     async def open_session(self, config, **kwargs):
         if self.open_errors:
@@ -161,16 +165,20 @@ class FakeDuplexOmni:
         self.open_configs.append(dict(config))
         handle = FakeHandle(self, f"duplex-{len(self.handles)}", script=self.script)
         self.handles.append(handle)
+        self.terminal_caches[handle.session_id] = [dict(wire) for wire in self.terminal_wires]
+        self.concurrent_opens += 1
+        self.max_concurrent_opens = max(self.max_concurrent_opens, self.concurrent_opens)
         return handle
 
     def collect_action_records(self, session_id, response_id=None, **kwargs):
-        handle = self.handles[-1] if self.handles else None
+        handle = next((item for item in self.handles if item.session_id == session_id), None)
         self.terminal_collect_log.append((session_id, bool(handle is not None and handle.closed)))
         if handle is None or not handle.closed:
             raise AssertionError("terminal-cache collect before the session closed")
-        if not self.terminal_wires:
+        cache = self.terminal_caches.get(session_id) or []
+        if not cache:
             raise _SessionError("action_capture_not_retained")
-        wire = dict(self.terminal_wires.pop(0))
+        wire = dict(cache.pop(0))
         wire["session_id"] = session_id
         return _RecordSet(wire)
 
@@ -585,7 +593,7 @@ async def test_engine_error_cancels_the_feed_and_surfaces_once():
     assert handle.closed
     assert len(handle.appends) < 20
     # The failure path still drains the sealed cache after close.
-    assert engine.terminal_wires == []
+    assert engine.terminal_caches[handle.session_id] == []
     assert engine.terminal_collect_log
     assert all(closed for _, closed in engine.terminal_collect_log)
 
@@ -718,3 +726,65 @@ async def test_unbounded_terminal_cache_fails_loudly():
             await strategy.run_duplex_episode(_run_spec())
     finally:
         _restore(strategy)
+
+
+@pytest.mark.asyncio
+async def test_open_slot_bound_waves_the_episodes(monkeypatch):
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "2")
+    engine = FakeDuplexOmni(script=["session.closed"])
+    strategy = _strategy(engine)
+    try:
+        results = await asyncio.gather(
+            *[strategy.run_duplex_episode(_run_spec(episode_id=f"ep-{index}")) for index in range(6)]
+        )
+    finally:
+        _restore(strategy)
+    assert len(results) == 6
+    assert engine.max_concurrent_opens == 2
+
+
+@pytest.mark.asyncio
+async def test_without_the_bound_all_episodes_open_at_once(monkeypatch):
+    monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", raising=False)
+    engine = FakeDuplexOmni(script=["session.closed"])
+    strategy = _strategy(engine)
+    try:
+        results = await asyncio.gather(
+            *[strategy.run_duplex_episode(_run_spec(episode_id=f"ep-{index}")) for index in range(6)]
+        )
+    finally:
+        _restore(strategy)
+    assert len(results) == 6
+    assert engine.max_concurrent_opens == 6
+
+
+@pytest.mark.asyncio
+async def test_open_slot_bound_releases_on_episode_failure(monkeypatch):
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "1")
+    engine = FakeDuplexOmni(script=["session.closed"])
+    strategy = _strategy(engine)
+    bad_spec = _run_spec(
+        episode_id="ep-bad",
+        axis="interruption",
+        event=interruption_event(),
+        chunks=[{"pcm": [0.0] * 160, "is_speech": False} for _ in range(2)],
+        inject={"delay_s": 0.0},
+        speak_wait_horizon_s=2.0,
+    )
+    try:
+        outcomes = await asyncio.gather(
+            strategy.run_duplex_episode(bad_spec),
+            strategy.run_duplex_episode(_run_spec(episode_id="ep-good")),
+            return_exceptions=True,
+        )
+    finally:
+        _restore(strategy)
+    assert isinstance(outcomes[0], DuplexEpisodeError)
+    assert isinstance(outcomes[1], dict)
+    assert engine.max_concurrent_opens == 1
+
+
+def test_invalid_bound_env_fails_fast(monkeypatch):
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "two")
+    with pytest.raises(ValueError, match="VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER"):
+        strategy_module._max_open_sessions_per_worker()
