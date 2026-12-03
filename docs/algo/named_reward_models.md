@@ -799,8 +799,9 @@ complete native replica, and native models cannot overlap an engine allocation.
 
 Class-based native scorers can share a bundle by selecting the same single
 index, for example `placement.devices: [0]` on both models. One worker owns
-separate executors and queues for those scorers and runs one `score_batch`
-call at a time. Each reward term keeps its weight, error handling, and metrics.
+separate executors and queues for those scorers. It serializes `score_batch`
+with device-side load, wake, offload, close and cache cleanup. Each reward term
+keeps its weight, error handling, and metrics.
 Co-located scorers must use the same `offload` setting and static dispatch
 (omit `dispatch_batch_size`). The bundle must fit all active scorers together.
 Legacy `infer()` adapters, multi-device deployments, and FSDP groups require

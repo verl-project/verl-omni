@@ -160,7 +160,8 @@ class NativeRewardExecutor:
       the sync entrypoint pins one loop per process, and the worker path runs
       on the worker's stable loop.
     - Each scorer has one microbatch consumer. Co-located scorers share a
-      worker-local lock across those consumers.
+      worker-local lock for forwards and device-side lifecycle operations.
+      Admission and draining run outside that lock.
     """
 
     def __init__(self, spec: RewardModelSpec, *, forward_lock: asyncio.Lock | None = None):
@@ -271,9 +272,11 @@ class NativeRewardExecutor:
             # Ownership precedes load(): a load failing after placing weights
             # still reaches close() through _fail_closed.
             self._model = scorer
-            await self._call(scorer.load, device)
+            async with self._forward_lock or nullcontext():
+                await self._call(scorer.load, device)
         elif self._supports_cpu_offload(self._model):
-            await self._call(self._model.wake_up)
+            async with self._forward_lock or nullcontext():
+                await self._call(self._model.wake_up)
         if self._microbatcher is None:
             self._microbatcher = ScorerMicrobatcher(
                 self._model.score_batch,
@@ -338,13 +341,14 @@ class NativeRewardExecutor:
                     # retryably instead of being scored out under the idle wait.
                     await self._microbatcher.pause()
                 await self._idle.wait()
-                if self._microbatcher is not None:
-                    await self._sleep_scorer()
-                else:
-                    # Legacy adapter leg — dropped at post-window cleanup (#723).
-                    await self._sleep_legacy_model()
-                if self.spec.device_type != "cpu":
-                    _empty_accelerator_cache()
+                async with self._forward_lock or nullcontext():
+                    if self._microbatcher is not None:
+                        await self._sleep_scorer()
+                    else:
+                        # Legacy adapter leg — dropped at post-window cleanup (#723).
+                        await self._sleep_legacy_model()
+                    if self.spec.device_type != "cpu":
+                        _empty_accelerator_cache()
             except BaseException:
                 await self._fail_closed()
                 raise
@@ -411,9 +415,10 @@ class NativeRewardExecutor:
         microbatcher, self._microbatcher = self._microbatcher, None
         if microbatcher is not None:
             await microbatcher.close()
-        await self._dispose(model)
-        if self.spec.device_type != "cpu":
-            _empty_accelerator_cache()
+        async with self._forward_lock or nullcontext():
+            await self._dispose(model)
+            if self.spec.device_type != "cpu":
+                _empty_accelerator_cache()
 
     @classmethod
     async def _dispose(cls, model) -> None:
