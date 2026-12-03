@@ -21,24 +21,18 @@ from types import SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
+from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
 from verl_omni.utils.determinism import prepare_determinism
 
 _ROOT = Path(__file__).resolve().parents[2]
-_DETERMINISM_ENV = (
-    "VERL_FULL_DETERMINISM",
-    "VLLM_BATCH_INVARIANT",
-    "PYTHONHASHSEED",
-    "VERL_SEED",
-    "VLLM_ALLREDUCE_USE_SYMM_MEM",
-    "VLLM_USE_AOT_COMPILE",
-    "CUBLAS_WORKSPACE_CONFIG",
-)
+_DETERMINISM_ENV = (*BATCH_INVARIANT_ENV, "VERL_FULL_DETERMINISM", "PYTHONHASHSEED", "VERL_SEED")
 
 
 @pytest.fixture(autouse=True)
 def _clear_determinism_env(monkeypatch):
     for name in _DETERMINISM_ENV:
+        monkeypatch.setenv(name, "original")
         monkeypatch.delenv(name, raising=False)
 
 
@@ -88,7 +82,11 @@ def _entrypoint_stubs():
             validate_separate_config=lambda config: None,
         ),
         "verl_omni.utils.config": _module(
-            "verl_omni.utils.config", resolve_lora_config=lambda config: None, validate_config=lambda config: None
+            "verl_omni.utils.config",
+            determinism_requested=lambda config: False,
+            export_full_determinism_env=lambda config: False,
+            resolve_lora_config=lambda config: None,
+            validate_config=lambda config: None,
         ),
         "verl_omni.utils.diffusion_attention": _module(
             "verl_omni.utils.diffusion_attention", validate_attention_consistency=lambda config: None
@@ -167,14 +165,25 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
     assert events[:3] == ["determinism", "ray_init", "runner"]
 
 
-def test_real_config_exports_determinism_env_to_ray_runtime():
+@pytest.mark.parametrize(
+    "config_path, expects_validation_seed",
+    [
+        ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", True),
+        ("verl_omni/trainer/config/_generated_omni_trainer.yaml", False),
+    ],
+)
+def test_real_config_exports_determinism_env_to_ray_runtime(config_path, expects_validation_seed):
     from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 
-    config = OmegaConf.load(_ROOT / "verl_omni/trainer/config/_generated_diffusion_trainer.yaml")
+    config = OmegaConf.load(_ROOT / config_path)
     config.trainer.determinism.enable = True
     config.trainer.determinism.seed = 314
 
     assert prepare_determinism(config) is True
+    if expects_validation_seed:
+        assert config.actor_rollout_ref.rollout.val_kwargs.seed == 314
+    else:
+        assert "seed" not in config.actor_rollout_ref.rollout.val_kwargs
     runtime_env = get_ppo_ray_runtime_env()
     env_vars = runtime_env["env_vars"]
 
