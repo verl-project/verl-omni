@@ -326,6 +326,14 @@ class ARStrategy(OmniStrategyBase):
         if callable(overrides_hook):
             deploy_dict.update(overrides_hook(pipeline_mode))
         apply_duplex_session_capacity(deploy_dict, self.server.config)
+        session_capacity = (
+            duplex_session_capacity(self.server.config) if deploy_dict.get("session_mode") == "duplex" else None
+        )
+        if session_capacity is not None:
+            # A parked session keeps its runner slot until the next step frees
+            # it, so the table has to hold every session admitted in that wave.
+            stage_extras[policy_stage_id].setdefault("max_num_seqs", session_capacity)
+            engine_kwargs["max_num_seqs"] = None
         async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk"))
         if async_chunk is not None:
             deploy_dict["async_chunk"] = async_chunk
