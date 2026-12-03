@@ -45,7 +45,7 @@ def _write(config: Any, path: tuple[str, ...], value: Any) -> None:
     if OmegaConf.is_config(config):
         node = config
         for part in path[:-1]:
-            if part not in node:
+            if part not in node or node[part] is None:
                 with open_dict(node):
                     node[part] = {}
             node = node[part]
@@ -54,7 +54,9 @@ def _write(config: Any, path: tuple[str, ...], value: Any) -> None:
         return
     node = config
     for part in path[:-1]:
-        node = node.setdefault(part, {})
+        if node.get(part) is None:
+            node[part] = {}
+        node = node[part]
     node[path[-1]] = value
 
 
@@ -111,6 +113,19 @@ def _reward_rollout_paths(config: Any) -> list[tuple[str, ...]]:
     return paths
 
 
+def _validation_seed_path(config: Any) -> tuple[str, ...] | None:
+    val_kwargs = _read(config, ("actor_rollout_ref", "rollout", "val_kwargs"), _MISSING)
+    if val_kwargs is _MISSING:
+        return None
+    target = _read(val_kwargs, ("_target_",), None)
+    if (
+        target != "verl_omni.workers.config.diffusion.DiffusionSamplingConfig"
+        and _read(val_kwargs, ("seed",), _MISSING) is _MISSING
+    ):
+        return None
+    return ("actor_rollout_ref", "rollout", "val_kwargs", "seed")
+
+
 def prepare_determinism(config: Any) -> bool:
     """Apply the configured determinism policy and export worker switches."""
     seed = _policy_seed(config)
@@ -119,26 +134,27 @@ def prepare_determinism(config: Any) -> bool:
 
     engine_paths = _engine_paths(config)
     reward_paths = _reward_rollout_paths(config)
+    validation_seed_path = _validation_seed_path(config)
     seed_paths = [
         (("actor_rollout_ref", "rollout", "seed"), 42),
         (("actor_rollout_ref", "rollout", "algo", "sde_window_seed"), None),
-        (("actor_rollout_ref", "rollout", "val_kwargs", "seed"), None),
         (("actor_rollout_ref", "actor", "data_loader_seed"), 42),
         (("data", "seed"), None),
         *[((*path, "seed"), 42) for path in engine_paths],
         *[((*path, "seed"), 42) for path in reward_paths],
     ]
+    if validation_seed_path is not None:
+        seed_paths.append((validation_seed_path, None))
     for path, default in seed_paths:
         _check_seed(config, path, default, seed)
 
     _write(config, ("actor_rollout_ref", "rollout", "full_determinism"), True)
     _write(config, ("actor_rollout_ref", "rollout", "seed"), seed)
-    for path in (
-        ("actor_rollout_ref", "rollout", "algo", "sde_window_seed"),
-        ("actor_rollout_ref", "rollout", "val_kwargs", "seed"),
-    ):
-        if _read(config, path[:-1], _MISSING) is not _MISSING:
-            _write(config, path, seed)
+    window_seed_path = ("actor_rollout_ref", "rollout", "algo", "sde_window_seed")
+    if _read(config, window_seed_path[:-1], _MISSING) is not _MISSING:
+        _write(config, window_seed_path, seed)
+    if validation_seed_path is not None:
+        _write(config, validation_seed_path, seed)
     for path in engine_paths:
         _write(config, (*path, "full_determinism"), True)
         _write(config, (*path, "seed"), seed)

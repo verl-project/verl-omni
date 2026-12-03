@@ -18,6 +18,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
+from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
 from verl_omni.utils.determinism import determinism_generator, prepare_determinism
 
@@ -59,15 +60,8 @@ def _config(*, enable=True, seed=42, rollout_seed=42, data_seed=None):
 
 @pytest.fixture(autouse=True)
 def _clear_determinism_env(monkeypatch):
-    for name in (
-        "VERL_FULL_DETERMINISM",
-        "VLLM_BATCH_INVARIANT",
-        "PYTHONHASHSEED",
-        "VERL_SEED",
-        "VLLM_ALLREDUCE_USE_SYMM_MEM",
-        "VLLM_USE_AOT_COMPILE",
-        "CUBLAS_WORKSPACE_CONFIG",
-    ):
+    for name in (*BATCH_INVARIANT_ENV, "VERL_FULL_DETERMINISM", "PYTHONHASHSEED", "VERL_SEED"):
+        monkeypatch.setenv(name, "original")
         monkeypatch.delenv(name, raising=False)
 
 
@@ -175,6 +169,16 @@ def test_enabled_switch_handles_dotted_reward_model_names():
     assert "ocr" not in config.reward.models
     assert config.reward.models["ocr.v1"].rollout.seed == 7
     assert config.reward.models["ocr.v1"].rollout.full_determinism is True
+
+
+def test_enabled_switch_normalizes_null_named_reward_rollout():
+    config = _config(seed=7)
+    config.reward.models.ocr.rollout = None
+
+    prepare_determinism(config)
+
+    assert config.reward.models.ocr.rollout.seed == 7
+    assert config.reward.models.ocr.rollout.full_determinism is True
 
 
 def test_enabled_switch_rejects_megatron_engine_config():
