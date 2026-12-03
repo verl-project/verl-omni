@@ -703,6 +703,30 @@ def test_ltx2_rollout_adapter_configure_flow_grpo() -> None:
     assert pipeline._flow_grpo_sde_contiguous is True
     assert pipeline._flow_grpo_logprobs is True
     assert pipeline._flow_grpo_seed == 104
+
+
+def test_ltx2_rollout_adapter_null_window_seed_uses_default() -> None:
+    pipeline = object.__new__(LTX23PipelineWithLogProb)
+    req = SimpleNamespace(
+        sampling_params=SimpleNamespace(
+            output_type="image",
+            guidance_scale=4.0,
+            extra_args={
+                "noise_level": 0.5,
+                "sde_type": "cps",
+                "sde_window_size": 4,
+                "sde_window_range": [2, 12],
+                "sde_contiguous": True,
+                "logprobs": True,
+                "sde_window_seed": None,
+                "global_steps": 5,
+            },
+        )
+    )
+
+    pipeline._configure_flow_grpo(req)
+
+    assert pipeline._flow_grpo_seed == 46
     assert req.sampling_params.extra_args["video_cfg_scale"] == 4.0
     assert req.sampling_params.extra_args["audio_cfg_scale"] == 4.0
     assert req.sampling_params.extra_args["video_stg_scale"] == 0.0
