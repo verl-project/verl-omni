@@ -4,7 +4,7 @@
 # load a PEFT checkpoint into a full-weight Gemma module.
 set -euo pipefail
 
-export NUM_GPUS=8
+export NUM_GPUS="${NUM_GPUS:-8}"
 export LTX_TASK="${LTX_TASK:-t2av}"
 export LTX_FREEZE_DIFFUSION="${LTX_FREEZE_DIFFUSION:-true}"
 # Force the full-weight experiment name; do not inherit a LoRA EXP_NAME.
