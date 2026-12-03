@@ -139,20 +139,14 @@ class VeOmniDiffusionEngine(BaseEngine):
         ops_kwargs = {
             name: getattr(self.engine_config, name) for name in ops_fields if hasattr(self.engine_config, name)
         }
-        has_gated = hasattr(self.engine_config, "gated_mlp_implementation")
-        has_swiglu = hasattr(self.engine_config, "swiglu_mlp_implementation")
-        if has_gated or has_swiglu:
-            gated_val = getattr(self.engine_config, "gated_mlp_implementation", None)
-            swiglu_val = getattr(self.engine_config, "swiglu_mlp_implementation", None)
-            if gated_val is not None:
-                resolved_mlp = gated_val
-            elif swiglu_val is not None:
-                resolved_mlp = swiglu_val
-            else:
-                resolved_mlp = "eager"
-            for field_name in ("gated_mlp_implementation", "swiglu_mlp_implementation"):
-                if field_name in ops_fields:
-                    ops_kwargs[field_name] = resolved_mlp
+        mlp_impl = getattr(self.engine_config, "gated_mlp_implementation", None)
+        if mlp_impl is None:
+            mlp_impl = getattr(self.engine_config, "swiglu_mlp_implementation", None)
+        if mlp_impl is None:
+            mlp_impl = "eager"
+        for field_name in ("gated_mlp_implementation", "swiglu_mlp_implementation"):
+            if field_name in ops_fields:
+                ops_kwargs[field_name] = mlp_impl
         ops_kwargs["attn_implementation"] = _veomni_attn_implementation(self.engine_config.attn_implementation)
         return OpsImplementationConfig(**ops_kwargs)
 
