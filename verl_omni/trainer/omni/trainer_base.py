@@ -25,18 +25,18 @@ from functools import partial
 
 from omegaconf import OmegaConf
 from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, create_colocated_worker_cls
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
-from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
 
+from verl_omni.reward_loop.profiler import ProfiledRewardLoopManager as RewardLoopManager
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.profiling.llm_server import ProfiledLLMServerManager as LLMServerManager
 
 __all__ = ["OmniPPOTrainer"]
 
