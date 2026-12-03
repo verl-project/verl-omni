@@ -109,6 +109,42 @@ class TestDiffusionLossConfig:
         with pytest.raises(ValueError, match=match):
             DiffusionLossConfig(**kwargs)
 
+    @pytest.mark.parametrize("loss_mode", ["omni_nft", "magi2_diffusion_nft"])
+    def test_joint_modality_loss_values(self, loss_mode):
+        cfg = DiffusionLossConfig(
+            loss_mode=loss_mode,
+            video_weight=0.25,
+            audio_weight=0.75,
+            video_ref_kl_coef=1e-4,
+            audio_ref_kl_coef=2e-4,
+        )
+        assert cfg.video_weight == pytest.approx(0.25)
+        assert cfg.audio_weight == pytest.approx(0.75)
+
+    @pytest.mark.parametrize("loss_mode", ["omni_nft", "magi2_diffusion_nft"])
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"video_weight": -1.0},
+            {"audio_weight": float("nan")},
+            {"video_weight": 0.0, "audio_weight": 0.0},
+            {"video_ref_kl_coef": -1.0},
+            {"audio_ref_kl_coef": float("inf")},
+        ],
+    )
+    def test_invalid_joint_modality_values_raise(self, loss_mode, kwargs):
+        with pytest.raises(ValueError):
+            DiffusionLossConfig(loss_mode=loss_mode, **kwargs)
+
+    def test_unused_modality_values_do_not_restrict_other_loss_modes(self):
+        cfg = DiffusionLossConfig(
+            loss_mode="flow_grpo",
+            video_weight=-1.0,
+            audio_weight=0.0,
+            video_ref_kl_coef=-1.0,
+        )
+        assert cfg.loss_mode == "flow_grpo"
+
     def test_dance_grpo_loss_mode(self):
         cfg = DiffusionLossConfig(loss_mode="dance_grpo")
         assert cfg.loss_mode == "dance_grpo"

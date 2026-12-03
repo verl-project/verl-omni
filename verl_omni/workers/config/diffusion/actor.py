@@ -56,7 +56,7 @@ class DiffusionLossConfig(BaseConfig):
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
     awm_kl_coef: float = 0.1
-    # OmniNFT-only modality weights and reference regularization coefficients.
+    # Joint video-audio modality weights and reference regularization coefficients.
     video_weight: float = 1.0
     audio_weight: float = 1.0
     video_ref_kl_coef: float = 0.0
@@ -70,6 +70,7 @@ class DiffusionLossConfig(BaseConfig):
             "grpo_guard",
             "diffusion_nft",
             "omni_nft",
+            "magi2_diffusion_nft",
             "dgpo",
             "crd",
             "awm",
@@ -103,6 +104,13 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        if self.loss_mode in ("omni_nft", "magi2_diffusion_nft"):
+            if not all(math.isfinite(w) and w >= 0 for w in (self.video_weight, self.audio_weight)):
+                raise ValueError("Video and audio weights must be finite and non-negative.")
+            if self.video_weight + self.audio_weight <= 0:
+                raise ValueError("At least one modality weight must be positive.")
+            if not all(math.isfinite(c) and c >= 0 for c in (self.video_ref_kl_coef, self.audio_ref_kl_coef)):
+                raise ValueError("Video and audio reference KL coefficients must be finite and non-negative.")
 
 
 @dataclass

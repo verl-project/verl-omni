@@ -247,6 +247,16 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
     worker = object.__new__(worker_cls)
     captured = {}
     img_shapes = [(1, 32, 32), (1, 64, 64)]
+    magi2_fields = {
+        "video_latents_clean": torch.zeros(3, 2, 4, 4),
+        "audio_latents_clean": torch.zeros(5, 4),
+        "train_timesteps": torch.tensor([700, 300]),
+        "prompt_embeds": torch.zeros(6, 8),
+        "prompt_embeds_mask": torch.ones(6, dtype=torch.bool),
+        "ref_image_feat": torch.zeros(3, 8),
+        "ref_image_feat_len": torch.tensor([3]),
+        "ref_image_special_token_embedding": torch.zeros(8),
+    }
     internal = SimpleNamespace(
         prompt_ids=torch.tensor([[1, 2]]),
         response_diffusion_output=torch.zeros(1, 3, 2, 2),
@@ -260,6 +270,7 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
             "img_shapes": img_shapes,
             "audio_sample_rate": 32_000,
             "unrelated_metadata": "do-not-forward",
+            **magi2_fields,
         },
     )
 
@@ -284,7 +295,11 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
         "audio_sample_rate": 32_000,
         "min_global_steps": 3,
         "max_global_steps": 3,
+        **magi2_fields,
     }
+    for key, value in magi2_fields.items():
+        assert torch.equal(field["extra_fields"][key], value)
+
     assert "unrelated_metadata" not in field["extra_fields"]
     assert field["condition_image_latents"].shape == (4096, 64)
     assert field["audio"].shape == (1, 16)

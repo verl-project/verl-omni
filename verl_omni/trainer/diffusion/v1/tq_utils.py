@@ -31,6 +31,63 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+MAGI2_REQUIRED_TRAINING_FIELDS = (
+    "video_latents_clean",
+    "audio_latents_clean",
+    "train_timesteps",
+    "prompt_embeds",
+    "prompt_embeds_mask",
+)
+
+MAGI2_OPTIONAL_TRAINING_FIELDS = (
+    "ref_image_feat",
+    "ref_image_feat_len",
+    "ref_image_special_token_embedding",
+)
+
+
+def _promote_magi2_training_fields(extra_fields: list, batch_dict: dict[str, torch.Tensor]) -> set[str]:
+    fields = set(MAGI2_REQUIRED_TRAINING_FIELDS + MAGI2_OPTIONAL_TRAINING_FIELDS)
+    rows = [row if isinstance(row, dict) else {} for row in extra_fields]
+
+    if not any(fields.intersection(row) for row in rows):
+        return set()
+
+    for name in MAGI2_REQUIRED_TRAINING_FIELDS:
+        missing = [index for index, row in enumerate(rows) if name not in row]
+        if missing:
+            raise ValueError(f"MAGI-2 training field {name!r} is missing from rows {missing}.")
+
+    optional_presence = [[name in row for name in MAGI2_OPTIONAL_TRAINING_FIELDS] for row in rows]
+    if any(any(presence) and not all(presence) for presence in optional_presence):
+        raise ValueError("MAGI-2 reference-image fields must be present together.")
+
+    has_reference = [any(presence) for presence in optional_presence]
+    if any(has_reference) and not all(has_reference):
+        raise ValueError("MAGI-2 reference-image fields must be present in every batch row.")
+
+    promoted = set()
+    for name in MAGI2_REQUIRED_TRAINING_FIELDS + MAGI2_OPTIONAL_TRAINING_FIELDS:
+        if name in MAGI2_OPTIONAL_TRAINING_FIELDS and not any(has_reference):
+            continue
+
+        values = [row[name] for row in rows]
+        if not all(isinstance(value, torch.Tensor) for value in values):
+            raise TypeError(f"MAGI-2 training field {name!r} must contain tensors.")
+
+        first = values[0]
+        if any(
+            value.shape != first.shape or value.dtype != first.dtype or value.device != first.device
+            for value in values[1:]
+        ):
+            raise ValueError(f"MAGI-2 training field {name!r} has inconsistent tensor metadata.")
+
+        batch_dict[name] = torch.stack(values)
+        promoted.add(name)
+
+    return promoted
+
+
 def diffusion_persisted_tq_fields(
     algorithm: Literal["policy_gradient", "direct_preference"],
 ) -> list[str]:
@@ -218,16 +275,22 @@ def diffusion_tq_batch_to_dataproto(
     # diffusion compute path can read min/max_global_steps and reward_extra_info.
     extra_fields_arr = non_tensor_batch.pop("extra_fields", None)
     if extra_fields_arr is not None:
-        for i, extra in enumerate(extra_fields_arr.tolist()):
+        extra_rows = extra_fields_arr.tolist()
+        promoted = _promote_magi2_training_fields(extra_rows, batch_dict)
+
+        for i, extra in enumerate(extra_rows):
             if not isinstance(extra, dict):
                 continue
             for k, v in extra.items():
+                if k in promoted:
+                    continue
                 if k not in non_tensor_batch:
                     non_tensor_batch[k] = np.full(len(extra_fields_arr), None, dtype=object)
                 non_tensor_batch[k][i] = v
-
-    batch = TensorDict(batch_dict, batch_size=len(keys))
-    return DataProto(batch=batch, non_tensor_batch=non_tensor_batch)
+    return DataProto(
+        batch=TensorDict(batch_dict, batch_size=len(keys)),
+        non_tensor_batch=non_tensor_batch,
+    )
 
 
 def put_dataproto_fields_to_tq(

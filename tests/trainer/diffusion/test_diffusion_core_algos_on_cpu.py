@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from verl_omni.trainer.diffusion import diffusion_algos
 from verl_omni.workers.config.diffusion.actor import DiffusionActorConfig, DiffusionLossConfig
@@ -80,10 +81,90 @@ def test_omni_nft_loss_with_declared_config(overrides):
         assert prediction.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("weights", [(1.0, 1.0), (2.0, 1.0), (0.0, 1.0), (1.0, 0.0)])
+def test_magi2_diffusion_nft_loss(weights):
+    config = DiffusionActorConfig(
+        strategy="fsdp2",
+        rollout_n=1,
+        diffusion_loss=DiffusionLossConfig(
+            loss_mode="magi2_diffusion_nft",
+            video_weight=weights[0],
+            audio_weight=weights[1],
+            video_ref_kl_coef=1e-4,
+            audio_ref_kl_coef=2e-4,
+        ),
+    )
+    model_output = {}
+    predictions = []
+
+    for modality, length in (("video", 3), ("audio", 2)):
+        prediction = torch.full((2, length, 4), 0.2, requires_grad=True)
+        predictions.append(prediction)
+        model_output.update(
+            {
+                f"{modality}_forward_prediction": prediction,
+                f"{modality}_old_prediction": torch.zeros_like(prediction),
+                f"{modality}_ref_forward_prediction": torch.zeros_like(prediction),
+                f"{modality}_x0": torch.zeros_like(prediction),
+                f"{modality}_xt": torch.ones_like(prediction),
+                f"{modality}_t_expanded": torch.full((2, 1, 1), 0.5),
+            }
+        )
+
+    reward_prob = torch.tensor(
+        [
+            [[0.1, 0.9], [0.3, 0.7]],
+            [[0.2, 0.8], [0.4, 0.6]],
+        ]
+    )
+
+    selected_step = 1
+    selected_reward_prob = reward_prob[:, selected_step]
+
+    result = diffusion_algos.get_diffusion_loss_fn("magi2_diffusion_nft")(
+        config=config,
+        model_output=model_output,
+        data=TensorDict({"reward_prob": selected_reward_prob}, batch_size=[2]),
+    )
+
+    for index, modality in enumerate(("video", "audio")):
+        prefix = f"{modality}_"
+        expected_policy, _, _ = diffusion_algos.OmniNFTLoss._compute_modality_loss(
+            **{
+                key: model_output[prefix + key]
+                for key in (
+                    "forward_prediction",
+                    "old_prediction",
+                    "ref_forward_prediction",
+                    "x0",
+                    "xt",
+                    "t_expanded",
+                )
+            },
+            reward_prob=selected_reward_prob[:, index],
+            config=config,
+        )
+        assert result.metrics[f"actor/{modality}/policy_loss"] == pytest.approx(expected_policy.item())
+
+    expected = (
+        weights[0] * (result.metrics["actor/video/policy_loss"] + 1e-4 * result.metrics["actor/video/ref_kl_loss"])
+        + weights[1] * (result.metrics["actor/audio/policy_loss"] + 2e-4 * result.metrics["actor/audio/ref_kl_loss"])
+    ) / sum(weights)
+
+    assert result.loss.item() == pytest.approx(expected)
+    result.loss.backward()
+
+    for prediction, weight in zip(predictions, weights, strict=True):
+        assert prediction.grad is not None
+        assert torch.isfinite(prediction.grad).all()
+        assert (prediction.grad.abs().sum() > 0).item() == (weight > 0)
+
+
+@pytest.mark.parametrize("loss_name", ["omni_nft", "magi2_diffusion_nft"])
 @pytest.mark.parametrize("actor_config", [{}, {"enable_timestep_staging": False}, {"enable_timestep_staging": True}])
-def test_omni_nft_trainer_rejects_timestep_staging(actor_config):
+def test_nft_trainer_rejects_timestep_staging(loss_name, actor_config):
     config = OmegaConf.create({"algorithm": {}, "actor_rollout_ref": {"actor": actor_config}})
-    loss = diffusion_algos.get_diffusion_loss_fn("omni_nft")
+    loss = diffusion_algos.get_diffusion_loss_fn(loss_name)
     if actor_config.get("enable_timestep_staging", False):
         with pytest.raises(ValueError, match="actor_rollout_ref.actor.enable_timestep_staging=False"):
             loss.validate_trainer_config(config)
@@ -91,12 +172,12 @@ def test_omni_nft_trainer_rejects_timestep_staging(actor_config):
         loss.validate_trainer_config(config)
 
 
+@pytest.mark.parametrize("loss_name", ["omni_nft", "magi2_diffusion_nft"])
 @pytest.mark.parametrize("key,value", [("train_timestep_range", [0, 2]), ("train_timestep_count", 2)])
-def test_omni_nft_retains_base_trainer_validation(key, value):
-    """OmniNFT keeps the base rejection of the DGPO/AWM timestep knobs."""
+def test_nft_retains_base_trainer_validation(loss_name, key, value):
     config = OmegaConf.create({"algorithm": {key: value}, "actor_rollout_ref": {"actor": {}}})
     with pytest.raises(ValueError, match=f"algorithm.{key} is only used by the dgpo, awm and crd losses"):
-        diffusion_algos.get_diffusion_loss_fn("omni_nft").validate_trainer_config(config)
+        diffusion_algos.get_diffusion_loss_fn(loss_name).validate_trainer_config(config)
 
 
 @pytest.mark.parametrize("norm_adv_by_std_in_grpo", [True, False])
@@ -250,7 +331,6 @@ def _dual_grpo_actor_config():
 
 
 def test_dual_grpo_dit_matches_flow_grpo() -> None:
-    from tensordict import TensorDict
 
     config = _dual_grpo_actor_config()
     old_log_prob = torch.tensor([0.1, -0.2, 0.3, 0.0])
@@ -1256,3 +1336,57 @@ def test_dance_grpo_advantage_return(norm_adv_by_std_in_grpo: bool, global_std: 
     )
 
     assert advantages.shape == returns.shape == (batch_size, steps)
+
+
+def test_magi2_adapter_preserves_native_dtypes():
+    from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
+
+    assert Magi2DiffusionNFTAdapter.preserve_module_dtype()
+    assert Magi2DiffusionNFTAdapter.preserve_fsdp_parameter_dtypes()
+
+
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp1", "ddp"])
+def test_magi2_adapter_rejects_unsupported_strategy(strategy):
+    from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
+
+    with pytest.raises(NotImplementedError, match="only FSDP2"):
+        Magi2DiffusionNFTAdapter.validate_engine_config(
+            SimpleNamespace(strategy=strategy, ulysses_sequence_parallel_size=1)
+        )
+
+
+@pytest.mark.parametrize("model_dtype", ["bfloat16", "bf16"])
+def test_magi2_adapter_accepts_fsdp2(model_dtype):
+    from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
+
+    Magi2DiffusionNFTAdapter.validate_engine_config(
+        SimpleNamespace(
+            strategy="fsdp2",
+            ulysses_sequence_parallel_size=1,
+            model_dtype=model_dtype,
+        )
+    )
+
+
+@pytest.mark.parametrize("model_dtype", ["fp32", "float16", "float32", "fp16"])
+def test_magi2_adapter_rejects_unsupported_model_dtype(model_dtype):
+    from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
+
+    with pytest.raises(ValueError, match="requires engine model_dtype"):
+        Magi2DiffusionNFTAdapter.validate_engine_config(
+            SimpleNamespace(
+                strategy="fsdp2",
+                ulysses_sequence_parallel_size=1,
+                model_dtype=model_dtype,
+            )
+        )
+
+
+@pytest.mark.parametrize("ulysses_size", [2, 4, 8])
+def test_magi2_adapter_rejects_ulysses_parallelism(ulysses_size):
+    from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
+
+    with pytest.raises(NotImplementedError, match="Ulysses"):
+        Magi2DiffusionNFTAdapter.validate_engine_config(
+            SimpleNamespace(strategy="fsdp2", ulysses_sequence_parallel_size=ulysses_size)
+        )

@@ -17,6 +17,12 @@ They use the dedicated token-ID-native H3 AgentLoop; see the
 [MiniMax H3 recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md) for model staging, data
 preparation, and launch instructions.
 
+MAGI-2 Preview also has a DiffusionNFT recipe using the native vLLM-Omni
+pipeline and ImageBind audio-video reward:
+[`magi2/run_magi2_diffusion_nft_v1.sh`](magi2/run_magi2_diffusion_nft_v1.sh).
+See the [MAGI-2 recipe README](magi2/README.md) for checkpoint staging,
+dataset requirements, configuration constraints, and validation status.
+
 MiniMax-H3-Image (6-step PDD text-to-image and edit) has a dense-text OCR LoRA recipe:
 [`minimax_h3_image/run_minimax_h3_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh).
 See the

@@ -72,6 +72,126 @@ def test_tq_conversion_forwards_field_projection_and_unpacks_extra_fields(monkey
     assert data.non_tensor_batch["reward_extra_info"].tolist() == [{"ocr": 0.25}, {"ocr": 0.75}]
 
 
+def test_tq_conversion_promotes_magi2_training_fields(monkeypatch):
+    fields = {
+        "video_latents_clean": torch.randn(2, 3, 2, 4, 4),
+        "audio_latents_clean": torch.randn(2, 5, 4),
+        "train_timesteps": torch.tensor([900.0, 500.0]),
+        "prompt_embeds": torch.randn(2, 6, 8),
+        "prompt_embeds_mask": torch.ones(2, 6, dtype=torch.long),
+        "ref_image_feat": torch.randn(2, 3, 8),
+        "ref_image_feat_len": torch.tensor([3, 3]),
+        "ref_image_special_token_embedding": torch.randn(2, 8),
+    }
+    extras = [
+        {
+            **{name: value[index] for name, value in fields.items()},
+            "reward_extra_info": {"sample": index},
+        }
+        for index in range(2)
+    ]
+
+    monkeypatch.setattr(
+        tq_utils.tq,
+        "kv_batch_get",
+        lambda **kwargs: {"extra_fields": extras},
+    )
+
+    data = tq_utils.diffusion_tq_batch_to_dataproto(
+        SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+        select_fields=["extra_fields"],
+    )
+
+    for name, expected in fields.items():
+        assert torch.equal(data.batch[name], expected)
+
+    assert data.non_tensor_batch["reward_extra_info"].tolist() == [
+        {"sample": 0},
+        {"sample": 1},
+    ]
+
+
+def test_tq_conversion_rejects_incomplete_magi2_training_fields(monkeypatch):
+    extras = [
+        {
+            "video_latents_clean": torch.randn(3, 2, 4, 4),
+        },
+        {},
+    ]
+
+    monkeypatch.setattr(
+        tq_utils.tq,
+        "kv_batch_get",
+        lambda **kwargs: {"extra_fields": extras},
+    )
+
+    with pytest.raises(ValueError, match="video_latents_clean"):
+        tq_utils.diffusion_tq_batch_to_dataproto(
+            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            select_fields=["extra_fields"],
+        )
+
+
+def test_tq_conversion_rejects_partial_magi2_reference_fields(monkeypatch):
+    required = {
+        "video_latents_clean": torch.randn(3, 2, 4, 4),
+        "audio_latents_clean": torch.randn(5, 4),
+        "train_timesteps": torch.tensor([900.0, 500.0]),
+        "prompt_embeds": torch.randn(6, 8),
+        "prompt_embeds_mask": torch.ones(6, dtype=torch.long),
+    }
+    extras = [
+        {
+            **required,
+            "ref_image_feat": torch.randn(3, 8),
+        },
+        dict(required),
+    ]
+
+    monkeypatch.setattr(
+        tq_utils.tq,
+        "kv_batch_get",
+        lambda **kwargs: {"extra_fields": extras},
+    )
+
+    with pytest.raises(ValueError, match="reference-image fields"):
+        tq_utils.diffusion_tq_batch_to_dataproto(
+            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            select_fields=["extra_fields"],
+        )
+
+
+def test_tq_conversion_rejects_reference_fields_missing_from_first_row(monkeypatch):
+    required = {
+        "video_latents_clean": torch.randn(3, 2, 4, 4),
+        "audio_latents_clean": torch.randn(5, 4),
+        "train_timesteps": torch.tensor([900.0, 500.0]),
+        "prompt_embeds": torch.randn(6, 8),
+        "prompt_embeds_mask": torch.ones(6, dtype=torch.long),
+    }
+    reference = {
+        "ref_image_feat": torch.randn(3, 8),
+        "ref_image_feat_len": torch.tensor(3),
+        "ref_image_special_token_embedding": torch.randn(8),
+    }
+    extras = [
+        dict(required),
+        {**required, **reference},
+    ]
+
+    monkeypatch.setattr(
+        tq_utils.tq,
+        "kv_batch_get",
+        lambda **kwargs: {"extra_fields": extras},
+    )
+
+    with pytest.raises(ValueError, match="reference-image fields"):
+        tq_utils.diffusion_tq_batch_to_dataproto(
+            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            select_fields=["extra_fields"],
+        )
+
+
 def test_canonicalize_orders_rows_prompt_major_and_keeps_tag_alignment():
     meta = KVBatchMeta(
         partition_id="train",

@@ -1406,6 +1406,64 @@ class OmniNFTLoss(DiffusionNFTLoss):
         return batch
 
 
+@register_diffusion_loss("magi2_diffusion_nft")
+class Magi2DiffusionNFTLoss(OmniNFTLoss):
+    required_model_output_keys = tuple(
+        f"{modality}_{key}"
+        for modality in ("video", "audio")
+        for key in (
+            "forward_prediction",
+            "old_prediction",
+            "ref_forward_prediction",
+            "x0",
+            "xt",
+            "t_expanded",
+        )
+    )
+
+    def __call__(self, *, config, model_output, data) -> DiffusionLossResult:
+        self.validate_inputs(
+            loss_name="magi2_diffusion_nft",
+            model_output=model_output,
+            data=data,
+        )
+        reward_prob = data["reward_prob"]
+        losses = {}
+        metrics = {}
+
+        if reward_prob.ndim != 2 or reward_prob.shape[-1] != 2:
+            raise ValueError("MAGI-2 reward_prob must have shape [B, 2].")
+
+        for modality_index, modality in enumerate(("video", "audio")):
+            prefix = f"{modality}_"
+            modality_reward_prob = reward_prob[:, modality_index]
+            policy, ref, details = OmniNFTLoss._compute_modality_loss(
+                **{
+                    key: model_output[prefix + key]
+                    for key in (
+                        "forward_prediction",
+                        "old_prediction",
+                        "ref_forward_prediction",
+                        "x0",
+                        "xt",
+                        "t_expanded",
+                    )
+                },
+                reward_prob=modality_reward_prob,
+                config=config,
+            )
+            losses[modality] = policy + getattr(config.diffusion_loss, f"{modality}_ref_kl_coef") * ref
+            metrics[f"actor/{modality}/policy_loss"] = policy.detach().item()
+            for name, value in details.items():
+                metrics[f"actor/{modality}/{name}"] = value.detach().item()
+
+        loss_cfg = config.diffusion_loss
+        weight_sum = max(loss_cfg.video_weight + loss_cfg.audio_weight, 1e-8)
+        loss = (loss_cfg.video_weight * losses["video"] + loss_cfg.audio_weight * losses["audio"]) / weight_sum
+        metrics["actor/total_loss"] = loss.detach().item()
+        return DiffusionLossResult(loss=loss, metrics=metrics)
+
+
 @register_diffusion_loss("dgpo")
 class DGPOLoss(DiffusionLossFn):
     """DGPO group-level direct preference objective (Luo et al., arXiv:2510.08425).

@@ -129,6 +129,14 @@ class DiffusionModelBase(ABC):
         return
 
     @classmethod
+    def uses_native_model_inputs(cls) -> bool:
+        return False
+
+    @classmethod
+    def prepare_native_model_inputs(cls, module, model_config, micro_batch, step, loss_context):
+        raise NotImplementedError
+
+    @classmethod
     def configure_gradient_checkpointing(cls, module, engine_config) -> None:
         """Enable standard checkpointing unless the NFT adapter overrides it."""
         module.enable_gradient_checkpointing()
@@ -189,6 +197,18 @@ class DiffusionModelBase(ABC):
         return True
 
     @classmethod
+    def use_meta_init_for_custom_module(cls) -> bool:
+        return False
+
+    @classmethod
+    def preserve_module_dtype(cls) -> bool:
+        return False
+
+    @classmethod
+    def preserve_fsdp_parameter_dtypes(cls) -> bool:
+        return False
+
+    @classmethod
     def get_fsdp_ignored_module_names(cls, model_config) -> list[str]:
         """Submodule name components to leave unsharded under FSDP2 (default: none).
 
@@ -204,6 +224,12 @@ class DiffusionModelBase(ABC):
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Validate LoRA settings; default no-op. Override for rollout-sync-constrained models."""
         return
+
+    @classmethod
+    def build_lora_module(
+        cls, module: torch.nn.Module, model_config: DiffusionModelConfig
+    ) -> Optional[torch.nn.Module]:
+        return None
 
     @classmethod
     def prepare_processor_files(cls, model_path: str) -> Optional[str]:

@@ -81,41 +81,49 @@ class LoRAAdapterMixin:
     """Backend-agnostic helpers for named PEFT/LoRA policy adapters."""
 
     def _build_lora_module(self, module):
-        lora_settings = resolve_lora_config(self.model_config)
-        lora_adapter_path = lora_settings.adapter_path
-        policy_state_adapters = lora_settings.adapters
-        extra_adapters = tuple(adapter for adapter in policy_state_adapters if adapter not in ("default", "reference"))
-        primary_adapter = policy_state_adapters[0]
-        if lora_adapter_path is not None:
-            from verl.utils.fs import copy_to_local
+        from verl_omni.pipelines.model_base import DiffusionModelBase
 
-            print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
-            local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.model_config.use_shm)
+        model_cls = DiffusionModelBase.get_class(self.model_config)
+        custom_module = model_cls.build_lora_module(module, self.model_config)
 
-            # diffusers auto-names an unnamed first adapter "default_0"; name it explicitly.
-            module.load_lora_adapter(local_adapter_path, adapter_name=primary_adapter)
-            peft_config = getattr(module, "peft_config", {}).get(primary_adapter, None)
-            for adapter_name in extra_adapters:
-                if peft_config is not None and adapter_name not in getattr(module, "peft_config", {}):
-                    module.add_adapter(peft_config, adapter_name=adapter_name)
+        if custom_module is not None:
+            module = custom_module
         else:
-            lora_config = {
-                "r": lora_settings.rank,
-                "lora_alpha": lora_settings.alpha,
-                "init_lora_weights": self.model_config.lora_init_weights,
-                "target_modules": convert_to_regular_types(self.model_config.target_modules),
-                "target_parameters": convert_to_regular_types(self.model_config.target_parameters),
-                "exclude_modules": convert_to_regular_types(self.model_config.exclude_modules),
-                "bias": "none",
-            }
-            module.add_adapter(LoraConfig(**lora_config), adapter_name="default")
-            for adapter_name in extra_adapters:
-                module.add_adapter(LoraConfig(**lora_config), adapter_name=adapter_name)
+            lora_settings = resolve_lora_config(self.model_config)
+            lora_adapter_path = lora_settings.adapter_path
+            policy_state_adapters = lora_settings.adapters
+            extra_adapters = tuple(
+                adapter for adapter in policy_state_adapters if adapter not in ("default", "reference")
+            )
+            primary_adapter = policy_state_adapters[0]
 
-        # Adapters beyond the first skip peft's base-dtype cast; align them before sharding.
+            if lora_adapter_path is not None:
+                from verl.utils.fs import copy_to_local
+
+                print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
+                local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.model_config.use_shm)
+                module.load_lora_adapter(local_adapter_path, adapter_name=primary_adapter)
+                peft_config = getattr(module, "peft_config", {}).get(primary_adapter, None)
+                for adapter_name in extra_adapters:
+                    if peft_config is not None and adapter_name not in getattr(module, "peft_config", {}):
+                        module.add_adapter(peft_config, adapter_name=adapter_name)
+            else:
+                lora_config = {
+                    "r": lora_settings.rank,
+                    "lora_alpha": lora_settings.alpha,
+                    "init_lora_weights": self.model_config.lora_init_weights,
+                    "target_modules": convert_to_regular_types(self.model_config.target_modules),
+                    "target_parameters": convert_to_regular_types(self.model_config.target_parameters),
+                    "exclude_modules": convert_to_regular_types(self.model_config.exclude_modules),
+                    "bias": "none",
+                }
+                module.add_adapter(LoraConfig(**lora_config), adapter_name="default")
+                for adapter_name in extra_adapters:
+                    module.add_adapter(LoraConfig(**lora_config), adapter_name=adapter_name)
+
         cast_adapter_params_to_base(module)
 
-        if "default" in policy_state_adapters and hasattr(module, "set_adapter"):
+        if "default" in resolve_lora_config(self.model_config).adapters and hasattr(module, "set_adapter"):
             module.set_adapter("default")
 
         lora_dtype = getattr(self.model_config, "lora_dtype", None)

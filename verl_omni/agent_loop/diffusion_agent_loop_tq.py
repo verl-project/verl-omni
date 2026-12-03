@@ -280,6 +280,20 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 media_value = extra.get(media_key)
                 if media_key in extra and not isinstance(media_value, torch.Tensor):
                     extra_fields_out[media_key] = media_value
+
+            for training_field in (
+                "video_latents_clean",
+                "audio_latents_clean",
+                "train_timesteps",
+                "prompt_embeds",
+                "prompt_embeds_mask",
+                "ref_image_feat",
+                "ref_image_feat_len",
+                "ref_image_special_token_embedding",
+            ):
+                if training_field in extra:
+                    extra_fields_out[training_field] = extra[training_field]
+
             extra_fields_out["min_global_steps"] = step
             extra_fields_out["max_global_steps"] = step
             field["extra_fields"] = extra_fields_out

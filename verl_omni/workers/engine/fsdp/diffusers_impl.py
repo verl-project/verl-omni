@@ -260,13 +260,14 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             type(module).__name__,
         )
 
-        try:
-            module.to(torch_dtype)
-        except AttributeError:
-            raise TypeError(
-                f"{type(module).__name__} returned by build_module() has no to() method. "
-                "Custom models must be torch.nn.Module instances."
-            ) from None
+        if not model_cls.preserve_module_dtype():
+            try:
+                module.to(torch_dtype)
+            except AttributeError:
+                raise TypeError(
+                    f"{type(module).__name__} returned by build_module() has no to() method. "
+                    "Custom models must be torch.nn.Module instances."
+                ) from None
 
         if self.model_config.enable_gradient_checkpointing:
             try:
@@ -300,12 +301,19 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        module = self._build_module_from_registry(torch_dtype)
+        init_context = get_init_weight_context_manager(use_meta_tensor=True, mesh=self.device_mesh)
+        model_cls = DiffusionModelBase.get_class(self.model_config)
+
+        if model_cls.use_meta_init_for_custom_module():
+            with init_context():
+                module = self._build_module_from_registry(torch_dtype)
+        else:
+            module = self._build_module_from_registry(torch_dtype)
+
         if module is not None:
             return module
 
         # Default path: load via diffusers AutoModel
-        init_context = get_init_weight_context_manager(use_meta_tensor=True, mesh=self.device_mesh)
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -386,11 +394,14 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         # None preserves declared fp32 islands; a real dtype lets FSDP cast
         # forward inputs and flatten parameters using the configured dtype.
-        param_dtype = _fsdp_param_dtype(
-            module,
-            param_dtype,
-            preserve_fp32_modules=preserve_fp32_modules,
-        )
+        if model_cls.preserve_fsdp_parameter_dtypes():
+            param_dtype = None
+        else:
+            param_dtype = _fsdp_param_dtype(
+                module,
+                param_dtype,
+                preserve_fp32_modules=preserve_fp32_modules,
+            )
         mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
 
         auto_wrap_policy = get_fsdp_wrap_policy(
@@ -1413,9 +1424,14 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="train_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
-        latents, timesteps, loss_context = DiffusionModelBase.get_class(self.model_config).prepare_training_inputs(
-            micro_batch, step, self.scheduler
-        )
+        adapter_class = DiffusionModelBase.get_class(self.model_config)
+        latents, timesteps, loss_context = adapter_class.prepare_training_inputs(micro_batch, step, self.scheduler)
+
+        if adapter_class.uses_native_model_inputs():
+            model_inputs, negative_model_inputs = adapter_class.prepare_native_model_inputs(
+                self.module, self.model_config, micro_batch, step, loss_context
+            )
+            return model_inputs, negative_model_inputs, loss_context
 
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
