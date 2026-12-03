@@ -27,6 +27,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.train_files="$TRAIN_FILE" \
     data.val_files="$VAL_FILE" \
     actor_rollout_ref.model.path="$MODEL_PATH" \
+    actor_rollout_ref.model.tokenizer_path="$MODEL_PATH/text_encoder" \
+    actor_rollout_ref.model.fsdp_layer_prefixes='["block.layers."]' \
     +actor_rollout_ref.model.architecture=Magi2PreviewTransformer \
     actor_rollout_ref.model.algorithm=magi2_diffusion_nft \
     actor_rollout_ref.model.model_type=diffusion_nft_model \

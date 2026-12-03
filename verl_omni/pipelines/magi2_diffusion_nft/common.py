@@ -129,8 +129,10 @@ def build_native_model_input(model_input_cls, micro_batch, step, loss_context):
     prompt_embeds = micro_batch["prompt_embeds"]
     prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
 
-    if prompt_embeds.is_nested or prompt_embeds_mask.is_nested:
-        raise NotImplementedError("MAGI-2 native inputs do not support nested prompt embeddings.")
+    if prompt_embeds.is_nested:
+        prompt_embeds = prompt_embeds.to_padded_tensor(0)
+    if prompt_embeds_mask.is_nested:
+        prompt_embeds_mask = prompt_embeds_mask.to_padded_tensor(0)
 
     if prompt_embeds.ndim != 3 or prompt_embeds_mask.shape != prompt_embeds.shape[:2]:
         raise ValueError("MAGI-2 requires prompt embeddings [B,L,D] and a matching [B,L] mask.")

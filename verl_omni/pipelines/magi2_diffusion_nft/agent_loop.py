@@ -22,7 +22,9 @@ class Magi2DiffusionNFTAgentLoop(LTX2DiffusionSingleTurnAgentLoop):
             ),
             behavior="isolated",
         )
-        backend.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, backend.pre_tokenizer])
+        if not getattr(self.tokenizer, "_magi2_cjk_split_applied", False):
+            backend.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, backend.pre_tokenizer])
+            self.tokenizer._magi2_cjk_split_applied = True
 
     async def run(self, sampling_params: dict[str, Any], **kwargs):
         if kwargs.get("raw_negative_prompt") is not None:

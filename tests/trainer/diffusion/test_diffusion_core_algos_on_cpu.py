@@ -81,7 +81,7 @@ def test_omni_nft_loss_with_declared_config(overrides):
         assert prediction.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("weights", [(1.0, 1.0), (2.0, 1.0), (0.0, 1.0), (1.0, 0.0)])
+@pytest.mark.parametrize("weights", [(1.0, 1.0), (2.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.0, 1e-10), (1e308, 1e308)])
 def test_magi2_diffusion_nft_loss(weights):
     config = DiffusionActorConfig(
         strategy="fsdp2",
@@ -146,10 +146,14 @@ def test_magi2_diffusion_nft_loss(weights):
         )
         assert result.metrics[f"actor/{modality}/policy_loss"] == pytest.approx(expected_policy.item())
 
+    weight_scale = max(weights)
+    normalized_weights = [weight / weight_scale for weight in weights]
     expected = (
-        weights[0] * (result.metrics["actor/video/policy_loss"] + 1e-4 * result.metrics["actor/video/ref_kl_loss"])
-        + weights[1] * (result.metrics["actor/audio/policy_loss"] + 2e-4 * result.metrics["actor/audio/ref_kl_loss"])
-    ) / sum(weights)
+        normalized_weights[0]
+        * (result.metrics["actor/video/policy_loss"] + 1e-4 * result.metrics["actor/video/ref_kl_loss"])
+        + normalized_weights[1]
+        * (result.metrics["actor/audio/policy_loss"] + 2e-4 * result.metrics["actor/audio/ref_kl_loss"])
+    ) / sum(normalized_weights)
 
     assert result.loss.item() == pytest.approx(expected)
     result.loss.backward()

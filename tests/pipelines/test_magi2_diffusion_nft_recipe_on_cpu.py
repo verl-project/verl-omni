@@ -36,6 +36,8 @@ def test_magi2_launcher_hydra_config_composes():
         cfg = compose(config_name="diffusion_trainer", overrides=overrides)
 
     assert cfg.actor_rollout_ref.model.architecture == "Magi2PreviewTransformer"
+    assert cfg.actor_rollout_ref.model.tokenizer_path == "/tmp/magi2/text_encoder"
+    assert cfg.actor_rollout_ref.model.fsdp_layer_prefixes == ["block.layers."]
     assert cfg.actor_rollout_ref.model.algorithm == "magi2_diffusion_nft"
     assert cfg.actor_rollout_ref.model.target_modules == []
     assert len(cfg.actor_rollout_ref.model.target_parameters) == 11

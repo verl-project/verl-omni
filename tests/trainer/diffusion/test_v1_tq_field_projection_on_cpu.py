@@ -102,7 +102,11 @@ def test_tq_conversion_promotes_magi2_training_fields(monkeypatch):
     )
 
     data = tq_utils.diffusion_tq_batch_to_dataproto(
-        SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+        SimpleNamespace(
+            keys=["first_0_0", "second_0_0"],
+            partition_id="train",
+            tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+        ),
         select_fields=["extra_fields"],
     )
 
@@ -131,7 +135,11 @@ def test_tq_conversion_rejects_incomplete_magi2_training_fields(monkeypatch):
 
     with pytest.raises(ValueError, match="video_latents_clean"):
         tq_utils.diffusion_tq_batch_to_dataproto(
-            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            SimpleNamespace(
+                keys=["first_0_0", "second_0_0"],
+                partition_id="train",
+                tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+            ),
             select_fields=["extra_fields"],
         )
 
@@ -160,7 +168,11 @@ def test_tq_conversion_rejects_partial_magi2_reference_fields(monkeypatch):
 
     with pytest.raises(ValueError, match="reference-image fields"):
         tq_utils.diffusion_tq_batch_to_dataproto(
-            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            SimpleNamespace(
+                keys=["first_0_0", "second_0_0"],
+                partition_id="train",
+                tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+            ),
             select_fields=["extra_fields"],
         )
 
@@ -191,7 +203,11 @@ def test_tq_conversion_rejects_reference_fields_missing_from_first_row(monkeypat
 
     with pytest.raises(ValueError, match="reference-image fields"):
         tq_utils.diffusion_tq_batch_to_dataproto(
-            SimpleNamespace(keys=["first_0_0", "second_0_0"], partition_id="train"),
+            SimpleNamespace(
+                keys=["first_0_0", "second_0_0"],
+                partition_id="train",
+                tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+            ),
             select_fields=["extra_fields"],
         )
 

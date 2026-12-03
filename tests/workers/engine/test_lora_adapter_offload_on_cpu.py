@@ -13,7 +13,7 @@
 # limitations under the License.
 """Adapter-state updates must respect FSDP2-managed CPU placement."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import pytest
 import torch
@@ -71,3 +71,64 @@ def test_copy_and_ema_respect_cpu_offload_policy(monkeypatch, policy):
     assert all(p.device.type == "cpu" for p in engine.module.parameters())
     assert all(t.device.type == "cpu" for t in engine.module.state_dict().values())
     assert len(loads) == (0 if policy else 2)
+
+
+class AdapterContextEngine(LoRAAdapterMixin):
+    def __init__(self, module):
+        self.module = module
+
+
+class PeftAdapterModule:
+    def __init__(self):
+        self.enabled = True
+
+    @contextmanager
+    def disable_adapter(self):
+        self.enabled = False
+        try:
+            yield
+        finally:
+            self.enabled = True
+
+
+class DiffusersAdapterModule:
+    def __init__(self):
+        self.enabled = True
+
+    def disable_adapters(self):
+        self.enabled = False
+
+    def enable_adapters(self):
+        self.enabled = True
+
+
+def test_disable_adapter_uses_peft_context_manager():
+    module = PeftAdapterModule()
+    engine = AdapterContextEngine(module)
+
+    with engine.disable_adapter():
+        assert not module.enabled
+
+    assert module.enabled
+
+
+def test_disable_adapter_preserves_diffusers_api():
+    module = DiffusersAdapterModule()
+    engine = AdapterContextEngine(module)
+
+    with engine.disable_adapter():
+        assert not module.enabled
+
+    assert module.enabled
+
+
+def test_disable_adapter_restores_peft_state_after_exception():
+    module = PeftAdapterModule()
+    engine = AdapterContextEngine(module)
+
+    with pytest.raises(RuntimeError, match="reference forward failed"):
+        with engine.disable_adapter():
+            assert not module.enabled
+            raise RuntimeError("reference forward failed")
+
+    assert module.enabled

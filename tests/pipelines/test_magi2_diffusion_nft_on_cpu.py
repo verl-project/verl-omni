@@ -149,6 +149,28 @@ def test_build_native_model_input_shapes_and_timesteps():
     torch.testing.assert_close(result.per_token_audio_t[:, 0, 0], torch.tensor([0.4, 0.2]))
 
 
+def test_build_native_model_input_accepts_nested_prompt_embeddings():
+    embeds = [torch.randn(3, 16), torch.randn(4, 16)]
+    masks = [torch.ones(3), torch.ones(4)]
+    micro_batch = {
+        "prompt_embeds": torch.nested.as_nested_tensor(embeds, layout=torch.jagged),
+        "prompt_embeds_mask": torch.nested.as_nested_tensor(masks, layout=torch.jagged),
+        "train_timesteps": torch.tensor([[500], [500]]),
+    }
+    context = {
+        "video": {"xt": torch.randn(2, 4, 3, 8, 8)},
+        "audio": {"xt": torch.randn(2, 12, 6)},
+    }
+
+    result = build_native_model_input(SimpleNamespace, micro_batch, 0, context)
+
+    assert result.txt_feat.shape == (2, 4, 16)
+    assert result.txt_feat_len == [3, 4]
+    torch.testing.assert_close(result.txt_feat[0, :3], embeds[0])
+    torch.testing.assert_close(result.txt_feat[0, 3], torch.zeros(16))
+    torch.testing.assert_close(result.txt_feat[1], embeds[1])
+
+
 def test_build_native_model_input_rejects_mismatched_batch():
     micro_batch = {
         "prompt_embeds": torch.randn(2, 5, 16),
@@ -299,12 +321,12 @@ def test_magi2_lora_config_accepts_parameter_targets():
     Magi2DiffusionNFTAdapter.validate_lora_config(_magi2_lora_test_config())
 
 
-def test_magi2_lora_config_sets_fsdp_layer_prefix():
+def test_magi2_lora_config_preserves_fsdp_layer_prefix():
     from verl_omni.pipelines.magi2_diffusion_nft.diffusers_training_adapter import Magi2DiffusionNFTAdapter
 
     config = _magi2_lora_test_config(fsdp_layer_prefixes=["transformer_blocks."])
     Magi2DiffusionNFTAdapter.validate_lora_config(config)
-    assert config.fsdp_layer_prefixes == ["block.layers."]
+    assert config.fsdp_layer_prefixes == ["transformer_blocks."]
 
 
 @pytest.mark.parametrize(
@@ -536,6 +558,10 @@ def load_magi2_rollout_adapter(monkeypatch):
         / "magi2_diffusion_nft"
         / "vllm_omni_rollout_adapter.py"
     )
+    from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+
+    registry = VllmOmniPipelineBase._registry
+    monkeypatch.delitem(registry, ("Magi2PreviewTransformer", "magi2_diffusion_nft"), raising=False)
     spec = importlib.util.spec_from_file_location("magi2_rollout_adapter_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -931,3 +957,47 @@ def test_prepare_magi2_request_prompt_rejects_unsupported_media(multimodal):
 
     with pytest.raises(ValueError):
         prepare_magi2_request_prompt(request)
+
+
+def load_magi2_agent_loop(monkeypatch):
+    import verl.experimental.agent_loop.agent_loop as agent_loop_module
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    class FakeParent:
+        def __init__(self, *args, tokenizer=None, **kwargs):
+            self.tokenizer = tokenizer
+
+    agent_loop_package = types.ModuleType("verl_omni.agent_loop")
+    agent_loop_package.__path__ = [str(repo_root / "verl_omni" / "agent_loop")]
+    parent_package = types.ModuleType("verl_omni.pipelines.ltx2_flow_grpo")
+    parent_package.__path__ = [str(pipelines_path / "ltx2_flow_grpo")]
+    parent_module = types.ModuleType("verl_omni.pipelines.ltx2_flow_grpo.agent_loop")
+    parent_module.LTX2DiffusionSingleTurnAgentLoop = FakeParent
+    utils_module = types.ModuleType("verl_omni.agent_loop.utils")
+    utils_module.messages_to_text = lambda messages: ""
+
+    monkeypatch.setitem(sys.modules, "verl_omni.agent_loop", agent_loop_package)
+    monkeypatch.setitem(sys.modules, "verl_omni.agent_loop.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "verl_omni.pipelines.ltx2_flow_grpo", parent_package)
+    monkeypatch.setitem(sys.modules, parent_module.__name__, parent_module)
+    monkeypatch.setattr(agent_loop_module, "register", lambda name: lambda cls: cls)
+
+    path = magi2_path / "agent_loop.py"
+    spec = importlib.util.spec_from_file_location("magi2_agent_loop_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    tokenizer_backend = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer_backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = types.SimpleNamespace(backend_tokenizer=tokenizer_backend)
+    return module.Magi2DiffusionNFTAgentLoop, tokenizer
+
+
+def test_magi2_agent_loop_applies_cjk_pre_tokenizer_only_once(monkeypatch):
+    AgentLoop, tokenizer = load_magi2_agent_loop(monkeypatch)
+
+    AgentLoop(tokenizer=tokenizer)
+    first_pre_tokenizer = str(tokenizer.backend_tokenizer.pre_tokenizer)
+    AgentLoop(tokenizer=tokenizer)
+
+    assert str(tokenizer.backend_tokenizer.pre_tokenizer) == first_pre_tokenizer

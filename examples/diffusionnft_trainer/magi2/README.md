@@ -42,6 +42,8 @@ The preview transformer weights are loaded through the checkpoint index and its 
 
 Set `MODEL_PATH` to the directory containing all these subdirectories.
 
+The launcher uses `$MODEL_PATH/text_encoder` as `actor_rollout_ref.model.tokenizer_path`; keep `MODEL_PATH` pointed at the checkpoint root.
+
 ## Dataset
 
 The launcher accepts separate training and validation parquet files through `TRAIN_FILE` and `VAL_FILE`.
@@ -167,13 +169,15 @@ The integration has been checked through code-level and synthetic CPU validation
 
 - MAGI-2 adapter registration and configuration validation
 - LoRA target-parameter configuration
-- FSDP2 wrapping and adapter-aware parameter collection
-- DiffusionNFT trajectory and TQ field handling
+- FSDP2 configuration, wrap-target selection, and mocked LoRA parameter collection
+- Synthetic rollout-capture metadata handling
 - MAGI-2 agent-loop behavior
 - Hydra configuration composition
 - Launcher Bash syntax
 
 These checks validate configuration and selected integration paths. They do not establish successful full-model execution.
+
+TQ field projection and TransferQueue integration tests were not run because the `transfer_queue` dependency was unavailable in the validation environment; TQ integration remains unverified.
 
 The following still require suitable hardware, real checkpoints, and datasets:
 

@@ -221,9 +221,14 @@ class LoRAAdapterMixin:
 
     @contextmanager
     def disable_adapter(self):
-        """Temporarily disable all PEFT adapters."""
-        try:
-            self.module.disable_adapters()
-            yield
-        finally:
-            self.module.enable_adapters()
+        """Temporarily disable all PEFT or Diffusers adapters."""
+        module = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        if hasattr(module, "disable_adapter"):
+            with module.disable_adapter():
+                yield
+        else:
+            try:
+                module.disable_adapters()
+                yield
+            finally:
+                module.enable_adapters()

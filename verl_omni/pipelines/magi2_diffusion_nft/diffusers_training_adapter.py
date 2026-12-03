@@ -106,7 +106,6 @@ class Magi2DiffusionNFTAdapter(DiffusionModelBase):
             return
 
         settings = resolve_lora_config(model_config)
-        model_config.fsdp_layer_prefixes = ["block.layers."]
 
         if settings.adapter_path is not None:
             raise NotImplementedError("MAGI-2 does not support loading pretrained LoRA adapters yet.")

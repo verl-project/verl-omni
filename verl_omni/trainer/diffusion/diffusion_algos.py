@@ -1458,8 +1458,11 @@ class Magi2DiffusionNFTLoss(OmniNFTLoss):
                 metrics[f"actor/{modality}/{name}"] = value.detach().item()
 
         loss_cfg = config.diffusion_loss
-        weight_sum = max(loss_cfg.video_weight + loss_cfg.audio_weight, 1e-8)
-        loss = (loss_cfg.video_weight * losses["video"] + loss_cfg.audio_weight * losses["audio"]) / weight_sum
+        weight_scale = max(loss_cfg.video_weight, loss_cfg.audio_weight)
+        video_weight = loss_cfg.video_weight / weight_scale
+        audio_weight = loss_cfg.audio_weight / weight_scale
+        weight_sum = video_weight + audio_weight
+        loss = (video_weight * losses["video"] + audio_weight * losses["audio"]) / weight_sum
         metrics["actor/total_loss"] = loss.detach().item()
         return DiffusionLossResult(loss=loss, metrics=metrics)
 

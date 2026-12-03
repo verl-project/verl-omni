@@ -297,7 +297,12 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 "ref_image_special_token_embedding",
             ):
                 if training_field in extra:
-                    extra_fields_out[training_field] = extra[training_field]
+                    value = extra[training_field]
+                    if not isinstance(value, torch.Tensor):
+                        raise TypeError(f"MAGI-2 training field {training_field!r} must be a tensor.")
+                    extra_fields_out[training_field] = (
+                        value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
+                    )
 
             extra_fields_out["min_global_steps"] = step
             extra_fields_out["max_global_steps"] = step
