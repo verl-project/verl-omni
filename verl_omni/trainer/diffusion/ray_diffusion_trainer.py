@@ -2095,6 +2095,12 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         self.freeze_diffusion = bool(
             OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False)
         )
+        if self.skip_old_log_prob:
+            # Base trainer logs a full old_log_prob skip; AR still recomputes for the AR update.
+            sys_logger.info(
+                "The DiT loss reads no log-probs; skipping DiT old_log_prob only "
+                "(AR old_log_prob still runs for the AR update)."
+            )
 
     def _builtin_agent_loop_manager(self):
         """Return the agent loop that emits one AR trace and its diffusion samples."""
@@ -2631,20 +2637,21 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                         ar_batch.batch["old_log_probs"] = ar_batch.batch["rollout_ar_log_probs"]
                         if not self.freeze_diffusion:
                             apply_bypass_mode_to_diffusion_batch(batch)
-                    elif not self.skip_old_log_prob:  # Recompute old_log_probs
+                    else:
+                        # AR always needs old_log_probs for the AR update.
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
                             ar_old_log_prob, ar_old_log_prob_mfu = self._compute_ar_old_log_prob(ar_batch)
                             if ar_old_log_prob_mfu is not None:
                                 metrics.update({"perf/ar/mfu/actor_infer": ar_old_log_prob_mfu})
                             ar_batch = ar_batch.union(ar_old_log_prob)
-                            if not self.freeze_diffusion:
+                            if not self.freeze_diffusion and not self.skip_old_log_prob:
                                 old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
                                 if old_log_prob_mfu is not None:
                                     metrics.update({"perf/mfu/actor_infer": old_log_prob_mfu})
                                 batch = batch.union(old_log_prob)
 
                     assert "old_log_probs" in ar_batch.batch, f'"old_log_probs" not in {ar_batch.batch.keys()=}'
-                    if not self.freeze_diffusion:
+                    if not self.freeze_diffusion and not self.skip_old_log_prob:
                         assert "old_log_probs" in batch.batch, f'"old_log_probs" not in {batch.batch.keys()=}'
 
                     # TODO: add AR rollout correction metrics computation
