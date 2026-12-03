@@ -442,20 +442,24 @@ def test_omni_v1_run_omni_mixed_actor_and_reward_isolates_batch_invariant(
 
 
 @pytest.mark.parametrize(
-    ("full_determinism", "server_seed", "request_seed", "expected_seed"),
+    ("full_determinism", "server_seed", "sampling_params", "expected_seed"),
     [
-        (True, 99, None, 99),
-        (True, 0, None, 0),
-        (True, None, None, 42),
-        (True, 99, 7, 7),
-        (True, 99, 0, 0),
-        (False, 99, None, None),
+        (True, 99, {}, 99),
+        (True, 99, {"seed": None}, 99),
+        (True, 0, {}, 0),
+        (True, None, {}, 42),
+        (True, 99, {"seed": 7}, 7),
+        (True, 99, {"seed": 0}, 0),
+        (True, 99, {"extra_args": {"seed": 7}}, 7),
+        (True, 99, {"extra_args": {"seed": 0}}, 0),
+        (True, 99, {"extra_args": {"seed": None}}, 99),
+        (False, 99, {}, None),
     ],
 )
 def test_diffusion_strategy_defaults_missing_seed_under_full_determinism(
     full_determinism,
     server_seed,
-    request_seed,
+    sampling_params,
     expected_seed,
 ):
     server = SimpleNamespace(
@@ -470,11 +474,12 @@ def test_diffusion_strategy_defaults_missing_seed_under_full_determinism(
     )
     strategy = DiffusionStrategy(server)
     request = SimpleNamespace(to_diffusion_prompt=lambda: {"prompt_ids": [1, 2]})
-    sampling_params = {} if request_seed is None else {"seed": request_seed}
 
-    _prompt, params = strategy.preprocess_input(request, sampling_params, lora_request=None)
+    _prompt, params = strategy.preprocess_input(request, dict(sampling_params), lora_request=None)
 
     assert params[-1].seed == expected_seed
+    if full_determinism:
+        assert "seed" not in params[-1].extra_args
 
 
 @pytest.mark.parametrize(

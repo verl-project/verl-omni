@@ -189,6 +189,7 @@ assert m1["critic/rewards/std_mean"] > 0, (
 # Compare every deterministic scalar metric (excluding timing/perf/memory counters).
 skip_prefixes = ("timing_", "perf/", "memory/")
 compared: list[str] = []
+nonfinite: list[tuple[str, object, object]] = []
 mismatches: list[tuple[str, object, object]] = []
 for key in sorted(set(m1) | set(m2)):
     if key.startswith(skip_prefixes):
@@ -196,10 +197,14 @@ for key in sorted(set(m1) | set(m2)):
     v1, v2 = m1.get(key), m2.get(key)
     if isinstance(v1, float) or isinstance(v2, float):
         compared.append(key)
+        if (isinstance(v1, float) and not math.isfinite(v1)) or (isinstance(v2, float) and not math.isfinite(v2)):
+            nonfinite.append((key, v1, v2))
+            continue
         if v1 != v2:
             mismatches.append((key, v1, v2))
 
 assert compared, "No deterministic scalar metrics were compared."
+assert not nonfinite, f"Non-finite deterministic scalar metrics: {nonfinite}"
 assert not mismatches, f"Bitwise determinism mismatch across independent runs: {mismatches}"
 
 print(
