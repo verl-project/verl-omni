@@ -11,8 +11,10 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.device import get_device_id
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.utils.losses import ppo_loss
 
 from verl_omni.pipelines.model_base import OmniModelBase
+from verl_omni.workers.utils.losses import ppo_loss_with_proximal_anchor
 
 
 @EngineRegistry.register(model_type="omni_model", backend="megatron")
@@ -24,6 +26,21 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
         model_config = self.model_adapter_cls.prepare_megatron_config(model_config, engine_config)
         self.model_forward = self.model_adapter_cls.get_megatron_forward()
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
+
+    @property
+    def supports_training_model_output(self):
+        """Use the inherited detached, row-ordered Megatron training outputs."""
+        return not self.engine_config.dynamic_context_parallel
+
+    def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
+        """Supply the proximal anchor to the existing loss for eligible training batches."""
+        if tu.get_non_tensor_data(data, key="reuse_proximal_anchor", default=False):
+            if not self.tf_config.moe_router_fusion:
+                raise ValueError("Proximal anchor reuse requires an active Megatron fused MoE router.")
+            if forward_only or not isinstance(loss_function, partial) or loss_function.func is not ppo_loss:
+                raise ValueError("Proximal anchor reuse requires the native PPO training loss.")
+            loss_function = partial(ppo_loss_with_proximal_anchor, loss_function)
+        return super().postprocess_micro_batch_func(output, data, forward_only, loss_function, local_cp_size)
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         """Use verl's non-fused LM flow, selecting Omni's direct BSHD model call."""
@@ -61,6 +78,7 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
             calculate_entropy=calculate_entropy,
             distillation_use_topk=distillation_use_topk,
             distillation_only=distillation_only,
+            score_centering=False,
             logits_processor_func=logits_processor_func,
             batch=batch,
             data_format="bshd",

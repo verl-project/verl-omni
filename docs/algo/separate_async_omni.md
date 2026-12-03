@@ -138,6 +138,28 @@ The trainer reads `parameter_sync_step` from `v1.separate_async` (the key the
 parent validates and syncs on), not from a mode-specific stub. The MMK12
 example sets `parameter_sync_step=8` so `128 == 8 * 16`.
 
+For full-parameter Qwen3-Omni Thinker on Megatron with one optimizer update, add
+`+trainer.reuse_proximal_anchor=true` to opt in. The update forward supplies
+both the differentiable policy log-probs and the detached PPO anchor. The
+trainer switches back to the usual old-policy forward when the batch or
+recipe is ineligible.
+
+The fast path requires `parameter_sync_step=1`, one full PPO mini-batch, one
+epoch, no shuffle, and GRPO with vanilla PPO or GSPO. Use matching fixed
+train and log-prob micro-batches, frozen modality towers, zero transformer
+dropout, no routing replay, and PP=CP=1. The actor must use BF16 training and
+Transformer Engine fused routing (`moe_router_fusion=true`),
+`moe_token_dispatcher_type=alltoall`, and `moe_router_load_balancing_type=none`.
+The trainer falls back for other routing configurations and quantized training.
+Reference/critic training,
+distillation, rollout bypass, importance sampling and rejection sampling use
+the standard path. Rollout-vs-actor diagnostics still use the rollout
+log-probs. `actor/proximal_anchor_reused` records whether reuse was selected.
+The old-vs-update mismatch count on that path compares the same forward.
+The ratio on this path is one. The unfused Megatron top-k path can order experts
+differently in the no-grad and training forwards, affecting log-probs and clipping.
+Requiring the fused router keeps both forwards on the same routing implementation.
+
 MiniCPM-o 4.5 runs the same trainer with the AVQA recipe (2 trainer + 2
 rollout GPUs as **two TP=1 replicas**; fall back to one TP=2 replica by
 overriding `rollout.tensor_model_parallel_size` if the multi-replica shape
