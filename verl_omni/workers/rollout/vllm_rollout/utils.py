@@ -14,6 +14,7 @@
 import logging
 import os
 import time
+import traceback
 
 import torch
 from verl.utils.device import get_visible_devices_keyword
@@ -78,6 +79,29 @@ def _peft_misroute(weights: list) -> RuntimeError | None:
             "no LoRA peft_config for the sync, so the adapters cannot be "
             "routed to the LoRA manager"
         )
+    return None
+
+
+def _bucket_load_error(load_bucket, weights: list, **kwargs) -> Exception | None:
+    """Load one bucket of the weight stream and return its error instead of raising it.
+
+    A receive callback that raises leaves the sender waiting for the rest of the stream,
+    so the caller keeps draining and raises the error once ``receive_weights`` returns.
+    The error keeps its traceback as a note only: the frames hold ``weights``, views into
+    the receiver's IPC buffer, which must be released before the final bucket is acked.
+    """
+    try:
+        load_bucket(weights, **kwargs)
+    except Exception as err:
+        err.add_note("".join(traceback.format_exception(err)).rstrip())
+        pending, seen = [err], set()
+        while pending:
+            exc = pending.pop()
+            if exc is not None and id(exc) not in seen:
+                seen.add(id(exc))
+                exc.__traceback__ = None
+                pending += [exc.__cause__, exc.__context__]
+        return err
     return None
 
 
@@ -262,7 +286,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
             logger.info("Loading standard weights (async)")
             if delta_flush is True:
                 delta_state: dict = {}
-                misroute: RuntimeError | None = None
+                misroute: Exception | None = None
 
                 def _delta_bucket(weights, is_last=False, *args, **kwargs):
                     nonlocal misroute
@@ -273,7 +297,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                     if (err := _peft_misroute(weights)) is not None:
                         misroute = err
                         return
-                    self._apply_delta_bucket(weights, delta_state, is_last=is_last)
+                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_state, is_last=is_last)
 
                 receiver.receive_weights(on_bucket_received=_delta_bucket)
                 if misroute is not None:
@@ -282,7 +306,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 return
 
             delta_ctx = {"delta": None}
-            misroute: RuntimeError | None = None
+            misroute: Exception | None = None
 
             def _route_bucket(weights, is_last=False, *args, **kwargs):
                 nonlocal misroute
@@ -304,12 +328,12 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                     if (err := _peft_misroute(weights)) is not None:
                         misroute = err
                         return
-                    self._apply_delta_bucket(weights, delta_ctx, is_last=is_last)
+                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_ctx, is_last=is_last)
                 elif weights:
                     if (err := _peft_misroute(weights)) is not None:
                         misroute = err
                         return
-                    dense_on_bucket(weights)
+                    misroute = _bucket_load_error(dense_on_bucket, weights)
 
             standard = self._get_standard_weight_model_and_config()
             if standard is not None:

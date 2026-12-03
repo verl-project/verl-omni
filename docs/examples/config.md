@@ -441,6 +441,7 @@ actor_rollout_ref:
 ```
 
 - `actor_rollout_ref.rollout.val_kwargs.n`: Generations per prompt during validation.
+- `actor_rollout_ref.rollout.val_kwargs.seed`: Base validation seed (default `42`). Repeat `k` in `0 .. val_kwargs.n - 1` uses `seed + k`, keeping `val_kwargs.n=1` unchanged while avoiding duplicate generations when `val_kwargs.n > 1`.
 - `actor_rollout_ref.rollout.val_kwargs.pipeline.*`: Validation pipeline overrides (often more steps / ODE).
 - `actor_rollout_ref.rollout.val_kwargs.algo.*`: Validation SDE settings (`noise_level: 0.0` by default).
 
@@ -458,6 +459,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.rollout_adapter`: Named adapter for generation: `default` or `old`.
 - `actor_rollout_ref.rollout.agent.default_agent_loop`: Default `diffusion_single_turn_agent`.
 - `actor_rollout_ref.rollout.engine_kwargs.vllm_omni`: Extra vLLM-Omni engine kwargs (dict).
+- `actor_rollout_ref.rollout.engine_kwargs.vllm_omni.diffusion_load_format`: Set to `diffusers` to roll out on vLLM-Omni's diffusers backend. The diffusers pipeline's own `__call__` runs with an SDE scheduler that records the trajectory, so the rollout denoises with the same diffusers transformer the trainer updates. Supported (architecture, algorithm) pairs: `StableDiffusion3Pipeline` / `flow_grpo`, `QwenImagePipeline` / `flow_grpo` and `FluxPipeline` / `dance_grpo`; other pairs are refused at startup. LoRA is synced as merged weights only (`model.lora.merge=True`). Qwen-Image calls attention with a text mask, which the flash-attention hub kernels reject, so set `rollout.rollout_attn_backend=TORCH_SDPA` for it. The backend rejects `enforce_eager=True`, `rollout.step_execution=True`, tensor, CFG and sequence parallelism, cache backends, `diffusion_offload_config`, quantization methods with no diffusers mapping, and `diffusers_load_kwargs.dduf_file` combined with vLLM-Omni quantization.
 
 ### `trainer` — diffusion-only dump / video knobs
 

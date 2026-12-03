@@ -160,31 +160,38 @@ The composite actor supports only two weight modes. AR and DiT must both train f
 
 ### Dual reward config
 
-Similar to the paper's VLM-as-a-judge setup, PickScore measures semantic consistency for the AR stage. UnifiedReward scores Alignment, Coherence, and Style for the DiT stage. `MultiVisualRewardManager` computes both. Colocated scripts set `reward.reward_model.enable_resource_pool=False` and share the actor GPUs. Async scripts set `enable_resource_pool=True` so rollout agent loop can score a finished image while later samples are still generating. See [Async Reward](../../docs/algo/async_reward.md).
+Similar to the paper's VLM-as-a-judge setup, PickScore measures semantic consistency for the AR stage. UnifiedReward scores Alignment, Coherence, and Style for the DiT stage. `MultiVisualRewardManager` computes both. Colocated scripts configure UnifiedReward as a named engine deployment under `reward.models.unified_reward` (`reward.reward_model.enable=False`, `enable_resource_pool=False`) and share the actor GPUs. Async scripts keep `reward.reward_model.enable=True` and `enable_resource_pool=True` so the rollout agent loop can stream finished images to reward workers while later samples are still generating (streaming for named `reward.models` is tracked separately). See [Named Reward Models](../../docs/algo/named_reward_models.md) and [Async Reward](../../docs/algo/async_reward.md).
 
 ```bash
 REWARD_ENGINE=vllm
 # Colocated scripts: UnifiedReward-2.0-qwen3vl-2b
 # Async scripts:     UnifiedReward-2.0-qwen3vl-8b
-DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-8b
+DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-2b
 
-# Enable reward model for DiT reward
-reward.reward_model.enable=True
+# Named engine deployment for colocated full-weight DiT reward
+# (LoRA variant sets offload=True and inherits max_model_len=null)
+reward.reward_model.enable=False
 reward.reward_model.enable_resource_pool=False
-reward.reward_model.model_path=$DIT_REWARD_MODEL_NAME
-reward.reward_model.rollout.name=$REWARD_ENGINE
-
-# Apply multiple rewards
-reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi
-reward.custom_reward_function.name=_multi_reward_placeholder
 reward.reward_manager.name=MultiVisualRewardManager
-reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager
++reward.models.unified_reward.backend=engine
++reward.models.unified_reward.offload=False
++reward.models.unified_reward.model_path=$DIT_REWARD_MODEL_NAME
++reward.models.unified_reward.n_gpus_per_node=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / NUM_NODES))
++reward.models.unified_reward.nnodes=$NUM_NODES
++reward.models.unified_reward.rollout.name=$REWARD_ENGINE
++reward.models.unified_reward.rollout.tensor_model_parallel_size=$REWARD_TP
++reward.models.unified_reward.rollout.gpu_memory_utilization=0.3
++reward.models.unified_reward.rollout.max_model_len=8192
+
+# Bind AR and DiT scorers
 "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.pickscore_reward"
 '+reward.reward_functions.ar.name=compute_score_pickscore'
 '+reward.reward_functions.ar.weight=0.0' # must stay zero
 "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.vlm_as_a_judge"
 '+reward.reward_functions.dit.name=compute_score_unified_reward'
+'+reward.reward_functions.dit.model=unified_reward'
 '+reward.reward_functions.dit.weight=1.0' # combined score equals the DiT score
+'+reward.reward_functions.dit.use_rollout_sampling_params=True'
 '+reward.reward_functions.dit.on_malformed=zero'
 ```
 
