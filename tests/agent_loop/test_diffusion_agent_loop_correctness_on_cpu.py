@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 from tensordict import NonTensorData, NonTensorStack, TensorDict
+from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 from verl.protocol import DataProto
 from verl.utils import tensordict_utils as tu
@@ -421,7 +422,11 @@ def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):
     )
 
     data = tq_utils.diffusion_tq_batch_to_dataproto(
-        SimpleNamespace(keys=["sample_0", "sample_1"], partition_id="train")
+        KVBatchMeta(
+            keys=["sample_0", "sample_1"],
+            tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+            partition_id="train",
+        )
     )
 
     assert data.non_tensor_batch["img_shapes"].tolist() == img_shapes
@@ -594,7 +599,12 @@ async def test_unseeded_training_gets_entropy_seeds_validation_keeps_val_seed(mo
     seeds = list(captured_seeds.values())
     assert set(captured_seeds) == {(uid, session) for uid in "ab" for session in range(2)}
     if validate:
-        assert seeds == [123] * 4
+        assert captured_seeds == {
+            ("a", 0): 123,
+            ("a", 1): 124,
+            ("b", 0): 123,
+            ("b", 1): 124,
+        }
     else:
         assert all(isinstance(seed, int) and 0 <= seed < 2**63 for seed in seeds)
         assert len(set(seeds)) == 4  # per-session entropy: no duplicated noise across replicas

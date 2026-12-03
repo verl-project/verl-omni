@@ -187,7 +187,8 @@ class LTX23PipelineWithLogProb(LTX2Pipeline):
         self._flow_grpo_sde_contiguous = bool(extra_args.get("sde_contiguous", True))
         self._flow_grpo_logprobs = bool(extra_args.get("logprobs", True))
         self._flow_grpo_task = extra_args.get("task")
-        scheduler_seed = int(extra_args.get("sde_window_seed", 42))
+        window_seed = extra_args.get("sde_window_seed", 42)
+        scheduler_seed = 42 if window_seed is None else int(window_seed)
         global_step = int(extra_args.get("global_steps", 1))
         self._flow_grpo_seed = scheduler_seed + max(global_step - 1, 0)
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Set
 from typing import Any
 
 from verl_omni.utils.agentic.config import agentic_get, agentic_get_bool
@@ -181,7 +182,9 @@ def tool_message_text(message: dict[str, Any]) -> str:
     return str(content or "")
 
 
-def runtime_trajectory_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def runtime_trajectory_messages(
+    messages: list[dict[str, Any]], *, forced_reflection_turns: Set[int] = frozenset()
+) -> list[dict[str, Any]]:
     """Export the live turns as the reward's runtime-owned ``trajectory_messages``.
 
     Keeps the assistant and tool turns after the last user turn, as text. Every
@@ -191,6 +194,7 @@ def runtime_trajectory_messages(messages: list[dict[str, Any]]) -> list[dict[str
 
     Args:
         messages: Full chat message list owned by the agent loop.
+        forced_reflection_turns: Indices of assistant turns inserted by the runtime.
 
     Returns:
         Assistant entries (``content`` plus OpenAI-style ``tool_calls``) and tool
@@ -198,7 +202,9 @@ def runtime_trajectory_messages(messages: list[dict[str, Any]]) -> list[dict[str
     """
     exported: list[dict[str, Any]] = []
     pending: list[str] = []
-    for turn, message in enumerate(messages_after_last_user(messages)):
+    live = messages_after_last_user(messages)
+    live_start = len(messages) - len(live)
+    for turn, message in enumerate(live):
         role = message.get("role")
         if role == "assistant":
             calls = []
@@ -215,6 +221,8 @@ def runtime_trajectory_messages(messages: list[dict[str, Any]]) -> list[dict[str
                 )
             pending = [call["id"] for call in calls]
             entry: dict[str, Any] = {"role": "assistant", "content": tool_message_text(message)}
+            if live_start + turn in forced_reflection_turns:
+                entry["forced_reflection"] = True
             if calls:
                 entry["tool_calls"] = calls
             exported.append(entry)

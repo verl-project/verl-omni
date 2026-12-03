@@ -147,7 +147,8 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     moe_implementation: str = "eager"
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
-    swiglu_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Optional[str] = None
+    swiglu_mlp_implementation: Optional[str] = None
     rotary_pos_emb_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"
     rms_norm_gated_implementation: str = "eager"

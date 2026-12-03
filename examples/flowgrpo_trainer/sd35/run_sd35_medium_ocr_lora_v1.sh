@@ -20,7 +20,7 @@ ocr_test_path=$WORKSPACE/data/ocr/sd3/test.parquet
 
 model_name=stabilityai/stable-diffusion-3.5-medium
 reward_model_name=Qwen/Qwen2.5-VL-3B-Instruct
-reward_function_path=verl_omni/utils/reward_score/genrm_ocr.py
+reward_function_path=pkg://verl_omni.utils.reward_score.genrm_ocr
 custom_chat_template='{% for message in messages %}{% if message['\''role'\''] == '\''user'\'' %}{{ message['\''content'\''] }}{% endif %}{% endfor %}'
 
 NUM_GPUS_ACTOR_ROLLOUT=2
@@ -40,6 +40,17 @@ fi
 
 ENGINE=vllm_omni
 REWARD_ENGINE=vllm
+
+script_path=$(readlink -f "$0")
+reward_scorer_args=(
+    "+reward.scorers.ocr.path=$reward_function_path"
+    '+reward.scorers.ocr.name=compute_score_ocr'
+    '+reward.scorers.ocr.weight=1.0'
+    '+reward.scorers.ocr.required=True'
+    '+reward.scorers.ocr.use_rollout_sampling_params=True'
+)
+source "${script_path%/*}/../reward_overrides.sh" || exit 1
+legacy_reward_placeholder=0 apply_legacy_reward_overrides "$@"
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.train_files="$ocr_train_path" \
@@ -90,6 +101,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.sde_type="cps" \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
     actor_rollout_ref.rollout.algo.sde_window_range="[0,5]" \
+    actor_rollout_ref.rollout.algo.sde_window_seed=0 \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.max_num_seqs=$MAX_NUM_SEQS \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=28 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
@@ -110,11 +122,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +reward.models.ocr.rollout.gpu_memory_utilization=0.9 \
     +reward.models.ocr.rollout.tensor_model_parallel_size=$REWARD_TP \
     +reward.models.ocr.rollout.enforce_eager=False \
-    +reward.reward_functions.ocr.path=$reward_function_path \
-    +reward.reward_functions.ocr.name=compute_score_ocr \
-    +reward.reward_functions.ocr.weight=1.0 \
-    +reward.reward_functions.ocr.required=True \
-    +reward.reward_functions.ocr.use_rollout_sampling_params=True \
+    "${reward_scorer_args[@]}" \
     trainer.logger='["console", "wandb"]' \
     trainer.project_name=flow_grpo \
     trainer.experiment_name=sd35_medium_ocr_lora_v1 \
