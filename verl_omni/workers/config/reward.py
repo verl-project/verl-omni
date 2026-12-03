@@ -247,7 +247,22 @@ class StreamingRewardConfig(BaseConfig):
 def get_streaming_reward_config(config) -> StreamingRewardConfig:
     """Read the validated streaming settings, including legacy config defaults."""
     value = config["reward"].get("streaming")
-    return StreamingRewardConfig() if value is None else omega_conf_to_dataclass(value)
+    if isinstance(value, StreamingRewardConfig):
+        return value
+    if value is None:
+        return StreamingRewardConfig()
+    if not isinstance(value, Mapping):
+        raise ValueError("reward.streaming must be a mapping")
+    if isinstance(value, DictConfig):
+        value = OmegaConf.to_container(value, resolve=True)
+    settings = omega_conf_to_dataclass(value, StreamingRewardConfig)
+    # Structured config conversion can coerce strings and integers to booleans.
+    if not isinstance(value.get("enabled", False), bool):
+        raise ValueError("reward.streaming.enabled must be a boolean")
+    for key, raw in value.items():
+        if raw != settings[key]:
+            raise ValueError(f"Invalid reward.streaming.{key}: {raw!r}")
+    return settings
 
 
 @dataclass

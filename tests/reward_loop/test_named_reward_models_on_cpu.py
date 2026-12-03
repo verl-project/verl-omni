@@ -29,6 +29,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.metric_utils import process_validation_metrics
 from verl.trainer.ppo.reward import extract_reward
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.reward_loop import reward_model as reward_model_module
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_loop import (
@@ -1307,7 +1308,6 @@ def test_named_batch_accepts_score_only_results_with_streaming_disabled():
     manager.config = config
     manager._preserve_reward_components = False
     manager._score_lock = asyncio.Lock()
-    manager._sync_loop = asyncio.new_event_loop()
     manager.reward_manager_cls = _ScoreOnlyRewardManager
     manager.multi_reward_model_manager = SimpleNamespace(
         models={"quality": object()}, wake_up=AsyncMock(), sleep=AsyncMock()
@@ -1318,10 +1318,7 @@ def test_named_batch_accepts_score_only_results_with_streaming_disabled():
     manager._reward_dispatch_batch_sizes = {}
     data = DataProto.from_dict(tensors={"responses": torch.tensor([[0], [1]])})
 
-    try:
-        result = manager.compute_rm_score(data)
-    finally:
-        manager._sync_loop.close()
+    result = manager.compute_rm_score(data)
 
     assert torch.equal(result.batch["rm_scores"], torch.tensor([[0.25], [1.25]]))
     assert result.non_tensor_batch["reward/combined"].tolist() == [0.25, 1.25]
@@ -1331,7 +1328,8 @@ def test_named_batch_accepts_score_only_results_with_streaming_disabled():
 
 
 @pytest.mark.asyncio
-async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep():
+@pytest.mark.parametrize("fatal", [False, True])
+async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep(fatal):
     calls = []
     shared_sibling_entered = asyncio.Event()
     native_entered = asyncio.Event()
@@ -1350,6 +1348,8 @@ async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep
         shared_sibling_entered.set()
         await release_shared_sibling.wait()
         calls.append(("shared_exit", sample_id))
+        if fatal:
+            raise ArtifactContractError("shared sample failed")
         return {"reward_score": 1.0}
 
     async def compute_native_batch(data):
@@ -1389,7 +1389,7 @@ async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep
     await asyncio.sleep(0)
     assert "sleep" not in calls
     release_shared_sibling.set()
-    with pytest.raises(RuntimeError, match="shared sample failed"):
+    with pytest.raises(ArtifactContractError if fatal else RuntimeError, match="shared sample failed"):
         await task
 
     assert calls.index(("native_exit", 2)) < calls.index("sleep")

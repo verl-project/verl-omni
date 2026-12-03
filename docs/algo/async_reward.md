@@ -1,7 +1,7 @@
 (async_reward)=
 # Async Reward for Diffusion Training
 
-Last updated: 11/14/2026
+Last updated: 12/02/2026
 
 Async reward lets VeRL-Omni score completed rollout samples through reward-loop
 workers while other samples are still being generated. It is useful when reward
@@ -129,21 +129,10 @@ output.reward_score = result["reward_score"]
 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
 ```
 
-The legacy adapter chooses one replica and uses its existing `compute_score`
-RPC, preserving legacy concurrency and cancellation behavior. The named adapter
-chooses one replica per group, dispatches a one-sample `compute_score_batch` RPC
-through the existing replica dispatcher, and combines the already weighted
-results. Selecting one replica avoids batch padding duplicating a sample across
-replicas.
-
-For named streaming, the agent holds `sample_slot()` from generation through
-scoring and drain. Scoring does not acquire another slot. The client applies the
-configured score expiry and retains ownership of accepted requests after
-cancellation or timeout. The timeout discards late scores; it does not abort RPCs
-or bound return time. The V1 runner waits for agent shutdown before closing
-native reward models and TransferQueue. See
-[Named Reward Models](named_reward_models.md#sample-level-streaming) for supported
-placement, admission bounds, and failure behavior.
+The legacy adapter keeps the existing single-worker RPC. The named adapter
+dispatches to one replica per group and merges their weighted results. See
+[sample-level streaming](named_reward_models.md#sample-level-streaming) for
+admission, score expiry and shutdown.
 
 When the rollout manager returns to the trainer, samples that were scored through
 the reward loop already contain `rm_scores`. The trainer therefore skips the
@@ -154,11 +143,6 @@ if self.use_rm and "rm_scores" not in batch.batch.keys():
     batch_reward = self._compute_reward_colocate(batch)
     batch = batch.union(batch_reward)
 ```
-
-The trainer's `reward` timer measures the remaining scoring wait. A shorter timer
-does not establish a faster training step: per-sample scoring can reduce inference
-batch sizes, and scoring may already overlap other actor work. Compare full-step
-time and throughput with the same resident models, data and concurrency.
 
 ## Profiling the reward servers
 

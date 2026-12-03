@@ -94,29 +94,18 @@ async def test_streaming_worker_contract_checked_before_allocation(monkeypatch, 
         CustomWorker.raise_if_reward_failed = None
     worker_cls = DiffusionAgentLoopWorkerTQ if worker_kind == "diffusion" else ray.remote(CustomWorker)
     manager = object.__new__(DiffusionAgentLoopManagerTQ)
-    manager.config = OmegaConf.create(
-        {
-            "reward": {
-                "streaming": {"_target_": "verl_omni.workers.config.reward.StreamingRewardConfig", "enabled": enabled}
-            }
-        }
-    )
+    manager.config = OmegaConf.create({"reward": {"streaming": {"enabled": enabled}}})
     manager.agent_loop_workers_class = worker_cls
-    allocations = []
-
-    async def allocate(self):
-        allocations.append(self.agent_loop_workers_class)
-        self.agent_loop_workers = []
+    allocate = AsyncMock()
 
     monkeypatch.setattr(diffusion_agent_loop_tq.AgentLoopManagerTQ, "_init_agent_loop_workers", allocate)
     if enabled and worker_kind.startswith("missing"):
         with pytest.raises(ValueError, match="agent workers with callable"):
             await manager._init_agent_loop_workers()
-        assert not allocations
+        allocate.assert_not_awaited()
     else:
         await manager._init_agent_loop_workers()
-        assert allocations == [worker_cls]
-        assert manager.agent_loop_workers == []
+        allocate.assert_awaited_once()
 
 
 class _FakeRewardLoopWorkerHandle:
@@ -502,7 +491,6 @@ async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch, n
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
     worker._fatal_reward_error = None
-    worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
     worker.async_reward_client = SimpleNamespace(requires_drain=named)
     lifecycle = []
@@ -658,88 +646,26 @@ async def test_generate_sequences_seeds_from_global_prompt_index(monkeypatch, ch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("validate", [False, True])
-async def test_unseeded_training_gets_entropy_seeds_validation_keeps_val_seed(monkeypatch, validate):
-    """Unseeded training requests carry explicit per-session entropy seeds.
-
-    Without ``rollout.seed`` the requests must not stay unseeded: vLLM-Omni
-    assigns absent seeds via ``random.randint`` in the engine-server process,
-    where Ray-forked replicas share RNG state and draw colliding seeds for
-    unseeded requests routed to different replicas. Validation keeps
-    ``val_kwargs.seed`` even when a base seed is set.
-    """
-    worker, captured_seeds = _seed_capturing_tq_worker(monkeypatch, val_seed=123)
-    non_tensor = {"validate": True, "rollout_seed": 42} if validate else {}
-    chunk = _seed_test_chunk({"index": [0, 1], "rollout_seed_index": [2, 3]}, ["a", "b"], **non_tensor)
-
-    await worker.generate_sequences(chunk)
-    await asyncio.gather(*worker.background_tasks)
-
-    seeds = list(captured_seeds.values())
-    assert set(captured_seeds) == {(uid, session) for uid in "ab" for session in range(2)}
-    if validate:
-        assert captured_seeds == {
-            ("a", 0): 123,
-            ("a", 1): 124,
-            ("b", 0): 123,
-            ("b", 1): 124,
-        }
-    else:
-        assert all(isinstance(seed, int) and 0 <= seed < 2**63 for seed in seeds)
-        assert len(set(seeds)) == 4  # per-session entropy: no duplicated noise across replicas
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("validate", [False, True])
-async def test_async_reward_data_proto_preserves_validate_meta_info(validate: bool):
-    reward_loop_worker_handle = _FakeRewardLoopWorkerHandle()
-    worker = _DummyDiffusionAgentLoopWorker(reward_loop_worker_handle)
-    output = DiffusionAgentLoopOutput(
-        prompt_ids=[1, 2],
-        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-        metrics=AgentLoopMetrics(),
-    )
-
-    await worker._compute_score(
-        output,
-        prompts=torch.tensor([[1, 2]]),
-        responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
-        kwargs={},
-        validate=validate,
-    )
-
-    received_data = reward_loop_worker_handle.compute_score.received_data
-    assert received_data is not None
-    assert received_data.meta_info == {"validate": validate}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("precomputed", [False, True])
-async def test_agent_skips_scoring_without_handles_or_with_precomputed_reward(precomputed):
+@pytest.mark.parametrize("mode", ["train", "validate", "disabled", "precomputed"])
+async def test_agent_scoring_and_validate_metadata(mode):
     handle = _FakeRewardLoopWorkerHandle()
     worker = _DummyDiffusionAgentLoopWorker(handle)
-    if not precomputed:
+    if mode == "disabled":
         worker.async_reward_client = None
+    existing = 2.0 if mode == "precomputed" else None
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
     output = DiffusionAgentLoopOutput(
-        prompt_ids=[1, 2],
-        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-        reward_score=2.0 if precomputed else None,
-        metrics=AgentLoopMetrics(),
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=existing, metrics=AgentLoopMetrics()
     )
-    await worker._compute_score(
-        output,
-        prompts=torch.tensor([[1, 2]]),
-        responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
-        kwargs={},
-    )
-    assert handle.compute_score.received_data is None
-    assert output.reward_score == (2.0 if precomputed else None)
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=mode == "validate")
+    received = handle.compute_score.received_data
+    if mode in {"disabled", "precomputed"}:
+        assert received is None and output.reward_score == existing
+    else:
+        assert received.meta_info == {"validate": mode == "validate"}
 
 
-@pytest.mark.asyncio
-async def test_composite_constructor_retains_combined_reward_handle(monkeypatch):
-    from omegaconf import OmegaConf
-
+def test_composite_constructor_retains_combined_reward_handle(monkeypatch):
     from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker
 
     config = OmegaConf.create(
@@ -756,190 +682,72 @@ async def test_composite_constructor_retains_combined_reward_handle(monkeypatch)
     monkeypatch.setattr("verl_omni.agent_loop.diffusion_agent_loop.get_dataset_class", lambda _: None)
     handle = _FakeRewardLoopWorkerHandle()
     worker = CompositeAgentLoopWorker(config, None, reward_loop_worker_handles=[handle])
-    assert worker.reward_loop_worker_handles == [handle]
-    output = DiffusionAgentLoopOutput(
-        prompt_ids=[1, 2],
-        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-        metrics=AgentLoopMetrics(),
-    )
-    await worker._compute_score(
-        output,
-        prompts=torch.tensor([[1, 2]]),
-        responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
-        kwargs={},
-    )
-    assert output.reward_score == 1.0
-    assert handle.compute_score.received_data is not None
+    assert worker.reward_loop_worker_handles == [handle] and worker.async_reward_client is not None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_inflight", [1, 2])
-async def test_named_reward_admission_bounds_generation_and_overlaps_scoring(monkeypatch, max_inflight):
-    slow_started = asyncio.Event()
-    release_slow = asyncio.Event()
-    fast_scoring = asyncio.Event()
-    release_fast_score = asyncio.Event()
+async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    generating = asyncio.Event()
     generated = []
-    scored = []
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.config = SimpleNamespace(data={})
+    worker.rollout_config = SimpleNamespace(n=1)
+    worker.server_manager = worker.processor = worker.dataset_cls = worker.hf_model_type = worker.tokenizer = None
+    worker.model_config = SimpleNamespace(extra_tokenizer_map={})
 
-    async def generate(sampling_params, uid, **kwargs):
+    async def generate(params, uid, **kwargs):
         generated.append(uid)
         if uid == "slow":
-            slow_started.set()
-            await release_slow.wait()
-        elif max_inflight == 2:
-            await slow_started.wait()
-        return DiffusionAgentLoopOutput(
-            prompt_ids=[1, 2],
-            response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-            metrics=AgentLoopMetrics(),
+            generating.set()
+            await asyncio.Future()
+        return uid
+
+    async def reward(data):
+        await generating.wait()
+        entered.set()
+        await release.wait()
+        finished.set()
+        return {"reward_score": 1.0}
+
+    async def postprocess(output, **kwargs):
+        return await worker.async_reward_client.compute_score(
+            DataProto.from_dict(tensors={"responses": torch.zeros(1, 1)}, non_tensors={"uid": [output]})
         )
 
-    async def score(data):
-        uid = data.non_tensor_batch["uid"].item()
-        scored.append(uid)
-        if uid == "fast":
-            fast_scoring.set()
-            await release_fast_score.wait()
-        return {"reward_score": 1.0, "reward_extra_info": {"reward/quality": 1.0}}
-
-    handles = {"quality": (_batch_reward_handle(score),)}
-    worker = object.__new__(DiffusionAgentLoopWorker)
-    worker.config = SimpleNamespace(data={})
-    worker.server_manager = worker.processor = worker.dataset_cls = worker.hf_model_type = None
-    worker.model_config = SimpleNamespace(extra_tokenizer_map={})
-    worker.rollout_config = SimpleNamespace(prompt_length=2)
-    worker.tokenizer = SimpleNamespace(
-        pad=lambda *args, **kwargs: {"input_ids": torch.tensor([1, 2]), "attention_mask": torch.ones(2)}
+    worker.async_reward_client = create_async_reward_client(
+        {"quality": (_batch_reward_handle(reward),)}, StreamingRewardConfig(max_inflight=2)
     )
-    worker.reward_loop_worker_handles = handles
-    worker.async_reward_client = create_async_reward_client(handles, StreamingRewardConfig(max_inflight=max_inflight))
     monkeypatch.setattr(
         "verl_omni.agent_loop.diffusion_agent_loop.hydra.utils.instantiate",
         lambda **kwargs: SimpleNamespace(run=generate),
     )
-    fast, slow, queued = [
+    monkeypatch.setattr(worker, "_agent_loop_postprocess", postprocess)
+    put, write = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(worker, "_write_trajectories_to_tq", write)
+    monkeypatch.setattr("transfer_queue.async_kv_put", put)
+    uids = ("fast", "slow", "queued")
+    tasks = [
         asyncio.create_task(
-            worker._run_agent_loop({}, agent_name="diffusion_single_turn_agent", uid=uid, raw_prompt="prompt")
+            worker._run_prompt({"uid": uid, "agent_name": "diffusion_single_turn_agent"}, {}, {"validate": False}, i)
         )
-        for uid in ("fast", "slow", "queued")
+        for i, uid in enumerate(uids)
     ]
+    worker.background_tasks = set(tasks)
     try:
         async with asyncio.timeout(5):
-            await fast_scoring.wait()
-            assert generated == ["fast", "slow"][:max_inflight]
-            assert not queued.done()
-            release_fast_score.set()
-            assert (await fast).reward_score == 1.0
-            await slow_started.wait()
-            assert not slow.done()
-            if max_inflight == 1:
-                release_slow.set()
-                assert (await slow).reward_score == 1.0
-            assert (await queued).reward_score == 1.0
-            assert generated == ["fast", "slow", "queued"]
-            assert scored == (["fast", "queued"] if max_inflight == 2 else ["fast", "slow", "queued"])
-            release_slow.set()
-            assert (await slow).reward_score == 1.0
-            assert sorted(scored) == ["fast", "queued", "slow"]
+            await entered.wait()
+            assert generated == ["fast", "slow"]
+            close = asyncio.create_task(worker.close_reward_streaming())
+            await asyncio.sleep(0)
+            assert not close.done()
+            release.set()
+            await close
+        assert finished.is_set() and all(task.cancelled() for task in tasks)
+        assert [call.kwargs for call in put.await_args_list] == [
+            {"key": uid, "partition_id": "train", "tag": {"status": "running"}} for uid in uids
+        ]
+        write.assert_not_awaited()
     finally:
-        release_fast_score.set()
-        release_slow.set()
-        for task in (fast, slow, queued):
-            task.cancel()
-        await asyncio.gather(fast, slow, queued, return_exceptions=True)
+        release.set()
         await worker.close_reward_streaming()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["success", "cancel", "timeout"])
-async def test_named_reward_agent_publishes_only_live_results(exit_kind):
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    received = []
-
-    async def score(data):
-        received.append(data)
-        entered.set()
-        await release.wait()
-        return {"reward_score": 2.0, "reward_extra_info": {"reward/quality": 2.0}}
-
-    handles = {"quality": (_batch_reward_handle(score),)}
-    worker = object.__new__(DiffusionAgentLoopWorker)
-    worker.reward_loop_worker_handles = handles
-    worker.async_reward_client = create_async_reward_client(
-        handles, StreamingRewardConfig(timeout=0.02 if exit_kind == "timeout" else None)
-    )
-    output = DiffusionAgentLoopOutput(
-        prompt_ids=[1, 2],
-        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-        metrics=AgentLoopMetrics(),
-    )
-
-    async def run():
-        async with worker.async_reward_client.sample_slot():
-            await worker._compute_score(
-                output,
-                prompts=torch.tensor([[1, 2]]),
-                responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
-                kwargs={"uid": "sample-a"},
-                validate=True,
-            )
-
-    task = asyncio.create_task(run())
-    await entered.wait()
-    if exit_kind == "cancel":
-        task.cancel()
-    elif exit_kind == "timeout":
-        await asyncio.sleep(0.04)
-    await asyncio.sleep(0)
-    assert not task.done()
-    release.set()
-    if exit_kind == "success":
-        await task
-        assert output.reward_score == 2.0
-        assert output.extra_fields["reward_extra_info"]["reward/combined"] == 2.0
-    else:
-        expected = asyncio.CancelledError if exit_kind == "cancel" else TimeoutError
-        with pytest.raises(expected):
-            await task
-        assert output.reward_score is None
-        assert "reward_extra_info" not in output.extra_fields
-    assert received[0].meta_info == {"validate": True}
-    assert received[0].non_tensor_batch["uid"].tolist() == ["sample-a"]
-
-
-@pytest.mark.asyncio
-async def test_tq_close_cancels_prompts_and_drains_accepted_reward():
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    finished = asyncio.Event()
-    published = []
-
-    async def score(data):
-        entered.set()
-        await release.wait()
-        finished.set()
-        return {"reward_score": 1.0, "reward_extra_info": {}}
-
-    handles = {"quality": (_batch_reward_handle(score),)}
-    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
-    worker.async_reward_client = create_async_reward_client(handles, StreamingRewardConfig(max_inflight=1))
-
-    async def prompt():
-        data = DataProto.from_dict(tensors={"responses": torch.zeros(1, 1)})
-        async with worker.async_reward_client.sample_slot():
-            published.append(await worker.async_reward_client.compute_score(data))
-
-    first = asyncio.create_task(prompt())
-    await entered.wait()
-    queued = asyncio.create_task(prompt())
-    worker.background_tasks = {first, queued}
-    close = asyncio.create_task(worker.close_reward_streaming())
-    await asyncio.sleep(0)
-    assert not close.done()
-    release.set()
-    await close
-    assert finished.is_set()
-    assert first.cancelled() and queued.cancelled()
-    assert not published

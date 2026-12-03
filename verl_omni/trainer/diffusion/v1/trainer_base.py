@@ -117,6 +117,7 @@ from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_KEYS,
 )
 from verl_omni.workers.config.reward import (
+    has_reward_models,
     reward_is_enabled,
     reward_pool_is_separate,
     reward_role_required,
@@ -1295,7 +1296,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             accelerator_resource_pool=actor_rollout_resource_pool,
         )
 
-        # Streaming agent reward loop when there is no rm, or the rm has a separate pool.
         self.enable_agent_reward_loop = streaming_reward_enabled(self.config)
 
         self.llm_server_manager = LLMServerManager.create(
@@ -1394,7 +1394,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 global_steps=self.global_steps, partition_id=partition_id, batch_size=batch_size
             )
         finally:
-            if OmegaConf.select(self.config, "reward.streaming.enabled", default=False):
+            if has_reward_models(self.config) and streaming_reward_enabled(self.config):
                 self.agent_loop_manager.raise_if_reward_failed()
 
     def _sample_training_batch(self, batch_size: int) -> tuple[KVBatchMeta, dict]:

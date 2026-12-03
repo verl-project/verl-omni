@@ -21,13 +21,7 @@ from contextlib import asynccontextmanager
 import numpy as np
 from verl.protocol import DataProto
 
-from verl_omni.pipelines.rollout_media import (
-    ARTIFACT_CONTEXT,
-    ARTIFACT_PREFIX,
-    ARTIFACT_SPECS,
-    PREVIEW_ARTIFACT,
-    PRIMARY_ARTIFACT,
-)
+from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
@@ -67,17 +61,7 @@ def create_async_reward_client(
         if len(data) != 1:
             raise ValueError(f"Streaming rewards require one sample, got {len(data)}")
         if config.extra_fields is not None and "tool_extra_fields" in data.non_tensor_batch:
-            retained = {
-                *config.extra_fields,
-                ARTIFACT_SPECS,
-                PRIMARY_ARTIFACT,
-                PREVIEW_ARTIFACT,
-                ARTIFACT_CONTEXT,
-                "media_kind",
-                "audio",
-                "audio_sample_rate",
-                "img_shapes",
-            }
+            retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
             projected = [
                 {key: value for key, value in fields.items() if key in retained or key.startswith(ARTIFACT_PREFIX)}
                 for fields in data.non_tensor_batch["tool_extra_fields"]

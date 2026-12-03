@@ -17,12 +17,14 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+import transfer_queue as tq
 from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
 
 
 class _FakeTransferQueue:
@@ -68,6 +70,7 @@ def _make_config(
     return OmegaConf.create(
         {
             "data": {"train_batch_size": train_batch_size},
+            "reward": {},
             "trainer": {
                 "v1": {
                     "trainer_mode": trainer_mode,
@@ -414,6 +417,20 @@ def test_factory_rejects_non_sync_policy_and_invalid_round_limit():
         PolicyGradientDiffusionTrainerV1._build_replay_buffer(trainer)
 
 
+def _streaming_config():
+    return OmegaConf.create(
+        {
+            "transfer_queue": {"enable": True},
+            "trainer": {"use_v1": True, "v1": {"trainer_mode": "sync"}},
+            "reward": {
+                "streaming": {"enabled": True},
+                "models": {"quality": {"backend": "native", "offload": False}},
+                "reward_model": {"enable_resource_pool": True},
+            },
+        }
+    )
+
+
 @pytest.mark.parametrize("partition_id", ["train", "val"])
 @pytest.mark.parametrize("empty", [False, True])
 def test_streaming_contract_failure_overrides_sample_or_empty_error(partition_id, empty):
@@ -429,7 +446,7 @@ def test_streaming_contract_failure_overrides_sample_or_empty_error(partition_id
         raise ArtifactContractError("preview artifact is absent")
 
     trainer = SimpleNamespace(
-        config=OmegaConf.create({"reward": {"streaming": {"enabled": True}}}),
+        config=_streaming_config(),
         global_steps=7,
         replay_buffer=SimpleNamespace(sample=sample),
         agent_loop_manager=SimpleNamespace(raise_if_reward_failed=check),
@@ -445,7 +462,8 @@ def test_streaming_contract_failure_prevents_incomplete_group_refill(monkeypatch
     _patch_transfer_queue(monkeypatch, fake_tq)
     refill_calls = []
     trainer = _make_trainer(refill_fn=lambda n: refill_calls.append(n), train_batch_size=1)
-    trainer.config.reward = {"streaming": {"enabled": True}}
+    trainer.config.reward = _streaming_config().reward
+    trainer.config.trainer.use_v1 = True
 
     def check():
         raise ArtifactContractError("preview artifact is absent")
@@ -455,3 +473,50 @@ def test_streaming_contract_failure_prevents_incomplete_group_refill(monkeypatch
         _sample(trainer, 1)
     assert not refill_calls
     assert "broken_0_0" in fake_tq.items["train"]
+
+
+@pytest.mark.parametrize("failure", [None, "init", "fit", "close", "fit_and_close"])
+def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
+    events = []
+
+    def phase(name):
+        events.append(name)
+        if failure == name or (failure == "fit_and_close" and name in {"fit", "close"}):
+            raise ValueError(name)
+
+    async def close_models():
+        phase("models")
+
+    trainer = SimpleNamespace(
+        init=lambda: phase("init"),
+        fit=lambda _: phase("fit"),
+        reward_loop_manager=SimpleNamespace(
+            multi_reward_model_manager=SimpleNamespace(close_native_models=close_models)
+        ),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.available_physical_cores", lambda: 2)
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    worker = SimpleNamespace(close_reward_streaming=SimpleNamespace(remote=lambda: "agent"))
+    manager = SimpleNamespace(agent_loop_workers=[worker])
+    monkeypatch.setattr(runner, "init_agent_loop_manager", lambda: setattr(runner, "agent_loop_manager", manager))
+    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.get_diffusion_trainer_cls", lambda mode: lambda config: trainer)
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.ray.wait", lambda refs, **kwargs: phase("settled"))
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.ray.get", lambda refs: phase("close"))
+    monkeypatch.setattr(tq, "init", lambda _: phase("tq_init"))
+    monkeypatch.setattr(tq, "close", lambda: phase("tq_close"))
+
+    if failure == "fit_and_close":
+        with pytest.raises(BaseExceptionGroup) as errors:
+            runner.run(_streaming_config())
+        assert [str(error) for error in errors.value.exceptions] == ["fit", "close"]
+    elif failure:
+        with pytest.raises(ValueError, match=failure):
+            runner.run(_streaming_config())
+    else:
+        runner.run(_streaming_config())
+    expected = ["tq_init", "init"]
+    if failure != "init":
+        expected += ["fit", "settled", "close"]
+    if failure not in {"close", "fit_and_close"}:
+        expected += ["models", "tq_close"]
+    assert events == expected

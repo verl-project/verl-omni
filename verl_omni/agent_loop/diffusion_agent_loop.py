@@ -34,7 +34,6 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.reward_loop.streaming import create_async_reward_client
-from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.config.reward import get_streaming_reward_config
 
@@ -266,14 +265,7 @@ class DiffusionAgentLoopWorker:
             tasks.append(
                 asyncio.create_task(self._run_agent_loop(task_sampling_params, validate=is_validate, **kwargs))
             )
-        try:
-            outputs = await asyncio.gather(*tasks)
-        except BaseException:
-            if self.async_reward_client is not None and self.async_reward_client.requires_drain:
-                for task in tasks:
-                    task.cancel()
-                await await_owned(asyncio.gather(*tasks, return_exceptions=True))
-            raise
+        outputs = await asyncio.gather(*tasks)
 
         output = self._postprocess(outputs, input_non_tensor_batch=batch.non_tensor_batch)
 
