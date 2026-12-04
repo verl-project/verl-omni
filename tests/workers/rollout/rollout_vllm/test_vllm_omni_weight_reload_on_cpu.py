@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Exercise full-weight and LoRA reload with changed layouts and reused IPC storage."""
+"""Exercise full-weight and LoRA reload with changed layouts and reused IPC storage.
+
+The fused-MoE layerwise reload routing is platform-independent: the MoE and
+dense cases run with the NPU platform flag both off and on.
+"""
 
 import weakref
 from types import SimpleNamespace
@@ -64,14 +68,15 @@ class _Model(torch.nn.Module):
             params[name].weight_loader(params[name], tensor)
 
 
-def test_full_weight_reload_restores_layout_and_owns_cross_bucket_tensors(monkeypatch):
+@pytest.mark.parametrize("is_npu", [False, True], ids=["cuda", "npu"])
+def test_full_weight_reload_restores_layout_and_owns_cross_bucket_tensors(monkeypatch, is_npu):
     from verl.utils.vllm import patch as verl_patch
     from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
 
     from verl_omni.workers.rollout.vllm_rollout import npu_utils
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: is_npu)
     model = _Model()
     record_metadata_for_reloading(model)
     model.layer.quant_method.process_weights_after_loading(model.layer)
@@ -129,14 +134,15 @@ class _DenseOmniModel(torch.nn.Module):
         self.post_load_calls += 1
 
 
-def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkeypatch):
+@pytest.mark.parametrize("is_npu", [False, True], ids=["cuda", "npu"])
+def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkeypatch, is_npu):
     from verl.utils.vllm import patch as verl_patch
     from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
 
     from verl_omni.workers.rollout.vllm_rollout import npu_utils
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: is_npu)
     model = _DenseOmniModel()
     record_metadata_for_reloading(model)
     storage = {name: tensor.data_ptr() for name, tensor in model.state_dict().items()}
