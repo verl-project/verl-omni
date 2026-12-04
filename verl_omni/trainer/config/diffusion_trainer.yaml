@@ -63,7 +63,8 @@ algorithm:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
 
-  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …) or direct_preference (DPO, DiffusionNFT, AWM)
+  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), composite_policy_gradient (DualGRPO, AR-only),
+  # or direct_preference (DPO, DiffusionNFT, AWM)
   trainer_type: policy_gradient
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
@@ -242,11 +243,6 @@ trainer:
   # True by default since v0.3.0; False selects the deprecated legacy (v0)
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
-
-  # Jointly train an AR text encoder with the diffusion DiT. When true,
-  # main_diffusion selects CompositePolicyGradientRayTrainer; keep false for
-  # diffusion-only runs.
-  train_ar: false
 
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
   v1:

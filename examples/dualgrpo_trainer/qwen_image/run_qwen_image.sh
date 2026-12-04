@@ -9,7 +9,7 @@ export FLASHINFER_DISABLE_VERSION_CHECK=1
 WORKSPACE=${WORKSPACE:-$HOME}
 
 # Data preparation
-# Data source: https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts
+# Data source: https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts
 # Pre-processing:
 # python examples/dualgrpo_trainer/data_process/r2i_bench.py \
 #     --input_dir $WORKSPACE/data/r2i_bench/prompts/ \
@@ -50,13 +50,14 @@ python3 -m verl_omni.trainer.main_diffusion \
     data.max_prompt_length=1024 \
     actor_rollout_ref.model.model_type=diffusion_composite_model \
     actor_rollout_ref.model.path=$model_name \
-    actor_rollout_ref.model.tokenizer_path=$model_name/tokenizer \
     actor_rollout_ref.model.algorithm=dual_grpo \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.actor.optim.lr=3e-5 \
     actor_rollout_ref.model.ar.optim.lr=5e-6 \
+    algorithm.trainer_type=composite_policy_gradient \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
@@ -118,7 +119,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     '+reward.reward_functions.dit.weight=1.0' \
     '+reward.reward_functions.dit.use_rollout_sampling_params=True' \
     '+reward.reward_functions.dit.on_malformed=zero' \
-    trainer.train_ar=True \
     trainer.logger='["console", "swanlab"]' \
     trainer.project_name=dual_grpo \
     trainer.experiment_name=qwen_image_dualgrpo \
