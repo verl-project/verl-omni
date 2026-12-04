@@ -30,7 +30,7 @@ def main() -> int:
             "log",
             "-z",
             "--no-show-signature",
-            "--format=%h%x00%(trailers:key=Comment-Cleanup,valueonly,unfold)",
+            "--format=%h%x00%(trailers:key=Comment-Cleanup,unfold)",
             "--end-of-options",
             f"{args.base}..{args.head}",
             "--",
@@ -38,7 +38,11 @@ def main() -> int:
         text=True,
     )
     fields = history.split("\0")[:-1]
-    missing = [sha for sha, value in zip(fields[::2], fields[1::2], strict=True) if value.strip().lower() != "done"]
+    missing = [
+        sha
+        for sha, trailers in zip(fields[::2], fields[1::2], strict=True)
+        if trailers.strip().lower().splitlines() != ["comment-cleanup: done"]
+    ]
     if missing:
         print(f"Commits missing a single valid Comment-Cleanup trailer: {', '.join(missing)}")
         print("Run the ai-slop skill for each listed commit and add the trailer: Comment-Cleanup: done")

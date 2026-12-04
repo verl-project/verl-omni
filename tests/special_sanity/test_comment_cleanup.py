@@ -50,6 +50,8 @@ def _commit(repo: Path, message: str) -> str:
         ("change", 1),
         ("change\n\nComment-Cleanup: pending", 1),
         ("change\n\nComment-Cleanup: done\nComment-Cleanup: pending", 1),
+        pytest.param("change\n\nComment-Cleanup: done\nComment-Cleanup:", 1, id="empty-trailer-last"),
+        pytest.param("change\n\nComment-Cleanup:\nComment-Cleanup: done", 1, id="empty-trailer-first"),
         ("change\n\nComment-Cleanup: done\nThis is body text.", 1),
     ],
 )

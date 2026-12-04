@@ -3,7 +3,7 @@ name: ai-slop
 description: Mandatory comment cleanup before creating or amending every verl-omni PR commit. Review staged changes for redundant comments and preserve docstrings and necessary contracts.
 ---
 
-# AI slop cleanup
+# Comment cleanup
 
 Before creating a commit, review `git diff --cached`. For an amendment, review
 the full replacement diff with `git diff --cached HEAD^`. Read surrounding code

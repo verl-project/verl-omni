@@ -1,12 +1,11 @@
 # PR Lint Checks
 
-Last updated: 12/02/2026.
+Last updated: 12/03/2026.
 
-Apply the `ready-for-ci` label to run the full `Lint` checks
-(`.github/workflows/pr-lint.yml`) and `Protect CI checks`
-(`.github/workflows/protect-ci-checks.yml`) as part of full PR CI (single-use;
+Apply the `ready-for-ci` label to run the `Lint` workflow
+(`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
 `drop-ci-labels.yml` removes labels containing `ci` on push), or apply the
-persistent `auto-lint` label to run them and re-run them automatically on every
+persistent `auto-lint` label to run it and re-run it automatically on every
 subsequent push (`auto-lint` stays attached across pushes). Labeled GPU and NPU
 workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs repository Ruff lint/format,
