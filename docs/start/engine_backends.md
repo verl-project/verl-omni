@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/01/2026
+Last updated: 12/02/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -8,20 +8,22 @@ reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alt
 
 ## Installing VeOmni alongside vLLM
 
-VeOmni 0.1.12's `gpu` extra pins `torch==2.11.0+cu130`, which conflicts with the `torch==2.14.0` pulled in by `vllm==0.33.0`. A plain `uv pip install veomni[gpu]==0.1.12` therefore fails dependency resolution.
+VeOmni 0.1.14's `gpu` extra pins `torch==2.11.0+cu130`, which conflicts with the `torch==2.14.0` pulled in by `vllm==0.33.0`. A plain `uv pip install veomni[gpu]==0.1.14` therefore fails dependency resolution.
 
 Install the `veomni` extra from the `verl-omni` repository root, then add its media runtime dependencies
 (CI runs the image-only VeOmni smoke and pulls `librosa`/`soundfile`/`av`/`audioread`
 from the `[audio]`/`[omni]` extras; `torchcodec` is only needed when the VeOmni
-engine decodes video). This is the shared CI install; Qwen3-Omni Thinker also
-needs the kernels listed below.
+engine decodes video). This is the shared CI install. For Qwen3-Omni Thinker,
+install the [required kernels](#qwen3-omni-thinker-kernel-dependencies) individually
+in this vLLM environment. Use a separate environment matching VeOmni's torch pin
+for the full `veomni[gpu]` extra.
 
 ```bash
 uv pip install -e ".[veomni]"
 uv pip install torchcodec librosa soundfile av audioread
 ```
 
-VeOmni 0.1.12 requires `datasets>=2.20.0,<=2.21.0`, so installing `.[veomni]`
+VeOmni 0.1.14 requires `datasets>=2.20.0,<=2.21.0`, so installing `.[veomni]`
 can downgrade an existing `datasets` installation.
 
 Verify the engine is importable:
@@ -31,14 +33,12 @@ python -c "import veomni; print('veomni', veomni.__version__)"
 python -c "from veomni.distributed.offloading import load_model_to_gpu, load_optimizer, offload_model_to_cpu, offload_optimizer; print('VeOmni offloading helpers OK')"
 ```
 
-The two-GPU Thinker backend check and two-step V1 smoke passed with torch
-2.13 and vLLM 0.30 (recorded at the vLLM 0.30 pin), including forward,
-backward, optimizer updates, EP weight export
-and full-weight rollout synchronization. These checks use tiny random weights;
-they do not validate the full 30B checkpoint or convergence. The base
-import/offloading checks above do not exercise these training paths.
-The complete `veomni[gpu]` extra belongs in a separate environment compatible
-with its torch pin; on the vLLM stack, install the required kernels individually.
+The commands above check imports only. With VeOmni 0.1.14, the two-GPU Thinker
+backend check and two-step V1 GSPO smoke covered forward and backward passes,
+optimizer updates, expert-parallel weight export, and full-weight synchronization
+to the rollout workers. Qwen-Image also passed its full-parameter engine check
+and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
+checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
 
 ## Qwen3-Omni Thinker kernel dependencies
 
@@ -66,37 +66,41 @@ uv pip install -c /tmp/verl-omni-thinker-constraints.txt \
     liger-kernel ninja packaging psutil setuptools wheel
 ```
 
-For FA2, use a wheel matching the installed torch, CUDA, Python and platform,
-or build from source against that environment. A source build requires a CUDA
-development toolkit (`nvcc`) compatible with the installed torch build:
+These constraints keep the installed torch, Triton and CUDA packages at their
+current versions. If a dependency conflicts with them, uv reports a resolution error.
+
+For FA2, use a wheel matching the installed torch, CUDA, Python and platform.
+For example, a wheel built against torch 2.11 is incompatible with torch 2.14.
+A source build requires a CUDA development toolkit (`nvcc`) compatible with the
+installed torch build.
+
+When building [flash-attn 2.8.3.post2](https://pypi.org/project/flash-attn/2.8.3.post2/#files)
+with torch 2.14, enable C++20 for both the host compiler and `nvcc`. Run the
+following commands from the unpacked source directory.
 
 ```bash
+sed -i 's/-std=c++17/-std=c++20/g' setup.py
 FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=4 \
-uv pip install -c /tmp/verl-omni-thinker-constraints.txt \
-    --no-build-isolation --no-binary flash-attn --reinstall-package flash-attn flash-attn
+    uv pip install --no-build-isolation --no-deps .
 ```
 
-These constraints prevent the added packages from replacing the installed
-stack; an incompatibility should fail resolution rather than change torch.
-The backend check passed on two GB200 GPUs with torch 2.13.0+cu130, locally
-built flash-attn 2.8.3.post1, liger-kernel 0.8.3, Triton 3.7.1 and Transformers
-5.14.1 (recorded at the vLLM 0.30 pin) through normal package
-initialization. This uses a tiny random
-checkpoint, not the full 30B model. Do not install a torch 2.11 FA2 wheel into
-a torch 2.14 environment.
+When the project pinned vLLM 0.30, the Thinker backend check passed on two GB200
+GPUs with torch 2.13.0+cu130, locally built flash-attn 2.8.3.post1, liger-kernel
+0.8.3, Triton 3.7.1 and Transformers 5.14.1. That run used normal package
+initialization and a tiny random checkpoint.
 
-Run these checks on each training node. They load the FA2 extension and resolve
-VeOmni's native operator implementations, beyond merely importing `veomni`:
+On each training node, check that FA2 loads and VeOmni can resolve the Thinker operators.
+VeOmni 0.1.14 no longer exports `apply_ops_config`, so this check uses `VeomniOp` to look up each implementation.
 
 ```bash
 python - <<'PY'
 import torch
 import triton
 from flash_attn import flash_attn_func, flash_attn_varlen_func
-from veomni.arguments import OpsImplementationConfig
-from veomni.ops import apply_ops_config
+from veomni.ops import VeomniOp
 
-apply_ops_config(OpsImplementationConfig(moe_implementation="fused_triton"))
+VeomniOp("moe_experts", "standard", "fused_triton")
+VeomniOp("gated_mlp", "standard", "liger_kernel")
 print("Thinker kernels imported:", torch.__version__, torch.version.cuda, triton.__version__)
 PY
 python -c "import vllm_omni; import verl_omni; print('Full package imports OK')"

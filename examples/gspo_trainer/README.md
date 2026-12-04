@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 11/12/2026
+Last updated: 12/01/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -765,7 +765,7 @@ binary `<answer>` exact-match reward): `critic/rewards/mean` rose from ~0.73 to
 ## VeOmni full-parameter Thinker training
 
 [`run_qwen3_omni_thinker_gspo_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh)
-uses VeOmni **0.1.12** (PyPI) with FSDP2 and expert parallelism for the
+uses VeOmni **0.1.14** (PyPI) with FSDP2 and expert parallelism for the
 actor/reference, and vLLM-Omni for text rollout. Follow the
 [installation guide](../../docs/start/install.md#optional-engine-backends) on
 every node and prepare the MMK12 parquet files above. The Ray cluster must

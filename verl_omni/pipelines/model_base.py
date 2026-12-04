@@ -768,6 +768,11 @@ class OmniModelBase(ABC):
         return model_inputs
 
     @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """Return the module whose forward invokes the language-model loss."""
+        return module
+
+    @classmethod
     def configure_veomni_trainable_params(cls, module: torch.nn.Module, model_config) -> None:
         """Set requires_grad after VeOmni parallelization, before optimizer creation.
 

@@ -148,6 +148,9 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
         local_path=str(path),
         enable_gradient_checkpointing=True,
         enable_activation_offload=False,
+        true_on_policy=False,
+        use_fused_kernels=True,
+        fused_kernel_options={"impl_backend": "torch"},
     )
     # Forward non-None VeOmni op defaults (v0.1.12); on v0.1.14+, unset (None)
     # op selectors fall back to VeOmniEngineConfig's str defaults ("eager").
