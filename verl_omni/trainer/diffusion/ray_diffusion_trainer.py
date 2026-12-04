@@ -203,7 +203,7 @@ def compute_advantage(
         adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
 
     adv_estimator_fn = get_diffusion_adv_estimator_fn(adv_estimator)
-    if adv_estimator == DiffusionAdvantageEstimator.FLOW_GRPO:
+    if adv_estimator in (DiffusionAdvantageEstimator.FLOW_GRPO, DiffusionAdvantageEstimator.DANCE_GRPO):
         adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         adv_kwargs["global_std"] = global_std
     advantages, returns = adv_estimator_fn(**adv_kwargs)
