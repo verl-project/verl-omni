@@ -28,7 +28,7 @@ design; this README covers running it.
   `loss_scale_factor=128`), so near-tied groups on the 1 Hz rewards are not
   amplified by √G. The policy gradient rides `<|listen|>` / `<|speak|>` /
   `<|turn_eos|>` / `<|chunk_eos|>`; the validity mask is 1 on sampled actions
-  and 0 on forced/re-emitted ones, and the KL term (β 0.02, `low_var_kl`)
+  and 0 on forced/re-emitted ones, and the KL term (β 0.04, `low_var_kl`)
   still sees the full response. LoRA r=32 with frozen audio/vision towers.
 - **Rewards**: CPU rule rewards on the audio clock (embedding count / 10 per
   second), not the engine's emission timestamps.
@@ -110,8 +110,16 @@ group.
 ## Validation status
 
 CPU-tested at contract level (`tests/utils/dataset/duplex/`, the strategy and
-agent-loop suites). A 4×H800 run completed steps (about 6 min/step; the
-recipe default is 160 steps). The engine keeps a sampled listen during
+agent-loop suites). On 4×H800 three 140–160-step runs (460 steps, two seeds,
+two KL coefficients) completed with zero engine errors at 105–108 s/step, so
+the recipe default of 160 steps is about 5 h. At the default
+(`kl_loss_coef=0.04`), n=4 validation of step 160 over the 180-episode split
+gives pause 0.948 / turn 0.786 / interruption 0.969 (base 0.356 / 0.714 /
+0.435), turn `took_floor` 0.975, turn replies 88% of the base length, and
+91% of interruptions yielded within 1 s of the clip (4% finished before it);
+at `kl_loss_coef=0.02` the turn `took_floor` falls to 0.85 by step 160 on
+one seed and the turn replies to 69% of the base length by step 140 on
+another. `kl_loss_coef=0.04` is validated on one seed. The engine keeps a sampled listen during
 user speech. Turn speech scores 0 from 0.3 s to 1 s after the turn
 end, ramps to −1 at 1 s before it, and falls to −1 at 3 s after it; never
 speaking scores −1. Speech on the interruption's onset unit is scored as a yield. M0 tolerances stay
