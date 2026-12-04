@@ -6,7 +6,10 @@
 import pytest
 import torch
 
-from verl_omni.workers.engine.megatron.router_replay import build_bshd_router_replay_targets
+from verl_omni.workers.engine.megatron.router_replay import (
+    build_bshd_router_replay_targets,
+    build_router_replay_layer_map,
+)
 
 LAYERS, TOPK = 2, 2
 
@@ -22,9 +25,7 @@ def _inputs(lengths):
 
 def test_pads_routes_into_seq_major_model_order():
     lengths, padded_len = [3, 2], 4
-    targets, mask = build_bshd_router_replay_targets(
-        _routes(lengths), _inputs(lengths), torch.ones(2, 2), padded_len
-    )
+    targets, mask = build_bshd_router_replay_targets(_routes(lengths), _inputs(lengths), torch.ones(2, 2), padded_len)
 
     assert targets.shape == (padded_len * 2, LAYERS, TOPK)
     view, parts = targets.view(padded_len, 2, LAYERS, TOPK), _routes(lengths).unbind()
@@ -61,3 +62,25 @@ def test_rejects_unreplayable_inputs():
         build_bshd_router_replay_targets(_routes([1]), _inputs([4]), torch.ones(1, 1), 4)
     with pytest.raises(RuntimeError, match="above 2"):
         build_bshd_router_replay_targets(_routes([4]), _inputs([4]), torch.ones(1, 1), 2)
+
+
+def test_maps_full_layer_route_payloads():
+    assert build_router_replay_layer_map(4, 4, [0, 2], [0, 2]) == {0: 0, 1: 1, 2: 2, 3: 3}
+
+
+def test_maps_moe_only_route_payloads():
+    assert build_router_replay_layer_map(2, 4, [0, 2], [0, 2]) == {0: 0, 2: 1}
+
+
+def test_maps_local_actor_router_subset():
+    assert build_router_replay_layer_map(2, 4, [0, 2], [2]) == {0: 0, 2: 1}
+
+
+def test_rejects_actor_router_outside_configured_moe_layers():
+    with pytest.raises(RuntimeError, match="outside configured MoE layers"):
+        build_router_replay_layer_map(2, 4, [0, 2], [3])
+
+
+def test_rejects_route_layer_count_that_matches_neither_model_nor_moe_layers():
+    with pytest.raises(RuntimeError, match="expected 4 model layers or 2 MoE layers"):
+        build_router_replay_layer_map(3, 4, [0, 2], [0, 2])

@@ -111,27 +111,24 @@ def test_validate_rejects_routing_replay_without_prefix_caching():
         strategy.validate_configs()
 
 
-def test_validate_rejects_routing_replay_with_pipeline_parallelism():
-    strategy = ARStrategy(_validation_server(pipeline_model_parallel_size=2))
-    with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
+def test_validate_uses_vllm_omni_prefix_caching_override():
+    server = _validation_server(engine_kwargs={"vllm_omni": {"enable_prefix_caching": False}})
+    strategy = ARStrategy(server)
+    with pytest.raises(ValueError, match="enable_prefix_caching"):
         strategy.validate_configs()
 
 
-def test_validate_rejects_adapters_that_remap_policy_tokens(monkeypatch):
-    class RemapAdapter(OmniRolloutPipelineBase):
-        @classmethod
-        def postprocess_agent_loop_output(cls, output, *, tokenizer, response_length):
-            return output
+def test_validate_accepts_prefix_caching_enabled_by_vllm_omni_override():
+    server = _validation_server(
+        enable_prefix_caching=False,
+        engine_kwargs={"vllm_omni": {"enable_prefix_caching": True}},
+    )
+    ARStrategy(server).validate_configs()
 
-    monkeypatch.setattr(
-        OmniRolloutPipelineBase,
-        "_registry",
-        {**OmniRolloutPipelineBase._registry, "r3_remap_test": RemapAdapter},
-    )
-    strategy = ARStrategy(
-        _validation_server(engine_kwargs={"vllm_omni": {"pipeline_name": "r3_remap_test"}}),
-    )
-    with pytest.raises(NotImplementedError, match="overrides postprocess_agent_loop_output"):
+
+def test_validate_rejects_routing_replay_with_pipeline_parallelism():
+    strategy = ARStrategy(_validation_server(pipeline_model_parallel_size=2))
+    with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
         strategy.validate_configs()
 
 
@@ -153,6 +150,20 @@ def _policy_params():
     return types.SimpleNamespace(prompt_logprobs=None, logprobs=None)
 
 
+def _request(prompt_ids):
+    return types.SimpleNamespace(
+        prompt=types.SimpleNamespace(
+            token_ids=prompt_ids,
+            mask=None,
+            negative_token_ids=None,
+            extra_token_ids=None,
+            negative_extra_token_ids=None,
+            mm_processor_kwargs=None,
+        ),
+        multi_modal_data=lambda: {},
+    )
+
+
 def test_preprocess_input_defaults_routes_to_start_of_prompt(monkeypatch):
     class _SamplingParams:
         def __init__(self, *, max_tokens, **kwargs):
@@ -162,19 +173,8 @@ def test_preprocess_input_defaults_routes_to_start_of_prompt(monkeypatch):
 
     monkeypatch.setattr(ar_strategy, "SamplingParams", _SamplingParams)
     strategy = ARStrategy(_validation_server(max_model_len=16))
-    request = types.SimpleNamespace(
-        prompt=types.SimpleNamespace(
-            token_ids=[1, 2],
-            mask=None,
-            negative_token_ids=None,
-            extra_token_ids=None,
-            negative_extra_token_ids=None,
-            mm_processor_kwargs=None,
-        ),
-        multi_modal_data=lambda: {},
-    )
 
-    _, params = strategy.preprocess_input(request, {"max_tokens": 2}, None)
+    _, params = strategy.preprocess_input(_request([1, 2]), {"max_tokens": 2}, None)
 
     assert params.routed_experts_prompt_start == 0
 
@@ -182,20 +182,39 @@ def test_preprocess_input_defaults_routes_to_start_of_prompt(monkeypatch):
 def test_preprocess_input_rejects_nonzero_route_start_during_replay(monkeypatch):
     monkeypatch.setattr(ar_strategy, "SamplingParams", lambda **kwargs: kwargs)
     strategy = ARStrategy(_validation_server(max_model_len=16))
-    request = types.SimpleNamespace(
-        prompt=types.SimpleNamespace(
-            token_ids=[1, 2],
-            mask=None,
-            negative_token_ids=None,
-            extra_token_ids=None,
-            negative_extra_token_ids=None,
-            mm_processor_kwargs=None,
-        ),
-        multi_modal_data=lambda: {},
-    )
 
     with pytest.raises(ValueError, match="requires routed_experts_prompt_start=0"):
-        strategy.preprocess_input(request, {"max_tokens": 2, "routed_experts_prompt_start": 2}, None)
+        strategy.preprocess_input(_request([1, 2]), {"max_tokens": 2, "routed_experts_prompt_start": 2}, None)
+
+
+def test_preprocess_input_rejects_adapter_prompt_token_remapping():
+    class PromptRemapAdapter(OmniRolloutPipelineBase):
+        @classmethod
+        def prepare_engine_prompt(cls, prompt_ids, model_config, multi_modal_data, mm_processor_kwargs=None):
+            return {"prompt_token_ids": [*prompt_ids, 99]}
+
+    strategy = ARStrategy(_validation_server(max_model_len=16))
+    strategy._rollout_adapter = PromptRemapAdapter
+
+    with pytest.raises(NotImplementedError, match="preserve prompt_token_ids exactly"):
+        strategy.preprocess_input(_request([1, 2]), {"max_tokens": 2}, None)
+
+
+def test_preprocess_input_preserves_non_replay_prompt_remapping(monkeypatch):
+    class PromptRemapAdapter(OmniRolloutPipelineBase):
+        @classmethod
+        def prepare_engine_prompt(cls, prompt_ids, model_config, multi_modal_data, mm_processor_kwargs=None):
+            return {"prompt_token_ids": [*prompt_ids, 99]}
+
+    monkeypatch.setattr(ar_strategy, "SamplingParams", lambda **kwargs: kwargs)
+    strategy = ARStrategy(
+        _validation_server(max_model_len=16, enable_rollout_routing_replay=False),
+    )
+    strategy._rollout_adapter = PromptRemapAdapter
+
+    prompt, _ = strategy.preprocess_input(_request([1, 2]), {"max_tokens": 2}, None)
+
+    assert prompt["prompt_token_ids"] == [1, 2, 99]
 
 
 def test_process_output_forwards_routed_experts():

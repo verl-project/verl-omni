@@ -14,7 +14,10 @@ from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 from verl_omni.pipelines.model_base import OmniModelBase
-from verl_omni.workers.engine.megatron.router_replay import build_bshd_router_replay_targets
+from verl_omni.workers.engine.megatron.router_replay import (
+    build_bshd_router_replay_targets,
+    build_router_replay_layer_map,
+)
 
 
 @EngineRegistry.register(model_type="omni_model", backend="megatron")
@@ -128,13 +131,17 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
             targets = scatter_to_sequence_parallel_region(targets).contiguous()
             replay_mask = scatter_to_sequence_parallel_region(replay_mask).contiguous()
 
-        index_by_layer = targets.shape[1] == self.tf_config.num_layers
-        for layer_number, router in iter_model_routers(model):
-            idx = layer_number - 1
-            if not index_by_layer:
-                idx = sum(1 for i in range(idx) if is_moe_layer(self.tf_config, i))
-            if 0 <= idx < targets.shape[1]:
-                router.set_target_indices(targets[:, idx].contiguous().to(torch.int64), replay_mask=replay_mask)
+        num_layers = self.tf_config.num_layers
+        moe_layer_indices = [index for index in range(num_layers) if is_moe_layer(self.tf_config, index)]
+        routers = list(iter_model_routers(model))
+        router_layer_indices = [layer_number - 1 for layer_number, _ in routers]
+        layer_to_route_slot = build_router_replay_layer_map(
+            targets.shape[1], num_layers, moe_layer_indices, router_layer_indices
+        )
+        for layer_number, router in routers:
+            layer_index = layer_number - 1
+            route_slot = layer_to_route_slot[layer_index]
+            router.set_target_indices(targets[:, route_slot].contiguous().to(torch.int64), replay_mask=replay_mask)
         return True
 
     def _finish_router_replay(self, model, active: bool) -> None:

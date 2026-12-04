@@ -7,6 +7,34 @@ from __future__ import annotations
 import torch
 
 
+def build_router_replay_layer_map(
+    route_layer_count: int,
+    num_model_layers: int,
+    moe_layer_indices: list[int],
+    router_layer_indices: list[int],
+) -> dict[int, int]:
+    """Map zero-based model layer indices to rollout route slots.
+
+    Route payloads may contain one slot per model layer or one slot per MoE
+    layer. Actor PP/VPP chunks may own only a subset of configured MoE layers.
+    """
+    moe_layers = set(moe_layer_indices)
+    router_layers = set(router_layer_indices)
+    if len(router_layers) != len(router_layer_indices) or not router_layers.issubset(moe_layers):
+        raise RuntimeError(
+            f"R3 router replay found router layers {router_layer_indices} outside configured MoE layers "
+            f"{moe_layer_indices}."
+        )
+    if route_layer_count == num_model_layers:
+        return {layer_index: layer_index for layer_index in range(num_model_layers)}
+    if route_layer_count == len(moe_layer_indices):
+        return {layer_index: route_index for route_index, layer_index in enumerate(moe_layer_indices)}
+    raise RuntimeError(
+        f"R3 router replay received {route_layer_count} route layers, expected {num_model_layers} model layers "
+        f"or {len(moe_layer_indices)} MoE layers."
+    )
+
+
 def build_bshd_router_replay_targets(
     routes: torch.Tensor | None,
     input_ids: torch.Tensor,
