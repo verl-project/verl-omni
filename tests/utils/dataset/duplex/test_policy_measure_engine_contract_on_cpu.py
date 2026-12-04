@@ -96,9 +96,11 @@ for step, step_class in enumerate(SCRIPT):
     out = model._sample_minicpmo45_native_duplex_stage0(z.clone(), md, duplex_rows=list(range(6)))
     token = int(out.sampled_token_ids[ROW])
     payload = decode_unit_payload(eng._published(model)[f"req-{ROW}"])
-    extension = payload["model"].get("minicpmo_duplex", {})
     # A rewrite row records the emitted token but the raw draw's measure.
-    raw_token = extension.get("sampled_token", token)
+    if "model_actions" in payload:
+        raw_token = payload["model_actions"][0]["minicpmo_duplex"]["sampled_token"]
+    else:
+        raw_token = payload["model"]["minicpmo_duplex"].get("sampled_token", token)
     mine = two_stage_logprob(
         z[ROW].double().float(), raw_token, chunk_eos_id=CHUNK_EOS, forbidden_index=forbidden, temperature=temperature
     )
@@ -126,7 +128,7 @@ def test_policy_measure_matches_engine_all_step_classes(tmp_path):
     engine_root = pathlib.Path(vllm_omni.__file__).resolve().parents[1]
     if not (engine_root / "tests/model_executor/models/minicpmo_4_5/test_duplex_action_capture.py").is_file():
         pytest.skip("the installed vLLM-Omni is not a source checkout: its sampler test fixture is not on disk")
-    verl_root = pathlib.Path(__file__).resolve().parents[3]
+    verl_root = pathlib.Path(__file__).resolve().parents[4]
     script = tmp_path / "engine_measure_probe.py"
     script.write_text(_PROBE_SCRIPT, encoding="utf-8")
     proc = subprocess.run(
