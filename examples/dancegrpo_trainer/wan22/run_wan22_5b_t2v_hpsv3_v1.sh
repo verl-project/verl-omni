@@ -14,7 +14,7 @@
 # Reference (deprecated v0 script):
 # verl-omni/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_auto.sh
 # Reference: https://github.com/XueZeyue/DanceGRPO and https://github.com/verl-project/verl-recipe/blob/main/dance_grpo/dance_grpo_mindspeed_mm/
-set -x
+set -xo pipefail
 
 DEVICE="gpu"
 ATTENTION_BACKEND='native'
@@ -30,8 +30,90 @@ train_files_path=${TRAIN_FILES_PATH:-$WORKSPACE/data/hpsv3/train.parquet}
 val_files_path=${VAL_FILES_PATH:-$WORKSPACE/data/hpsv3/test.parquet}
 
 model_name=${MODEL_NAME:-Wan-AI/Wan2.2-TI2V-5B-Diffusers}
-export custom_reward_model_path=${CUSTOM_REWARD_MODEL_PATH:-$WORKSPACE/CKPT/HPSv3/HPSv3.safetensors}
-custom_reward_function_path=verl_omni/utils/reward_score/hpsv3_reward.py
+reward_model_path=${CUSTOM_REWARD_MODEL_PATH:-$WORKSPACE/CKPT/HPSv3/HPSv3.safetensors}
+HPSV3_BASE_MODEL_PATH=${HPSV3_BASE_MODEL_PATH:-Qwen/Qwen2-VL-7B-Instruct}
+HPSV3_DEVICE_INDEX=${HPSV3_DEVICE_INDEX:-0}
+HPSV3_REQUEST_BATCH_SIZE=${HPSV3_REQUEST_BATCH_SIZE:-64}
+HPSV3_FRAME_BATCH_SIZE=${HPSV3_FRAME_BATCH_SIZE:-4}
+
+legacy_reward=false
+overrides=()
+legacy_overrides=()
+for override in "$@"; do
+    key=${override%%=*}
+    key=${key#++}
+    key=${key#+}
+    value=${override#*=}
+    legacy_override=$override
+    case "$key" in
+        reward.custom_reward_function.reward_kwargs.max_batch_size)
+            override="++reward.models.hpsv3.executor.kwargs.max_frames_per_forward=$value"
+            legacy_override="++$key=$value"
+            ;;
+        reward.custom_reward_function.reward_kwargs.num_frames|reward.custom_reward_function.reward_kwargs.top_fraction|reward.custom_reward_function.reward_kwargs.score_cap|reward.custom_reward_function.reward_kwargs.reward_scale)
+            override="++reward.reward_functions.hpsv3.${key##*.}=$value"
+            ;;
+        reward.custom_reward_function|reward.custom_reward_function.*|'~reward.custom_reward_function'|'~reward.custom_reward_function.'*)
+            legacy_reward=true
+            ;;
+        reward|reward.reward_manager|reward.reward_manager.module|reward.reward_model|reward.accelerator_workers|trainer|trainer.v1)
+            # Let Hydra resolve mapping overrides on the original reward path.
+            legacy_reward=true
+            ;;
+        trainer.v1.worker_side_trajectory|reward.accelerator_workers.enabled|reward.reward_model.enable)
+            case "$value" in
+                [Ff][Aa][Ll][Ss][Ee]) ;;
+                *) legacy_reward=true ;;
+            esac
+            ;;
+        reward.reward_manager.name)
+            [[ $value == MultiVisualRewardManager ]] || legacy_reward=true
+            ;;
+        reward.reward_manager.source)
+            [[ $value == importlib ]] || legacy_reward=true
+            ;;
+        reward.reward_manager.module.path)
+            [[ $value == pkg://verl_omni.reward_loop.reward_manager ]] || legacy_reward=true
+            ;;
+        reward.num_workers)
+            [[ $value == 1 ]] || legacy_reward=true
+            ;;
+    esac
+    overrides+=("$override")
+    legacy_overrides+=("$legacy_override")
+done
+
+if [[ $legacy_reward == true ]]; then
+    export custom_reward_model_path="$reward_model_path"
+    reward_args=(
+        reward.custom_reward_function.path=verl_omni/utils/reward_score/hpsv3_reward.py
+        reward.custom_reward_function.name=compute_score_hpsv3
+        +reward.custom_reward_function.reward_kwargs.max_batch_size=4
+    )
+    overrides=("${legacy_overrides[@]}")
+else
+    reward_args=(
+        reward.reward_model.enable_resource_pool=False
+        reward.reward_manager.name=MultiVisualRewardManager
+        reward.reward_manager.source=importlib
+        reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager
+        +reward.models.hpsv3.backend=native
+        +reward.models.hpsv3.offload=true
+        "+reward.models.hpsv3.model_path=$reward_model_path"
+        "+reward.models.hpsv3.placement.devices=[$HPSV3_DEVICE_INDEX]"
+        +reward.models.hpsv3.executor.model=pkg://verl_omni.utils.reward_score.scorers.hpsv3:HPSv3Scorer
+        "+reward.models.hpsv3.executor.kwargs.base_model_path=$HPSV3_BASE_MODEL_PATH"
+        "+reward.models.hpsv3.executor.kwargs.max_batch_size=$HPSV3_REQUEST_BATCH_SIZE"
+        "+reward.models.hpsv3.executor.kwargs.max_frames_per_forward=$HPSV3_FRAME_BATCH_SIZE"
+        +reward.reward_functions.hpsv3.path=pkg://verl_omni.utils.reward_score.scorers.hpsv3
+        +reward.reward_functions.hpsv3.name=compute_score_hpsv3_batched
+        +reward.reward_functions.hpsv3.model=hpsv3
+        +reward.reward_functions.hpsv3.weight=1.0
+        +reward.reward_functions.hpsv3.required=true
+        reward.aggregation=weighted_sum
+    )
+fi
+set -- "${overrides[@]}"
 
 ROLLOUT_TP=${ROLLOUT_TP:-1}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-64}
@@ -88,9 +170,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16 \
     reward.num_workers=1 \
     reward.reward_model.enable=False \
-    reward.custom_reward_function.path=$custom_reward_function_path \
-    reward.custom_reward_function.name=compute_score_hpsv3 \
-    +reward.custom_reward_function.reward_kwargs.max_batch_size=4 \
+    "${reward_args[@]}" \
     trainer.logger='["console", "tensorboard"]' \
     trainer.project_name=$PROJECT_NAME \
     trainer.experiment_name=$EXPERIMENT_NAME \
