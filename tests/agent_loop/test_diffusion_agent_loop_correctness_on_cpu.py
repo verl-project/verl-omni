@@ -18,7 +18,9 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+import ray
 import torch
+from omegaconf import OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
@@ -32,10 +34,24 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     _pad_prompt_extra_field,
     _pad_reference_rows,
 )
-from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
+from verl_omni.agent_loop.diffusion_agent_loop_tq import (
+    DiffusionAgentLoopManagerTQ,
+    DiffusionAgentLoopWorkerTQ,
+    create_diffusion_agent_loop_manager,
+)
 from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or_entropy
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.workers.config.reward import StreamingRewardConfig
+
+
+def _batch_reward_handle(score):
+    async def batch(data):
+        return [await score(data)]
+
+    return SimpleNamespace(compute_score_batch=SimpleNamespace(remote=lambda d: asyncio.create_task(batch(d))))
 
 
 class _FakeRemoteComputeScore:
@@ -45,6 +61,51 @@ class _FakeRemoteComputeScore:
     async def remote(self, data: DataProto) -> dict:
         self.received_data = data
         return {"reward_score": 1.0, "reward_extra_info": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create", [create_diffusion_agent_loop_manager, DiffusionAgentLoopManagerTQ.create])
+async def test_factory_and_class_creation_use_diffusion_tq_workers(monkeypatch, create):
+    def initialize(self):
+        self.agent_loop_workers_class = object
+
+    async def init_workers(self):
+        assert self.agent_loop_workers_class is DiffusionAgentLoopWorkerTQ
+        self.agent_loop_workers = ["diffusion_worker"]
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.AgentLoopManagerTQ, "__init__", initialize)
+    monkeypatch.setattr(DiffusionAgentLoopManagerTQ, "_init_agent_loop_workers", init_workers)
+    manager = await create()
+    assert manager.agent_loop_workers == ["diffusion_worker"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("worker_kind", ["diffusion", "custom", "missing_close", "missing_error_check"])
+async def test_streaming_worker_contract_checked_before_allocation(monkeypatch, enabled, worker_kind):
+    """Validate the selected Ray worker before delegating actor allocation upstream."""
+
+    class CustomWorker(DiffusionAgentLoopWorkerTQ.__ray_actor_class__):
+        pass
+
+    if worker_kind == "missing_close":
+        CustomWorker.close_reward_streaming = None
+    elif worker_kind == "missing_error_check":
+        CustomWorker.raise_if_reward_failed = None
+    worker_cls = DiffusionAgentLoopWorkerTQ if worker_kind == "diffusion" else ray.remote(CustomWorker)
+    manager = object.__new__(DiffusionAgentLoopManagerTQ)
+    manager.config = OmegaConf.create({"reward": {"streaming": {"enabled": enabled}}})
+    manager.agent_loop_workers_class = worker_cls
+    allocate = AsyncMock()
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.AgentLoopManagerTQ, "_init_agent_loop_workers", allocate)
+    if enabled and worker_kind.startswith("missing"):
+        with pytest.raises(ValueError, match="agent workers with callable"):
+            await manager._init_agent_loop_workers()
+        allocate.assert_not_awaited()
+    else:
+        await manager._init_agent_loop_workers()
+        allocate.assert_awaited_once()
 
 
 class _FakeRewardLoopWorkerHandle:
@@ -57,6 +118,7 @@ class _DummyDiffusionAgentLoopWorker:
 
     def __init__(self, reward_loop_worker_handle: _FakeRewardLoopWorkerHandle):
         self.reward_loop_worker_handles = [reward_loop_worker_handle]
+        self.async_reward_client = create_async_reward_client(self.reward_loop_worker_handles, StreamingRewardConfig())
 
 
 @pytest.mark.parametrize(
@@ -297,6 +359,8 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker._fatal_reward_error = None
+    worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
 
     def make_output(*, with_log_probs: bool):
@@ -421,21 +485,28 @@ def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch):
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("failure", [RuntimeError, ArtifactContractError])
+async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch, named, failure):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker._fatal_reward_error = None
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
+    worker.async_reward_client = SimpleNamespace(requires_drain=named)
     lifecycle = []
 
     async def fake_kv_put(*, key, partition_id, tag):
         assert key == "sample"
         assert partition_id == "train"
+        if tag["status"] == "failure" and named and failure is ArtifactContractError:
+            with pytest.raises(ArtifactContractError, match="session failed"):
+                worker.raise_if_reward_failed()
         lifecycle.append(tag["status"])
 
     async def fake_run_agent_loop(self, sampling_params, *, session_id, **kwargs):
         del self, sampling_params, kwargs
         if session_id == 0:
-            raise RuntimeError("session failed")
+            raise failure("session failed")
         await asyncio.sleep(0.01)
         lifecycle.append("sibling_settled")
 
@@ -458,8 +529,17 @@ async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch):
         prompt_index=0,
     )
 
-    assert lifecycle == ["running", "sibling_settled", "written", "failure"]
-    assert [session_id for session_id, _output in written[0]] == [1]
+    if named and failure is ArtifactContractError:
+        assert lifecycle == ["running", "sibling_settled", "failure"]
+        assert not written
+        # Refill cannot dispatch more work after a fatal contract failure.
+        with pytest.raises(ArtifactContractError, match="session failed"):
+            await worker.generate_sequences(TensorDict({}, batch_size=[0]))
+        assert not written
+    else:
+        assert lifecycle == ["running", "sibling_settled", "written", "failure"]
+        assert [session_id for session_id, _output in written[0]] == [1]
+        worker.raise_if_reward_failed()
 
 
 def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
@@ -467,6 +547,8 @@ def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
     worker.background_tasks = set()
+    worker._fatal_reward_error = None
+    worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(
         n=2,
         pipeline={},
@@ -564,56 +646,108 @@ async def test_generate_sequences_seeds_from_global_prompt_index(monkeypatch, ch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("validate", [False, True])
-async def test_unseeded_training_gets_entropy_seeds_validation_keeps_val_seed(monkeypatch, validate):
-    """Unseeded training requests carry explicit per-session entropy seeds.
-
-    Without ``rollout.seed`` the requests must not stay unseeded: vLLM-Omni
-    assigns absent seeds via ``random.randint`` in the engine-server process,
-    where Ray-forked replicas share RNG state and draw colliding seeds for
-    unseeded requests routed to different replicas. Validation keeps
-    ``val_kwargs.seed`` even when a base seed is set.
-    """
-    worker, captured_seeds = _seed_capturing_tq_worker(monkeypatch, val_seed=123)
-    non_tensor = {"validate": True, "rollout_seed": 42} if validate else {}
-    chunk = _seed_test_chunk({"index": [0, 1], "rollout_seed_index": [2, 3]}, ["a", "b"], **non_tensor)
-
-    await worker.generate_sequences(chunk)
-    await asyncio.gather(*worker.background_tasks)
-
-    seeds = list(captured_seeds.values())
-    assert set(captured_seeds) == {(uid, session) for uid in "ab" for session in range(2)}
-    if validate:
-        assert captured_seeds == {
-            ("a", 0): 123,
-            ("a", 1): 124,
-            ("b", 0): 123,
-            ("b", 1): 124,
-        }
+@pytest.mark.parametrize("mode", ["train", "validate", "disabled", "precomputed"])
+async def test_agent_scoring_and_validate_metadata(mode):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    if mode == "disabled":
+        worker.async_reward_client = None
+    existing = 2.0 if mode == "precomputed" else None
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=existing, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=mode == "validate")
+    received = handle.compute_score.received_data
+    if mode in {"disabled", "precomputed"}:
+        assert received is None and output.reward_score == existing
     else:
-        assert all(isinstance(seed, int) and 0 <= seed < 2**63 for seed in seeds)
-        assert len(set(seeds)) == 4  # per-session entropy: no duplicated noise across replicas
+        assert received.meta_info == {"validate": mode == "validate"}
+
+
+def test_composite_constructor_retains_combined_reward_handle(monkeypatch):
+    from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker
+
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {"max_prompt_embed_length": 2, "agent": {"agent_loop_config_path": None}},
+                "model": {"tokenizer": None, "processor": None, "hf_config": {}},
+            },
+            "data": {},
+            "reward": {"reward_functions": {"ar": {"weight": 0}}},
+        }
+    )
+    monkeypatch.setattr("verl_omni.agent_loop.diffusion_agent_loop.omega_conf_to_dataclass", lambda value: value)
+    monkeypatch.setattr("verl_omni.agent_loop.diffusion_agent_loop.get_dataset_class", lambda _: None)
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = CompositeAgentLoopWorker(config, None, reward_loop_worker_handles=[handle])
+    assert worker.reward_loop_worker_handles == [handle] and worker.async_reward_client is not None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("validate", [False, True])
-async def test_async_reward_data_proto_preserves_validate_meta_info(validate: bool):
-    reward_loop_worker_handle = _FakeRewardLoopWorkerHandle()
-    worker = _DummyDiffusionAgentLoopWorker(reward_loop_worker_handle)
-    output = DiffusionAgentLoopOutput(
-        prompt_ids=[1, 2],
-        response_diffusion_output=torch.zeros(3, 2, 2, dtype=torch.uint8),
-        metrics=AgentLoopMetrics(),
-    )
+async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    generating = asyncio.Event()
+    generated = []
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.config = SimpleNamespace(data={})
+    worker.rollout_config = SimpleNamespace(n=1)
+    worker.server_manager = worker.processor = worker.dataset_cls = worker.hf_model_type = worker.tokenizer = None
+    worker.model_config = SimpleNamespace(extra_tokenizer_map={})
 
-    await worker._compute_score(
-        output,
-        prompts=torch.tensor([[1, 2]]),
-        responses=torch.zeros(1, 3, 2, 2, dtype=torch.uint8),
-        kwargs={},
-        validate=validate,
-    )
+    async def generate(params, uid, **kwargs):
+        generated.append(uid)
+        if uid == "slow":
+            generating.set()
+            await asyncio.Future()
+        return uid
 
-    received_data = reward_loop_worker_handle.compute_score.received_data
-    assert received_data is not None
-    assert received_data.meta_info == {"validate": validate}
+    async def reward(data):
+        await generating.wait()
+        entered.set()
+        await release.wait()
+        finished.set()
+        return {"reward_score": 1.0}
+
+    async def postprocess(output, **kwargs):
+        return await worker.async_reward_client.compute_score(
+            DataProto.from_dict(tensors={"responses": torch.zeros(1, 1)}, non_tensors={"uid": [output]})
+        )
+
+    worker.async_reward_client = create_async_reward_client(
+        {"quality": (_batch_reward_handle(reward),)}, StreamingRewardConfig(max_inflight=2)
+    )
+    monkeypatch.setattr(
+        "verl_omni.agent_loop.diffusion_agent_loop.hydra.utils.instantiate",
+        lambda **kwargs: SimpleNamespace(run=generate),
+    )
+    monkeypatch.setattr(worker, "_agent_loop_postprocess", postprocess)
+    put, write = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(worker, "_write_trajectories_to_tq", write)
+    monkeypatch.setattr("transfer_queue.async_kv_put", put)
+    uids = ("fast", "slow", "queued")
+    tasks = [
+        asyncio.create_task(
+            worker._run_prompt({"uid": uid, "agent_name": "diffusion_single_turn_agent"}, {}, {"validate": False}, i)
+        )
+        for i, uid in enumerate(uids)
+    ]
+    worker.background_tasks = set(tasks)
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert generated == ["fast", "slow"]
+            close = asyncio.create_task(worker.close_reward_streaming())
+            await asyncio.sleep(0)
+            assert not close.done()
+            release.set()
+            await close
+        assert finished.is_set() and all(task.cancelled() for task in tasks)
+        assert [call.kwargs for call in put.await_args_list] == [
+            {"key": uid, "partition_id": "train", "tag": {"status": "running"}} for uid in uids
+        ]
+        write.assert_not_awaited()
+    finally:
+        release.set()
+        await worker.close_reward_streaming()

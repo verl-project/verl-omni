@@ -20,10 +20,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model import MultiRewardModelManager, NativeManagedRewardModel
-from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
+from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor, ScorerMicrobatcher
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import RewardModelSpec
 
@@ -44,7 +45,8 @@ def _executor(monkeypatch, model_class):
 
 
 @pytest.mark.asyncio
-async def test_owned_failure_after_repeated_cancellation_is_consumed():
+@pytest.mark.parametrize("failure", [OSError, ArtifactContractError])
+async def test_owned_failure_after_repeated_cancellation_preserves_error_policy(failure):
     started = asyncio.Event()
     release = asyncio.Event()
     settled = asyncio.Event()
@@ -53,7 +55,7 @@ async def test_owned_failure_after_repeated_cancellation_is_consumed():
         started.set()
         try:
             await release.wait()
-            raise OSError("owned failure after cancellation")
+            raise failure("owned failure after cancellation")
         finally:
             settled.set()
 
@@ -64,7 +66,8 @@ async def test_owned_failure_after_repeated_cancellation_is_consumed():
     caller.cancel()
     assert not caller.done()
     release.set()
-    with pytest.raises(asyncio.CancelledError):
+    expected = ArtifactContractError if failure is ArtifactContractError else asyncio.CancelledError
+    with pytest.raises(expected):
         await caller
     assert settled.is_set()
 
@@ -425,3 +428,47 @@ async def test_reconstruction_sleep_preserves_failed_disposal_state(monkeypatch)
     with pytest.raises(RuntimeError, match="cleanup previously failed"):
         await executor.close()
     assert executor._closed and original.close_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["submit", "consumer_slot", "consumer_batch", "consumer_sync_slot"])
+async def test_scorer_microbatcher_preserves_contract_error_on_cancel(cancel):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def score_batch(requests):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if cancel == "consumer_batch":
+                raise ArtifactContractError("invalid media") from None
+        return [ArtifactContractError("invalid media") for _ in requests]
+
+    loop, sync_release = asyncio.get_running_loop(), threading.Event()
+
+    def sync_score_batch(requests):
+        loop.call_soon_threadsafe(entered.set)
+        assert sync_release.wait(5)
+        return [ArtifactContractError("invalid media") for _ in requests]
+
+    batcher = ScorerMicrobatcher(sync_score_batch if cancel == "consumer_sync_slot" else score_batch)
+    await batcher.start()
+    task = asyncio.create_task(batcher.submit({}))
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            target = task if cancel == "submit" else batcher._consumer
+            target.cancel()
+            await asyncio.sleep(0)
+            if cancel == "submit":
+                target.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+            release.set()
+            sync_release.set()
+            with pytest.raises(ArtifactContractError, match="invalid media"):
+                await task
+    finally:
+        release.set()
+        sync_release.set()
+        await batcher.close()

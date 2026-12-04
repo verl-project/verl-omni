@@ -66,11 +66,8 @@ def _reward_extra_info(data_item) -> dict:
     extra_info.update({key: value for key, value in tool_extra_fields.items() if key not in generated_media_keys})
     for key in generated_media_keys:
         tool_value = tool_extra_fields.get(key)
-        value = tensor_fields.get(key)
-        if value is None:
-            value = data_item.non_tensor_batch.get(key)
-        if value is None:
-            value = tool_value
+        candidates = (tensor_fields.get(key), data_item.non_tensor_batch.get(key), tool_value)
+        value = next((candidate for candidate in candidates if candidate is not None), None)
         if value is None:
             continue
         if tool_value is not None and tool_value is not value:
@@ -79,9 +76,12 @@ def _reward_extra_info(data_item) -> dict:
             else:
                 matches = np.array_equal(value, tool_value)
             if not matches:
-                raise ValueError(f"Conflicting rollout media field {key!r} in batch and tool_extra_fields")
+                raise ArtifactContractError(f"Conflicting rollout media field {key!r} in batch and tool_extra_fields")
         extra_info[key] = value
-    artifacts = artifacts_from_fields(extra_info, context="reward entry")
+    try:
+        artifacts = artifacts_from_fields(extra_info, context="reward entry")
+    except (TypeError, ValueError) as error:
+        raise ArtifactContractError(str(error)) from error
     if artifacts:
         extra_info["media_artifacts"] = artifacts
     if "audio" not in artifacts and extra_info.get("audio") is not None:
