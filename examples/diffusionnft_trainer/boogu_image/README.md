@@ -145,6 +145,71 @@ CUSTOM_REWARD_MODEL_PATH=/path/to/HPS_v2.1_compressed.pt \
 bash examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh
 ```
 
+The existing launcher uses the legacy PreferenceMix adapter during the named
+reward migration window. To configure the three class-based scorers separately, remove
+the legacy `preference_mix` model and term and use this reward configuration. It
+requires three distinct bundles in the reward pool, one per model. With two reward
+devices, keep using the existing launcher. PickScore uses its existing FP32
+default. These term names produce `reward/hpsv2`, `reward/pickscore`, and
+`reward/clipscore` metrics with each scorer's raw value under its term namespace.
+
+```yaml
+reward:
+  reward_manager:
+    name: MultiVisualRewardManager
+  reward_model:
+    enable: false
+    enable_resource_pool: true
+    n_gpus_per_node: 3
+    nnodes: 1
+  models:
+    hpsv2:
+      backend: native
+      offload: false
+      model_path: /models/HPS_v2.1_compressed.pt
+      placement:
+        devices: [0]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.hpsv2:HPSv2Scorer
+        kwargs:
+          pretrained_path: /models/open_clip_pytorch_model.bin
+    pickscore:
+      backend: native
+      offload: false
+      placement:
+        devices: [1]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.pickscore:PickScoreScorer
+    clipscore:
+      backend: native
+      offload: false
+      placement:
+        devices: [2]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer
+  reward_functions:
+    hpsv2:
+      model: hpsv2
+      path: pkg://verl_omni.utils.reward_score.scorers.hpsv2
+      name: compute_score_hpsv2_batched
+      weight: 1.0
+      required: true
+    pickscore:
+      model: pickscore
+      path: pkg://verl_omni.utils.reward_score.scorers.pickscore
+      name: compute_score_pickscore_batched
+      weight: 1.0
+      required: true
+      score_divisor: 26.0
+    clipscore:
+      model: clipscore
+      path: pkg://verl_omni.utils.reward_score.scorers.clipscore
+      name: compute_score_clipscore_batched
+      weight: 1.0
+      required: true
+      scale_factor: 2.5
+```
+
 The recipe samples from a dataset capped at 5,760 Pick-a-Pic v1 prompts; the default 60-step
 run consumes 1,440 prompt groups (24 per step). Validation uses 256 fixed prompts with a fixed
 seed.
