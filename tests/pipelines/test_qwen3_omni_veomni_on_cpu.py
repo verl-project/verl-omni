@@ -13,10 +13,8 @@
 # limitations under the License.
 
 import importlib.util
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -185,135 +183,30 @@ def test_map_qwen3_omni_moe_param_accepts_single_row_slot_probe():
     assert list(mapped) == ["thinker.model.layers.0.mlp.experts.3.down_proj.weight"]
 
 
-_VEOMNI_GENERATED = "veomni.models.transformers.qwen3_omni_moe.generated"
-_VEOMNI_GPU_MODELING = f"{_VEOMNI_GENERATED}.patched_modeling_qwen3_omni_moe_gpu"
+def test_standalone_thinker_forward_is_causal_on_cpu():
+    pytest.importorskip("veomni")
+    from veomni.models.transformers.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextModel
 
+    from tests.special_e2e.build_qwen3_omni_tiny_random import _build_tiny_config
 
-def _create_causal_mask_without_cache_position(config, inputs_embeds):
-    return config, inputs_embeds
-
-
-def _veomni_module_names():
-    return [name for name in sys.modules if name == "veomni" or name.startswith("veomni.")]
-
-
-@pytest.fixture
-def veomni_qwen3_omni_pkg(tmp_path, monkeypatch):
-    """Build an on-disk ``veomni...qwen3_omni_moe`` package and return its directory.
-
-    Tests populate ``generated/`` themselves so the shim runs through the real
-    import machinery rather than ``sys.modules`` stubs.
-    """
-
-    for name in _veomni_module_names():
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(
-        sys.modules,
-        "transformers.masking_utils",
-        SimpleNamespace(create_causal_mask=_create_causal_mask_without_cache_position),
-    )
-    pkg_dir = tmp_path
-    for part in ("veomni", "models", "transformers", "qwen3_omni_moe"):
-        pkg_dir = pkg_dir / part
-        pkg_dir.mkdir()
-        (pkg_dir / "__init__.py").write_text("")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    yield pkg_dir
-    # Drop the fake modules before monkeypatch restores any real veomni entries.
-    for name in _veomni_module_names():
-        sys.modules.pop(name, None)
-
-
-def test_causal_mask_shim_drops_only_cache_position():
-    def create_causal_mask(config, inputs_embeds):
-        return config, inputs_embeds
-
-    modeling = SimpleNamespace(create_causal_mask=create_causal_mask)
-    with patch.dict(
-        sys.modules,
-        {
-            "transformers.masking_utils": SimpleNamespace(create_causal_mask=create_causal_mask),
-            _VEOMNI_GPU_MODELING: modeling,
-        },
-    ):
-        assert adapter.patch_veomni_causal_mask_kwargs()
-        assert modeling.create_causal_mask(config=1, inputs_embeds=2, cache_position=None) == (1, 2)
-        assert not adapter.patch_veomni_causal_mask_kwargs()
-        with pytest.raises(TypeError):
-            modeling.create_causal_mask(config=1, inputs_embeds=2, unknown=True)
-
-
-def test_causal_mask_shim_leaves_compatible_signature_unchanged():
-    def create_causal_mask(config, inputs_embeds, cache_position=None):
-        return config, inputs_embeds, cache_position
-
-    modeling = SimpleNamespace(create_causal_mask=create_causal_mask)
-    with patch.dict(
-        sys.modules,
-        {
-            "transformers.masking_utils": SimpleNamespace(create_causal_mask=create_causal_mask),
-            _VEOMNI_GPU_MODELING: modeling,
-        },
-    ):
-        assert not adapter.patch_veomni_causal_mask_kwargs()
-        assert modeling.create_causal_mask is create_causal_mask
-
-
-def test_causal_mask_shim_patches_on_disk_generated_module(veomni_qwen3_omni_pkg):
-    generated = veomni_qwen3_omni_pkg / "generated"
-    generated.mkdir()
-    (generated / "__init__.py").write_text("")
-    (generated / "patched_modeling_qwen3_omni_moe_gpu.py").write_text(
-        "def create_causal_mask(config, inputs_embeds, cache_position=None):\n"
-        "    return config, inputs_embeds, cache_position\n"
-    )
-
-    assert adapter.patch_veomni_causal_mask_kwargs()
-    modeling = sys.modules[_VEOMNI_GPU_MODELING]
-    assert modeling.create_causal_mask(config=1, inputs_embeds=2, cache_position=3) == (1, 2)
-
-
-def test_causal_mask_shim_is_noop_when_generated_package_is_absent(veomni_qwen3_omni_pkg):
-    assert not adapter.patch_veomni_causal_mask_kwargs()
-
-
-def test_causal_mask_shim_is_noop_when_gpu_module_is_absent(veomni_qwen3_omni_pkg):
-    generated = veomni_qwen3_omni_pkg / "generated"
-    generated.mkdir()
-    (generated / "__init__.py").write_text("")
-
-    assert not adapter.patch_veomni_causal_mask_kwargs()
-
-
-def test_causal_mask_shim_is_noop_with_stale_generated_namespace_dir(veomni_qwen3_omni_pkg):
-    # A source checkout that moved to standalone modeling can leave an untracked
-    # generated/__pycache__/ behind, which Python imports as a namespace package.
-    (veomni_qwen3_omni_pkg / "generated" / "__pycache__").mkdir(parents=True)
-
-    assert not adapter.patch_veomni_causal_mask_kwargs()
-
-
-def test_causal_mask_shim_reraises_when_veomni_is_missing(monkeypatch):
-    for name in _veomni_module_names():
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(
-        sys.modules,
-        "transformers.masking_utils",
-        SimpleNamespace(create_causal_mask=_create_causal_mask_without_cache_position),
-    )
-    monkeypatch.setitem(sys.modules, "veomni", None)
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        adapter.patch_veomni_causal_mask_kwargs()
-    assert exc_info.value.name in {"veomni", "veomni.models"}
-
-
-def test_causal_mask_shim_reraises_transitive_missing_dependency(veomni_qwen3_omni_pkg):
-    generated = veomni_qwen3_omni_pkg / "generated"
-    generated.mkdir()
-    (generated / "__init__.py").write_text("")
-    (generated / "patched_modeling_qwen3_omni_moe_gpu.py").write_text("import verl_omni_missing_test_dependency\n")
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        adapter.patch_veomni_causal_mask_kwargs()
-    assert exc_info.value.name == "verl_omni_missing_test_dependency"
+    tiny = _build_tiny_config(256, num_hidden_layers=1)
+    ops = {
+        "attn_implementation": "eager",
+        "rms_norm_implementation": "eager",
+        "gated_mlp_implementation": "eager",
+        "rotary_pos_emb_implementation": "eager",
+        "moe_implementation": "eager",
+    }
+    config = Qwen3OmniMoeConfig(**tiny.to_dict(), ops_implementation=ops)
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.random.default_generator.manual_seed(42)
+        model = Qwen3OmniMoeThinkerTextModel(config.thinker_config.text_config).eval()
+        tokens = torch.tensor([[1, 2, 3], [1, 2, 4], [4, 2, 3]])
+        states = model(tokens, use_cache=False).last_hidden_state
+    assert states.isfinite().all()
+    original, changed_suffix, changed_prefix = states
+    torch.testing.assert_close(original[:2], changed_suffix[:2])
+    assert not torch.allclose(original[-1], changed_suffix[-1])
+    # Per-expert GEMMs can introduce roundoff even when the last token receives no attention.
+    assert not torch.allclose(original[-1], changed_prefix[-1], rtol=1e-4, atol=1e-4)

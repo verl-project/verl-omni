@@ -148,18 +148,12 @@ def test_device_mesh_is_built_with_the_installed_veomni_api(single_rank_process_
 
 
 def test_world_size_env_must_match_the_process_group(single_rank_process_group, monkeypatch):
-    parallel_state = single_rank_process_group
     monkeypatch.setenv("WORLD_SIZE", "2")
     engine = make_veomni_engine()
     engine.engine_config = VeOmniDiffusionEngineConfig()
 
-    if hasattr(parallel_state, "init_parallel_state_from_config"):
-        # AcceleratorConfig derives dp_size from $WORLD_SIZE.
-        with pytest.raises(ValueError, match="WORLD_SIZE=2"):
-            engine._init_device_mesh()
-    else:
+    with pytest.raises(ValueError, match="WORLD_SIZE=2"):
         engine._init_device_mesh()
-        assert engine.get_data_parallel_size() == 1
 
 
 def _check_colocated_engines_keep_their_own_topology(rank, directory, rendezvous):
@@ -252,6 +246,26 @@ def test_model_is_built_from_the_transformer_subfolder(monkeypatch, tmp_path, mi
         "torch_dtype": dtype,
         "init_device": "meta",
     }
+
+
+@pytest.mark.parametrize("requested", ["flash_attention_2_hub", "flash_attention_3_hub"])
+def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatch, tmp_path, requested):
+    _, recorder = _build(
+        monkeypatch,
+        tmp_path,
+        engine_overrides={"attn_implementation": requested, "swiglu_mlp_implementation": "liger_kernel"},
+    )
+    ops = recorder.foundation_kwargs["ops_implementation"]
+    assert ops.attn_implementation == f"veomni_{requested}"
+    assert ops.gated_mlp_implementation == "liger_kernel"
+
+
+@pytest.mark.parametrize("requested", ["sdpa", "flash_attention_2", "flash_attention_3", "flex_attention"])
+def test_names_outside_the_diffusion_attention_allowlist_are_rejected(requested):
+    engine = make_veomni_engine()
+    engine.engine_config = VeOmniDiffusionEngineConfig(attn_implementation=requested)
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
 
 
 def test_non_local_config_path_is_copied_to_local_disk(monkeypatch, tmp_path):

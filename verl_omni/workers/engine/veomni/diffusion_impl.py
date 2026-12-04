@@ -54,7 +54,6 @@ from verl_omni.workers.config import (
     VeOmniDiffusionOptimizerConfig,
 )
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
-from verl_omni.workers.engine.veomni.patch import _apply_attention_backend, _veomni_attn_implementation
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -118,6 +117,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return self._is_offload_optimizer
 
     def _init_device_mesh(self):
+        from veomni.arguments import AcceleratorConfig, FSDPConfig
         from veomni.distributed import parallel_state
 
         if self.engine_config.ulysses_parallel_size != 1:
@@ -135,36 +135,20 @@ class VeOmniDiffusionEngine(BaseEngine):
             dp_replicate_size = dp_size // fsdp_size
             dp_shard_size = fsdp_size
 
+        # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
+        env_world_size = int(os.getenv("WORLD_SIZE", "1"))
+        if env_world_size != world_size:
+            raise ValueError(f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks.")
+        accelerator = AcceleratorConfig(
+            dp_replicate_size=dp_replicate_size,
+            dp_shard_size=dp_shard_size,
+            ep_size=self.engine_config.expert_parallel_size,
+            ulysses_size=self.engine_config.ulysses_parallel_size,
+            init_device=self.engine_config.init_device,
+            fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
+        )
         # Unnamed, and kept per engine: a colocated reference engine may use another fsdp_size.
-        if hasattr(parallel_state, "init_parallel_state_from_config"):
-            from veomni.arguments import AcceleratorConfig, FSDPConfig
-
-            # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
-            env_world_size = int(os.getenv("WORLD_SIZE", "1"))
-            if env_world_size != world_size:
-                raise ValueError(
-                    f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks."
-                )
-            accelerator = AcceleratorConfig(
-                dp_replicate_size=dp_replicate_size,
-                dp_shard_size=dp_shard_size,
-                ep_size=self.engine_config.expert_parallel_size,
-                ulysses_size=self.engine_config.ulysses_parallel_size,
-                init_device=self.engine_config.init_device,
-                fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
-            )
-            state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
-        else:
-            # veomni<0.1.13 has no init_parallel_state_from_config; remove with the 0.1.12 pin.
-            state = parallel_state.init_parallel_state(
-                dp_size=dp_size,
-                dp_replicate_size=dp_replicate_size,
-                dp_shard_size=dp_shard_size,
-                extra_parallel_sizes=(self.engine_config.expert_parallel_size,),
-                ulysses_size=self.engine_config.ulysses_parallel_size,
-                dp_mode="fsdp2",
-                name=None,
-            )
+        state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
         self._parallel_state = state
         self.device_mesh = state.device_mesh
@@ -175,19 +159,21 @@ class VeOmniDiffusionEngine(BaseEngine):
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
 
-        ops_fields = {field.name for field in fields(OpsImplementationConfig)}
+        supported_attention = ("eager", "flash_attention_2_hub", "flash_attention_3_hub")
+        if self.engine_config.attn_implementation not in supported_attention:
+            raise ValueError(
+                f"veomni_config.attn_implementation={self.engine_config.attn_implementation!r} is not supported "
+                f"by the VeOmni diffusion engine; use one of {supported_attention}."
+            )
         ops_kwargs = {
-            name: getattr(self.engine_config, name) for name in ops_fields if hasattr(self.engine_config, name)
+            field.name: getattr(self.engine_config, field.name)
+            for field in fields(OpsImplementationConfig)
+            if hasattr(self.engine_config, field.name)
         }
-        mlp_impl = getattr(self.engine_config, "gated_mlp_implementation", None)
+        mlp_impl = ops_kwargs.get("gated_mlp_implementation")
         if mlp_impl is None:
             mlp_impl = getattr(self.engine_config, "swiglu_mlp_implementation", None)
-        if mlp_impl is None:
-            mlp_impl = "eager"
-        for field_name in ("gated_mlp_implementation", "swiglu_mlp_implementation"):
-            if field_name in ops_fields:
-                ops_kwargs[field_name] = mlp_impl
-        ops_kwargs["attn_implementation"] = _veomni_attn_implementation(self.engine_config.attn_implementation)
+        ops_kwargs["gated_mlp_implementation"] = "eager" if mlp_impl is None else mlp_impl
         return OpsImplementationConfig(**ops_kwargs)
 
     def _get_veomni_model_paths(self) -> tuple[str, str]:
@@ -265,7 +251,6 @@ class VeOmniDiffusionEngine(BaseEngine):
             init_device=self.engine_config.init_device,
             ops_implementation=ops_implementation,
         )
-        _apply_attention_backend(module, self.engine_config.attn_implementation)
 
         parallelize_kwargs = {}
         if lora_config:
@@ -297,13 +282,8 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         index_path = os.path.join(weights_path, "model.safetensors.index.json")
         if os.path.exists(index_path):
-            try:
-                from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
-            except ModuleNotFoundError as e:
-                if e.name != "veomni.models.checkpoint":
-                    raise
-                # veomni<0.1.14 keeps the parser in checkpoint_tensor_loading; remove with the 0.1.12 pin.
-                from veomni.models.checkpoint_tensor_loading import parse_fqn_to_index_mapping_from_json
+            from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
+
             parallelize_kwargs["fqn_to_index_mapping"] = parse_fqn_to_index_mapping_from_json(index_path)
         parallel_plan = module.get_parallel_plan() if hasattr(module, "get_parallel_plan") else None
         module = build_parallelize_model(
