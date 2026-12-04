@@ -40,28 +40,34 @@ from verl_omni.workers.config.reward import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-LAUNCHER = ROOT / "examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh"
+WAN_RECIPES = ROOT / "examples/dancegrpo_trainer/wan22"
+NATIVE_LAUNCHER = WAN_RECIPES / "run_wan22_5b_t2v_hpsv3_native_v1.sh"
+LEGACY_LAUNCHER = WAN_RECIPES / "run_wan22_5b_t2v_hpsv3_v1.sh"
 
 
-def _launch_config(tmp_path, *overrides, request_limit=None):
+def _launch_config(tmp_path, *overrides, launcher=NATIVE_LAUNCHER, request_limit=None, frame_limit=None, device=None):
     capture = tmp_path / "trainer-args"
     env = os.environ | {
         "CAPTURE_PATH": str(capture),
         "CUSTOM_REWARD_MODEL_PATH": str(tmp_path / "HPSv3 weights.safetensors"),
         "HPSV3_BASE_MODEL_PATH": str(tmp_path / "Qwen2-VL config"),
-        "HPSV3_DEVICE_INDEX": "0",
     }
     env.pop("HPSV3_REQUEST_BATCH_SIZE", None)
     env.pop("HPSV3_FRAME_BATCH_SIZE", None)
+    env.pop("HPSV3_DEVICE_INDEX", None)
     if request_limit is not None:
         env["HPSV3_REQUEST_BATCH_SIZE"] = request_limit
+    if frame_limit is not None:
+        env["HPSV3_FRAME_BATCH_SIZE"] = frame_limit
+    if device is not None:
+        env["HPSV3_DEVICE_INDEX"] = device
     subprocess.run(
         [
             "bash",
             "-c",
             'python3() { printf "%s\\0" "$@" > "$CAPTURE_PATH"; }; export -f python3; bash "$@"',
             "bash",
-            str(LAUNCHER),
+            str(launcher),
             *overrides,
         ],
         cwd=tmp_path,
@@ -77,11 +83,12 @@ def _launch_config(tmp_path, *overrides, request_limit=None):
     return config
 
 
-@pytest.mark.parametrize("operator", ["", "+", "++"])
-def test_legacy_hydra_scoring_overrides_reach_named_scorer(tmp_path, operator):
-    prefix = f"{operator}reward.custom_reward_function.reward_kwargs"
+def test_native_hydra_scoring_overrides_reach_named_scorer(tmp_path):
     config = _launch_config(
-        tmp_path, f"{prefix}.max_batch_size=3", f"{prefix}.num_frames=2", f"{prefix}.top_fraction=0.5"
+        tmp_path,
+        "++reward.reward_functions.hpsv3.num_frames=2",
+        "++reward.reward_functions.hpsv3.top_fraction=0.5",
+        frame_limit="3",
     )
     model = parse_reward_model_config("hpsv3", config.reward.models.hpsv3)
     assert model.executor.kwargs["max_batch_size"] == 64
@@ -89,15 +96,20 @@ def test_legacy_hydra_scoring_overrides_reach_named_scorer(tmp_path, operator):
     assert config.reward.reward_functions.hpsv3.num_frames == 2
     assert config.reward.reward_functions.hpsv3.top_fraction == 0.5
     assert not config.reward.custom_reward_function.path
+    assert not config.reward.custom_reward_function.reward_kwargs
 
 
-@pytest.mark.parametrize(("request_limit", "expected_limit"), [(None, 64), ("7", 7)])
-def test_wan_request_limit_keeps_default_frame_limit(tmp_path, request_limit, expected_limit):
-    config = _launch_config(tmp_path, request_limit=request_limit)
+@pytest.mark.parametrize(
+    ("request_limit", "device", "expected_limit", "expected_device"),
+    [(None, None, 64, 0), ("7", "1", 7, 1)],
+)
+def test_wan_request_limit_keeps_default_frame_limit(tmp_path, request_limit, device, expected_limit, expected_device):
+    config = _launch_config(tmp_path, request_limit=request_limit, device=device)
     model = parse_reward_model_config("hpsv3", config.reward.models.hpsv3)
     assert model.executor.model == "pkg://verl_omni.utils.reward_score.scorers.hpsv3:HPSv3Scorer"
     assert model.executor.kwargs["max_batch_size"] == expected_limit
     assert model.executor.kwargs["max_frames_per_forward"] == 4
+    assert model.placement.devices == [expected_device]
 
 
 @pytest.mark.parametrize(
@@ -123,7 +135,12 @@ def test_wan_request_limit_keeps_default_frame_limit(tmp_path, request_limit, ex
     ],
 )
 def test_wan_preserves_legacy_reward_overrides(tmp_path, legacy_override, config_key, value):
-    config = _launch_config(tmp_path, legacy_override, "+reward.custom_reward_function.reward_kwargs.max_batch_size=3")
+    config = _launch_config(
+        tmp_path,
+        legacy_override,
+        "reward.custom_reward_function.reward_kwargs.max_batch_size=3",
+        launcher=LEGACY_LAUNCHER,
+    )
     custom = config.reward.custom_reward_function
     assert custom.path == "verl_omni/utils/reward_score/hpsv3_reward.py"
     assert custom.name == "compute_score_hpsv3"
@@ -171,10 +188,12 @@ async def test_wan_launcher_scores_through_cpu_executor(tmp_path, monkeypatch):
         tmp_path,
         "++reward.reward_functions.hpsv3.num_frames=2",
         "++reward.models.hpsv3.executor.kwargs.max_frames_per_forward=3",
+        request_limit="2",
     )
     model = parse_reward_model_config("hpsv3", config.reward.models.hpsv3)
     assert model.model_path == str(tmp_path / "HPSv3 weights.safetensors")
     assert model.placement.devices == [0]
+    assert model.executor.kwargs["max_batch_size"] == 2
     assert model.resolved_offload is True
     assert reward_role_required(config) and not reward_pool_is_separate(config)
     assert not streaming_reward_enabled(config)
@@ -207,6 +226,7 @@ async def test_wan_launcher_scores_through_cpu_executor(tmp_path, monkeypatch):
 
         await executor.sleep()
         await executor.wake_up()
+        calls.clear()
         broken = await asyncio.gather(
             manager.run_single(_video([2, 8])),
             manager.run_single(_video([99, 10])),
@@ -215,5 +235,6 @@ async def test_wan_launcher_scores_through_cpu_executor(tmp_path, monkeypatch):
         )
         assert all(isinstance(error, RuntimeError) and "injected" in str(error) for error in broken[:2])
         assert broken[2]["reward_score"] == pytest.approx(2.1)
+        assert calls == [[2, 8, 99], [10], [20, 22]]
     finally:
         await executor.close()

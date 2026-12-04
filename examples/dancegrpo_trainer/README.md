@@ -8,7 +8,8 @@ For the base Flow-GRPO setup, see [Examples - FlowGRPO Trainer](https://verl-omn
 
 The **default CUDA recipe** is the V1 sync launcher:
 
-- [`run_wan22_5b_t2v_hpsv3_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh) — **GPU**, **V1 sync** (`verl_omni.trainer.main_diffusion_v1`)
+- [`run_wan22_5b_t2v_hpsv3_native_v1.sh`](wan22/run_wan22_5b_t2v_hpsv3_native_v1.sh) — **GPU**, **V1 sync**, named HPSv3 scorer
+- [`run_wan22_5b_t2v_hpsv3_v1.sh`](wan22/run_wan22_5b_t2v_hpsv3_v1.sh) — **GPU**, **V1 sync**, custom reward function
 
 > **Deprecated:** `run_wan22_5b_t2v_hpsv3_auto.sh` is the legacy v0 launcher
 > (`verl_omni.trainer.main_diffusion`). It remains for NPU auto-detect and
@@ -58,7 +59,7 @@ This produces:
 Launch the HPSv3 example from the repository root:
 
 ```bash
-bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh
+bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_native_v1.sh
 ```
 
 The V1 script is CUDA-only and selects `PolicyGradientDiffusionTrainerV1Sync` via `trainer.v1.trainer_mode=sync`. TransferQueue is force-enabled inside the runner.
@@ -95,10 +96,10 @@ TRAIN_FILES_PATH=/data/my_train.parquet \
 VAL_FILES_PATH=/data/my_val.parquet \
 MODEL_NAME=/path/to/local/model \
 CUSTOM_REWARD_MODEL_PATH=/path/to/HPSv3.safetensors \
-bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh
+bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_native_v1.sh
 ```
 
-The V1 launcher uses one named HPSv3 deployment on bundle `0` of the shared actor/rollout pool
+The native V1 launcher uses one named HPSv3 deployment on bundle `0` of the shared actor/rollout pool
 and parks its weights on CPU between scoring phases. Set `HPSV3_DEVICE_INDEX` to select another
 bundle and `HPSV3_BASE_MODEL_PATH` to use a local Qwen2-VL-7B-Instruct processor instead of the Hub ID.
 
@@ -106,17 +107,14 @@ The executor groups up to 64 requests by default (`HPSV3_REQUEST_BATCH_SIZE`). E
 still uses at most four sampled frames (`HPSV3_FRAME_BATCH_SIZE`). To change the frame limit:
 
 ```bash
-bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh \
-  reward.custom_reward_function.reward_kwargs.max_batch_size=8
+HPSV3_FRAME_BATCH_SIZE=8 \
+bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_native_v1.sh
 ```
 
-The legacy `reward.custom_reward_function.reward_kwargs.max_batch_size` override still controls the
-frame limit. The launcher also preserves the `num_frames`, `top_fraction`, `score_cap`, and
-`reward_scale` overrides. Other explicit legacy custom-function options, such as `device=cpu`,
-select the original scorer. The launcher also keeps the original path for worker-side trajectories
-and explicit legacy manager, worker count, or accelerator-worker settings. The `HPSV3_*` settings
-apply to the named path. The named scorer reports its raw score as
-`reward/hpsv3/hpsv3_raw`.
+Set native score options through `reward.reward_functions.hpsv3`, for example
+`++reward.reward_functions.hpsv3.num_frames=2`. The named scorer reports its raw score as
+`reward/hpsv3/hpsv3_raw`. For `reward.custom_reward_function.reward_kwargs.*` overrides
+or worker-side trajectory runs, use `run_wan22_5b_t2v_hpsv3_v1.sh`.
 
 The V1 script runs `python3 -m verl_omni.trainer.main_diffusion_v1` with:
 
