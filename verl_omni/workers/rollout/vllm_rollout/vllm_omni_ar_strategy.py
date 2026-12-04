@@ -522,6 +522,14 @@ class ARStrategy(OmniStrategyBase):
         if getattr(self.server.config, "full_determinism", False):
             sampling_params.setdefault("seed", getattr(self.server.config, "seed", 42))
         return_hidden = bool(sampling_params.pop("return_hidden_states", False))
+        if self._routing_replay_enabled():
+            routed_experts_prompt_start = sampling_params.get("routed_experts_prompt_start", 0)
+            if routed_experts_prompt_start != 0:
+                raise ValueError(
+                    "R3 routing replay requires routed_experts_prompt_start=0 to capture routes for the full sequence, "
+                    f"got {routed_experts_prompt_start!r}."
+                )
+            sampling_params["routed_experts_prompt_start"] = 0
         policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         if self._rollout_output_modalities is not None:
             default_stage_sampling_params = self.server.engine.default_sampling_params_list

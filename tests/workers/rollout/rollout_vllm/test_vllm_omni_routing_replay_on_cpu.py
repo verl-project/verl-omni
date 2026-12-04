@@ -153,9 +153,54 @@ def _policy_params():
     return types.SimpleNamespace(prompt_logprobs=None, logprobs=None)
 
 
+def test_preprocess_input_defaults_routes_to_start_of_prompt(monkeypatch):
+    class _SamplingParams:
+        def __init__(self, *, max_tokens, **kwargs):
+            self.max_tokens = max_tokens
+            self.prompt_logprobs = kwargs.get("prompt_logprobs")
+            self.logprobs = kwargs.get("logprobs")
+
+    monkeypatch.setattr(ar_strategy, "SamplingParams", _SamplingParams)
+    strategy = ARStrategy(_validation_server(max_model_len=16))
+    request = types.SimpleNamespace(
+        prompt=types.SimpleNamespace(
+            token_ids=[1, 2],
+            mask=None,
+            negative_token_ids=None,
+            extra_token_ids=None,
+            negative_extra_token_ids=None,
+            mm_processor_kwargs=None,
+        ),
+        multi_modal_data=lambda: {},
+    )
+
+    _, params = strategy.preprocess_input(request, {"max_tokens": 2}, None)
+
+    assert params.routed_experts_prompt_start == 0
+
+
+def test_preprocess_input_rejects_nonzero_route_start_during_replay(monkeypatch):
+    monkeypatch.setattr(ar_strategy, "SamplingParams", lambda **kwargs: kwargs)
+    strategy = ARStrategy(_validation_server(max_model_len=16))
+    request = types.SimpleNamespace(
+        prompt=types.SimpleNamespace(
+            token_ids=[1, 2],
+            mask=None,
+            negative_token_ids=None,
+            extra_token_ids=None,
+            negative_extra_token_ids=None,
+            mm_processor_kwargs=None,
+        ),
+        multi_modal_data=lambda: {},
+    )
+
+    with pytest.raises(ValueError, match="requires routed_experts_prompt_start=0"):
+        strategy.preprocess_input(request, {"max_tokens": 2, "routed_experts_prompt_start": 2}, None)
+
+
 def test_process_output_forwards_routed_experts():
     strategy = ARStrategy(_validation_server())
-    routes = np.zeros((4, 2, 1), dtype=np.int16)
+    routes = np.zeros((3, 2, 1), dtype=np.int16)
     output = strategy.process_output(_completion(routes), _policy_params(), {})
     assert output.routed_experts is routes
 
@@ -174,6 +219,6 @@ def test_process_output_tolerates_missing_routed_experts_on_abort():
 
 def test_process_output_ignores_routed_experts_when_disabled():
     strategy = ARStrategy(_validation_server(enable_rollout_routing_replay=False))
-    routes = np.zeros((4, 2, 1), dtype=np.int16)
+    routes = np.zeros((3, 2, 1), dtype=np.int16)
     output = strategy.process_output(_completion(routes), _policy_params(), {})
     assert output.routed_experts is None
