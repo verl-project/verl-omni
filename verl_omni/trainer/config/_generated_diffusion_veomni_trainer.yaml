@@ -774,6 +774,22 @@ trainer:
       ratio_lower: 0.5
       ratio_upper: 2.0
       max_staleness: null
+    perf_profiler_trigger:
+      enabled: false
+      warmup_steps: 5
+      baseline_window_size: 10
+      min_baseline_steps: 5
+      sustained_steps: 3
+      min_slowdown_ratio: 1.25
+      min_slowdown_s: 0.5
+      cooldown_steps: 20
+      max_triggers_per_run: 3
+      step_metric: timing_s/step
+      require_in_scope_phase: true
+      roles: null
+      ranks: null
+      report_dir: null
+      trace_url_base: null
     trainer_mode: sync
     sync: {}
     colocate_async:
