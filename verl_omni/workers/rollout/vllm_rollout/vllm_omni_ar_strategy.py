@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import yaml
 from verl.utils.device import get_visible_devices_keyword
+from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
 from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs, get_vllm_max_lora_rank
@@ -109,7 +110,7 @@ class ARStrategy(OmniStrategyBase):
             config.expert_parallel_size = 1
         reject_engine_side_expert_parallel(self._omni_engine_kwargs())
         pipeline_name, pipeline_mode = self._pipeline_selection()
-        self._validate_routing_replay(pipeline_name)
+        self._validate_routing_replay()
         self._expert_parallel_stage_ids = self._resolve_expert_parallel_stage_ids(pipeline_name, pipeline_mode)
 
     def _omni_engine_kwargs(self) -> Any:
@@ -120,47 +121,29 @@ class ARStrategy(OmniStrategyBase):
         """Whether R3 rollout routing replay is requested."""
         return bool(getattr(self.server.config, "enable_rollout_routing_replay", False))
 
-    def _validate_routing_replay(self, pipeline_name: Any) -> None:
+    def _validate_routing_replay(self) -> None:
         """Reject configuration that cannot produce replayable rollout routes.
 
         vLLM keys routed-expert rows by prefix-cache block hash, so R3 requires
-        prefix caching and PP=1. verl-omni additionally replays routes against
-        the policy token sequence, which only holds when the rollout pipeline
-        returns the model's own tokens (no adapter token remapping).
+        prefix caching and PP=1.
         """
         if not self._routing_replay_enabled():
             return
         config = self.server.config
-        if not getattr(config, "enable_prefix_caching", True):
+        enable_prefix_caching = self._omni_engine_kwargs().get("enable_prefix_caching")
+        if enable_prefix_caching is None:
+            enable_prefix_caching = getattr(config, "enable_prefix_caching", True)
+        if not enable_prefix_caching:
             raise ValueError(
                 "actor_rollout_ref.rollout.enable_rollout_routing_replay requires "
-                "actor_rollout_ref.rollout.enable_prefix_caching=True: vLLM binds routed-expert "
-                "rows to prefix-cache block hashes."
+                "effective enable_prefix_caching=True: vLLM binds routed-expert rows to prefix-cache block hashes. "
+                "Check both actor_rollout_ref.rollout.enable_prefix_caching and "
+                "actor_rollout_ref.rollout.engine_kwargs.vllm_omni.enable_prefix_caching."
             )
         if int(getattr(config, "pipeline_model_parallel_size", 1) or 1) != 1:
             raise ValueError(
                 "actor_rollout_ref.rollout.enable_rollout_routing_replay requires "
                 "pipeline_model_parallel_size=1: vLLM rejects routed-experts capture with PP > 1."
-            )
-        adapter_cls = OmniRolloutPipelineBase.get_class(pipeline_name)
-        if adapter_cls is None:
-            # Reported once the pipeline is resolved and the deploy config is written.
-            return
-        base_hook = getattr(
-            OmniRolloutPipelineBase.postprocess_agent_loop_output,
-            "__func__",
-            OmniRolloutPipelineBase.postprocess_agent_loop_output,
-        )
-        adapter_hook = getattr(
-            adapter_cls.postprocess_agent_loop_output,
-            "__func__",
-            adapter_cls.postprocess_agent_loop_output,
-        )
-        if adapter_hook is not base_hook:
-            raise NotImplementedError(
-                f"{adapter_cls.__name__} overrides postprocess_agent_loop_output, which may remap the "
-                "policy token sequence its rollout routed_experts are keyed to; disable "
-                "enable_rollout_routing_replay for this pipeline."
             )
 
     def _pipeline_selection(self) -> tuple[Any, str]:
@@ -493,6 +476,12 @@ class ARStrategy(OmniStrategyBase):
             effective_prompt_ids = prompt["prompt_token_ids"]
         else:
             effective_prompt_ids = prompt_ids
+        if self._routing_replay_enabled():
+            prompt_ids_match = normalize_token_ids(effective_prompt_ids) == normalize_token_ids(prompt_ids)
+            if not prompt_ids_match:
+                raise NotImplementedError(
+                    "R3 routing replay requires prepare_engine_prompt() to preserve prompt_token_ids exactly."
+                )
         max_possible_tokens = self.server.config.max_model_len - len(effective_prompt_ids)
         if max_possible_tokens <= 0:
             raise ValueError(
