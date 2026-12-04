@@ -38,6 +38,114 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+async def write_diffusion_trajectories_to_tq(
+    outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
+    *,
+    uid: str,
+    trajectory: dict | None,
+    validate: bool,
+    global_steps: int | None = None,
+    **kwargs,
+) -> None:
+    """Write the finished sessions of one prompt as batched TransferQueue rows.
+
+    Kept as a module-level helper so composite (and other non-subclass) workers can
+    call it directly. Accessing ``DiffusionAgentLoopWorkerTQ._write_trajectories_to_tq``
+    returns a method already bound to the Ray ``ActorClass``, so
+    ``ActorClass._write_trajectories_to_tq(self, ...)`` double-binds ``self`` and raises.
+    """
+    partition_id = "val" if validate else "train"
+    # Track the rollout model version this trajectory was generated against.
+    step = trajectory["step"] if trajectory else global_steps
+
+    # Sessions of one group usually produce identical field sets; per-session
+    # reward scoring can differ, so partition rows by field signature to keep
+    # each put stackable.
+    rows: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
+    for session_id, internal in outputs:
+        # Diffusion single-turn agent loops produce one output per session.
+        key = f"{uid}_{session_id}_0"
+
+        field: dict[str, Any] = {
+            "prompts": internal.prompt_ids.squeeze(0),
+            "responses": internal.response_diffusion_output.squeeze(0),
+            "__num_turns__": internal.num_turns,
+            "uid": uid,
+        }
+        if internal.response_logprobs is not None:
+            field["rollout_log_probs"] = internal.response_logprobs.squeeze(0)
+        if internal.reward_score is not None:
+            field["rm_scores"] = torch.tensor([internal.reward_score], dtype=torch.float32)
+
+        extra = internal.extra_fields
+        for extra_key, value in extra.items():
+            if isinstance(value, torch.Tensor):
+                field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
+            elif extra_key == "audio_sample_rate":
+                field[extra_key] = value
+
+        # Non-tensor dataset fields forwarded as-is.
+        for non_tensor_key in ["reward_model", "data_source", "extra_info", "raw_prompt"]:
+            if non_tensor_key in kwargs:
+                field[non_tensor_key] = kwargs[non_tensor_key]
+
+        reward_extra_info = extra.get("reward_extra_info")
+        extra_fields_out: dict[str, Any] = {}
+        if "img_shapes" in extra:
+            extra_fields_out["img_shapes"] = extra["img_shapes"]
+        if reward_extra_info is not None:
+            extra_fields_out["reward_extra_info"] = reward_extra_info
+        # Tensor media (for example generated audio) is already carried as a
+        # top-level TQ field above. Preserve its non-tensor declaration/metadata
+        # in the envelope that ``diffusion_tq_batch_to_dataproto`` restores.
+        for media_key in (
+            "media_kind",
+            "audio_sample_rate",
+            ARTIFACT_SPECS,
+            PRIMARY_ARTIFACT,
+            PREVIEW_ARTIFACT,
+            ARTIFACT_CONTEXT,
+        ):
+            media_value = extra.get(media_key)
+            if media_key in extra and not isinstance(media_value, torch.Tensor):
+                extra_fields_out[media_key] = media_value
+        extra_fields_out["min_global_steps"] = step
+        extra_fields_out["max_global_steps"] = step
+        field["extra_fields"] = extra_fields_out
+
+        prompt_len = int(internal.prompt_ids.shape[-1])
+        tag = {
+            "status": "success",
+            "prompt_len": prompt_len,
+            "response_len": 1,
+            "response_shape": tuple(int(dim) for dim in field["responses"].shape),
+            "seq_len": prompt_len + 1,
+            "global_steps": step,
+            "min_global_steps": step,
+            "max_global_steps": step,
+        }
+        # Identity of the prompt group for the trainer's v0 prompt-major
+        # row reordering: position inside its generation batch plus the
+        # per-run generation-batch number. ``index`` alone repeats across
+        # generation batches (DAPO refills, incomplete-group replacement,
+        # multi-chunk dispatches), so the pair is what stays unique.
+        prompt_index = kwargs.get("index")
+        if prompt_index is not None:
+            tag["prompt_index"] = int(prompt_index)
+        gen_batch_seq = kwargs.get("gen_batch_seq")
+        if gen_batch_seq is not None:
+            tag["gen_batch_seq"] = int(gen_batch_seq)
+        rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
+
+    for group_rows in rows.values():
+        await tq.async_kv_batch_put(
+            keys=[key for key, _field, _tag in group_rows],
+            fields=list_of_dict_to_tensordict([field for _key, field, _tag in group_rows]),
+            tags=[tag for _key, _field, tag in group_rows],
+            partition_id=partition_id,
+        )
+
+
 @ray.remote
 class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
     """TransferQueue-backed diffusion agent loop worker."""
@@ -230,96 +338,14 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         **kwargs,
     ) -> None:
         """Write the finished sessions of one prompt as batched TransferQueue rows."""
-        partition_id = "val" if validate else "train"
-        # Track the rollout model version this trajectory was generated against.
-        step = trajectory["step"] if trajectory else global_steps
-
-        # Sessions of one group usually produce identical field sets; per-session
-        # reward scoring can differ, so partition rows by field signature to keep
-        # each put stackable.
-        rows: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
-        for session_id, internal in outputs:
-            # Diffusion single-turn agent loops produce one output per session.
-            key = f"{uid}_{session_id}_0"
-
-            field: dict[str, Any] = {
-                "prompts": internal.prompt_ids.squeeze(0),
-                "responses": internal.response_diffusion_output.squeeze(0),
-                "__num_turns__": internal.num_turns,
-                "uid": uid,
-            }
-            if internal.response_logprobs is not None:
-                field["rollout_log_probs"] = internal.response_logprobs.squeeze(0)
-            if internal.reward_score is not None:
-                field["rm_scores"] = torch.tensor([internal.reward_score], dtype=torch.float32)
-
-            extra = internal.extra_fields
-            for extra_key, value in extra.items():
-                if isinstance(value, torch.Tensor):
-                    field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
-                elif extra_key == "audio_sample_rate":
-                    field[extra_key] = value
-
-            # Non-tensor dataset fields forwarded as-is.
-            for non_tensor_key in ["reward_model", "data_source", "extra_info", "raw_prompt"]:
-                if non_tensor_key in kwargs:
-                    field[non_tensor_key] = kwargs[non_tensor_key]
-
-            reward_extra_info = extra.get("reward_extra_info")
-            extra_fields_out: dict[str, Any] = {}
-            if "img_shapes" in extra:
-                extra_fields_out["img_shapes"] = extra["img_shapes"]
-            if reward_extra_info is not None:
-                extra_fields_out["reward_extra_info"] = reward_extra_info
-            # Tensor media (for example generated audio) is already carried as a
-            # top-level TQ field above. Preserve its non-tensor declaration/metadata
-            # in the envelope that ``diffusion_tq_batch_to_dataproto`` restores.
-            for media_key in (
-                "media_kind",
-                "audio_sample_rate",
-                ARTIFACT_SPECS,
-                PRIMARY_ARTIFACT,
-                PREVIEW_ARTIFACT,
-                ARTIFACT_CONTEXT,
-            ):
-                media_value = extra.get(media_key)
-                if media_key in extra and not isinstance(media_value, torch.Tensor):
-                    extra_fields_out[media_key] = media_value
-            extra_fields_out["min_global_steps"] = step
-            extra_fields_out["max_global_steps"] = step
-            field["extra_fields"] = extra_fields_out
-
-            prompt_len = int(internal.prompt_ids.shape[-1])
-            tag = {
-                "status": "success",
-                "prompt_len": prompt_len,
-                "response_len": 1,
-                "response_shape": tuple(int(dim) for dim in field["responses"].shape),
-                "seq_len": prompt_len + 1,
-                "global_steps": step,
-                "min_global_steps": step,
-                "max_global_steps": step,
-            }
-            # Identity of the prompt group for the trainer's v0 prompt-major
-            # row reordering: position inside its generation batch plus the
-            # per-run generation-batch number. ``index`` alone repeats across
-            # generation batches (DAPO refills, incomplete-group replacement,
-            # multi-chunk dispatches), so the pair is what stays unique.
-            prompt_index = kwargs.get("index")
-            if prompt_index is not None:
-                tag["prompt_index"] = int(prompt_index)
-            gen_batch_seq = kwargs.get("gen_batch_seq")
-            if gen_batch_seq is not None:
-                tag["gen_batch_seq"] = int(gen_batch_seq)
-            rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
-
-        for group_rows in rows.values():
-            await tq.async_kv_batch_put(
-                keys=[key for key, _field, _tag in group_rows],
-                fields=list_of_dict_to_tensordict([field for _key, field, _tag in group_rows]),
-                tags=[tag for _key, _field, tag in group_rows],
-                partition_id=partition_id,
-            )
+        await write_diffusion_trajectories_to_tq(
+            outputs,
+            uid=uid,
+            trajectory=trajectory,
+            validate=validate,
+            global_steps=global_steps,
+            **kwargs,
+        )
 
 
 @auto_await

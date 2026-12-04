@@ -90,6 +90,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     _validate_generation_outputs,
     compute_advantage,
     dump_generations,
+    validate_composite_v1_config,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (
     apply_bypass_mode_to_diffusion_batch,
@@ -102,6 +103,8 @@ from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
+    composite_ar_partition,
+    composite_ar_row_keys,
     diffusion_dump_tq_fields,
     diffusion_metric_tq_fields,
     diffusion_tq_batch_to_dataproto,
@@ -230,7 +233,18 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.distillation_config = omega_conf_to_dataclass(config.distillation) if self.use_teacher_policy else None
         validate_distillation_config(config)
         self.skip_old_log_prob = skip_old_log_prob(config)
-        if self.skip_old_log_prob:
+        validate_composite_v1_config(config)
+        self._is_composite = config.algorithm.get("trainer_type", "policy_gradient") == "composite_policy_gradient"
+        self.freeze_diffusion = (
+            bool(OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False))
+            and self._is_composite
+        )
+        if self.skip_old_log_prob and self._is_composite:
+            logger.info(
+                "The DiT loss reads no log-probs; skipping DiT old_log_prob only "
+                "(AR old_log_prob still runs for the AR update)."
+            )
+        elif self.skip_old_log_prob:
             logger.info("The actor loss reads no log-probs; skipping the old_log_prob stage.")
         self._teacher_one_step_off = self.use_teacher_policy and self.distillation_config.scheduler == "one_step_off"
         self._pending_teacher_batch = None
@@ -540,6 +554,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
 
                 tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                if self._is_composite:
+                    self._clear_composite_ar_rows(batch, m=int(self.config.actor_rollout_ref.rollout.m))
                 sidecar = getattr(self, "_step_sidecar", None)
                 if sidecar is not None:
                     sidecar.evict(batch.partition_id, batch.keys)
@@ -724,6 +740,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         if self._is_direct_preference:
             return self._train_direct_preference_batch(metrics, timing_raw, batch_meta, data)
+        if self._is_composite:
+            return self._train_composite_batch(metrics, timing_raw, batch_meta, data)
 
         data = self._balance_batch(data, metrics=metrics)
 
@@ -1521,10 +1539,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         # ONE_TO_ALL dispatch may return a scalar dp rank per worker.
         return int(info) + 1 if info is not None else 1
 
-    def _balance_batch(self, data: DataProto, metrics: dict) -> DataProto:
+    def _balance_batch(self, data: DataProto, metrics: dict, *, samples_per_prompt: int | None = None) -> DataProto:
         dp_size = self._actor_dp_size
+        group_size = self.config.actor_rollout_ref.rollout.n if samples_per_prompt is None else samples_per_prompt
         actor_global_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-        actor_global_mini_batch_size *= self.config.actor_rollout_ref.rollout.n
+        actor_global_mini_batch_size *= group_size
         if self.trainer_mode == "separate_async":
             if len(data) != actor_global_mini_batch_size:
                 raise ValueError(
@@ -1686,6 +1705,259 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             actor_output["perf/mfu/actor"] = actor_mfu
         return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
+    def _composite_prompt_uids(self, batch_meta: KVBatchMeta) -> list[str]:
+        """Prompt uids in canonical diffusion-row order, each prompt once."""
+        ordered = []
+        seen = set()
+        for index in sort_diffusion_tq_meta_keys(batch_meta):
+            uid = self._trajectory_uid(batch_meta.keys[index])
+            if uid not in seen:
+                seen.add(uid)
+                ordered.append(uid)
+        return ordered
+
+    def _require_composite_group_counts(self, batch_meta: KVBatchMeta, *, m: int, n: int) -> list[str]:
+        """Require every sampled prompt to carry ``m * n`` diffusion rows."""
+        uids = self._composite_prompt_uids(batch_meta)
+        counts = Counter(self._trajectory_uid(key) for key in batch_meta.keys)
+        expected = m * n
+        incomplete = {uid: counts[uid] for uid in uids if counts[uid] != expected}
+        if incomplete:
+            raise ValueError(
+                "Composite rollout group must contain "
+                f"rollout.m * rollout.n = {expected} diffusion rows per prompt; got {incomplete}."
+            )
+        return uids
+
+    def _read_composite_ar_batch(self, batch_meta: KVBatchMeta, *, m: int, n: int) -> DataProto:
+        """Load the AR traces that belong to the sampled diffusion rows."""
+        uids = self._require_composite_group_counts(batch_meta, m=m, n=n)
+        keys = composite_ar_row_keys(uids, m)
+        ar_meta = KVBatchMeta(
+            partition_id=composite_ar_partition(batch_meta.partition_id),
+            keys=keys,
+            tags=[{}] * len(keys),
+        )
+        ar_batch = diffusion_tq_batch_to_dataproto(
+            ar_meta,
+            pad_token_id=self.tokenizer.pad_token_id or 0,
+            preserve_key_order=True,
+        )
+        if len(ar_batch) != len(keys):
+            raise ValueError(f"Composite AR partition returned {len(ar_batch)} rows for {len(keys)} trace keys.")
+        return ar_batch
+
+    def _clear_composite_ar_rows(self, batch_meta: KVBatchMeta, *, m: int) -> None:
+        uids = self._composite_prompt_uids(batch_meta)
+        keys = composite_ar_row_keys(uids, m)
+        if not keys:
+            return
+        tq.kv_clear(keys=keys, partition_id=composite_ar_partition(batch_meta.partition_id))
+
+    def _extract_ar_reward_tensor(self, batch_reward: DataProto, ar_batch: DataProto, avg_size: int) -> None:
+        """Average the ``n`` diffusion scores of each trace into the AR reward."""
+        if "rm_scores" in ar_batch.batch.keys():
+            return
+        detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
+        reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
+        if reward_key not in batch_reward.non_tensor_batch:
+            raise AssertionError("AR reward needs reward/ar, or reward/combined when no separate AR term is configured")
+
+        reward_scores = batch_reward.non_tensor_batch[reward_key]
+        if detach_from_diffusion:
+            batch_reward.non_tensor_batch.pop(reward_key)
+
+        num_rewards = ar_batch.batch["responses"].shape[0]
+        if reward_scores.ndim != 1 or num_rewards * avg_size != reward_scores.shape[0]:
+            raise AssertionError(
+                f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
+            )
+        reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
+        ar_batch.batch["rm_scores"] = torch.from_numpy(np.asarray(reward_mean)).float()
+        ar_batch.non_tensor_batch[reward_key] = reward_mean
+
+        reward_extra_keys = list(batch_reward.meta_info.get("reward_extra_keys") or [])
+        if detach_from_diffusion and reward_key in reward_extra_keys:
+            reward_extra_keys.remove(reward_key)
+            batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
+        ar_reward_extra_keys = [reward_key]
+        sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
+        for key in list(reward_extra_keys):
+            if not key.startswith(sub_prefix):
+                continue
+            sub_scores = batch_reward.non_tensor_batch[key]
+            if detach_from_diffusion:
+                batch_reward.non_tensor_batch.pop(key)
+                reward_extra_keys.remove(key)
+                batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
+            is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
+            if is_number:
+                if sub_scores.ndim == 1:
+                    sub_scores = sub_scores.reshape(-1, 1)
+                sub_reward = sub_scores.reshape(num_rewards, avg_size, sub_scores.shape[1]).mean(axis=1)
+            else:
+                sub_reward = sub_scores[::avg_size]
+            ar_batch.non_tensor_batch[key] = sub_reward
+            ar_reward_extra_keys.append(key)
+        ar_batch.meta_info["reward_extra_keys"] = ar_reward_extra_keys
+
+    def _compute_ar_advantage(self, ar_batch: DataProto) -> DataProto:
+        """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens."""
+        ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
+        ar_scores = ar_reward_tensor
+        if ar_scores.ndim == 1:
+            ar_scores = ar_scores.unsqueeze(-1)
+        ar_batch.batch["sample_level_scores"] = ar_scores
+        ar_batch.batch["sample_level_rewards"] = ar_scores
+        if ar_reward_extra_infos_dict:
+            ar_batch.non_tensor_batch.update(
+                {key: np.array(value) for key, value in ar_reward_extra_infos_dict.items()}
+            )
+        norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
+        ar_batch = compute_advantage(
+            ar_batch,
+            adv_estimator=self.config.algorithm.adv_estimator,
+            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            global_std=self.config.algorithm.global_std,
+            config=self.config.algorithm,
+        )
+        response_length = ar_batch.batch["old_log_probs"].shape[1]
+        ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()
+        ar_batch.batch["returns"] = ar_batch.batch["returns"].expand(-1, response_length).contiguous()
+        return ar_batch
+
+    def _attach_diffusion_sample_rewards(self, data: DataProto) -> DataProto:
+        """Record diffusion rewards for metrics without a DiT advantage."""
+        reward_tensor, reward_extra_infos_dict = extract_reward(data)
+        data.batch["sample_level_scores"] = reward_tensor
+        if reward_extra_infos_dict:
+            data.non_tensor_batch.update({key: np.array(value) for key, value in reward_extra_infos_dict.items()})
+        if "all_timesteps" in data.batch:
+            num_timesteps = data.batch["all_timesteps"].shape[1]
+            scores = reward_tensor if reward_tensor.ndim > 1 else reward_tensor.unsqueeze(-1)
+            data.batch["sample_level_rewards"] = scores.expand(-1, num_timesteps)
+        else:
+            scores = reward_tensor if reward_tensor.ndim > 1 else reward_tensor.unsqueeze(-1)
+            data.batch["sample_level_rewards"] = scores
+        return data
+
+    @SkipManager.annotate(role="old_log_prob")
+    def _compute_ar_old_log_prob(self, batch: DataProto) -> DataProto:
+        """Recompute AR token log-probs. This infer call advances the composite stage."""
+        from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
+
+        batch_td = batch.to_tensordict()
+        batch_td = left_right_2_no_padding(batch_td)
+        tu.assign_non_tensor(
+            batch_td,
+            calculate_entropy=True,
+            compute_loss=False,
+            temperature=self.config.actor_rollout_ref.rollout.ar.temperature,
+        )
+        output = self.actor_rollout_wg.infer_actor_batch(batch_td)
+        entropy = no_padding_2_padding(tu.get(output, "entropy"), batch_td)
+        log_probs = no_padding_2_padding(tu.get(output, "log_probs"), batch_td)
+        result = DataProto.from_tensordict(
+            tu.get_tensordict({"old_log_probs": log_probs.float(), "entropys": entropy.float()})
+        )
+        metrics = tu.get(output, "metrics") or {}
+        if (mfu := metrics.get("mfu")) is not None:
+            result.meta_info["metrics"] = {"perf/ar/mfu/actor_infer": mfu}
+        return result
+
+    @SkipManager.annotate(role="actor_update")
+    def _update_ar_actor(self, batch: DataProto) -> DataProto:
+        """Update the AR policy. Mini-batches cover ``ppo_mini_batch_size * rollout.m`` traces."""
+        from verl.workers.utils.padding import left_right_2_no_padding
+
+        rollout_config = self.config.actor_rollout_ref.rollout
+        batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
+        batch.meta_info["temperature"] = rollout_config.ar.temperature
+        batch_td = left_right_2_no_padding(batch.to_tensordict())
+        ar_actor = self.config.actor_rollout_ref.actor.ar
+        calculate_entropy = ar_actor.calculate_entropy or (ar_actor.entropy_coeff != 0.0)
+        ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size * rollout_config.m
+        tu.assign_non_tensor(
+            batch_td,
+            calculate_entropy=calculate_entropy,
+            global_batch_size=ppo_mini_batch_size,
+            mini_batch_size=ppo_mini_batch_size,
+            epochs=self.config.actor_rollout_ref.actor.ppo_epochs,
+            seed=self.config.actor_rollout_ref.actor.data_loader_seed,
+            dataloader_kwargs={"shuffle": self.config.actor_rollout_ref.actor.shuffle},
+            compute_loss=True,
+        )
+        actor_output = tu.get(self.actor_rollout_wg.update_actor(batch_td), "metrics")
+        actor_output = rename_dict(actor_output, "actor/ar/")
+        if (actor_mfu := actor_output.pop("actor/ar/mfu", None)) is not None:
+            actor_output["perf/ar/mfu/actor"] = actor_mfu
+        return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
+
+    def _train_composite_batch(
+        self,
+        metrics: dict,
+        timing_raw: dict,
+        batch_meta: KVBatchMeta,
+        data: DataProto,
+    ) -> KVBatchMeta:
+        """Update AR, then DiT, on one sampled prompt group.
+
+        ``freeze_diffusion`` still rolls out diffusion samples for the AR reward
+        and skips the DiT infer and the DiT update. The engine stays on AR.
+        """
+        rollout = self.config.actor_rollout_ref.rollout
+        rollout_m = int(rollout.m)
+        rollout_n = int(rollout.n)
+        ar_batch = self._read_composite_ar_batch(batch_meta, m=rollout_m, n=rollout_n)
+        if "rm_scores" not in ar_batch.batch:
+            self._extract_ar_reward_tensor(data, ar_batch, avg_size=rollout_n)
+
+        data = self._balance_batch(data, metrics=metrics)
+        ar_batch = self._balance_batch(ar_batch, metrics=metrics, samples_per_prompt=rollout_m)
+
+        with marked_timer("old_log_prob", timing_raw, color="blue"):
+            ar_old_log_prob = self._compute_ar_old_log_prob(ar_batch)
+            metrics.update(ar_old_log_prob.meta_info.pop("metrics", {}))
+            ar_batch = ar_batch.union(ar_old_log_prob)
+            if not self.freeze_diffusion and not self.skip_old_log_prob:
+                old_log_prob = self._compute_old_log_prob(data)
+                metrics.update(old_log_prob.meta_info.pop("metrics", {}))
+                data = data.union(old_log_prob)
+        if "old_log_probs" not in ar_batch.batch:
+            raise AssertionError(f'"old_log_probs" not in {ar_batch.batch.keys()=}')
+        if not self.freeze_diffusion and not self.skip_old_log_prob and "old_log_probs" not in data.batch:
+            raise AssertionError(f'"old_log_probs" not in {data.batch.keys()=}')
+
+        if not self.freeze_diffusion:
+            metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
+            rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+            if rollout_correction_enabled(rollout_corr_config):
+                with marked_timer("rollout_corr", timing_raw, color="cyan"):
+                    data, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(data, rollout_corr_config)
+                    metrics.update(rollout_corr_metrics)
+
+        with marked_timer("adv", timing_raw, color="brown"):
+            if self.freeze_diffusion:
+                data = self._attach_diffusion_sample_rewards(data)
+            else:
+                data = self._compute_advantage(data)
+                data = self._zero_pad_row_advantages(data)
+            ar_batch = self._compute_ar_advantage(ar_batch)
+            ar_batch = self._zero_pad_row_advantages(ar_batch)
+
+        with marked_timer("update_actor", timing_raw, color="red"):
+            ar_actor_output = self._update_ar_actor(ar_batch)
+            if self.freeze_diffusion:
+                actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": {}})
+            else:
+                actor_output = self._update_actor(data)
+            metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
+            metrics.update(reduce_metrics(ar_actor_output.meta_info["metrics"]))
+
+        n_keys = len(batch_meta.keys)
+        self._record_step_sidecar(batch_meta, data[:n_keys] if len(data) > n_keys else data, "policy_gradient")
+        return batch_meta
+
     def _validate(self) -> dict:
         """Validation via TransferQueue: dispatch, sample, convert, reward, dump media."""
         sample_inputs: list[str] = []
@@ -1700,6 +1972,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         sample_uids: list = []
         data_sources: list = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        ar_sample_inputs: list[str] = []
+        ar_sample_outputs: list = []
+        ar_sample_gts: list = []
+        ar_sample_scores: list[float] = []
+        ar_sample_turns: list = []
+        ar_sample_uids: list = []
+        ar_data_sources: list = []
+        ar_reward_extra_infos_dict: dict[str, list] = defaultdict(list)
 
         for batch_dict in self.val_dataloader:
             batch_dict["uid"] = np.array(
@@ -1791,6 +2071,20 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             else:
                 sample_gts.extend([None] * len(data))
 
+            if self._is_composite:
+                self._collect_composite_validation_ar(
+                    data,
+                    batch_meta,
+                    ar_sample_inputs,
+                    ar_sample_outputs,
+                    ar_sample_gts,
+                    ar_sample_scores,
+                    ar_sample_turns,
+                    ar_sample_uids,
+                    ar_data_sources,
+                    ar_reward_extra_infos_dict,
+                )
+
             tq.kv_clear(keys=batch_meta.keys, partition_id=batch_meta.partition_id)
 
         sample_outputs = torch.cat(sample_outputs, dim=0) if sample_outputs else torch.empty(0)
@@ -1822,7 +2116,32 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             )
 
         data_sources_arr = np.concatenate(data_sources, axis=0) if data_sources else np.array([])
-        return self._val_metrics_update(data_sources_arr, sample_uids, reward_extra_infos_dict, sample_turns)
+        metric_dict = self._val_metrics_update(data_sources_arr, sample_uids, reward_extra_infos_dict, sample_turns)
+        if self._is_composite and ar_sample_uids:
+            self._maybe_log_ar_val_generations(
+                sample_inputs, sample_previews, ar_sample_inputs, ar_sample_outputs, ar_sample_scores
+            )
+            if val_data_dir:
+                self._dump_ar_generations(
+                    inputs=ar_sample_inputs,
+                    outputs=ar_sample_outputs,
+                    gts=ar_sample_gts,
+                    scores=ar_sample_scores,
+                    reward_extra_infos_dict=ar_reward_extra_infos_dict,
+                    dump_path=val_data_dir,
+                    max_samples=self.config.trainer.get("validation_data_max_samples", None),
+                )
+            ar_data_sources_arr = np.concatenate(ar_data_sources, axis=0)
+            metric_dict.update(
+                self._val_metrics_update(
+                    ar_data_sources_arr,
+                    ar_sample_uids,
+                    ar_reward_extra_infos_dict,
+                    ar_sample_turns,
+                    metric_prefix="val-ar",
+                )
+            )
+        return metric_dict
 
     def _maybe_log_val_generations(
         self,
@@ -1971,7 +2290,117 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 previews=previews,
             )
 
-    def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns) -> dict:
+    def _collect_composite_validation_ar(
+        self,
+        data: DataProto,
+        batch_meta: KVBatchMeta,
+        ar_sample_inputs: list,
+        ar_sample_outputs: list,
+        ar_sample_gts: list,
+        ar_sample_scores: list,
+        ar_sample_turns: list,
+        ar_sample_uids: list,
+        ar_data_sources: list,
+        ar_reward_extra_infos_dict: dict[str, list],
+    ) -> None:
+        """Score and record the AR traces that produced this validation diffusion batch."""
+        rollout = self.config.actor_rollout_ref.rollout
+        trace_count = int(rollout.val_kwargs.m)
+        images_per_trace = int(rollout.val_kwargs.n)
+        ar_batch = self._read_composite_ar_batch(batch_meta, m=trace_count, n=images_per_trace)
+        if "rm_scores" not in ar_batch.batch:
+            self._extract_ar_reward_tensor(data, ar_batch, avg_size=images_per_trace)
+        self._clear_composite_ar_rows(batch_meta, m=trace_count)
+
+        text_outputs = ar_batch.non_tensor_batch.get("text_encoder_responses")
+        ar_sample_outputs.extend(text_outputs.tolist() if text_outputs is not None else [""] * len(ar_batch))
+        ar_input_ids = ar_batch.batch["prompts"]
+        ar_sample_inputs.extend(
+            self.tokenizer.decode(token_ids, skip_special_tokens=True) for token_ids in ar_input_ids
+        )
+        uids = ar_batch.non_tensor_batch.get("uid")
+        ar_sample_uids.extend(list(uids) if uids is not None else [None] * len(ar_batch))
+
+        ar_reward_tensor, ar_reward_extra_info = extract_reward(ar_batch)
+        ar_scores = ar_reward_tensor.sum(-1).cpu().tolist()
+        ar_sample_scores.extend(ar_scores)
+        ar_reward_extra_infos_dict["reward"].extend(ar_scores)
+        for key, values in ar_reward_extra_info.items():
+            if isinstance(values, np.ndarray):
+                ar_reward_extra_infos_dict[key].extend(values.tolist())
+            else:
+                ar_reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+        if "__num_turns__" in ar_batch.non_tensor_batch:
+            ar_sample_turns.append(ar_batch.non_tensor_batch["__num_turns__"])
+        ar_data_sources.append(ar_batch.non_tensor_batch.get("data_source", ["unknown"] * len(ar_batch)))
+        reward_model = ar_batch.non_tensor_batch.get("reward_model")
+        if reward_model is not None:
+            ar_sample_gts.extend(
+                item.get("ground_truth", None) if isinstance(item, dict) else None for item in reward_model.tolist()
+            )
+        else:
+            ar_sample_gts.extend([None] * len(ar_batch))
+
+    def _maybe_log_ar_val_generations(self, inputs, previews, ar_inputs, ar_outputs, ar_scores):
+        generations_to_log = self.config.trainer.log_val_generations
+        if generations_to_log == 0 or len(inputs) == 0:
+            return
+        if validate_previews(previews, len(inputs)) == []:
+            return
+
+        samples = list(zip(ar_inputs, ar_outputs, ar_scores, strict=True))
+        samples.sort(key=lambda sample: sample[0])
+        rng = np.random.RandomState(42)
+        rng.shuffle(samples)
+        samples = samples[:generations_to_log]
+
+        ar_logger = self.config.trainer.logger.copy()
+        if "wandb" in ar_logger:
+            from verl_omni.utils.tracking import log_ar_generations_to_wandb
+
+            ar_logger.remove("wandb")
+            log_ar_generations_to_wandb(self.validation_generations_logger, samples, self.global_steps)
+        if "swanlab" in ar_logger:
+            from verl_omni.utils.tracking import log_ar_generations_to_swanlab
+
+            ar_logger.remove("swanlab")
+            log_ar_generations_to_swanlab(self.validation_generations_logger, samples, self.global_steps)
+        self.validation_generations_logger.log(ar_logger, samples, self.global_steps)
+
+    def _dump_ar_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, max_samples=None):
+        """Dump AR validation samples as JSONL under ``{dump_path}/ar``."""
+        from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+        full_count = len(inputs)
+        retained = full_count if max_samples is None else min(max_samples, full_count)
+        if retained != full_count:
+            inputs = list(inputs)[:retained]
+            outputs = list(outputs)[:retained]
+            gts = list(gts)[:retained]
+            scores = list(scores)[:retained]
+            reward_extra_infos_dict = {
+                key: list(values)[:retained] if len(values) == full_count else values
+                for key, values in reward_extra_infos_dict.items()
+            }
+        RayPPOTrainer._write_generations(
+            inputs,
+            outputs,
+            gts,
+            scores,
+            reward_extra_infos_dict,
+            os.path.join(dump_path, "ar"),
+            self.global_steps,
+        )
+
+    def _val_metrics_update(
+        self,
+        data_sources,
+        sample_uids,
+        reward_extra_infos_dict,
+        sample_turns,
+        *,
+        metric_prefix: str = "val",
+    ) -> dict:
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -1984,15 +2413,15 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                         and any(metric_name.startswith(pfx) for pfx in ["mean", "maj", "best"])
                         and (f"@{n_max}" in metric_name)
                     ):
-                        metric_sec = "val-core"
+                        metric_sec = f"{metric_prefix}-core"
                     else:
-                        metric_sec = "val-aux"
+                        metric_sec = f"{metric_prefix}-aux"
                     metric_dict[f"{metric_sec}/{data_source}/{var_name}/{metric_name}"] = metric_val
         if len(sample_turns) > 0:
             sample_turns = np.concatenate(sample_turns)
-            metric_dict["val-aux/num_turns/min"] = sample_turns.min()
-            metric_dict["val-aux/num_turns/max"] = sample_turns.max()
-            metric_dict["val-aux/num_turns/mean"] = sample_turns.mean()
+            metric_dict[f"{metric_prefix}-aux/num_turns/min"] = sample_turns.min()
+            metric_dict[f"{metric_prefix}-aux/num_turns/max"] = sample_turns.max()
+            metric_dict[f"{metric_prefix}-aux/num_turns/mean"] = sample_turns.mean()
         return metric_dict
 
     def _compute_metrics(self, batch_meta: KVBatchMeta, metrics, timing_raw, global_steps, epoch):

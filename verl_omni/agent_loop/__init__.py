@@ -20,6 +20,7 @@ from verl_omni.pipelines.ltx2_flow_grpo.agent_loop import LTX2DiffusionSingleTur
 from verl_omni.pipelines.minimax_h3_diffusion_nft.agent_loop import MiniMaxH3DiffusionSingleTurnAgentLoop
 
 from .composite_agent_loop import CompositeAgentLoopManager, CompositeAgentLoopWorker
+from .composite_agent_loop_tq import CompositeAgentLoopManagerTQ, CompositeAgentLoopWorkerTQ
 from .diffusion_agent_loop import DiffusionAgentLoopOutput, DiffusionAgentLoopWorker
 from .diffusion_agent_loop_tq import (
     DiffusionAgentLoopWorkerTQ,
@@ -29,7 +30,9 @@ from .single_turn_agent_loop import CompositeSingleTurnAgentLoop, DiffusionSingl
 
 __all__ = [
     "CompositeAgentLoopManager",
+    "CompositeAgentLoopManagerTQ",
     "CompositeAgentLoopWorker",
+    "CompositeAgentLoopWorkerTQ",
     "DiffusionAgentLoopOutput",
     "DiffusionAgentLoopWorker",
     "DiffusionAgentLoopWorkerTQ",

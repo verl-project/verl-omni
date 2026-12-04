@@ -25,6 +25,7 @@ from verl.trainer.constants_ppo import available_physical_cores, get_ppo_ray_run
 from verl.utils.device import auto_set_device, is_cuda_available
 from verl.utils.import_utils import load_class_from_fqn
 
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import validate_composite_v1_config
 from verl_omni.utils.config import validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
@@ -52,6 +53,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     """
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
+    validate_composite_v1_config(config)
     # Reject unsupported profiling combinations before starting Ray or workers.
     if OmegaConf.select(config, "global_profiler.steps"):
         if (

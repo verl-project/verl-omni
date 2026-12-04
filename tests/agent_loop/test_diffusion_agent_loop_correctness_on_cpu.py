@@ -32,7 +32,10 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     _pad_prompt_extra_field,
     _pad_reference_rows,
 )
-from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
+from verl_omni.agent_loop.diffusion_agent_loop_tq import (
+    DiffusionAgentLoopWorkerTQ,
+    write_diffusion_trajectories_to_tq,
+)
 from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or_entropy
 from verl_omni.trainer.diffusion.v1 import tq_utils
@@ -460,6 +463,57 @@ async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch):
 
     assert lifecycle == ["running", "sibling_settled", "written", "failure"]
     assert [session_id for session_id, _output in written[0]] == [1]
+
+
+def test_actor_class_write_attr_is_already_bound():
+    """Ray binds ActorClass._write_trajectories_to_tq to the ActorClass itself.
+
+    Composite used to call ``ActorClass._write_...(self, rows, ...)``, which
+    double-binds ``self`` and fails every rollout group (seen as empty sync
+    replay-buffer materialization).
+    """
+    import inspect
+
+    attr = DiffusionAgentLoopWorkerTQ._write_trajectories_to_tq
+    assert inspect.ismethod(attr)
+    assert attr.__self__ is DiffusionAgentLoopWorkerTQ
+
+
+@pytest.mark.asyncio
+async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkeypatch):
+    """Module helper is what composite must call — no ActorClass-bound self."""
+    captured = {}
+    internal = SimpleNamespace(
+        prompt_ids=torch.tensor([[1, 2]]),
+        response_diffusion_output=torch.zeros(1, 3, 2, 2),
+        response_logprobs=None,
+        reward_score=None,
+        num_turns=1,
+        extra_fields={},
+    )
+
+    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda rows: rows)
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+
+    await write_diffusion_trajectories_to_tq(
+        [(0, internal)],
+        uid="sample",
+        trajectory={"validate": False, "step": 7},
+        validate=False,
+        global_steps=7,
+        index=3,
+        gen_batch_seq=1,
+    )
+
+    assert captured["keys"] == ["sample_0_0"]
+    assert captured["partition_id"] == "train"
+    assert captured["tags"][0]["prompt_index"] == 3
+    assert captured["tags"][0]["gen_batch_seq"] == 1
+    assert captured["tags"][0]["global_steps"] == 7
 
 
 def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
