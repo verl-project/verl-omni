@@ -109,7 +109,6 @@ def test_worker_extension_skips_determinism_without_flag_and_seed(monkeypatch, f
     [
         (123, 123),
         (0, 0),
-        (None, 42),
     ],
 )
 def test_server_post_init_exports_determinism_env_for_workers(monkeypatch, configured_seed, expected_seed):
@@ -447,7 +446,6 @@ def test_omni_v1_run_omni_mixed_actor_and_reward_isolates_batch_invariant(
         (True, 99, {}, 99),
         (True, 99, {"seed": None}, 99),
         (True, 0, {}, 0),
-        (True, None, {}, 42),
         (True, 99, {"seed": 7}, 7),
         (True, 99, {"seed": 0}, 0),
         (True, 99, {"extra_args": {"seed": 7}}, 7),
@@ -482,30 +480,12 @@ def test_diffusion_strategy_defaults_missing_seed_under_full_determinism(
         assert "seed" not in params[-1].extra_args
 
 
-def test_diffusion_strategy_preprocess_input_tolerates_server_without_config():
-    server = SimpleNamespace(
-        engine=SimpleNamespace(
-            default_sampling_params_list=[object()],
-            engine=SimpleNamespace(
-                get_stage_metadata=lambda _idx: SimpleNamespace(stage_type="diffusion"),
-            ),
-        ),
-    )
-    strategy = DiffusionStrategy(server)
-    request = SimpleNamespace(to_diffusion_prompt=lambda: {"prompt_ids": [1, 2]})
-
-    _prompt, params = strategy.preprocess_input(request, {}, lora_request=None)
-
-    assert params[-1].seed is None
-
-
 @pytest.mark.parametrize(
     ("full_determinism", "server_seed", "sampling_params", "expected_seed"),
     [
         (True, 99, {}, 99),
         (True, 99, {"seed": None}, 99),
         (True, 0, {"seed": None}, 0),
-        (True, None, {"seed": None}, 42),
         (True, 99, {"seed": 7}, 7),
         (True, 99, {"seed": 0}, 0),
         (False, 99, {"seed": None}, None),

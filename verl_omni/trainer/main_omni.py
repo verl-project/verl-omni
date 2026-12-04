@@ -294,11 +294,9 @@ def launch_ray_task_runner(
     task_runner_class,
     *,
     enable_transfer_queue_env: bool = False,
-    propagate_determinism: bool = False,
 ) -> None:
     """Initialize Ray (if needed) and run ``task_runner_class.run(config)`` remotely."""
-    if propagate_determinism:
-        maybe_set_determinism_env(config)
+    maybe_set_determinism_env(config)
 
     # Mirror verl's main_ppo: export before ray.init() so get_ppo_ray_runtime_env()
     # forwards the batch-invariant env pair to every actor worker.
@@ -366,13 +364,12 @@ def run_omni(config, task_runner_class=None) -> None:
             config,
             task_runner_class,
             enable_transfer_queue_env=True,
-            propagate_determinism=True,
         )
         return
 
     if task_runner_class is None:
         task_runner_class = ray.remote(num_cpus=1)(RayTrainerTaskRunner)
-    launch_ray_task_runner(config, task_runner_class, propagate_determinism=True)
+    launch_ray_task_runner(config, task_runner_class)
 
 
 @hydra.main(config_path="./config", config_name="omni_trainer", version_base=None)

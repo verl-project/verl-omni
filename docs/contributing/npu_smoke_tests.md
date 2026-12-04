@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/03/2026.
+Last updated: 11/11/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -38,7 +38,6 @@ into these runners:
 | 21 | e2e | Qwen-Image DiffusionNFT V1 sync | tests/special_e2e/run_diffusionnft_qwen_image_npu.sh | 8 |
 | 22 | e2e | Qwen-Image FlowGRPO V1 separate-async | tests/special_e2e/run_flowgrpo_qwen_image_v1_separate_async_npu.sh | 8 |
 | 23 | e2e | MiniMax-H3 T2VA with managed ImageBind | tests/special_e2e/run_minimax_h3_imagebind_smoke.sh npu | 8 |
-| 24 | e2e | Qwen-Image FlowGRPO V1 sync full_determinism | tests/special_e2e/run_flowgrpo_qwen_image_v1_determinism_npu.sh | 8 |
 
 Test IDs stay stable across companion PRs, so gaps are intentional. Core
 entries collect pytest cases; e2e entries run trainer workloads. These are
@@ -125,7 +124,7 @@ or builds it offline on CPU when missing. Set `H3_TINY_MODEL_DIR` to use a
 different cache. If the cache is incomplete, the test builds in the run directory.
 The H3 training step checks that the managed ImageBind scores distinguish
 rollouts in a prompt group and produce a finite, nonzero actor gradient.
-Grouped entries 18-24 choose their own fixtures. To reuse an existing
+Grouped entries 18-23 choose their own fixtures. To reuse an existing
 image-edit checkpoint, invoke its launcher directly:
 
 ```bash

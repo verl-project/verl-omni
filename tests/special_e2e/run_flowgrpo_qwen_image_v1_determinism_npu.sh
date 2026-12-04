@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Lightweight Ascend E2E smoke test for actor-rollout + FSDP2 full_determinism.
 #
+# Note: not yet registered in the per-PR NPU smoke gate (tests/npu_smoke/run_npu_smoke_e2e.sh);
+# kept here for manual verification and slated for gate registration once reproducible E2E
+# training (#203) lands.
+#
 # Runs two independent 1-step FlowGRPO V1 sync training launches on tiny-random/Qwen-Image
 # with actor_rollout_ref.rollout.full_determinism=True and actor.fsdp_config.full_determinism=True
 # (TP=2, DP=NUM_NPUS/2, max_num_seqs=1, step_execution=False, deterministic JPEG rule reward),

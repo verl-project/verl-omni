@@ -341,25 +341,3 @@ def test_run_omni_v1_launches_with_server_local_batch_invariant(
     assert ray_init_env["VLLM_BATCH_INVARIANT"] == expected_bi_flag
     assert ray_init_env.get("PYTHONHASHSEED") == expected_hash_seed
     assert "VERL_SEED" not in ray_init_env
-
-
-def test_run_omni_offline_forwards_propagate_determinism(monkeypatch):
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(main_omni, "normalize_reward_config", lambda cfg: cfg)
-    monkeypatch.setattr(main_omni, "warn_deprecated_reward_config", lambda _cfg: None)
-    monkeypatch.setattr(main_omni, "enable_rl_insight", lambda _cfg: None)
-    monkeypatch.setattr(main_omni, "uses_v1_trainer", lambda _cfg: False)
-    monkeypatch.setattr(
-        main_omni,
-        "launch_ray_task_runner",
-        lambda config, task_runner_class, **kwargs: captured.update(
-            {"config": config, "runner": task_runner_class, **kwargs}
-        ),
-    )
-
-    config = _make_diffusion_config(actor_det=True, actor_seed=55)
-    main_omni.run_omni(config, task_runner_class="fake-runner")
-
-    assert captured["runner"] == "fake-runner"
-    assert captured["propagate_determinism"] is True
