@@ -1,5 +1,5 @@
 ---
-name: ai-slop
+name: code-quality
 description: Mandatory comment cleanup before creating or amending every verl-omni PR commit. Review staged changes for redundant comments and preserve docstrings and necessary contracts.
 ---
 

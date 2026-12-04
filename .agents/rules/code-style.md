@@ -87,7 +87,7 @@ grep -n 'verl_omni/' tests/special_sanity/check_docstrings.py
 
 ## Comments
 
-Follow the [ai-slop skill](../skills/ai-slop/SKILL.md) when reviewing comments.
+Follow the [code-quality skill](../skills/code-quality/SKILL.md) when reviewing comments.
 
 ## Imports and lint scope
 

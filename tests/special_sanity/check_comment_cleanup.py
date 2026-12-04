@@ -45,7 +45,7 @@ def main() -> int:
     ]
     if missing:
         print(f"Commits missing a single valid Comment-Cleanup trailer: {', '.join(missing)}")
-        print("Run the ai-slop skill for each listed commit and add the trailer: Comment-Cleanup: done")
+        print("Run the code-quality skill for each listed commit and add the trailer: Comment-Cleanup: done")
         return 1
     print("Every PR commit has a comment cleanup declaration.")
     return 0

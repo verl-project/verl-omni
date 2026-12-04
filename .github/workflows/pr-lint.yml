@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   comment-cleanup:
-    name: ai-slop commit check
+    name: code-quality commit check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check every PR commit for the ai-slop declaration
+      - name: Check every PR commit for the comment cleanup declaration
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

@@ -14,9 +14,9 @@ fast sanity hooks (`check-license`, `validate-structure`,
 `compileall`), CI-policy enforcement (`check_ci_policy.py`), and incremental
 `check-pr-lint`.
 
-The `ai-slop commit check` job runs on PR open, reopen, and updates to the PR
+The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
 branch regardless of labels. Review the changes going into each commit with
-the [ai-slop skill](../../.agents/skills/ai-slop/SKILL.md) and add the
+the [code-quality skill](../../.agents/skills/code-quality/SKILL.md) and add the
 `Comment-Cleanup: done` trailer to its commit message after review. The job
 verifies the trailer in every commit unique to the PR branch. The trailer is a
 self-reported declaration.

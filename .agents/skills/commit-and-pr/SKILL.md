@@ -86,8 +86,8 @@ Real history to match style: `[trainer, algo, cfg] feat: ...`,
 
 ## Commit messages
 
-Before drafting each commit message, run [ai-slop](../ai-slop/SKILL.md) on the
-changes going into that commit. After review, include `Comment-Cleanup: done`
+Before drafting each commit message, run [code-quality](../code-quality/SKILL.md)
+on the changes going into that commit. After review, include `Comment-Cleanup: done`
 alongside the other trailers. Repeat the review before amending a commit.
 
 Body explains **why**, not what. Wrap ~72 chars. For AI-assisted commits, add an
