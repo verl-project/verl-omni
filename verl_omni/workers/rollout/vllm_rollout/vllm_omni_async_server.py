@@ -224,7 +224,7 @@ class vLLMOmniHttpServer(ProfiledVLLMHttpServer):
         self._generate_strategy.validate_configs()
 
     def _post_init(self, cuda_visible_devices: str) -> None:
-        """Run strategy post-init."""
+        """Run strategy post-init and preserve the replica device list."""
         _normalize_rollout_logging_level()
         if get_rollout_sequence_parallel_size(self.config) > 1:
             self.replica_world_size = get_rollout_world_size(self.config)
@@ -242,6 +242,9 @@ class vLLMOmniHttpServer(ProfiledVLLMHttpServer):
             enable_full_determinism(seed=rollout_seed)
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        # Set before vllm-omni narrows per-stage visible devices; stage workers
+        # remap their ZMQ ranks through this replica-level list.
+        os.environ["VERL_ZMQ_BASE_VISIBLE_DEVICES"] = cuda_visible_devices
         self._generate_strategy.post_init(cuda_visible_devices)
         self._lora_request_cache: LoRARequest | None | object = _LORA_REQUEST_CACHE_MISS
         self._lora_resolve_lock = asyncio.Lock()
@@ -820,10 +823,3 @@ class vLLMOmniReplica(ProfiledVLLMReplica):
 
     def _get_server_name_prefix(self) -> str:
         return "vllm_omni_"
-
-    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
-        """Add replica-wide device visibility for ZMQ rank mapping."""
-        env_vars = super()._get_server_env_vars(node_ids, node_rank, cuda_visible_devices)
-        # Stage workers narrow visibility but need the full replica list for ZMQ rank mapping.
-        env_vars["VERL_ZMQ_BASE_VISIBLE_DEVICES"] = cuda_visible_devices
-        return env_vars

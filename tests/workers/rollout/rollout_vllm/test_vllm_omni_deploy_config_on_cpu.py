@@ -262,23 +262,6 @@ def test_http_profiler_uses_sp_footprint(monkeypatch):
     assert server.config.profiler.ranks == [4]
 
 
-def test_replica_sets_zmq_base_devices_before_server_start(monkeypatch):
-    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as module
-
-    replica = object.__new__(module.vLLMOmniReplica)
-    devices = "4,5,6,7"
-    visible_devices = get_visible_devices_keyword()
-    monkeypatch.setenv(visible_devices, "0,1,2,3,4,5,6,7")
-    build_env = Mock(return_value={visible_devices: devices})
-    monkeypatch.setattr(module.ProfiledVLLMReplica, "_get_server_env_vars", build_env)
-    node_ids = ["node-a", "node-b"]
-
-    env_vars = replica._get_server_env_vars(node_ids, 1, devices)
-
-    build_env.assert_called_once_with(node_ids, 1, devices)
-    assert env_vars == {visible_devices: devices, "VERL_ZMQ_BASE_VISIBLE_DEVICES": devices}
-
-
 @pytest.mark.parametrize("standalone", [False, True])
 @pytest.mark.parametrize(
     "prometheus_enabled,insight_enabled", [(False, False), (True, False), (False, True), (True, True)]
