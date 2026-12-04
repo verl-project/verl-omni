@@ -482,6 +482,23 @@ def test_diffusion_strategy_defaults_missing_seed_under_full_determinism(
         assert "seed" not in params[-1].extra_args
 
 
+def test_diffusion_strategy_preprocess_input_tolerates_server_without_config():
+    server = SimpleNamespace(
+        engine=SimpleNamespace(
+            default_sampling_params_list=[object()],
+            engine=SimpleNamespace(
+                get_stage_metadata=lambda _idx: SimpleNamespace(stage_type="diffusion"),
+            ),
+        ),
+    )
+    strategy = DiffusionStrategy(server)
+    request = SimpleNamespace(to_diffusion_prompt=lambda: {"prompt_ids": [1, 2]})
+
+    _prompt, params = strategy.preprocess_input(request, {}, lora_request=None)
+
+    assert params[-1].seed is None
+
+
 @pytest.mark.parametrize(
     ("full_determinism", "server_seed", "sampling_params", "expected_seed"),
     [
