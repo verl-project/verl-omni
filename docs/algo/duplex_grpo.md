@@ -1,6 +1,6 @@
 # Streaming duplex GRPO (MiniCPM-o 4.5)
 
-Last updated: 12/01/2026.
+Last updated: 12/04/2026.
 
 Streaming **full-duplex GRPO** over real duplex sessions — the trainer side of
 [RFC #905](https://github.com/verl-project/verl-omni/issues/905), consuming
@@ -140,11 +140,39 @@ The objective is Dr.GRPO-style: the group advantage is `R − mean(R)` over the
 advantages are amplified by √G), the per-token losses aggregate under
 a constant denominator (`loss_agg_mode=seq-mean-token-sum-norm` with
 `loss_scale_factor=128`, sized to the realized response), and the KL term
-(`low_var_kl`, β 0.02) rides the full response mask against the starting
+(`low_var_kl`, β 0.04) rides the full response mask against the starting
 checkpoint. A pacing-corrupted (dropped) episode leaves the baseline: each
 group's mean runs over its clean episodes only (the clean rows are rescored
 through verl's GRPO estimator on that sub-batch) and the dropped episode's
 advantage is 0. The per-token `pg_mask` gate scales the advantage after that.
+
+### Choosing the KL coefficient
+
+The KL coefficient is the only knob that keeps the policy from buying
+pause-axis reward with silence on the other two axes. `β = 0.01` drifts into
+silence and breaks `took_floor`; `β = 0.05` caps the pause gain. The earlier
+default `β = 0.02` converges fastest but drifts the same way one horizon
+later: on one seed the turn `took_floor` falls from 0.96 at step 140 to 0.85
+at step 160 (the same nine turn episodes stay silent in every validation
+draw), and a second seed reaches the drift by step 140 (`took_floor` 0.92,
+turn replies 69% of the base length, 15% of interruptions answered by
+finishing before the clip — a policy that stops before the clip arrives
+scores a yield latency of 0, which the reward cannot tell from yielding).
+`β = 0.04` keeps `took_floor` at or above 0.95 through step 160 at 88% of
+the base turn length, with 91% of interruptions yielded within 1 s of the
+clip and 4% finished before it, for a turn `R_norm` about 0.04–0.08 lower
+and a residual 2% barge-in. The default is therefore `β = 0.04` over the
+full 160 steps; the stronger anchor converges more slowly (at step 140 its
+interruption `R_norm` is still 0.75), so the horizon is not shortened.
+
+Evaluation boundaries, stated as measured: n=4 validation means (720
+rollouts per policy) over the 180-episode split; `β = 0.04` is validated on
+one seed, `β = 0.02` on two; the LLM-as-judge comparison (Qwen3.8-27B,
+blind pairwise) covers the spoken axes only, since silence is optimal on
+pause; the Thinker→Talker audio check is a non-streaming compatibility
+sanity check through the stock chat path (alignment WER 0.000 vs 0.009 for
+the base), not a test of the duplex-layout hidden states; general spoken QA
+(VoiceBench OpenBookQA + MMSU, 955 items) is preserved within ±1 point.
 
 ### Weight-sync fencing
 
@@ -246,20 +274,19 @@ anchors stay relative to that clamped window.
    spot-check of dumped replays after the run finds no silence collapse or
    repetitive speech.
 
-A 4×H800 run of this loop (two consecutive steps, balanced episodes, the
-capture branch) measured cold start ≈ 10 min and step time 324 s then
-350 s (`gen` 210/272 s, `ref` 12 s, `update_actor` 27/32 s). Rewards sat
-at mean −0.668 (min −1, max 0); `actor/kl_loss` 0; advantages mean
-+0.0014; `response_length/mean` 85.1; old-logprob mismatch count 0.
-Budget about 6 min/step, so the recipe default is 160 steps, about
-10–11 h on that node plus about 0.5–1 min per eval. Override
-`TOTAL_TRAINING_STEPS` per launch. Use the balanced parquet
-(`--per-axis-cap auto`).
+On 4×H800 with the stage-0 fixes (the runner table sized to the session
+capacity, parked sessions releasing their slots, CUDA graphs inside the
+actor's memory budget) three full runs — 160 steps at `β = 0.02`, 140 steps
+at `β = 0.02` on a second seed, 160 steps at `β = 0.04` — completed 460
+steps with zero engine errors, zero capture re-drives and zero failed-twice
+groups at 105–108 s/step, so the recipe default of 160 steps is about 5 h
+plus about 1.5 min per validation pass. Override `TOTAL_TRAINING_STEPS` per
+launch. Use the balanced parquet (`--per-axis-cap auto`).
 
-The same run's calibration (pause 0.367, turn 0.098, interruption 0.000
-on 146 balanced val episodes) used a turn score that saturated at −1 for
-any speech before the turn end, and an interruption score that saturated
-when the first speak fell on the onset unit. The engine now keeps a
+An earlier two-step run's calibration (pause 0.367, turn 0.098,
+interruption 0.000 on 146 balanced val episodes) used a turn score that
+saturated at −1 for any speech before the turn end, and an interruption
+score that saturated when the first speak fell on the onset unit. The engine now keeps a
 sampled listen during user speech, so speech before the turn end is the
 policy's barge-in, graded by its depth. Speech on the onset unit is an
 interruption whose yield latency is scored. The M0

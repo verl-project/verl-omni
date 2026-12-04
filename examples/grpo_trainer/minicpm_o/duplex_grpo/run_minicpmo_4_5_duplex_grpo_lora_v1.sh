@@ -49,9 +49,10 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   loss_scale_factor=128: Dr.GRPO's constant token denominator, sized to the
 #   realized response (~100 tokens) rather than max_response_length. It scales
 #   both the policy gradient and the KL term.
-# - kl_loss_coef=0.02: 0.01 drifts into silence and breaks took_floor; 0.05
-#   caps the pause gain. rollout.n=8 with train_batch_size=32 keeps 256
-#   episodes/step and spends them on more groups.
+# - kl_loss_coef=0.04: 0.02 drops turn took_floor to 0.85 by step 160.
+#   See docs/algo/duplex_grpo.md, "Choosing the KL coefficient".
+# - rollout.n=8 with train_batch_size=32 keeps 256 episodes/step and spends
+#   them on more groups.
 # - duplex_pg_tokens=control: policy gradient on <|listen|>/<|speak|>/
 #   <|turn_eos|>/<|chunk_eos|> only. The KL term still sees every sampled token.
 # - VAL_MAX_SAMPLES=-1 scores the whole val split. The lead-in requirement
@@ -117,7 +118,7 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.actor.use_dynamic_bsz=false \
     actor_rollout_ref.actor.use_kl_loss=true \
-    actor_rollout_ref.actor.kl_loss_coef=0.02 \
+    actor_rollout_ref.actor.kl_loss_coef=0.04 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.ppo_epochs=1 \
     actor_rollout_ref.actor.shuffle=false \
