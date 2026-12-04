@@ -184,46 +184,47 @@ class TestVllmProfiler:
         assert server.profiler_controller.save_file_prefix == "rollout_server_node_1"
 
 
+def test_vllm_replica_build_server_env_vars():
+    backend = pytest.importorskip("verl_omni.utils.profiling.vllm")
+    replica = object.__new__(backend.ProfiledVLLMReplica)
+    node_ids = ["first-node", "second-node"]
+    with (
+        patch.object(
+            backend.vLLMReplica,
+            "_get_server_env_vars",
+            return_value={"EXTRA": "value", "VISIBLE_DEVICES": "parent-devices"},
+        ) as build_env,
+        patch.object(backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
+    ):
+        env_vars = replica._get_server_env_vars(node_ids, 1, "2,3")
+
+    build_env.assert_called_once_with(node_ids, 1, "2,3")
+    assert env_vars == {"EXTRA": "value", "VISIBLE_DEVICES": "2,3"}
+
+
 @pytest.mark.parametrize(
     "options, expected_env",
-    [
-        (
-            {"o": "rendered_%p"},
-            {
-                "env_vars": {"NOSET_DEVICE": "1", "EXTRA": "value", "VISIBLE_DEVICES": "2,3"},
-                "nsight": {"o": "rendered_%p"},
-            },
-        ),
-        (None, {"env_vars": {"NOSET_DEVICE": "1", "EXTRA": "value", "VISIBLE_DEVICES": "2,3"}}),
-    ],
+    [({"o": "rendered_%p"}, {"nsight": {"o": "rendered_%p"}}), (None, {})],
     ids=["nsight", "no-nsight"],
 )
-def test_vllm_replica_build_server_runtime_env(options, expected_env):
+def test_vllm_replica_get_server_extra_runtime_env(options, expected_env):
     backend = pytest.importorskip("verl_omni.utils.profiling.vllm")
-    replica = SimpleNamespace(
-        world_size=4,
-        replica_rank=3,
-        config=SimpleNamespace(profiler={}),
-        _get_server_env_vars=Mock(return_value={"NOSET_DEVICE": "1", "EXTRA": "value"}),
-    )
+    replica = object.__new__(backend.ProfiledVLLMReplica)
+    replica.world_size = 4
+    replica.replica_rank = 3
+    replica.config = SimpleNamespace(profiler={})
 
-    with (
-        patch.object(backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
-        patch.object(backend, "_build_rollout_ray_actor_nsight_launch_options", return_value=options) as build_options,
-    ):
-        runtime_env = backend.ProfiledVLLMReplica._build_server_runtime_env(
-            replica, node_rank=1, cuda_visible_devices="2,3", node_ids=["first-node", "second-node"]
-        )
+    with patch.object(backend, "_build_rollout_ray_actor_nsight_launch_options", return_value=options) as build_options:
+        assert replica._get_server_extra_runtime_env(["node-a", "node-b"], 1, "2,3") == expected_env
 
     build_options.assert_called_once_with(
         replica.config.profiler, replica_rank=3, replica_world_size=4, role="rollout_server_node_1"
     )
-    assert runtime_env == expected_env
-    replica._get_server_env_vars.assert_called_once_with(["first-node", "second-node"])
 
 
 @pytest.mark.asyncio
-async def test_vllm_replica_sets_assigned_devices_before_server_creation():
+@pytest.mark.parametrize("options", [{"o": "test_%p"}, None], ids=["nsight", "no-nsight"])
+async def test_vllm_replica_sets_assigned_devices_before_server_creation(options):
     """The runtime must expose the assigned GPU before Nsight imports CUDA."""
     backend = pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
     node_id = backend.ray.NodeID.from_random().hex()
@@ -238,13 +239,17 @@ async def test_vllm_replica_sets_assigned_devices_before_server_creation():
     server.get_server_address.remote = AsyncMock(return_value=("127.0.0.1", 10002))
     actor_class = Mock()
     actor_class.options.return_value.remote.return_value = server
-    replica = SimpleNamespace(
+    from verl_omni.utils.profiling import vllm as profile_backend
+
+    replica = object.__new__(profile_backend.ProfiledVLLMReplica)
+    replica.__dict__.update(
         workers=[worker],
         world_size=1,
         nnodes=1,
         gpus_per_replica_node=1,
         replica_rank=2,
-        config=SimpleNamespace(profiler={}, ray_actor_max_concurrency=1),
+        config=OmegaConf.create({"profiler": {}, "ray_actor_max_concurrency": 1}),
+        resource_pool=None,
         model_config=None,
         rollout_mode=None,
         is_reward_model=False,
@@ -253,25 +258,24 @@ async def test_vllm_replica_sets_assigned_devices_before_server_creation():
         servers=[],
         server_class=actor_class,
         _get_server_name_prefix=lambda: "test_",
-        _get_server_env_vars=Mock(return_value={"CUSTOM_TOPOLOGY": "replica-topology", "VISIBLE_DEVICES": "wrong"}),
-    )
-    from verl_omni.utils.profiling import vllm as profile_backend
-
-    replica._build_server_runtime_env = (
-        lambda *args, **kwargs: profile_backend.ProfiledVLLMReplica._build_server_runtime_env(replica, *args, **kwargs)
     )
     with (
         patch.object(backend.ray, "get_runtime_context", return_value=context),
+        patch.object(
+            profile_backend.vLLMReplica,
+            "_get_server_env_vars",
+            return_value={"CUSTOM_TOPOLOGY": "replica-topology", "VISIBLE_DEVICES": "wrong"},
+        ) as build_env,
         patch.object(profile_backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
-        patch.object(profile_backend, "_build_rollout_ray_actor_nsight_launch_options", return_value={"o": "test_%p"}),
+        patch.object(profile_backend, "_build_rollout_ray_actor_nsight_launch_options", return_value=options),
     ):
-        await backend.vLLMReplica.launch_servers(replica)
+        await replica.launch_servers()
 
-    assert actor_class.options.call_args.kwargs["runtime_env"]["env_vars"] == {
-        "CUSTOM_TOPOLOGY": "replica-topology",
-        "VISIBLE_DEVICES": "2",
-    }
-    replica._get_server_env_vars.assert_called_once_with([node_id])
+    expected_env = {"env_vars": {"CUSTOM_TOPOLOGY": "replica-topology", "VISIBLE_DEVICES": "2"}}
+    if options is not None:
+        expected_env["nsight"] = options
+    assert actor_class.options.call_args.kwargs["runtime_env"] == expected_env
+    build_env.assert_called_once_with([node_id], 0, "2")
 
 
 def test_standard_vllm_managers_select_profiled_replica(monkeypatch):

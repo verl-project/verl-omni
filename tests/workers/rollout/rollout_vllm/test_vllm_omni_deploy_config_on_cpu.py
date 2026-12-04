@@ -269,17 +269,14 @@ def test_replica_sets_zmq_base_devices_before_server_start(monkeypatch):
     devices = "4,5,6,7"
     visible_devices = get_visible_devices_keyword()
     monkeypatch.setenv(visible_devices, "0,1,2,3,4,5,6,7")
-    build_env = Mock(return_value={"env_vars": {visible_devices: devices}, "nsight": {"o": "report"}})
-    monkeypatch.setattr(module.ProfiledVLLMReplica, "_build_server_runtime_env", build_env)
+    build_env = Mock(return_value={visible_devices: devices})
+    monkeypatch.setattr(module.ProfiledVLLMReplica, "_get_server_env_vars", build_env)
     node_ids = ["node-a", "node-b"]
 
-    runtime_env = replica._build_server_runtime_env(1, devices, node_ids)
+    env_vars = replica._get_server_env_vars(node_ids, 1, devices)
 
-    build_env.assert_called_once_with(1, devices, node_ids)
-    assert runtime_env == {
-        "env_vars": {visible_devices: devices, "VERL_ZMQ_BASE_VISIBLE_DEVICES": devices},
-        "nsight": {"o": "report"},
-    }
+    build_env.assert_called_once_with(node_ids, 1, devices)
+    assert env_vars == {visible_devices: devices, "VERL_ZMQ_BASE_VISIBLE_DEVICES": devices}
 
 
 @pytest.mark.parametrize("standalone", [False, True])

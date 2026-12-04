@@ -60,21 +60,18 @@ class ProfiledVLLMReplica(vLLMReplica):
         super().__init__(*args, **kwargs)
         self.server_class = ray.remote(ProfiledVLLMHttpServer)
 
-    def _build_server_runtime_env(self, node_rank: int, cuda_visible_devices: str, node_ids: list[str]) -> dict:
-        """Bind assigned devices and Nsight options before the server starts."""
-        runtime_env = {
-            "env_vars": {
-                **self._get_server_env_vars(node_ids),
-                # Nsight can initialize CUDA before the server constructor runs.
-                get_visible_devices_keyword(): cuda_visible_devices,
-            }
-        }
+    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
+        """Expose assigned devices before Nsight initializes CUDA."""
+        env_vars = super()._get_server_env_vars(node_ids, node_rank, cuda_visible_devices)
+        env_vars[get_visible_devices_keyword()] = cuda_visible_devices
+        return env_vars
+
+    def _get_server_extra_runtime_env(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict:
+        """Add rank-selected Nsight launch options for this server."""
         nsight_options = _build_rollout_ray_actor_nsight_launch_options(
             self.config.profiler,
             replica_rank=self.replica_rank,
             replica_world_size=self.world_size,
             role=f"rollout_server_node_{node_rank}",
         )
-        if nsight_options is not None:
-            runtime_env["nsight"] = nsight_options
-        return runtime_env
+        return {"nsight": nsight_options} if nsight_options is not None else {}

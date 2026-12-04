@@ -821,9 +821,9 @@ class vLLMOmniReplica(ProfiledVLLMReplica):
     def _get_server_name_prefix(self) -> str:
         return "vllm_omni_"
 
-    def _build_server_runtime_env(self, node_rank: int, cuda_visible_devices: str, node_ids: list[str]) -> dict:
+    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
         """Add replica-wide device visibility for ZMQ rank mapping."""
-        runtime_env = super()._build_server_runtime_env(node_rank, cuda_visible_devices, node_ids)
+        env_vars = super()._get_server_env_vars(node_ids, node_rank, cuda_visible_devices)
         # Stage workers narrow visibility but need the full replica list for ZMQ rank mapping.
-        runtime_env["env_vars"]["VERL_ZMQ_BASE_VISIBLE_DEVICES"] = cuda_visible_devices
-        return runtime_env
+        env_vars["VERL_ZMQ_BASE_VISIBLE_DEVICES"] = cuda_visible_devices
+        return env_vars
