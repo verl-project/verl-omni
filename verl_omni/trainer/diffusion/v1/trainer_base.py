@@ -1637,7 +1637,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         is_pad = data.non_tensor_batch.get("_balance_is_pad")
         advantage_data = data
         if is_pad is not None:
-            advantage_data = data.select(batch_keys=["sample_level_rewards"], non_tensor_batch_keys=["uid"])
+            batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in data.batch]
+            advantage_data = data.select(batch_keys=batch_keys, non_tensor_batch_keys=["uid"])
             advantage_data = advantage_data.select_idxs(~is_pad)
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
         advantage_data = compute_advantage(

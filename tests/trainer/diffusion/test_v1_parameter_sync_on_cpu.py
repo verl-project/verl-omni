@@ -25,6 +25,7 @@ from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
+from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -264,6 +265,36 @@ def test_sync_padded_single_score_has_zero_advantage(global_std):
     advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
 
     torch.testing.assert_close(advantages, torch.zeros(2, 1))
+
+
+def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
+    def baseline_shift(sample_level_rewards, index, reward_baselines, config=None):
+        advantages = sample_level_rewards - reward_baselines
+        return advantages, advantages
+
+    monkeypatch.setitem(DIFFUSION_ADV_ESTIMATOR_REGISTRY, "baseline_shift", baseline_shift)
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.trainer_mode = "sync"
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 2}},
+            "algorithm": {"adv_estimator": "baseline_shift", "global_std": True},
+        }
+    )
+    data = DataProto.from_dict(
+        tensors={
+            "rm_scores": torch.tensor([[1.0], [0.0]]),
+            "reward_baselines": torch.tensor([[0.5], [0.5]]),
+            "all_timesteps": torch.zeros(2, 1),
+        },
+        non_tensors={"uid": np.array(["p0", "p0"], dtype=object)},
+    )
+
+    padded = trainer._balance_batch(data, {})
+    advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
+
+    torch.testing.assert_close(advantages, torch.tensor([[0.5], [-0.5], [0.0], [0.0]]))
 
 
 def test_sync_balance_batch_queries_actor_dispatch_info_once():
