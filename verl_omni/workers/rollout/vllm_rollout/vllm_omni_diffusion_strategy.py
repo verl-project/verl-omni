@@ -449,6 +449,12 @@ class DiffusionStrategy(OmniStrategyBase):
                 sampling_kwargs[key] = value
             else:
                 extra_args[key] = value
+        if getattr(self.server.config, "full_determinism", False) and sampling_kwargs.get("seed") is None:
+            if extra_args.get("seed") is not None:
+                sampling_kwargs["seed"] = extra_args.pop("seed")
+            else:
+                extra_args.pop("seed", None)
+                sampling_kwargs["seed"] = getattr(self.server.config, "seed", 42)
         requested = requested_artifact_names(extra_args.get("requested_outputs"), context="diffusion request")
         if requested:
             io_spec = self._diffusion_io_spec()
