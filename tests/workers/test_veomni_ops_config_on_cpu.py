@@ -119,6 +119,7 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
         sys.modules,
         "veomni.distributed.offloading",
         SimpleNamespace(
+            build_activation_offloading_context=MagicMock(),
             load_model_to_gpu=MagicMock(),
             load_optimizer=MagicMock(),
             offload_model_to_cpu=MagicMock(),
@@ -128,7 +129,14 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
     monkeypatch.setitem(
         sys.modules,
         "veomni.distributed.parallel_state",
-        SimpleNamespace(get_parallel_state=MagicMock()),
+        SimpleNamespace(use_parallel_state=MagicMock()),
+    )
+    monkeypatch.setitem(
+        sys.modules, "veomni.distributed.torch_parallelize", SimpleNamespace(build_parallelize_model=MagicMock())
+    )
+    monkeypatch.setitem(sys.modules, "veomni.models", SimpleNamespace(build_foundation_model=MagicMock()))
+    monkeypatch.setitem(
+        sys.modules, "veomni.optim", SimpleNamespace(build_lr_scheduler=MagicMock(), build_optimizer=MagicMock())
     )
     registry = MagicMock()
     registry.register.return_value = lambda cls: cls

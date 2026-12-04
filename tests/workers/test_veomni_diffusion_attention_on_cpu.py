@@ -30,6 +30,7 @@ qwen_image = pytest.importorskip(
 
 def _tiny_qwen_image():
     config = qwen_image.QwenImageTransformer2DModelConfig(
+        attn_implementation="sdpa",
         num_layers=1,
         attention_head_dim=8,
         num_attention_heads=2,
@@ -39,10 +40,6 @@ def _tiny_qwen_image():
         axes_dims_rope=(2, 2, 4),
     )
     return qwen_image.QwenImageTransformer2DModel(config)
-
-
-def _backend(model):
-    return model.transformer_blocks[0].attn.processor._attention_backend.value
 
 
 @pytest.fixture
@@ -61,13 +58,20 @@ def no_kernel_download(monkeypatch):
         ("flash_attention_3_hub", "_flash_3_varlen_hub"),
     ],
 )
-def test_qwen_image_uses_the_requested_backend(no_kernel_download, monkeypatch, attn_implementation, backend):
+def test_qwen_image_forwards_the_legacy_diffusers_selector(
+    no_kernel_download, monkeypatch, attn_implementation, backend
+):
     from diffusers.models.attention_dispatch import AttentionBackendName, _AttentionBackendRegistry
 
     monkeypatch.setattr(_AttentionBackendRegistry, "_active_backend", AttentionBackendName.NATIVE)
     model = _tiny_qwen_image()
-    veomni_patch._apply_attention_backend(model, attn_implementation)
-    assert _backend(model) == backend
+    from unittest.mock import patch
+
+    with patch.object(model, "set_attention_backend", wraps=model.set_attention_backend) as set_backend:
+        veomni_patch._apply_attention_backend(model, attn_implementation)
+    set_backend.assert_called_once_with(backend)
+    processor = model.transformer_blocks[0].attn.processor
+    assert processor.veomni_attn.impl == processor.veomni_attn_masked.impl == "veomni_sdpa"
     # Only this model switches: diffusers' process-wide default stays as it was.
     assert _AttentionBackendRegistry._active_backend == AttentionBackendName.NATIVE
 
@@ -125,3 +129,41 @@ def test_other_dits_reject_hub_names_the_installed_veomni_cannot_parse(monkeypat
     _set_veomni_hub_support(monkeypatch, False)
     with pytest.raises(ValueError, match="requires a VeOmni release with Hub attention support"):
         veomni_patch._apply_attention_backend(torch.nn.Linear(4, 4), "flash_attention_3_hub")
+
+
+@pytest.mark.parametrize("target_query", [False, True])
+def test_qwen_lora_only_exposes_weight_on_the_attention_query(target_query):
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+    from veomni.lora.layers import LoraLinear
+
+    from verl_omni.pipelines.qwen_image_flow_grpo.diffusers_training_adapter import QwenImage
+
+    transformer = _tiny_qwen_image()
+    # A same-named projection outside attention must keep its native LoRA type.
+    transformer.to_q = torch.nn.Linear(8, 8)
+    targets = ["to_k", "to_v", "to_out.0"]
+    if target_query:
+        targets.append("to_q")
+    wrapped = VeOmniLoraModel(transformer, VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=targets))
+    attn = transformer.transformer_blocks[0].attn
+    query = attn.to_q
+    params = {key: id(value) for key, value in wrapped.named_parameters()}
+    state_keys = set(wrapped.state_dict())
+
+    QwenImage.configure_veomni_lora(transformer)
+    QwenImage.configure_veomni_lora(transformer)
+
+    assert attn.to_q is query
+    assert {key: id(value) for key, value in wrapped.named_parameters()} == params
+    assert set(wrapped.state_dict()) == state_keys
+    for projection in (attn.to_k, attn.to_v, attn.to_out[0]):
+        assert type(projection) is LoraLinear
+    if target_query:
+        assert type(transformer.to_q) is LoraLinear
+        assert query.weight is query.base_layer.weight
+    else:
+        assert type(query) is torch.nn.Linear
+    for dtype, expected in [(torch.float32, torch.bfloat16), (torch.float16, torch.float16)]:
+        query.to(dtype=dtype)
+        kernel = qwen_image.QwenImageAttentionKernelModule("eager", attn)
+        assert kernel.config._pre_quantization_dtype == expected

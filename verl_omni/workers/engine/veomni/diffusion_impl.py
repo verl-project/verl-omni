@@ -46,6 +46,7 @@ from verl.utils.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 from verl_omni.workers.config import (
     DiffusionModelConfig,
@@ -212,7 +213,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires veomni>=0.1.12.") from e
+            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
 
         target_modules = self.model_config.target_modules
         # VeOmni has no "all-linear" shorthand and otherwise injects zero adapters.
@@ -286,6 +287,9 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
+            configure_lora = getattr(DiffusionModelBase.get_class(self.model_config), "configure_veomni_lora", None)
+            if configure_lora is not None:
+                configure_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)

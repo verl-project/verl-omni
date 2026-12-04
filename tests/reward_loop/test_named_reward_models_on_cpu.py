@@ -27,7 +27,6 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl.protocol import DataProto
 from verl.trainer.ppo.metric_utils import process_validation_metrics
-from verl.trainer.ppo.reward import extract_reward
 
 from verl_omni.reward_loop import reward_model as reward_model_module
 from verl_omni.reward_loop import reward_model_executor as executor_module
@@ -47,6 +46,7 @@ from verl_omni.reward_loop.reward_model_executor import (
     NativeRewardExecutor,
     build_engine_reward_executors,
 )
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import extract_reward
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
     NativeRewardModelConfig,

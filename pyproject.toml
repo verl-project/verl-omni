@@ -36,8 +36,8 @@ dependencies = [
     "safetensors>=0.4.5",
     "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
     "torchdata",
-    # Mirrors vllm-omni's requirements/common.txt bound at the pinned commit.
-    "transformers>=5.16.1,<5.20.0",
+    # Intersection of the pinned vllm-omni and verl requirements.
+    "transformers>=5.16.1,<5.19.0",
     "wandb",
     "swanlab>=0.10.3",
     "soundfile>=0.12.1",
@@ -48,10 +48,10 @@ dependencies = [
     "math_verify",
     "mathruler",
     "tensorboard",
-    "TransferQueue==0.1.11",
+    "TransferQueue==0.1.12",
     "vllm==0.33.0",
     "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@6039984e397d3b4b28afd4538fa0207594e3ecba",
-    "verl @ git+https://github.com/verl-project/verl.git@2b4ed6826a39205838d0ca004bdd942334dbe4b6",
+    "verl @ git+https://github.com/verl-project/verl.git@f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c",
 ]
 
 [project.optional-dependencies]
@@ -95,7 +95,7 @@ dev = [
 ocr = [
     "Levenshtein",
 ]
-veomni = ["veomni==0.1.12"]
+veomni = ["veomni==0.1.14"]
 
 # -------------------------------
 # tool.ruff - Linting configuration
@@ -209,5 +209,5 @@ override-dependencies = [
     "accelerate>=1.14.0",
     "diffusers>=0.43.0",
     "kernels==0.16.1",
-    "transformers>=5.16.1,<5.20.0",
+    "transformers>=5.16.1,<5.19.0",
 ]
