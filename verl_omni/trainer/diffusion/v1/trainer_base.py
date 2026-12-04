@@ -57,6 +57,7 @@ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
+from verl.utils.profiler.nvtx_profile import RAY_NSIGHT_LOG_DIR
 from verl.utils.py_functional import rename_dict
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
@@ -82,6 +83,11 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     skip_old_log_prob,
     track_nonfinite_grad_streak,
     validate_distillation_config,
+)
+from verl_omni.trainer.diffusion.perf_profiler_trigger import (
+    PerfProfilerTrigger,
+    PerfTriggerDecision,
+    PerfTriggerReport,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
@@ -190,6 +196,25 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     def __init__(self, config):
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
+        trigger_config = config.trainer.v1.get("perf_profiler_trigger", {})
+        trigger_enabled = trigger_config.get("enabled", False)
+        if not isinstance(trigger_enabled, bool):
+            raise ValueError("trainer.v1.perf_profiler_trigger.enabled must be a boolean")
+        self._perf_profiler_trigger = None
+        if trigger_enabled:
+            if self.trainer_mode != "sync":
+                raise ValueError("trainer.v1.perf_profiler_trigger requires trainer.v1.trainer_mode=sync")
+            profiler = config.global_profiler
+            if profiler.tool not in ("torch", "torch_memory", "npu", "nsys") or (
+                profiler.tool == "nsys" and not profiler.steps
+            ):
+                raise ValueError(
+                    "perf_profiler_trigger supports global_profiler.tool=torch, torch_memory, npu, or nsys "
+                    "with nonempty global_profiler.steps to launch workers under Nsight"
+                )
+            options = OmegaConf.to_container(trigger_config, resolve=True)
+            options.pop("enabled")
+            self._perf_profiler_trigger = PerfProfilerTrigger(**options)
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
         self._is_direct_preference = config.algorithm.get("trainer_type", "policy_gradient") == "direct_preference"
@@ -317,6 +342,12 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self._profile_window_active = False
         self._active_profile_targets: list[object] = []
         self._active_rollout_profile_targets: list[object] = []
+        self._profile_finish_command_ran = False
+        self._nsys_capture_ranges_used = 0
+        self._triggered_profile_step: int | None = None
+        self._active_triggered_profile_step: int | None = None
+        self._pending_perf_trigger_report: PerfTriggerDecision | None = None
+        self._last_perf_trigger_report: PerfTriggerReport | None = None
 
     def _start_profile_target(self, target, **kwargs) -> None:
         """Track a target before starting so a partial start can be cleaned up."""
@@ -347,7 +378,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if not self.config.global_profiler.profile_continuous_steps:
             self._stop_profile_targets(self._active_rollout_profile_targets)
 
-    def _profile_worker_groups(self) -> list[tuple[object, dict]]:
+    def _profile_worker_groups(self, roles: set[str] | None = None) -> list[tuple[object, dict]]:
         """Return distinct training worker groups and their profiler start arguments."""
         groups = [(self.actor_rollout_wg, {"role": "train", "profile_step": self.global_steps})]
 
@@ -363,24 +394,92 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         distinct_groups = []
         seen = set()
         for worker_group, kwargs in groups:
-            if id(worker_group) in seen:
+            if id(worker_group) in seen or (roles is not None and kwargs["role"] not in roles):
                 continue
             seen.add(id(worker_group))
             distinct_groups.append((worker_group, kwargs))
         return distinct_groups
 
-    def _open_profile_window(self) -> None:
+    def _trigger_profiler_configs(self) -> dict:
+        trigger = self._perf_profiler_trigger
+        config = self.config.actor_rollout_ref
+        # Ref shares the actor group in V1 sync. Dedicated teacher groups use the ref profiler.
+        candidates = {"train": config.actor.profiler}
+        if self.use_reference_policy:
+            candidates["ref"] = config.actor.profiler
+        if self.use_teacher_policy:
+            candidates["teacher"] = (
+                config.ref.profiler if self.distillation_config.nnodes > 0 else config.actor.profiler
+            )
+        candidates["rollout"] = config.rollout.profiler
+        return {
+            role: profiler
+            for role, profiler in candidates.items()
+            if (trigger.roles is None or role in trigger.roles)
+            and profiler.enable
+            and profiler.tool == self.config.global_profiler.tool
+            and (
+                role != "rollout"
+                or (
+                    profiler.tool in ("torch", "npu")
+                    and bool(OmegaConf.select(profiler, f"tool_config.{profiler.tool}.discrete", default=False))
+                )
+            )
+        }
+
+    def _effective_trigger_profiler_configs(self) -> dict:
+        configs = self._trigger_profiler_configs()
+        roles = {
+            kwargs["role"]
+            for worker_group, kwargs in self._profile_worker_groups(set(configs))
+            if worker_group is not None
+        }
+        if "rollout" in configs and self._rollout_server_managers():
+            roles.add("rollout")
+        return {role: profiler for role, profiler in configs.items() if role in roles}
+
+    def _nsys_ranges_per_window(self) -> int:
+        discrete = OmegaConf.select(self.config.global_profiler, "global_tool_config.nsys.discrete", default=False)
+        return 6 if bool(discrete) else 1
+
+    def _has_nsys_capture_capacity(self) -> bool:
+        profiler = self.config.global_profiler
+        if profiler.tool != "nsys":
+            return True
+        range_end = OmegaConf.select(profiler, "global_tool_config.nsys.worker_nsight_options.capture-range-end")
+        if range_end is None:
+            return True
+        if range_end in ("stop", "stop-shutdown"):
+            limit = 1
+        else:
+            mode, _, options = range_end.partition(":")
+            count, _, _ = options.partition(":")
+            if mode not in ("repeat", "repeat-shutdown") or not count.isdecimal():
+                return True
+            limit = int(count)
+        return self._nsys_capture_ranges_used + self._nsys_ranges_per_window() <= limit
+
+    def _open_profile_window(self, roles: set[str] | None = None) -> None:
         """Open one worker profiling window."""
         if self._profile_window_active:
             raise RuntimeError("Profiling window is already active")
 
         try:
-            for worker_group, kwargs in self._profile_worker_groups():
+            for worker_group, kwargs in self._profile_worker_groups(roles):
                 self._start_profile_target(worker_group, **kwargs)
 
-            self._start_rollout_profiling()
+            if roles is None or "rollout" in roles:
+                self._start_rollout_profiling()
 
-            self._profile_window_active = True
+            self._profile_window_active = roles is None or bool(
+                self._active_profile_targets or self._active_rollout_profile_targets
+            )
+            if (
+                self._active_profile_targets
+                and getattr(self, "_perf_profiler_trigger", None) is not None
+                and self.config.global_profiler.tool == "nsys"
+            ):
+                self._nsys_capture_ranges_used += self._nsys_ranges_per_window()
         except BaseException:
             self._cleanup_active_profiling()
             raise
@@ -415,15 +514,25 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         except BaseException:
             # Cleanup must not replace the training or profiler-start exception.
             pass
+        finally:
+            self._triggered_profile_step = None
+            self._active_triggered_profile_step = None
+            self._pending_perf_trigger_report = None
 
     def _on_profiling_step_start(self) -> None:
         """Open a profiling window if this step starts a configured range."""
-        do_profile = (
-            not self.prev_step_profile and self.curr_step_profile
-            if self.config.global_profiler.profile_continuous_steps
-            else self.curr_step_profile
-        )
-        if do_profile:
+        if not self.curr_step_profile:
+            return
+        if self.global_steps == self._triggered_profile_step:
+            self._open_profile_window(set(self._effective_trigger_profiler_configs()))
+            if self._active_profile_targets or self._active_rollout_profile_targets:
+                self._active_triggered_profile_step = self.global_steps
+            else:
+                self._triggered_profile_step = None
+                self._pending_perf_trigger_report = None
+                self.curr_step_profile = False
+            return
+        if not self.config.global_profiler.profile_continuous_steps or not self.prev_step_profile:
             self._open_profile_window()
 
     def _on_profiling_step_end(self) -> None:
@@ -435,26 +544,53 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             else False
         )
         is_last_step = self.global_steps >= self._training_step_limit
+        triggered = this_step_profile and self._active_triggered_profile_step == self.global_steps
+        self.prev_step_profile = this_step_profile and not triggered
+        self.curr_step_profile = self.next_step_profile
+
+        if triggered:
+            self._triggered_profile_step = None
+
         do_profile = (
             this_step_profile and (not self.next_step_profile or is_last_step)
             if self.config.global_profiler.profile_continuous_steps
             else this_step_profile
         )
-        self.prev_step_profile = this_step_profile
-        self.curr_step_profile = self.next_step_profile
+        if triggered or do_profile:
+            run_command = self._should_run_profile_finish_command(is_last_step)
+            self._close_profile_window(run_command=run_command, close_rollout=triggered)
 
-        if do_profile:
-            profiled_steps = [
-                step for step in (self.config.global_profiler.steps or []) if step <= self._training_step_limit
-            ]
-            run_command = bool(
-                this_step_profile and profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step)
-            )
-            self._close_profile_window(run_command=run_command)
+    def _should_run_profile_finish_command(self, is_last_step: bool) -> bool:
+        trigger = getattr(self, "_perf_profiler_trigger", None)
+        if trigger is not None and not self._active_profile_targets:
+            return False
+        static_steps = self.config.global_profiler.steps or []
+        step_limit = self._training_step_limit
+        if trigger is None:
+            profiled_steps = [step for step in static_steps if step <= step_limit]
+            return bool(profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step))
+        if self._profile_finish_command_ran or any(self.global_steps < step <= step_limit for step in static_steps):
+            return False
+        next_trigger_step = trigger.earliest_next_capture_step(self.global_steps)
+        can_trigger_later = (
+            not is_last_step
+            and next_trigger_step is not None
+            and next_trigger_step <= step_limit
+            and self._has_nsys_capture_capacity()
+            and bool(self._effective_trigger_profiler_configs())
+        )
+        self._profile_finish_command_ran = not can_trigger_later
+        return self._profile_finish_command_ran
 
     def fit(self, agent_loop_manager: AgentLoopManager):
         """Run the v1 training loop, mirroring upstream ``PPOTrainer.fit``."""
         self.agent_loop_manager = agent_loop_manager
+        self._profile_finish_command_ran = False
+        self._nsys_capture_ranges_used = 0
+        perf_trigger = getattr(self, "_perf_profiler_trigger", None)
+        if perf_trigger is not None:
+            perf_trigger.reset()
+            self._last_perf_trigger_report = None
 
         # initialize SkipManager (verl rollout skip + verl-omni stage skip; no-op until configured).
         init_skip_manager(self.config)
@@ -511,17 +647,19 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     self._on_profiling_step_start()
                     batch = self.step(metrics, self.timing_raw)
                     self._on_profiling_step_end()
-                    if self.config.trainer.save_freq > 0 and (
+                    did_save_checkpoint = self.config.trainer.save_freq > 0 and (
                         is_step_limit_reached or self.global_steps % self.config.trainer.save_freq == 0
-                    ):
+                    )
+                    if did_save_checkpoint:
                         with marked_timer("save_checkpoint", self.timing_raw, color="green"):
                             self._save_checkpoint()
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
 
-                if self.config.trainer.test_freq > 0 and (
+                did_validate = self.config.trainer.test_freq > 0 and (
                     is_step_limit_reached or self.global_steps % self.config.trainer.test_freq == 0
-                ):
+                )
+                if did_validate:
                     with marked_timer("testing", self.timing_raw, color="green"):
                         self.on_validate_begin()
                         val_metrics = self._validate()
@@ -533,6 +671,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 self._compute_metrics(batch, metrics, self.timing_raw, self.global_steps, current_epoch)
 
                 self._report_training_watchdog(metrics)
+                if perf_trigger is not None:
+                    self._evaluate_perf_profiler_trigger(metrics, maintenance=did_save_checkpoint or did_validate)
 
                 rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                 rollout_data_save_freq = self.config.trainer.get("rollout_data_save_freq", 1)
@@ -581,6 +721,84 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             )
         metrics.update(diagnostics)
         metrics["watchdog/processing_time_s"] = time.perf_counter() - started
+
+    def _evaluate_perf_profiler_trigger(self, metrics: dict, *, maintenance: bool) -> None:
+        trigger = self._perf_profiler_trigger
+        step = self.global_steps
+        profiler = self.config.global_profiler
+        capture_completed = self._active_triggered_profile_step == step
+        configs = self._effective_trigger_profiler_configs()
+        blocked_reason = None
+        if step >= self._training_step_limit:
+            blocked_reason = "no_remaining_training_step"
+        elif self.next_step_profile:
+            blocked_reason = "next_step_statically_profiled"
+        elif not configs:
+            blocked_reason = "no_enabled_profiler_targets"
+        elif not self._has_nsys_capture_capacity():
+            blocked_reason = "nsys_capture_range_exhausted"
+        rollout = self.config.actor_rollout_ref.rollout
+        pipeline = rollout.pipeline
+        decision = trigger.observe(
+            step,
+            metrics,
+            {
+                "trainer_type": self.config.algorithm.get("trainer_type", "policy_gradient"),
+                "train_batch_size": self.config.data.train_batch_size,
+                "num_images": metrics.get("perf/total_num_images"),
+                "rollout_n": rollout.n,
+                "height": pipeline.height,
+                "width": pipeline.width,
+                "num_frames": pipeline.num_frames,
+                "num_inference_steps": pipeline.num_inference_steps,
+            },
+            profiled=self.prev_step_profile or capture_completed,
+            maintenance=maintenance,
+            capture_blocked_reason=blocked_reason,
+        )
+        metrics["perf_trigger/triggered"] = float(decision.should_profile)
+        metrics["perf_trigger/captured"] = float(capture_completed)
+        metrics["perf_trigger/insufficient_evidence"] = float(decision.status == "insufficient_evidence")
+        metrics["perf_trigger/triggers_emitted"] = float(trigger.triggers_emitted)
+        logger.debug("Step-time profiler step=%d status=%s reason=%s", step, decision.status, decision.reason)
+        if capture_completed:
+            pending = self._pending_perf_trigger_report
+            artifact_paths = pending.trace_scope["artifact_paths"]
+            artifact_path = next((path for path in artifact_paths.values() if path), None)
+            report = trigger.build_report(pending, metrics, artifact_path)
+            self._last_perf_trigger_report = report
+            self._active_triggered_profile_step = None
+            self._pending_perf_trigger_report = None
+            if report.capture_step_time_s is not None:
+                metrics["perf_trigger/capture_step_time_s"] = report.capture_step_time_s
+            metrics["perf_trigger/baseline_median_s"] = pending.baseline_median_s
+            metrics["perf_trigger/current_median_s"] = pending.current_median_s
+            metrics["perf_trigger/slowdown_ratio"] = pending.slowdown_ratio
+            metrics["perf_trigger/slowdown_s"] = pending.slowdown_s
+            try:
+                path = trigger.write_report(report, profiler.save_path)
+            except OSError as exc:
+                logger.warning("Failed to write step-time profiler report: %s", exc)
+                path = None
+            logger.info("Step-time profiler capture report_path=%s report=%s", path, report.to_dict())
+        elif decision.should_profile:
+            scope = {
+                **decision.trace_scope,
+                "tool": profiler.tool,
+                "roles": list(configs),
+                "ranks_by_role": {
+                    role: "all" if config.all_ranks else list(config.ranks or [0]) for role, config in configs.items()
+                },
+                "artifact_paths": {
+                    role: RAY_NSIGHT_LOG_DIR
+                    if profiler.tool == "nsys" and not (config.relocate_results and config.save_path)
+                    else config.save_path
+                    for role, config in configs.items()
+                },
+            }
+            self._pending_perf_trigger_report = replace(decision, trace_scope=scope)
+            self._triggered_profile_step = decision.target_step
+            self.curr_step_profile = True
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         """Feed one train batch and run ``parameter_sync_step`` local updates."""
@@ -971,6 +1189,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
         self._normalize_dynamic_bsz_config()
 
+        trigger = getattr(self, "_perf_profiler_trigger", None)
+        if trigger is not None and trigger.ranks is not None:
+            for profiler in self._trigger_profiler_configs().values():
+                profiler.all_ranks = False
+                profiler.ranks = list(trigger.ranks)
         actor_rollout_resource_pool = self._init_colocated_workers()
         self._init_online_rollout_stack(actor_rollout_resource_pool)
         self.checkpoint_manager.sleep_replicas()
@@ -1239,6 +1462,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
                     OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
                 )
+                trigger = getattr(self, "_perf_profiler_trigger", None)
+                if trigger is not None and wg_kwargs["worker_nsight_options"]["capture-range-end"] is None:
+                    # Match RayWorkerGroup's range budget, with room for triggered captures.
+                    windows = len(wg_kwargs["profile_steps"]) + trigger.max_triggers_per_run
+                    wg_kwargs["worker_nsight_options"]["capture-range-end"] = f"repeat-shutdown:{6 * windows}"
         wg_kwargs["device_name"] = self.config.trainer.device
         pools = [(pool, class_dict) for pool, class_dict in self.resource_pool_to_cls.items() if class_dict]
         master_port_range = OmegaConf.select(self.config.trainer, "ray_master_port_range")
