@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 11/12/2026
+Last updated: 12/01/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -780,10 +780,12 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh
 ```
 
 The full text backbone is trainable; vision/audio encoders remain frozen.
-Supported inputs are **text and images**, with packed inputs and Ulysses size 1.
-Audio/video inputs, Talker training, LoRA and direct-preference training are
-not supported. Defaults use rollout TP=2 and actor EP=8; EP must divide the
-GPU world size and expert count.
+This GPU recipe uses **text and images**, with packed inputs and Ulysses size 1.
+The adapter also supports audio packing, video features, and Ascend NPU training
+for the [NExT-QA VeOmni NPU recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#next-qa-with-veomni-on-ascend-npu),
+where NPU setup, results, and validation limits are documented. Talker training,
+LoRA and direct-preference training are not supported. Defaults use rollout TP=2
+and actor EP=8; EP must divide the GPU world size and expert count.
 
 The recipe uses LR `2e-6` with cosine decay to zero and no warmup. Validation
 explicitly sets `temperature=0.0`. Hydra overrides go last, for example
@@ -817,6 +819,8 @@ examples/gspo_trainer/
 │   ├── run_qwen3_omni_thinker_gspo_lora_mmk12_v1_nitrobrew_opd_npu.sh  ← V1 OPD script (NPU, MMK12, full-vocabulary)
 │   ├── run_qwen3_omni_thinker_gspo_avqa_v1.sh    ← V1 launch script (NPU, AVQA)
 │   ├── run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh  ← V1 launch script (NPU, NExT-QA)
+│   ├── run_qwen3_omni_thinker_gspo_veomni.sh         ← V1 launch script (GPU, VeOmni, MMK12)
+│   ├── run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh  ← V1 launch script (NPU, VeOmni, NExT-QA)
 │   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_separate_async_npu_v1.sh  ← V1 launch script (NPU, separate-async, math_dapo)
 ├── data_process/
 │   ├── mmk12.py                                      ← MMK12 → verl RL parquet converter

@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 11/25/2026.
+Last updated: 12/01/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -370,21 +370,28 @@ as a model-specific reference:
   tokens sampled into a response cannot consume prompt image features.
 - Weight export expands fused gate/up and down tensors to Hugging Face
   per-expert weights, including EP rank offsets, for vLLM-Omni updates.
-- Setup accepts policy-gradient Thinker training with packed text/image
+- Setup accepts policy-gradient Thinker training with packed multimodal
   inputs and Ulysses size 1. It rejects direct-preference batches, unsupported
   stages and LoRA, including a nonempty `lora_adapter_path` with rank zero.
-  Input preparation rejects audio/video features.
-- Before creating the optimizer, the adapter freezes vision/audio encoders
-  and rejects a loaded graph containing `talker`, `code2wav`, `code_predictor`
-  or `has_talker=True`. VeOmni 0.1.12 constructs only the Thinker even when
-  the checkpoint config enables speech; the guard detects changes to that
-  behavior. These are the same excluded-module names used by the FSDP adapter.
+  Input preparation packs HF padded audio features into VeOmni's frame-major
+  layout with `audio_feature_lengths`, and retains video features/grids and
+  prompt-only masks.
+- Before creating the optimizer, the adapter freezes vision/audio encoders by
+  default; `model.override_config.freeze_vision_tower` and `freeze_audio_tower`
+  select the towers explicitly (also honored by the native FSDP adapter, which
+  leaves towers trainable by default when omitted). It rejects a loaded graph
+  containing `talker`, `code2wav`, `code_predictor` or `has_talker=True`.
+  VeOmni 0.1.12 constructs only the Thinker even when the checkpoint config
+  enables speech; the guard detects changes to that behavior. These are the
+  same excluded-module names used by the FSDP adapter.
 - The version-sensitive `create_causal_mask` shim drops the obsolete
   `cache_position` keyword from VeOmni 0.1.12's generated GPU model when the
-  Transformers signature no longer accepts it. The masked signature was
-  re-verified at Transformers 5.19.0; end-to-end behavior was last validated
-  at Transformers 5.14.1. Compatible signatures are unchanged and other
-  unknown arguments still raise.
+  Transformers signature no longer accepts it. On Ascend NPU
+  (`veomni.utils.device.IS_NPU_AVAILABLE`), the shim returns early because
+  VeOmni 0.1.12's NPU modeling already omits `cache_position`. The masked
+  signature was re-verified at Transformers 5.19.0; end-to-end behavior was
+  last validated at Transformers 5.14.1. Compatible signatures are unchanged and
+  other unknown arguments still raise.
 
 #### Select native operators
 
