@@ -70,7 +70,10 @@ def _check_skip_conflicts(config: DictConfig) -> None:
             raise ValueError("omni_skip.ref_log_prob is inert: this configuration runs no reference policy.")
 
     trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
-    if trainer_type != "policy_gradient" and enabled & {"old_log_prob", "advantage"}:
+    if trainer_type not in {"policy_gradient", "composite_policy_gradient"} and enabled & {
+        "old_log_prob",
+        "advantage",
+    }:
         raise ValueError(
             f"omni_skip.old_log_prob / omni_skip.advantage are inert with algorithm.trainer_type={trainer_type}: "
             "direct-preference trainers never recompute old log probs or advantages."

@@ -83,7 +83,10 @@ def skip_old_log_prob(config) -> bool:
     from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
     from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
 
-    if config.algorithm.get("trainer_type", "policy_gradient") != "policy_gradient":
+    if config.algorithm.get("trainer_type", "policy_gradient") not in {
+        "policy_gradient",
+        "composite_policy_gradient",
+    }:
         return False
     loss_fn = get_diffusion_loss_fn(config.actor_rollout_ref.actor.diffusion_loss.get("loss_mode", "flow_grpo"))
     reads_log_probs = "log_probs" in loss_fn.required_model_output_keys or bool(
