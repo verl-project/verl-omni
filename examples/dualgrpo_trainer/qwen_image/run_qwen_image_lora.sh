@@ -9,7 +9,7 @@ export FLASHINFER_DISABLE_VERSION_CHECK=1
 WORKSPACE=${WORKSPACE:-$HOME}
 
 # Data preparation
-# Data source: https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts
+# Data source: https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts
 # Pre-processing:
 # python examples/dualgrpo_trainer/data_process/r2i_bench.py \
 #     --input_dir $WORKSPACE/data/r2i_bench/prompts/ \

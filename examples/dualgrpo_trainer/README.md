@@ -1,8 +1,8 @@
 # DualGRPO Trainer
 
-Last updated: 11/26/2026
+Last updated: 12/04/2026
 
-This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
+This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
 
 DualGRPO is the reinforcement-learning stage of [Think-Then-Generate: Reasoning-Aware Text-to-Image Diffusion with LLM Encoders](https://openreview.net/forum?id=RAULvuDNNP) ([arXiv:2601.10332](https://arxiv.org/abs/2601.10332)). In that paradigm, the LLM encoder reasons about a raw user prompt and rewrites it; embeddings of the rewritten prompt condition the DiT. The paper first activates this think-then-rewrite pattern with supervised fine-tuning. This directory runs the DualGRPO stage that follows. The data preprocessor inserts the think-then-rewrite system prompt used at rollout; it does not run that SFT stage.
 
@@ -31,7 +31,7 @@ The DiT loss follows FlowGRPO. The encoder update is a GRPO-style token update o
 
 Download the R2I-Bench prompt CSVs from:
 
-- https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts
+- [https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts](https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts)
 
 Place them so each file lives at:
 
@@ -225,9 +225,24 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 
 ## Variants
 
+### Qwen-Image
+
 | Variant | Script | Default GPUs | Notes |
 | --- | --- | --- | --- |
 | Full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh` | `NUM_GPUS=4`, shared | SP across all GPUs, rollout TP=2, reward TP across those GPUs, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0`, AR lr `5e-6`. |
 | LoRA | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh` | `NUM_GPUS=4`, shared | SP across all GPUs, rollout TP=2, reward TP across those GPUs, Rank 8 / alpha 16, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0`, AR lr `2e-6`. |
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
 | LoRA + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh` | 4 actor/rollout + 2 reward | Same LoRA config as the colocated LoRA script. Reward TP=1, so two reward workers. UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `2e-6`. |
+| AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
+| AR-only LoRA | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_lora_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen. Rank 8 / alpha 16, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
+
+### LTX-2.3
+
+| Variant | Script | Default GPUs | Notes |
+| --- | --- | --- | --- |
+| T2AV LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | `NUM_GPUS=4` | Gemma and the LTX transformer both train. CLAP + ImageBind as one combined score. `rollout.m=4`, `rollout.n=4`, LoRA rank 64 / alpha 128. |
+| T2AV AR-only LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo.sh` | `NUM_GPUS=4` | DiT frozen; only Gemma is updated. Same CLAP + ImageBind score. `rollout.m=8`, `rollout.n=1`. |
+| T2AV AR-only full weight | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_grpo.sh` | `NUM_GPUS=8` | Full-weight Gemma, DiT frozen. |
+| TI2VA AR-only LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_ti2va_ar_lora_grpo.sh` | `NUM_GPUS=4` | First-frame-conditioned joint audio-video. Same AR-only LoRA recipe as T2AV (`LTX_TASK=ti2va`). |
+
+Data prep and the CLAP + ImageBind reward setup are in [LTX-2.3 DualGRPO](../../docs/examples/ltx2/dualgrpo_trainer_ltx2.md).
