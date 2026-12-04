@@ -98,18 +98,25 @@ CUSTOM_REWARD_MODEL_PATH=/path/to/HPSv3.safetensors \
 bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh
 ```
 
-The V1 launcher configures HPSv3 reward micro-batching through
-`reward.custom_reward_function.reward_kwargs.max_batch_size` and defaults to `4` flattened frames per
-forward. To override it through Hydra configuration:
+The V1 launcher uses one named HPSv3 deployment on bundle `0` of the shared actor/rollout pool
+and parks its weights on CPU between scoring phases. Set `HPSV3_DEVICE_INDEX` to select another
+bundle and `HPSV3_BASE_MODEL_PATH` to use a local Qwen2-VL-7B-Instruct processor instead of the Hub ID.
+
+The executor groups up to 64 requests by default (`HPSV3_REQUEST_BATCH_SIZE`). Each model forward
+still uses at most four sampled frames (`HPSV3_FRAME_BATCH_SIZE`). To change the frame limit:
 
 ```bash
 bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh \
   reward.custom_reward_function.reward_kwargs.max_batch_size=8
 ```
 
-This value limits flattened frames rather than top-level reward requests. For example, frames sampled from
-several videos may share one HPSv3 forward until this limit is reached. Larger values use more GPU memory and
-are not guaranteed to be faster, so benchmark with a representative workload before changing the default.
+The legacy `reward.custom_reward_function.reward_kwargs.max_batch_size` override still controls the
+frame limit. The launcher also preserves the `num_frames`, `top_fraction`, `score_cap`, and
+`reward_scale` overrides. Other explicit legacy custom-function options, such as `device=cpu`,
+select the original scorer. The launcher also keeps the original path for worker-side trajectories
+and explicit legacy manager, worker count, or accelerator-worker settings. The `HPSV3_*` settings
+apply to the named path. The named scorer reports its raw score as
+`reward/hpsv3/hpsv3_raw`.
 
 The V1 script runs `python3 -m verl_omni.trainer.main_diffusion_v1` with:
 
@@ -120,7 +127,7 @@ The V1 script runs `python3 -m verl_omni.trainer.main_diffusion_v1` with:
 - `actor_rollout_ref.rollout.algo.sde_type=dance_sde`
 - `actor_rollout_ref.rollout.algo.noise_level=1.2`
 - `actor_rollout_ref.rollout.algo.sde_window_size=2`
-- `reward.custom_reward_function.name=compute_score_hpsv3`
+- `reward.reward_functions.hpsv3.name=compute_score_hpsv3_batched` (named path)
 - `trainer.use_v1=true`
 - `trainer.v1.trainer_mode=sync`
 - `trainer.n_gpus_per_node=8`
