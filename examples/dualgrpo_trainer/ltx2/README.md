@@ -10,7 +10,7 @@ vLLM-Omni. The v0 trainer (`trainer.use_v1=false`) runs the composite path
 through `ltx2_composite_single_turn_agent`.
 
 For the Qwen-Image DualGRPO overview, see
-[DualGRPO Trainer](../README.md). For the shared FlowGRPO denoising loss used
+[DualGRPO Trainer](../../../docs/examples/dualgrpo_trainer.md). For the shared FlowGRPO denoising loss used
 by the DiT update, see [Algorithms - Flow-GRPO](../../../docs/algo/flowgrpo.md).
 
 ## What the recipes train
@@ -37,7 +37,7 @@ DiT LoRA targets match the LTX FlowGRPO list. Gemma LoRA uses
 
 Use the same VidProM prompt split and parquet conversion as the LTX FlowGRPO
 recipe. Follow
-[Prepare data](../../flowgrpo_trainer/ltx2/README.md#prepare-data)
+[Prepare data](../../../docs/examples/ltx2/flowgrpo_trainer_ltx2.md#prepare-data)
 in FlowGRPO recipe, then point `DATA_DIR` at
 `$WORKSPACE/data/vid_prompt/verl_omni` for T2AV task,
 or `$WORKSPACE/data/ltx2_ti2va/verl_omni` for TI2VA task.
@@ -46,7 +46,7 @@ or `$WORKSPACE/data/ltx2_ti2va/verl_omni` for TI2VA task.
 
 Reward wiring matches LTX FlowGRPO: CLAP on `cuda:0` in the shared reward
 worker, plus a native ImageBind worker on bundle 1. Follow
-[Install reward dependencies](../../flowgrpo_trainer/ltx2/README.md#install-reward-dependencies)
+[Install reward dependencies](../../../docs/examples/ltx2/flowgrpo_trainer_ltx2.md#install-reward-dependencies)
 before launching.
 
 ## Launch
