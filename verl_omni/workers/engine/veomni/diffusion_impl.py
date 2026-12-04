@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import gc
 import logging
 import os
@@ -24,11 +25,16 @@ import torch.distributed
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from veomni.distributed.offloading import (
+    build_activation_offloading_context,
     load_model_to_gpu,
     load_optimizer,
     offload_model_to_cpu,
     offload_optimizer,
 )
+from veomni.distributed.parallel_state import use_parallel_state
+from veomni.distributed.torch_parallelize import build_parallelize_model
+from veomni.models import build_foundation_model
+from veomni.optim import build_lr_scheduler, build_optimizer
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
@@ -40,6 +46,7 @@ from verl.utils.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 from verl_omni.workers.config import (
     DiffusionModelConfig,
@@ -47,11 +54,25 @@ from verl_omni.workers.config import (
     VeOmniDiffusionOptimizerConfig,
 )
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
-from verl_omni.workers.engine.veomni.patch import _apply_attention_backend, _veomni_attn_implementation
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
+
+
+def _in_engine_parallel_state(method):
+    """Run ``method`` with this engine's ``ParallelState`` as VeOmni's global state.
+
+    VeOmni's build, forward and grad-norm code reads the global state, which is the
+    first engine's when actor and reference engines share a process.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with use_parallel_state(self._parallel_state):
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda"])
@@ -96,6 +117,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return self._is_offload_optimizer
 
     def _init_device_mesh(self):
+        from veomni.arguments import AcceleratorConfig, FSDPConfig
         from veomni.distributed import parallel_state
 
         if self.engine_config.ulysses_parallel_size != 1:
@@ -113,46 +135,55 @@ class VeOmniDiffusionEngine(BaseEngine):
             dp_replicate_size = dp_size // fsdp_size
             dp_shard_size = fsdp_size
 
-        self.dp_size = dp_size
-        self.dp_replicate_size = dp_replicate_size
-        self.dp_shard_size = dp_shard_size
-
-        parallel_state.init_parallel_state(
-            dp_size=dp_size,
+        # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
+        env_world_size = int(os.getenv("WORLD_SIZE", "1"))
+        if env_world_size != world_size:
+            raise ValueError(f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks.")
+        accelerator = AcceleratorConfig(
             dp_replicate_size=dp_replicate_size,
             dp_shard_size=dp_shard_size,
-            extra_parallel_sizes=(self.engine_config.expert_parallel_size,),
+            ep_size=self.engine_config.expert_parallel_size,
             ulysses_size=self.engine_config.ulysses_parallel_size,
-            dp_mode="fsdp2",
+            init_device=self.engine_config.init_device,
+            fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
         )
+        # Unnamed, and kept per engine: a colocated reference engine may use another fsdp_size.
+        state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
-        ps = parallel_state.get_parallel_state()
-        self.device_mesh = ps.device_mesh
+        self._parallel_state = state
+        self.device_mesh = state.device_mesh
         self.ulysses_device_mesh = None
         self.ulysses_sequence_parallel_size = self.engine_config.ulysses_parallel_size
-        self.use_ulysses_sp = ps.sp_enabled
+        self.use_ulysses_sp = state.sp_enabled
 
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
 
-        ops_fields = {field.name for field in fields(OpsImplementationConfig)}
+        supported_attention = ("eager", "flash_attention_2_hub", "flash_attention_3_hub")
+        if self.engine_config.attn_implementation not in supported_attention:
+            raise ValueError(
+                f"veomni_config.attn_implementation={self.engine_config.attn_implementation!r} is not supported "
+                f"by the VeOmni diffusion engine; use one of {supported_attention}."
+            )
         ops_kwargs = {
-            name: getattr(self.engine_config, name) for name in ops_fields if hasattr(self.engine_config, name)
+            field.name: getattr(self.engine_config, field.name)
+            for field in fields(OpsImplementationConfig)
+            if hasattr(self.engine_config, field.name)
         }
-        mlp_impl = getattr(self.engine_config, "gated_mlp_implementation", None)
+        mlp_impl = ops_kwargs.get("gated_mlp_implementation")
         if mlp_impl is None:
             mlp_impl = getattr(self.engine_config, "swiglu_mlp_implementation", None)
-        if mlp_impl is None:
-            mlp_impl = "eager"
-        for field_name in ("gated_mlp_implementation", "swiglu_mlp_implementation"):
-            if field_name in ops_fields:
-                ops_kwargs[field_name] = mlp_impl
-        ops_kwargs["attn_implementation"] = _veomni_attn_implementation(self.engine_config.attn_implementation)
+        ops_kwargs["gated_mlp_implementation"] = "eager" if mlp_impl is None else mlp_impl
         return OpsImplementationConfig(**ops_kwargs)
 
     def _get_veomni_model_paths(self) -> tuple[str, str]:
-        weights_path = os.path.join(self.model_config.local_path, self.model_config.transformer_subfolder)
-        config_path = self.model_config.config_path or weights_path
+        from veomni.utils.fs import copy_to_local, is_non_local
+
+        def resolve(path: str) -> str:
+            return copy_to_local(path.rstrip("/"), verbose=True) if is_non_local(path) else path
+
+        weights_path = resolve(os.path.join(self.model_config.local_path, self.model_config.transformer_subfolder))
+        config_path = resolve(self.model_config.config_path) if self.model_config.config_path else weights_path
         return config_path, weights_path
 
     def _build_scheduler(self):
@@ -168,7 +199,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires veomni>=0.1.12.") from e
+            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
 
         target_modules = self.model_config.target_modules
         # VeOmni has no "all-linear" shorthand and otherwise injects zero adapters.
@@ -194,26 +225,9 @@ class VeOmniDiffusionEngine(BaseEngine):
             lora_config["lora_adapter"] = self.model_config.lora_adapter_path
         return lora_config
 
-    def _build_veomni_dit_args(self):
-        from veomni.arguments import (
-            AcceleratorConfig,
-            FSDPConfig,
-            GradientCheckpointingConfig,
-            MixedPrecisionConfig,
-            OffloadConfig,
-            OptimizerConfig,
-        )
-        from veomni.trainer.dit_trainer import (
-            DiTDataArguments,
-            DiTModelArguments,
-            DiTTrainingArguments,
-            VeOmniDiTArguments,
-        )
-
-        config_path, weights_path = self._get_veomni_model_paths()
-        dp_size = self.dp_size
-        dp_replicate_size = self.dp_replicate_size
-        dp_shard_size = self.dp_shard_size
+    @_in_engine_parallel_state
+    def _build_model_optimizer(self):
+        from veomni.arguments import MixedPrecisionConfig, OptimizerConfig
 
         mixed_precision = MixedPrecisionConfig(
             enable=self.engine_config.mixed_precision,
@@ -222,109 +236,118 @@ class VeOmniDiffusionEngine(BaseEngine):
             output_dtype=self.engine_config.mixed_precision_output_dtype,
             cast_forward_inputs=self.engine_config.mixed_precision_cast_forward_inputs,
         )
-        fsdp_config = FSDPConfig(
-            fsdp_mode="fsdp2",
-            reshard_after_forward=self.engine_config.reshard_after_forward,
-            forward_prefetch=self.engine_config.forward_prefetch,
-            mixed_precision=mixed_precision,
-        )
-        accelerator = AcceleratorConfig(
-            dp_replicate_size=dp_replicate_size,
-            dp_shard_size=dp_shard_size,
-            ep_size=self.engine_config.expert_parallel_size,
-            ulysses_size=self.engine_config.ulysses_parallel_size,
-            fsdp_config=fsdp_config,
-            offload_config=OffloadConfig(
-                enable_activation=self.engine_config.enable_activation_offload,
-                activation_gpu_limit=self.engine_config.activation_gpu_limit,
-            ),
-        )
-        optimizer = OptimizerConfig(
-            type=self.optimizer_config.optimizer,
-            lr=self.optimizer_config.lr,
-            lr_min=self.optimizer_config.lr_min,
-            lr_start=self.optimizer_config.lr_start,
-            lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
-            lr_decay_style=self.optimizer_config.lr_scheduler_type,
-            lr_decay_ratio=self.optimizer_config.lr_decay_ratio,
-            weight_decay=self.optimizer_config.weight_decay,
-            max_grad_norm=self.optimizer_config.clip_grad,
-        )
-        train_args = DiTTrainingArguments(
-            dyn_bsz=False,
-            micro_batch_size=1,
-            global_batch_size=dp_size,
-            num_train_epochs=1,
+        if self.engine_config.init_device != "meta":
+            raise ValueError(
+                f"Please use init_device: meta for FSDP2 training; got {self.engine_config.init_device!r}."
+            )
+        lora_config = self._build_veomni_lora_config()
+        ops_implementation = self._build_ops_config()
+        config_path, weights_path = self._get_veomni_model_paths()
+
+        module = build_foundation_model(
+            config_path=config_path,
+            weights_path=weights_path,
+            torch_dtype="float32" if mixed_precision.enable else "bfloat16",
             init_device=self.engine_config.init_device,
-            broadcast_model_weights_from_rank0=True,
-            enable_full_determinism=self.engine_config.full_determinism,
-            seed=self.engine_config.seed,
-            optimizer=optimizer,
-            gradient_checkpointing=GradientCheckpointingConfig(
-                enable=self.model_config.enable_gradient_checkpointing,
-                enable_reentrant=self.engine_config.enable_reentrant,
-            ),
-            accelerator=accelerator,
-            training_task="offline_training",
+            ops_implementation=ops_implementation,
         )
-        train_args._train_steps = self.optimizer_config.total_training_steps
 
-        args = VeOmniDiTArguments(
-            model=DiTModelArguments(
-                config_path=config_path,
-                model_path=weights_path,
-                model_config={},
-                tokenizer_path=(
-                    self.model_config.local_tokenizer_path or self.model_config.tokenizer_path or config_path
-                ),
-                basic_modules=[],
-                lora_config=self._build_veomni_lora_config(),
-                ops_implementation=self._build_ops_config(),
-            ),
-            data=DiTDataArguments(train_path=self.model_config.local_path, text_keys="messages"),
-            train=train_args,
-        )
-        args._train_steps = self.optimizer_config.total_training_steps
-        return args
+        parallelize_kwargs = {}
+        if lora_config:
+            from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
+            from veomni.utils.helper import print_device_mem_info
+            from veomni.utils.model_utils import pretty_print_trainable_parameters
 
-    def _build_veomni_dit_trainer(self):
-        from veomni.trainer.base import BaseTrainer
-        from veomni.trainer.dit_trainer import DiTTrainer
-
-        trainer = DiTTrainer.__new__(DiTTrainer)
-        trainer.base = BaseTrainer.__new__(BaseTrainer)
-        trainer.base.args = self._build_veomni_dit_args()
-        trainer.training_task = "offline_training"
-        trainer.base.device = torch.device(device_name)
-        return trainer
-
-    def _build_model_optimizer(self):
-        from veomni.trainer.base import BaseTrainer
-
-        self.veomni_trainer = self._build_veomni_dit_trainer()
-        veomni_base = self.veomni_trainer.base
-        BaseTrainer._build_model(veomni_base)
-        _apply_attention_backend(veomni_base.model, self.engine_config.attn_implementation)
-        if self._is_lora:
             # Wrap the model before parallelization; otherwise no adapter is injected.
-            BaseTrainer._freeze_model_module(veomni_base)
-            _reject_veomni_moe_expert_lora(veomni_base.model)
-        BaseTrainer._build_parallelized_model(veomni_base)
-        scheduler = self._build_scheduler()
-        if not self.engine_config.forward_only:
-            BaseTrainer._build_optimizer(veomni_base)
-            BaseTrainer._build_lr_scheduler(veomni_base)
-        else:
-            veomni_base.optimizer = None
-            veomni_base.lr_scheduler = None
-        BaseTrainer._build_training_context(veomni_base)
+            adapter_path = lora_config.get("lora_adapter")
+            if adapter_path is not None:
+                module = VeOmniLoraModel.from_pretrained(module, adapter_path, is_trainable=True)
+            else:
+                lora_config = resolve_fused_moe_lora_targets(module, lora_config)
+                module = VeOmniLoraModel(module, VeOmniLoraConfig.from_yaml(lora_config))
+            if not any(
+                param.requires_grad and {"lora_A", "lora_B"} & set(name.split("."))
+                for name, param in module.named_parameters()
+            ):
+                raise ValueError(
+                    "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
+                )
+            configure_lora = getattr(DiffusionModelBase.get_class(self.model_config), "configure_veomni_lora", None)
+            if configure_lora is not None:
+                configure_lora(module.get_base_model())
+            pretty_print_trainable_parameters(module)
+            print_device_mem_info("VRAM usage after building model")
+            _reject_veomni_moe_expert_lora(module)
+            parallelize_kwargs = {"adapter_path": adapter_path, "is_peft_model": True}
 
-        self.module = veomni_base.model
-        self.scheduler = scheduler
-        self.optimizer = veomni_base.optimizer
-        self.lr_scheduler = veomni_base.lr_scheduler
-        self.model_fwd_context = veomni_base.model_fwd_context
-        self.model_bwd_context = veomni_base.model_bwd_context
+        index_path = os.path.join(weights_path, "model.safetensors.index.json")
+        if os.path.exists(index_path):
+            from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
+
+            parallelize_kwargs["fqn_to_index_mapping"] = parse_fqn_to_index_mapping_from_json(index_path)
+        parallel_plan = module.get_parallel_plan() if hasattr(module, "get_parallel_plan") else None
+        module = build_parallelize_model(
+            module,
+            init_device=self.engine_config.init_device,
+            weights_path=weights_path,
+            enable_reshard_after_forward=self.engine_config.reshard_after_forward,
+            mixed_precision=mixed_precision,
+            enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+            enable_reentrant=self.engine_config.enable_reentrant,
+            enable_forward_prefetch=self.engine_config.forward_prefetch,
+            broadcast_model_weights_from_rank0=True,
+            cpu_load_param_name=getattr(parallel_plan, "cpu_load_param_name", None),
+            **parallelize_kwargs,
+        )
+        module.train()
+
+        self.module = module
+        self.scheduler = self._build_scheduler()
+        self.optimizer, self.lr_scheduler = None, None
+        if not self.engine_config.forward_only:
+            optim = OptimizerConfig(
+                type=self.optimizer_config.optimizer,
+                lr=self.optimizer_config.lr,
+                lr_min=self.optimizer_config.lr_min,
+                lr_start=self.optimizer_config.lr_start,
+                lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
+                lr_decay_style=self.optimizer_config.lr_scheduler_type,
+                lr_decay_ratio=self.optimizer_config.lr_decay_ratio,
+                weight_decay=self.optimizer_config.weight_decay,
+                max_grad_norm=self.optimizer_config.clip_grad,
+            )
+            self.optimizer = build_optimizer(
+                module,
+                lr=optim.lr,
+                betas=optim.betas,
+                weight_decay=optim.weight_decay,
+                fused=True,
+                optimizer_type=optim.type,
+                no_decay_modules=optim.no_decay_modules,
+                no_decay_params=optim.no_decay_params,
+                optimizer_config=optim,
+            )
+            total_training_steps = self.optimizer_config.total_training_steps
+            if total_training_steps is None or total_training_steps < 0:
+                raise ValueError(
+                    "optim.total_training_steps must be set before building the lr scheduler, "
+                    f"got {total_training_steps}."
+                )
+            self.lr_scheduler = build_lr_scheduler(
+                self.optimizer,
+                train_steps=total_training_steps,
+                lr=optim.lr,
+                lr_min=optim.lr_min,
+                lr_decay_style=optim.lr_decay_style,
+                lr_decay_ratio=optim.lr_decay_ratio,
+                lr_warmup_ratio=optim.lr_warmup_ratio,
+                lr_start=optim.lr_start,
+            )
+        self.model_fwd_context, self.model_bwd_context = build_activation_offloading_context(
+            enable_activation=self.engine_config.enable_activation_offload,
+            enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+            activation_gpu_limit=self.engine_config.activation_gpu_limit,
+        )
 
     def initialize(self):
         self._build_model_optimizer()
@@ -350,24 +373,16 @@ class VeOmniDiffusionEngine(BaseEngine):
         return EngineEvalModeCtx(self, **kwargs)
 
     def get_data_parallel_rank(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_rank
+        return self._parallel_state.dp_rank
 
     def get_data_parallel_size(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_size
+        return self._parallel_state.dp_size
 
     def get_data_parallel_group(self):
-        from veomni.distributed import parallel_state
-
-        return parallel_state.get_parallel_state().dp_group
+        return self._parallel_state.dp_group
 
     def is_mp_src_rank_with_outputs(self):
-        from veomni.distributed import parallel_state
-
-        ps = parallel_state.get_parallel_state()
+        ps = self._parallel_state
         return ps.sp_rank == 0 if ps.sp_enabled else True
 
     @staticmethod
@@ -491,6 +506,7 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         return loss, output
 
+    @_in_engine_parallel_state
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
@@ -559,6 +575,7 @@ class VeOmniDiffusionEngine(BaseEngine):
     def optimizer_zero_grad(self):
         self.optimizer.zero_grad()
 
+    @_in_engine_parallel_state
     def optimizer_step(self):
         assert self.optimizer_config.clip_grad is not None
 

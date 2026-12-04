@@ -25,6 +25,7 @@ import os
 from typing import Any
 
 import numpy as np
+import torch
 
 from verl_omni.pipelines.model_base import OmniModelBase
 
@@ -51,6 +52,11 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
         from .veomni import prepare_inputs
 
         return prepare_inputs(model_inputs, micro_batch, model_config)
+
+    @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """The speech model delegates the forward and its loss to the Thinker."""
+        return module.thinker
 
     @classmethod
     def configure_veomni_trainable_params(cls, module, model_config) -> None:
