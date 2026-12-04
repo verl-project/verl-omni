@@ -102,7 +102,13 @@ def test_full_weight_reload_restores_layout_and_owns_cross_bucket_tensors(monkey
         device=torch.device("cpu"),
         _pending_lora_peft_config=None,
         _get_zmq_handle=lambda: "test-reload",
-        _get_standard_weight_model_and_config=lambda: (model, SimpleNamespace(dtype=torch.float32)),
+        # hf_text_config lets the old NPU branch reach the layout logic instead
+        # of dying on a missing attribute, so the [npu] regression is about the
+        # checkpoint/compute shape mismatch, not the fixture.
+        _get_standard_weight_model_and_config=lambda: (
+            model,
+            SimpleNamespace(dtype=torch.float32, hf_text_config=SimpleNamespace(hidden_size=2)),
+        ),
     )
     for weight_value, bias_value in ((3.0, 7.0), (5.0, 11.0)):
         vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker)
@@ -168,6 +174,7 @@ def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkey
                 dtype=torch.float32,
                 quantization=None,
                 word_embeddings_untied_by_checkpoint=False,
+                hf_text_config=SimpleNamespace(hidden_size=2),
             ),
         ),
     )
