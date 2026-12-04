@@ -20,7 +20,10 @@ session-only. The server builds ``DuplexOmni`` through the same engine-args
 path as ``AsyncOmni``, and :meth:`DuplexStrategy.run_duplex_episode` drives
 one engine-resident session per episode next to the engine process:
 
-- open with ``action_capture: true`` and the episode's derived seed;
+- open with ``action_capture: true``, the episode's derived seed and
+  ``allow_speech_interruption: true`` (the engine's speech-gated opt-in: a
+  sampled listen on the user's speech ends the turn instead of being rewritten
+  to speak, so the recorded action is the policy's decision);
 - feed the user track chunk-by-chunk at the native 1 s cadence (wall-clock
   paced — every concurrent session's next submit must beat the unit deadline
   or the runtime's silence-continuation clock injects unscheduled units);
@@ -217,8 +220,9 @@ class DuplexStrategy(ARStrategy):
                 "action_capture": True,
                 "seed": int(run_spec["seed"]),
                 "temperature": float(run_spec.get("temperature", 0.7)),
-                # One unit per append. Without this the feed buffers until commit.
-                "extra_body": {"auto_response": True},
+                # One unit per append (without this the feed buffers until commit);
+                # the speech-gated listen yield (vllm-omni's opt-in, off by default).
+                "extra_body": {"auto_response": True, "allow_speech_interruption": True},
             }
             # Absent keys keep the engine's duplex defaults (top_p 0.8, top_k 20).
             if run_spec.get("top_p") is not None:
