@@ -30,6 +30,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from transformers import Qwen2_5_VLConfig
+from verl.utils import tensordict_utils as tu
 from verl.workers.config import FSDPOptimizerConfig
 from verl.workers.engine.base import BaseEngine
 
@@ -215,6 +216,27 @@ class TestNextStage:
         assert engine.ar_stage is True
         assert engine.current_engine is engine.ar_engine
         assert engine.dit_engine is None
+
+    def test_toggle_on_false_keeps_current_engine(self):
+        engine = _make_composite_engine()
+        ar_batch_size, _ = _dual_grpo_batch_sizes(device_count=1)
+        ar_data = create_ar_infer_batch(ar_batch_size, micro_batch_size_per_gpu=2)
+        tu.assign_non_tensor(ar_data, toggle_on=False)
+
+        with _patch_base_engine_method("infer_batch") as mock_infer:
+            mock_infer.return_value = {"log_probs": torch.zeros(1)}
+            engine.infer_batch(ar_data, loss_function=None)
+
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
+
+    def test_next_stage_honors_toggle_on_false(self):
+        engine = _make_composite_engine()
+        data = TensorDict({}, batch_size=[])
+        tu.assign_non_tensor(data, toggle_on=False)
+        engine.next_stage(data)
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
 
 
 class TestDualGRPOBatchSizes:

@@ -1769,8 +1769,14 @@ class CompositeFSDPEngine(BaseEngine):
             "Mismatched PEFT breaks rollout weight sync and disable_adapter."
         )
 
-    def next_stage(self) -> None:
-        """Switch stage and engine"""
+    def next_stage(self, data: TensorDict | None = None) -> None:
+        """Switch stage and engine.
+
+        Default is to toggle. Pass ``toggle_on=False`` on ``data`` to keep the
+        current engine (e.g. AR old_log_prob when DiT old_log_prob is skipped).
+        """
+        if data is not None and not tu.get_non_tensor_data(data, "toggle_on", default=True):
+            return
         # When ``freeze_diffusion``, train AR only.
         # Stage stays on AR after every infer/train call.
         if self.freeze_diffusion:
@@ -1818,14 +1824,14 @@ class CompositeFSDPEngine(BaseEngine):
         # A bare train_batch (no surrounding train mode) still switches immediately.
         outputs = super().train_batch(data, loss_function)
         if self._mode_depth == 0:
-            self.next_stage()
+            self.next_stage(data)
         else:
             self._stage_switch_pending = True
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:
         outputs = super().infer_batch(data, loss_function)
-        self.next_stage()
+        self.next_stage(data)
         return outputs
 
     def get_data_parallel_rank(self):
