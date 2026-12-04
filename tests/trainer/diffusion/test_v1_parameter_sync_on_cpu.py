@@ -15,6 +15,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -211,6 +212,36 @@ def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
     assert torch.all(zeroed.batch["advantages"][is_pad] == 0.0)
     assert torch.all(zeroed.batch["advantages"][~is_pad] != 0.0)
     assert "_balance_is_pad" not in zeroed.non_tensor_batch
+
+
+@pytest.mark.parametrize("global_std", [True, False])
+def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.trainer_mode = "sync"
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 2}, "rollout": {"n": 2}},
+            "algorithm": {"adv_estimator": "flow_grpo", "global_std": global_std, "norm_adv_by_std_in_grpo": True},
+        }
+    )
+
+    def rollout_batch():
+        return DataProto.from_dict(
+            tensors={
+                "rm_scores": torch.tensor([[1.0], [0.0], [0.0], [1.0], [0.5], [0.25]]),
+                "all_timesteps": torch.zeros(6, 2),
+            },
+            non_tensors={"uid": np.array(["p0", "p0", "p1", "p1", "p2", "p2"], dtype=object)},
+        )
+
+    expected = trainer._compute_advantage(rollout_batch()).batch["advantages"]
+    # dp_size=4 and mini-batch 2 * n=2 pad the 6 rows to 8 with copies of the two p0 rows.
+    padded = trainer._balance_batch(rollout_batch(), {})
+    advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
+
+    torch.testing.assert_close(advantages[:6], expected)
+    assert torch.all(advantages[6:] == 0.0)
 
 
 def test_sync_balance_batch_queries_actor_dispatch_info_once():
