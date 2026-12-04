@@ -391,6 +391,8 @@ actor_rollout_ref:
     config_path: null
     text_encoder_subfolder: text_encoder
     transformer_subfolder: transformer
+    train_ar: false
+    freeze_diffusion: false
     attn_backend: _flash_3_varlen_hub
     use_regional_compile: false
     regional_compile_options:
@@ -445,6 +447,7 @@ actor_rollout_ref:
       sde_contiguous: ${oc.select:actor_rollout_ref.rollout.algo.sde_contiguous,true}
     ar:
       _target_: verl_omni.workers.config.diffusion.DiffusionModelARConfig
+      target_modules: null
       override_config: {}
       optim:
         _target_: verl_omni.workers.config.diffusion.DiffusionModelAROptimizerConfig
