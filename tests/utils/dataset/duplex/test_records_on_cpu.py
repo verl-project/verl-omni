@@ -42,7 +42,7 @@ def test_from_wire_roundtrip_preserves_columns():
     assert record_set.status == "completed"
     assert record_set.sealed and not record_set.truncated
     assert record_set.num_units() == 0 and record_set.num_tokens() == 0
-    assert record_set.to_wire() == wire
+    assert record_set.to_wire() == {**wire, "model_actions": []}
 
 
 def test_forced_kinds_and_origins_pass_validation():
@@ -92,6 +92,10 @@ def test_records_view_splits_units_at_offsets():
         pytest.param(lambda w: w.pop("session_id"), id="missing-session"),
         pytest.param(lambda w: w.update(effective_seed="seven"), id="bad-seed"),
         pytest.param(lambda w: w.update(model=["minicpmo"]), id="bad-model-extension"),
+        pytest.param(lambda w: w.update(model_actions={"k": 1}), id="model-actions-not-a-list"),
+        pytest.param(lambda w: w.update(model_actions=[{"k": 1}]), id="model-actions-not-a-list-of-lists"),
+        pytest.param(lambda w: w.update(model_actions=[[{}, {}]]), id="model-actions-units-mismatch"),
+        pytest.param(lambda w: w.update(model_actions=[[7]]), id="model-actions-bad-entry"),
     ],
 )
 def test_contract_violations_are_rejected(mutate):

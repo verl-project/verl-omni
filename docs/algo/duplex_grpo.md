@@ -26,6 +26,12 @@ paths do not have:
    repetition penalty, and temperature/top-k/top-p truncation), the forcing
    taxonomy (`sampled` / `forced` / `reemit`), input-chunk origins
    (`client` / engine-injected silence), and the derived per-response seed.
+   Each record set also carries a scope-level `model` extension (namespaced
+   producer provenance, merged across the scope) and, on engines that emit
+   it, a `model_actions` column with one namespaced entry per action. The
+   replaced draw of a forced action (the mid-turn listen rewrite) rides its
+   own entry as `minicpmo_duplex.sampled_token` on such engines, and the
+   scope-level extension on engines that do not emit it.
 2. **Replay** — the trainer rebuilds the engine's unit-window sequence
    token-for-token and re-derives the audio embeddings from the fed PCM, so
    the actor conditions on exactly what the policy saw.

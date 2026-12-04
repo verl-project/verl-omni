@@ -35,6 +35,11 @@ pytest.importorskip(
 
 from vllm_omni.protocol.duplex import action_records as upstream  # noqa: E402
 
+UPSTREAM_HAS_MODEL_ACTIONS = hasattr(upstream.DuplexActionRecordSet, "model_actions")
+
+_REWRITE_DRAW = {"minicpmo_duplex": {"sampled_token": 6}}
+_LISTEN_DRAW = {"minicpmo_duplex": {"sampled_token": 4}}
+
 
 def test_vocabulary_matches_upstream():
     assert mirror.ACTION_CAPTURE_RECORD_VERSION == upstream.ACTION_CAPTURE_RECORD_VERSION
@@ -44,19 +49,20 @@ def test_vocabulary_matches_upstream():
     assert mirror.INPUT_ORIGINS == upstream.INPUT_ORIGINS
 
 
-def test_mirror_decodes_upstream_wire_payloads():
+def _two_unit_wire() -> dict:
+    """Upstream's wire form of two units — a rewrite and its reemit, then a listen — carrying per-action draws."""
     wire = upstream.DuplexActionRecordSet(
         session_id="duplex-x",
         response_id="resp-1",
         epoch=2,
         turn_id=1,
         status="truncated_interruption",
-        token_ids=(5, 6),
-        logprobs=(-0.5, None),
-        action_kinds=("sampled", "reemit"),
-        reason_codes=("", "terminator_reemit"),
-        stream_names=("content", "boundary"),
-        unit_offsets=(0, 1, 2),
+        token_ids=(5, 6, 7),
+        logprobs=(-0.5, None, -0.2),
+        action_kinds=("forced", "reemit", "sampled"),
+        reason_codes=("mid_turn_listen_rewrite", "terminator_reemit", ""),
+        stream_names=("content", "boundary", "content"),
+        unit_offsets=(0, 2, 3),
         stage_ids=(0, 0),
         input_modalities=("audio", "audio"),
         input_origins=("client", "engine"),
@@ -66,16 +72,67 @@ def test_mirror_decodes_upstream_wire_payloads():
         effective_seed=99,
         model={"minicpmo_duplex": {"stage0_prob_chunk_eos": 0.25}},
     ).to_wire()
-    decoded = mirror.DuplexActionRecordSet.from_wire(wire)
+    wire["model_actions"] = [[_REWRITE_DRAW, None], [_LISTEN_DRAW]]
+    return wire
+
+
+def test_mirror_decodes_upstream_wire_payloads():
+    decoded = mirror.DuplexActionRecordSet.from_wire(_two_unit_wire())
     assert decoded.status == "truncated_interruption"
-    assert decoded.token_ids == (5, 6)
-    assert decoded.logprobs == (-0.5, None)
+    assert decoded.token_ids == (5, 6, 7)
+    assert decoded.logprobs == (-0.5, None, -0.2)
     assert [record.input_chunk.origin for record in decoded.records()] == ["client", "engine"]
     assert decoded.model["minicpmo_duplex"]["stage0_prob_chunk_eos"] == pytest.approx(0.25)
+    first, second = decoded.records()
+    assert [action.model for action in first.actions] == [_REWRITE_DRAW, {}]
+    assert [action.model for action in second.actions] == [_LISTEN_DRAW]
+    assert decoded.to_wire()["model_actions"] == [[_REWRITE_DRAW, {}], [_LISTEN_DRAW]]
     # And back: the mirror's wire form must be upstream-decodable.
     roundtrip = upstream.DuplexActionRecordSet.from_wire(decoded.to_wire())
-    assert roundtrip.token_ids == (5, 6)
+    assert roundtrip.token_ids == (5, 6, 7)
     assert roundtrip.status == decoded.status
+
+
+@pytest.mark.skipif(not UPSTREAM_HAS_MODEL_ACTIONS, reason="the installed vLLM-Omni predates the per-action column")
+def test_mirror_wire_round_trips_the_model_actions_column_through_upstream():
+    decoded = mirror.DuplexActionRecordSet.from_wire(_two_unit_wire())
+    roundtrip = upstream.DuplexActionRecordSet.from_wire(decoded.to_wire())
+    assert roundtrip.model_actions == decoded.model_actions
+    first, second = roundtrip.records()
+    assert [action.model for action in first.actions] == [_REWRITE_DRAW, {}]
+    assert [action.model for action in second.actions] == [_LISTEN_DRAW]
+
+
+@pytest.mark.parametrize(
+    "model_actions",
+    [
+        pytest.param({"minicpmo_duplex": {}}, id="not-a-list"),
+        pytest.param([{}], id="list-of-non-lists"),
+        pytest.param([[_REWRITE_DRAW, None]], id="per-unit-count-mismatch"),
+        pytest.param([[_REWRITE_DRAW, None], [7]], id="non-object-entry"),
+    ],
+)
+def test_model_actions_column_violations_are_rejected(model_actions):
+    wire = _two_unit_wire()
+    wire["model_actions"] = model_actions
+    with pytest.raises(mirror.RecordSetError, match="'model_actions'"):
+        mirror.DuplexActionRecordSet.from_wire(wire)
+    if UPSTREAM_HAS_MODEL_ACTIONS:
+        with pytest.raises(upstream.ActionPayloadError, match="'model_actions'"):
+            upstream.DuplexActionRecordSet.from_wire(wire)
+
+
+@pytest.mark.parametrize("column", [None, []], ids=["absent", "empty"])
+def test_absent_model_actions_column_gives_every_action_an_empty_entry(column):
+    wire = _two_unit_wire()
+    if column is None:
+        wire.pop("model_actions")
+    else:
+        wire["model_actions"] = column
+    decoded = mirror.DuplexActionRecordSet.from_wire(wire)
+    assert decoded.model_actions == (({}, {}), ({},))
+    assert all(action.model == {} for record in decoded.records() for action in record.actions)
+    assert decoded.to_wire()["model_actions"] == [[{}, {}], [{}]]
 
 
 def test_mirror_rejects_what_upstream_rejects():

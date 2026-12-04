@@ -121,13 +121,17 @@ class DuplexActionStream:
 
 @dataclass(frozen=True, slots=True)
 class DuplexAction:
-    """One action token with its pre-truncation joint log-probability and kind."""
+    """One action token with its pre-truncation joint log-probability, kind and own provenance.
+
+    ``model`` is the action's own entry of :attr:`DuplexActionRecordSet.model_actions`, empty without one.
+    """
 
     token_id: int
     logprob: float | None
     action_kind: str
     reason: str | None = None
     stream: str = ""
+    model: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,8 +178,10 @@ class DuplexActionRecordSet:
     """Sealed columnar records of one capture scope: flat arrays + unit offsets.
 
     ``response_id`` is ``None`` for a listening scope (units sampled while no
-    engine response exists — still policy, never dropped). Columns and offsets
-    follow the upstream wire form exactly; see the module docstring.
+    engine response exists — still policy, never dropped). ``model`` is the
+    scope's merged extension; ``model_actions`` holds one namespaced entry per
+    action, never merged across the scope. Columns and offsets follow the
+    upstream wire form exactly; see the module docstring.
     """
 
     session_id: str
@@ -200,6 +206,7 @@ class DuplexActionRecordSet:
     sampling_params: tuple[Mapping[str, Any], ...] = ()
     # Per-unit model-sampled terminator tokens: ``{token_id, kind, reason?}``.
     terminators: tuple[tuple[Mapping[str, Any], ...], ...] = ()
+    model_actions: tuple[tuple[Mapping[str, Any], ...], ...] = ()
     # Response-level columns.
     effective_seed: int | None = None
     streams: tuple[DuplexActionStream, ...] = ()
@@ -233,6 +240,7 @@ class DuplexActionRecordSet:
                     action_kind=self.action_kinds[offset],
                     reason=self.reason_codes[offset] or None,
                     stream=self.stream_names[offset],
+                    model=self.model_actions[unit_index][offset - start],
                 )
                 for offset in range(start, end)
             )
@@ -277,6 +285,7 @@ class DuplexActionRecordSet:
             "emission_ns": list(self.emission_ns),
             "sampling_params": [dict(params) for params in self.sampling_params],
             "terminators": [list(unit) for unit in self.terminators],
+            "model_actions": [[dict(entry) for entry in unit] for unit in self.model_actions],
             "effective_seed": self.effective_seed,
             "streams": [
                 {"name": stream.name, "stage": stream.stage, "modality": stream.modality} for stream in self.streams
@@ -298,10 +307,12 @@ class DuplexActionRecordSet:
         Raises:
             RecordSetError: On schema-version mismatch, missing or ill-typed
                 universal fields, non-parallel token columns, unit columns that
-                do not number as the units (``terminators`` included), invalid
-                kinds / statuses / origins, or a non-finite logprob on a
-                sampled row. Unknown keys inside the namespaced ``model``
-                extension pass through untouched, mirroring the engine.
+                do not number as the units (``terminators`` included), a
+                ``model_actions`` column that is not a list of lists holding
+                one object-or-null entry per action, invalid kinds / statuses /
+                origins, or a non-finite logprob on a sampled row. Unknown keys
+                inside the namespaced ``model`` extension pass through
+                untouched, mirroring the engine.
         """
         if not isinstance(payload, Mapping):
             raise RecordSetError(f"duplex action record payload must be a mapping, got {type(payload).__name__}")
@@ -405,6 +416,19 @@ class DuplexActionRecordSet:
             tuple(tuple(term for term in unit if isinstance(term, Mapping)) for unit in terminators or ())
             or ((),) * num_units
         )
+        action_counts = [end - start for start, end in pairwise(unit_offsets)]
+        model_actions = payload.get("model_actions")
+        if model_actions is None or model_actions == []:
+            model_actions = [[None] * count for count in action_counts]
+        elif not isinstance(model_actions, list) or not all(isinstance(unit, list) for unit in model_actions):
+            raise RecordSetError("duplex action record column 'model_actions' must be a list of lists")
+        elif [len(unit) for unit in model_actions] != action_counts:
+            raise RecordSetError(
+                f"duplex action record column 'model_actions' has {[len(unit) for unit in model_actions]} entries "
+                f"per unit, not one per action {action_counts}"
+            )
+        elif any(entry is not None and not isinstance(entry, Mapping) for unit in model_actions for entry in unit):
+            raise RecordSetError("duplex action record column 'model_actions' entries must be objects or null")
         streams = tuple(
             DuplexActionStream(
                 name=_require_str(stream["name"], "streams[].name"),
@@ -441,6 +465,9 @@ class DuplexActionRecordSet:
             emission_ns=emission_ns,
             sampling_params=sampling_params,
             terminators=terminators,
+            model_actions=tuple(
+                tuple({} if entry is None else dict(entry) for entry in unit) for unit in model_actions
+            ),
             effective_seed=effective_seed,
             streams=streams,
             model=dict(model),
