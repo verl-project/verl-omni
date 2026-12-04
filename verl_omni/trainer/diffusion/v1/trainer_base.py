@@ -1540,10 +1540,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         batch_multiple = math.lcm(dp_size, actor_global_mini_batch_size)
         if len(data) % batch_multiple != 0:
-            # pad_dataproto_to_divisor pads by duplicating real rows, which would
-            # carry real advantages into the unmasked FlowGRPO loss mean and bias
-            # the gradient. Mark the duplicated tail so its advantages can be zeroed
-            # before the actor update (see _zero_pad_row_advantages).
+            # pad_dataproto_to_divisor pads by duplicating real rows, uid included,
+            # which would skew the group advantage statistics and carry real
+            # advantages into the unmasked FlowGRPO loss mean. Mark the duplicated
+            # tail so _compute_advantage leaves it out of the statistics and
+            # _zero_pad_row_advantages zeroes it before the actor update.
             data, pad_size = pad_dataproto_to_divisor(data, size_divisor=batch_multiple)
             is_pad = np.zeros(len(data), dtype=bool)
             is_pad[-pad_size:] = True
@@ -1621,7 +1622,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     @SkipManager.annotate(role="advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
-        """Compute diffusion (Flow-GRPO) advantages on the driver."""
+        """Compute diffusion (Flow-GRPO) advantages on the driver.
+
+        Rows padded by ``_balance_batch`` are left out of the advantage statistics and get zero advantages.
+        """
         reward_tensor, reward_extra_infos_dict = extract_reward(data)
         data.batch["sample_level_scores"] = reward_tensor
         if reward_extra_infos_dict:
@@ -1630,14 +1634,28 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         num_timesteps = data.batch["all_timesteps"].shape[1]
         data.batch["sample_level_rewards"] = data.batch["sample_level_scores"].expand(-1, num_timesteps)
 
+        is_pad = data.non_tensor_batch.get("_balance_is_pad")
+        advantage_data = data
+        if is_pad is not None:
+            advantage_data = data.select(batch_keys=["sample_level_rewards"], non_tensor_batch_keys=["uid"])
+            advantage_data = advantage_data.select_idxs(~is_pad)
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
-        data = compute_advantage(
-            data,
+        advantage_data = compute_advantage(
+            advantage_data,
             adv_estimator=self.config.algorithm.adv_estimator,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             global_std=self.config.algorithm.global_std,
             config=self.config.algorithm,
         )
+        if is_pad is None:
+            return advantage_data
+
+        is_real = torch.from_numpy(~is_pad)
+        for key in ("advantages", "returns"):
+            real_values = advantage_data.batch[key]
+            values = real_values.new_zeros((len(data), *real_values.shape[1:]))
+            values[is_real.to(values.device)] = real_values
+            data.batch[key] = values
         return data
 
     @SkipManager.annotate(role="actor_update")
