@@ -2118,12 +2118,16 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         # step 2: convert from padding to nopadding
         batch_td = left_right_2_no_padding(batch_td)
         # step 3: add meta info
-        tu.assign_non_tensor(
-            batch_td,
+        assign_kwargs = dict(
             calculate_entropy=True,
             compute_loss=False,
             temperature=self.config.actor_rollout_ref.rollout.ar.temperature,
         )
+        # When DiT old_log_prob is skipped, keep the composite engine on AR so the
+        # following AR update does not land on the DiT sub-engine.
+        if self.skip_old_log_prob:
+            assign_kwargs["toggle_on"] = False
+        tu.assign_non_tensor(batch_td, **assign_kwargs)
         output = self.actor_rollout_wg.infer_actor_batch(batch_td)
         # gather output
         entropy = tu.get(output, "entropy")
