@@ -58,6 +58,8 @@ def test_image_prompt_preserves_the_description_after_repeated_headings():
 
     assert extract_pe_prompt("**Revised Prompt:**\nDraft cat.\n\nRevised Prompt: Final dog.") == "Final dog."
     assert extract_pe_prompt("**Final Revised Prompt:**\n\n") == ""
+    sign = 'A neon sign reading "Revised Prompt: OPEN" above a shop.'
+    assert extract_pe_prompt("**Revised Prompt:**\n" + sign) == sign
 
 
 @pytest.fixture(scope="module")

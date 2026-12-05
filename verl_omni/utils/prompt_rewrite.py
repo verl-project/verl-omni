@@ -39,11 +39,11 @@ def extract_pe_prompt(text: str) -> str:
     """Handle bold and consecutive headings only for the standalone rewriter."""
     title = r"(?:Final[ \t]+)?Revised Prompt"
     heading = rf"\*\*{title}(?::\*\*|\*\*:)|{title}:"
-    # Consume whole bold headings so their inner colon cannot match a plain heading.
-    matches = list(re.finditer(heading, text))
+    # Consume whole line-start headings so inline text or bold colons cannot match as plain headings.
+    matches = list(re.finditer(rf"(?m)^[ \t]*(?:{heading})", text))
     if not matches:
         return extract_prompt([text])[0]
-    plain = [match for match in matches if not match[0].startswith("**")]
+    plain = [match for match in matches if not match[0].lstrip().startswith("**")]
     selected = next(
         (match for match in plain if text.startswith(("\n", "\r\n"), match.end())),
         (plain or matches)[0],
