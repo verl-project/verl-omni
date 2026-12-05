@@ -6,12 +6,19 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import OmegaConf
+
+
+def validate_timeout(value: float, name: str = "timeout") -> None:
+    """Reject non-finite or non-positive deadlines before allocating workers."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
 
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
