@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+from typing import Any
+
 import ray
 from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
 from verl.utils.ray_utils import auto_await
@@ -76,10 +79,21 @@ def _flatten_flush_stream(flushes):
 
 
 class OmniCheckpointEngineManager(CheckpointEngineManager):
-    """``CheckpointEngineManager`` subclass that forwards the actor's LoRA
-    ``peft_config`` to standalone rollout replicas for separate-async NCCL
-    weight sync.
-    """
+    """Coordinate rollout pausing and LoRA metadata for weight sync."""
+
+    def __init__(self, *args: Any, pause_mode: str = "abort", **kwargs: Any) -> None:
+        if pause_mode not in ("abort", "keep"):
+            raise ValueError(f"pause_mode must be 'abort' or 'keep', got {pause_mode!r}")
+        self._pause_mode = pause_mode
+        super().__init__(*args, **kwargs)
+
+    @auto_await
+    async def abort_replicas(self, reject_request: bool = False) -> None:
+        """Preserve in-flight requests in keep mode unless new requests must be rejected."""
+        if getattr(self, "_pause_mode", "abort") == "keep" and not reject_request:
+            await asyncio.gather(*(replica.pause_generation(mode="keep") for replica in self.replicas))
+        else:
+            await super().abort_replicas(reject_request=reject_request)
 
     @auto_await
     async def update_weights(self, global_steps: int = None):

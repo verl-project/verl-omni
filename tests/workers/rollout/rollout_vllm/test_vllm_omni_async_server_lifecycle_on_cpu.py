@@ -21,6 +21,7 @@ delivers tokens; diffusion sleep/wake ACKs are not engine-checked.
 import asyncio
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -109,6 +110,81 @@ def _make_server(engine, rollout_mode=RolloutMode.HYBRID, node_rank=0, free_cach
     server.config = SimpleNamespace(free_cache_engine=free_cache_engine)
     server._lora_request_cache = None  # a valid cached value
     return server
+
+
+@pytest.mark.parametrize("reset_prefix_cache", [True, False])
+async def test_keep_pause_preserves_in_flight_requests(reset_prefix_cache: bool) -> None:
+    state = _FakeRequestState("ext-1-abc", "ext-1")
+    engine = _FakeAsyncOmni(states={state.request_id: state})
+    server = _make_server(engine)
+
+    result = await server.pause_generation(reset_prefix_cache=reset_prefix_cache)
+
+    assert engine.calls == ["pause"]
+    assert engine.pause_calls == [
+        {"mode": "keep", "wait_for_inflight_requests": False, "clear_cache": reset_prefix_cache}
+    ]
+    assert engine.request_states == {state.request_id: state}
+    assert state.queue.empty()
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
+
+@pytest.mark.parametrize(("mode", "step_execution"), [("abort", False), ("keep", True)])
+async def test_pause_aborts_for_abort_mode_or_step_execution(mode: str, step_execution: bool) -> None:
+    state = _FakeRequestState("ext-1-abc", "ext-1")
+    engine = _FakeAsyncOmni(states={state.request_id: state})
+    server = _make_server(engine)
+    server.config.step_execution = step_execution
+
+    result = await server.pause_generation(mode=mode, reset_prefix_cache=False)
+
+    assert engine.abort_calls == [["ext-1"]]
+    assert engine.calls == ["abort", "pause"]
+    assert engine.pause_calls == [{"mode": "abort", "wait_for_inflight_requests": False, "clear_cache": False}]
+    assert result == {"aborted_count": 1, "request_ids": ["ext-1"]}
+
+
+async def test_keep_pause_uses_abort_with_an_output_processor() -> None:
+    engine = SimpleNamespace(output_processor=object(), pause_generation=AsyncMock())
+    server = _make_server(engine)
+    abort_result = {"aborted_count": 1, "request_ids": ["ext-1"]}
+    abort_all_requests = AsyncMock(return_value=abort_result)
+    server.abort_all_requests = abort_all_requests
+
+    result = await server.pause_generation(reset_prefix_cache=False)
+
+    abort_all_requests.assert_awaited_once_with(reset_prefix_cache=False)
+    engine.pause_generation.assert_not_called()
+    assert result == abort_result
+
+
+@pytest.mark.parametrize("mode", ["abort", "keep"])
+async def test_pause_generation_on_non_driver_does_not_need_an_engine(mode: str) -> None:
+    server = object.__new__(vLLMOmniHttpServer)
+    server.node_rank = 1
+
+    result = await server.pause_generation(mode=mode)
+
+    assert result == {"paused_mode": mode, "aborted_count": 0, "request_ids": []}
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+async def test_pause_generation_rejects_unsupported_modes(node_rank: int) -> None:
+    server = _make_server(_FakeAsyncOmni(), node_rank=node_rank)
+
+    with pytest.raises(ValueError, match="Unsupported pause mode 'wait'"):
+        await server.pause_generation(mode="wait")
+
+
+async def test_replica_pauses_all_server_actors() -> None:
+    pauses = [AsyncMock(), AsyncMock()]
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [SimpleNamespace(pause_generation=SimpleNamespace(remote=pause)) for pause in pauses]
+
+    await replica.pause_generation(mode="abort", reset_prefix_cache=False)
+
+    for pause in pauses:
+        pause.assert_awaited_once_with(mode="abort", reset_prefix_cache=False)
 
 
 # ---------------------------------------------------------------------------

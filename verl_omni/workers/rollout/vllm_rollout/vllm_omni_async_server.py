@@ -531,6 +531,25 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             await self.engine.resume_generation()
             self._invalidate_lora_request_cache()
 
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> dict[str, Any]:
+        """Preserve in-flight requests in keep mode on non-step AsyncOmni engines."""
+        if mode not in {"abort", "keep"}:
+            raise ValueError(f"Unsupported pause mode {mode!r}. Expected 'abort' or 'keep'.")
+        if self.node_rank != 0:
+            return {"paused_mode": mode, "aborted_count": 0, "request_ids": []}
+
+        engine = self.engine
+        if (
+            mode != "keep"
+            or getattr(engine, "output_processor", None) is not None
+            or getattr(self.config, "step_execution", False)
+        ):
+            return await self.abort_all_requests(reset_prefix_cache=reset_prefix_cache)
+
+        await engine.pause_generation(mode="keep", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+        logger.info("Paused generation in keep mode")
+        return {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
     async def resume_generation(self):
         if self.node_rank == 0:
             await self.engine.resume_generation()
@@ -824,3 +843,12 @@ class vLLMOmniReplica(vLLMReplica):
 
     def _get_server_name_prefix(self) -> str:
         return "vllm_omni_"
+
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> None:
+        """Pause generation across all server actors in the replica."""
+        await asyncio.gather(
+            *[
+                server.pause_generation.remote(mode=mode, reset_prefix_cache=reset_prefix_cache)
+                for server in self.servers
+            ]
+        )
