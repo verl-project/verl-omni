@@ -134,6 +134,31 @@ def _record_sort_key(wire: Mapping[str, Any]) -> tuple[int, int, int]:
     return (int(wire.get("epoch") or 0), int(wire.get("turn_id") or 0), emissions[0] if emissions else -1)
 
 
+def _session_open_config(run_spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The open kwargs for one duplex episode's engine session.
+
+    No ``instructions`` key: an explicit value silences the engine's native
+    duplex pipeline (zero ``response.listen`` events, empty ledger). The
+    engine's duplex policy substitutes the same default system text, which
+    the trainer's replay context carries instead.
+    """
+    config: dict[str, Any] = {
+        "modalities": ["audio", "text"],
+        "action_capture": True,
+        "seed": int(run_spec["seed"]),
+        "temperature": float(run_spec.get("temperature", 0.7)),
+        # One unit per append (without this the feed buffers until commit);
+        # the speech-gated listen yield (vllm-omni's opt-in, off by default).
+        "extra_body": {"auto_response": True, "allow_speech_interruption": True},
+    }
+    # Absent keys keep the engine's duplex defaults (top_p 0.8, top_k 20).
+    if run_spec.get("top_p") is not None:
+        config["top_p"] = float(run_spec["top_p"])
+    if run_spec.get("top_k") is not None:
+        config["top_k"] = int(run_spec["top_k"])
+    return config
+
+
 class DuplexStrategy(ARStrategy):
     """Session-driven duplex rollout mode (see module docstring)."""
 
@@ -211,24 +236,7 @@ class DuplexStrategy(ARStrategy):
         consumer: asyncio.Task | None = None
         slot_held = False
         try:
-            # No ``instructions`` key: an explicit value silences the engine's
-            # native duplex pipeline (zero ``response.listen`` events, empty
-            # ledger). The engine's duplex policy substitutes the same default
-            # system text, which the trainer's replay context carries instead.
-            session_config: dict[str, Any] = {
-                "modalities": ["audio", "text"],
-                "action_capture": True,
-                "seed": int(run_spec["seed"]),
-                "temperature": float(run_spec.get("temperature", 0.7)),
-                # One unit per append (without this the feed buffers until commit);
-                # the speech-gated listen yield (vllm-omni's opt-in, off by default).
-                "extra_body": {"auto_response": True, "allow_speech_interruption": True},
-            }
-            # Absent keys keep the engine's duplex defaults (top_p 0.8, top_k 20).
-            if run_spec.get("top_p") is not None:
-                session_config["top_p"] = float(run_spec["top_p"])
-            if run_spec.get("top_k") is not None:
-                session_config["top_k"] = int(run_spec["top_k"])
+            session_config = _session_open_config(run_spec)
             await self._acquire_open_slot(episode_id)
             slot_held = True
             session = await self._open_session_with_slot_wait(duplex_omni, session_config)
