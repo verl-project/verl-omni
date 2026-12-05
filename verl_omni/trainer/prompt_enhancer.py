@@ -22,6 +22,7 @@ from functools import partial
 from typing import Any
 
 import ray
+import verl.single_controller.ray.base as ray_base
 from omegaconf import DictConfig, OmegaConf
 from ray.util.placement_group import remove_placement_group
 from verl.single_controller.ray.base import ResourcePoolManager
@@ -105,18 +106,55 @@ def _managed_services() -> Iterator[ExitStack]:
             raise
 
 
-def _release_generator(manager: DiffusionLLMServerManager) -> None:
+@contextmanager
+def _track_placement_groups(groups: list[Any]) -> Iterator[None]:
+    """Record placement groups as Ray creates them, before blocking ready() waits complete."""
+    original = ray_base.placement_group
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        group = original(*args, **kwargs)
+        groups.append(group)
+        return group
+
+    ray_base.placement_group = tracked
+    try:
+        yield
+    finally:
+        ray_base.placement_group = original
+
+
+def _remove_placement_groups(groups: list[Any] | tuple[Any, ...], removed: set[Any] | None = None) -> None:
+    seen = set() if removed is None else removed
+    with ExitStack() as cleanup:
+        for group in groups:
+            key = getattr(group, "id", None) or id(group)
+            if key not in seen:
+                seen.add(key)
+                cleanup.callback(remove_placement_group, group)
+
+
+def _release_generator(
+    manager: DiffusionLLMServerManager,
+    groups: list[Any] | tuple[Any, ...] = (),
+    removed: set[Any] | None = None,
+) -> None:
+    seen = set() if removed is None else removed
     with ExitStack() as cleanup:
         router = getattr(manager, "global_load_balancer", None)
         if router is not None:
             cleanup.callback(ray.kill, router)
+        all_groups = list(groups)
         for replica in getattr(manager, "rollout_replicas", []):
-            for group in getattr(getattr(replica, "resource_pool", None), "pgs", None) or []:
-                cleanup.callback(remove_placement_group, group)
+            all_groups.extend(getattr(getattr(replica, "resource_pool", None), "pgs", None) or [])
             for worker in replica.workers:
                 cleanup.callback(ray.kill, worker)
             for server in replica.servers:
                 cleanup.callback(ray.kill, server)
+        for group in all_groups:
+            key = getattr(group, "id", None) or id(group)
+            if key not in seen:
+                seen.add(key)
+                cleanup.callback(remove_placement_group, group)
 
 
 def _close_generator(manager: DiffusionLLMServerManager, timeout: float) -> None:
@@ -190,12 +228,16 @@ class PromptEnhancerTaskRunner(TaskRunnerV1.__ray_actor_class__):
         def startup_expired(signum: int, frame: Any) -> None:
             raise TimeoutError(f"PE startup exceeded {startup_timeout}s. Check Ray placement groups and model loading.")
 
+        self._startup_groups: list[Any] = []
+        self._removed_groups: set[Any] = set()
         with _managed_services() as self._services, ExitStack() as self._startup:
             # This synchronous Ray actor owns its main thread. Bound the upstream
             # blocking pg.ready() waits without replacing RayResourcePool or the trainer.
+            self._services.callback(_remove_placement_groups, self._startup_groups, self._removed_groups)
             previous = signal.signal(signal.SIGALRM, startup_expired)
             self._startup.callback(signal.signal, signal.SIGALRM, previous)
             self._startup.callback(signal.setitimer, signal.ITIMER_REAL, 0)
+            self._startup.enter_context(_track_placement_groups(self._startup_groups))
             signal.setitimer(signal.ITIMER_REAL, startup_timeout)
             _check_placement(config, size)
             super().run(config)
@@ -206,9 +248,11 @@ class PromptEnhancerTaskRunner(TaskRunnerV1.__ray_actor_class__):
         bound_controller_requests(config.prompt_enhancer.batch_timeout)
         generator = config.generator
         servers = _generator_manager(generator)
+        generator_groups: list[Any] = []
         # A server stuck in startup cannot handle a close RPC. Always release partial allocations.
-        self._services.callback(_release_generator, servers)
-        asyncio.run(_start_generator(servers))
+        self._services.callback(_release_generator, servers, generator_groups, self._removed_groups)
+        with _track_placement_groups(generator_groups):
+            asyncio.run(_start_generator(servers))
         self._services.callback(_close_generator, servers, min(config.prompt_enhancer.startup_timeout, 10))
 
         pool = None
@@ -235,4 +279,5 @@ class PromptEnhancerTaskRunner(TaskRunnerV1.__ray_actor_class__):
             )
         self._services.callback(self.agent_loop_manager.close)
         ray.get([worker.__ray_ready__.remote() for worker in self.agent_loop_manager.agent_loop_workers])
+        self._startup_groups.clear()
         self._startup.close()

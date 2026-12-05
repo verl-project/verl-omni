@@ -145,3 +145,36 @@ async def test_visual_reward_preserves_original_caption_and_pixels(recipe):
     with Image.open(path) as original:
         assert image.size == original.size
         assert image.tobytes() == original.convert("RGB").tobytes()
+
+
+def test_startup_tracks_and_removes_unready_placement_groups(monkeypatch):
+    from types import SimpleNamespace
+
+    import verl.single_controller.ray.base as ray_base
+
+    import verl_omni.trainer.prompt_enhancer as pe
+
+    created = [SimpleNamespace(id="pg-ready"), SimpleNamespace(id="pg-pending")]
+    it = iter(created)
+    removed = []
+    monkeypatch.setattr(ray_base, "placement_group", lambda *args, **kwargs: next(it))
+    monkeypatch.setattr(pe, "remove_placement_group", removed.append)
+
+    startup_groups = []
+    generator_groups = []
+    removed_ids = set()
+    replica = SimpleNamespace(resource_pool=SimpleNamespace(pgs=[created[0]]), workers=[], servers=[])
+    manager = SimpleNamespace(global_load_balancer=None, rollout_replicas=[replica])
+
+    with pytest.raises(TimeoutError):
+        with pe._managed_services() as services:
+            services.callback(pe._remove_placement_groups, startup_groups, removed_ids)
+            with pe._track_placement_groups(startup_groups):
+                ray_base.placement_group()
+                services.callback(pe._release_generator, manager, generator_groups, removed_ids)
+                with pe._track_placement_groups(generator_groups):
+                    ray_base.placement_group()
+                    raise TimeoutError("startup expired before pg.ready() returned")
+
+    assert len(removed) == 2
+    assert {g.id for g in removed} == {"pg-ready", "pg-pending"}
