@@ -730,79 +730,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Manual control of load/offload"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
-    def _configure_actor_engine_batching(
-        self,
-        actor_training_config: TrainingWorkerConfig,
-        model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig,
-        is_diffusion: bool,
-    ) -> None:
-        if is_diffusion:
-            # Diffusion models don't use dynamic batching or token packing.
-            # Only micro_batch_size_per_gpu configs are needed.
-            actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                self.config.actor.ppo_micro_batch_size_per_gpu
-            )
-            actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
-            if actor_infer_micro_bsz is None:
-                actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
-            actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
-            assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
-                "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
-                "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
-            )
-            return
-
-        actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
-        rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
-        assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
-
-        actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
-        actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
-            "log_prob_max_token_len_per_gpu", None
-        )
-        actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
-            "log_prob_micro_batch_size_per_gpu", None
-        )
-        actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
-            "ppo_max_token_len_per_gpu", None
-        )
-        actor_training_config.engine_config.micro_batch_size_per_gpu = self.config.actor.ppo_micro_batch_size_per_gpu
-        actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
-
-        if actor_use_dynamic_bsz:
-            assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
-            assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
-        else:
-            assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
-            assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
-
-    def _build_actor_loss_fn(
-        self,
-        actor_config: ActorConfig,
-        distillation_config: Optional[DistillationConfig],
-        is_diffusion: bool,
-    ):
-        actor_model_type = actor_config.model_config.get("model_type", "language_model")
-        # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
-        if is_diffusion:
-            return partial(diffusion_loss, config=actor_config)
-        if (
-            actor_model_type == "omni_model"
-            and getattr(actor_config, "trainer_type", "policy_gradient") == "direct_preference"
-        ):
-            return partial(omni_loss, config=actor_config)
-        if self.distillation_enabled:
-            loss_mode = distillation_config.distillation_loss.loss_mode
-            if loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config):
-                from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
-
-                return partial(
-                    omni_distillation_ppo_loss,
-                    config=actor_config,
-                    distillation_config=distillation_config,
-                )
-            return partial(distillation_ppo_loss, config=actor_config, distillation_config=distillation_config)
-        return partial(ppo_loss, config=actor_config)
+    @staticmethod
+    def _uses_omni_distillation_loss(distillation_config: Optional[DistillationConfig]) -> bool:
+        loss_mode = distillation_config.distillation_loss.loss_mode
+        return loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config)
 
     def _init_ema_teacher_state(self, distillation_config: Optional[DistillationConfig]) -> None:
         if not (
@@ -821,36 +752,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "a torch.nn.Module (or sequence of nn.Module chunks), but none was found."
             )
         self._ema_teacher_state.initialize(actor_module)
-
-    def _init_actor_model(
-        self,
-        model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig,
-        is_diffusion: bool,
-    ) -> None:
-        actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
-        actor_config.model_config = model_config
-        if actor_config.model_config.get("model_type", "language_model") == "omni_model":
-            actor_config.model_config.trainer_type = getattr(actor_config, "trainer_type", "policy_gradient")
-        distillation_config: Optional[DistillationConfig] = (
-            omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
-        )
-
-        actor_training_config = TrainingWorkerConfig(
-            model_type=actor_config.model_config.get("model_type", "language_model"),
-            model_config=actor_config.model_config,
-            engine_config=actor_config.engine,
-            optimizer_config=actor_config.optim,
-            checkpoint_config=actor_config.checkpoint,
-            profiler_config=actor_config.profiler,
-        )
-
-        self._configure_actor_engine_batching(actor_training_config, model_config, is_diffusion)
-        self.loss_fn = self._build_actor_loss_fn(actor_config, distillation_config, is_diffusion)
-        self.actor = TrainingWorker(config=actor_training_config)
-        self.actor.reset()
-        self.actor.set_loss_fn(self.loss_fn)
-        self._init_ema_teacher_state(distillation_config)
-        self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
@@ -925,7 +826,93 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. build actor model
         if "actor" in self.role:
-            self._init_actor_model(model_config, is_diffusion)
+            actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
+            actor_config.model_config = model_config
+            if actor_config.model_config.get("model_type", "language_model") == "omni_model":
+                actor_config.model_config.trainer_type = getattr(actor_config, "trainer_type", "policy_gradient")
+            distillation_config: Optional[DistillationConfig] = (
+                omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
+            )
+
+            actor_training_config = TrainingWorkerConfig(
+                model_type=actor_config.model_config.get("model_type", "language_model"),
+                model_config=actor_config.model_config,
+                engine_config=actor_config.engine,
+                optimizer_config=actor_config.optim,
+                checkpoint_config=actor_config.checkpoint,
+                profiler_config=actor_config.profiler,
+            )
+
+            if is_diffusion:
+                # Diffusion models don't use dynamic batching or token packing.
+                # Only micro_batch_size_per_gpu configs are needed.
+                actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                    self.config.actor.ppo_micro_batch_size_per_gpu
+                )
+                actor_infer_micro_bsz = self.config.rollout.get("log_prob_micro_batch_size_per_gpu", None)
+                if actor_infer_micro_bsz is None:
+                    actor_infer_micro_bsz = self.config.actor.ppo_micro_batch_size_per_gpu
+                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = actor_infer_micro_bsz
+                assert actor_training_config.engine_config.infer_micro_batch_size_per_gpu is not None, (
+                    "Diffusion infer_batch requires rollout.log_prob_micro_batch_size_per_gpu or "
+                    "actor.ppo_micro_batch_size_per_gpu (used by prepare_micro_batches)."
+                )
+            else:
+                actor_use_dynamic_bsz = self.config.actor.get("use_dynamic_bsz", False)
+                rollout_log_prob_use_dynamic_bsz = self.config.rollout.get("log_prob_use_dynamic_bsz", False)
+                assert actor_use_dynamic_bsz == rollout_log_prob_use_dynamic_bsz
+
+                # assign engine configs
+                actor_training_config.engine_config.use_dynamic_bsz = actor_use_dynamic_bsz
+                actor_training_config.engine_config.infer_max_token_len_per_gpu = self.config.rollout.get(
+                    "log_prob_max_token_len_per_gpu", None
+                )
+                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = self.config.rollout.get(
+                    "log_prob_micro_batch_size_per_gpu", None
+                )
+                actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.get(
+                    "ppo_max_token_len_per_gpu", None
+                )
+                actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                    self.config.actor.ppo_micro_batch_size_per_gpu
+                )
+                actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+
+                if actor_use_dynamic_bsz:
+                    assert self.config.rollout.get("log_prob_max_token_len_per_gpu") is not None
+                    assert self.config.actor.get("ppo_max_token_len_per_gpu") is not None
+                else:
+                    assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
+                    assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+            actor_model_type = actor_config.model_config.get("model_type", "language_model")
+            # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
+            if is_diffusion:
+                self.loss_fn = partial(diffusion_loss, config=actor_config)
+            elif (
+                actor_model_type == "omni_model"
+                and getattr(actor_config, "trainer_type", "policy_gradient") == "direct_preference"
+            ):
+                self.loss_fn = partial(omni_loss, config=actor_config)
+            elif self.distillation_enabled:
+                if self._uses_omni_distillation_loss(distillation_config):
+                    from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+
+                    self.loss_fn = partial(
+                        omni_distillation_ppo_loss,
+                        config=actor_config,
+                        distillation_config=distillation_config,
+                    )
+                else:
+                    self.loss_fn = partial(
+                        distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
+                    )
+            else:
+                self.loss_fn = partial(ppo_loss, config=actor_config)
+            self.actor = TrainingWorker(config=actor_training_config)
+            self.actor.reset()
+            self.actor.set_loss_fn(self.loss_fn)
+            self._init_ema_teacher_state(distillation_config)
+            self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # 2.5 build frozen teachers for diffusion on-policy distillation
         if self.distillation_enabled and is_diffusion:
@@ -1114,36 +1101,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if self._ema_live_backups is not None:
                 # Already swapped to EMA; keep existing live backup intact.
                 return True
-            if not getattr(self._ema_teacher_state, "_initialized", bool(self._ema_teacher_state.shadow)):
+            if not self._ema_teacher_state._initialized:
                 self._ema_teacher_state.initialize(actor_module)
-            backups: dict[str, torch.Tensor] = {}
-            named_params = dict(actor_module.named_parameters())
+            backups = self._ema_teacher_state.backup(actor_module)
             try:
-                with torch.no_grad():
-                    for name, shadow_tensor in self._ema_teacher_state.shadow.items():
-                        param = named_params.get(name)
-                        if param is None:
-                            continue
-                        backups[name] = param.data.detach().to(device="cpu", copy=True)
-                        param.data.copy_(shadow_tensor.to(device=param.device, dtype=param.dtype))
+                self._ema_teacher_state.load_into(actor_module)
             except Exception:
-                with torch.no_grad():
-                    for name, backup in backups.items():
-                        param = named_params[name]
-                        param.data.copy_(backup.to(device=param.device, dtype=param.dtype))
+                self._ema_teacher_state.restore(actor_module, backups)
                 raise
             self._ema_live_backups = backups
             return True
 
         if self._ema_live_backups is None:
             return False
-        backups = self._ema_live_backups
-        named_params = dict(actor_module.named_parameters())
-        with torch.no_grad():
-            for name, backup in backups.items():
-                param = named_params.get(name)
-                if param is not None:
-                    param.data.copy_(backup.to(device=param.device, dtype=param.dtype))
+        self._ema_teacher_state.restore(actor_module, self._ema_live_backups)
         self._ema_live_backups = None
         return True
 
@@ -1161,11 +1132,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             data["teacher_unembeds"] = NonTensorData(self._teacher_unembeds)
             data["teacher_key_to_id"] = NonTensorData({key: i for i, key in enumerate(self._teacher_key_vocab)})
         output = self.actor.train_mini_batch(data=data)
-        ema_state = getattr(self, "_ema_teacher_state", None)
-        if ema_state is not None:
+        if self._ema_teacher_state is not None:
             actor_module = self._get_actor_ema_module()
             if actor_module is not None:
-                ema_state.update(actor_module)
+                self._ema_teacher_state.update(actor_module)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -1298,28 +1268,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
-        ema_state = getattr(self, "_ema_teacher_state", None)
-        if ema_state is not None:
+        if self._ema_teacher_state is not None:
             ema_path = self._ema_checkpoint_path(local_path)
             if os.path.isfile(ema_path):
                 saved = torch.load(ema_path, map_location="cpu", weights_only=True)
-                ema_state.shadow = dict(saved.get("shadow", {}))
-                ema_state.num_updates = int(saved.get("num_updates", 0))
-                ema_state._initialized = True
+                self._ema_teacher_state.shadow = dict(saved.get("shadow", {}))
+                self._ema_teacher_state.num_updates = int(saved.get("num_updates", 0))
+                self._ema_teacher_state._initialized = True
             else:
                 actor_module = self._get_actor_ema_module()
                 if actor_module is not None:
-                    ema_state.initialize(actor_module)
+                    self._ema_teacher_state.initialize(actor_module)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
-        ema_state = getattr(self, "_ema_teacher_state", None)
-        if ema_state is not None and ema_state.shadow:
+        if self._ema_teacher_state is not None and self._ema_teacher_state.shadow:
             os.makedirs(local_path, exist_ok=True)
             torch.save(
-                {"shadow": ema_state.shadow, "num_updates": ema_state.num_updates},
+                {"shadow": self._ema_teacher_state.shadow, "num_updates": self._ema_teacher_state.num_updates},
                 self._ema_checkpoint_path(local_path),
             )
 
