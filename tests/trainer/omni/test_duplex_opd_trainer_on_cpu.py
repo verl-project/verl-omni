@@ -268,3 +268,58 @@ def test_all_masked_opd_microbatch_returns_finite_zero_loss():
     # prevents (min() over an empty masked selection).
     with pytest.raises(RuntimeError):
         distillation_loss(config, distillation, {"log_probs": student.detach()}, data)
+
+
+def test_all_masked_microbatch_keeps_the_logits_processor_call_form(monkeypatch):
+    """The zero-loss guard must not intercept the logits-processor entry.
+
+    The hidden-state processor calls the entry with ``student_logits`` set and
+    ``model_output=None``; an all-masked microbatch there still runs the
+    processor and returns its outputs — the loss-and-metrics tuple of the guard
+    belongs to the final-loss call only.
+    """
+    from types import SimpleNamespace
+
+    from verl.workers.config import DistillationLossConfig
+
+    import verl_omni.trainer.distillation.losses as losses_module
+
+    data = TensorDict(
+        {
+            "prompts": torch.tensor([[11, 12]]),
+            "responses": torch.tensor([[13, 14]]),
+            "attention_mask": torch.ones(2, 4, dtype=torch.long),
+            # The same all-masked shape as the final-loss test above.
+            "response_mask": torch.tensor([[False], [False]]),
+        },
+        batch_size=[],
+    )
+    distillation = SimpleNamespace(
+        distillation_loss=DistillationLossConfig(
+            loss_mode="nitrobrew",
+            use_policy_gradient=True,
+            use_task_rewards=False,
+        )
+    )
+    sentinel = {"nitrobrew_kl": torch.zeros(3)}
+    seen: dict = {}
+
+    def fake_processor(distillation_config, batch, student_logits, data_format):
+        seen["args"] = (batch is data, tuple(student_logits.shape), data_format)
+        return sentinel
+
+    monkeypatch.setattr(losses_module, "_compute_nitrobrew_in_logits_processor", fake_processor)
+
+    result = losses_module.omni_distillation_ppo_loss(
+        SimpleNamespace(), distillation, None, data, student_logits=torch.zeros(2, 4, 8)
+    )
+
+    assert result is sentinel  # the processor ran; no loss tuple escaped
+    assert seen["args"] == (True, (2, 4, 8), "thd")
+
+    # The final-loss call on the same microbatch still takes the zero-loss exit.
+    loss, metrics = losses_module.omni_distillation_ppo_loss(
+        SimpleNamespace(), distillation, {"log_probs": torch.zeros(1, requires_grad=True)}, data
+    )
+    assert torch.isfinite(loss)
+    assert metrics["distillation/no_action_microbatch"] == 1.0
