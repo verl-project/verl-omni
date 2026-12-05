@@ -214,12 +214,13 @@ class TestTrainerRouting:
         with pytest.raises(NotImplementedError, match="distillation"):
             _get_trainer_cls(compose_cfg(TDM + ENABLE))
 
-    def test_tdm_update_hook_fails_closed(self):
+    def test_tdm_trainer_overrides_the_actor_update(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
         from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
 
-        trainer = object.__new__(TDMDiffusionTrainerV1Sync)
-        with pytest.raises(NotImplementedError, match="Phase B"):
-            trainer._train_sampled_batch({}, {}, None)
+        assert TDMDiffusionTrainerV1Sync._train_sampled_batch is not (
+            PolicyGradientDiffusionTrainerV1Sync._train_sampled_batch
+        )
 
 
 class TestTDMEngineWiring:
@@ -237,12 +238,12 @@ class TestTDMEngineWiring:
                 entry = EngineRegistry._engines["tdm_model"][backend].get(device)
                 assert entry is TMDiffusersFSDPEngine
 
-    def test_engine_update_fails_closed_instead_of_running_ppo(self):
+    def test_engine_owns_the_update(self):
         from verl_omni.workers.engine.fsdp import TMDiffusersFSDPEngine
+        from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
 
-        engine = object.__new__(TMDiffusersFSDPEngine)
-        with pytest.raises(NotImplementedError, match="TDM"):
-            engine.forward_backward_batch({}, None)
+        assert TMDiffusersFSDPEngine.forward_backward_batch is not PPODiffusersFSDPEngine.forward_backward_batch
+        assert TMDiffusersFSDPEngine.train_batch is not PPODiffusersFSDPEngine.train_batch
 
 
 class TestTeacherPoolRegistration:

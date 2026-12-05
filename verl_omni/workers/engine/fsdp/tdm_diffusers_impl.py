@@ -11,31 +11,193 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FSDP engine for TDM (Trajectory Distribution Matching) diffusion distillation."""
+"""FSDP engine for TDM (Trajectory Distribution Matching) diffusion distillation.
 
+The engine owns the three-role update: a frozen teacher (all LoRA adapters
+disabled), a trainable student adapter, and a trainable fake-score adapter.
+One micro-batch performs a student anchor forward, a fake-score update, the
+CFG teacher and fake-score scoring, and one student surrogate update. Only the
+student forward is differentiable for the surrogate; teacher and fake-score
+targets are detached.
+"""
+
+from collections import defaultdict
+from dataclasses import replace
 from typing import Callable
 
+import torch
 from tensordict import TensorDict
+from verl.utils import tensordict_utils as tu
+from verl.workers.config.optimizer import build_optimizer
 from verl.workers.engine.base import EngineRegistry
+from verl.workers.engine.utils import prepare_micro_batches
+
+from verl_omni.pipelines.utils import forward as diffusion_forward
+from verl_omni.trainer.diffusion.distillation.tdm import (
+    effective_huber_c,
+    flow_renoise,
+    sample_interval,
+    velocity_to_x0,
+)
+from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
 
 from .diffusers_impl import PPODiffusersFSDPEngine
 
 
 @EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu", "mlu"])
 class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
-    """Diffusers FSDP engine placeholder for TDM.
+    """Diffusers FSDP engine with independent student and fake-score updates."""
 
-    TDM updates a trainable student and a trainable fake score against a frozen
-    teacher, so the engine owns its own update order and optimizer pair instead
-    of the PPO forward/backward contract. Inference (``infer_batch``) is inherited
-    unchanged. Phase B implements the three-role update; until then any training
-    update fails closed rather than silently running PPO.
-    """
+    def _build_model_optimizer(self):
+        super()._build_model_optimizer()
+        if not self._is_lora:
+            raise ValueError("TDM requires model.lora_rank > 0 (student, fake and ema adapters).")
+        if self.engine_config.strategy != "fsdp2" and not self.engine_config.get("use_orig_params", False):
+            raise ValueError(
+                "TDM needs disjoint adapter parameters for two optimizers; use strategy=fsdp2 "
+                "or engine.use_orig_params=true."
+            )
+        # The base optimizer covers every parameter; replace it with a student-only
+        # optimizer before initialize() builds the checkpoint manager.
+        student_params = self._active_adapter_trainable_params("default")
+        if not student_params:
+            raise ValueError("TDM found no trainable 'default' adapter parameters.")
+        self.optimizer = build_optimizer(student_params, self.optimizer_config)
+        self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
+        self.fake_optimizer = None
+        self.fake_lr_scheduler = None
+        self._active_adapter_trainable_params("default")
 
-    def forward_backward_batch(
-        self, data: TensorDict, loss_function: Callable, forward_only: bool = False
-    ) -> list[TensorDict]:
-        raise NotImplementedError(
-            "TDM training updates are not implemented yet (Phase B). The TDM engine must run the "
-            "fake-score and student optimizer steps against the frozen teacher instead of PPO."
+    def train_batch(self, data: TensorDict, loss_function: Callable) -> dict:
+        """Run one TDM update; the two optimizer steps happen inside the batch."""
+        return self.forward_backward_batch(data, loss_function, forward_only=False)
+
+    def _ensure_fake_optimizer(self, data: TensorDict) -> None:
+        if self.fake_optimizer is not None:
+            return
+        lr = tu.get_non_tensor_data(data, "tdm_fake_score_lr", default=None)
+        if lr is None:
+            raise KeyError("TDM requires tdm_fake_score_lr in the training batch.")
+        betas = tuple(tu.get_non_tensor_data(data, "tdm_fake_score_betas", default=(0.0, 0.999)))
+        config = replace(self.optimizer_config, lr=float(lr), betas=betas)
+        params = self._active_adapter_trainable_params("fake")
+        if not params:
+            raise ValueError("TDM found no trainable 'fake' adapter parameters.")
+        self.fake_optimizer = build_optimizer(params, config)
+        self.fake_lr_scheduler = self._build_lr_scheduler(self.fake_optimizer)
+        self._active_adapter_trainable_params("default")
+
+    def _optimizer_step(self, optimizer, lr_scheduler, clip_grad: float) -> float:
+        saved_optimizer, saved_config = self.optimizer, self.optimizer_config
+        self.optimizer = optimizer
+        self.optimizer_config = replace(saved_config, clip_grad=clip_grad)
+        try:
+            grad_norm = self.optimizer_step()
+        finally:
+            self.optimizer, self.optimizer_config = saved_optimizer, saved_config
+        if lr_scheduler is not None:
+            lr_scheduler.step()
+        return grad_norm
+
+    def _model_inputs(self, micro_batch: TensorDict, latents: torch.Tensor, timesteps: torch.Tensor):
+        step_batch = micro_batch.copy()
+        step_batch["all_latents"] = latents.unsqueeze(1)
+        step_batch["all_timesteps"] = timesteps.unsqueeze(1)
+        return self.prepare_model_inputs(step_batch, 0)
+
+    def _sigma(self, timesteps: torch.Tensor) -> torch.Tensor:
+        sigmas = self.scheduler.sigmas.to(device=timesteps.device, dtype=torch.float32)
+        return sigmas[timesteps.long().clamp(0, sigmas.numel() - 1)]
+
+    def _tdm_microbatch(self, micro_batch: TensorDict, metrics: dict[str, list[float]]) -> None:
+        from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss
+
+        latents = micro_batch["all_latents"]
+        timesteps = micro_batch["all_timesteps"]
+        if timesteps.shape[1] == latents.shape[1] - 1:
+            timesteps = torch.cat([timesteps, torch.zeros_like(timesteps[:, :1])], dim=1)
+        batch_size = latents.shape[0]
+        generator = torch.Generator(device=latents.device)
+        generator.manual_seed(int(tu.get_non_tensor_data(micro_batch, "tdm_seed", default=0)))
+        index, tau, _, _ = sample_interval(timesteps[0], batch_size, generator)
+        tau = tau.clamp_min(1)
+        rows = torch.arange(batch_size, device=latents.device)
+        boundary_t = timesteps[rows, index]
+        x_boundary = latents[rows, index]
+        sigma_boundary = self._sigma(boundary_t)
+        sigma_tau = self._sigma(tau)
+        noise = torch.randn(x_boundary.shape, generator=generator, device=x_boundary.device, dtype=x_boundary.dtype)
+
+        pos_boundary, _ = self._model_inputs(micro_batch, x_boundary, boundary_t)
+
+        with torch.no_grad(), self.use_adapter("default"):
+            velocity = diffusion_forward(self.module, self.model_config, pos_boundary, None)
+            anchor = velocity_to_x0(x_boundary, velocity, sigma_boundary)
+
+        x_tau = flow_renoise(anchor, sigma_tau, noise)
+        pos_tau, negative_tau = self._model_inputs(micro_batch, x_tau, tau)
+
+        self._ensure_fake_optimizer(micro_batch)
+        clip_grad = float(tu.get_non_tensor_data(micro_batch, "tdm_max_grad_norm", default=1.0))
+        student_lr = tu.get_non_tensor_data(micro_batch, "tdm_student_lr", default=None)
+        if student_lr is not None:
+            for group in self.optimizer.param_groups:
+                group["lr"] = float(student_lr)
+
+        with self.use_adapter("fake"):
+            velocity_fake = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau)
+        loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
+        loss_fake.backward()
+        fake_grad_norm = self._optimizer_step(self.fake_optimizer, self.fake_lr_scheduler, clip_grad)
+        metrics["tdm/fake_grad_norm"].append(fake_grad_norm)
+
+        guidance = float(tu.get_non_tensor_data(micro_batch, "tdm_teacher_guidance_scale", default=1.0))
+        if guidance > 1.0 and negative_tau is None:
+            raise ValueError("TDM teacher guidance > 1 requires negative prompt embeds in the rollout batch.")
+        with torch.no_grad(), self.use_adapter("reference"):
+            velocity_cond = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            velocity_uncond = diffusion_forward(self.module, self.model_config, negative_tau, None)
+        velocity_teacher = standard_cfg(velocity_cond, velocity_uncond, guidance)
+        teacher_x0 = velocity_to_x0(x_tau, velocity_teacher, sigma_tau)
+        with torch.no_grad(), self.use_adapter("fake"):
+            velocity_fake_score = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            fake_x0_score = velocity_to_x0(x_tau, velocity_fake_score, sigma_tau)
+
+        with self.use_adapter("default"):
+            velocity_student = diffusion_forward(self.module, self.model_config, pos_boundary, None)
+            student_x0 = velocity_to_x0(x_boundary, velocity_student, sigma_boundary)
+        huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
+        if huber_c is None:
+            huber_c = float(effective_huber_c(student_x0[0].numel()))
+        loss_student, student_metrics = TDMLoss.compute_loss(
+            stage="student",
+            student_x0=student_x0,
+            teacher_x0=teacher_x0,
+            fake_x0=fake_x0_score,
+            sigma=sigma_tau,
+            huber_c=float(huber_c),
+            score_weight=tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0),
+            normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
         )
+        loss_student.backward()
+        student_grad_norm = self._optimizer_step(self.optimizer, self.lr_scheduler, clip_grad)
+        metrics["tdm/student_grad_norm"].append(student_grad_norm)
+
+        decay = tu.get_non_tensor_data(micro_batch, "tdm_ema_decay", default=None)
+        if decay is not None and "ema" in tuple(self.model_config.get("policy_state_adapters", ())):
+            self.ema_update_adapter("default", "ema", float(decay))
+
+        for key, value in {**fake_metrics, **student_metrics}.items():
+            metrics[key].append(float(value))
+
+    def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only: bool = False) -> dict:
+        if forward_only:
+            raise NotImplementedError("TDM validation uses the rollout path, not forward-only training.")
+        micro_batches, _ = prepare_micro_batches(
+            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+        )
+        metrics: dict[str, list[float]] = defaultdict(list)
+        for micro_batch in micro_batches:
+            self._tdm_microbatch(micro_batch, metrics)
+        return {"metrics": {name: sum(values) / len(values) for name, values in metrics.items() if values}}
