@@ -140,22 +140,25 @@ def omni_distillation_ppo_loss(
 ):
     """Same entry as verl's ``distillation_ppo_loss``: logits processor + final
     policy loss, with hidden modes dispatched to the chunked nitrobrew kernel,
-    and a guard for a microbatch whose rows are all fully masked.
+    and a guard for a final-loss microbatch whose rows are all fully masked.
 
     The duplex failure-tolerance path retains failed or pacing-corrupted
     episodes as fully masked rows; a microbatch can consist entirely of them.
     Verl's estimator then reduces the masked selection with ``min()``/``max()``
     and raises on the empty tensor, aborting the actor update. The guard
     returns a finite, gradient-connected zero loss instead, so every FSDP rank
-    runs the same forward/backward and stays synchronized."""
-    if data is not None and not _has_valid_response_positions(data):
-        return _zero_action_loss(model_output)
-
+    runs the same forward/backward and stays synchronized — in the final-loss
+    call only: the hidden-state logits processor enters with ``student_logits``
+    set and ``model_output=None`` and must keep producing logits-processor
+    outputs whatever the masks hold."""
     loss_mode = distillation_config.distillation_loss.loss_mode
     use_hidden = loss_mode in HIDDEN_STATE_LOSS_MODES
 
     if student_logits is not None and use_hidden:
         return _compute_nitrobrew_in_logits_processor(distillation_config, data, student_logits, data_format)
+
+    if data is not None and not _has_valid_response_positions(data):
+        return _zero_action_loss(model_output)
 
     return distillation_ppo_loss(
         config,
