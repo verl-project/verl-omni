@@ -113,7 +113,7 @@ async def _timed_await(name: str, timings: dict, coro):
 
 def _is_nvidia_cuda_runtime() -> bool:
     """Return True only when an NVIDIA CUDA runtime (not ROCm/HIP) is available."""
-    return bool(is_cuda_available and getattr(torch.version, "cuda", None) and not getattr(torch.version, "hip", None))
+    return bool(is_cuda_available and not getattr(torch.version, "hip", None))
 
 
 def _resolve_update_weights_mode(mode: str, rollout_config: Any) -> str:
