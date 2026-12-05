@@ -123,7 +123,10 @@ def validate_distillation_config(config) -> None:
             "A distillation loss is active but no teacher is configured; set distillation.enabled=true "
             "and distillation.teacher_models.teacher_model.model_path."
         )
-    if enabled:
+    # TDM keeps the student rollout unguided and forces negative prompt encoding in
+    # its rollout adapter so the engine can run the teacher CFG; the rollout guidance
+    # check below is a distill_kl requirement.
+    if enabled and not is_tdm:
         student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
         inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
         for name, teacher in config.distillation.teacher_models.items():

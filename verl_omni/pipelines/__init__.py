@@ -37,6 +37,7 @@ from . import (
     sd3_dgpo,
     sd3_dpo,
     sd3_flow_grpo,
+    sd3_tdm,
     wan22_dance_grpo,
 )
 from .bagel_flow_grpo import *  # noqa: F401, F403
@@ -63,6 +64,7 @@ from .sd3_crd import *  # noqa: F401, F403
 from .sd3_dgpo import *  # noqa: F401, F403
 from .sd3_dpo import *  # noqa: F401, F403
 from .sd3_flow_grpo import *  # noqa: F401, F403
+from .sd3_tdm import *  # noqa: F401, F403
 from .wan22_dance_grpo import *  # noqa: F401, F403
 
 __all__ = list(qwen3_omni.__all__)
