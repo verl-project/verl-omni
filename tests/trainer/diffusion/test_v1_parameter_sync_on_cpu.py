@@ -21,6 +21,7 @@ from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 from verl import DataProto
 from verl.experimental.separation.engine_workers import DetachActorWorker
+from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
@@ -183,7 +184,9 @@ def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
     """Duplicated pad rows from _balance_batch must not feed the loss (#561)."""
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    dispatch = [DispatchInfo(dp_rank=rank, is_mp_src=src) for rank in range(4) for src in (True, False)]
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: dispatch)
+    assert trainer._actor_dp_size == 4
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {

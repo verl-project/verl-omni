@@ -19,15 +19,11 @@ This adapter supplies prompt-only modality masks and converts fused expert
 weights to the per-expert layout used by vLLM-Omni for full-weight updates.
 """
 
-import inspect
-import logging
 from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
 from tensordict import TensorDict
-
-logger = logging.getLogger(__name__)
 
 _MODEL_TYPE = "qwen3_omni_moe"
 _MODALITY_TOKEN_ATTRS = {
@@ -48,44 +44,6 @@ _MODALITY_TENSOR_KEYS = {
 }
 
 
-def patch_veomni_causal_mask_kwargs() -> bool:
-    """Drop ``create_causal_mask`` kwargs the pinned Transformers no longer takes.
-
-    veomni's generated ``qwen3_omni_moe`` modeling targets an older
-    ``create_causal_mask`` signature that still accepted ``cache_position``.
-    Transformers removed it, so the Thinker forward raises ``TypeError`` on every
-    log-prob and training pass. Rebind the module-level symbol to a wrapper that
-    removes only the obsolete ``cache_position`` argument.
-
-    This shim is specific to VeOmni 0.1.12's generated GPU model: the masked
-    signature was re-verified at Transformers 5.19.0, and end-to-end behavior
-    was last validated at Transformers 5.14.1. It is not a general
-    compatibility layer for other signatures.
-
-    Returns True when the shim was installed, False when it is unnecessary.
-    """
-
-    from transformers.masking_utils import create_causal_mask
-    from veomni.models.transformers.qwen3_omni_moe.generated import (
-        patched_modeling_qwen3_omni_moe_gpu as veomni_modeling,
-    )
-
-    supported = set(inspect.signature(create_causal_mask).parameters)
-    if "cache_position" in supported:
-        return False
-    if getattr(veomni_modeling.create_causal_mask, "_verl_omni_kwarg_shim", False):
-        return False
-
-    def create_causal_mask_compat(**kwargs):
-        kwargs.pop("cache_position", None)
-        return create_causal_mask(**kwargs)
-
-    create_causal_mask_compat._verl_omni_kwarg_shim = True
-    veomni_modeling.create_causal_mask = create_causal_mask_compat
-    logger.info("Patched VeOmni Qwen3-Omni create_causal_mask to omit cache_position.")
-    return True
-
-
 def _get_thinker_config(config: Any) -> Any:
     return getattr(config, "thinker_config", config)
 
@@ -98,7 +56,7 @@ def build_modality_masks(
 ) -> dict[str, torch.Tensor]:
     """Build the placeholder masks veomni's Thinker forward asserts on.
 
-    The generated forward pops ``image_mask`` / ``video_mask`` / ``audio_mask``
+    The Thinker forward pops ``image_mask`` / ``video_mask`` / ``audio_mask``
     and ``masked_scatter``s encoder outputs onto exactly those positions, so a
     modality whose feature tensor is in the batch needs a mask over its
     placeholder tokens and every other modality needs an all-false mask.
@@ -148,7 +106,7 @@ def build_modality_masks(
 def validate_thinker_only(module: torch.nn.Module, excluded_modules: Iterable[str]) -> None:
     """Reject speech-generation modules before constructing the optimizer.
 
-    VeOmni 0.1.12 builds only the Thinker even for Instruct configs. Check the
+    VeOmni builds only the Thinker even for Instruct configs. Check the
     loaded graph as well, so a different modeling backend or future release
     cannot silently include speech-generation parameters in training.
     """
@@ -252,7 +210,6 @@ def setup_backend(model_config, engine_config) -> None:
 
     from verl.workers.engine.veomni.utils import MOE_PARAM_HANDERS
 
-    patch_veomni_causal_mask_kwargs()
     MOE_PARAM_HANDERS[_MODEL_TYPE] = map_qwen3_omni_moe_param
 
 

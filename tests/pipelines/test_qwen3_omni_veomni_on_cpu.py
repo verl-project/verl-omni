@@ -13,10 +13,8 @@
 # limitations under the License.
 
 import importlib.util
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -185,40 +183,30 @@ def test_map_qwen3_omni_moe_param_accepts_single_row_slot_probe():
     assert list(mapped) == ["thinker.model.layers.0.mlp.experts.3.down_proj.weight"]
 
 
-def test_causal_mask_shim_drops_only_cache_position():
-    def create_causal_mask(config, inputs_embeds):
-        return config, inputs_embeds
+def test_standalone_thinker_forward_is_causal_on_cpu():
+    pytest.importorskip("veomni")
+    from veomni.models.transformers.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextModel
 
-    modeling = SimpleNamespace(create_causal_mask=create_causal_mask)
-    with patch.dict(
-        sys.modules,
-        {
-            "transformers.masking_utils": SimpleNamespace(create_causal_mask=create_causal_mask),
-            "veomni.models.transformers.qwen3_omni_moe.generated": SimpleNamespace(
-                patched_modeling_qwen3_omni_moe_gpu=modeling
-            ),
-        },
-    ):
-        assert adapter.patch_veomni_causal_mask_kwargs()
-        assert modeling.create_causal_mask(config=1, inputs_embeds=2, cache_position=None) == (1, 2)
-        assert not adapter.patch_veomni_causal_mask_kwargs()
-        with pytest.raises(TypeError):
-            modeling.create_causal_mask(config=1, inputs_embeds=2, unknown=True)
+    from tests.special_e2e.build_qwen3_omni_tiny_random import _build_tiny_config
 
-
-def test_causal_mask_shim_leaves_compatible_signature_unchanged():
-    def create_causal_mask(config, inputs_embeds, cache_position=None):
-        return config, inputs_embeds, cache_position
-
-    modeling = SimpleNamespace(create_causal_mask=create_causal_mask)
-    with patch.dict(
-        sys.modules,
-        {
-            "transformers.masking_utils": SimpleNamespace(create_causal_mask=create_causal_mask),
-            "veomni.models.transformers.qwen3_omni_moe.generated": SimpleNamespace(
-                patched_modeling_qwen3_omni_moe_gpu=modeling
-            ),
-        },
-    ):
-        assert not adapter.patch_veomni_causal_mask_kwargs()
-        assert modeling.create_causal_mask is create_causal_mask
+    tiny = _build_tiny_config(256, num_hidden_layers=1)
+    ops = {
+        "attn_implementation": "eager",
+        "rms_norm_implementation": "eager",
+        "gated_mlp_implementation": "eager",
+        "rotary_pos_emb_implementation": "eager",
+        "moe_implementation": "eager",
+    }
+    config = Qwen3OmniMoeConfig(**tiny.to_dict(), ops_implementation=ops)
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.random.default_generator.manual_seed(42)
+        model = Qwen3OmniMoeThinkerTextModel(config.thinker_config.text_config).eval()
+        tokens = torch.tensor([[1, 2, 3], [1, 2, 4], [4, 2, 3]])
+        states = model(tokens, use_cache=False).last_hidden_state
+    assert states.isfinite().all()
+    original, changed_suffix, changed_prefix = states
+    torch.testing.assert_close(original[:2], changed_suffix[:2])
+    assert not torch.allclose(original[-1], changed_suffix[-1])
+    # Per-expert GEMMs can introduce roundoff even when the last token receives no attention.
+    assert not torch.allclose(original[-1], changed_prefix[-1], rtol=1e-4, atol=1e-4)

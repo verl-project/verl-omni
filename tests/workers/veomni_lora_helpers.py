@@ -35,6 +35,7 @@ def make_veomni_engine(
     engine = object.__new__(VeOmniDiffusionEngine)
     engine.module = module
     engine._is_offload_param = False
+    engine._parallel_state = None
     engine._is_lora = lora_rank > 0 or lora_adapter_path is not None
     # DiffusionModelConfig.__post_init__ does I/O; set the fields under test directly.
     model_config = object.__new__(DiffusionModelConfig)

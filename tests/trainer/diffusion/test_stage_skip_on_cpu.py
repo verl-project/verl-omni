@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -25,7 +26,6 @@ from omegaconf.errors import ConfigKeyError
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.utils.skip import SkipManager
 from verl.utils.skip.rollout_skip import RolloutTqSkip
 
@@ -37,7 +37,13 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
 )
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
-from verl_omni.utils.skip import STAGE_SKIP_ROLES, init_skip_manager, log_skip_summary, skip_stage_metrics
+from verl_omni.utils.skip import (
+    STAGE_SKIP_ROLES,
+    annotate_stage,
+    init_skip_manager,
+    log_skip_summary,
+    skip_stage_metrics,
+)
 from verl_omni.utils.skip.stage_skip import DiffusionRolloutSkip
 
 DUMP_DIR = "dump"
@@ -92,13 +98,13 @@ class DummyTrainer:
     def _bump(self, role: str) -> None:
         self.calls[role] = self.calls.get(role, 0) + 1
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def compute_old_log_prob(self, data: DataProto) -> DataProto:
         value = 7.0 + self.calls.get("old_log_prob", 0)  # per-call distinct so replay mismatches are visible
         self._bump("old_log_prob")
         return DataProto.from_single_dict(data={"old_log_probs": torch.full((len(data.batch["x"]), 2), value)})
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def update_actor(self, data: DataProto) -> DataProto:
         self._bump("actor_update")
         return DataProto.from_single_dict(data={}, meta_info={"metrics": {"actor/loss": 1.0}})
@@ -473,8 +479,8 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     assert injected == {"x_0_0": 0, "x_1_0": 1, "y_0_0": 2, "y_1_0": 3}
 
 
-def test_v0_rollout_replays_through_verl_agent_loop_hook(tmp_path, reset_skip_manager):
-    """The V0 trainer calls verl's annotated AgentLoopManager.generate_sequences directly."""
+def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager):
+    """A cache hit bypasses the V0 trainer's agent loop."""
     skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
     config = make_config(tmp_path, skip=skip)
     init_skip_manager(config)
@@ -486,9 +492,26 @@ def test_v0_rollout_replays_through_verl_agent_loop_hook(tmp_path, reset_skip_ma
     prompts = DataProto.from_single_dict(data={"x": torch.zeros(1, 4)})
     prompts.non_tensor_batch["uid"] = ["fresh-uid"]
 
-    replayed = AgentLoopManager.generate_sequences(None, prompts)
+    replayed = BaseRayDiffusionTrainer._generate_sequences(None, prompts)
     torch.testing.assert_close(replayed.batch["responses"], torch.ones(1, 4))
     assert replayed.non_tensor_batch["uid"] == ["fresh-uid"]
+
+
+def test_composite_rollout_replay_restamps_each_stream(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
+    config.trainer.train_ar = True
+    config.actor_rollout_ref.rollout = {"m": 1, "n": 2}
+    init_skip_manager(config)
+    SkipManager.set_step(1)
+    manager = SimpleNamespace(generate_sequences=lambda prompts: (_batch(2), _batch(4)))
+    trainer = SimpleNamespace(async_rollout_manager=manager)
+    prompts = _batch(2)
+    BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    prompts.non_tensor_batch["uid"] = np.array(["a", "b"], dtype=object)
+    manager.generate_sequences = lambda prompts: pytest.fail("expected a cache hit")
+    ar, diffusion = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    assert list(ar.non_tensor_batch["uid"]) == ["a", "b"]
+    assert list(diffusion.non_tensor_batch["uid"]) == ["a", "a", "b", "b"]
 
 
 def _write_metrics(path: Path, rows: list[tuple[int, dict]]) -> Path:
@@ -593,8 +616,6 @@ def test_diffusion_rollout_skip_restamps_input_metadata(tmp_path, reset_skip_man
 @pytest.mark.parametrize("keyword_prompts", [False, True])
 @pytest.mark.parametrize("malformed", ["tuple", "row_count"])
 def test_diffusion_rollout_rejects_invalid_cache_before_restamping(tmp_path, monkeypatch, keyword_prompts, malformed):
-    from verl.utils.skip.rollout_skip import RolloutSkip
-
     skip = DiffusionRolloutSkip(
         OmegaConf.create({"enable": True, "dump_dir": str(tmp_path), "steps": [1], "action": "cache"}),
         make_config(tmp_path),
@@ -602,7 +623,7 @@ def test_diffusion_rollout_rejects_invalid_cache_before_restamping(tmp_path, mon
     cached = _batch(1)
     cached.non_tensor_batch["uid"] = ["cached-uid"]
     result = (cached, {}) if malformed == "tuple" else cached
-    monkeypatch.setattr(RolloutSkip, "warp_function", lambda *args, **kwargs: result)
+    monkeypatch.setattr(DataProto, "load_from_disk", lambda path: result)
     prompts = _batch(2)
     prompts.non_tensor_batch["uid"] = ["fresh-0", "fresh-1"]
     args, kwargs = ((None,), {"prompts": prompts}) if keyword_prompts else ((None, prompts), {})
