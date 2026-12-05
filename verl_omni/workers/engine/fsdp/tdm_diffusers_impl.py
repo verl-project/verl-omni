@@ -44,7 +44,7 @@ from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
 from .diffusers_impl import DIFFUSION_ENGINE_DEVICES, PPODiffusersFSDPEngine
 
 
-@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=DIFFUSION_ENGINE_DEVICES)
+@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=list(DIFFUSION_ENGINE_DEVICES))
 class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
     """Diffusers FSDP engine with independent student and fake-score updates."""
 
@@ -119,13 +119,18 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         batch_size = latents.shape[0]
         generator = torch.Generator(device=latents.device)
         generator.manual_seed(int(tu.get_non_tensor_data(micro_batch, "tdm_seed", default=0)))
-        index, tau, _, _ = sample_interval(timesteps[0], batch_size, generator)
-        tau = tau.clamp_min(1)
+        index, tau, low, high = sample_interval(timesteps[0], batch_size, generator)
         rows = torch.arange(batch_size, device=latents.device)
         boundary_t = timesteps[rows, index]
         x_boundary = latents[rows, index]
-        sigma_boundary = self._sigma(boundary_t)
-        sigma_tau = self._sigma(tau)
+        # The scheduler holds the K+1 step grid, not per-timestep sigmas; interpolate
+        # within the sampled interval instead of indexing by the raw timestep.
+        grid_sigmas = self.scheduler.sigmas.to(device=latents.device, dtype=torch.float32)
+        idx = index.clamp(0, grid_sigmas.numel() - 2)
+        sigma_boundary = grid_sigmas[idx]
+        sigma_next = grid_sigmas[idx + 1]
+        span = (high - low).float().clamp_min(1)
+        sigma_tau = sigma_boundary + (sigma_next - sigma_boundary) * ((tau - low).float() / span)
         noise = torch.randn(x_boundary.shape, generator=generator, device=x_boundary.device, dtype=x_boundary.dtype)
 
         pos_boundary, _ = self._model_inputs(micro_batch, x_boundary, boundary_t)
@@ -206,4 +211,6 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         metrics: dict[str, list[float]] = defaultdict(list)
         for micro_batch in micro_batches:
             self._tdm_microbatch(micro_batch, metrics)
-        return {"metrics": {name: sum(values) / len(values) for name, values in metrics.items() if values}}
+        metrics_out = {name: list(values) for name, values in metrics.items() if values}
+        losses = [float(value) for value in metrics_out.get("tdm/loss", [0.0])]
+        return {"loss": losses, "metrics": metrics_out, "model_output": None}

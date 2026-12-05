@@ -18,6 +18,7 @@ sampling, weight sync at step end) because its student/fake-score/teacher
 update is owned by the model engine registered for ``model_type=tdm_model``.
 """
 
+import torch
 from verl import DataProto
 from verl.utils import tensordict_utils as tu
 from verl.utils.debug import marked_timer
@@ -33,6 +34,13 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 @register_diffusion_trainer("tdm")
 class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
     """TDM v1 trainer; the three-role update is delegated to the TDM engine."""
+
+    def _compute_metrics(self, batch_meta, metrics, timing_raw, global_steps, epoch):
+        """TDM is reward-free; skip the PG reward/advantage metric fields."""
+        metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
+        for key, value in timing_raw.items():
+            metrics.setdefault(f"timing/{key}", value)
+        return metrics
 
     def get_reward_handles(self):
         """TDM is reward-free; never build or call reward workers."""
@@ -85,6 +93,10 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         """Run one reward-free TDM update on an already sampled batch."""
         if data is None:
             data = self._read_training_batch(batch_meta)
+        if "sample_level_rewards" not in data.batch:
+            data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
+        if "sample_level_scores" not in data.batch:
+            data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._tdm_update_actor(data)
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
