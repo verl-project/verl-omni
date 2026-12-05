@@ -177,8 +177,8 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         with self.use_adapter("default"):
             velocity_student = diffusion_forward(self.module, self.model_config, pos_boundary, None)
             student_x0 = velocity_to_x0(
-            x_boundary.to(velocity_student.device), velocity_student, sigma_boundary.to(velocity_student.device)
-        )
+                x_boundary.to(velocity_student.device), velocity_student, sigma_boundary.to(velocity_student.device)
+            )
         huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
         if huber_c is None:
             huber_c = float(effective_huber_c(student_x0[0].numel()))
@@ -191,8 +191,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             huber_c=float(huber_c),
             # lambda_tau from the paper: convert the score difference back to the x0 scale
             # (student + (teacher - fake)), matching the official demo target.
-            score_weight=lambda_tau
-            * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
+            score_weight=lambda_tau * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
             normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
         )
         loss_student.backward()
