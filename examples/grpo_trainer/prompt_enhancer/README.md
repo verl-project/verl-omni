@@ -111,8 +111,9 @@ The synchronous Linux runner checks aggregate GPU capacity before placement.
 `prompt_enhancer.batch_timeout` bounds each sampling worker batch and driver
 queue requests. Both default to 3600 seconds. `generator.timeout` covers one
 HTTP request including queueing and defaults to 900 seconds. All three must be
-finite and positive. Started replicas share up to 10 seconds for graceful
-shutdown, capped by the startup timeout. Failed generator startup goes
+finite and positive. Reward workers and started generator replicas each
+have a separate shutdown deadline of up to 10 seconds per service, capped
+by the startup timeout, before forced release. Failed generator startup goes
 directly to actor and placement group cleanup.
 
 ## Verification
@@ -138,9 +139,10 @@ one prompt before training and after each of two updates, and checks that
 only AR replicas participate in checkpoint synchronization.
 
 Only this script loads `tests/special_e2e/pe_smoke` through Ray. Keep that
-directory on the launch host. The vLLM worker extension hashes resident LoRA
-tensors on each TP rank. It requires AR DP=1 because vLLM 0.33 returns only
-one DP result for this RPC. The digest must change after each update and stay
-the same between validation and the next rollout. Check the logs for finite
+directory on the launch host. The vLLM worker extension hashes the active LoRA
+slot on each TP rank. It requires AR DP=1 because vLLM 0.33 returns only
+one DP result for this RPC. Corresponding TP ranks must agree across replicas.
+At least one rank must change after each update. All ranks must stay the
+same between validation and the next rollout. Check the logs for finite
 gradients and the final checkpoint. Two updates exercise synchronization
 without establishing convergence.

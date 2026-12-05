@@ -56,6 +56,9 @@ def test_image_prompt_preserves_the_description_after_repeated_headings():
     assert extract_pe_prompt(response) == description
     assert extract_prompt([response]) == ["**\n\n" + description]
 
+    assert extract_pe_prompt("**Revised Prompt:**\nDraft cat.\n\nRevised Prompt: Final dog.") == "Final dog."
+    assert extract_pe_prompt("**Final Revised Prompt:**\n\n") == ""
+
 
 @pytest.fixture(scope="module")
 def recipe():

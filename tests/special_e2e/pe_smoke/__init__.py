@@ -54,16 +54,21 @@ class SmokeAgentLoopManager(PromptEnhancerAgentLoopManager):
         refs = [server.collective_rpc.remote("pe_adapter_digest", args=(VLLM_LORA_INT_ID,)) for server in self.servers]
         ranks = ray.get(refs, timeout=self.config.prompt_enhancer.batch_timeout)
         tp = self.config.actor_rollout_ref.rollout.tensor_model_parallel_size
-        if any(len(group) != tp for group in ranks):
-            raise RuntimeError(f"Expected {tp} adapter digests per AR replica")
-        digests = [digest for group in ranks for digest in group]
-        print(f"PE AR adapter digests at step {step}: {digests}", flush=True)
+        policies = []
+        for group in ranks:
+            ordered = sorted(group)
+            if [rank for rank, _ in ordered] != list(range(tp)):
+                raise RuntimeError(f"Expected one adapter digest per TP rank, got {group}")
+            policies.append(tuple(digest for _, digest in ordered))
+        print(f"PE AR adapter digests at step {step}: {policies}", flush=True)
+        policy = policies[0]
+        if any(other != policy for other in policies[1:]):
+            raise RuntimeError(f"AR replicas disagree at step {step}: {policies}")
         if self.previous is not None:
             previous_step, previous = self.previous
-            for old, new in zip(previous, digests, strict=True):
-                if (step == previous_step) != (old == new):
-                    raise RuntimeError(f"Unexpected AR adapter change or missed update at {previous_step} -> {step}")
-        self.previous = step, digests
+            if (step == previous_step) != (policy == previous):
+                raise RuntimeError(f"Unexpected AR adapter change or missed update at {previous_step} -> {step}")
+        self.previous = step, policy
 
     def generate_sequences(self, prompts: TensorDict) -> None:
         validate = "validate" in prompts and prompts["validate"]

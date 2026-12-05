@@ -69,11 +69,17 @@ class _VisualRewards(OmniRewardLoopManager):
         return self.reward_loop_workers
 
 
+def _close_visual_rewards(rewards: _VisualRewards, timeout: float) -> None:
+    # Manager cancellation waits for in-flight loads. Bound the RPC wait before ExitStack kills the actors.
+    requests = [worker.close_reward_model.remote() for worker in rewards.reward_loop_worker_handles]
+    if requests:
+        ray.get(requests, timeout=timeout)
+
+
 def _start_visual_rewards(config: DictConfig, pool, services: ExitStack) -> _VisualRewards:
     rewards = _VisualRewards(config, pool, services)
-    models = rewards.multi_reward_model_manager
-    services.callback(lambda: asyncio.run(models.close_native_models()))
-    asyncio.run(models.wake_up())
+    services.callback(_close_visual_rewards, rewards, min(config.prompt_enhancer.startup_timeout, 10))
+    asyncio.run(rewards.multi_reward_model_manager.wake_up())
     if not rewards.reward_loop_worker_handles:
         raise RuntimeError("No visual reward workers were deployed")
     return rewards

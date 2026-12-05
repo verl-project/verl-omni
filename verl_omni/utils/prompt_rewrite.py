@@ -37,9 +37,16 @@ def extract_prompt(texts: list[str]) -> list[str]:
 
 def extract_pe_prompt(text: str) -> str:
     """Handle bold and consecutive headings only for the standalone rewriter."""
-    # Prefer the standard final heading when a reply also contains a bold draft.
-    bold = r"\*\*Revised Prompt(?::\*\*|\*\*:)"
-    if "Revised Prompt:\n" not in text:
-        text = re.sub(r"(?m)^[ \t]*" + bold, "Revised Prompt:", text, count=1)
-    prompt = extract_prompt([text])[0]
-    return re.sub(rf"^(?:(?:Revised Prompt:|{bold})\s*)+", "", prompt)
+    title = r"(?:Final[ \t]+)?Revised Prompt"
+    heading = rf"\*\*{title}(?::\*\*|\*\*:)|{title}:"
+    # Consume whole bold headings so their inner colon cannot match a plain heading.
+    matches = list(re.finditer(heading, text))
+    if not matches:
+        return extract_prompt([text])[0]
+    plain = [match for match in matches if not match[0].startswith("**")]
+    selected = next(
+        (match for match in plain if text.startswith(("\n", "\r\n"), match.end())),
+        (plain or matches)[0],
+    )
+    prompt = text[selected.end() :].strip()
+    return re.sub(rf"^(?:(?:{heading})\s*)+", "", prompt)
