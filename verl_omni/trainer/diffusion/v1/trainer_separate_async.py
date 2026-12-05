@@ -266,7 +266,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             replicas=self.llm_server_manager.get_replicas(),
         )
 
-    def _setup(self):
+    def _setup(self) -> None:
         super()._setup()
 
         # start_rank skips the colocated replica ranks to avoid Ray named-actor collisions.
@@ -283,13 +283,15 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
         standalone_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+        step_execution = bool(standalone_rollout_config.get("step_execution", False))
+        self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self.standalone_checkpoint_manager = OmniCheckpointEngineManager(
             config=standalone_ckpt_config,
             actor_wg=self.actor_rollout_wg,
             replicas=self.standalone_server_manager.get_replicas(),
+            pause_mode="keep" if not self.sync_compatible and not step_execution else "abort",
         )
 
-        self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self._standalone_paused = False
         if self.sync_compatible:
             logger.warning(
