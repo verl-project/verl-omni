@@ -98,13 +98,22 @@ def _validate_stage_weight_transfer_override(
     """Validate one stage's ``weight_transfer_config`` override under engine-side merge."""
     stage_id = _parse_stage_id(stage_key)
     is_allowed_stage = allowed_weight_transfer_stage_ids is None or stage_id in allowed_weight_transfer_stage_ids
-    if wt is not None and not is_allowed_stage:
+    if wt is None:
+        if allowed_weight_transfer_stage_ids is not None:
+            # Registered AR pipelines drop null stage overrides in the vLLM-Omni
+            # resolver, leaving the generated deploy YAML's omni_lora_ipc intact.
+            return
+        raise ValueError(
+            f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
+            "actor_rollout_ref.model.lora.merge='engine' requires backend='omni_lora_ipc'."
+        )
+    if not is_allowed_stage:
         raise ValueError(
             f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
             "actor_rollout_ref.model.lora.merge='engine' only enables weight transfer on "
             f"policy stage(s) {allowed_weight_transfer_stage_ids}."
         )
-    if is_allowed_stage and (wt is None or _extract_weight_transfer_backend(wt) != "omni_lora_ipc"):
+    if _extract_weight_transfer_backend(wt) != "omni_lora_ipc":
         raise ValueError(
             f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
             "actor_rollout_ref.model.lora.merge='engine' requires backend='omni_lora_ipc'."
@@ -118,7 +127,7 @@ def _validate_engine_merge_stage_overrides(
     diffusion: bool,
     allowed_weight_transfer_stage_ids: list[int] | None,
 ) -> None:
-    """Reject conflicting stage-scoped ``weight_transfer_config`` or ``lora_application`` overrides."""
+    """Reject conflicting stage-scoped weight-transfer, LoRA-application, or enable_lora overrides."""
     for overrides_key in ("stage_overrides", "stage-overrides"):
         stage_overrides = _parse_stage_overrides(mapping.get(overrides_key))
         if stage_overrides is None:
@@ -139,6 +148,11 @@ def _validate_engine_merge_stage_overrides(
                 raise ValueError(
                     f"Conflicting lora_application in {stage_label} ({lora_app!r}): "
                     "actor_rollout_ref.model.lora.merge='engine' requires lora_application='merged'."
+                )
+            if stage_map.get("enable_lora"):
+                raise ValueError(
+                    f"Conflicting enable_lora in {stage_label} ({stage_map['enable_lora']!r}): "
+                    "actor_rollout_ref.model.lora.merge='engine' disables vLLM LoRA."
                 )
 
 

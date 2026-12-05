@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from argparse import Namespace
-from enum import Enum
+from enum import StrEnum
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -51,6 +51,7 @@ from verl_omni.utils.config import LoRASettings
 from verl_omni.workers.rollout.vllm_rollout.merged_lora_sync import (
     MergedLoRASyncSession,
     RolloutWeightSyncClient,
+    WeightSyncNotDispatchedError,
     normalize_peft_config_for_merged_sync,
 )
 from verl_omni.workers.rollout.vllm_rollout.utils import vLLMOmniColocateWorkerExtension
@@ -220,6 +221,7 @@ def test_engine_merge_validates_stage_scoped_overrides(monkeypatch):
                 "0": {
                     "weight_transfer_config": {"backend": "omni_lora_ipc"},
                     "lora_application": "merged",
+                    "enable_lora": False,
                 }
             }
         }
@@ -228,6 +230,38 @@ def test_engine_merge_validates_stage_scoped_overrides(monkeypatch):
     DiffusionStrategy(good_diff_server)._apply_engine_merge_engine_args(diff_engine_args, diffusion=True)
     assert diff_engine_args["weight_transfer_config"] == {"backend": "omni_lora_ipc"}
     assert diff_engine_args["lora_application"] == "merged"
+
+    # Registered AR path treats null policy-stage weight_transfer_config as unset (keeps deploy YAML's omni_lora_ipc).
+    null_policy_ar = _strategy_server("engine")
+    null_policy_ar.config.engine_kwargs = {
+        "vllm_omni": {"stage_overrides": {"0": {"weight_transfer_config": None, "enable_lora": False}}}
+    }
+    null_ar_strategy = ARStrategy(null_policy_ar)
+    null_ar_kwargs: dict = {}
+    null_ar_strategy._write_deploy_config(null_ar_kwargs, "qwen3_omni_moe", Qwen3OmniRolloutAdapter, "full")
+    try:
+        null_ar_strategy.prepare_engine_args({}, Namespace())
+        deploy_cfg = load_deploy_config(null_ar_kwargs["deploy_config"])
+        assert deploy_cfg.stages[0].engine_extras["weight_transfer_config"] == {"backend": "omni_lora_ipc"}
+    finally:
+        null_policy_ar._temp_deploy_ctx.cleanup()
+
+    # Generic diffusion path still rejects null weight_transfer_config because it would clobber the flat config.
+    null_diff_server = _strategy_server("engine")
+    null_diff_server.config.engine_kwargs = {"vllm_omni": {"stage_overrides": {"0": {"weight_transfer_config": None}}}}
+    with pytest.raises(ValueError, match="Conflicting weight_transfer_config"):
+        DiffusionStrategy(null_diff_server)._apply_engine_merge_engine_args({}, diffusion=True)
+
+    # Truthy stage-scoped enable_lora is rejected under engine merge on both AR and diffusion paths.
+    enable_lora_ar = _strategy_server("engine")
+    enable_lora_ar.config.engine_kwargs = {"vllm_omni": {"stage_overrides": {"0": {"enable_lora": True}}}}
+    with pytest.raises(ValueError, match="Conflicting enable_lora"):
+        ARStrategy(enable_lora_ar)._write_deploy_config({}, "qwen3_omni_moe", Qwen3OmniRolloutAdapter, "full")
+
+    enable_lora_diff = _strategy_server("engine")
+    enable_lora_diff.config.engine_kwargs = {"vllm_omni": {"stage_overrides": {"0": {"enable_lora": True}}}}
+    with pytest.raises(ValueError, match="Conflicting enable_lora"):
+        DiffusionStrategy(enable_lora_diff)._apply_engine_merge_engine_args({}, diffusion=True)
 
 
 @pytest.mark.parametrize("merge", [False, True])
@@ -469,7 +503,7 @@ def test_http_server_abort_fails_closed_on_worker_error_replies(bad_reply):
 def test_normalize_peft_config_handles_sets_tuples_and_enums():
     """PEFT config normalization sorts sets, unwraps enums, and is msgspec-encodable."""
 
-    class _DummyEnum(str, Enum):
+    class _DummyEnum(StrEnum):
         LORA = "LORA"
 
     peft_config = {
@@ -1222,7 +1256,7 @@ def test_sync_merged_lora_cancellation_aborts_and_drains_worker_thread():
 
     async def _slow_update(update_info: dict) -> None:
         update_started.set()
-        await allow_update_return.wait()
+        await asyncio.wait_for(allow_update_return.wait(), timeout=10.0)
         await orig_update(update_info)
 
     harness.handle.update_weights = SimpleNamespace(remote=_slow_update)
@@ -1247,23 +1281,32 @@ def test_sync_merged_lora_cancellation_aborts_and_drains_worker_thread():
             ew.ActorRolloutRefWorker._sync_merged_lora_weights(worker, weights, peft_cfg, lambda op: op({}))
         )
         started_waiter = asyncio.create_task(update_started.wait())
-        done, pending = await asyncio.wait({task, started_waiter}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED)
-        for fut in pending:
-            if fut is started_waiter:
-                fut.cancel()
-        if not done:
+        try:
+            done, pending = await asyncio.wait({task, started_waiter}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED)
+            for fut in pending:
+                if fut is started_waiter:
+                    fut.cancel()
+            if not done:
+                pytest.fail("Timed out waiting for _sync_merged_lora_weights to reach update_weights.")
+            if task in done:
+                await task
+                pytest.fail("_sync_merged_lora_weights exited before reaching update_weights.")
             task.cancel()
-            pytest.fail("Timed out waiting for _sync_merged_lora_weights to reach update_weights.")
-        if task in done:
-            await task
-            pytest.fail("_sync_merged_lora_weights exited before reaching update_weights.")
-        task.cancel()
-        await asyncio.sleep(0.02)
-        # Task must stay pending until the worker thread finishes abort cleanup.
-        assert not task.done()
-        allow_update_return.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5.0)
+            await asyncio.sleep(0.02)
+            # Task must stay pending until the worker thread finishes abort cleanup.
+            assert not task.done()
+            allow_update_return.set()
+            # Use a non-cancelling deadline so a stalled abort fails promptly instead of re-cancelling.
+            done, _ = await asyncio.wait({task}, timeout=5.0)
+            if task not in done:
+                pytest.fail("Timed out waiting for cancelled _sync_merged_lora_weights to finish abort cleanup.")
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            allow_update_return.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=5.0)
 
     asyncio.run(_run())
 
@@ -1481,3 +1524,247 @@ def test_capability_registry_surfaces_named_errors_for_unsupported_models():
         _vllm_capability.AR_MERGED_LORA_REGISTRY["Qwen3OmniMoeThinkerForConditionalGeneration"].status
         is _vllm_capability.MergedLoRACapabilityStatus.SUPPORTED
     )
+
+
+@_require_vllm_omni_phase2
+def test_cancel_between_start_and_update_releases_unpublished_ipc_counters():
+    """Cancellation after ``start_weight_update`` but before ``update_weights`` dispatches releases IPC counters."""
+    import threading
+
+    harness = _CPUMergedWorkerHarness(gpu_uuid="gpu-0")
+    cancel_event = threading.Event()
+    released_handles: list[tuple] = []
+    ipc_collect_calls = 0
+    update_called = False
+    orig_start = harness.server.start_weight_update
+
+    async def _start_then_cancel(*, update_id: str | None = None) -> None:
+        await orig_start(update_id=update_id)
+        cancel_event.set()
+
+    async def _unexpected_update(update_info: dict) -> None:
+        nonlocal update_called
+        update_called = True
+
+    harness.handle.start_weight_update = SimpleNamespace(remote=_start_then_cancel)
+    harness.handle.update_weights = SimpleNamespace(remote=_unexpected_update)
+
+    def _on_ipc_collect() -> None:
+        nonlocal ipc_collect_calls
+        ipc_collect_calls += 1
+
+    session = MergedLoRASyncSession(
+        server_handle=harness.handle,
+        is_sender=True,
+        rank=0,
+        gpu_uuid="gpu-0",
+        reduce_tensor_fn=harness.make_reduce_fn(),
+        stage_tensor_fn=lambda t: t.detach().contiguous(),
+        ipc_collect_fn=_on_ipc_collect,
+        synchronize_fn=lambda: None,
+        release_ipc_counter_fn=released_handles.append,
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        weights = {"base_model.model.q_proj.lora_A.weight": torch.full((4, 8), 3.0)}
+        peft_cfg = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+        with pytest.raises(WeightSyncNotDispatchedError, match="cancelled before update_weights"):
+            await asyncio.to_thread(session.sync, weights, peft_cfg, loop=loop, cancel_event=cancel_event)
+
+    asyncio.run(_run())
+
+    assert update_called is False
+    assert any(event.startswith("abort:") for event in harness.events)
+    assert harness.active is False
+    assert len(released_handles) == 1
+    assert ipc_collect_calls == 1
+    assert session.retained_staged_tensors == ()
+
+
+@_require_vllm_omni_phase2
+def test_failure_after_update_dispatched_preserves_ipc_counters():
+    """Once ``update_weights`` dispatches, a server error must not decrement sender IPC counters."""
+    harness = _CPUMergedWorkerHarness(gpu_uuid="gpu-0")
+    released_handles: list[tuple] = []
+    ipc_collect_calls = 0
+
+    async def _failing_update(update_info: dict) -> None:
+        raise RuntimeError("receiver failed after opening handles")
+
+    harness.handle.update_weights = SimpleNamespace(remote=_failing_update)
+
+    def _on_ipc_collect() -> None:
+        nonlocal ipc_collect_calls
+        ipc_collect_calls += 1
+
+    session = MergedLoRASyncSession(
+        server_handle=harness.handle,
+        is_sender=True,
+        rank=0,
+        gpu_uuid="gpu-0",
+        reduce_tensor_fn=harness.make_reduce_fn(),
+        stage_tensor_fn=lambda t: t.detach().contiguous(),
+        ipc_collect_fn=_on_ipc_collect,
+        synchronize_fn=lambda: None,
+        release_ipc_counter_fn=released_handles.append,
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        weights = {"base_model.model.q_proj.lora_A.weight": torch.full((4, 8), 3.0)}
+        peft_cfg = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+        with pytest.raises(RuntimeError, match="receiver failed after opening handles"):
+            await asyncio.to_thread(session.sync, weights, peft_cfg, loop=loop)
+
+    asyncio.run(_run())
+
+    assert released_handles == []
+    assert ipc_collect_calls == 1
+    assert session.retained_staged_tensors == ()
+
+
+@_require_vllm_omni_phase2
+def test_silent_stage_timeout_bounds_cancel_drain_and_retains_ipc_buffers():
+    """A silent stage times out so cancel drain completes, retaining staged buffers until fenced."""
+    harness = _CPUMergedWorkerHarness(gpu_uuid="gpu-0")
+    update_started = asyncio.Event()
+    release_hung_rpcs = asyncio.Event()
+    released_handles: list[tuple] = []
+    ipc_collect_calls = 0
+
+    async def _hung_update(update_info: dict) -> None:
+        update_started.set()
+        await asyncio.wait_for(release_hung_rpcs.wait(), timeout=5.0)
+
+    async def _hung_abort(*, update_id: str | None = None) -> bool:
+        await asyncio.wait_for(release_hung_rpcs.wait(), timeout=5.0)
+        return True
+
+    harness.handle.update_weights = SimpleNamespace(remote=_hung_update)
+    harness.handle.abort_weight_update = SimpleNamespace(remote=_hung_abort)
+
+    def _on_ipc_collect() -> None:
+        nonlocal ipc_collect_calls
+        ipc_collect_calls += 1
+
+    session = MergedLoRASyncSession(
+        server_handle=harness.handle,
+        is_sender=True,
+        rank=0,
+        gpu_uuid="gpu-0",
+        reduce_tensor_fn=harness.make_reduce_fn(),
+        stage_tensor_fn=lambda t: t.detach().contiguous(),
+        ipc_collect_fn=_on_ipc_collect,
+        synchronize_fn=lambda: None,
+        release_ipc_counter_fn=released_handles.append,
+        rpc_timeout_s=0.05,
+    )
+    worker = _make_actor_worker(engine_merge=True, rollout_rank=0)
+    worker.rollout.server_handle = harness.handle
+    worker._merged_lora_sync_session = session
+
+    async def _run() -> None:
+        weights = {"base_model.model.q_proj.lora_A.weight": torch.full((4, 8), 5.0)}
+        peft_cfg = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+        task = asyncio.create_task(
+            ew.ActorRolloutRefWorker._sync_merged_lora_weights(worker, weights, peft_cfg, lambda op: op({}))
+        )
+        try:
+            await asyncio.wait_for(update_started.wait(), timeout=5.0)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=2.0)
+            if task not in done:
+                pytest.fail("Timed out draining cancelled sync against a silent stage.")
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert isinstance(exc_info.value.__cause__, TimeoutError)
+        finally:
+            release_hung_rpcs.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=5.0)
+
+    asyncio.run(_run())
+
+    assert released_handles == []
+    assert ipc_collect_calls == 0
+    assert len(session.retained_staged_tensors) == 1
+    session.release_retained_buffers()
+    assert session.retained_staged_tensors == ()
+    assert ipc_collect_calls == 1
+
+
+@_require_vllm_omni_phase2
+def test_timed_out_update_with_fenced_abort_does_not_retain_buffers():
+    """When ``abort_weight_update`` fences a timed-out chunk RPC, staged buffers are not retained."""
+    harness = _CPUMergedWorkerHarness(gpu_uuid="gpu-0")
+    release_hung_update = asyncio.Event()
+    released_handles: list[tuple] = []
+    ipc_collect_calls = 0
+
+    async def _hung_update(update_info: dict) -> None:
+        await asyncio.wait_for(release_hung_update.wait(), timeout=5.0)
+
+    harness.handle.update_weights = SimpleNamespace(remote=_hung_update)
+
+    def _on_ipc_collect() -> None:
+        nonlocal ipc_collect_calls
+        ipc_collect_calls += 1
+
+    session = MergedLoRASyncSession(
+        server_handle=harness.handle,
+        is_sender=True,
+        rank=0,
+        gpu_uuid="gpu-0",
+        reduce_tensor_fn=harness.make_reduce_fn(),
+        stage_tensor_fn=lambda t: t.detach().contiguous(),
+        ipc_collect_fn=_on_ipc_collect,
+        synchronize_fn=lambda: None,
+        release_ipc_counter_fn=released_handles.append,
+        rpc_timeout_s=0.05,
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        weights = {"base_model.model.q_proj.lora_A.weight": torch.full((4, 8), 5.0)}
+        peft_cfg = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj"]}
+        try:
+            with pytest.raises(TimeoutError, match="update_weights timed out"):
+                await asyncio.to_thread(session.sync, weights, peft_cfg, loop=loop)
+        finally:
+            release_hung_update.set()
+
+    asyncio.run(_run())
+
+    assert any(event.startswith("abort:") for event in harness.events)
+    assert harness.active is False
+    assert released_handles == []
+    assert session.retained_staged_tensors == ()
+    assert ipc_collect_calls == 1
+
+
+def test_async_server_weight_transfer_rpcs_honor_timeout(monkeypatch):
+    """``vLLMOmniHttpServer`` weight-transfer RPCs enforce ``VERL_OMNI_WEIGHT_TRANSFER_RPC_TIMEOUT_S``."""
+    monkeypatch.setenv("VERL_OMNI_WEIGHT_TRANSFER_RPC_TIMEOUT_S", "0.05")
+    release = asyncio.Event()
+
+    async def _hang(*args, **kwargs):
+        await asyncio.wait_for(release.wait(), timeout=5.0)
+
+    server = object.__new__(server_module.vLLMOmniHttpServer)
+    server.engine = SimpleNamespace(
+        update_weights=_hang,
+        _weight_transfer_rpc=_hang,
+    )
+
+    async def _run() -> None:
+        try:
+            with pytest.raises(TimeoutError, match="update_weights timed out"):
+                await server.update_weights({"names": []})
+            with pytest.raises(TimeoutError, match="abort_weight_update timed out"):
+                await server.abort_weight_update(update_id="u-1")
+        finally:
+            release.set()
+
+    asyncio.run(_run())

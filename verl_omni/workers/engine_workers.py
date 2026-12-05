@@ -30,7 +30,7 @@ from codetiming import Timer
 from omegaconf import DictConfig, open_dict
 from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
-from verl.checkpoint_engine import CheckpointEngineRegistry
+from verl.checkpoint_engine import CheckpointEngineRegistry, ColocatedCheckpointEngine
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
@@ -109,6 +109,11 @@ async def _timed_await(name: str, timings: dict, coro):
         return await coro
     finally:
         timings[name] = time.perf_counter() - start
+
+
+def _is_nvidia_cuda_runtime() -> bool:
+    """Return True only when an NVIDIA CUDA runtime (not ROCm/HIP) is available."""
+    return bool(is_cuda_available and getattr(torch.version, "cuda", None) and not getattr(torch.version, "hip", None))
 
 
 def _resolve_update_weights_mode(mode: str, rollout_config: Any) -> str:
@@ -1008,10 +1013,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     "silently export merged full weights. Use lora.merge=True for that engine, or "
                     "an omni/diffusers model."
                 )
-            if not is_cuda_available:
+            if not _is_nvidia_cuda_runtime():
                 raise ValueError(
-                    "actor_rollout_ref.model.lora.merge='engine' requires CUDA this release: the "
-                    "engine's merged weight-transfer session ships CUDA-IPC adapter handles and "
+                    "actor_rollout_ref.model.lora.merge='engine' requires CUDA (NVIDIA runtime, not ROCm/HIP) "
+                    "this release: the engine's merged weight-transfer session ships CUDA-IPC adapter handles and "
                     "has no validation on other accelerators."
                 )
             if "dummy" in self.config.rollout.load_format:
@@ -1291,6 +1296,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     async def _update_weights_checkpoint_engine(self, effective_mode: str, global_steps: int | None):
         """Send weights through the disaggregated checkpoint engine backend."""
+        if self.lora_settings.engine_merge:
+            raise ValueError(
+                "actor_rollout_ref.model.lora.merge='engine' supports colocated naive sync only; "
+                f"cannot run update_weights(mode={effective_mode!r})."
+            )
+        if isinstance(getattr(self, "checkpoint_engine", None), ColocatedCheckpointEngine):
+            raise ValueError(
+                f"update_weights(mode={effective_mode!r}) requires an async checkpoint engine backend, "
+                "but checkpoint_engine.backend='naive' uses ColocatedCheckpointEngine. "
+                "Pass mode='auto' or mode='naive', or configure a non-naive checkpoint_engine.backend."
+            )
         if effective_mode == "omni_delta_sharded":
             # The delta engine owns the sync state machine (seed vs steady,
             # snapshot prime), so it drives the training engine itself.
