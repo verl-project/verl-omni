@@ -502,6 +502,68 @@ the actor's `analysis=True` does not configure rollout parsing.
 - [Ascend profiling guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/dev_guide/performance/ascend_profiling.rst)
   explains collection levels, Agent Loop profiling, and trace analysis.
 
+## Step-time regression profiler trigger (Diffusion V1 sync)
+
+Enable the trigger on a synchronous Diffusion V1 run and configure the
+profiler for each worker role you want to capture. For example, to capture
+actor compute with the PyTorch profiler, append these overrides to the launcher.
+
+```bash
+trainer.v1.perf_profiler_trigger.enabled=true \
+global_profiler.tool=torch \
+actor_rollout_ref.actor.profiler.enable=true \
+actor_rollout_ref.actor.profiler.tool=torch \
+actor_rollout_ref.actor.profiler.tool_config.torch.contents='[cpu,cuda]'
+```
+
+The trigger defaults to off. After five warmup steps, it builds a rolling
+median from up to ten comparable normal steps. Once it has five baseline
+samples, a step is slow if its duration is at least 1.25 times the median and
+at least 0.5 seconds longer. Three consecutive slow steps request one bounded
+capture of the next training step. Slow samples stay out of the baseline,
+and a normal sample clears the slow window. The default cooldown is 20
+training steps between trigger decisions, with at most three captures per fit.
+Static and triggered captures are excluded from comparison. If the next step
+already has a static capture, its existing schedule takes precedence.
+With the trigger enabled, `global_profiler.finish_hook_cmd` runs at most once
+per fit, when a worker profiling window closes and no later capture can be
+scheduled.
+
+The fingerprint uses the trainer type, train batch size, observed image count,
+rollout count, resolution, frame count, and denoising steps when available.
+A change resets the comparison windows. Checkpoint, validation, and rollout
+failure refill steps, missing or invalid step timing, and a changed
+fingerprint each produce an insufficient-evidence result. The timing metric
+defaults to `timing_s/step`. It includes post-step checkpoint and weight-sync
+work, while the trace window wraps `step()` and rollout collection can end at
+sampling.
+By default, the trigger declines a capture when the selected metric measures
+a post-step phase or when the summed positive checkpoint, weight-sync, and
+validation deltas exceed the summed positive in-step phase deltas. Each phase
+delta compares the median of the available samples in the two windows.
+
+The trigger supports Diffusion V1 `sync` with `torch`, `torch_memory`, or
+`npu`. For `nsys`, configure nonempty `global_profiler.steps` so Ray starts
+the workers under Nsight. Each target must enable the matching role profiler.
+The optional `roles` list filters `train`, `ref`, `teacher`, and `rollout`.
+Roles that share a worker process share a capture. Explicit `ranks` override
+rank selection for those backend targets at worker startup, including any
+static captures on those targets. Leave `ranks` unset to use the per-role
+profiler configuration. Rollout requires `torch` or `npu` with
+`tool_config.<tool>.discrete=true` and follows the backend's replica selection.
+An explicit Nsight capture range limit counts static windows against the
+available ranges before the trigger schedules a capture.
+
+After a capture, the trainer logs a compact report and writes
+`perf_trigger_step_<step>.json` under `report_dir` or `global_profiler.save_path`
+when set. The report records the trigger reason and steps, timing windows and
+medians, slowdown ratio and seconds, workload fingerprint, five largest
+positive phase deltas, capture-step timing, and trace scope with roles, ranks,
+and backend output directories. The artifact reference points to an output
+directory. Set `trace_url_base` to publish a URL reference formed from that
+prefix and the directory name. Reports also surface capture and slowdown
+scalars under `perf_trigger/*` in the training logger.
+
 ## Lightweight profiling recipe
 
 Profiling a full FlowGRPO step produces a large trace that is slow to open.
