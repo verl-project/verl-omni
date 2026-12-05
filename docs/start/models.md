@@ -448,23 +448,6 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | JPEG incompressibility | Rule-based | Image stats | Any diffusion model | No model process needed |
 | SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
 
-To use SQUIM with the Qwen3-TTS GRPO recipe, replace the HTTP scorer overrides with:
-
-```bash
-reward.reward_manager.source=importlib \
-reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
-reward.reward_manager.name=MultiAudioRewardManager \
-+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.scorers.squim \
-+reward.reward_functions.quality.name=compute_score \
-+reward.reward_functions.quality.required=true
-```
-
-The scorer resamples to 16 kHz and maps STOI/PESQ/SI-SDR into `[0, 1]` (weights:
-`reward.reward_functions.quality.weights`, uniform by default); the 28 MB bundle
-downloads into the torch cache (`TORCH_HOME`). See
-[Named Reward Models](../algo/named_reward_models.md) for the executor-managed
-`SQUIMScorer` form.
-
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.
 
