@@ -34,6 +34,10 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
     """TDM v1 trainer; the three-role update is delegated to the TDM engine."""
 
+    def get_reward_handles(self):
+        """TDM is reward-free; never build or call reward workers."""
+        return None
+
     def _tdm_update_actor(self, data: DataProto) -> DataProto:
         """Send the sampled TDM batch and its update knobs to the actor workers."""
         rollout_config = self.config.actor_rollout_ref.rollout

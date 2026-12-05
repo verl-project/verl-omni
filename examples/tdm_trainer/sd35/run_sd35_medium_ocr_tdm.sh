@@ -36,6 +36,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.custom_chat_template="\"$custom_chat_template\"" \
     'actor_rollout_ref.model.extra_tokenizers={clip: {path: tokenizer, max_length: 77}, t5: {path: tokenizer_3, max_length: 256}}' \
     actor_rollout_ref.model.attn_backend=$ATTN_BACKEND \
+    actor_rollout_ref.model.pipeline.height=$IMAGE_RESOLUTION \
+    actor_rollout_ref.model.pipeline.width=$IMAGE_RESOLUTION \
     actor_rollout_ref.model.lora_rank=32 \
     actor_rollout_ref.model.lora_alpha=64 \
     actor_rollout_ref.model.target_modules="['to_q','to_k','to_v','to_out.0','add_q_proj','add_k_proj','add_v_proj','to_add_out']" \
@@ -56,9 +58,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     tdm.fake_score_lr=5e-6 \
     tdm.fake_update_ratio=1 \
     tdm.teacher_guidance_scale=8.0 \
-    distillation.enabled=True \
-    distillation.nnodes=0 \
-    distillation.teacher_models.teacher_model.model_path=$model_name \
     actor_rollout_ref.rollout.name=vllm_omni \
     actor_rollout_ref.rollout.n=1 \
     actor_rollout_ref.rollout.seed=42 \

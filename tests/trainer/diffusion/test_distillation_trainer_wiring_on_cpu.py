@@ -144,9 +144,8 @@ class TestValidateDistillationConfig:
             compose_cfg(TDM + ENABLE + ["actor_rollout_ref.rollout.pipeline.guidance_scale=1.0"])
         )
 
-    def test_tdm_without_teacher_raises(self):
-        with pytest.raises(ValueError, match="teacher"):
-            validate_distillation_config(compose_cfg(TDM))
+    def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
+        validate_distillation_config(compose_cfg(TDM))
 
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):

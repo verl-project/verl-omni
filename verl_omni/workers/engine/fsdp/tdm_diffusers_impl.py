@@ -132,8 +132,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
 
         with torch.no_grad(), self.use_adapter("default"):
             velocity = diffusion_forward(self.module, self.model_config, pos_boundary, None)
-            anchor = velocity_to_x0(x_boundary, velocity, sigma_boundary)
+            anchor = velocity_to_x0(x_boundary.to(velocity.device), velocity, sigma_boundary.to(velocity.device))
 
+        sigma_tau = sigma_tau.to(anchor.device)
+        noise = noise.to(anchor.device)
         x_tau = flow_renoise(anchor, sigma_tau, noise)
         pos_tau, negative_tau = self._model_inputs(micro_batch, x_tau, tau)
 
@@ -146,7 +148,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
 
         with self.use_adapter("fake"):
             velocity_fake = diffusion_forward(self.module, self.model_config, pos_tau, None)
-            fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau)
+            fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau.to(velocity_fake.device))
         loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
         loss_fake.backward()
         fake_grad_norm = self._optimizer_step(self.fake_optimizer, self.fake_lr_scheduler, clip_grad)
@@ -159,14 +161,16 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             velocity_cond = diffusion_forward(self.module, self.model_config, pos_tau, None)
             velocity_uncond = diffusion_forward(self.module, self.model_config, negative_tau, None)
         velocity_teacher = standard_cfg(velocity_cond, velocity_uncond, guidance)
-        teacher_x0 = velocity_to_x0(x_tau, velocity_teacher, sigma_tau)
+        teacher_x0 = velocity_to_x0(x_tau, velocity_teacher, sigma_tau.to(velocity_teacher.device))
         with torch.no_grad(), self.use_adapter("fake"):
             velocity_fake_score = diffusion_forward(self.module, self.model_config, pos_tau, None)
-            fake_x0_score = velocity_to_x0(x_tau, velocity_fake_score, sigma_tau)
+            fake_x0_score = velocity_to_x0(x_tau, velocity_fake_score, sigma_tau.to(velocity_fake_score.device))
 
         with self.use_adapter("default"):
             velocity_student = diffusion_forward(self.module, self.model_config, pos_boundary, None)
-            student_x0 = velocity_to_x0(x_boundary, velocity_student, sigma_boundary)
+            student_x0 = velocity_to_x0(
+            x_boundary.to(velocity_student.device), velocity_student, sigma_boundary.to(velocity_student.device)
+        )
         huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
         if huber_c is None:
             huber_c = float(effective_huber_c(student_x0[0].numel()))
@@ -175,7 +179,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             student_x0=student_x0,
             teacher_x0=teacher_x0,
             fake_x0=fake_x0_score,
-            sigma=sigma_tau,
+            sigma=sigma_tau.to(student_x0.device),
             huber_c=float(huber_c),
             score_weight=tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0),
             normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
@@ -194,6 +198,8 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only: bool = False) -> dict:
         if forward_only:
             raise NotImplementedError("TDM validation uses the rollout path, not forward-only training.")
+        tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
+        tu.assign_non_tensor(data, use_dynamic_bsz=False)
         micro_batches, _ = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )

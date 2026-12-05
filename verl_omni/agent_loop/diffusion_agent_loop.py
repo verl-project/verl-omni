@@ -347,6 +347,11 @@ class DiffusionAgentLoopWorker:
 
     async def _compute_score(self, output, prompts, responses, kwargs, validate: bool = False):
         """Compute reward score for single sample."""
+        if self.reward_loop_worker_handles is None:
+            # Reward-free runs (e.g. TDM) still need the driver-side rm_scores key.
+            output.reward_score = np.zeros(1, dtype=np.float32)
+            output.extra_fields.setdefault("reward_extra_info", {})
+            return
         enable_async_reward = self.reward_loop_worker_handles is not None
 
         if output.reward_score is None and enable_async_reward:

@@ -111,7 +111,11 @@ def validate_distillation_config(config) -> None:
             "(with algorithm.distillation_method=tdm)."
         )
     tdm_active = is_tdm and loss_mode == "tdm"
-    distill_active = loss_mode == "distill_kl" or actor.use_distill_loss or tdm_active
+    if tdm_active:
+        # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
+        # so it needs no separate teacher runtime or distillation.teacher_models entry.
+        return
+    distill_active = loss_mode == "distill_kl" or actor.use_distill_loss
     enabled = is_distillation_enabled(config.get("distillation"))
     if enabled and not distill_active:
         raise ValueError(
