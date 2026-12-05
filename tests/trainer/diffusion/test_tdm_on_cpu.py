@@ -13,12 +13,16 @@
 # limitations under the License.
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
+from verl.utils.config import omega_conf_to_dataclass
 
+import verl_omni
 from verl_omni.trainer.diffusion.diffusion_algos import DiffusionLossResult, TDMLoss, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.distillation.tdm import (
     build_flow_timestep_grid,
@@ -70,6 +74,7 @@ class TestTDMConfig:
             {"fake_score_lr": -1.0},
             {"fake_update_ratio": 0},
             {"huber_c": -1.0},
+            {"huber_c": "auto"},
             {"teacher_guidance_scale": 0.0},
             {"ema_decay": 1.5},
         ],
@@ -77,6 +82,18 @@ class TestTDMConfig:
     def test_invalid_values_raise(self, kwargs):
         with pytest.raises(ValueError):
             DiffusionTDMConfig(**kwargs)
+
+    def test_ema_decay_can_be_disabled(self):
+        assert DiffusionTDMConfig(ema_decay=None).ema_decay is None
+
+    def test_trainer_config_composes_tdm_group(self):
+        config_dir = str(Path(verl_omni.__file__).parent / "trainer" / "config")
+        with initialize_config_dir(config_dir=config_dir, version_base=None):
+            cfg = compose(config_name="diffusion_trainer")
+        assert cfg.tdm._target_ == "verl_omni.workers.config.DiffusionTDMConfig"
+        config = omega_conf_to_dataclass(cfg.tdm)
+        assert isinstance(config, DiffusionTDMConfig)
+        assert config.sampling_steps == 4
 
     def test_tdm_is_a_valid_loss_mode(self):
         assert DiffusionLossConfig(loss_mode="tdm").loss_mode == "tdm"
@@ -124,6 +141,23 @@ class TestFlowMath:
         torch.testing.assert_close(revised, expected)
         assert not revised.requires_grad
 
+    def test_revised_x0_accepts_per_sample_score_weight(self):
+        student = torch.randn(2, 3, requires_grad=True)
+        teacher = torch.randn(2, 3)
+        fake = torch.randn(2, 3)
+        sigma = torch.tensor([0.2, 0.7])
+        weight = torch.tensor([0.5, 0.0])
+        revised = flow_revised_x0(student, teacher, fake, sigma, score_weight=weight)
+        expected = student.detach() + weight[:, None] * flow_score_difference(fake, teacher, sigma)
+        torch.testing.assert_close(revised, expected)
+        assert not revised.requires_grad
+
+    def test_revised_x0_rejects_negative_per_sample_score_weight(self):
+        student = torch.zeros(2, 3)
+        weight = torch.tensor([0.5, -0.1])
+        with pytest.raises(ValueError, match="score_weight"):
+            flow_revised_x0(student, student, student, torch.tensor([0.2, 0.7]), score_weight=weight)
+
     @pytest.mark.parametrize("dim", [4, 16, 64])
     def test_effective_huber_c_matches_paper(self, dim):
         torch.testing.assert_close(effective_huber_c(dim), torch.tensor(0.00054 * math.sqrt(dim)))
@@ -140,6 +174,13 @@ class TestSurrogate:
         expected = delta / denom / student.shape[0]
         torch.testing.assert_close(student.grad, expected)
         assert active == 2
+
+    def test_fake_score_loss_rejects_mismatched_weight_length(self):
+        prediction = torch.zeros(2, 3)
+        target = torch.ones(2, 3)
+        mask = torch.ones(2, 3, dtype=torch.bool)
+        with pytest.raises(ValueError, match="weight"):
+            tdm_fake_score_loss(prediction, target, weight=torch.ones(3), mask=mask)
 
     def test_zero_delta_gives_zero_loss_and_gradient(self):
         student = torch.randn(2, 3, requires_grad=True)
@@ -222,6 +263,36 @@ class TestTDMLoss:
         assert student.grad is not None
         assert teacher.grad is None and fake.grad is None
         assert torch.isfinite(result.loss)
+
+    def test_student_stage_accepts_per_sample_score_weight(self):
+        student = torch.randn(2, 4, 2, 2, requires_grad=True)
+        teacher = torch.randn(2, 4, 2, 2)
+        fake = torch.randn(2, 4, 2, 2)
+        batch = make_batch(2, "student")
+        tu.assign_non_tensor_data(batch, "tdm_score_weight", torch.tensor([0.5, 0.0]))
+        result = TDMLoss()(
+            config=make_actor(),
+            model_output={"student_x0": student, "teacher_x0": teacher, "fake_x0": fake},
+            data=batch,
+        )
+        result.loss.backward()
+        assert torch.isfinite(result.loss)
+        assert student.grad[1].abs().sum() == 0
+        assert student.grad[0].abs().sum() > 0
+
+    def test_student_stage_defaults_to_paper_huber_constant(self):
+        student = torch.randn(2, 4, 2, 2, requires_grad=True)
+        teacher = torch.randn(2, 4, 2, 2)
+        fake = torch.randn(2, 4, 2, 2)
+        result = TDMLoss()(
+            config=make_actor(),
+            model_output={"student_x0": student, "teacher_x0": teacher, "fake_x0": fake},
+            data=make_batch(2, "student"),
+        )
+        revised = flow_revised_x0(student, teacher, fake, torch.full((2,), 0.5), score_weight=1.0)
+        paper_c = 0.00054 * math.sqrt(student[0].numel())
+        expected, _ = tdm_surrogate_loss(student, revised, paper_c)
+        torch.testing.assert_close(result.loss, expected)
 
     def test_fake_stage_uses_detached_target(self):
         prediction = torch.randn(2, 3, requires_grad=True)

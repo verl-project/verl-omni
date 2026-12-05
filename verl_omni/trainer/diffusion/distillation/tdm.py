@@ -45,19 +45,19 @@ def _check_positive_int(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}.")
 
 
-def _sigma_like(sigma: Tensor, reference: Tensor) -> Tensor:
-    if sigma.ndim == 1:
-        if sigma.shape[0] != reference.shape[0]:
-            raise ValueError(f"sigma batch size {sigma.shape[0]} does not match {reference.shape[0]}.")
-        return sigma.reshape(sigma.shape[0], *([1] * (reference.ndim - 1)))
-    if sigma.shape != reference.shape[: sigma.ndim]:
+def _per_sample_like(value: Tensor, reference: Tensor) -> Tensor:
+    if value.ndim == 1:
+        if value.shape[0] != reference.shape[0]:
+            raise ValueError(f"per-sample batch size {value.shape[0]} does not match {reference.shape[0]}.")
+        return value.reshape(value.shape[0], *([1] * (reference.ndim - 1)))
+    if value.shape != reference.shape[: value.ndim]:
         try:
-            return torch.broadcast_to(sigma, reference.shape)
+            return torch.broadcast_to(value, reference.shape)
         except RuntimeError as exc:
             raise ValueError(
-                f"sigma shape {tuple(sigma.shape)} is not broadcastable to {tuple(reference.shape)}."
+                f"per-sample shape {tuple(value.shape)} is not broadcastable to {tuple(reference.shape)}."
             ) from exc
-    return sigma
+    return value
 
 
 def build_flow_timestep_grid(num_train_timesteps: int, sampling_steps: int) -> Tensor:
@@ -109,7 +109,7 @@ def flow_score(
         raise ValueError("x_tau and velocity must have identical shapes.")
     if normalization_epsilon <= 0 or not math.isfinite(normalization_epsilon):
         raise ValueError("normalization_epsilon must be finite and positive.")
-    sigma = _sigma_like(sigma, x_tau).float().clamp_min(normalization_epsilon)
+    sigma = _per_sample_like(sigma, x_tau).float().clamp_min(normalization_epsilon)
     x_tau = x_tau.float()
     velocity = velocity.float()
     x0 = x_tau - sigma * velocity
@@ -127,7 +127,7 @@ def flow_score_difference(
         raise ValueError("fake_x0 and teacher_x0 must have identical shapes.")
     if normalization_epsilon <= 0 or not math.isfinite(normalization_epsilon):
         raise ValueError("normalization_epsilon must be finite and positive.")
-    sigma = _sigma_like(sigma, fake_x0).float().clamp_min(normalization_epsilon)
+    sigma = _per_sample_like(sigma, fake_x0).float().clamp_min(normalization_epsilon)
     return (1 - sigma) * (fake_x0.float() - teacher_x0.float()) / sigma.square()
 
 
@@ -136,15 +136,23 @@ def flow_revised_x0(
     teacher_x0: Tensor,
     fake_x0: Tensor,
     sigma: Tensor,
-    score_weight: float,
+    score_weight: float | Tensor,
     normalization_epsilon: float = 1e-6,
 ) -> Tensor:
     """Build the detached Pseudo-Huber target ``x_ti + lambda * (s_fake - s_teacher)``."""
-    if score_weight < 0 or not math.isfinite(score_weight):
-        raise ValueError("score_weight must be finite and non-negative.")
     if student_x0.shape != teacher_x0.shape or student_x0.shape != fake_x0.shape:
         raise ValueError("student_x0, teacher_x0 and fake_x0 must have identical shapes.")
-    delta = score_weight * flow_score_difference(
+    if isinstance(score_weight, Tensor):
+        weight = _per_sample_like(score_weight, student_x0).float()
+        if not torch.isfinite(weight).all() or torch.any(weight < 0):
+            raise ValueError("score_weight must be finite and non-negative.")
+    else:
+        if isinstance(score_weight, bool) or not isinstance(score_weight, int | float):
+            raise ValueError(f"score_weight must be a float or tensor, got {type(score_weight).__name__}.")
+        if not math.isfinite(score_weight) or score_weight < 0:
+            raise ValueError("score_weight must be finite and non-negative.")
+        weight = score_weight
+    delta = weight * flow_score_difference(
         fake_x0,
         teacher_x0,
         sigma,
@@ -202,7 +210,10 @@ def tdm_fake_score_loss(
         per_sample = per_sample[valid]
         if weight is None:
             return per_sample.mean(), active
-        weight = weight.float().reshape(-1)[valid]
+        weight = weight.float().reshape(-1)
+        if weight.shape[0] != prediction.shape[0]:
+            raise ValueError("weight must have one value per sample.")
+        weight = weight[valid]
         if weight.numel() == 0 or not torch.isfinite(weight).all() or torch.any(weight < 0) or weight.sum() <= 0:
             raise ValueError("weight must be finite, non-negative, and have a positive sum.")
         return (per_sample * weight).sum() / weight.sum(), active

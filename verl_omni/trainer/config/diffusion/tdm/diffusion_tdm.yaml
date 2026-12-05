@@ -8,11 +8,19 @@ sampling_steps: 4
 # official PixArt demo's unscaled target and elementwise Huber behavior.
 objective_variant: paper
 
-# Independent student and fake-score optimizer settings.
+# Student learning rate.
 student_lr: 1.0e-6
+
+# Fake-score learning rate.
 fake_score_lr: 5.0e-6
+
+# Student Adam betas.
 student_betas: [0.0, 0.999]
+
+# Fake-score Adam betas.
 fake_score_betas: [0.0, 0.999]
+
+# Global gradient-norm clip.
 max_grad_norm: 1.0
 
 # Fake-score updates per student update.
@@ -30,7 +38,7 @@ separate_intervals: true
 # Student and fake score are conditional-only; the teacher uses CFG.
 teacher_guidance_scale: 8.0
 
-# Optional student EMA decay.
+# Optional student EMA decay; null disables it.
 ema_decay: 0.999
 
 # Score-difference multiplier before forming the Pseudo-Huber target.

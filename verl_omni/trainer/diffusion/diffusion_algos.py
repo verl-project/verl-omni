@@ -30,6 +30,7 @@ from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.distillation.tdm import (
+    effective_huber_c,
     flow_revised_x0,
     tdm_fake_score_loss,
     tdm_surrogate_loss,
@@ -2259,8 +2260,8 @@ class TDMLoss(DiffusionLossFn):
         target_x0: Optional[torch.Tensor] = None,
         sigma: Optional[torch.Tensor] = None,
         weight: Optional[torch.Tensor] = None,
-        huber_c: float = 1e-3,
-        score_weight: float = 1.0,
+        huber_c: Optional[float] = None,
+        score_weight: float | torch.Tensor = 1.0,
         normalization_epsilon: float = 1e-6,
         gradient_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -2268,6 +2269,8 @@ class TDMLoss(DiffusionLossFn):
         if stage == "student":
             if student_x0 is None or teacher_x0 is None or fake_x0 is None or sigma is None:
                 raise ValueError("student stage requires student_x0, teacher_x0, fake_x0 and sigma.")
+            if huber_c is None:
+                huber_c = float(effective_huber_c(student_x0[0].numel()))
             revised_x0 = flow_revised_x0(
                 student_x0=student_x0,
                 teacher_x0=teacher_x0,
@@ -2303,6 +2306,7 @@ class TDMLoss(DiffusionLossFn):
         raise ValueError(f"Invalid tdm_stage {stage!r}; expected 'student' or 'fake_score'.")
 
     def __call__(self, *, config: DiffusionActorConfig, model_output: dict[str, Any], data: TensorDict):
+        """Dispatch the stage-specific TDM loss from the worker batch."""
         stage = tu.get_non_tensor_data(data, "tdm_stage", default="student")
         self.validate_inputs(loss_name="tdm", model_output=model_output, data=data)
         mask = model_output.get("gradient_mask", data.get("gradient_mask"))
@@ -2313,8 +2317,8 @@ class TDMLoss(DiffusionLossFn):
                 teacher_x0=model_output["teacher_x0"],
                 fake_x0=model_output["fake_x0"],
                 sigma=tu.get_non_tensor_data(data, "tdm_sigma", default=None),
-                huber_c=float(tu.get_non_tensor_data(data, "tdm_huber_c", default=1e-3)),
-                score_weight=float(tu.get_non_tensor_data(data, "tdm_score_weight", default=1.0)),
+                huber_c=tu.get_non_tensor_data(data, "tdm_huber_c", default=None),
+                score_weight=tu.get_non_tensor_data(data, "tdm_score_weight", default=1.0),
                 normalization_epsilon=float(tu.get_non_tensor_data(data, "tdm_normalization_epsilon", default=1e-6)),
                 gradient_mask=mask,
             )

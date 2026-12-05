@@ -54,8 +54,8 @@ class DiffusionTDMConfig(BaseConfig):
     # Student and fake score are conditional-only; the teacher uses CFG.
     teacher_guidance_scale: float = 8.0
 
-    # Optional student EMA decay.
-    ema_decay: float = 0.999
+    # Optional student EMA decay; None disables it.
+    ema_decay: Optional[float] = 0.999
 
     # Score-difference multiplier before forming the Pseudo-Huber target.
     score_weight: float = 1.0
@@ -90,11 +90,26 @@ class DiffusionTDMConfig(BaseConfig):
         ):
             raise ValueError(f"fake_update_ratio must be a positive integer, got {self.fake_update_ratio!r}")
         if self.huber_c is not None:
-            if not math.isfinite(self.huber_c) or self.huber_c <= 0:
+            if (
+                isinstance(self.huber_c, bool)
+                or not isinstance(self.huber_c, int | float)
+                or not math.isfinite(self.huber_c)
+                or self.huber_c <= 0
+            ):
                 raise ValueError(f"huber_c must be finite and positive, got {self.huber_c!r}")
-        if not 0 <= self.ema_decay <= 1:
+        if self.ema_decay is not None and not 0 <= self.ema_decay <= 1:
             raise ValueError(f"ema_decay must be between 0 and 1, got {self.ema_decay!r}")
-        if not math.isfinite(self.score_weight) or self.score_weight < 0:
+        if (
+            isinstance(self.score_weight, bool)
+            or not isinstance(self.score_weight, int | float)
+            or not math.isfinite(self.score_weight)
+            or self.score_weight < 0
+        ):
             raise ValueError(f"score_weight must be finite and non-negative, got {self.score_weight!r}")
-        if not math.isfinite(self.normalization_epsilon) or self.normalization_epsilon <= 0:
+        if (
+            isinstance(self.normalization_epsilon, bool)
+            or not isinstance(self.normalization_epsilon, int | float)
+            or not math.isfinite(self.normalization_epsilon)
+            or self.normalization_epsilon <= 0
+        ):
             raise ValueError(f"normalization_epsilon must be finite and positive, got {self.normalization_epsilon!r}")
