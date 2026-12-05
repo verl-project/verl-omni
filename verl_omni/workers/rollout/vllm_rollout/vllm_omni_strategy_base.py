@@ -13,7 +13,9 @@
 # limitations under the License.
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,6 +25,7 @@ from verl.utils.tracking import RLInsightLogger
 from vllm_omni.lora.request import LoRARequest
 
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
+from verl_omni.utils.config import resolve_lora_config
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -31,6 +34,126 @@ if TYPE_CHECKING:
 
     from verl_omni.workers.rollout.replica import DiffusionOutput
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer
+
+
+def _extract_weight_transfer_backend(wt: Any) -> Any:
+    """Return the configured weight-transfer backend from a mapping, JSON string, or config object."""
+    if isinstance(wt, str):
+        try:
+            wt = json.loads(wt)
+        except ValueError:
+            return None
+    if isinstance(wt, Mapping):
+        return wt.get("backend")
+    return getattr(wt, "backend", None)
+
+
+def _parse_stage_overrides(raw: Any) -> Mapping[Any, Any] | None:
+    """Return a stage-overrides mapping from a dict/Mapping or JSON string, else ``None``."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, Mapping) else None
+
+
+def _parse_stage_id(stage_key: Any) -> int | None:
+    """Parse a stage-override key such as ``0`` or ``"0"`` into an integer stage ID."""
+    if isinstance(stage_key, bool):
+        return None
+    if isinstance(stage_key, int):
+        return stage_key
+    if isinstance(stage_key, str):
+        try:
+            return int(stage_key.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _validate_engine_merge_flat_mapping(source_name: str, mapping: Mapping[str, Any], *, diffusion: bool) -> None:
+    """Reject conflicting flat ``weight_transfer_config`` or ``lora_application`` entries."""
+    wt = mapping.get("weight_transfer_config")
+    if wt is not None and _extract_weight_transfer_backend(wt) != "omni_lora_ipc":
+        raise ValueError(
+            f"Conflicting weight_transfer_config in {source_name} ({wt!r}): "
+            "actor_rollout_ref.model.lora.merge='engine' requires backend='omni_lora_ipc'."
+        )
+    if diffusion:
+        lora_app = mapping.get("lora_application")
+        if lora_app is not None and lora_app != "merged":
+            raise ValueError(
+                f"Conflicting lora_application in {source_name} ({lora_app!r}): "
+                "actor_rollout_ref.model.lora.merge='engine' requires lora_application='merged'."
+            )
+
+
+def _validate_stage_weight_transfer_override(
+    stage_label: str,
+    stage_key: Any,
+    wt: Any,
+    allowed_weight_transfer_stage_ids: list[int] | None,
+) -> None:
+    """Validate one stage's ``weight_transfer_config`` override under engine-side merge."""
+    stage_id = _parse_stage_id(stage_key)
+    is_allowed_stage = allowed_weight_transfer_stage_ids is None or stage_id in allowed_weight_transfer_stage_ids
+    if wt is None:
+        if allowed_weight_transfer_stage_ids is not None:
+            # Registered AR pipelines drop null stage overrides in the vLLM-Omni
+            # resolver, leaving the generated deploy YAML's omni_lora_ipc intact.
+            return
+        raise ValueError(
+            f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
+            "actor_rollout_ref.model.lora.merge='engine' requires backend='omni_lora_ipc'."
+        )
+    if not is_allowed_stage:
+        raise ValueError(
+            f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
+            "actor_rollout_ref.model.lora.merge='engine' only enables weight transfer on "
+            f"policy stage(s) {allowed_weight_transfer_stage_ids}."
+        )
+    if _extract_weight_transfer_backend(wt) != "omni_lora_ipc":
+        raise ValueError(
+            f"Conflicting weight_transfer_config in {stage_label} ({wt!r}): "
+            "actor_rollout_ref.model.lora.merge='engine' requires backend='omni_lora_ipc'."
+        )
+
+
+def _validate_engine_merge_stage_overrides(
+    source_name: str,
+    mapping: Mapping[str, Any],
+    *,
+    diffusion: bool,
+    allowed_weight_transfer_stage_ids: list[int] | None,
+) -> None:
+    """Reject conflicting stage-scoped weight-transfer, LoRA-application, or enable_lora overrides."""
+    for overrides_key in ("stage_overrides", "stage-overrides"):
+        stage_overrides = _parse_stage_overrides(mapping.get(overrides_key))
+        if stage_overrides is None:
+            continue
+        for stage_key, stage_map in stage_overrides.items():
+            if not isinstance(stage_map, Mapping):
+                continue
+            stage_label = f"{source_name}.{overrides_key}[{stage_key!r}]"
+            if "weight_transfer_config" in stage_map:
+                _validate_stage_weight_transfer_override(
+                    stage_label,
+                    stage_key,
+                    stage_map["weight_transfer_config"],
+                    allowed_weight_transfer_stage_ids,
+                )
+            if diffusion and "lora_application" in stage_map and stage_map["lora_application"] != "merged":
+                lora_app = stage_map["lora_application"]
+                raise ValueError(
+                    f"Conflicting lora_application in {stage_label} ({lora_app!r}): "
+                    "actor_rollout_ref.model.lora.merge='engine' requires lora_application='merged'."
+                )
+            if stage_map.get("enable_lora"):
+                raise ValueError(
+                    f"Conflicting enable_lora in {stage_label} ({stage_map['enable_lora']!r}): "
+                    "actor_rollout_ref.model.lora.merge='engine' disables vLLM LoRA."
+                )
 
 
 class OmniStrategyBase(ABC):
@@ -169,6 +292,54 @@ class OmniStrategyBase(ABC):
         AR adapters can narrow actor weight synchronization to trainable stages.
         """
         return None
+
+    def _is_engine_merge(self) -> bool:
+        """Return True when ``model.lora.merge='engine'`` is configured."""
+        model_config = getattr(self.server, "model_config", None)
+        if model_config is None:
+            return False
+        nested = getattr(model_config, "lora", None)
+        if nested is None and hasattr(model_config, "get"):
+            nested = model_config.get("lora", None)
+        raw_merge = nested.get("merge", False) if hasattr(nested, "get") else False
+        if not isinstance(raw_merge, str):
+            return False
+        return resolve_lora_config(model_config).engine_merge
+
+    def _validate_engine_merge_overrides(
+        self,
+        engine_args: dict[str, Any],
+        *,
+        diffusion: bool,
+        allowed_weight_transfer_stage_ids: list[int] | None = None,
+    ) -> None:
+        """Reject conflicting flat or stage-scoped ``weight_transfer_config`` / ``lora_application`` overrides."""
+        config = getattr(self.server, "config", None)
+        omni_kwargs = (getattr(config, "engine_kwargs", None) or {}).get("vllm_omni", {}) or {}
+        for source_name, mapping in (("engine_args", engine_args), ("engine_kwargs.vllm_omni", omni_kwargs)):
+            if not isinstance(mapping, Mapping):
+                continue
+            _validate_engine_merge_flat_mapping(source_name, mapping, diffusion=diffusion)
+            _validate_engine_merge_stage_overrides(
+                source_name,
+                mapping,
+                diffusion=diffusion,
+                allowed_weight_transfer_stage_ids=allowed_weight_transfer_stage_ids,
+            )
+
+    def _apply_engine_merge_engine_args(self, engine_args: dict[str, Any], *, diffusion: bool) -> None:
+        """Select engine-side LoRA merge on the rollout engine args.
+
+        Arms the weight-transfer session with the ``omni_lora_ipc`` backend
+        (diffusion additionally switches ``lora_application``); the engine
+        validates the rest fail-closed at construction.
+        """
+        if not self._is_engine_merge():
+            return
+        self._validate_engine_merge_overrides(engine_args, diffusion=diffusion)
+        engine_args["weight_transfer_config"] = {"backend": "omni_lora_ipc"}
+        if diffusion:
+            engine_args["lora_application"] = "merged"
 
     @abstractmethod
     def prepare_engine_args(self, engine_args: dict[str, Any], args: Namespace) -> None:

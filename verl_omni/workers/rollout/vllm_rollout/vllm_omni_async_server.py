@@ -58,6 +58,17 @@ def _abort_ack_timeout_s() -> float:
     return float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120"))
 
 
+def _weight_transfer_rpc_timeout_s() -> float:
+    """RPC timeout for weight-transfer lifecycle and chunk calls; env-overridable for tests."""
+    return float(os.getenv("VERL_OMNI_WEIGHT_TRANSFER_RPC_TIMEOUT_S", "120"))
+
+
+def _consume_cancelled_task_exception(task: asyncio.Task[Any]) -> None:
+    """Retrieve any late exception from a cancelled RPC task to suppress loop warnings."""
+    if not task.cancelled():
+        task.exception()
+
+
 # Sentinel: ``None`` is a valid cached value (LoRA not loaded).
 # TODO: Move LoRA request cache resolution/invalidation upstream to AsyncOmni.
 _LORA_REQUEST_CACHE_MISS = object()
@@ -77,6 +88,16 @@ def _validate_collective_rpc_reply(method: str, result: Any) -> None:
     elif isinstance(result, dict):
         if result.get("error") or result.get("todo") or result.get("supported") is False:
             raise RuntimeError(f"{method} failed: {result}")
+
+
+def _flatten_bool_replies(result: Any) -> list[bool]:
+    """Flatten nested stage/worker boolean replies from a collective RPC."""
+    if isinstance(result, list | tuple):
+        flat: list[bool] = []
+        for item in result:
+            flat.extend(_flatten_bool_replies(item))
+        return flat
+    return [bool(result)]
 
 
 def _is_defaulted_value(key: str, value: Any, default: Any) -> bool:
@@ -444,6 +465,70 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             _validate_collective_rpc_reply(method, results)
             replies.extend(results)
         return replies
+
+    # Weight-transfer session control (AsyncOmni four-phase + abort surface)
+
+    async def _await_weight_transfer_rpc(self, method_name: str, awaitable: Any) -> Any:
+        """Bound a weight-transfer engine RPC wait with ``_weight_transfer_rpc_timeout_s()``."""
+        timeout = _weight_transfer_rpc_timeout_s()
+
+        async def _run() -> Any:
+            return await awaitable
+
+        task = asyncio.create_task(_run())
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            task.cancel()
+            task.add_done_callback(_consume_cancelled_task_exception)
+            raise TimeoutError(f"{method_name} timed out after {timeout}s.")
+        return task.result()
+
+    async def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Initialize the weight-transfer engine on enabled rollout stages."""
+        await self._await_weight_transfer_rpc(
+            "init_weight_transfer_engine",
+            self.engine.init_weight_transfer_engine(init_info),
+        )
+
+    async def start_weight_update(self, update_id: str | None = None) -> None:
+        """Open a weight-update session on enabled rollout stages."""
+        coro = (
+            self.engine.start_weight_update()
+            if update_id is None
+            else self.engine.start_weight_update(update_id=update_id)
+        )
+        await self._await_weight_transfer_rpc("start_weight_update", coro)
+
+    async def update_weights(self, update_info: dict[str, Any]) -> None:
+        """Deliver one weight-update chunk to enabled rollout stages."""
+        await self._await_weight_transfer_rpc("update_weights", self.engine.update_weights(update_info))
+
+    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Commit the active weight-update session on enabled rollout stages."""
+        coro = (
+            self.engine.finish_weight_update()
+            if weight_version is None
+            else self.engine.finish_weight_update(weight_version)
+        )
+        await self._await_weight_transfer_rpc("finish_weight_update", coro)
+
+    async def abort_weight_update(self, update_id: str | None = None) -> bool:
+        """Abort an active weight-update session on enabled stages without committing."""
+        args: tuple[Any, ...] = (update_id,) if update_id is not None else ()
+        weight_transfer_rpc = getattr(self.engine, "_weight_transfer_rpc", None)
+        if callable(weight_transfer_rpc):
+            results = await self._await_weight_transfer_rpc(
+                "abort_weight_update",
+                weight_transfer_rpc("abort_weight_update", args),
+            )
+            _validate_collective_rpc_reply("abort_weight_update", results)
+        else:
+            timeout = _weight_transfer_rpc_timeout_s()
+            results = await self._await_weight_transfer_rpc(
+                "abort_weight_update",
+                self.collective_rpc(method="abort_weight_update", timeout=timeout, args=args, require_ack=True),
+            )
+        return any(_flatten_bool_replies(results))
 
     # -----------------------------------------------------------------------
     # wake_up hook: full wake must include kv_cache
