@@ -131,6 +131,8 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         sigma_next = grid_sigmas[idx + 1]
         span = (high - low).float().clamp_min(1)
         sigma_tau = sigma_boundary + (sigma_next - sigma_boundary) * ((tau - low).float() / span)
+        sigma_floor = float(tu.get_non_tensor_data(micro_batch, "tdm_sigma_min", default=1e-3))
+        sigma_tau = sigma_tau.clamp_min(sigma_floor)
         noise = torch.randn(x_boundary.shape, generator=generator, device=x_boundary.device, dtype=x_boundary.dtype)
 
         pos_boundary, _ = self._model_inputs(micro_batch, x_boundary, boundary_t)
@@ -141,6 +143,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
 
         sigma_tau = sigma_tau.to(anchor.device)
         noise = noise.to(anchor.device)
+        lambda_tau = sigma_tau.square() / (1 - sigma_tau).clamp_min(sigma_floor)
         x_tau = flow_renoise(anchor, sigma_tau, noise)
         pos_tau, negative_tau = self._model_inputs(micro_batch, x_tau, tau)
 
@@ -186,7 +189,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             fake_x0=fake_x0_score,
             sigma=sigma_tau.to(student_x0.device),
             huber_c=float(huber_c),
-            score_weight=tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0),
+            # lambda_tau from the paper: convert the score difference back to the x0 scale
+            # (student + (teacher - fake)), matching the official demo target.
+            score_weight=lambda_tau
+            * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
             normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
         )
         loss_student.backward()
