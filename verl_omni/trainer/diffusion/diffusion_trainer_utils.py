@@ -95,7 +95,23 @@ def skip_old_log_prob(config) -> bool:
 def validate_distillation_config(config) -> None:
     """Cross-check the distillation switch against the losses that consume teacher outputs."""
     actor = config.actor_rollout_ref.actor
-    distill_active = actor.diffusion_loss.get("loss_mode", "flow_grpo") == "distill_kl" or actor.use_distill_loss
+    trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
+    loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
+    # TDM is a teacher-driven distillation algorithm, not a policy-gradient loss, so it
+    # activates the teacher runtime without setting actor.use_distill_loss.
+    is_tdm = trainer_type == "distillation"
+    if is_tdm and loss_mode != "tdm":
+        raise ValueError(
+            "algorithm.trainer_type=distillation requires actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm, "
+            f"got {loss_mode!r}."
+        )
+    if loss_mode == "tdm" and not is_tdm:
+        raise ValueError(
+            "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm requires algorithm.trainer_type=distillation "
+            "(with algorithm.distillation_method=tdm)."
+        )
+    tdm_active = is_tdm and loss_mode == "tdm"
+    distill_active = loss_mode == "distill_kl" or actor.use_distill_loss or tdm_active
     enabled = is_distillation_enabled(config.get("distillation"))
     if enabled and not distill_active:
         raise ValueError(
@@ -126,8 +142,11 @@ def validate_distillation_config(config) -> None:
             f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
             f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
         )
-    if enabled and config.algorithm.trainer_type != "policy_gradient":
-        raise NotImplementedError("Diffusion distillation requires algorithm.trainer_type=policy_gradient.")
+    if enabled and trainer_type not in {"policy_gradient", "distillation"}:
+        raise NotImplementedError(
+            "Diffusion distillation requires algorithm.trainer_type=policy_gradient (distill_kl) or "
+            "'distillation' (TDM)."
+        )
     if enabled and config.distillation.get("scheduler", "inline") == "one_step_off":
         v1 = config.trainer.get("use_v1", False) and config.trainer.v1.trainer_mode == "separate_async"
         if not v1 or config.distillation.nnodes <= 0:

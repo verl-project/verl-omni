@@ -174,7 +174,7 @@ class DiffusionTaskRunnerV1:
         """Run the v1 diffusion training process."""
         import transfer_queue as tq
 
-        from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+        from verl_omni.trainer.diffusion.v1 import resolve_diffusion_trainer_cls
 
         # TransferQueue is required for v1; force-enable it regardless of the yaml default.
         config.transfer_queue.enable = True
@@ -186,7 +186,7 @@ class DiffusionTaskRunnerV1:
         tq.init(config.transfer_queue)
         primary_error = None
         try:
-            trainer_cls = get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
+            trainer_cls = resolve_diffusion_trainer_cls(config)
             self.trainer = trainer_cls(config=config)
             self.trainer.init()
             self.init_agent_loop_manager()

@@ -16,6 +16,7 @@ from .fsdp import (  # noqa: F401
     DPODiffusersFSDPEngine,
     NFTDiffusersFSDPEngine,
     PPODiffusersFSDPEngine,
+    TMDiffusersFSDPEngine,
 )
 from .fsdp.omni_impl import OmniFSDPEngine  # noqa: F401
 
@@ -37,6 +38,7 @@ __all__ = [
     "PPODiffusersFSDPEngine",
     "DPODiffusersFSDPEngine",
     "NFTDiffusersFSDPEngine",
+    "TMDiffusersFSDPEngine",
     "DiffusersFSDPEngine",
     "OmniVeOmniEngine",
     "VeOmniDiffusionEngine",
