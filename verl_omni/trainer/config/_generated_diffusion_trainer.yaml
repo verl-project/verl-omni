@@ -661,6 +661,27 @@ dmd:
   ema_decay: 0.999
   ema_start_step: 0
   export_role: student
+tdm:
+  _target_: verl_omni.workers.config.DiffusionTDMConfig
+  sampling_steps: 4
+  objective_variant: paper
+  student_lr: 1.0e-06
+  fake_score_lr: 5.0e-06
+  student_betas:
+  - 0.0
+  - 0.999
+  fake_score_betas:
+  - 0.0
+  - 0.999
+  max_grad_norm: 1.0
+  fake_update_ratio: 1
+  huber_c: null
+  use_importance_sampling: true
+  separate_intervals: true
+  teacher_guidance_scale: 8.0
+  ema_decay: 0.999
+  score_weight: 1.0
+  normalization_epsilon: 1.0e-06
 algorithm:
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
   trainer_type: policy_gradient
