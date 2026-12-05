@@ -27,6 +27,7 @@ from verl_omni.trainer.diffusion.diffusion_algos import DiffusionLossResult, TDM
 from verl_omni.trainer.diffusion.distillation.tdm import (
     build_flow_timestep_grid,
     effective_huber_c,
+    flow_renoise,
     flow_revised_x0,
     flow_score,
     flow_score_difference,
@@ -138,9 +139,21 @@ class TestFlowMath:
         fake = torch.randn(2, 3, requires_grad=True)
         sigma = torch.tensor([0.2, 0.7])
         revised = flow_revised_x0(student, teacher, fake, sigma, score_weight=0.3)
-        expected = student.detach() + 0.3 * flow_score_difference(fake, teacher, sigma)
+        expected = student.detach() - 0.3 * flow_score_difference(fake, teacher, sigma)
         torch.testing.assert_close(revised, expected)
         assert not revised.requires_grad
+
+    def test_flow_renoise_interpolates_per_sample(self):
+        anchor = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        noise = torch.tensor([[5.0, 6.0], [7.0, 8.0]])
+        sigma = torch.tensor([0.0, 1.0])
+        renoised = flow_renoise(anchor, sigma, noise)
+        torch.testing.assert_close(renoised[0], anchor[0])
+        torch.testing.assert_close(renoised[1], noise[1])
+
+    def test_flow_renoise_rejects_mismatched_shapes(self):
+        with pytest.raises(ValueError, match="identical shapes"):
+            flow_renoise(torch.zeros(2, 3), torch.tensor([0.5, 0.5]), torch.zeros(3, 2))
 
     def test_revised_x0_accepts_per_sample_score_weight(self):
         student = torch.randn(2, 3, requires_grad=True)
@@ -149,7 +162,7 @@ class TestFlowMath:
         sigma = torch.tensor([0.2, 0.7])
         weight = torch.tensor([0.5, 0.0])
         revised = flow_revised_x0(student, teacher, fake, sigma, score_weight=weight)
-        expected = student.detach() + weight[:, None] * flow_score_difference(fake, teacher, sigma)
+        expected = student.detach() - weight[:, None] * flow_score_difference(fake, teacher, sigma)
         torch.testing.assert_close(revised, expected)
         assert not revised.requires_grad
 

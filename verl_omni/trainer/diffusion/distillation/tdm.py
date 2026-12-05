@@ -26,12 +26,13 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from .utils import expand_loss_mask
+from .utils import expand_loss_mask, velocity_to_x0
 
 __all__ = [
     "build_flow_timestep_grid",
     "sample_interval",
     "flow_score",
+    "flow_renoise",
     "flow_score_difference",
     "flow_revised_x0",
     "tdm_surrogate_loss",
@@ -124,7 +125,7 @@ def flow_score(
     sigma = _per_sample_like(sigma, x_tau).float().clamp_min(normalization_epsilon)
     x_tau = x_tau.float()
     velocity = velocity.float()
-    x0 = x_tau - sigma * velocity
+    x0 = velocity_to_x0(x_tau, velocity, sigma)
     return ((1 - sigma) * x0 - x_tau) / sigma.square()
 
 
@@ -143,6 +144,14 @@ def flow_score_difference(
     return (1 - sigma) * (fake_x0.float() - teacher_x0.float()) / sigma.square()
 
 
+def flow_renoise(anchor_x0: Tensor, sigma_tau: Tensor, noise: Tensor) -> Tensor:
+    """Return ``(1 - sigma) * x0 + sigma * noise`` with per-sample ``sigma``."""
+    if anchor_x0.shape != noise.shape:
+        raise ValueError("anchor_x0 and noise must have identical shapes.")
+    sigma = _per_sample_like(sigma_tau, anchor_x0).float()
+    return (1 - sigma) * anchor_x0.float() + sigma * noise.float()
+
+
 def flow_revised_x0(
     student_x0: Tensor,
     teacher_x0: Tensor,
@@ -151,7 +160,7 @@ def flow_revised_x0(
     score_weight: float | Tensor,
     normalization_epsilon: float = 1e-6,
 ) -> Tensor:
-    """Build the detached Pseudo-Huber target ``x_ti + lambda * (s_fake - s_teacher)``."""
+    """Build the detached Pseudo-Huber target ``x_ti + lambda * (s_teacher - s_fake)``."""
     if student_x0.shape != teacher_x0.shape or student_x0.shape != fake_x0.shape:
         raise ValueError("student_x0, teacher_x0 and fake_x0 must have identical shapes.")
     if isinstance(score_weight, Tensor):
@@ -170,7 +179,7 @@ def flow_revised_x0(
         sigma,
         normalization_epsilon=normalization_epsilon,
     )
-    return (student_x0.detach() + delta).detach()
+    return (student_x0.detach() - delta).detach()
 
 
 def tdm_surrogate_loss(
