@@ -148,6 +148,12 @@ def flow_renoise(anchor_x0: Tensor, sigma_tau: Tensor, noise: Tensor) -> Tensor:
     """Return ``(1 - sigma) * x0 + sigma * noise`` with per-sample ``sigma``."""
     if anchor_x0.shape != noise.shape:
         raise ValueError("anchor_x0 and noise must have identical shapes.")
+    if isinstance(sigma_tau, bool) or not isinstance(sigma_tau, (int, float, Tensor)):
+        raise ValueError(f"sigma_tau must be a float or tensor, got {type(sigma_tau).__name__}.")
+    if isinstance(sigma_tau, (int, float)):
+        if not math.isfinite(sigma_tau) or not 0 <= sigma_tau <= 1:
+            raise ValueError(f"sigma_tau must be in [0, 1], got {sigma_tau!r}.")
+        return (1 - sigma_tau) * anchor_x0.float() + sigma_tau * noise.float()
     sigma = _per_sample_like(sigma_tau, anchor_x0).float()
     return (1 - sigma) * anchor_x0.float() + sigma * noise.float()
 

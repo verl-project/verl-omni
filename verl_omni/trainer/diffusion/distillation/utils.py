@@ -38,7 +38,14 @@ __all__ = [
 
 
 def velocity_to_x0(noisy: Tensor, velocity: Tensor, sigma: Tensor) -> Tensor:
-    """Convert flow velocity ``epsilon - x0`` to ``x0 = x_sigma - sigma * v``."""
+    """Convert flow velocity ``epsilon - x0`` to ``x0 = x_sigma - sigma * v``.
+
+    A one-dimensional ``sigma`` is interpreted as one value per sample.
+    """
+    if isinstance(sigma, (int, float)):
+        return noisy.float() - float(sigma) * velocity.float()
+    if sigma.ndim == 1 and sigma.shape[0] == noisy.shape[0]:
+        sigma = sigma.reshape(sigma.shape[0], *([1] * (noisy.ndim - 1)))
     return noisy.float() - sigma.float() * velocity.float()
 
 

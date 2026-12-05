@@ -143,6 +143,15 @@ class TestFlowMath:
         torch.testing.assert_close(revised, expected)
         assert not revised.requires_grad
 
+    def test_velocity_to_x0_broadcasts_per_sample_sigma(self):
+        from verl_omni.trainer.diffusion.distillation.utils import velocity_to_x0
+
+        noisy = torch.randn(2, 3, 4, 4)
+        velocity = torch.randn(2, 3, 4, 4)
+        sigma = torch.tensor([0.2, 0.7])
+        expected = noisy - sigma[:, None, None, None] * velocity
+        torch.testing.assert_close(velocity_to_x0(noisy, velocity, sigma), expected)
+
     def test_flow_renoise_interpolates_per_sample(self):
         anchor = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
         noise = torch.tensor([[5.0, 6.0], [7.0, 8.0]])
@@ -150,6 +159,12 @@ class TestFlowMath:
         renoised = flow_renoise(anchor, sigma, noise)
         torch.testing.assert_close(renoised[0], anchor[0])
         torch.testing.assert_close(renoised[1], noise[1])
+
+    def test_flow_renoise_accepts_scalar_sigma(self):
+        anchor = torch.ones(2, 3)
+        noise = torch.full((2, 3), 3.0)
+        torch.testing.assert_close(flow_renoise(anchor, 0.5, noise), torch.full((2, 3), 2.0))
+        torch.testing.assert_close(flow_renoise(anchor, 0.0, noise), anchor)
 
     def test_flow_renoise_rejects_mismatched_shapes(self):
         with pytest.raises(ValueError, match="identical shapes"):

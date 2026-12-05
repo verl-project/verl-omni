@@ -82,6 +82,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.n_gpus_per_node=$NUM_GPUS \
     trainer.nnodes=1 \
     trainer.save_freq=-1 \
+    trainer.val_before_train=False \
     trainer.test_freq=-1 \
     trainer.total_training_steps=$TOTAL_TRAINING_STEPS \
     trainer.use_v1=true \
