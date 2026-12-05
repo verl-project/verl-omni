@@ -35,6 +35,9 @@ defaults:
   # DMD2 distribution matching, separate from OPD.
   - diffusion/dmd@dmd: diffusion_dmd
 
+  # TDM trajectory distribution matching.
+  - diffusion/tdm@tdm: diffusion_tdm
+
   # load the reference default config, then apply the fields in the current yaml
   # self config override anything above
   - _self_
