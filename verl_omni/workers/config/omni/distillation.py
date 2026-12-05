@@ -40,7 +40,6 @@ __all__ = [
     "OmniDistillationTeacherModelConfig",
     "SelfDistillationConfig",
     "is_self_distillation_enabled",
-    "validate_self_teacher_rollout_topk",
 ]
 
 # Loss modes that consume per-position teacher hidden states.
@@ -71,7 +70,6 @@ class SelfDistillationConfig(BaseConfig):
     environment_feedback_key: str = "feedback"
     reference_solution_key: str = "ground_truth"
     dont_reprompt_on_self_success: bool = True
-    preserve_multimodal_inputs: bool = True
     max_demonstration_chars: int = 4096
     max_feedback_chars: int = 2048
     max_reprompt_tokens: Optional[int] = None
@@ -124,49 +122,6 @@ def is_self_distillation_enabled(distillation_config: Any) -> bool:
         else getattr(self_teacher, "enabled", False)
     )
     return bool(st_enabled)
-
-
-def validate_self_teacher_rollout_topk(rollout_config: Any, distillation_config: "OmniDistillationConfig") -> None:
-    """Validate and seed ``max_logprobs`` on the student rollout engine for top-k self-distillation."""
-    loss_cfg = distillation_config.distillation_loss
-    if not loss_cfg.loss_settings.use_topk:
-        return
-    topk = loss_cfg.topk
-    if topk is None or topk <= 0:
-        raise ValueError("distillation.distillation_loss.topk must be positive when use_topk is True.")
-
-    engine_kwargs = (
-        rollout_config.get("engine_kwargs", {})
-        if isinstance(rollout_config, Mapping)
-        else getattr(rollout_config, "engine_kwargs", {})
-    )
-    if engine_kwargs is None:
-        return
-    rollout_name = (
-        rollout_config.get("name", "vllm_omni")
-        if isinstance(rollout_config, Mapping)
-        else getattr(rollout_config, "name", "vllm_omni")
-    )
-    engine_key = "vllm_omni" if rollout_name == "vllm_omni" else str(rollout_name)
-    backend_kwargs = dict(engine_kwargs.get(engine_key, {}) or {})
-    max_logprobs = backend_kwargs.get("max_logprobs")
-    if max_logprobs is None:
-        backend_kwargs["max_logprobs"] = topk
-        try:
-            from omegaconf import OmegaConf, open_dict
-
-            if OmegaConf.is_config(engine_kwargs):
-                with open_dict(engine_kwargs):
-                    engine_kwargs[engine_key] = backend_kwargs
-            else:
-                engine_kwargs[engine_key] = backend_kwargs
-        except ImportError:
-            engine_kwargs[engine_key] = backend_kwargs
-    elif int(max_logprobs) < int(topk):
-        raise ValueError(
-            f"rollout engine_kwargs.{engine_key}.max_logprobs ({max_logprobs}) must be >= "
-            f"distillation_loss.topk ({topk}) for top-k self-distillation."
-        )
 
 
 @dataclass
@@ -289,4 +244,8 @@ class OmniDistillationConfig(DistillationConfig):
                     f"{self.distillation_loss.loss_mode!r}; use a logprob or top-k loss mode such as "
                     "'kl', 'low_var_kl', or 'forward_kl_topk'."
                 )
+            if self.distillation_loss.loss_settings.use_topk:
+                topk = self.distillation_loss.topk
+                if topk is None or topk <= 0:
+                    raise ValueError("distillation.distillation_loss.topk must be positive when use_topk is True.")
         super().__post_init__()

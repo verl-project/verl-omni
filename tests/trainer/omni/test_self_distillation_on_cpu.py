@@ -41,7 +41,7 @@ from verl_omni.trainer.distillation.self_distillation import (
     select_teacher_contexts,
     summarize_self_distillation_metrics,
 )
-from verl_omni.trainer.main_omni import _build_self_distillation_task_runner_v1
+from verl_omni.trainer.main_omni import OmniTaskRunnerV1
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
 from verl_omni.workers.config.omni.distillation import (
@@ -246,16 +246,16 @@ class TestPrivilegedContextSelection:
         assert decisions[2].source == "reference"
         assert decisions[2].reference_solution == "ref_2"
 
-    def test_extract_sequence_rewards_padded_and_nested(self):
-        padded = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.25, 0.0]])
-        assert extract_sequence_rewards(padded) == pytest.approx([1.0, 0.25])
-
+    def test_extract_sequence_rewards_jagged_nested(self):
         nested_rm = torch.nested.as_nested_tensor([torch.tensor([0.0, 1.0]), torch.tensor([0.5])], layout=torch.jagged)
         assert extract_sequence_rewards(nested_rm) == pytest.approx([1.0, 0.5])
 
+        with pytest.raises(TypeError, match="jagged nested"):
+            extract_sequence_rewards(torch.tensor([[0.0, 1.0]]))
+
 
 class TestMultimodalReprompting:
-    def test_preserves_image_audio_video_blocks_and_processor_tensors(self):
+    def test_preserves_image_audio_video_blocks_and_payloads(self):
         tok = _DummyTokenizer()
         proc = _DummyOmniProcessor(tok)
         raw_prompt = [
@@ -273,11 +273,6 @@ class TestMultimodalReprompting:
         orig_snapshot = copy.deepcopy(raw_prompt)
         student_prompt_ids = tok.apply_chat_template(raw_prompt, tokenize=True, add_generation_prompt=True)
         mm_data = {"images": ["img_obj_0"], "audios": ["aud_obj_0"], "videos": ["vid_obj_0"]}
-        mm_inputs = {
-            "pixel_values": torch.randn(4, 3),
-            "image_grid_thw": torch.tensor([[1, 2, 2]]),
-            "input_features": torch.randn(2, 8),
-        }
         cfg = SelfDistillationConfig(enabled=True, mode="sdpo")
 
         reprompted = build_multimodal_teacher_prompt(
@@ -287,7 +282,6 @@ class TestMultimodalReprompting:
             tokenizer=tok,
             processor=proc,
             multi_modal_data=mm_data,
-            existing_multi_modal_inputs=mm_inputs,
             config=cfg,
         )
 
@@ -306,14 +300,21 @@ class TestMultimodalReprompting:
         assert reprompted.teacher_prompt_ids.count(tok.audio_token_id) == 1
         assert reprompted.teacher_prompt_ids.count(tok.video_token_id) == 1
 
-        # Raw media and processor tensors preserved untouched.
+        # Raw media payloads preserved untouched.
         assert reprompted.multi_modal_data == mm_data
-        assert reprompted.multi_modal_inputs == mm_inputs
         assert reprompted.added_prompt_tokens > 0
 
-    def test_max_reprompt_tokens_trims_privileged_text_without_dropping_media(self):
+    def test_max_reprompt_tokens_budgets_with_tokenizer_and_runs_processor_once(self):
         tok = _DummyTokenizer()
-        proc = _DummyOmniProcessor(tok)
+        proc_calls = 0
+
+        class _CountingProcessor(_DummyOmniProcessor):
+            def __call__(self, *args, **kwargs):
+                nonlocal proc_calls
+                proc_calls += 1
+                return super().__call__(*args, **kwargs)
+
+        proc = _CountingProcessor(tok)
         raw_prompt = [
             {
                 "role": "user",
@@ -336,35 +337,23 @@ class TestMultimodalReprompting:
             multi_modal_data={"images": ["img_0"]},
             config=cfg,
         )
+        assert proc_calls == 1
         assert len(reprompted.teacher_prompt_ids) <= 45
         assert reprompted.trimmed_context is True
         assert reprompted.teacher_prompt_ids.count(tok.image_token_id) == 1
 
-    def test_placeholder_drift_raises_loud_value_error(self):
+    def test_trimming_removes_all_context_sets_context_retained_false(self):
         tok = _DummyTokenizer()
-        broken_proc = _DummyOmniProcessor(tok, drop_media_placeholder=True)
-        raw_prompt = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": "img_0"},
-                    {"type": "text", "text": "Count objects."},
-                ],
-            }
-        ]
-        student_prompt_ids = tok.apply_chat_template(raw_prompt, tokenize=True, add_generation_prompt=True)
-        cfg = SelfDistillationConfig(enabled=True, mode="opsd", preserve_multimodal_inputs=True)
-
-        with pytest.raises(ValueError, match="altered multimodal placeholder token counts"):
-            build_multimodal_teacher_prompt(
-                raw_prompt=raw_prompt,
-                student_prompt_ids=student_prompt_ids,
-                privileged_text="Reference solution:\n3",
-                tokenizer=tok,
-                processor=broken_proc,
-                multi_modal_data={"images": ["img_0"]},
-                config=cfg,
-            )
+        student_ids = tok.encode("<user> question here <assistant>")
+        res = build_multimodal_teacher_prompt(
+            raw_prompt=[{"role": "user", "content": "question here"}],
+            student_prompt_ids=student_ids,
+            privileged_text="very long privileged context that cannot fit",
+            tokenizer=tok,
+            config=SelfDistillationConfig(enabled=True, max_reprompt_tokens=len(student_ids)),
+        )
+        assert res.context_retained is False
+        assert res.trimmed_context is True
 
     def test_reprompt_string_prompt_fallback(self):
         cfg = SelfDistillationConfig(enabled=True, mode="opsd")
@@ -592,7 +581,7 @@ class TestSelfDistillationMixedFallbackLoss:
 
 
 class TestEMATeacherState:
-    def test_update_and_swap_restores_weights_including_on_exception(self):
+    def test_update_backup_load_and_restore(self):
         model = torch.nn.Linear(3, 2, bias=False)
         with torch.no_grad():
             model.weight.fill_(1.0)
@@ -606,15 +595,111 @@ class TestEMATeacherState:
         torch.testing.assert_close(ema.shadow["weight"], torch.full((2, 3), 1.2))
         assert ema.num_updates == 1
 
-        with ema.swap_into(model):
-            torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
+        backups = ema.backup(model)
+        ema.load_into(model)
+        torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
+        ema.restore(model, backups)
         torch.testing.assert_close(model.weight, torch.full((2, 3), 3.0))
 
-        with pytest.raises(RuntimeError, match="boom"):
-            with ema.swap_into(model):
-                torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
-                raise RuntimeError("boom")
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 3.0))
+    def test_skips_frozen_base_weights_and_unwraps_dtensor_local_shards(self, tmp_path):
+        class _FakeDTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, local_tensor: torch.Tensor):
+                return torch.Tensor._make_subclass(cls, local_tensor, require_grad=True)
+
+            def to_local(self) -> torch.Tensor:
+                return torch.Tensor.as_subclass(self, torch.Tensor)
+
+        class _LoRAModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.base = torch.nn.Linear(4, 4, bias=False)
+                self.base.weight.requires_grad_(False)
+                self.lora_a = torch.nn.Linear(4, 2, bias=False)
+                self.lora_b = torch.nn.Linear(2, 4, bias=False)
+                self.sharded = torch.nn.Parameter(_FakeDTensor(torch.full((2, 2), 5.0)), requires_grad=True)
+
+        model = _LoRAModel()
+        with torch.no_grad():
+            model.base.weight.fill_(7.0)
+            model.lora_a.weight.fill_(1.0)
+            model.lora_b.weight.fill_(2.0)
+
+        ema = EMATeacherState(decay=0.5)
+        ema.initialize(model)
+        assert set(ema.shadow.keys()) == {"lora_a.weight", "lora_b.weight", "sharded"}
+        assert "base.weight" not in ema.shadow
+        assert type(ema.shadow["sharded"]) is torch.Tensor
+
+        with torch.no_grad():
+            model.lora_a.weight.fill_(3.0)
+            model.lora_b.weight.fill_(4.0)
+            model.sharded.to_local().fill_(9.0)
+        assert ema.update(model) == 3
+        torch.testing.assert_close(ema.shadow["lora_a.weight"], torch.full_like(model.lora_a.weight, 2.0))
+        torch.testing.assert_close(ema.shadow["sharded"], torch.full((2, 2), 7.0))
+
+        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
+        worker.role = "actor"
+        worker.actor = SimpleNamespace(
+            engine=SimpleNamespace(module=model),
+            save_checkpoint=lambda *a, **kw: None,
+            load_checkpoint=lambda *a, **kw: None,
+        )
+        worker._ema_teacher_state = ema
+        worker._ema_live_backups = None
+
+        assert worker.swap_ema_weights(use_ema=True) is True
+        assert set(worker._ema_live_backups.keys()) == {"lora_a.weight", "lora_b.weight", "sharded"}
+        torch.testing.assert_close(model.base.weight, torch.full_like(model.base.weight, 7.0))
+        torch.testing.assert_close(model.lora_a.weight, torch.full_like(model.lora_a.weight, 2.0))
+        torch.testing.assert_close(model.sharded.to_local(), torch.full((2, 2), 7.0))
+        assert worker.swap_ema_weights(use_ema=False) is True
+        torch.testing.assert_close(model.lora_a.weight, torch.full_like(model.lora_a.weight, 3.0))
+        torch.testing.assert_close(model.sharded.to_local(), torch.full((2, 2), 9.0))
+
+        # Plain local tensor shadows round-trip with weights_only=True.
+        ckpt_dir = str(tmp_path / "ckpt_dtensor")
+        worker.save_checkpoint(ckpt_dir)
+        ema.shadow["sharded"].fill_(999.0)
+        worker.load_checkpoint(ckpt_dir)
+        torch.testing.assert_close(ema.shadow["sharded"], torch.full((2, 2), 7.0))
+
+    def test_worker_swap_rolls_back_on_partial_copy_failure_and_checkpoint_round_trip(self, tmp_path):
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False))
+        with torch.no_grad():
+            model[0].weight.fill_(1.0)
+            model[1].weight.fill_(2.0)
+
+        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
+        worker.role = "actor"
+        worker.actor = SimpleNamespace(
+            engine=SimpleNamespace(module=model),
+            save_checkpoint=lambda *a, **kw: None,
+            load_checkpoint=lambda *a, **kw: None,
+        )
+        worker._ema_teacher_state = EMATeacherState(decay=0.5)
+        worker._ema_teacher_state.initialize(model)
+        worker._ema_live_backups = None
+
+        with torch.no_grad():
+            model[0].weight.fill_(3.0)
+            model[1].weight.fill_(4.0)
+        worker._ema_teacher_state.update(model)
+
+        ckpt_dir = str(tmp_path / "ckpt_1")
+        worker.save_checkpoint(ckpt_dir)
+        saved_shadow_0 = worker._ema_teacher_state.shadow["0.weight"].clone()
+        worker._ema_teacher_state.shadow["0.weight"].fill_(999.0)
+        worker.load_checkpoint(ckpt_dir)
+        assert torch.allclose(worker._ema_teacher_state.shadow["0.weight"], saved_shadow_0)
+
+        # Inject a shape mismatch on the second param to force a copy failure mid-swap.
+        worker._ema_teacher_state.shadow["1.weight"] = torch.zeros(3, 3)
+        with pytest.raises(RuntimeError):
+            worker.swap_ema_weights(use_ema=True)
+        assert torch.allclose(model[0].weight, torch.full_like(model[0].weight, 3.0))
+        assert worker._ema_live_backups is None
 
 
 class TestSelfDistillationTrainerWiring:
@@ -708,6 +793,11 @@ class TestSelfDistillationTrainerWiring:
                 ),
                 "uid": NonTensorStack("g1", "g1", "g2"),
                 "raw_prompt": NonTensorStack(raw_mm_prompt, raw_mm_prompt, raw_text_prompt),
+                "multi_modal_data": NonTensorStack(
+                    {"images": ["pil_img_0"], "audios": ["wav_aud_0"]},
+                    {"images": ["pil_img_0"], "audios": ["wav_aud_0"]},
+                    None,
+                ),
             },
             batch_size=[3],
         )
@@ -881,18 +971,53 @@ class TestSelfDistillationTrainerWiring:
         trainer.standalone_server_manager = object()
         trainer.config = OmegaConf.create({"data": {"mm_processor_kwargs": {}}})
 
-        # EMA must raise clearly on separate_async to avoid overwriting concurrent rollout replicas.
-        trainer.distillation_config = OmniDistillationConfig(
-            enabled=True,
-            nnodes=0,
-            n_gpus_per_node=0,
-            self_teacher=SelfDistillationConfig(enabled=True, mode="sdpo", teacher_source="ema"),
+        # EMA must raise at trainer init on omni_separate_async before step 1 runs.
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "trainer": {"v1": {"trainer_mode": "omni_separate_async"}},
+                "actor_rollout_ref": {"rollout": {"name": "vllm_omni", "engine_kwargs": {}}},
+                "distillation": {
+                    "_target_": "verl_omni.workers.config.omni.distillation.OmniDistillationConfig",
+                    "enabled": True,
+                    "nnodes": 0,
+                    "n_gpus_per_node": 0,
+                    "self_teacher": {"enabled": True, "mode": "sdpo", "teacher_source": "ema"},
+                },
+            }
         )
-        batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
         with pytest.raises(NotImplementedError, match="omni_separate_async"):
-            trainer._compute_self_teacher_log_probs(batch, {})
+            trainer._init_teacher_loop_manager()
+
+        # max_logprobs < topk also raises read-only at trainer init without mutating rollout config.
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "trainer": {"v1": {"trainer_mode": "omni_sync"}},
+                "actor_rollout_ref": {
+                    "rollout": {"name": "vllm_omni", "engine_kwargs": {"vllm_omni": {"max_logprobs": 16}}}
+                },
+                "distillation": {
+                    "_target_": "verl_omni.workers.config.omni.distillation.OmniDistillationConfig",
+                    "enabled": True,
+                    "nnodes": 0,
+                    "n_gpus_per_node": 0,
+                    "distillation_loss": {
+                        "_target_": "verl_omni.workers.config.omni.distillation.OmniDistillationLossConfig",
+                        "loss_mode": "forward_kl_topk",
+                        "topk": 32,
+                        "use_policy_gradient": False,
+                    },
+                    "self_teacher": {"enabled": True, "mode": "sdpo", "teacher_source": "policy"},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="max_logprobs"):
+            trainer._init_teacher_loop_manager()
 
         # Policy self-distillation works on separate_async via standalone get_llm_client().
+        trainer.config = OmegaConf.create({"data": {"mm_processor_kwargs": {}}})
+        batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
         trainer.distillation_config = OmniDistillationConfig(
             enabled=True,
             nnodes=0,
@@ -1004,30 +1129,38 @@ class TestSelfDistillationTrainerWiring:
         assert _run_update(fallback_to_pg=True)["distillation_only"] is False
         assert _run_update(fallback_to_pg=False)["distillation_only"] is True
 
-    def test_self_distillation_task_runner_hides_distillation_from_agent_loop(self):
-        seen_enabled: list[bool] = []
+    def test_omni_task_runner_v1_hides_distillation_from_agent_loop(self):
+        seen_configs: list[object] = []
 
-        class _FakeBaseTaskRunner:
-            def __init__(self, config):
-                self.config = config
+        class _FakeAgentLoopManager:
+            @classmethod
+            def create(cls, *, config, llm_client, teacher_client, reward_loop_worker_handles):
+                seen_configs.append(config)
+                return SimpleNamespace(config=config)
 
-            def init_agent_loop_manager(self):
-                seen_enabled.append(bool(self.config.distillation.enabled))
+        runner_cls = OmniTaskRunnerV1.__ray_metadata__.modified_class
+        runner = runner_cls.__new__(runner_cls)
+        runner.config = OmegaConf.create(
+            {
+                "actor_rollout_ref": {"rollout": {}},
+                "distillation": {"enabled": True, "self_teacher": {"enabled": True}},
+            }
+        )
+        runner.trainer = SimpleNamespace(
+            get_llm_client=lambda: "llm",
+            get_teacher_client=lambda: None,
+            get_reward_handles=lambda: None,
+        )
+        with patch("verl.trainer.ppo.v1.AgentLoopManagerTQ", _FakeAgentLoopManager):
+            runner.init_agent_loop_manager()
 
-        remote_cls = _build_self_distillation_task_runner_v1(_FakeBaseTaskRunner)
-        runner_cls = remote_cls.__ray_metadata__.modified_class
-        cfg = OmegaConf.create({"distillation": {"enabled": True, "self_teacher": {"enabled": True}}})
-        runner = runner_cls(cfg)
-        runner.init_agent_loop_manager()
-
-        assert seen_enabled == [False]
+        assert len(seen_configs) == 1
+        assert seen_configs[0].distillation.enabled is False
         assert runner.config.distillation.enabled is True
 
     def test_summarize_metrics_empty_batch(self):
         assert summarize_self_distillation_metrics([]) == {}
 
-
-class TestCodeRabbitReviewFixes:
     def test_empty_branch_loss_stays_finite_with_masked_neg_inf(self):
         from verl_omni.trainer.distillation.losses import _differentiable_zero
 
@@ -1066,44 +1199,6 @@ class TestCodeRabbitReviewFixes:
             )
         assert captured["kwargs"] == {"quant_align_size": 16, "cp_layout": "thd", "local_cp_size": 2}
 
-    def test_preserve_multimodal_inputs_false_strips_media_blocks(self):
-        tok = _DummyTokenizer()
-        raw = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "audio", "audio_url": "file:///tmp/a.wav"},
-                    {"type": "image", "image": "img_obj"},
-                    {"type": "text", "text": "transcribe"},
-                ],
-            }
-        ]
-        res = build_multimodal_teacher_prompt(
-            raw_prompt=raw,
-            student_prompt_ids=tok.encode("<user> <audio> <image> transcribe <assistant>"),
-            privileged_text="Correct answer: hello",
-            tokenizer=tok,
-            multi_modal_data={"audios": ["wav"], "images": ["img"]},
-            config=SelfDistillationConfig(enabled=True, preserve_multimodal_inputs=False),
-        )
-        assert res.multi_modal_data == {}
-        user_blocks = res.teacher_messages[0]["content"]
-        assert all(b.get("type") == "text" for b in user_blocks)
-        assert res.context_retained is True
-
-    def test_trimming_removes_all_context_sets_context_retained_false(self):
-        tok = _DummyTokenizer()
-        student_ids = tok.encode("<user> question here <assistant>")
-        res = build_multimodal_teacher_prompt(
-            raw_prompt=[{"role": "user", "content": "question here"}],
-            student_prompt_ids=student_ids,
-            privileged_text="very long privileged context that cannot fit",
-            tokenizer=tok,
-            config=SelfDistillationConfig(enabled=True, max_reprompt_tokens=len(student_ids)),
-        )
-        assert res.context_retained is False
-        assert res.trimmed_context is True
-
     def test_extract_inline_multimodal_preserves_audio_url(self):
         from verl_omni.trainer.omni.trainer_base import _extract_inline_multimodal_data
 
@@ -1121,6 +1216,17 @@ class TestCodeRabbitReviewFixes:
             "audios": ["https://example.com/a.wav"],
             "images": ["https://example.com/b.png"],
         }
+
+    def test_missing_raw_prompt_or_unstructured_later_turn_raises(self):
+        trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
+        with pytest.raises(ValueError, match="structured 'raw_prompt'"):
+            trainer._resolve_self_teacher_raw_prompt(index=0, raw_prompts=None, extra_fields_list=None)
+        with pytest.raises(ValueError, match="Multi-turn self-distillation"):
+            trainer._resolve_self_teacher_raw_prompt(
+                index=0,
+                raw_prompts=[[{"role": "user", "content": "q0"}]],
+                extra_fields_list=[{"turn_idx": 1}],
+            )
 
     def test_extra_fields_reward_feedback_and_response_budget_reservation(self):
         tok = _DummyTokenizer()
@@ -1202,60 +1308,7 @@ class TestCodeRabbitReviewFixes:
         assert metrics["self_distillation/valid_ratio"] == pytest.approx(0.5)
         assert metrics["self_distillation/fallback_ratio"] == pytest.approx(0.5)
 
-    def test_ema_swap_rolls_back_on_partial_copy_failure_and_checkpoint_round_trip(self, tmp_path):
-        from verl_omni.workers.engine_workers import ActorRolloutRefWorker
-
-        model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False))
-        with torch.no_grad():
-            model[0].weight.fill_(1.0)
-            model[1].weight.fill_(2.0)
-
-        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
-        worker.role = "actor"
-        worker.actor = SimpleNamespace(
-            engine=SimpleNamespace(module=model),
-            save_checkpoint=lambda *a, **kw: None,
-            load_checkpoint=lambda *a, **kw: None,
-        )
-        worker._ema_teacher_state = EMATeacherState(decay=0.5)
-        worker._ema_teacher_state.initialize(model)
-        worker._ema_live_backups = None
-
-        with torch.no_grad():
-            model[0].weight.fill_(3.0)
-            model[1].weight.fill_(4.0)
-        worker._ema_teacher_state.update(model)
-
-        # Save EMA state alongside checkpoint, mutate EMA, then restore via load_checkpoint.
-        ckpt_dir = str(tmp_path / "ckpt_1")
-        worker.save_checkpoint(ckpt_dir)
-        saved_shadow_0 = worker._ema_teacher_state.shadow["0.weight"].clone()
-        worker._ema_teacher_state.shadow["0.weight"].fill_(999.0)
-        worker.load_checkpoint(ckpt_dir)
-        assert torch.allclose(worker._ema_teacher_state.shadow["0.weight"], saved_shadow_0)
-
-        # Inject a shape mismatch on the second param to force a copy failure mid-swap.
-        worker._ema_teacher_state.shadow["1.weight"] = torch.zeros(3, 3)
-        with pytest.raises(RuntimeError):
-            worker.swap_ema_weights(use_ema=True)
-        # First parameter must be rolled back to 3.0 and backup must stay None.
-        assert torch.allclose(model[0].weight, torch.full_like(model[0].weight, 3.0))
-        assert worker._ema_live_backups is None
-
-    def test_update_actor_tolerates_missing_ema_attribute(self):
-        from verl_omni.workers.engine_workers import ActorRolloutRefWorker
-
-        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
-        worker.config = OmegaConf.create({"actor": {}})
-        worker._trajectory_materializer = None
-        worker.enable_routing_replay = False
-        worker.actor = SimpleNamespace(
-            train_mini_batch=lambda data: TensorDict({"metrics": torch.tensor([1.0])}, batch_size=[])
-        )
-        out = worker.update_actor(TensorDict({}, batch_size=[]))
-        assert out is not None
-
-    def test_resolve_multimodal_runs_dataset_processor_for_inline_pil_images(self):
+    def test_resolve_multimodal_runs_dataset_processor_and_propagates_errors(self):
         import asyncio
 
         trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
@@ -1277,118 +1330,13 @@ class TestCodeRabbitReviewFixes:
         assert called == [True]
         assert result == {"images": [resized_img]}
 
-    def test_ema_skips_frozen_base_weights_and_preserves_them_during_swap(self):
-        from verl_omni.workers.engine_workers import ActorRolloutRefWorker
+        class _BrokenDataset:
+            @classmethod
+            async def process_multi_modal_info(cls, messages, image_patch_size, config):
+                raise RuntimeError("bad media url")
 
-        class _LoRAModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.base = torch.nn.Linear(4, 4, bias=False)
-                self.base.weight.requires_grad_(False)
-                self.lora_a = torch.nn.Linear(4, 2, bias=False)
-                self.lora_b = torch.nn.Linear(2, 4, bias=False)
-
-        model = _LoRAModel()
-        with torch.no_grad():
-            model.base.weight.fill_(7.0)
-            model.lora_a.weight.fill_(1.0)
-            model.lora_b.weight.fill_(2.0)
-
-        ema = EMATeacherState(decay=0.5)
-        ema.initialize(model)
-        assert set(ema.shadow.keys()) == {"lora_a.weight", "lora_b.weight"}
-        assert "base.weight" not in ema.shadow
-
-        with torch.no_grad():
-            model.lora_a.weight.fill_(3.0)
-            model.lora_b.weight.fill_(4.0)
-        updated = ema.update(model)
-        assert updated == 2
-        assert "base.weight" not in ema.shadow
-        assert torch.allclose(ema.shadow["lora_a.weight"], torch.full_like(model.lora_a.weight, 2.0))
-        assert torch.allclose(ema.shadow["lora_b.weight"], torch.full_like(model.lora_b.weight, 3.0))
-
-        with ema.swap_into(model):
-            assert torch.allclose(model.base.weight, torch.full_like(model.base.weight, 7.0))
-            assert torch.allclose(model.lora_a.weight, torch.full_like(model.lora_a.weight, 2.0))
-            assert torch.allclose(model.lora_b.weight, torch.full_like(model.lora_b.weight, 3.0))
-        assert torch.allclose(model.base.weight, torch.full_like(model.base.weight, 7.0))
-        assert torch.allclose(model.lora_a.weight, torch.full_like(model.lora_a.weight, 3.0))
-        assert torch.allclose(model.lora_b.weight, torch.full_like(model.lora_b.weight, 4.0))
-
-        # Worker swap also backs up only trainable weights and preserves frozen base weights.
-        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
-        worker.role = "actor"
-        worker.actor = SimpleNamespace(engine=SimpleNamespace(module=model))
-        worker._ema_teacher_state = ema
-        worker._ema_live_backups = None
-
-        assert worker.swap_ema_weights(use_ema=True) is True
-        assert set(worker._ema_live_backups.keys()) == {"lora_a.weight", "lora_b.weight"}
-        assert torch.allclose(model.base.weight, torch.full_like(model.base.weight, 7.0))
-        assert torch.allclose(model.lora_a.weight, torch.full_like(model.lora_a.weight, 2.0))
-        assert worker.swap_ema_weights(use_ema=False) is True
-        assert torch.allclose(model.lora_a.weight, torch.full_like(model.lora_a.weight, 3.0))
-
-        # Entry failure mid-swap inside swap_into must also roll back already-swapped weights.
-        ema.shadow["lora_b.weight"] = torch.zeros(9, 9)
-        with pytest.raises(RuntimeError):
-            with ema.swap_into(model):
-                pass
-        assert torch.allclose(model.lora_a.weight, torch.full_like(model.lora_a.weight, 3.0))
-        assert torch.allclose(model.base.weight, torch.full_like(model.base.weight, 7.0))
-
-    def test_preserve_multimodal_inputs_false_string_prompt_placeholder_routes_to_fallback(self):
-        tok = _DummyTokenizer()
-        res_with_placeholder = build_multimodal_teacher_prompt(
-            raw_prompt="transcribe <audio>",
-            student_prompt_ids=tok.encode("transcribe <audio>"),
-            privileged_text="Correct answer: hello",
-            tokenizer=tok,
-            multi_modal_data={"audios": ["wav"]},
-            config=SelfDistillationConfig(enabled=True, preserve_multimodal_inputs=False),
-        )
-        assert res_with_placeholder.context_retained is False
-        assert res_with_placeholder.multi_modal_data == {}
-
-        res_plain_text = build_multimodal_teacher_prompt(
-            raw_prompt="What is 2 + 2?",
-            student_prompt_ids=tok.encode("What is 2 + 2?"),
-            privileged_text="Correct answer: 4",
-            tokenizer=tok,
-            config=SelfDistillationConfig(enabled=True, preserve_multimodal_inputs=False),
-        )
-        assert res_plain_text.context_retained is True
-        assert res_plain_text.multi_modal_data == {}
-
-    def test_self_distillation_task_runner_preserves_custom_ray_actor_options(self):
-        import ray
-
-        @ray.remote(num_cpus=2, resources={"custom_runner_res": 1}, max_concurrency=4)
-        class _CustomRemoteRunner:
-            def __init__(self, config):
-                self.config = config
-
-            def init_agent_loop_manager(self):
-                return bool(self.config.distillation.enabled)
-
-        wrapped = _build_self_distillation_task_runner_v1(_CustomRemoteRunner)
-        assert wrapped._default_options == {"num_cpus": 2, "resources": {"custom_runner_res": 1}, "max_concurrency": 4}
-        assert wrapped.__ray_metadata__.num_cpus == 2
-        assert wrapped.__ray_metadata__.resources == {"custom_runner_res": 1}
-
-        runner_cls = wrapped.__ray_metadata__.modified_class
-        cfg = OmegaConf.create({"distillation": {"enabled": True, "self_teacher": {"enabled": True}}})
-        runner = runner_cls(cfg)
-        assert runner.init_agent_loop_manager() is False
-        assert runner.config.distillation.enabled is True
-
-        @ray.remote
-        class _DefaultRemoteRunner:
-            pass
-
-        wrapped_default = _build_self_distillation_task_runner_v1(_DefaultRemoteRunner)
-        assert wrapped_default._default_options == {}
-
-        with pytest.raises(TypeError, match="options"):
-            _build_self_distillation_task_runner_v1(_CustomRemoteRunner.options(num_cpus=3))
+        with (
+            patch("verl.utils.dataset.rl_dataset.get_dataset_class", return_value=_BrokenDataset),
+            pytest.raises(RuntimeError, match="bad media url"),
+        ):
+            asyncio.run(trainer._resolve_self_teacher_multimodal_data(raw_prompt, None))

@@ -23,7 +23,6 @@ Covers:
 import pytest
 from hydra import compose, initialize_config_module
 from hydra.errors import InstantiationException
-from omegaconf import OmegaConf
 from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config import DistillationConfig
 
@@ -32,7 +31,6 @@ from verl_omni.workers.config.omni.distillation import (
     OmniDistillationTeacherModelConfig,
     SelfDistillationConfig,
     is_self_distillation_enabled,
-    validate_self_teacher_rollout_topk,
 )
 
 OPD_OVERRIDES = [
@@ -247,28 +245,16 @@ class TestSelfDistillationConfig:
                 ]
             )
 
-    def test_validate_self_teacher_rollout_topk(self):
-        topk_obj = _materialize_distillation(
-            SDPO_OVERRIDES
-            + [
-                "distillation.distillation_loss.loss_mode=forward_kl_topk",
-                "distillation.distillation_loss.use_policy_gradient=false",
-            ]
-        )
-        rollout_cfg = OmegaConf.create({"name": "vllm_omni", "engine_kwargs": {}})
-        OmegaConf.set_struct(rollout_cfg, True)
-        validate_self_teacher_rollout_topk(rollout_cfg, topk_obj)
-        assert rollout_cfg.engine_kwargs["vllm_omni"]["max_logprobs"] == 32
-
-        bad_rollout = OmegaConf.create({"name": "vllm_omni", "engine_kwargs": {"vllm_omni": {"max_logprobs": 16}}})
-        with pytest.raises(ValueError, match="max_logprobs"):
-            validate_self_teacher_rollout_topk(bad_rollout, topk_obj)
-
-        # Estimator mode (use_topk=False) must not touch max_logprobs.
-        est_obj = _materialize_distillation(SDPO_OVERRIDES)
-        untouched = OmegaConf.create({"name": "vllm_omni", "engine_kwargs": {}})
-        validate_self_teacher_rollout_topk(untouched, est_obj)
-        assert "vllm_omni" not in untouched.engine_kwargs
+    def test_self_distillation_rejects_nonpositive_topk_when_use_topk(self):
+        with pytest.raises(InstantiationException, match="topk must be positive"):
+            _materialize_distillation(
+                SDPO_OVERRIDES
+                + [
+                    "distillation.distillation_loss.loss_mode=forward_kl_topk",
+                    "distillation.distillation_loss.topk=0",
+                    "distillation.distillation_loss.use_policy_gradient=false",
+                ]
+            )
 
     def test_is_self_distillation_enabled_variants(self):
         assert is_self_distillation_enabled(None) is False

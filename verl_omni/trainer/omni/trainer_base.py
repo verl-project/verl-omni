@@ -21,33 +21,37 @@ against the verl pin whenever the pin moves.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 import uuid
 from functools import partial
 from typing import Any
 
 import numpy as np
+import ray
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf, open_dict
+from omegaconf import OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, create_colocated_worker_cls
 from verl.trainer.distillation import is_distillation_enabled
-from verl.trainer.ppo.utils import Role
+from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
+from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 from verl_omni.trainer.distillation.self_distillation import (
+    MEDIA_BLOCK_SPECS,
+    MEDIA_BLOCK_TYPES,
     TeacherContextDecision,
     align_teacher_sequence_outputs,
     build_multimodal_teacher_prompt,
@@ -58,24 +62,11 @@ from verl_omni.trainer.distillation.self_distillation import (
 )
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.workers.config.omni.distillation import (
-    is_self_distillation_enabled,
-    validate_self_teacher_rollout_topk,
-)
+from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 
 __all__ = ["OmniPPOTrainer"]
 
 logger = logging.getLogger(__name__)
-
-
-def _run_coro_sync(coro):
-    """Run an async coroutine from synchronous trainer code, even inside a running loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
 
 
 def _extract_non_tensor_list(data: Any, field: str, batch_size: int) -> list[Any] | None:
@@ -111,16 +102,6 @@ def _extract_media_payload(item: dict[str, Any], primary_key: str, url_key: str)
     return value
 
 
-_INLINE_MEDIA_BUCKETS: dict[str, tuple[str, str, str]] = {
-    "image": ("images", "image", "image_url"),
-    "image_url": ("images", "image", "image_url"),
-    "video": ("videos", "video", "video_url"),
-    "video_url": ("videos", "video", "video_url"),
-    "audio": ("audios", "audio", "audio_url"),
-    "audio_url": ("audios", "audio", "audio_url"),
-}
-
-
 def _extract_inline_multimodal_data(raw_prompt: Any) -> dict[str, list[Any]]:
     """Collect already-decoded media payloads or URLs directly from structured chat messages."""
     if not isinstance(raw_prompt, list):
@@ -131,7 +112,7 @@ def _extract_inline_multimodal_data(raw_prompt: Any) -> dict[str, list[Any]]:
         if not isinstance(content, list):
             continue
         for item in content:
-            spec = _INLINE_MEDIA_BUCKETS.get(item.get("type")) if isinstance(item, dict) else None
+            spec = MEDIA_BLOCK_SPECS.get(item.get("type")) if isinstance(item, dict) else None
             if spec is None:
                 continue
             bucket, primary_key, url_key = spec
@@ -152,14 +133,7 @@ def _raw_prompt_has_media_blocks(raw_prompt: Any) -> bool:
         if not isinstance(content, list):
             continue
         for item in content:
-            if isinstance(item, dict) and item.get("type") in (
-                "image",
-                "image_url",
-                "video",
-                "video_url",
-                "audio",
-                "audio_url",
-            ):
+            if isinstance(item, dict) and item.get("type") in MEDIA_BLOCK_TYPES:
                 return True
     return False
 
@@ -172,25 +146,92 @@ class OmniPPOTrainer(PPOTrainer):
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
-        distillation_cfg = self.config.get("distillation")
-        if is_self_distillation_enabled(distillation_cfg):
-            # Self-distillation reuses the student's own rollout servers, so no
-            # separate teacher pool is allocated and nnodes=0 / n_gpus_per_node=0 is valid.
-            with open_dict(self.config):
-                self.config.distillation.enabled = False
-            try:
-                super()._init_resource_pool_mgr()
-            finally:
-                with open_dict(self.config):
-                    self.config.distillation.enabled = True
+        # Faithful copy of verl's PPOTrainer._init_resource_pool_mgr; deltas are DIFF-marked.
+        config = self.config
+        self.role_worker_mapping = {}
+        self.mapping = {}
+
+        # DIFF vs upstream: resolve_lora_config also resolves pipeline-owned lora config shapes.
+        ref_in_actor = resolve_lora_config(config.actor_rollout_ref.model).enabled
+
+        if not getattr(self, "_enable_hybrid_replicas", True):
+            role = Role.Actor
         else:
-            super()._init_resource_pool_mgr()
+            role = Role.ActorRolloutRef if need_reference_policy(config) and not ref_in_actor else Role.ActorRollout
+        self.role_worker_mapping[role] = ray.remote(ActorRolloutRefWorker)
+        self.mapping[role] = "global_pool"
+        if role == Role.Actor and need_reference_policy(config) and not ref_in_actor:
+            self.role_worker_mapping[Role.RefPolicy] = ray.remote(ActorRolloutRefWorker)
+            self.mapping[Role.RefPolicy] = "global_pool"
+
+        if need_critic(config):
+            self.role_worker_mapping[Role.Critic] = ray.remote(TrainingWorker)
+            self.mapping[Role.Critic] = "global_pool"
+
+        resource_pool_spec = {
+            "global_pool": [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+        }
+
+        if config.reward.reward_model.enable_resource_pool:
+            if config.reward.reward_model.n_gpus_per_node <= 0:
+                raise ValueError("config.reward.reward_model.n_gpus_per_node must be greater than 0")
+            if config.reward.reward_model.nnodes <= 0:
+                raise ValueError("config.reward.reward_model.nnodes must be greater than 0")
+            resource_pool_spec["reward_pool"] = [
+                config.reward.reward_model.n_gpus_per_node
+            ] * config.reward.reward_model.nnodes
+            self.mapping[Role.RewardModel] = "reward_pool"
+        else:
+            config.reward.reward_model.nnodes = config.trainer.nnodes
+            config.reward.reward_model.n_gpus_per_node = config.trainer.n_gpus_per_node
+            self.mapping[Role.RewardModel] = "global_pool"
+
+        distillation_config = config.get("distillation")
+        # DIFF vs upstream: self-distillation reuses the policy rollout pool rather than
+        # allocating a separate Role.TeacherModel resource pool.
+        if is_distillation_enabled(distillation_config) and not is_self_distillation_enabled(distillation_config):
+            if distillation_config.n_gpus_per_node <= 0:
+                raise ValueError("config.distillation.n_gpus_per_node must be greater than 0")
+            if distillation_config.nnodes <= 0:
+                raise ValueError("config.distillation.nnodes must be greater than 0")
+            resource_pool_spec["teacher_pool"] = [distillation_config.n_gpus_per_node] * distillation_config.nnodes
+            self.mapping[Role.TeacherModel] = "teacher_pool"
+
+        self.resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
 
     def get_teacher_client(self):
         """Return external teacher server clients, or ``None`` for self-distillation."""
         if getattr(self, "teacher_model_manager", None) is None:
             return None
         return super().get_teacher_client()
+
+    def _validate_self_teacher_trainer_config(self) -> None:
+        """Cross-section validation for self-distillation at trainer init (read-only)."""
+        self_cfg = self.distillation_config.self_teacher
+        is_separate_async = (
+            OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None) == "omni_separate_async"
+            or getattr(self, "standalone_server_manager", None) is not None
+        )
+        if self_cfg.teacher_source == "ema" and is_separate_async:
+            raise NotImplementedError(
+                "distillation.self_teacher.teacher_source='ema' is not supported with omni_separate_async "
+                "because standalone rollout replicas serve live policy rollouts concurrently. "
+                "Use teacher_source='policy' for omni_separate_async or switch to omni_sync for EMA."
+            )
+
+        loss_cfg = self.distillation_config.distillation_loss
+        if not loss_cfg.loss_settings.use_topk:
+            return
+        rollout_cfg = self.config.actor_rollout_ref.rollout
+        engine_kwargs = rollout_cfg.get("engine_kwargs", {}) or {}
+        engine_key = str(rollout_cfg.get("name", "vllm_omni"))
+        backend_kwargs = engine_kwargs.get(engine_key, {}) or {}
+        max_logprobs = backend_kwargs.get("max_logprobs")
+        if max_logprobs is not None and int(max_logprobs) < int(loss_cfg.topk):
+            raise ValueError(
+                f"rollout engine_kwargs.{engine_key}.max_logprobs ({max_logprobs}) must be >= "
+                f"distillation_loss.topk ({loss_cfg.topk}) for top-k self-distillation."
+            )
 
     def _init_teacher_loop_manager(self) -> None:
         """Initialize either self-distillation config or external multi-teacher manager."""
@@ -200,10 +241,7 @@ class OmniPPOTrainer(PPOTrainer):
             self.use_teacher_policy = False
             self.teacher_model_manager = None
             self.distillation_config = omega_conf_to_dataclass(self.config.distillation)
-            validate_self_teacher_rollout_topk(
-                self.config.actor_rollout_ref.rollout,
-                self.distillation_config,
-            )
+            self._validate_self_teacher_trainer_config()
             return
         if self.use_teacher_policy:
             teacher_resource_pool = self.resource_pool_manager.get_resource_pool(Role.TeacherModel)
@@ -409,34 +447,28 @@ class OmniPPOTrainer(PPOTrainer):
             return {}
         inline_mm = _extract_inline_multimodal_data(raw_prompt)
         if _raw_prompt_has_media_blocks(raw_prompt) and getattr(self, "processor", None) is not None:
-            try:
-                from verl.utils.dataset.rl_dataset import get_dataset_class
+            from verl.utils.dataset.rl_dataset import get_dataset_class
 
-                dataset_cls = get_dataset_class(self.config.data)
-                image_patch_size = getattr(getattr(self.processor, "image_processor", None), "patch_size", 14)
-                if hasattr(dataset_cls, "process_multi_modal_info"):
-                    images, videos, audios = await dataset_cls.process_multi_modal_info(
-                        raw_prompt, image_patch_size=image_patch_size, config=self.config.data
-                    )
-                else:
-                    images, videos = await dataset_cls.process_vision_info(
-                        raw_prompt, image_patch_size=image_patch_size, config=self.config.data
-                    )
-                    audios = inline_mm.get("audios") or None
-                loaded: dict[str, Any] = {}
-                if images is not None:
-                    loaded["images"] = images
-                if videos is not None:
-                    loaded["videos"] = videos
-                if audios is not None:
-                    loaded["audios"] = audios
-                if loaded:
-                    return loaded
-            except Exception as exc:
-                logger.warning(
-                    "Falling back to inline multimodal payloads during self-distillation reprompting: %s",
-                    exc,
+            dataset_cls = get_dataset_class(self.config.data)
+            image_patch_size = getattr(getattr(self.processor, "image_processor", None), "patch_size", 14)
+            if hasattr(dataset_cls, "process_multi_modal_info"):
+                images, videos, audios = await dataset_cls.process_multi_modal_info(
+                    raw_prompt, image_patch_size=image_patch_size, config=self.config.data
                 )
+            else:
+                images, videos = await dataset_cls.process_vision_info(
+                    raw_prompt, image_patch_size=image_patch_size, config=self.config.data
+                )
+                audios = inline_mm.get("audios") or None
+            loaded: dict[str, Any] = {}
+            if images is not None:
+                loaded["images"] = images
+            if videos is not None:
+                loaded["videos"] = videos
+            if audios is not None:
+                loaded["audios"] = audios
+            if loaded:
+                return loaded
         return inline_mm
 
     @staticmethod
@@ -484,11 +516,10 @@ class OmniPPOTrainer(PPOTrainer):
         self,
         *,
         index: int,
-        student_prompt_ids: list[int],
         raw_prompts: list[Any] | None,
         extra_fields_list: list[Any] | None,
-    ) -> tuple[Any, bool]:
-        """Return ``(sample_raw_prompt, should_fallback)`` for one self-teacher sample."""
+    ) -> list[dict[str, Any]]:
+        """Return structured chat messages for one self-teacher sample, or raise on contract violations."""
         sample_extra_fields = (
             extra_fields_list[index]
             if extra_fields_list is not None and isinstance(extra_fields_list[index], dict)
@@ -496,19 +527,29 @@ class OmniPPOTrainer(PPOTrainer):
         )
         turn_messages = sample_extra_fields.get("messages") or sample_extra_fields.get("turn_messages")
         if turn_messages is not None:
-            return turn_messages, False
+            if not isinstance(turn_messages, list):
+                raise ValueError(
+                    f"Self-distillation requires structured message list in turn messages for sample {index}, "
+                    f"got {type(turn_messages).__name__}."
+                )
+            return turn_messages
         turn_index = sample_extra_fields.get("turn_idx", sample_extra_fields.get("turn_index", 0))
-        if raw_prompts is not None:
-            if isinstance(turn_index, int) and turn_index > 0:
-                # Later multi-turn step without structured turn messages: route to fallback
-                # rather than appending privileged context after an assistant header.
-                return None, True
-            return raw_prompts[index], False
-        return self.tokenizer.decode(student_prompt_ids, skip_special_tokens=False), False
+        if isinstance(turn_index, int) and turn_index > 0:
+            raise ValueError(
+                f"Multi-turn self-distillation (turn_idx={turn_index}) requires turn-specific "
+                "'messages' or 'turn_messages' in extra_fields."
+            )
+        if raw_prompts is None or not isinstance(raw_prompts[index], list):
+            actual_type = "None" if raw_prompts is None else type(raw_prompts[index]).__name__
+            raise ValueError(
+                f"Self-distillation requires structured 'raw_prompt' message lists in TransferQueue "
+                f"(sample {index} got {actual_type})."
+            )
+        return raw_prompts[index]
 
     def _run_self_teacher_scoring(self, self_cfg, has_any_teacher_query: bool, score_all_coro):
         if not (self_cfg.teacher_source == "ema" and has_any_teacher_query):
-            return _run_coro_sync(score_all_coro())
+            return asyncio.run(score_all_coro())
         try:
             swap_res = self.actor_rollout_wg.swap_ema_weights(use_ema=True)
             swap_flags = list(swap_res) if isinstance(swap_res, list | tuple) else [swap_res]
@@ -520,20 +561,13 @@ class OmniPPOTrainer(PPOTrainer):
             resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
             if callable(resume_fn):
                 resume_fn()
-            return _run_coro_sync(score_all_coro())
+            return asyncio.run(score_all_coro())
         finally:
             self.actor_rollout_wg.swap_ema_weights(use_ema=False)
 
     def _compute_self_teacher_log_probs(self, batch, metrics: dict):
         """Build reprompted multimodal teacher sequences and score them on the student's rollout server."""
         self_cfg = self.distillation_config.self_teacher
-        if self_cfg.teacher_source == "ema" and getattr(self, "standalone_server_manager", None) is not None:
-            raise NotImplementedError(
-                "distillation.self_teacher.teacher_source='ema' is not supported with omni_separate_async "
-                "because standalone rollout replicas serve live policy rollouts concurrently. "
-                "Use teacher_source='policy' for omni_separate_async or switch to omni_sync for EMA."
-            )
-
         fb_key = self_cfg.environment_feedback_key
         desired_fields = [
             "prompts",
@@ -548,7 +582,6 @@ class OmniPPOTrainer(PPOTrainer):
             "reward_extra_info",
             "multi_modal_data",
             "mm_processor_kwargs",
-            "multi_modal_inputs",
         ]
         if fb_key and fb_key not in desired_fields:
             desired_fields.append(fb_key)
@@ -585,7 +618,6 @@ class OmniPPOTrainer(PPOTrainer):
         reward_models = _extract_non_tensor_list(data, "reward_model", batch_size)
         multi_modal_datas = _extract_non_tensor_list(data, "multi_modal_data", batch_size)
         mm_processor_kwargs_list = _extract_non_tensor_list(data, "mm_processor_kwargs", batch_size)
-        multi_modal_inputs_list = _extract_non_tensor_list(data, "multi_modal_inputs", batch_size)
 
         decisions = select_teacher_contexts(
             uids=uids,
@@ -634,15 +666,11 @@ class OmniPPOTrainer(PPOTrainer):
             if not decision.has_context or (per_sample_max_prompt is not None and per_sample_max_prompt <= 0):
                 return _neutral_row(student_prompt_len, response_len)
 
-            sample_raw_prompt, should_fallback = self._resolve_self_teacher_raw_prompt(
+            sample_raw_prompt = self._resolve_self_teacher_raw_prompt(
                 index=i,
-                student_prompt_ids=student_prompt_ids,
                 raw_prompts=raw_prompts,
                 extra_fields_list=extra_fields_list,
             )
-            if should_fallback:
-                return _neutral_row(student_prompt_len, response_len)
-
             sample_mm_data = await self._resolve_self_teacher_multimodal_data(
                 sample_raw_prompt,
                 multi_modal_datas[i] if multi_modal_datas is not None else None,
@@ -660,7 +688,6 @@ class OmniPPOTrainer(PPOTrainer):
                 processor=getattr(self, "processor", None),
                 multi_modal_data=sample_mm_data,
                 mm_processor_kwargs=sample_mm_kwargs,
-                existing_multi_modal_inputs=multi_modal_inputs_list[i] if multi_modal_inputs_list is not None else None,
                 config=self_cfg,
                 max_prompt_tokens=per_sample_max_prompt,
             )
@@ -676,15 +703,18 @@ class OmniPPOTrainer(PPOTrainer):
                 audio_data=reprompted.multi_modal_data.get("audios"),
                 mm_processor_kwargs=reprompted.mm_processor_kwargs or None,
             )
+            raw_ids = torch.as_tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)
+            raw_lps = torch.as_tensor(teacher_output.extra_fields["prompt_logprobs"], dtype=torch.float32)
+            server_teacher_prompt_len = int(raw_ids.shape[0]) - response_len
             aligned_ids, aligned_lps = align_teacher_sequence_outputs(
-                teacher_ids=torch.as_tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32),
-                teacher_logprobs=torch.as_tensor(teacher_output.extra_fields["prompt_logprobs"], dtype=torch.float32),
-                teacher_prompt_len=len(reprompted.teacher_prompt_ids),
+                teacher_ids=raw_ids,
+                teacher_logprobs=raw_lps,
+                teacher_prompt_len=server_teacher_prompt_len,
                 student_prompt_len=student_prompt_len,
                 response_len=response_len,
                 pad_token_id=pad_token_id,
             )
-            return aligned_ids, aligned_lps, reprompted.added_prompt_tokens, True
+            return aligned_ids, aligned_lps, server_teacher_prompt_len - student_prompt_len, True
 
         async def _score_all():
             return await asyncio.gather(*[_score_one(i) for i in range(batch_size)])
@@ -719,13 +749,19 @@ class OmniPPOTrainer(PPOTrainer):
         return batch
 
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int):
-        """Run one V1 step, inserting self-teacher scoring while rollout servers are awake."""
+        """Run one V1 step, inserting self-teacher scoring while rollout servers are awake.
+
+        Faithful copy of verl's ``PPOTrainer._step_once``; deltas are DIFF-marked.
+        """
         if not is_self_distillation_enabled(getattr(self, "distillation_config", None)):
             return super()._step_once(metrics, timing_raw, sample_batch_size)
 
         is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        colocated_rm = self.reward_loop_manager.reward_loop_worker_handles is None
 
-        # 1. Sample rollouts from replay buffer.
+        # 1. sample batch from replay buffer
+        # DIFF vs upstream: defer on_sample_end() until after self-teacher scoring when
+        # the async reward loop already populated rm_scores and rollout replicas are awake.
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
             batch, off_policy_metrics = self.replay_buffer.sample(
@@ -735,35 +771,27 @@ class OmniPPOTrainer(PPOTrainer):
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-
-            # 2. Score reprompted self-teacher sequences using the student rollout servers.
-            if self.reward_loop_manager.reward_loop_worker_handles is None:
-                if is_separate_async:
-                    self.on_sample_end()
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        batch = self._compute_reward_colocate(batch, metrics=metrics)
-                    with marked_timer("self_teacher", timing_raw, color="magenta"):
-                        batch = self._compute_self_teacher_log_probs(batch, metrics=metrics)
-                else:
-                    # Colocated RM requires sleeping hybrid rollout replicas first, then waking them to score.
-                    self.on_sample_end()
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        batch = self._compute_reward_colocate(batch, metrics=metrics)
-                    with marked_timer("self_teacher_wake", timing_raw, color="magenta"):
-                        self.checkpoint_manager.update_weights(self.global_steps)
-                        resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
-                        if callable(resume_fn):
-                            resume_fn()
-                    with marked_timer("self_teacher", timing_raw, color="magenta"):
-                        batch = self._compute_self_teacher_log_probs(batch, metrics=metrics)
-                    self.on_sample_end()
-            else:
-                # Standard V1 reward loop already populated rm_scores; rollout servers are still awake.
-                with marked_timer("self_teacher", timing_raw, color="magenta"):
-                    batch = self._compute_self_teacher_log_probs(batch, metrics=metrics)
+            if colocated_rm:
                 self.on_sample_end()
 
-        # 3. Balance batch across data parallel groups.
+        # 2. [OPTIONAL] compute reward score with colocated reward model
+        if colocated_rm:
+            with marked_timer("reward", timing_raw, color="yellow"):
+                batch = self._compute_reward_colocate(batch, metrics=metrics)
+
+        # 2.5 [DIFF vs upstream] score reprompted self-teacher sequences on student rollout servers
+        if colocated_rm and not is_separate_async:
+            with marked_timer("self_teacher_wake", timing_raw, color="magenta"):
+                self.checkpoint_manager.update_weights(self.global_steps)
+                resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
+                if callable(resume_fn):
+                    resume_fn()
+        with marked_timer("self_teacher", timing_raw, color="magenta"):
+            batch = self._compute_self_teacher_log_probs(batch, metrics=metrics)
+        if not colocated_rm or not is_separate_async:
+            self.on_sample_end()
+
+        # 3. balance batch across data parallel groups
         batch = self._balance_batch(batch, metrics=metrics)
 
         # 4. Compute old_log_prob.

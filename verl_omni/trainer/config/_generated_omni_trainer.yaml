@@ -982,7 +982,6 @@ distillation:
     environment_feedback_key: feedback
     reference_solution_key: ground_truth
     dont_reprompt_on_self_success: true
-    preserve_multimodal_inputs: true
     max_demonstration_chars: 4096
     max_feedback_chars: 2048
     max_reprompt_tokens: null

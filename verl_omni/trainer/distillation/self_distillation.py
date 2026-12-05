@@ -29,8 +29,7 @@ Provides:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -40,6 +39,8 @@ import torch.nn as nn
 from verl_omni.workers.config.omni.distillation import SelfDistillationConfig
 
 __all__ = [
+    "MEDIA_BLOCK_SPECS",
+    "MEDIA_BLOCK_TYPES",
     "EMATeacherState",
     "RepromptedTeacherSample",
     "TeacherContextDecision",
@@ -53,18 +54,15 @@ __all__ = [
     "summarize_self_distillation_metrics",
 ]
 
-MEDIA_BLOCK_TYPES = frozenset({"image", "image_url", "audio", "audio_url", "video", "video_url"})
-
-MULTIMODAL_TENSOR_KEYS = (
-    "pixel_values",
-    "image_grid_thw",
-    "pixel_values_videos",
-    "video_grid_thw",
-    "video_second_per_grid",
-    "input_features",
-    "feature_attention_mask",
-    "audio_feature_lengths",
-)
+MEDIA_BLOCK_SPECS: dict[str, tuple[str, str, str]] = {
+    "image": ("images", "image", "image_url"),
+    "image_url": ("images", "image", "image_url"),
+    "audio": ("audios", "audio", "audio_url"),
+    "audio_url": ("audios", "audio", "audio_url"),
+    "video": ("videos", "video", "video_url"),
+    "video_url": ("videos", "video", "video_url"),
+}
+MEDIA_BLOCK_TYPES: frozenset[str] = frozenset(MEDIA_BLOCK_SPECS)
 
 
 @dataclass(frozen=True)
@@ -89,7 +87,6 @@ class RepromptedTeacherSample:
     teacher_prompt_ids: list[int]
     multi_modal_data: dict[str, Any] = field(default_factory=dict)
     mm_processor_kwargs: dict[str, Any] = field(default_factory=dict)
-    multi_modal_inputs: dict[str, Any] = field(default_factory=dict)
     added_prompt_tokens: int = 0
     trimmed_context: bool = False
     context_retained: bool = True
@@ -133,26 +130,11 @@ def _truncate_text(text: str, max_chars: int) -> str:
     return text[:max_chars].rstrip()
 
 
-def extract_sequence_rewards(rm_scores: Any) -> list[float]:
-    """Convert sequence-level or token-level ``rm_scores`` into per-sample floats."""
-    if isinstance(rm_scores, torch.Tensor):
-        if rm_scores.is_nested:
-            return [float(row.sum().item()) for row in rm_scores.unbind()]
-        if rm_scores.ndim == 1:
-            return [float(x) for x in rm_scores.detach().cpu().tolist()]
-        if rm_scores.ndim >= 2:
-            return [float(x) for x in rm_scores.detach().float().sum(dim=-1).cpu().tolist()]
-        return [float(rm_scores.item())]
-    if isinstance(rm_scores, Sequence):
-        rewards: list[float] = []
-        for item in rm_scores:
-            item = _unwrap_scalar(item)
-            if isinstance(item, torch.Tensor):
-                rewards.append(float(item.detach().float().sum().item()))
-            else:
-                rewards.append(float(item))
-        return rewards
-    raise TypeError(f"Unsupported rm_scores type: {type(rm_scores).__name__}")
+def extract_sequence_rewards(rm_scores: torch.Tensor) -> list[float]:
+    """Sum per-token jagged ``rm_scores`` into one scalar reward per sample."""
+    if not isinstance(rm_scores, torch.Tensor) or not rm_scores.is_nested:
+        raise TypeError(f"Expected jagged nested torch.Tensor for rm_scores, got {type(rm_scores).__name__}.")
+    return [float(row.sum().item()) for row in rm_scores.unbind()]
 
 
 def format_privileged_context(
@@ -418,61 +400,11 @@ def reprompt_multimodal_messages(
     return messages
 
 
-_FALLBACK_MEDIA_PLACEHOLDER_STRINGS = (
-    "<image>",
-    "<video>",
-    "<audio>",
-    "<|image_pad|>",
-    "<|video_pad|>",
-    "<|audio_pad|>",
-)
-
-
-def _collect_media_token_ids(tokenizer: Any, processor: Any = None) -> tuple[int, ...]:
-    """Discover image/audio/video placeholder token IDs configured on processor/tokenizer."""
-    ids: list[int] = []
-    for obj in (processor, tokenizer):
-        if obj is None:
-            continue
-        for attr in ("image_token_id", "video_token_id", "audio_token_id"):
-            val = getattr(obj, attr, None)
-            if isinstance(val, int) and val >= 0 and val not in ids:
-                ids.append(val)
-        for token_attr in ("image_token", "video_token", "audio_token"):
-            tok = getattr(obj, token_attr, None)
-            if isinstance(tok, str) and tok and hasattr(tokenizer, "convert_tokens_to_ids"):
-                tid = tokenizer.convert_tokens_to_ids(tok)
-                if isinstance(tid, int) and tid >= 0 and tid not in ids:
-                    ids.append(tid)
-    return tuple(ids)
-
-
-def _collect_media_token_strings(tokenizer: Any, processor: Any = None) -> tuple[str, ...]:
-    """Discover recognized image/audio/video placeholder token strings."""
-    tokens: list[str] = []
-    for obj in (processor, tokenizer):
-        if obj is None:
-            continue
-        for token_attr in ("image_token", "video_token", "audio_token"):
-            tok = getattr(obj, token_attr, None)
-            if isinstance(tok, str) and tok and tok not in tokens:
-                tokens.append(tok)
-    for tok in _FALLBACK_MEDIA_PLACEHOLDER_STRINGS:
-        if tok not in tokens:
-            tokens.append(tok)
-    return tuple(tokens)
-
-
-def _count_media_tokens(token_ids: Sequence[int], media_token_ids: Sequence[int]) -> dict[int, int]:
-    """Count occurrences of each multimodal placeholder token ID."""
-    if not media_token_ids:
-        return {}
-    tracked = set(media_token_ids)
-    counts = {tid: 0 for tid in tracked}
-    for tid in token_ids:
-        if tid in tracked:
-            counts[tid] += 1
-    return counts
+def _encode_text_token_len(tokenizer: Any, text: str) -> int:
+    """Measure token length of a plain text snippet using the tokenizer alone."""
+    if hasattr(tokenizer, "encode"):
+        return len(tokenizer.encode(text, add_special_tokens=False))
+    return len(tokenizer(text, add_special_tokens=False)["input_ids"])
 
 
 def _tokenize_teacher_prompt(
@@ -482,11 +414,10 @@ def _tokenize_teacher_prompt(
     processor: Any = None,
     multi_modal_data: Optional[Mapping[str, Any]] = None,
     mm_processor_kwargs: Optional[Mapping[str, Any]] = None,
-) -> tuple[list[int], dict[str, Any]]:
-    """Render and tokenize a reprompted teacher prompt, preserving processor tensors when available."""
+) -> list[int]:
+    """Render and tokenize a reprompted multimodal teacher prompt."""
     mm_data = dict(multi_modal_data or {})
     proc_kwargs = dict(mm_processor_kwargs or {})
-    rendered_text: str
     if isinstance(teacher_messages, str):
         rendered_text = teacher_messages
     elif processor is not None and hasattr(processor, "apply_chat_template"):
@@ -502,7 +433,7 @@ def _tokenize_teacher_prompt(
             add_generation_prompt=True,
         )
     else:
-        rendered_text = "\n".join(str(m.get("content", "")) for m in teacher_messages)
+        raise TypeError("Rendering structured teacher messages requires a processor or tokenizer chat template.")
 
     if processor is not None and callable(processor):
         call_kwargs: dict[str, Any] = {"text": [rendered_text], "return_tensors": "pt", **proc_kwargs}
@@ -515,42 +446,51 @@ def _tokenize_teacher_prompt(
         encoded = processor(**call_kwargs)
         input_ids = encoded["input_ids"]
         if isinstance(input_ids, torch.Tensor):
-            prompt_ids = [int(x) for x in input_ids[0].tolist()]
-        else:
-            prompt_ids = [int(x) for x in input_ids[0]]
-        mm_inputs = {key: encoded[key] for key in MULTIMODAL_TENSOR_KEYS if key in encoded and encoded[key] is not None}
-        return prompt_ids, mm_inputs
+            return [int(x) for x in input_ids[0].tolist()]
+        return [int(x) for x in input_ids[0]]
 
     if hasattr(tokenizer, "encode"):
-        prompt_ids = [int(x) for x in tokenizer.encode(rendered_text, add_special_tokens=False)]
-    else:
-        encoded = tokenizer(rendered_text, add_special_tokens=False)
-        prompt_ids = [int(x) for x in encoded["input_ids"]]
-    return prompt_ids, {}
+        return [int(x) for x in tokenizer.encode(rendered_text, add_special_tokens=False)]
+    encoded = tokenizer(rendered_text, add_special_tokens=False)
+    return [int(x) for x in encoded["input_ids"]]
 
 
-_MEDIA_BLOCK_TYPES = frozenset({"image", "image_url", "video", "video_url", "audio", "audio_url"})
+def _fit_privileged_text_to_budget(
+    privileged_text: str,
+    *,
+    reprompt_template: str,
+    tokenizer: Any,
+    allowed_added_tokens: Optional[int],
+) -> tuple[str, bool, bool]:
+    """Trim ``privileged_text`` to fit ``allowed_added_tokens`` using tokenizer length alone.
 
+    Returns ``(fitted_text, trimmed, context_retained)``.
+    """
+    if not privileged_text.strip():
+        return "", False, False
+    if allowed_added_tokens is None:
+        return privileged_text, False, True
+    if allowed_added_tokens <= 0:
+        return "", True, False
+    if _encode_text_token_len(tokenizer, reprompt_template.format(context=privileged_text)) <= allowed_added_tokens:
+        return privileged_text, False, True
 
-def _strip_media_blocks(raw_prompt: Any) -> Any:
-    """Remove multimodal content blocks from structured messages while preserving text."""
-    if not isinstance(raw_prompt, Sequence) or isinstance(raw_prompt, str | bytes | bytearray):
-        return raw_prompt
-    stripped: list[dict[str, Any]] = []
-    for msg in raw_prompt:
-        if not isinstance(msg, Mapping):
+    lo, hi = 1, len(privileged_text)
+    best_text: Optional[str] = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = privileged_text[:mid].rstrip()
+        if not candidate:
+            lo = mid + 1
             continue
-        new_msg = dict(msg)
-        content = new_msg.get("content")
-        if isinstance(content, list):
-            kept = [
-                dict(block) if isinstance(block, Mapping) else block
-                for block in content
-                if not (isinstance(block, Mapping) and block.get("type") in _MEDIA_BLOCK_TYPES)
-            ]
-            new_msg["content"] = kept
-        stripped.append(new_msg)
-    return stripped
+        if _encode_text_token_len(tokenizer, reprompt_template.format(context=candidate)) <= allowed_added_tokens:
+            best_text = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_text is None:
+        return "", True, False
+    return best_text, True, True
 
 
 def build_multimodal_teacher_prompt(
@@ -562,129 +502,62 @@ def build_multimodal_teacher_prompt(
     processor: Any = None,
     multi_modal_data: Optional[Mapping[str, Any]] = None,
     mm_processor_kwargs: Optional[Mapping[str, Any]] = None,
-    existing_multi_modal_inputs: Optional[Mapping[str, Any]] = None,
     config: Optional[SelfDistillationConfig] = None,
     max_prompt_tokens: Optional[int] = None,
 ) -> RepromptedTeacherSample:
-    """Build a tokenized multimodal teacher prompt while preserving media blocks and tensors.
+    """Build a tokenized multimodal teacher prompt while preserving media blocks and payloads.
 
-    When ``config.max_reprompt_tokens`` or ``max_prompt_tokens`` is set and the
-    reprompted sequence exceeds the effective budget, only the injected
-    ``privileged_text`` is progressively trimmed — original user media tokens
-    are never dropped or truncated. If no nonempty prefix of ``privileged_text``
-    fits within the budget, ``context_retained`` is set to ``False`` so the
-    caller can route the sample to fallback.
+    When ``config.max_reprompt_tokens`` or ``max_prompt_tokens`` is set, the
+    injected ``privileged_text`` is budgeted using the tokenizer alone on top
+    of ``len(student_prompt_ids)`` so media preprocessing runs at most once.
+    If no nonempty prefix of ``privileged_text`` fits, ``context_retained`` is
+    set to ``False`` so the caller can route the sample to fallback.
     """
     cfg = config or SelfDistillationConfig(enabled=True)
-    if cfg.preserve_multimodal_inputs:
-        effective_raw_prompt = raw_prompt
-        mm_data = dict(multi_modal_data or {})
-        proc_kwargs = dict(mm_processor_kwargs or {})
-        preserved_mm_inputs = dict(existing_multi_modal_inputs or {})
-    else:
-        effective_raw_prompt = _strip_media_blocks(raw_prompt)
-        mm_data = {}
-        proc_kwargs = {}
-        preserved_mm_inputs = {}
+    mm_data = dict(multi_modal_data or {})
+    proc_kwargs = dict(mm_processor_kwargs or {})
 
     budget_candidates = [b for b in (cfg.max_reprompt_tokens, max_prompt_tokens) if b is not None]
     effective_budget: Optional[int] = min(budget_candidates) if budget_candidates else None
+    allowed_added_tokens = effective_budget - len(student_prompt_ids) if effective_budget is not None else None
 
-    media_token_ids = _collect_media_token_ids(tokenizer, processor)
-    expected_media_counts = _count_media_tokens(student_prompt_ids, media_token_ids)
+    fitted_text, trimmed, context_retained = _fit_privileged_text_to_budget(
+        privileged_text,
+        reprompt_template=cfg.reprompt_template,
+        tokenizer=tokenizer,
+        allowed_added_tokens=allowed_added_tokens,
+    )
+    if not context_retained:
+        return RepromptedTeacherSample(
+            teacher_messages=raw_prompt,
+            teacher_prompt_ids=list(student_prompt_ids),
+            multi_modal_data=mm_data,
+            mm_processor_kwargs=proc_kwargs,
+            added_prompt_tokens=0,
+            trimmed_context=trimmed,
+            context_retained=False,
+        )
 
-    if not cfg.preserve_multimodal_inputs and isinstance(raw_prompt, str):
-        has_media_placeholder_ids = bool(expected_media_counts and any(expected_media_counts.values()))
-        has_media_placeholder_str = any(tok in raw_prompt for tok in _collect_media_token_strings(tokenizer, processor))
-        if has_media_placeholder_ids or has_media_placeholder_str:
-            return RepromptedTeacherSample(
-                teacher_messages=raw_prompt,
-                teacher_prompt_ids=list(student_prompt_ids),
-                multi_modal_data={},
-                mm_processor_kwargs={},
-                multi_modal_inputs={},
-                added_prompt_tokens=0,
-                trimmed_context=False,
-                context_retained=False,
-            )
-
-    current_text = privileged_text
-    trimmed = False
-    context_retained = bool(current_text.strip())
     teacher_messages = reprompt_multimodal_messages(
-        effective_raw_prompt,
-        current_text,
+        raw_prompt,
+        fitted_text,
         reprompt_template=cfg.reprompt_template,
     )
-    teacher_prompt_ids, computed_mm_inputs = _tokenize_teacher_prompt(
+    teacher_prompt_ids = _tokenize_teacher_prompt(
         teacher_messages,
         tokenizer=tokenizer,
         processor=processor,
         multi_modal_data=mm_data,
         mm_processor_kwargs=proc_kwargs,
     )
-
-    if effective_budget is not None and len(teacher_prompt_ids) > effective_budget:
-        if effective_budget <= 0 or not current_text:
-            context_retained = False
-            trimmed = bool(current_text)
-        else:
-            # Binary-search the longest nonempty prefix of privileged_text that fits.
-            lo, hi = 1, len(current_text)
-            best_result: Optional[tuple[Any, list[int], dict[str, Any]]] = None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                candidate_text = current_text[:mid].rstrip()
-                if not candidate_text:
-                    lo = mid + 1
-                    continue
-                cand_messages = reprompt_multimodal_messages(
-                    effective_raw_prompt,
-                    candidate_text,
-                    reprompt_template=cfg.reprompt_template,
-                )
-                cand_ids, cand_mm = _tokenize_teacher_prompt(
-                    cand_messages,
-                    tokenizer=tokenizer,
-                    processor=processor,
-                    multi_modal_data=mm_data,
-                    mm_processor_kwargs=proc_kwargs,
-                )
-                if len(cand_ids) <= effective_budget:
-                    best_result = (cand_messages, cand_ids, cand_mm)
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            if best_result is not None:
-                teacher_messages, teacher_prompt_ids, computed_mm_inputs = best_result
-                trimmed = True
-                context_retained = True
-            else:
-                context_retained = False
-                trimmed = True
-
-    if context_retained and not cfg.preserve_multimodal_inputs and isinstance(raw_prompt, str) and media_token_ids:
-        if any(_count_media_tokens(teacher_prompt_ids, media_token_ids).values()):
-            context_retained = False
-
-    if context_retained and cfg.preserve_multimodal_inputs and media_token_ids:
-        actual_media_counts = _count_media_tokens(teacher_prompt_ids, media_token_ids)
-        if actual_media_counts != expected_media_counts:
-            raise ValueError(
-                "Teacher reprompting altered multimodal placeholder token counts: "
-                f"expected={expected_media_counts}, got={actual_media_counts}."
-            )
-
-    final_mm_inputs = computed_mm_inputs if computed_mm_inputs else preserved_mm_inputs
     return RepromptedTeacherSample(
         teacher_messages=teacher_messages,
         teacher_prompt_ids=teacher_prompt_ids,
         multi_modal_data=mm_data,
         mm_processor_kwargs=proc_kwargs,
-        multi_modal_inputs=final_mm_inputs,
         added_prompt_tokens=len(teacher_prompt_ids) - len(student_prompt_ids),
         trimmed_context=trimmed,
-        context_retained=context_retained,
+        context_retained=True,
     )
 
 
@@ -807,6 +680,12 @@ def summarize_self_distillation_metrics(
     return metrics
 
 
+def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Return the underlying local ``torch.Tensor`` shard (unwrapping ``DTensor`` if present)."""
+    to_local = getattr(tensor, "to_local", None)
+    return to_local() if callable(to_local) else tensor
+
+
 class EMATeacherState:
     """CPU-offloaded exponential moving average shadow weights for self-teacher scoring."""
 
@@ -824,14 +703,15 @@ class EMATeacherState:
 
     @torch.no_grad()
     def initialize(self, model: nn.Module) -> None:
-        """Snapshot tracked floating-point parameters of ``model`` onto CPU.
+        """Snapshot tracked floating-point parameters of ``model`` onto CPU as plain local tensors.
 
         When ``trainable_only=True`` (the default), frozen parameters such as
         LoRA base weights are excluded from the CPU shadow and remain untouched
-        on ``model`` during EMA swaps.
+        on ``model`` during EMA swaps. Under FSDP2, ``DTensor`` shards are
+        unwrapped via ``to_local()`` so checkpoint save/load uses plain tensors.
         """
         self.shadow = {
-            name: param.detach().to(device="cpu", dtype=torch.float32, copy=True)
+            name: _local_tensor(param.detach()).to(device="cpu", dtype=torch.float32, copy=True)
             for name, param in model.named_parameters()
             if self._should_track(param)
         }
@@ -850,35 +730,45 @@ class EMATeacherState:
                 continue
             if self.trainable_only and not param.requires_grad and name not in self.shadow:
                 continue
+            local = _local_tensor(param.detach())
             if name not in self.shadow:
-                self.shadow[name] = param.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                self.shadow[name] = local.to(device="cpu", dtype=torch.float32, copy=True)
             else:
-                src = param.detach().to(device="cpu", dtype=torch.float32)
+                src = local.to(device="cpu", dtype=torch.float32)
                 self.shadow[name].mul_(self.decay).add_(src, alpha=1.0 - self.decay)
             updated += 1
         self.num_updates += 1
         return updated
 
-    @contextmanager
-    def swap_into(self, model: nn.Module) -> Iterator[nn.Module]:
-        """Temporarily copy EMA weights into ``model``, always restoring live weights on exit."""
-        if not self.shadow:
-            yield model
-            return
-        backups: dict[str, torch.Tensor] = {}
+    @torch.no_grad()
+    def backup(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        """Copy live values of tracked parameters onto CPU as plain local tensors."""
         named_params = dict(model.named_parameters())
-        try:
-            with torch.no_grad():
-                for name, shadow_tensor in self.shadow.items():
-                    param = named_params.get(name)
-                    if param is None:
-                        continue
-                    backups[name] = param.data.detach().to(device="cpu", copy=True)
-                    param.data.copy_(shadow_tensor.to(device=param.device, dtype=param.dtype))
-            yield model
-        finally:
-            with torch.no_grad():
-                for name, backup in backups.items():
-                    param = named_params.get(name)
-                    if param is not None:
-                        param.data.copy_(backup.to(device=param.device, dtype=param.dtype))
+        backups: dict[str, torch.Tensor] = {}
+        for name in self.shadow:
+            param = named_params.get(name)
+            if param is not None:
+                backups[name] = _local_tensor(param.data).detach().to(device="cpu", copy=True)
+        return backups
+
+    @torch.no_grad()
+    def load_into(self, model: nn.Module) -> None:
+        """Copy EMA shadow weights into tracked parameters of ``model`` in place."""
+        named_params = dict(model.named_parameters())
+        for name, shadow_tensor in self.shadow.items():
+            param = named_params.get(name)
+            if param is None:
+                continue
+            target = _local_tensor(param.data)
+            target.copy_(shadow_tensor.to(device=target.device, dtype=target.dtype))
+
+    @torch.no_grad()
+    def restore(self, model: nn.Module, backups: Mapping[str, torch.Tensor]) -> None:
+        """Restore previously backed-up live parameters into ``model`` in place."""
+        named_params = dict(model.named_parameters())
+        for name, backup_tensor in backups.items():
+            param = named_params.get(name)
+            if param is None:
+                continue
+            target = _local_tensor(param.data)
+            target.copy_(backup_tensor.to(device=target.device, dtype=target.dtype))

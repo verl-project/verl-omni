@@ -199,9 +199,6 @@ distillation:
     # Exclude a sample's own winning rollout when selecting a sibling demonstration.
     dont_reprompt_on_self_success: true
 
-    # Preserve multimodal attachments and media placeholder counts during reprompting.
-    preserve_multimodal_inputs: true
-
     # Maximum characters kept from a winning sibling demonstration or reference solution.
     max_demonstration_chars: 4096
 
