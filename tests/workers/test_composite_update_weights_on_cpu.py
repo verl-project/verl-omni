@@ -184,6 +184,39 @@ class TestCompositePeftContract:
         with pytest.raises(ValueError, match="both full weights or both LoRA"):
             engine.disable_adapter()
 
+    def test_disable_adapter_returns_ar_ctx_when_dit_engine_absent(self):
+        # freeze_diffusion=true: AR LoRA only; combined ctx would leave dit_ctx unbound.
+        engine = _make_composite_engine(ar_lora=True)
+        engine.dit_engine = None
+        ar_ctx = MagicMock(name="ar_ctx")
+        ar_ctx.__enter__.return_value = ar_ctx
+        engine.ar_engine.disable_adapter.return_value = ar_ctx
+
+        ctx_manager = engine.disable_adapter()
+        assert ctx_manager is ar_ctx
+        with ctx_manager as ctx:
+            assert ctx is ar_ctx
+            ar_ctx.__enter__.assert_called_once()
+
+        ar_ctx.__exit__.assert_called_once()
+        engine.ar_engine.disable_adapter.assert_called_once()
+
+    def test_disable_adapter_combines_both_engines_for_joint_lora(self):
+        engine = _make_composite_engine(enable_lora=True)
+        ar_ctx = MagicMock(name="ar_ctx")
+        dit_ctx = MagicMock(name="dit_ctx")
+        ar_ctx.__enter__.return_value = ar_ctx
+        dit_ctx.__enter__.return_value = dit_ctx
+        engine.ar_engine.disable_adapter.return_value = ar_ctx
+        engine.dit_engine.disable_adapter.return_value = dit_ctx
+
+        with engine.disable_adapter():
+            ar_ctx.__enter__.assert_called_once()
+            dit_ctx.__enter__.assert_called_once()
+
+        dit_ctx.__exit__.assert_called_once()
+        ar_ctx.__exit__.assert_called_once()
+
 
 class TestCompositeUpdateWeightsNaive:
     def test_full_weight_sync_merges_dit_and_ar_keys(self):
