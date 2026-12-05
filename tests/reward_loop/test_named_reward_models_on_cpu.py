@@ -46,6 +46,7 @@ from verl_omni.reward_loop.reward_model import (
 from verl_omni.reward_loop.reward_model_executor import (
     NativeRewardExecutor,
     build_engine_reward_executors,
+    build_native_reward_executors,
 )
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
@@ -622,6 +623,30 @@ def test_native_model_rejects_overlapping_device_assignments():
         MultiRewardModelManager._validate_native_device_assignments(_parsed_models(config))
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"dispatch_batch_size": 2}, "require static dispatch"),
+        ({"offload": False}, "must use the same offload setting"),
+    ],
+)
+def test_colocated_native_models_require_matching_static_configs(overrides, message):
+    config = _config(
+        {
+            name: {
+                "backend": "native",
+                "executor": {"model": "tests.fake:Model"},
+                "placement": {"devices": [0]},
+                **extras,
+            }
+            for name, extras in (("first", {}), ("second", overrides))
+        }
+    )
+
+    with pytest.raises(ValueError, match=message):
+        MultiRewardModelManager(config, resource_pool=SimpleNamespace(world_size=1))
+
+
 def test_native_model_rejects_engine_allocation_overlap():
     config = _config(
         {
@@ -767,6 +792,95 @@ def test_native_models_create_isolated_worker_groups(monkeypatch):
         ("hpsv3", ["native_reward_loop_worker_hpsv3-worker"]),
     ]
     assert manager._reward_dispatch_batch_sizes == {"pickscore": 2}
+
+
+async def _score_colocation_fixture(reward_model, ground_truth, model_offset):
+    return await reward_model.score({"i": float(ground_truth) + model_offset})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_bundle", [0, 1])
+async def test_named_native_placements_share_one_worker_per_bundle(monkeypatch, second_bundle):
+    config = _config(
+        {
+            name: {
+                "backend": "native",
+                "executor": {"model": "tests.reward_loop.test_native_scorer_executor_on_cpu:FakeScorer"},
+                "placement": {"devices": [device]},
+            }
+            for name, device in (("scorer_a", 0), ("scorer_b", second_bundle))
+        }
+    )
+    config.reward.reward_functions = OmegaConf.create(
+        {
+            term: {
+                "model": name,
+                "path": f"pkg://{__name__}",
+                "name": "_score_colocation_fixture",
+                "weight": weight,
+                "required": True,
+                "model_offset": offset,
+            }
+            for term, name, weight, offset in (("a", "scorer_a", 0.5, 1), ("b", "scorer_b", 2.0, 2))
+        }
+    )
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = config
+    manager._preserve_reward_components = False
+    manager._score_lock = asyncio.Lock()
+    manager.reward_manager_cls = MultiVisualRewardManager
+    manager.reward_router_address = None
+    manager.multi_reward_model_manager = MultiRewardModelManager(config, resource_pool=SimpleNamespace(world_size=2))
+    allocated = []
+    bindings = {}
+    monkeypatch.setattr("verl_omni.reward_loop.reward_loop.ray.remote", lambda cls: cls)
+    monkeypatch.setattr(NativeRewardExecutor, "_placement_device", lambda self: torch.device("cpu"))
+    bind_workers = manager.multi_reward_model_manager.bind_native_workers
+
+    def record_binding(name, workers):
+        bindings[name] = workers
+        bind_workers(name, workers)
+
+    monkeypatch.setattr(manager.multi_reward_model_manager, "bind_native_workers", record_binding)
+
+    def create_worker(group_config, group_specs, model_name, name_prefix):
+        del name_prefix
+        pool = manager.multi_reward_model_manager.native_resource_pools[model_name]
+        allocated.append((pool.bundle_indices, set(group_specs)))
+        worker = object.__new__(OmniRewardLoopWorker)
+        worker.native_reward_executors = build_native_reward_executors(group_specs)
+        visual = MultiVisualRewardManager(group_config, tokenizer=None, compute_score=None)
+        visual.set_reward_executors({}, worker.native_reward_executors)
+        worker.compute_score = visual.run_single
+        return [
+            SimpleNamespace(
+                compute_score_batch=SimpleNamespace(remote=worker.compute_score_batch),
+                wake_up_reward_model=SimpleNamespace(remote=worker.wake_up_reward_model),
+                sleep_reward_model=SimpleNamespace(remote=worker.sleep_reward_model),
+                close_reward_model=SimpleNamespace(remote=worker.close_reward_model),
+            )
+        ]
+
+    monkeypatch.setattr(manager, "_create_native_workers", create_worker)
+    manager._init_reward_loop_workers()
+    if second_bundle == 0:
+        assert allocated == [((0,), {"scorer_a", "scorer_b"})]
+        assert bindings["scorer_a"] is bindings["scorer_b"]
+    else:
+        assert allocated == [((0,), {"scorer_a"}), ((1,), {"scorer_b"})]
+        assert bindings["scorer_a"] is not bindings["scorer_b"]
+
+    data = DataProto.from_dict(
+        tensors={"responses": torch.zeros(2, 3, 2, 2, dtype=torch.uint8)},
+        non_tensors={"data_source": ["fixture", "fixture"], "reward_model": [{"ground_truth": 1}, {"ground_truth": 2}]},
+    )
+    try:
+        result = await manager.async_compute_rm_score(data)
+    finally:
+        await manager.multi_reward_model_manager.close_native_models()
+    assert result.non_tensor_batch["reward/a"].tolist() == pytest.approx([2.0, 3.0])
+    assert result.non_tensor_batch["reward/b"].tolist() == pytest.approx([3.0, 4.0])
+    assert result.non_tensor_batch["reward/combined"].tolist() == pytest.approx([7.0, 9.5])
 
 
 def test_engine_config_fills_the_default_rollout_name():
