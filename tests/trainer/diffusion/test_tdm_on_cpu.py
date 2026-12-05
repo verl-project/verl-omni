@@ -70,6 +70,7 @@ class TestTDMConfig:
         [
             {"sampling_steps": 0},
             {"objective_variant": "unknown"},
+            {"objective_variant": "demo"},
             {"student_lr": 0.0},
             {"fake_score_lr": -1.0},
             {"fake_update_ratio": 0},
@@ -152,6 +153,16 @@ class TestFlowMath:
         torch.testing.assert_close(revised, expected)
         assert not revised.requires_grad
 
+    def test_revised_x0_collapses_batched_singleton_weights_to_samples(self):
+        student = torch.randn(2, 1, 2, 2, requires_grad=True)
+        teacher = torch.randn(2, 1, 2, 2)
+        fake = torch.randn(2, 1, 2, 2)
+        sigma = torch.tensor([[0.2], [0.7]])
+        weight = torch.tensor([[1.0], [0.0]])
+        revised = flow_revised_x0(student, teacher, fake, sigma, score_weight=weight)
+        torch.testing.assert_close(revised[1], student.detach()[1])
+        assert not torch.allclose(revised[0], student.detach()[0])
+
     def test_revised_x0_rejects_negative_per_sample_score_weight(self):
         student = torch.zeros(2, 3)
         weight = torch.tensor([0.5, -0.1])
@@ -173,7 +184,23 @@ class TestSurrogate:
         denom = torch.sqrt(delta.square().sum(dim=1, keepdim=True) + 1e-3**2)
         expected = delta / denom / student.shape[0]
         torch.testing.assert_close(student.grad, expected)
-        assert active == 2
+        assert active == student.numel()
+
+    def test_unmasked_active_count_matches_all_true_mask(self):
+        student = torch.zeros(2, 3)
+        _, unmasked = tdm_surrogate_loss(student, student, huber_c=1e-3)
+        _, all_true = tdm_surrogate_loss(
+            student, student, huber_c=1e-3, mask=torch.ones_like(student, dtype=torch.bool)
+        )
+        assert unmasked == all_true == student.numel()
+
+    def test_surrogate_loss_ignores_overflowing_masked_residuals(self):
+        student = torch.tensor([[0.0, 1e20]])
+        mask = torch.tensor([[True, False]])
+        loss, active = tdm_surrogate_loss(student, torch.zeros_like(student), huber_c=1e-3, mask=mask)
+        assert torch.isfinite(loss)
+        torch.testing.assert_close(loss, torch.tensor(0.0))
+        assert active == 1
 
     def test_fake_score_loss_rejects_mismatched_weight_length(self):
         prediction = torch.zeros(2, 3)
@@ -181,6 +208,28 @@ class TestSurrogate:
         mask = torch.ones(2, 3, dtype=torch.bool)
         with pytest.raises(ValueError, match="weight"):
             tdm_fake_score_loss(prediction, target, weight=torch.ones(3), mask=mask)
+
+    def test_fake_score_loss_ignores_overflowing_masked_residuals(self):
+        prediction = torch.tensor([[0.0, 1e20]])
+        target = torch.zeros_like(prediction)
+        mask = torch.tensor([[True, False]])
+        loss, active = tdm_fake_score_loss(prediction, target, mask=mask)
+        assert torch.isfinite(loss)
+        torch.testing.assert_close(loss, torch.tensor(0.0))
+        assert active == 1
+
+    def test_fake_score_loss_rejects_zero_sum_weight(self):
+        prediction = torch.zeros(2, 3)
+        with pytest.raises(ValueError, match="positive sum"):
+            tdm_fake_score_loss(prediction, prediction, weight=torch.zeros(2))
+
+    def test_fake_score_loss_broadcasts_scalar_weight(self):
+        prediction = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        target = torch.zeros_like(prediction)
+        base, _ = tdm_fake_score_loss(prediction, target)
+        for mask in (None, torch.ones_like(prediction, dtype=torch.bool)):
+            weighted, _ = tdm_fake_score_loss(prediction, target, weight=torch.tensor(2.0), mask=mask)
+            torch.testing.assert_close(weighted, base)
 
     def test_zero_delta_gives_zero_loss_and_gradient(self):
         student = torch.randn(2, 3, requires_grad=True)

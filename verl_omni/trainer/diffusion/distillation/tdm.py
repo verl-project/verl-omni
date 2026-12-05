@@ -46,6 +46,8 @@ def _check_positive_int(name: str, value: int) -> None:
 
 
 def _per_sample_like(value: Tensor, reference: Tensor) -> Tensor:
+    if value.ndim > 1 and value.shape[1:] == (1,) * (value.ndim - 1):
+        value = value.reshape(value.shape[0])
     if value.ndim == 1:
         if value.shape[0] != reference.shape[0]:
             raise ValueError(f"per-sample batch size {value.shape[0]} does not match {reference.shape[0]}.")
@@ -58,6 +60,16 @@ def _per_sample_like(value: Tensor, reference: Tensor) -> Tensor:
                 f"per-sample shape {tuple(value.shape)} is not broadcastable to {tuple(reference.shape)}."
             ) from exc
     return value
+
+
+def _per_sample_weight(weight: Tensor, batch_size: int) -> Tensor:
+    """Normalize a scalar or per-sample weight to one value per sample."""
+    weight = weight.float().reshape(-1)
+    if weight.numel() == 1:
+        weight = weight.expand(batch_size)
+    if weight.shape[0] != batch_size:
+        raise ValueError("weight must have one value per sample.")
+    return weight
 
 
 def build_flow_timestep_grid(num_train_timesteps: int, sampling_steps: int) -> Tensor:
@@ -178,12 +190,12 @@ def tdm_surrogate_loss(
         per_sample = torch.sqrt(squared_norm + huber_c**2) - huber_c
         if per_sample.numel() == 0:
             raise ValueError("TDM loss requires a nonempty tensor.")
-        return per_sample.mean(), per_sample.numel()
+        return per_sample.mean(), delta.numel()
     flat_mask = expand_loss_mask(mask, delta).flatten(1)
     active = int(flat_mask.sum().item())
     if active == 0:
         raise ValueError("all-masked TDM loss is an error, not zero.")
-    squared_norm = (delta.flatten(1).square() * flat_mask).sum(dim=1)
+    squared_norm = (delta.flatten(1) * flat_mask).square().sum(dim=1)
     per_sample = torch.sqrt(squared_norm + huber_c**2) - huber_c
     valid = flat_mask.any(dim=1)
     return per_sample[valid].mean(), active
@@ -198,31 +210,26 @@ def tdm_fake_score_loss(
     """Weighted clean-prediction MSE for the TDM fake score."""
     if prediction.shape != target.shape:
         raise ValueError("prediction and target must have identical shapes.")
-    difference = (prediction.float() - target.detach().float()).square()
+    residual = prediction.float() - target.detach().float()
     if mask is not None:
-        flat_mask = expand_loss_mask(mask, difference).flatten(1)
+        flat_mask = expand_loss_mask(mask, residual).flatten(1)
         active = int(flat_mask.sum().item())
         if active == 0:
             raise ValueError("all-masked TDM fake-score loss is an error, not zero.")
         active_per_sample = flat_mask.sum(dim=1)
         valid = active_per_sample > 0
-        per_sample = (difference.flatten(1) * flat_mask).sum(dim=1) / active_per_sample.clamp_min(1)
+        per_sample = (residual.flatten(1) * flat_mask).square().sum(dim=1) / active_per_sample.clamp_min(1)
         per_sample = per_sample[valid]
         if weight is None:
             return per_sample.mean(), active
-        weight = weight.float().reshape(-1)
-        if weight.shape[0] != prediction.shape[0]:
-            raise ValueError("weight must have one value per sample.")
-        weight = weight[valid]
+        weight = _per_sample_weight(weight, prediction.shape[0])[valid]
         if weight.numel() == 0 or not torch.isfinite(weight).all() or torch.any(weight < 0) or weight.sum() <= 0:
             raise ValueError("weight must be finite, non-negative, and have a positive sum.")
         return (per_sample * weight).sum() / weight.sum(), active
-    per_sample = difference.flatten(1).mean(dim=1)
+    per_sample = residual.flatten(1).square().mean(dim=1)
     if weight is None:
         return per_sample.mean(), prediction.numel()
-    weight = weight.float().reshape(-1)
-    if weight.shape[0] != prediction.shape[0]:
-        raise ValueError("weight must have one value per sample.")
+    weight = _per_sample_weight(weight, prediction.shape[0])
     if not torch.isfinite(weight).all() or torch.any(weight < 0) or weight.sum() <= 0:
         raise ValueError("weight must be finite, non-negative, and have a positive sum.")
     return (per_sample * weight).sum() / weight.sum(), prediction.numel()

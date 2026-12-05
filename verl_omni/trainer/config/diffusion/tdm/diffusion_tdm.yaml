@@ -4,8 +4,9 @@ _target_: verl_omni.workers.config.DiffusionTDMConfig
 # Number of deterministic student ODE steps.
 sampling_steps: 4
 
-# "paper" uses score conversion and norm-form Pseudo-Huber; "demo" keeps the
-# official PixArt demo's unscaled target and elementwise Huber behavior.
+# "paper" uses score conversion and norm-form Pseudo-Huber. "demo" (the official
+# PixArt demo's unscaled target and elementwise Huber) is reserved for the
+# follow-up engine work and rejected until then.
 objective_variant: paper
 
 # Student learning rate.
