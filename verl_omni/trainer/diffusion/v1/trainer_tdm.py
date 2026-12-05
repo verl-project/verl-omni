@@ -75,6 +75,7 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
             ("tdm_teacher_guidance_scale", float(tdm.teacher_guidance_scale)),
             ("tdm_score_weight", float(tdm.score_weight)),
             ("tdm_normalization_epsilon", float(tdm.normalization_epsilon)),
+            ("tdm_objective_variant", tdm.objective_variant),
             ("tdm_seed", seed),
         ):
             tu.assign_non_tensor_data(batch_td, key, value)

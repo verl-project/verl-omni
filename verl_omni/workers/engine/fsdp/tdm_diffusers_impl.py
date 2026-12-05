@@ -179,21 +179,35 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             student_x0 = velocity_to_x0(
                 x_boundary.to(velocity_student.device), velocity_student, sigma_boundary.to(velocity_student.device)
             )
-        huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
-        if huber_c is None:
-            huber_c = float(effective_huber_c(student_x0[0].numel()))
-        loss_student, student_metrics = TDMLoss.compute_loss(
-            stage="student",
-            student_x0=student_x0,
-            teacher_x0=teacher_x0,
-            fake_x0=fake_x0_score,
-            sigma=sigma_tau.to(student_x0.device),
-            huber_c=float(huber_c),
-            # lambda_tau from the paper: convert the score difference back to the x0 scale
-            # (student + (teacher - fake)), matching the official demo target.
-            score_weight=lambda_tau * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
-            normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
-        )
+        variant = tu.get_non_tensor_data(micro_batch, "tdm_objective_variant", default="paper")
+        if variant == "demo":
+            target = (teacher_x0 - fake_x0_score).detach()
+            gap = (student_x0.detach() - teacher_x0).abs().flatten(1).mean(dim=1).clamp_min(1e-6)
+            delta = student_x0 - (student_x0.detach() + target)
+            demo_c = float(tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=1e-3))
+            elementwise = torch.sqrt(delta.square() + demo_c**2) - demo_c
+            loss_student = (elementwise.flatten(1).mean(dim=1) / gap).mean()
+            student_metrics = {
+                "tdm/loss": loss_student.detach(),
+                "tdm/displacement": delta.norm(),
+                "tdm/gap": gap.mean(),
+            }
+        else:
+            huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
+            if huber_c is None:
+                huber_c = float(effective_huber_c(student_x0[0].numel()))
+            loss_student, student_metrics = TDMLoss.compute_loss(
+                stage="student",
+                student_x0=student_x0,
+                teacher_x0=teacher_x0,
+                fake_x0=fake_x0_score,
+                sigma=sigma_tau.to(student_x0.device),
+                huber_c=float(huber_c),
+                # lambda_tau from the paper: convert the score difference back to the x0 scale
+                # (student + (teacher - fake)), matching the official demo target.
+                score_weight=lambda_tau * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
+                normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
+            )
         loss_student.backward()
         student_grad_norm = self._optimizer_step(self.optimizer, self.lr_scheduler, clip_grad)
         metrics["tdm/student_grad_norm"].append(student_grad_norm)

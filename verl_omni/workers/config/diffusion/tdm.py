@@ -28,9 +28,9 @@ class DiffusionTDMConfig(BaseConfig):
     # Number of deterministic student ODE steps.
     sampling_steps: int = 4
 
-    # "paper" is the implemented score-conversion objective. "demo" (the official
-    # PixArt demo's unscaled target and elementwise Huber) is reserved for the
-    # follow-up engine work and rejected until then.
+    # "paper" uses the score-conversion objective (default). "demo" is the
+    # official PixArt demo's unscaled clean target with elementwise Huber and a
+    # student-teacher gap normalizer, kept as an ablation.
     objective_variant: str = "paper"
 
     # Independent student and fake-score optimizer settings.
@@ -71,7 +71,7 @@ class DiffusionTDMConfig(BaseConfig):
             or self.sampling_steps <= 0
         ):
             raise ValueError(f"sampling_steps must be a positive integer, got {self.sampling_steps!r}")
-        valid_variants = {"paper"}
+        valid_variants = {"paper", "demo"}
         if self.objective_variant not in valid_variants:
             raise ValueError(
                 f"objective_variant must be one of {sorted(valid_variants)}, got {self.objective_variant!r}"

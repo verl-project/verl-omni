@@ -71,7 +71,6 @@ class TestTDMConfig:
         [
             {"sampling_steps": 0},
             {"objective_variant": "unknown"},
-            {"objective_variant": "demo"},
             {"student_lr": 0.0},
             {"fake_score_lr": -1.0},
             {"fake_update_ratio": 0},
@@ -84,6 +83,9 @@ class TestTDMConfig:
     def test_invalid_values_raise(self, kwargs):
         with pytest.raises(ValueError):
             DiffusionTDMConfig(**kwargs)
+
+    def test_demo_variant_is_accepted(self):
+        assert DiffusionTDMConfig(objective_variant="demo").objective_variant == "demo"
 
     def test_ema_decay_can_be_disabled(self):
         assert DiffusionTDMConfig(ema_decay=None).ema_decay is None
