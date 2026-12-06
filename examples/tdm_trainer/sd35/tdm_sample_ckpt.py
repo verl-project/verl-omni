@@ -15,6 +15,7 @@ import os
 
 import torch
 import torch.distributed.tensor  # noqa: F401  (DTensor unpickling)
+from torch.distributed.tensor import DTensor
 from diffusers import SD3Transformer2DModel, StableDiffusion3Pipeline
 from peft import LoraConfig, get_peft_model
 
@@ -34,7 +35,6 @@ for name in ("fake", "ema"):
     peft_model.add_adapter(name, lora)
 
 state = torch.load(CKPT, map_location="cpu", weights_only=True)
-from torch.distributed.tensor import DTensor
 
 state = {k: (v.to_local() if isinstance(v, DTensor) else v) for k, v in state.items()}
 missing, unexpected = peft_model.base_model.model.load_state_dict(state, strict=False)
