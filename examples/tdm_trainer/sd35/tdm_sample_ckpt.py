@@ -19,12 +19,12 @@ from diffusers import SD3Transformer2DModel, StableDiffusion3Pipeline
 from peft import LoraConfig, get_peft_model
 from torch.distributed.tensor import DTensor
 
-MODEL = os.environ.get("TDM_SAMPLE_MODEL", "/mnt/temporary/models/sd35-bf16")
+MODEL = os.environ.get("TDM_SAMPLE_MODEL", "stabilityai/stable-diffusion-3.5-medium")
 CKPT = os.environ.get(
     "TDM_SAMPLE_CKPT",
-    "/mnt/temporary/bohaotu-tdm/src/checkpoints/tdm/sd35_medium_tdm_smoke/global_step_500/actor/model_world_size_1_rank_0.pt",
+    "checkpoints/tdm/global_step_500/actor/model_world_size_1_rank_0.pt",
 )
-OUT = os.environ.get("TDM_SAMPLE_OUT", "/mnt/temporary/tiny/samples")
+OUT = os.environ.get("TDM_SAMPLE_OUT", "tdm_samples")
 os.makedirs(OUT, exist_ok=True)
 
 targets = ["to_q", "to_k", "to_v", "to_out.0", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]

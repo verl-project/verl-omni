@@ -66,7 +66,6 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
         self.fake_optimizer = None
         self.fake_lr_scheduler = None
-        self._active_adapter_trainable_params("default")
 
     def train_batch(self, data: TensorDict, loss_function: Callable) -> dict:
         """Run one TDM update; the two optimizer steps happen inside the batch."""
@@ -87,7 +86,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.fake_lr_scheduler = self._build_lr_scheduler(self.fake_optimizer)
         self._active_adapter_trainable_params("default")
 
-    def _optimizer_step(self, optimizer, lr_scheduler, clip_grad: float) -> float:
+    def _optimizer_step(self, optimizer, clip_grad: float) -> float:
         saved_optimizer, saved_config = self.optimizer, self.optimizer_config
         self.optimizer = optimizer
         self.optimizer_config = replace(saved_config, clip_grad=clip_grad)
@@ -95,19 +94,23 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             grad_norm = self.optimizer_step()
         finally:
             self.optimizer, self.optimizer_config = saved_optimizer, saved_config
-        if lr_scheduler is not None:
-            lr_scheduler.step()
+        # Each micro-batch performs its own update, so the two adapters must not
+        # see gradients from earlier micro-batches or training steps.
+        optimizer.zero_grad()
         return grad_norm
+
+    def lr_scheduler_step(self):
+        """Advance both TDM schedules once per actor update, as the worker contract expects."""
+        lr = super().lr_scheduler_step()
+        if self.fake_lr_scheduler is not None:
+            self.fake_lr_scheduler.step()
+        return lr
 
     def _model_inputs(self, micro_batch: TensorDict, latents: torch.Tensor, timesteps: torch.Tensor):
         step_batch = micro_batch.copy()
         step_batch["all_latents"] = latents.unsqueeze(1)
         step_batch["all_timesteps"] = timesteps.unsqueeze(1)
         return self.prepare_model_inputs(step_batch, 0)
-
-    def _sigma(self, timesteps: torch.Tensor) -> torch.Tensor:
-        sigmas = self.scheduler.sigmas.to(device=timesteps.device, dtype=torch.float32)
-        return sigmas[timesteps.long().clamp(0, sigmas.numel() - 1)]
 
     def _tdm_microbatch(self, micro_batch: TensorDict, metrics: dict[str, list[float]]) -> None:
         from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss
@@ -159,7 +162,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau.to(velocity_fake.device))
         loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
         loss_fake.backward()
-        fake_grad_norm = self._optimizer_step(self.fake_optimizer, self.fake_lr_scheduler, clip_grad)
+        fake_grad_norm = self._optimizer_step(self.fake_optimizer, clip_grad)
         metrics["tdm/fake_grad_norm"].append(fake_grad_norm)
 
         guidance = float(tu.get_non_tensor_data(micro_batch, "tdm_teacher_guidance_scale", default=1.0))
@@ -167,8 +170,11 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             raise ValueError("TDM teacher guidance > 1 requires negative prompt embeds in the rollout batch.")
         with torch.no_grad(), self.use_adapter("reference"):
             velocity_cond = diffusion_forward(self.module, self.model_config, pos_tau, None)
-            velocity_uncond = diffusion_forward(self.module, self.model_config, negative_tau, None)
-        velocity_teacher = standard_cfg(velocity_cond, velocity_uncond, guidance)
+            if guidance > 1.0:
+                velocity_uncond = diffusion_forward(self.module, self.model_config, negative_tau, None)
+                velocity_teacher = standard_cfg(velocity_cond, velocity_uncond, guidance)
+            else:
+                velocity_teacher = velocity_cond
         teacher_x0 = velocity_to_x0(x_tau, velocity_teacher, sigma_tau.to(velocity_teacher.device))
         with torch.no_grad(), self.use_adapter("fake"):
             velocity_fake_score = diffusion_forward(self.module, self.model_config, pos_tau, None)
@@ -206,10 +212,12 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
                 # lambda_tau from the paper: convert the score difference back to the x0 scale
                 # (student + (teacher - fake)), matching the official demo target.
                 score_weight=lambda_tau * float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0)),
-                normalization_epsilon=float(tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)),
+                normalization_epsilon=float(
+                    tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)
+                ),
             )
         loss_student.backward()
-        student_grad_norm = self._optimizer_step(self.optimizer, self.lr_scheduler, clip_grad)
+        student_grad_norm = self._optimizer_step(self.optimizer, clip_grad)
         metrics["tdm/student_grad_norm"].append(student_grad_norm)
 
         decay = tu.get_non_tensor_data(micro_batch, "tdm_ema_decay", default=None)

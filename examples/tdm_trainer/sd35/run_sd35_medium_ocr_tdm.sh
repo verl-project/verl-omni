@@ -8,6 +8,11 @@
 #
 # This recipe is prompt-only (the OCR parquet prompts are reused); pass a
 # prompt-only JSONL via data.train_files for a pure TDM convergence run.
+#
+# The recipe selects the "demo" objective variant: with 4 steps at these
+# learning rates the paper objective diverges, while the official demo target
+# (unscaled clean target, elementwise Huber, student-teacher gap normalizer) is
+# stable. The config default stays "paper".
 set -x
 
 WORKSPACE=${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}
@@ -53,10 +58,9 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
     actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
     actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1 \
-    tdm.sampling_steps=4 \
+    tdm.objective_variant=demo \
     tdm.student_lr=1e-6 \
     tdm.fake_score_lr=5e-6 \
-    tdm.fake_update_ratio=1 \
     tdm.teacher_guidance_scale=8.0 \
     actor_rollout_ref.rollout.name=vllm_omni \
     actor_rollout_ref.rollout.n=1 \

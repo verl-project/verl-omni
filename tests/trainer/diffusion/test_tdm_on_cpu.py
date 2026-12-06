@@ -57,23 +57,17 @@ def make_batch(size, stage="student", sigma=0.5, **kwargs):
 class TestTDMConfig:
     def test_defaults(self):
         config = DiffusionTDMConfig()
-        assert config.sampling_steps == 4
         assert config.objective_variant == "paper"
         assert config.student_lr == 1e-6
         assert config.fake_score_lr == 5e-6
-        assert config.fake_update_ratio == 1
-        assert config.separate_intervals is True
-        assert config.use_importance_sampling is True
         assert config.teacher_guidance_scale == 8.0
 
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"sampling_steps": 0},
             {"objective_variant": "unknown"},
             {"student_lr": 0.0},
             {"fake_score_lr": -1.0},
-            {"fake_update_ratio": 0},
             {"huber_c": -1.0},
             {"huber_c": "auto"},
             {"teacher_guidance_scale": 0.0},
@@ -97,7 +91,7 @@ class TestTDMConfig:
         assert cfg.tdm._target_ == "verl_omni.workers.config.DiffusionTDMConfig"
         config = omega_conf_to_dataclass(cfg.tdm)
         assert isinstance(config, DiffusionTDMConfig)
-        assert config.sampling_steps == 4
+        assert config.objective_variant == "paper"
 
     def test_tdm_is_a_valid_loss_mode(self):
         assert DiffusionLossConfig(loss_mode="tdm").loss_mode == "tdm"

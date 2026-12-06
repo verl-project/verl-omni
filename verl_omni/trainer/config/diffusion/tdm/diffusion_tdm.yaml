@@ -1,9 +1,6 @@
 # Target class for this configuration
 _target_: verl_omni.workers.config.DiffusionTDMConfig
 
-# Number of deterministic student ODE steps.
-sampling_steps: 4
-
 # "paper" uses score conversion and norm-form Pseudo-Huber. "demo" uses the
 # official PixArt demo's unscaled clean target, elementwise Huber and a
 # student-teacher gap normalizer.
@@ -15,26 +12,14 @@ student_lr: 1.0e-6
 # Fake-score learning rate.
 fake_score_lr: 5.0e-6
 
-# Student Adam betas.
-student_betas: [0.0, 0.999]
-
 # Fake-score Adam betas.
 fake_score_betas: [0.0, 0.999]
 
 # Global gradient-norm clip.
 max_grad_norm: 1.0
 
-# Fake-score updates per student update.
-fake_update_ratio: 1
-
 # Norm-form Pseudo-Huber constant. null means 0.00054 * sqrt(latent_dim).
 huber_c: null
-
-# Apply the official demo's importance weight to fake-score inputs.
-use_importance_sampling: true
-
-# Keep timestep intervals [t_i, t_{i+1}] disjoint across trajectory steps.
-separate_intervals: true
 
 # Student and fake score are conditional-only; the teacher uses CFG.
 teacher_guidance_scale: 8.0

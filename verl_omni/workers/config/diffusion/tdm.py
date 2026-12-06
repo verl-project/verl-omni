@@ -25,9 +25,6 @@ __all__ = ["DiffusionTDMConfig"]
 class DiffusionTDMConfig(BaseConfig):
     """Paper-faithful Trajectory Distribution Matching settings."""
 
-    # Number of deterministic student ODE steps.
-    sampling_steps: int = 4
-
     # "paper" uses the score-conversion objective (default). "demo" is the
     # official PixArt demo's unscaled clean target with elementwise Huber and a
     # student-teacher gap normalizer, kept as an ablation.
@@ -36,21 +33,11 @@ class DiffusionTDMConfig(BaseConfig):
     # Independent student and fake-score optimizer settings.
     student_lr: float = 1e-6
     fake_score_lr: float = 5e-6
-    student_betas: tuple[float, float] = (0.0, 0.999)
     fake_score_betas: tuple[float, float] = (0.0, 0.999)
     max_grad_norm: float = 1.0
 
-    # Fake-score updates per student update.
-    fake_update_ratio: int = 1
-
     # Norm-form Pseudo-Huber constant. None means 0.00054 * sqrt(latent_dim).
     huber_c: Optional[float] = None
-
-    # Whether to apply the official demo's importance weight to fake-score inputs.
-    use_importance_sampling: bool = True
-
-    # Keep timestep intervals [t_i, t_{i+1}] disjoint across trajectory steps.
-    separate_intervals: bool = True
 
     # Student and fake score are conditional-only; the teacher uses CFG.
     teacher_guidance_scale: float = 8.0
@@ -65,12 +52,6 @@ class DiffusionTDMConfig(BaseConfig):
     normalization_epsilon: float = 1e-6
 
     def __post_init__(self):
-        if (
-            isinstance(self.sampling_steps, bool)
-            or not isinstance(self.sampling_steps, int)
-            or self.sampling_steps <= 0
-        ):
-            raise ValueError(f"sampling_steps must be a positive integer, got {self.sampling_steps!r}")
         valid_variants = {"paper", "demo"}
         if self.objective_variant not in valid_variants:
             raise ValueError(
@@ -80,16 +61,9 @@ class DiffusionTDMConfig(BaseConfig):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive, got {value!r}")
-        for name in ("student_betas", "fake_score_betas"):
-            betas = getattr(self, name)
-            if len(betas) != 2 or any(not 0 <= beta < 1 for beta in betas):
-                raise ValueError(f"{name} must contain two values in [0, 1), got {betas!r}")
-        if (
-            isinstance(self.fake_update_ratio, bool)
-            or not isinstance(self.fake_update_ratio, int)
-            or self.fake_update_ratio <= 0
-        ):
-            raise ValueError(f"fake_update_ratio must be a positive integer, got {self.fake_update_ratio!r}")
+        betas = self.fake_score_betas
+        if len(betas) != 2 or any(not 0 <= beta < 1 for beta in betas):
+            raise ValueError(f"fake_score_betas must contain two values in [0, 1), got {betas!r}")
         if self.huber_c is not None:
             if (
                 isinstance(self.huber_c, bool)
