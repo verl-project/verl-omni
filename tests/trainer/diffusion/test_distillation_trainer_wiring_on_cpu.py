@@ -35,6 +35,7 @@ TDM = [
     "algorithm.distillation_method=tdm",
     "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm",
     "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
+    "actor_rollout_ref.rollout.algo.sde_window_size=4",
     "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
 ]
 
@@ -152,6 +153,14 @@ class TestValidateDistillationConfig:
     def test_tdm_requires_a_configured_rollout_window(self):
         with pytest.raises(ValueError, match="sde_window_range"):
             validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
+
+    def test_tdm_requires_a_matching_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=3"]))
+
+    def test_tdm_requires_a_configured_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
 
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):

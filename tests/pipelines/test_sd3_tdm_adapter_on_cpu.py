@@ -16,6 +16,7 @@ from tensordict import TensorDict
 
 import verl_omni.pipelines  # noqa: F401  (runs adapter registration)
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
+from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows
 from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
 from verl_omni.pipelines.sd3_tdm import StableDiffusion3PipelineTDM, StableDiffusion3TDM
 
@@ -36,6 +37,18 @@ def test_rollout_always_encodes_teacher_negatives():
 
 def test_rollout_disables_request_batching_for_mixed_negatives():
     assert StableDiffusion3PipelineTDM.supports_request_batch is False
+
+
+def test_full_window_covers_every_rollout_step():
+    windows = sample_per_sample_sde_windows(
+        sde_window_size=4,
+        sde_window_range=[0, 4],
+        num_timesteps=4,
+        batch_size=1,
+        generator=torch.Generator().manual_seed(0),
+        device="cpu",
+    )
+    assert windows == [(0, 4)]
 
 
 def test_training_adapter_builds_negatives_without_student_cfg():

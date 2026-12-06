@@ -79,6 +79,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.pipeline.max_sequence_length=256 \
     actor_rollout_ref.rollout.max_prompt_embed_length=333 \
     actor_rollout_ref.rollout.algo.noise_level=0.0 \
+    actor_rollout_ref.rollout.algo.sde_window_size=4 \
     actor_rollout_ref.rollout.algo.sde_window_range=[0,4] \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \

@@ -117,16 +117,19 @@ def _validate_tdm_config(config, enabled: bool) -> None:
         raise ValueError("TDM uses the frozen base checkpoint as its teacher; set distillation.enabled=false.")
     rollout = config.actor_rollout_ref.rollout
     num_steps = rollout.pipeline.get("num_inference_steps")
+    size = rollout.algo.get("sde_window_size")
     window = rollout.algo.get("sde_window_range")
-    if num_steps is None or window is None:
+    if num_steps is None or size is None or window is None:
         raise ValueError(
-            "TDM requires actor_rollout_ref.rollout.pipeline.num_inference_steps and "
-            "actor_rollout_ref.rollout.algo.sde_window_range=[0, num_inference_steps]."
+            "TDM captures every boundary state only with "
+            "actor_rollout_ref.rollout.pipeline.num_inference_steps, "
+            "rollout.algo.sde_window_size=num_inference_steps, and "
+            "rollout.algo.sde_window_range=[0, num_inference_steps]."
         )
-    if tuple(int(step) for step in window) != (0, int(num_steps)):
+    if int(size) != int(num_steps) or tuple(int(step) for step in window) != (0, int(num_steps)):
         raise ValueError(
-            f"TDM captures every boundary state only with "
-            f"actor_rollout_ref.rollout.algo.sde_window_range=[0, {num_steps}]; got {window}."
+            f"TDM requires actor_rollout_ref.rollout.algo.sde_window_size={num_steps} and "
+            f"sde_window_range=[0, {num_steps}]; got size={size} and range={window}."
         )
 
 
