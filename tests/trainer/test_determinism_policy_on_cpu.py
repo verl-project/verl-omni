@@ -214,6 +214,31 @@ def test_v1_entrypoint_rejects_policy_runtime_env_override(monkeypatch):
         _run_v1_for_ray_init(monkeypatch, config)
 
 
+@pytest.mark.parametrize("entrypoint", ["v1", "v0"])
+def test_diffusion_entrypoints_reject_initialized_ray_when_policy_is_enabled(monkeypatch, entrypoint):
+    filenames = {"v1": "main_diffusion_v1.py", "v0": "main_diffusion.py"}
+    module = _load_entrypoint(monkeypatch, filenames[entrypoint])
+    config = _v1_runtime_env_config({"OMP_NUM_THREADS": "2"})
+    monkeypatch.setattr(module, "prepare_determinism", lambda config: True)
+    monkeypatch.setattr(module.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(module.ray, "init", lambda **kwargs: pytest.fail("ray.init must not run"))
+
+    with pytest.raises(ValueError, match="already initialized"):
+        if entrypoint == "v1":
+            module.run_diffusion_v1(config, task_runner_class=object)
+        else:
+            module.run_diffusion(config, task_runner_class=object)
+
+
+def test_omni_launch_rejects_initialized_ray_when_policy_is_enabled(monkeypatch):
+    module = _load_entrypoint(monkeypatch, "main_omni.py")
+    config = _v1_runtime_env_config({"OMP_NUM_THREADS": "2"})
+    monkeypatch.setattr(module.ray, "is_initialized", lambda: True)
+
+    with pytest.raises(ValueError, match="already initialized"):
+        module.launch_ray_task_runner(config, object)
+
+
 @pytest.mark.parametrize(
     "config_path, expects_validation_seed",
     [
