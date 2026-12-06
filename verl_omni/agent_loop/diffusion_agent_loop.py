@@ -34,6 +34,7 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl_omni.workers.config.reward import reward_is_enabled
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -347,9 +348,13 @@ class DiffusionAgentLoopWorker:
 
     async def _compute_score(self, output, prompts, responses, kwargs, validate: bool = False):
         """Compute reward score for single sample."""
-        if self.reward_loop_worker_handles is None:
-            # Reward-free runs (e.g. TDM) still need the driver-side rm_scores key.
-            output.reward_score = np.zeros(1, dtype=np.float32)
+        if (
+            output.reward_score is None
+            and self.reward_loop_worker_handles is None
+            and not reward_is_enabled(self.config)
+        ):
+            # Explicitly reward-free runs (e.g. TDM) still need the driver-side rm_scores key.
+            output.reward_score = 0.0
             output.extra_fields.setdefault("reward_extra_info", {})
             return
         enable_async_reward = self.reward_loop_worker_handles is not None

@@ -133,7 +133,8 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         sigma_boundary = grid_sigmas[idx]
         sigma_next = grid_sigmas[idx + 1]
         span = (high - low).float().clamp_min(1)
-        sigma_tau = sigma_boundary + (sigma_next - sigma_boundary) * ((tau - low).float() / span)
+        # Timesteps descend, so ``high`` holds sigma_boundary and ``low`` sigma_next.
+        sigma_tau = sigma_boundary + (sigma_next - sigma_boundary) * ((high - tau).float() / span)
         sigma_floor = float(tu.get_non_tensor_data(micro_batch, "tdm_sigma_min", default=1e-3))
         sigma_tau = sigma_tau.clamp_min(sigma_floor)
         noise = torch.randn(x_boundary.shape, generator=generator, device=x_boundary.device, dtype=x_boundary.dtype)
@@ -152,16 +153,14 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
 
         self._ensure_fake_optimizer(micro_batch)
         clip_grad = float(tu.get_non_tensor_data(micro_batch, "tdm_max_grad_norm", default=1.0))
-        student_lr = tu.get_non_tensor_data(micro_batch, "tdm_student_lr", default=None)
-        if student_lr is not None:
-            for group in self.optimizer.param_groups:
-                group["lr"] = float(student_lr)
 
         with self.use_adapter("fake"):
             velocity_fake = diffusion_forward(self.module, self.model_config, pos_tau, None)
             fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau.to(velocity_fake.device))
-        loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
-        loss_fake.backward()
+            loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
+            # Backward must run under the fake adapter: gradient checkpointing
+            # recomputes the forward with whichever adapter is active.
+            loss_fake.backward()
         fake_grad_norm = self._optimizer_step(self.fake_optimizer, clip_grad)
         metrics["tdm/fake_grad_norm"].append(fake_grad_norm)
 
@@ -187,7 +186,8 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             )
         variant = tu.get_non_tensor_data(micro_batch, "tdm_objective_variant", default="paper")
         if variant == "demo":
-            target = (teacher_x0 - fake_x0_score).detach()
+            score_weight = float(tu.get_non_tensor_data(micro_batch, "tdm_score_weight", default=1.0))
+            target = ((teacher_x0 - fake_x0_score) * score_weight).detach()
             gap = (student_x0.detach() - teacher_x0).abs().flatten(1).mean(dim=1).clamp_min(1e-6)
             delta = student_x0 - (student_x0.detach() + target)
             demo_c = float(tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=1e-3))
@@ -221,7 +221,9 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         metrics["tdm/student_grad_norm"].append(student_grad_norm)
 
         decay = tu.get_non_tensor_data(micro_batch, "tdm_ema_decay", default=None)
-        if decay is not None and "ema" in tuple(self.model_config.get("policy_state_adapters", ())):
+        if decay is not None:
+            if "ema" not in tuple(self.model_config.get("policy_state_adapters", ())):
+                raise ValueError("tdm.ema_decay requires the 'ema' policy-state adapter.")
             self.ema_update_adapter("default", "ema", float(decay))
 
         for key, value in {**fake_metrics, **student_metrics}.items():

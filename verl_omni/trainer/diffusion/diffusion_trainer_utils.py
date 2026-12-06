@@ -118,12 +118,14 @@ def validate_distillation_config(config) -> None:
     loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
     is_tdm = trainer_type == "distillation"
     _validate_tdm_route(trainer_type, loss_mode)
+    enabled = is_distillation_enabled(config.get("distillation"))
     if is_tdm:
+        if enabled:
+            raise ValueError("TDM uses the frozen base checkpoint as its teacher; set distillation.enabled=false.")
         # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
         # so it needs no separate teacher runtime or distillation.teacher_models entry.
         return
     distill_active = loss_mode == "distill_kl" or actor.use_distill_loss
-    enabled = is_distillation_enabled(config.get("distillation"))
     if enabled and not distill_active:
         raise ValueError(
             "distillation.enabled=true but no distillation loss is active; set "

@@ -136,16 +136,12 @@ class TestValidateDistillationConfig:
                 )
             )
 
-    def test_tdm_trainer_with_loss_and_teacher_passes(self):
-        validate_distillation_config(compose_cfg(TDM + ENABLE))
-
-    def test_tdm_unguided_rollout_with_cfg_teacher_passes(self):
-        validate_distillation_config(
-            compose_cfg(TDM + ENABLE + ["actor_rollout_ref.rollout.pipeline.guidance_scale=1.0"])
-        )
-
     def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
         validate_distillation_config(compose_cfg(TDM))
+
+    def test_tdm_rejects_the_legacy_teacher_runtime(self):
+        with pytest.raises(ValueError, match="distillation.enabled=false"):
+            validate_distillation_config(compose_cfg(TDM + ENABLE))
 
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):

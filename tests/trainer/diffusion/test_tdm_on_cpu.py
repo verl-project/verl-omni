@@ -61,6 +61,7 @@ class TestTDMConfig:
         assert config.student_lr == 1e-6
         assert config.fake_score_lr == 5e-6
         assert config.teacher_guidance_scale == 8.0
+        assert config.ema_decay is None
 
     @pytest.mark.parametrize(
         "kwargs",

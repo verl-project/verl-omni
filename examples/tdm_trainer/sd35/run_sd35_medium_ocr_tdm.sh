@@ -20,16 +20,21 @@ WORKSPACE=${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}
 ocr_train_path=${TDM_TRAIN_PATH:-$WORKSPACE/data/ocr/sd3/train.parquet}
 ocr_test_path=${TDM_TEST_PATH:-$WORKSPACE/data/ocr/sd3/test.parquet}
 model_name=${MODEL_PATH:-stabilityai/stable-diffusion-3.5-medium}
-NUM_GPUS=${NUM_GPUS:-3}
+NUM_GPUS=${NUM_GPUS:-1}
 IMAGE_RESOLUTION=${IMAGE_RESOLUTION:-512}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-5}
+PPO_MINI_BATCH_SIZE=4
+if (( PPO_MINI_BATCH_SIZE % NUM_GPUS != 0 )); then
+    echo "NUM_GPUS ($NUM_GPUS) must divide ppo_mini_batch_size ($PPO_MINI_BATCH_SIZE)." >&2
+    exit 1
+fi
 ATTN_BACKEND=native
 custom_chat_template='{% for message in messages %}{% if message['\''role'\''] == '\''user'\'' %}{{ message['\''content'\''] }}{% endif %}{% endfor %}'
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.train_files=$ocr_train_path \
     data.val_files=$ocr_test_path \
-    data.train_batch_size=4 \
+    data.train_batch_size=$PPO_MINI_BATCH_SIZE \
     data.val_max_samples=8 \
     data.max_prompt_length=512 \
     data.truncation=error \
@@ -52,7 +57,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
-    actor_rollout_ref.actor.ppo_mini_batch_size=4 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
@@ -63,6 +68,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     tdm.student_lr=1e-6 \
     tdm.fake_score_lr=5e-6 \
     tdm.teacher_guidance_scale=8.0 \
+    tdm.ema_decay=0.999 \
     actor_rollout_ref.rollout.name=vllm_omni \
     actor_rollout_ref.rollout.n=1 \
     actor_rollout_ref.rollout.seed=42 \

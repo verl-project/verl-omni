@@ -19,21 +19,25 @@ update is owned by the model engine registered for ``model_type=tdm_model``.
 """
 
 import torch
-from verl import DataProto
+from omegaconf import open_dict
 from verl.utils import tensordict_utils as tu
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import to_diffusion_worker_tensordict
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 
 @register_diffusion_trainer("tdm")
 class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
     """TDM v1 trainer; the three-role update is delegated to the TDM engine."""
+
+    def __init__(self, config):
+        # The student optimizer and its scheduler are built from actor.optim, so
+        # seed the configured TDM student LR there before worker initialization.
+        with open_dict(config):
+            config.actor_rollout_ref.actor.optim.lr = float(config.tdm.student_lr)
+        super().__init__(config)
 
     def _compute_metrics(self, batch_meta, metrics, timing_raw, global_steps, epoch):
         """TDM is reward-free; skip the PG reward/advantage metric fields."""
@@ -46,30 +50,12 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         """TDM is reward-free; never build or call reward workers."""
         return None
 
-    def _tdm_update_actor(self, data: DataProto) -> DataProto:
-        """Send the sampled TDM batch and its update knobs to the actor workers."""
-        rollout_config = self.config.actor_rollout_ref.rollout
-        data.meta_info["multi_turn"] = rollout_config.multi_turn.enable
-        batch_td = to_diffusion_worker_tensordict(data)
-        batch_td = embeds_padding_2_no_padding(batch_td)
-        actor_cfg = self.config.actor_rollout_ref.actor
-        mini_batch_size = actor_cfg.ppo_mini_batch_size * rollout_config.n
-        tu.assign_non_tensor(
-            batch_td,
-            global_batch_size=mini_batch_size,
-            mini_batch_size=mini_batch_size,
-            epochs=actor_cfg.ppo_epochs,
-            seed=actor_cfg.data_loader_seed,
-            dataloader_kwargs={"shuffle": False},
-            height=self.config.actor_rollout_ref.model.pipeline.height,
-            width=self.config.actor_rollout_ref.model.pipeline.width,
-            vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
-        )
+    def _assign_actor_update_metadata(self, batch_td) -> None:
+        """Forward the TDM knobs that the engine reads from the training batch."""
         tdm = self.config.tdm
-        seed = int(actor_cfg.data_loader_seed) + int(getattr(self, "global_steps", 0))
+        seed = int(self.config.actor_rollout_ref.actor.data_loader_seed) + int(self.global_steps)
         for key, value in (
             ("tdm_fake_score_lr", float(tdm.fake_score_lr)),
-            ("tdm_student_lr", float(tdm.student_lr)),
             ("tdm_fake_score_betas", tuple(tdm.fake_score_betas)),
             ("tdm_max_grad_norm", float(tdm.max_grad_norm)),
             ("tdm_teacher_guidance_scale", float(tdm.teacher_guidance_scale)),
@@ -83,12 +69,6 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
             tu.assign_non_tensor_data(batch_td, "tdm_huber_c", float(tdm.huber_c))
         if tdm.ema_decay is not None:
             tu.assign_non_tensor_data(batch_td, "tdm_ema_decay", float(tdm.ema_decay))
-        actor_output = self.actor_rollout_wg.update_actor(batch_td)
-        actor_output = tu.get(actor_output, "metrics")
-        actor_output = rename_dict(actor_output, "actor/")
-        if (actor_mfu := actor_output.pop("actor/mfu", None)) is not None:
-            actor_output["perf/mfu/actor"] = actor_mfu
-        return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
     def _train_sampled_batch(self, metrics, timing_raw, batch_meta, data=None, teacher_handle=None):
         """Run one reward-free TDM update on an already sampled batch."""
@@ -99,6 +79,6 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         if "sample_level_scores" not in data.batch:
             data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
         with marked_timer("update_actor", timing_raw, color="red"):
-            actor_output = self._tdm_update_actor(data)
+            actor_output = self._update_actor(data)
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
         return batch_meta

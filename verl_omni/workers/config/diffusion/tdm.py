@@ -36,16 +36,18 @@ class DiffusionTDMConfig(BaseConfig):
     fake_score_betas: tuple[float, float] = (0.0, 0.999)
     max_grad_norm: float = 1.0
 
-    # Norm-form Pseudo-Huber constant. None means 0.00054 * sqrt(latent_dim).
+    # Norm-form Pseudo-Huber constant. None uses 0.00054 * sqrt(latent_dim) for
+    # the paper variant and 1e-3 for the demo variant.
     huber_c: Optional[float] = None
 
     # Student and fake score are conditional-only; the teacher uses CFG.
     teacher_guidance_scale: float = 8.0
 
-    # Optional student EMA decay; None disables it.
-    ema_decay: Optional[float] = 0.999
+    # Optional student EMA decay; None disables it. Requires the "ema" adapter
+    # in actor_rollout_ref.model.policy_state_adapters.
+    ema_decay: Optional[float] = None
 
-    # Score-difference multiplier before forming the Pseudo-Huber target.
+    # Multiplier on the score difference (paper) or clean-target difference (demo).
     score_weight: float = 1.0
 
     # Numerical floor for score conversion.

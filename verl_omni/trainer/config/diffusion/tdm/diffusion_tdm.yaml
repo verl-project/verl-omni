@@ -18,16 +18,18 @@ fake_score_betas: [0.0, 0.999]
 # Global gradient-norm clip.
 max_grad_norm: 1.0
 
-# Norm-form Pseudo-Huber constant. null means 0.00054 * sqrt(latent_dim).
+# Norm-form Pseudo-Huber constant. null uses 0.00054 * sqrt(latent_dim) for the
+# paper variant and 1e-3 for the demo variant.
 huber_c: null
 
 # Student and fake score are conditional-only; the teacher uses CFG.
 teacher_guidance_scale: 8.0
 
-# Optional student EMA decay; null disables it.
-ema_decay: 0.999
+# Optional student EMA decay; null disables it. Requires "ema" in
+# actor_rollout_ref.model.policy_state_adapters.
+ema_decay: null
 
-# Score-difference multiplier before forming the Pseudo-Huber target.
+# Multiplier on the score difference (paper) or clean-target difference (demo).
 score_weight: 1.0
 
 # Numerical floor for score conversion.

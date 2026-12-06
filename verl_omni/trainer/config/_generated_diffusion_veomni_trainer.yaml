@@ -713,7 +713,7 @@ tdm:
   max_grad_norm: 1.0
   huber_c: null
   teacher_guidance_scale: 8.0
-  ema_decay: 0.999
+  ema_decay: null
   score_weight: 1.0
   normalization_epsilon: 1.0e-06
 algorithm:

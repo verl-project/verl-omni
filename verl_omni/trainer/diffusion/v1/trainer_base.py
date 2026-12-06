@@ -1661,6 +1661,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return data
 
     @SkipManager.annotate(role="actor_update")
+    def _assign_actor_update_metadata(self, batch_td) -> None:
+        """Hook for algorithm-specific actor-update metadata."""
+        return
+
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout
@@ -1699,6 +1703,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             width=self.config.actor_rollout_ref.model.pipeline.width,
             vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
         )
+        self._assign_actor_update_metadata(batch_td)
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         actor_output = rename_dict(actor_output, "actor/")
