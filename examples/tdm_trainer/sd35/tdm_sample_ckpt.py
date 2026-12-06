@@ -15,9 +15,9 @@ import os
 
 import torch
 import torch.distributed.tensor  # noqa: F401  (DTensor unpickling)
-from torch.distributed.tensor import DTensor
 from diffusers import SD3Transformer2DModel, StableDiffusion3Pipeline
 from peft import LoraConfig, get_peft_model
+from torch.distributed.tensor import DTensor
 
 MODEL = os.environ.get("TDM_SAMPLE_MODEL", "/mnt/temporary/models/sd35-bf16")
 CKPT = os.environ.get(
