@@ -4,7 +4,7 @@ Last updated: 12/03/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
-**Supported: reward inference determinism** (VLM reward-model / GRM scoring), **actor-rollout generation determinism** (vLLM-Omni server + worker subprocess determinism and pre-`ray.init()` env propagation; serial `max_num_seqs=1` for diffusion), and **seeded diffusion-sampling determinism** for the V1 `sync` trainer (SD3.5-Medium LoRA fixture; boundary below). The remaining aspects are tracked as future work — see [Scope](#scope).
+**Supported: reward inference determinism** (VLM reward-model / GRM scoring), **actor-rollout generation determinism** (vLLM-Omni server + worker subprocess determinism and pre-`ray.init()` env propagation; serial `max_num_seqs=1` for diffusion), **seeded diffusion-sampling determinism** for the V1 `sync` trainer (SD3.5-Medium LoRA fixture; boundary below), and a **unified determinism configuration/seed policy**. The unified policy derives component flags and seeds but does not by itself guarantee end-to-end bitwise reproducibility. The remaining aspects are tracked as future work — see [Scope](#scope).
 
 ## Scope
 
@@ -15,10 +15,11 @@ By default, verl-omni RL training is **not bitwise reproducible**: identical con
 | GRM inference — deterministic multi-replica routing (`NaiveRouter` crc32) | ✅ Supported |
 | GRM inference — per-request sampling seed | ✅ Supported |
 | Actor-rollout generation determinism (worker subprocess + env propagation; serial `max_num_seqs=1` for diffusion) | ✅ Supported |
+| Unified determinism config and seed policy | ✅ Supported |
 | Diffusion sampling determinism — V1 `sync`, seeded SDE windows | ✅ Supported |
 | End-to-end bitwise-aligned reward curves | 🚧 Future |
 
-For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer backend), see verl's [`docs/advance/determinism.md`](https://github.com/verl-project/verl/blob/main/docs/advance/determinism.md). verl-omni will adopt those layers incrementally, and a single top-level determinism switch (covering both rollout and reward) will replace the current per-component `full_determinism` flags.
+For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer backend), see verl's [`docs/advance/determinism.md`](https://github.com/verl-project/verl/blob/main/docs/advance/determinism.md). verl-omni adopts those layers incrementally. `trainer.determinism` is the single user-facing entrypoint for the supported configuration and seed policy; per-component `full_determinism` flags remain available for component-local runs.
 
 ## When to use
 
@@ -29,6 +30,40 @@ For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer
 Leave determinism off for production training — deterministic kernels are slower, cuDNN benchmarking is disabled, and batch invariance can serialize.
 
 ## Enable
+
+### Unified policy
+
+Enable the unified policy and provide its master seed:
+
+```yaml
+trainer:
+  determinism:
+    enable: true
+    seed: 42
+```
+
+Or via Hydra overrides:
+
+```bash
+python -m verl_omni.trainer.main_diffusion_v1 \
+  trainer.determinism.enable=true \
+  trainer.determinism.seed=42 \
+  [other config overrides...]
+```
+
+The same block is available to `main_diffusion` and `main_omni`. Megatron engine configs expose the block but reject `enable=true`; use FSDP or VeOmni. Before `ray.init()`, the policy:
+
+- sets `actor_rollout_ref.rollout.full_determinism=true` and derives rollout, diffusion validation-rollout, and diffusion SDE-window seeds; Omni validation keeps its schema-compatible rollout seeding rather than adding an unsupported `val_kwargs.seed`;
+- enables `full_determinism` on configured actor/ref FSDP or VeOmni engine blocks and derives their seeds; FSDP blocks also get `batch_invariant=true`, which the upstream Omni FSDP engine consumes, while VeOmni keeps its existing backend behavior;
+- enables the legacy reward rollout and each named engine reward rollout, deriving their seeds;
+- seeds `data.seed` and `actor.data_loader_seed`, and passes seeded generators to the diffusion train/validation loaders;
+- exports `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`, `VERL_SEED=<seed>`, and the upstream `BATCH_INVARIANT_ENV` settings (`VLLM_BATCH_INVARIANT=1`, `VLLM_ALLREDUCE_USE_SYMM_MEM=0`, `VLLM_USE_AOT_COMPILE=0`, and `CUBLAS_WORKSPACE_CONFIG=:16:8`).
+
+`trainer.determinism.seed` is required when the policy is enabled and must be in `[0, 2**32)` because the downstream determinism hook also seeds NumPy. A component seed may equal the master seed or retain its documented default (`42`, or `null` for data/window/validation seeds); a different non-default value is rejected as a conflict. The unified policy takes precedence over component `full_determinism` booleans. When it is disabled, component-level settings and environment behavior are unchanged.
+
+Policy-owned values in `ray_init.runtime_env.env_vars` must match the unified policy. A conflicting value such as `VERL_FULL_DETERMINISM=0` or a different `PYTHONHASHSEED` is rejected before `ray.init()`; unrelated settings such as `OMP_NUM_THREADS` are preserved. The trainer entrypoint must also initialize Ray itself: if Ray is already initialized, enabling the policy fails before any remote work because an existing cluster cannot receive the policy runtime environment.
+
+This policy configures the supported determinism layers; it does not by itself guarantee bitwise equality across request-completion order, distributed reductions, gradient accumulation, checkpoint resume, or async scheduling. End-to-end bitwise reward curves remain future work.
 
 ### Reward inference determinism
 
@@ -74,6 +109,8 @@ Sampling params (`temperature`, `top_k`, `top_p`) remain user-configured under `
 
 | Parameter | Default | Description |
 |---|---|---|
+| `trainer.determinism.enable` | `false` | Enables the unified component flag and seed policy |
+| `trainer.determinism.seed` | `null` | Master seed; required when the unified policy is enabled |
 | `actor_rollout_ref.rollout.full_determinism` | `false` | Enables actor-rollout determinism in `vLLMOmniHttpServer` and spawned worker subprocesses |
 | `actor_rollout_ref.rollout.seed` | `42` | Base seed for actor-rollout floating-point determinism, worker RNGs, and fallback request seeding |
 | `reward_model.rollout.full_determinism` | `false` | Enables reward inference determinism (all layers below) |
@@ -88,6 +125,8 @@ Sampling params (`temperature`, `top_k`, `top_p`) remain user-configured under `
 Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=vllm_omni`). Reproducibility is enforced across the driver, server actor, and spawned worker subprocesses.
 
 ### Env export before `ray.init()`
+
+When the unified policy is enabled, `prepare_determinism` derives the component settings and exports the switch environment in the main process **before** `ray.init()`, including the job-wide `BATCH_INVARIANT_ENV` because the unified policy opts in every configured rollout, reward, and FSDP engine. This is distinct from the component-level path below.
 
 When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
 
@@ -195,8 +234,17 @@ Trainer-run trajectory latents and log-probs are not compared by a documented pr
 - **Hardware**: deterministic ops and batch invariance require specific hardware — see the [vLLM batch invariance docs](https://docs.vllm.ai/en/latest/features/batch_invariance/). On unsupported hardware, set `max_num_seqs=1`.
 - **Packed diffusion batch invariance pending**: cross-request batch invariance under request packing (`max_num_seqs > 1` or `step_execution=true`) is not yet supported in vLLM-Omni diffusion stages; set `actor_rollout_ref.rollout.max_num_seqs=1` and `actor_rollout_ref.rollout.step_execution=false` for bitwise-aligned diffusion replay.
 - **Full E2E training**: diffusion sampling is covered within the V1 `sync` boundary above; unified per-pipeline SDE window seeding and full E2E bitwise-aligned training curves remain future work.
+- **Unified policy is not a full-training guarantee**: it derives flags, seeds, and supported batch-invariant settings, but does not by itself guarantee bitwise equality for request completion order, distributed reductions, gradient accumulation, checkpoint resume, or async scheduling. The diffusion-local FSDP engine currently consumes `full_determinism` but not `batch_invariant`; wiring batch-invariant kernels there remains separate work. Megatron engines are rejected.
 
 ## Verify
+
+The unified configuration, seed conflict handling, loader generator, parameterized entrypoint ordering, and real generated-config propagation are covered on CPU:
+
+```bash
+pytest tests/utils/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
+```
+
+Component-level actor-rollout and reward checks:
 
 ```bash
 # CPU contract tests (worker subprocess hook, server/strategy defaults, V0/V1 entrypoint env export)

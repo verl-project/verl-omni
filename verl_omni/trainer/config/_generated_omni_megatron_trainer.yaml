@@ -1091,6 +1091,9 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+  determinism:
+    enable: false
+    seed: null
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null
