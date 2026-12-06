@@ -1647,6 +1647,10 @@ class CompositeFSDPEngine(BaseEngine):
     """Composite engine delegating to separate AR and DiT FSDP backends.
     Intialize two seperate engines.
     Two seperate paths for inference, since rollout phase got intermediate results as inputs.
+
+    With ``model.freeze_diffusion=true``, only the AR engine is built and
+    :meth:`next_stage` stays on the AR sub-engine (DiT rollout still lives in
+    the separate rollout worker).
     """
 
     DIT_CHECKPOINT_SUBDIR = "transformer"
@@ -1656,6 +1660,9 @@ class CompositeFSDPEngine(BaseEngine):
         """Build an HF config pointing at the diffusion pipeline text-encoder subfolder."""
         subfolder = getattr(diffusion_model_config, "text_encoder_subfolder", None) or self.AR_CHECKPOINT_SUBDIR
         text_encoder_path = os.path.join(diffusion_model_config.local_path, subfolder)
+        ar_target_modules = getattr(diffusion_model_config.ar, "target_modules", None)
+        if ar_target_modules is None:
+            ar_target_modules = getattr(diffusion_model_config, "target_modules", None)
         return HFModelConfig(
             path=text_encoder_path,
             trust_remote_code=diffusion_model_config.trust_remote_code,
@@ -1663,7 +1670,7 @@ class CompositeFSDPEngine(BaseEngine):
             enable_gradient_checkpointing=diffusion_model_config.enable_gradient_checkpointing,
             lora_rank=diffusion_model_config.lora_rank,
             lora_alpha=diffusion_model_config.lora_alpha,
-            target_modules=diffusion_model_config.target_modules,
+            target_modules=ar_target_modules,
             target_parameters=diffusion_model_config.target_parameters,
             exclude_modules=diffusion_model_config.exclude_modules,
             lora_adapter_path=getattr(diffusion_model_config, "lora_adapter_path", None),
@@ -1696,6 +1703,7 @@ class CompositeFSDPEngine(BaseEngine):
         self.checkpoint_config = checkpoint_config
         self.rank = torch.distributed.get_rank()
         self.mode = None
+        self.freeze_diffusion = bool(getattr(model_config, "freeze_diffusion", False))
 
         # seperate engines, composite modules
         ar_model_config = self.build_ar_hf_model_config(model_config)
@@ -1708,13 +1716,16 @@ class CompositeFSDPEngine(BaseEngine):
             checkpoint_config=checkpoint_config,
             diffusion_model_config=model_config,
         )
-        model_config.model_type = "diffusion_model"
-        self.dit_engine = PPODiffusersFSDPEngine(
-            model_config=model_config,
-            engine_config=engine_config,
-            optimizer_config=optimizer_config,
-            checkpoint_config=checkpoint_config,
-        )
+        if self.freeze_diffusion:
+            self.dit_engine = None
+        else:
+            model_config.model_type = "diffusion_model"
+            self.dit_engine = PPODiffusersFSDPEngine(
+                model_config=model_config,
+                engine_config=engine_config,
+                optimizer_config=optimizer_config,
+                checkpoint_config=checkpoint_config,
+            )
 
         # default: first stage
         self.ar_stage = True
@@ -1726,13 +1737,16 @@ class CompositeFSDPEngine(BaseEngine):
 
     def initialize(self) -> None:
         self.ar_engine.initialize()
-        self.dit_engine.initialize()
-        # Rollout sync and disable_adapter assume matched PEFT on both sides.
-        self._assert_matched_peft_contract()
+        if self.dit_engine is not None:
+            self.dit_engine.initialize()
+            # Rollout sync and disable_adapter assume matched PEFT on both sides.
+            self._assert_matched_peft_contract()
 
     @staticmethod
     def _unwrap_peft_model(engine) -> Any | None:
         """Return the PEFT-wrapped module for ``engine``, or ``None`` if full-weight."""
+        if engine is None:
+            return None
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
         if peft_model is None or not hasattr(peft_model, "peft_config"):
@@ -1741,6 +1755,8 @@ class CompositeFSDPEngine(BaseEngine):
 
     def _assert_matched_peft_contract(self) -> None:
         """Reject DiT/AR PEFT mismatches (both full weights or both LoRA only)."""
+        if self.dit_engine is None:
+            return
         dit_peft = self._unwrap_peft_model(self.dit_engine)
         ar_peft = self._unwrap_peft_model(self.ar_engine)
         if (dit_peft is None) == (ar_peft is None):
@@ -1753,8 +1769,21 @@ class CompositeFSDPEngine(BaseEngine):
             "Mismatched PEFT breaks rollout weight sync and disable_adapter."
         )
 
-    def next_stage(self) -> None:
-        """Switch stage and engine"""
+    def next_stage(self, data: TensorDict | None = None) -> None:
+        """Switch stage and engine.
+
+        Default is to toggle. Pass ``toggle_on=False`` on ``data`` to keep the
+        current engine (e.g. AR old_log_prob when DiT old_log_prob is skipped).
+        """
+        if data is not None and not tu.get_non_tensor_data(data, "toggle_on", default=True):
+            return
+        # When ``freeze_diffusion``, train AR only.
+        # Stage stays on AR after every infer/train call.
+        if self.freeze_diffusion:
+            self.ar_stage = True
+            self.current_engine = self.ar_engine
+            return
+
         self.ar_stage = not self.ar_stage
         if self.ar_stage:
             self.current_engine = self.ar_engine
@@ -1795,14 +1824,14 @@ class CompositeFSDPEngine(BaseEngine):
         # A bare train_batch (no surrounding train mode) still switches immediately.
         outputs = super().train_batch(data, loss_function)
         if self._mode_depth == 0:
-            self.next_stage()
+            self.next_stage(data)
         else:
             self._stage_switch_pending = True
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:
         outputs = super().infer_batch(data, loss_function)
-        self.next_stage()
+        self.next_stage(data)
         return outputs
 
     def get_data_parallel_rank(self):
@@ -1819,7 +1848,8 @@ class CompositeFSDPEngine(BaseEngine):
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         self.ar_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
-        self.dit_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
+        if self.dit_engine is not None:
+            self.dit_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     def save_checkpoint(
         self,
@@ -1829,14 +1859,15 @@ class CompositeFSDPEngine(BaseEngine):
         max_ckpt_to_keep: Optional[int] = None,
         **kwargs,
     ) -> None:
-        dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
-        self.dit_engine.save_checkpoint(
-            local_path=dit_path,
-            hdfs_path=hdfs_path,
-            global_step=global_step,
-            max_ckpt_to_keep=max_ckpt_to_keep,
-            **kwargs,
-        )
+        if self.dit_engine is not None:
+            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+            self.dit_engine.save_checkpoint(
+                local_path=dit_path,
+                hdfs_path=hdfs_path,
+                global_step=global_step,
+                max_ckpt_to_keep=max_ckpt_to_keep,
+                **kwargs,
+            )
         ar_path = os.path.join(local_path, self.AR_CHECKPOINT_SUBDIR)
         self.ar_engine.save_checkpoint(
             local_path=ar_path,
@@ -1852,13 +1883,14 @@ class CompositeFSDPEngine(BaseEngine):
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
-        dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
-        self.dit_engine.load_checkpoint(
-            local_path=dit_path,
-            hdfs_path=hdfs_path,
-            del_local_after_load=del_local_after_load,
-            **kwargs,
-        )
+        if self.dit_engine is not None:
+            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+            self.dit_engine.load_checkpoint(
+                local_path=dit_path,
+                hdfs_path=hdfs_path,
+                del_local_after_load=del_local_after_load,
+                **kwargs,
+            )
         ar_path = os.path.join(local_path, self.AR_CHECKPOINT_SUBDIR)
         self.ar_engine.load_checkpoint(
             local_path=ar_path,
@@ -1884,7 +1916,6 @@ class CompositeFSDPEngine(BaseEngine):
             default_config = {  # shared basic configs
                 "r": model_config.lora_rank,
                 "lora_alpha": model_config.lora_alpha,
-                # "target_modules": model_config.target_modules,
                 "target_parameters": model_config.target_parameters,
                 "exclude_modules": model_config.exclude_modules,
                 "bias": "none",
@@ -1918,6 +1949,15 @@ class CompositeFSDPEngine(BaseEngine):
     def get_lora_peft_config(self, adapter_name: str = "default") -> dict[str, Any] | None:
         """PEFT metadata for colocated diffusion rollout LoRA apply."""
         self._assert_matched_peft_contract()
+        # currently only support lora.merge=True
+        merge_lora = resolve_lora_config(self.model_config).merge
+        if self.dit_engine is None:
+            ar_peft_model = self._unwrap_peft_model(self.ar_engine)
+            if ar_peft_model is None or merge_lora:
+                return None
+            ar_peft_config = ar_peft_model.peft_config.get(adapter_name, None)
+            return self._merge_composite_peft_configs(None, ar_peft_config, self.model_config)
+
         dit_peft_model = self._unwrap_peft_model(self.dit_engine)
         # no lora peft config (contract: AR is also full-weight)
         if dit_peft_model is None:
@@ -1927,8 +1967,6 @@ class CompositeFSDPEngine(BaseEngine):
         ar_peft_model = self._unwrap_peft_model(self.ar_engine)
         ar_peft_config = ar_peft_model.peft_config.get(adapter_name, None)
 
-        # currently only support lora.merge=True
-        merge_lora = resolve_lora_config(self.model_config).merge
         peft_config = None
         if not merge_lora:
             peft_config = self._merge_composite_peft_configs(dit_peft_config, ar_peft_config, self.model_config)
@@ -1938,12 +1976,17 @@ class CompositeFSDPEngine(BaseEngine):
         self, layered_summon=False, base_sync_done=False, adapter_name: str | None = None, **kwargs
     ):
         self._assert_matched_peft_contract()
-        dit_params, dit_peft = self.dit_engine.get_per_tensor_param(
-            layered_summon=layered_summon,
-            base_sync_done=base_sync_done,
-            adapter_name=adapter_name,
-            **kwargs,
-        )
+
+        if self.dit_engine is None:
+            dit_params = None
+            dit_peft = None
+        else:
+            dit_params, dit_peft = self.dit_engine.get_per_tensor_param(
+                layered_summon=layered_summon,
+                base_sync_done=base_sync_done,
+                adapter_name=adapter_name,
+                **kwargs,
+            )
         ar_params, ar_peft = self.ar_engine.get_per_tensor_param(
             layered_summon=layered_summon,
             base_sync_done=base_sync_done,
@@ -1953,6 +1996,10 @@ class CompositeFSDPEngine(BaseEngine):
         # currently only support lora.merge=True
         merge_lora = resolve_lora_config(self.model_config).merge
 
+        def ar_only() -> Iterator[tuple[str, torch.Tensor]]:
+            for name, tensor in ar_params:
+                yield f"text_encoder.{name}", tensor
+
         def merged() -> Iterator[tuple[str, torch.Tensor]]:
             yield from dit_params
             for name, tensor in ar_params:
@@ -1961,31 +2008,39 @@ class CompositeFSDPEngine(BaseEngine):
         merged_peft_config = (
             None if merge_lora else self._merge_composite_peft_configs(dit_peft, ar_peft, self.model_config)
         )
-        return merged(), merged_peft_config
+        return merged() if dit_params is not None else ar_only(), merged_peft_config
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Merge DiT + AR local shards for ``omni_delta_sharded`` (full-weight only).
 
         DiT already yields ``transformer.*`` names; AR names from verl's FSDP engine
         are unprefixed and get the same ``text_encoder.`` prefix as
-        :meth:`get_per_tensor_param`.
+        :meth:`get_per_tensor_param`. When ``freeze_diffusion`` is set only AR
+        shards are exported (rollout DiT keeps its base weights).
         """
         self._assert_matched_peft_contract()
-        if self._unwrap_peft_model(self.dit_engine) is not None:
+        if self._unwrap_peft_model(self.ar_engine) is not None:
             raise NotImplementedError(
                 "omni_delta_sharded shard export supports full-weight training only; LoRA runs "
                 "keep the adapter (merge=false) or merged full-weight (merge=true) sync paths."
             )
 
-        dit_gen, _ = self.dit_engine.get_per_tensor_param_shard(**kwargs)
+        if self.dit_engine is not None:
+            dit_gen, _ = self.dit_engine.get_per_tensor_param_shard(**kwargs)
+        else:
+            dit_gen = None
         ar_gen, _ = self.ar_engine.get_per_tensor_param_shard(**kwargs)
+
+        def ar_only():
+            for name, local, spec in ar_gen:
+                yield f"text_encoder.{name}", local, spec
 
         def merged():
             yield from dit_gen
             for name, local, spec in ar_gen:
                 yield f"text_encoder.{name}", local, spec
 
-        return merged(), None
+        return merged() if dit_gen is not None else ar_only(), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """Identity HF delta entry for both DiT and AR composite weights."""
@@ -2014,10 +2069,13 @@ class CompositeFSDPEngine(BaseEngine):
         self._assert_matched_peft_contract()
         # Full-weight composite: verl's AR ``disable_adapter`` and DiT PEFT helpers
         # both assume a PEFT module; no-op when neither side injected LoRA.
-        if self._unwrap_peft_model(self.dit_engine) is None:
+        if self._unwrap_peft_model(self.ar_engine) is None:
             return nullcontext()
 
         ar_ctx = self.ar_engine.disable_adapter()
+        # freeze_diffusion: no DiT engine — AR PEFT only.
+        if self.dit_engine is None:
+            return ar_ctx
         dit_ctx = self.dit_engine.disable_adapter()
 
         class _CombinedAdapterCtx:
