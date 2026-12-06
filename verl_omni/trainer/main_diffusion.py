@@ -39,7 +39,7 @@ from verl_omni.utils.config import (
     resolve_lora_config,
     validate_config,
 )
-from verl_omni.utils.determinism import prepare_determinism
+from verl_omni.utils.determinism import enforce_determinism_runtime_env, prepare_determinism
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -168,6 +168,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        enforce_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))

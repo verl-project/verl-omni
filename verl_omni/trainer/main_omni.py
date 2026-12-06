@@ -50,7 +50,7 @@ from verl_omni.utils.config import (
 from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
-from verl_omni.utils.determinism import prepare_determinism
+from verl_omni.utils.determinism import enforce_determinism_runtime_env, prepare_determinism
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -316,6 +316,7 @@ def launch_ray_task_runner(
 
         platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
         runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
+        enforce_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))

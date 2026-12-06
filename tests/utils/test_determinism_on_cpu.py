@@ -13,14 +13,21 @@
 # limitations under the License.
 
 import os
+import random
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import Dataset
+from torchdata.stateful_dataloader import StatefulDataLoader
 from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
-from verl_omni.utils.determinism import determinism_generator, prepare_determinism
+from verl_omni.utils.determinism import (
+    determinism_generator,
+    enforce_determinism_runtime_env,
+    prepare_determinism,
+)
 
 
 def _config(*, enable=True, seed=42, rollout_seed=42, data_seed=None):
@@ -230,16 +237,63 @@ def test_determinism_generator_replays_the_same_random_stream():
     assert torch.equal(torch.rand(8, generator=first), torch.rand(8, generator=second))
 
 
-def test_determinism_generator_replays_dataloader_order():
+class _RNGDataset(Dataset):
+    def __len__(self):
+        return 32
+
+    def __getitem__(self, index):
+        return [index, random.random(), float(np.random.rand()), float(torch.rand(1))]
+
+
+@pytest.mark.filterwarnings("ignore:'set_vital' is deprecated:UserWarning")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded.*:DeprecationWarning")
+def test_determinism_generator_replays_stateful_dataloader_save_restore():
     config = _config(seed=7)
     prepare_determinism(config)
 
     def make_loader():
-        return DataLoader(
-            dataset=list(range(16)),
+        return StatefulDataLoader(
+            dataset=_RNGDataset(),
             batch_size=4,
             shuffle=True,
+            num_workers=2,
             generator=determinism_generator(config),
         )
 
-    assert [batch.tolist() for batch in make_loader()] == [batch.tolist() for batch in make_loader()]
+    loader = make_loader()
+    iterator = iter(loader)
+    next(iterator)
+    state = loader.state_dict()
+    expected = next(iterator)
+
+    restored = make_loader()
+    restored.load_state_dict(state)
+    actual = next(iter(restored))
+
+    assert all(
+        torch.equal(actual_item, expected_item) for actual_item, expected_item in zip(actual, expected, strict=True)
+    )
+
+
+def test_runtime_env_rejects_policy_key_override():
+    config = _config(seed=314)
+    runtime_env = OmegaConf.create(
+        {"env_vars": {"VERL_FULL_DETERMINISM": "0", "PYTHONHASHSEED": "42", "OMP_NUM_THREADS": "2"}}
+    )
+
+    with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM"):
+        enforce_determinism_runtime_env(config, runtime_env)
+
+
+def test_runtime_env_enforces_policy_values_and_preserves_user_keys():
+    config = _config(seed=314)
+    runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+
+    enforce_determinism_runtime_env(config, runtime_env)
+
+    assert runtime_env.env_vars["OMP_NUM_THREADS"] == "2"
+    assert runtime_env.env_vars["VERL_FULL_DETERMINISM"] == "1"
+    assert runtime_env.env_vars["PYTHONHASHSEED"] == "314"
+    assert runtime_env.env_vars["VERL_SEED"] == "314"
+    assert runtime_env.env_vars["VLLM_BATCH_INVARIANT"] == "1"
+    assert runtime_env.env_vars["CUBLASLT_WORKSPACE_SIZE"] == BATCH_INVARIANT_ENV["CUBLASLT_WORKSPACE_SIZE"]
