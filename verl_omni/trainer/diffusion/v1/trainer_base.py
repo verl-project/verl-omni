@@ -86,10 +86,10 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
     _resolve_rollout_media_field,
-    _to_diffusion_worker_tensordict,
     _validate_generation_outputs,
     compute_advantage,
     dump_generations,
+    to_diffusion_worker_tensordict,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (
     apply_bypass_mode_to_diffusion_batch,
@@ -823,7 +823,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @SkipManager.annotate(role="ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
         """Reference transformer output and shared flow tensors for DPO."""
-        batch_td = _to_diffusion_worker_tensordict(data)
+        batch_td = to_diffusion_worker_tensordict(data)
         batch_td = embeds_padding_2_no_padding(batch_td)
         metadata = {
             "compute_loss": False,
@@ -1588,7 +1588,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @SkipManager.annotate(role="old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
-        batch_td = _to_diffusion_worker_tensordict(data)
+        batch_td = to_diffusion_worker_tensordict(data)
         batch_td = embeds_padding_2_no_padding(batch_td)
         tu.assign_non_tensor(
             batch_td,
@@ -1617,7 +1617,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @SkipManager.annotate(role="ref_log_prob")
     def _compute_ref_log_prob(self, data: DataProto) -> DataProto:
         """Compute reference log-probs over diffusion latents."""
-        batch_td = _to_diffusion_worker_tensordict(data)
+        batch_td = to_diffusion_worker_tensordict(data)
         batch_td = embeds_padding_2_no_padding(batch_td)
         metadata = {
             "compute_loss": False,
@@ -1665,7 +1665,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout
         data.meta_info["multi_turn"] = rollout_config.multi_turn.enable
-        batch_td = _to_diffusion_worker_tensordict(data)
+        batch_td = to_diffusion_worker_tensordict(data)
         batch_td = embeds_padding_2_no_padding(batch_td)
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         paired = bool(self.config.algorithm.get("paired_preference", False)) and getattr(

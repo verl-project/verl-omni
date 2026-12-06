@@ -13,6 +13,7 @@
 # learning rates the paper objective diverges, while the official demo target
 # (unscaled clean target, elementwise Huber, student-teacher gap normalizer) is
 # stable. The config default stays "paper".
+set -euo pipefail
 set -x
 
 WORKSPACE=${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}

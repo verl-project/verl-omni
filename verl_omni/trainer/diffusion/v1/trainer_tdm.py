@@ -25,7 +25,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import to_diffusion_worker_tensordict
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -50,7 +50,7 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         """Send the sampled TDM batch and its update knobs to the actor workers."""
         rollout_config = self.config.actor_rollout_ref.rollout
         data.meta_info["multi_turn"] = rollout_config.multi_turn.enable
-        batch_td = _to_diffusion_worker_tensordict(data)
+        batch_td = to_diffusion_worker_tensordict(data)
         batch_td = embeds_padding_2_no_padding(batch_td)
         actor_cfg = self.config.actor_rollout_ref.actor
         mini_batch_size = actor_cfg.ppo_mini_batch_size * rollout_config.n

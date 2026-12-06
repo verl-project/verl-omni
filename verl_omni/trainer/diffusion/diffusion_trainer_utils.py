@@ -27,7 +27,7 @@ MEDIA_ARTIFACT_METADATA_FIELDS = frozenset(
 )
 
 
-def _to_diffusion_worker_tensordict(batch: DataProto):
+def to_diffusion_worker_tensordict(batch: DataProto):
     """Project a driver batch for actor/ref workers without copying tensor storage.
 
     Named media artifacts and their per-sample declarations are reward/dump-only
@@ -92,13 +92,12 @@ def skip_old_log_prob(config) -> bool:
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
 
 
-def validate_distillation_config(config) -> None:
-    """Cross-check the distillation switch against the losses that consume teacher outputs."""
-    actor = config.actor_rollout_ref.actor
-    trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
-    loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
-    # TDM is a teacher-driven distillation algorithm, not a policy-gradient loss, so it
-    # activates the teacher runtime without setting actor.use_distill_loss.
+def _validate_tdm_route(trainer_type: str, loss_mode: str) -> None:
+    """Validate the TDM trainer/loss pairing.
+
+    TDM is a teacher-driven distillation algorithm, not a policy-gradient loss, so it
+    activates the teacher runtime without setting ``actor.use_distill_loss``.
+    """
     is_tdm = trainer_type == "distillation"
     if is_tdm and loss_mode != "tdm":
         raise ValueError(
@@ -110,8 +109,16 @@ def validate_distillation_config(config) -> None:
             "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm requires algorithm.trainer_type=distillation "
             "(with algorithm.distillation_method=tdm)."
         )
-    tdm_active = is_tdm and loss_mode == "tdm"
-    if tdm_active:
+
+
+def validate_distillation_config(config) -> None:
+    """Cross-check the distillation switch against the losses that consume teacher outputs."""
+    actor = config.actor_rollout_ref.actor
+    trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
+    loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
+    is_tdm = trainer_type == "distillation"
+    _validate_tdm_route(trainer_type, loss_mode)
+    if is_tdm:
         # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
         # so it needs no separate teacher runtime or distillation.teacher_models entry.
         return
