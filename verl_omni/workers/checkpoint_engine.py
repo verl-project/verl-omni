@@ -11,9 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import logging
+from typing import Any
+
 import ray
 from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
 from verl.utils.ray_utils import auto_await
+
+logger = logging.getLogger(__name__)
 
 # verl's CheckpointEngineWorker gates the "delta_sharded" backend to sglang
 # rollouts (its own consumer rides the sglang custom weight loader / the vLLM
@@ -76,10 +82,47 @@ def _flatten_flush_stream(flushes):
 
 
 class OmniCheckpointEngineManager(CheckpointEngineManager):
-    """``CheckpointEngineManager`` subclass that forwards the actor's LoRA
-    ``peft_config`` to standalone rollout replicas for separate-async NCCL
-    weight sync.
-    """
+    """Coordinate rollout pausing and LoRA metadata for weight sync."""
+
+    def __init__(self, *args: Any, pause_mode: str = "abort", **kwargs: Any) -> None:
+        if pause_mode not in ("abort", "keep"):
+            raise ValueError(f"pause_mode must be 'abort' or 'keep', got {pause_mode!r}")
+        self._pause_mode = pause_mode
+        super().__init__(*args, **kwargs)
+
+    @auto_await
+    async def abort_replicas(self, reject_request: bool = False) -> None:
+        """Preserve in-flight requests in keep mode unless new requests must be rejected."""
+        if getattr(self, "_pause_mode", "abort") == "keep" and not reject_request:
+            replicas = tuple(self.replicas)
+            if not replicas:
+                return
+
+            pause_tasks = [asyncio.create_task(replica.pause_generation(mode="keep")) for replica in replicas]
+            try:
+                pause_results = await asyncio.gather(*pause_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in pause_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pause_tasks, return_exceptions=True)
+                await self._resume_after_failed_keep_pause(replicas)
+                raise
+
+            pause_errors = [result for result in pause_results if isinstance(result, BaseException)]
+            if pause_errors:
+                await self._resume_after_failed_keep_pause(replicas)
+                raise pause_errors[0]
+        else:
+            await super().abort_replicas(reject_request=reject_request)
+
+    async def _resume_after_failed_keep_pause(self, replicas: tuple[Any, ...]) -> None:
+        resume_results = await asyncio.gather(
+            *(replica.resume_generation() for replica in replicas), return_exceptions=True
+        )
+        for idx, result in enumerate(resume_results):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to resume replica %d after keep-pause failure: %r", idx, result)
 
     @auto_await
     async def update_weights(self, global_steps: int = None):
