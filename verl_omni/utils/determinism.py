@@ -126,6 +126,17 @@ def _validation_seed_path(config: Any) -> tuple[str, ...] | None:
     return ("actor_rollout_ref", "rollout", "val_kwargs", "seed")
 
 
+def _environ_values(seed: int) -> dict[str, str]:
+    from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
+
+    return {
+        **BATCH_INVARIANT_ENV,
+        "VERL_FULL_DETERMINISM": "1",
+        "PYTHONHASHSEED": str(seed),
+        "VERL_SEED": str(seed),
+    }
+
+
 def prepare_determinism(config: Any) -> bool:
     """Apply the configured determinism policy and export worker switches."""
     seed = _policy_seed(config)
@@ -166,13 +177,33 @@ def prepare_determinism(config: Any) -> bool:
     _write(config, ("actor_rollout_ref", "actor", "data_loader_seed"), seed)
     _write(config, ("data", "seed"), seed)
 
-    from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
-
-    os.environ.update(BATCH_INVARIANT_ENV)
-    os.environ["VERL_FULL_DETERMINISM"] = "1"
-    os.environ["PYTHONHASHSEED"] = str(seed)
-    os.environ["VERL_SEED"] = str(seed)
+    os.environ.update(_environ_values(seed))
     return True
+
+
+def enforce_determinism_runtime_env(config: Any, runtime_env: Any) -> None:
+    """Reject conflicting policy-owned Ray env vars and enforce the expected values."""
+    seed = _policy_seed(config)
+    if seed is None:
+        return
+    expected = _environ_values(seed)
+    current = runtime_env.get("env_vars", {}) or {}
+    for key, value in expected.items():
+        if key in current and str(current[key]) != value:
+            raise ValueError(
+                f"ray_init.runtime_env.env_vars.{key}={current[key]!r} conflicts with "
+                f"trainer.determinism.enable=true (expected {value!r}). Remove the override."
+            )
+    if OmegaConf.is_config(runtime_env):
+        with open_dict(runtime_env):
+            env_vars = runtime_env.get("env_vars")
+            if env_vars is None:
+                runtime_env["env_vars"] = {}
+                env_vars = runtime_env["env_vars"]
+            with open_dict(env_vars):
+                env_vars.update(expected)
+        return
+    runtime_env.setdefault("env_vars", {}).update(expected)
 
 
 def determinism_generator(config: Any):
