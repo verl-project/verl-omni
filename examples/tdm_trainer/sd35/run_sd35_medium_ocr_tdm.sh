@@ -84,6 +84,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.save_freq=-1 \
     trainer.val_before_train=False \
     trainer.test_freq=-1 \
+    trainer.total_epochs=10000 \
     trainer.total_training_steps=$TOTAL_TRAINING_STEPS \
     trainer.use_v1=true \
     trainer.v1.trainer_mode=sync \
