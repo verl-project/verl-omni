@@ -50,7 +50,11 @@ from verl_omni.utils.config import (
 from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
-from verl_omni.utils.determinism import enforce_determinism_runtime_env, prepare_determinism
+from verl_omni.utils.determinism import (
+    enforce_determinism_runtime_env,
+    prepare_determinism,
+    require_fresh_ray_for_determinism,
+)
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -297,6 +301,7 @@ def launch_ray_task_runner(
     enable_transfer_queue_env: bool = False,
 ) -> None:
     """Initialize Ray (if needed) and run ``task_runner_class.run(config)`` remotely."""
+    require_fresh_ray_for_determinism(config)
     maybe_set_determinism_env(config)
 
     # Mirror verl's main_ppo: export before ray.init() so get_ppo_ray_runtime_env()
