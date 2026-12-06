@@ -17,7 +17,7 @@ import json
 import shutil
 from pathlib import Path
 
-from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers import FlowMatchEulerDiscreteScheduler, QwenImage21Transformer2DModel
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
@@ -26,12 +26,13 @@ from verl_omni.pipelines.qwen_image_diffusion_nft.diffusers_training_adapter imp
 from .common import align_prompt_tags, condition_target_latents, image_shapes, joint_image_mask
 
 
+class _QwenImage21TransformerWithFP32Frequencies(QwenImage21Transformer2DModel):
+    _keep_in_fp32_modules = ["freqs"]
+
+
 @DiffusionModelBase.register("QwenImage21Pipeline", algorithm="diffusion_nft")
 class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
     """Use NFT forward noising and predict the target suffix in the Qwen-Image 2.1 layout."""
-
-    # The timestep embedding uses these precomputed FP32 frequencies before the BF16 projections.
-    preserve_buffer_names = ("time_text_embed.time_proj.freqs",)
 
     @classmethod
     def prepare_processor_files(cls, model_path: str) -> str:
@@ -57,9 +58,9 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
         return scheduler
 
     @classmethod
-    def preserve_fp32_modules(cls) -> bool:
-        """Let FSDP manage mixed precision so each wrap unit has a single parameter dtype."""
-        return False
+    def diffusers_model_class(cls, model_config):
+        """Select the transformer that declares the FP32 timestep frequencies."""
+        return _QwenImage21TransformerWithFP32Frequencies
 
     @classmethod
     def validate_engine_config(cls, engine_config) -> None:

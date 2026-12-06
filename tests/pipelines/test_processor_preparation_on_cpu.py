@@ -24,9 +24,11 @@ from omegaconf import OmegaConf
 from PIL import Image
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import QwenImage21DiffusionSingleTurnAgentLoop
+from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import (
+    QwenImage21DiffusionSingleTurnAgentLoop,
+    _prepare_reference_media,
+)
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.prompt import prepare_reference_media
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
@@ -235,7 +237,7 @@ def test_model_config_processor_reaches_agent_tokenization(processor_checkpoint,
             data_config=SimpleNamespace(config={}),
         )
         images = [Image.new("RGB", (64, 64), (40 * index, 80, 120)) for index in range(nrefs)]
-        media = prepare_reference_media({"images": images})
+        media = _prepare_reference_media({"images": images})
         ids = await agent.ct_build_initial_tokens([{"role": "user", "content": "draw a sign"}], images=media["images"])
         return ids, media
 

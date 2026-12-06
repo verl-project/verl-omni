@@ -22,11 +22,11 @@ from tensordict import TensorDict
 
 from verl_omni.pipelines import QwenImage21DiffusionNFT, QwenImage21DiffusionNFTPipeline
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
+from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import _prepare_reference_media, _tokenize_prompt
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.common import align_prompt_tags, image_shapes, joint_image_mask
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import (
     QwenImage21DiffusionNFT as Adapter,
 )
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.prompt import prepare_reference_media, tokenize_prompt
 
 
 def batch(nrefs, condition_shape=(2, 2), target_shape=(2, 2)):
@@ -148,7 +148,7 @@ def test_unsupported_engine_or_sequence_parallel_fails_early(strategy, sp):
 def test_prompt_rejects_more_than_four_images_before_processing():
     processor = Mock()
     with pytest.raises(ValueError, match="at most four"):
-        tokenize_prompt([{"role": "user", "content": "edit"}], {"images": [object()] * 5}, processor)
+        _tokenize_prompt([{"role": "user", "content": "edit"}], {"images": [object()] * 5}, processor)
     processor.assert_not_called()
 
 
@@ -203,8 +203,8 @@ def test_agent_formats_upstream_prompt_and_tokenizes_once(nrefs):
             input_ids=torch.tensor([[1, 2, 3]]), attention_mask=torch.ones(1, 3, dtype=torch.long)
         )
     )
-    media = prepare_reference_media({"images": images})
-    ids = tokenize_prompt([{"role": "user", "content": "draw a cat"}], media, processor)
+    media = _prepare_reference_media({"images": images})
+    ids = _tokenize_prompt([{"role": "user", "content": "draw a cat"}], media, processor)
     assert ids == [1, 2, 3] and processor.call_count == 1
     text = processor.call_args.kwargs["text"][0]
     assert text.startswith("<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n")

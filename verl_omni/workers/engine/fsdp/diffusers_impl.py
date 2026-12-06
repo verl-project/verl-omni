@@ -86,7 +86,6 @@ def _cast_loaded_diffusers_module(
     torch_dtype: torch.dtype,
     *,
     preserve_fp32_modules: bool = True,
-    preserve_buffer_names: tuple[str, ...] = (),
 ) -> None:
     """Cast to ``torch_dtype`` while preserving diffusers-declared fp32 islands.
 
@@ -106,20 +105,10 @@ def _cast_loaded_diffusers_module(
             keep_in_fp32,
         )
         for name, tensor in itertools.chain(module.named_parameters(), module.named_buffers()):
-            if (
-                name not in preserve_buffer_names
-                and tensor.is_floating_point()
-                and not any(part in name.split(".") for part in keep_in_fp32)
-            ):
+            if tensor.is_floating_point() and not any(part in name.split(".") for part in keep_in_fp32):
                 tensor.data = tensor.data.to(torch_dtype)
         return
-    # Module.to replaces registered buffers. Keep the original tensors for
-    # adapter-declared buffers whose values cannot be recovered after rounding.
-    preserved = {name: module.get_buffer(name) for name in preserve_buffer_names}
     module.to(torch_dtype)
-    for name, buffer in preserved.items():
-        parent, _, attr = name.rpartition(".")
-        setattr(module.get_submodule(parent), attr, buffer)
 
 
 def _fsdp_param_dtype(
@@ -353,7 +342,6 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 module,
                 torch_dtype,
                 preserve_fp32_modules=model_cls.preserve_fp32_modules(),
-                preserve_buffer_names=model_cls.preserve_buffer_names,
             )
 
             if self.model_config.enable_gradient_checkpointing:

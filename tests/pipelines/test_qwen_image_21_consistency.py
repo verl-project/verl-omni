@@ -33,8 +33,8 @@ from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 
+from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import _prepare_reference_media, _tokenize_prompt
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.prompt import prepare_reference_media, tokenize_prompt
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import QwenImage21DiffusionNFTPipeline
 
 
@@ -104,8 +104,8 @@ def test_token_id_encoder_matches_upstream_text(encoder_pipeline, reference_imag
     requests, conditioned = [], []
     agent_processor = Mock(wraps=processor)
     for text in texts:
-        media = prepare_reference_media({"images": [reference_images[i] for i in order]})
-        ids = tokenize_prompt([{"role": "user", "content": text}], media, agent_processor)
+        media = _prepare_reference_media({"images": [reference_images[i] for i in order]})
+        ids = _tokenize_prompt([{"role": "user", "content": text}], media, agent_processor)
         requests.append({"ids": ids})
         conditioned.append(media.get("images", []))
     assert agent_processor.call_count == len(texts)
@@ -191,7 +191,6 @@ def _prediction_errors(expected, actual):
 @torch.no_grad()
 def test_dit_lora_first_load_replacement_and_unload(record_property):
     """Compare initial load, same-ID replacement, and unload against a fixed base model."""
-    from diffusers import QwenImage21Transformer2DModel
     from peft import LoraConfig
     from torch.nn.attention import SDPBackend, sdpa_kernel
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -228,14 +227,14 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
         lora={},
         fsdp_layer_prefixes=["transformer_blocks."],
     )
-    actor = QwenImage21Transformer2DModel.from_pretrained(
+    model_class = QwenImage21DiffusionNFT.diffusers_model_class(config)
+    actor = model_class.from_pretrained(
         root, subfolder="transformer", torch_dtype=torch.bfloat16, local_files_only=True
     )
     _cast_loaded_diffusers_module(
         actor,
         torch.bfloat16,
         preserve_fp32_modules=QwenImage21DiffusionNFT.preserve_fp32_modules(),
-        preserve_buffer_names=QwenImage21DiffusionNFT.preserve_buffer_names,
     )
     assert actor.time_text_embed.time_proj.freqs.dtype == torch.float32
     architecture = dict(actor.config)
@@ -257,7 +256,6 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
         actor,
         torch.bfloat16,
         preserve_fp32_modules=QwenImage21DiffusionNFT.preserve_fp32_modules(),
-        preserve_buffer_names=QwenImage21DiffusionNFT.preserve_buffer_names,
     )
     actor.eval()
     generator = torch.Generator().manual_seed(79921)
