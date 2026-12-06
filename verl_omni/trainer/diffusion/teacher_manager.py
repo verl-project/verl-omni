@@ -22,7 +22,7 @@ from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.base import WorkerGroup
 from verl.utils import tensordict_utils as tu
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import to_diffusion_worker_tensordict
 from verl_omni.workers.config.diffusion import DiffusionDistillationConfig, DiffusionDistillationTeacherModelConfig
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -71,7 +71,7 @@ class DiffusionTeacherManager:
         return routing_keys
 
     def _infer(self, batch: DataProto, teacher_key: str):
-        batch_td = _to_diffusion_worker_tensordict(batch)
+        batch_td = to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
         tu.assign_non_tensor(
             batch_td,

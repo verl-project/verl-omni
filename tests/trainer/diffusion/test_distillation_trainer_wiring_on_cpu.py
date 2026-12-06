@@ -19,6 +19,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 import verl_omni
+from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
@@ -26,6 +27,16 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), 
 ENABLE = [
     "distillation.enabled=true",
     "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
+]
+
+# TDM route: distillation trainer + TDM loss + full rollout window.
+TDM = [
+    "algorithm.trainer_type=distillation",
+    "algorithm.distillation_method=tdm",
+    "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm",
+    "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
+    "actor_rollout_ref.rollout.algo.sde_window_size=4",
+    "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
 ]
 
 
@@ -127,6 +138,145 @@ class TestValidateDistillationConfig:
                     ]
                 )
             )
+
+    def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
+        validate_distillation_config(compose_cfg(TDM))
+
+    def test_tdm_rejects_the_legacy_teacher_runtime(self):
+        with pytest.raises(ValueError, match="distillation.enabled=false"):
+            validate_distillation_config(compose_cfg(TDM + ENABLE))
+
+    def test_tdm_requires_the_full_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=[0,3]"]))
+
+    def test_tdm_requires_a_configured_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
+
+    def test_tdm_requires_a_matching_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=3"]))
+
+    def test_tdm_requires_a_configured_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
+
+    def test_tdm_loss_under_policy_gradient_raises(self):
+        with pytest.raises(ValueError, match="trainer_type=distillation"):
+            validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
+
+    def test_distillation_trainer_requires_tdm_loss(self):
+        with pytest.raises(ValueError, match="loss_mode=tdm"):
+            validate_distillation_config(
+                compose_cfg(ENABLE + ["algorithm.trainer_type=distillation", "algorithm.distillation_method=tdm"])
+            )
+
+
+class TestDiffusionAlgoConfigTrainerType:
+    def test_distillation_trainer_type_is_accepted(self):
+        config = DiffusionAlgoConfig(trainer_type="distillation", distillation_method="tdm")
+        assert config.trainer_type == "distillation"
+        assert config.distillation_method == "tdm"
+
+    def test_policy_gradient_default_is_unchanged(self):
+        config = DiffusionAlgoConfig()
+        assert config.trainer_type == "policy_gradient"
+
+    @pytest.mark.parametrize("trainer_type", ["bogus", "distill", "tdm"])
+    def test_unknown_trainer_type_is_rejected(self, trainer_type):
+        with pytest.raises(ValueError, match="trainer_type"):
+            DiffusionAlgoConfig(trainer_type=trainer_type)
+
+    @pytest.mark.parametrize("method", ["bogus", "dmd2", "opd"])
+    def test_unknown_distillation_method_is_rejected(self, method):
+        with pytest.raises(ValueError, match="distillation_method"):
+            DiffusionAlgoConfig(trainer_type="distillation", distillation_method=method)
+
+
+class TestTrainerRouting:
+    def test_tdm_config_resolves_tdm_trainer(self):
+        from verl_omni.trainer.diffusion.v1 import (
+            get_diffusion_trainer_cls,
+            resolve_diffusion_trainer_cls,
+        )
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        config = compose_cfg(TDM + ENABLE)
+        assert get_diffusion_trainer_cls("tdm") is TDMDiffusionTrainerV1Sync
+        assert resolve_diffusion_trainer_cls(config) is TDMDiffusionTrainerV1Sync
+
+    def test_policy_gradient_distill_kl_still_resolves_sync(self):
+        from verl_omni.trainer.diffusion.v1 import (
+            PolicyGradientDiffusionTrainerV1Sync,
+            resolve_diffusion_trainer_cls,
+        )
+
+        config = compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
+        assert resolve_diffusion_trainer_cls(config) is PolicyGradientDiffusionTrainerV1Sync
+
+    def test_tdm_stays_on_v1_entry(self):
+        from verl_omni.trainer.main_diffusion import uses_v1_trainer
+
+        assert uses_v1_trainer(compose_cfg(TDM + ENABLE)) is True
+
+    def test_tdm_requires_sync_trainer_mode(self):
+        from verl_omni.trainer.diffusion.v1 import resolve_diffusion_trainer_cls
+
+        config = compose_cfg(TDM + ENABLE + ["trainer.v1.trainer_mode=separate_async"])
+        with pytest.raises(NotImplementedError, match="trainer_mode='separate_async'"):
+            resolve_diffusion_trainer_cls(config)
+
+    def test_v0_entry_rejects_distillation(self):
+        from verl_omni.trainer.main_diffusion import _get_trainer_cls
+
+        with pytest.raises(NotImplementedError, match="distillation"):
+            _get_trainer_cls(compose_cfg(TDM + ENABLE))
+
+    def test_tdm_trainer_overrides_the_actor_update(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        assert TDMDiffusionTrainerV1Sync._train_sampled_batch is not (
+            PolicyGradientDiffusionTrainerV1Sync._train_sampled_batch
+        )
+
+    def test_tdm_rejects_gpu_count_that_cannot_split_mini_batch(self):
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        config = compose_cfg(
+            TDM
+            + [
+                "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+                "trainer.n_gpus_per_node=3",
+                "trainer.nnodes=1",
+            ]
+        )
+        with pytest.raises(ValueError, match="divide the data-parallel"):
+            TDMDiffusionTrainerV1Sync(config)
+
+
+class TestTDMEngineWiring:
+    def test_engine_is_registered_for_tdm_model(self):
+        from verl.workers.engine.base import EngineRegistry
+
+        from verl_omni.workers.engine.fsdp import TMDiffusersFSDPEngine
+        from verl_omni.workers.engine.fsdp.tdm_diffusers_impl import (
+            TMDiffusersFSDPEngine as DirectImport,
+        )
+
+        assert TMDiffusersFSDPEngine is DirectImport
+        for backend in ("fsdp", "fsdp2"):
+            for device in ("cuda", "npu", "xpu", "mlu"):
+                entry = EngineRegistry._engines["tdm_model"][backend].get(device)
+                assert entry is TMDiffusersFSDPEngine
+
+    def test_engine_owns_the_update(self):
+        from verl_omni.workers.engine.fsdp import TMDiffusersFSDPEngine
+        from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
+
+        assert TMDiffusersFSDPEngine.forward_backward_batch is not PPODiffusersFSDPEngine.forward_backward_batch
+        assert TMDiffusersFSDPEngine.train_batch is not PPODiffusersFSDPEngine.train_batch
 
 
 class TestTeacherPoolRegistration:

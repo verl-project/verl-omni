@@ -21,19 +21,23 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     get_diffusion_trainer_cls,
     register_diffusion_trainer,
+    resolve_diffusion_trainer_cls,
 )
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     PolicyGradientDiffusionTrainerV1SeparateAsync,
 )
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
 
 __all__ = [
     "DIFFUSION_TRAINER_REGISTRY",
     "PolicyGradientDiffusionTrainerV1",
     "PolicyGradientDiffusionTrainerV1SeparateAsync",
     "PolicyGradientDiffusionTrainerV1Sync",
+    "TDMDiffusionTrainerV1Sync",
     "get_diffusion_trainer_cls",
     "register_diffusion_trainer",
+    "resolve_diffusion_trainer_cls",
     "diffusion_tq_batch_to_dataproto",
     "put_dataproto_fields_to_tq",
 ]
