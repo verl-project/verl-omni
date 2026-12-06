@@ -26,7 +26,11 @@ from verl.utils.device import auto_set_device, is_cuda_available
 from verl.utils.import_utils import load_class_from_fqn
 
 from verl_omni.utils.config import export_full_determinism_env, validate_config
-from verl_omni.utils.determinism import enforce_determinism_runtime_env, prepare_determinism
+from verl_omni.utils.determinism import (
+    enforce_determinism_runtime_env,
+    prepare_determinism,
+    require_fresh_ray_for_determinism,
+)
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -55,6 +59,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
     prepare_determinism(config)
+    require_fresh_ray_for_determinism(config)
     warn_deprecated_reward_config(config)
     if named_streaming_enabled(config):
         manager_class_fqn = OmegaConf.select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class")

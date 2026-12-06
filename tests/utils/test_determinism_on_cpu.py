@@ -27,6 +27,7 @@ from verl_omni.utils.determinism import (
     determinism_generator,
     enforce_determinism_runtime_env,
     prepare_determinism,
+    require_fresh_ray_for_determinism,
 )
 
 
@@ -273,6 +274,25 @@ def test_determinism_generator_replays_stateful_dataloader_save_restore():
     assert all(
         torch.equal(actual_item, expected_item) for actual_item, expected_item in zip(actual, expected, strict=True)
     )
+
+
+def test_fresh_ray_is_required_when_policy_is_enabled(monkeypatch):
+    import ray
+
+    config = _config(seed=314)
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+
+    with pytest.raises(ValueError, match="already initialized"):
+        require_fresh_ray_for_determinism(config)
+
+
+def test_fresh_ray_check_is_noop_when_policy_is_disabled(monkeypatch):
+    import ray
+
+    config = _config(enable=False)
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+
+    require_fresh_ray_for_determinism(config)
 
 
 def test_runtime_env_rejects_policy_key_override():

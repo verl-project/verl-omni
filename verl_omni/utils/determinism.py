@@ -181,6 +181,20 @@ def prepare_determinism(config: Any) -> bool:
     return True
 
 
+def require_fresh_ray_for_determinism(config: Any) -> None:
+    """Fail before remote work when an existing Ray cluster cannot receive the policy env."""
+    if _policy_seed(config) is None:
+        return
+    import ray
+
+    if ray.is_initialized():
+        raise ValueError(
+            "trainer.determinism.enable=true requires the trainer entrypoint to initialize Ray; "
+            "an already initialized Ray cluster cannot receive the determinism runtime_env. "
+            "Shut down Ray or disable trainer.determinism."
+        )
+
+
 def enforce_determinism_runtime_env(config: Any, runtime_env: Any) -> None:
     """Reject conflicting policy-owned Ray env vars and enforce the expected values."""
     seed = _policy_seed(config)
