@@ -24,10 +24,12 @@ from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.clap import CLAPScorer
 from verl_omni.utils.reward_score.scorers.pickscore import PickScoreScorer
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers, register_scorer
+from verl_omni.utils.reward_score.scorers.squim import SQUIMScorer
 
 __all__ = [
     "CLAPScorer",
     "PickScoreScorer",
+    "SQUIMScorer",
     "RewardScorer",
     "get_scorer_cls",
     "peek_registered_scorers",
