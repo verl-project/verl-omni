@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Convert Flow-GRPO OCR data to single-user messages for Qwen-Image 2.1."""
+"""Convert OCR Parquet data to single-user messages for Qwen-Image 2.1."""
 
 import argparse
 from pathlib import Path
@@ -25,16 +25,24 @@ LEGACY_SYSTEM_PROMPT = (
 )
 
 
-def convert_record(row):
-    """Remove the legacy system message and preserve the prompt, target text, and sample ID."""
-    messages = row["prompt"]
+def convert_record(row: dict) -> dict:
+    """Normalize OCR prompts and keep the input source label when supplied."""
+    messages = row.get("prompt")
+    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+        raise ValueError("OCR prompt must be a list of messages.")
     if len(messages) == 2 and messages[0] == {"role": "system", "content": LEGACY_SYSTEM_PROMPT}:
         messages = messages[1:]
-    if len(messages) != 1 or messages[0]["role"] != "user" or not isinstance(messages[0]["content"], str):
+    if len(messages) != 1 or messages[0].get("role") != "user" or not isinstance(messages[0].get("content"), str):
         raise ValueError("Expected an OCR text prompt with the documented legacy system message or one user message.")
-    if row["data_source"] != "flow_grpo/ocr" or not isinstance(row["reward_model"]["ground_truth"], str):
-        raise ValueError("Expected the existing Flow-GRPO OCR source and ground-truth text.")
-    return {"prompt": messages, "negative_prompt": [{"role": "user", "content": " "}]}
+    reward = row.get("reward_model")
+    if not isinstance(reward, dict) or not isinstance(reward.get("ground_truth"), str):
+        raise ValueError("OCR reward_model.ground_truth must be text.")
+    data_source = row.get("data_source")
+    if data_source is None:
+        data_source = "ocr"
+    if not isinstance(data_source, str) or not data_source.strip():
+        raise ValueError("OCR data_source must be a nonempty string when supplied.")
+    return {"data_source": data_source, "prompt": messages, "negative_prompt": [{"role": "user", "content": " "}]}
 
 
 def main(args):

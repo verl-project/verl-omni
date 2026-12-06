@@ -36,15 +36,18 @@ def test_ocr_conversion_preserves_records_and_splits(tmp_path):
     train = tmp_path / "original-train.parquet"
     val = tmp_path / "original-test.parquet"
     Dataset.from_list([row]).to_parquet(str(train))
-    val_row = {**row, "prompt": row["prompt"][1:], "extra_info": {"index": 17, "split": "test"}}
-    Dataset.from_list([val_row]).to_parquet(str(val))
+    val_row = {**row, "data_source": "custom/signs", "prompt": row["prompt"][1:]}
+    unlabeled_val_row = {**val_row, "data_source": None, "extra_info": {"index": 17, "split": "test"}}
+    Dataset.from_list([val_row, unlabeled_val_row]).to_parquet(str(val))
     output = tmp_path / "converted"
     main(SimpleNamespace(train=train, val=val, output_dir=output))
-    for split, original in (("train", row), ("val", val_row)):
-        converted = Dataset.from_parquet(str(output / f"{split}.parquet"))[0]
-        assert converted["prompt"] == row["prompt"][1:]
-        assert converted["reward_model"] == original["reward_model"]
-        assert converted["extra_info"] == original["extra_info"]
+    for split, originals in (("train", [row]), ("val", [val_row, unlabeled_val_row])):
+        converted_rows = Dataset.from_parquet(str(output / f"{split}.parquet"))
+        for converted, original in zip(converted_rows, originals, strict=True):
+            assert converted["prompt"] == row["prompt"][1:]
+            assert converted["data_source"] == (original["data_source"] or "ocr")
+            assert converted["reward_model"] == original["reward_model"]
+            assert converted["extra_info"] == original["extra_info"]
 
 
 def test_ocr_conversion_rejects_unrecognized_system_instructions():
