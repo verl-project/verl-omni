@@ -30,4 +30,6 @@ class StableDiffusion3PipelineTDM(StableDiffusion3PipelineWithLogProb):
 
     always_encode_negative_prompt = True
     emit_clean_latents = True
-    supports_request_batch = True
+    # Packed requests fall back to empty negatives for the whole batch when any
+    # row lacks tokenized negatives, which would break the teacher CFG.
+    supports_request_batch = False

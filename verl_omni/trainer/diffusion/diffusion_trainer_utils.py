@@ -111,6 +111,25 @@ def _validate_tdm_route(trainer_type: str, loss_mode: str) -> None:
         )
 
 
+def _validate_tdm_config(config, enabled: bool) -> None:
+    """Validate the TDM runtime, which owns its teacher and needs the full rollout window."""
+    if enabled:
+        raise ValueError("TDM uses the frozen base checkpoint as its teacher; set distillation.enabled=false.")
+    rollout = config.actor_rollout_ref.rollout
+    num_steps = rollout.pipeline.get("num_inference_steps")
+    window = rollout.algo.get("sde_window_range")
+    if num_steps is None or window is None:
+        raise ValueError(
+            "TDM requires actor_rollout_ref.rollout.pipeline.num_inference_steps and "
+            "actor_rollout_ref.rollout.algo.sde_window_range=[0, num_inference_steps]."
+        )
+    if tuple(int(step) for step in window) != (0, int(num_steps)):
+        raise ValueError(
+            f"TDM captures every boundary state only with "
+            f"actor_rollout_ref.rollout.algo.sde_window_range=[0, {num_steps}]; got {window}."
+        )
+
+
 def validate_distillation_config(config) -> None:
     """Cross-check the distillation switch against the losses that consume teacher outputs."""
     actor = config.actor_rollout_ref.actor
@@ -120,8 +139,7 @@ def validate_distillation_config(config) -> None:
     _validate_tdm_route(trainer_type, loss_mode)
     enabled = is_distillation_enabled(config.get("distillation"))
     if is_tdm:
-        if enabled:
-            raise ValueError("TDM uses the frozen base checkpoint as its teacher; set distillation.enabled=false.")
+        _validate_tdm_config(config, enabled)
         # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
         # so it needs no separate teacher runtime or distillation.teacher_models entry.
         return

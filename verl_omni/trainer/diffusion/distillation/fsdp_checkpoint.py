@@ -47,11 +47,25 @@ def _merge_state_dicts(state_dicts: list[dict[str, torch.Tensor]]) -> dict[str, 
         values = [state[key] for state in state_dicts]
         if isinstance(values[0], DTensor):
             placements = tuple(values[0].placements)
-            if len(placements) > 1 and placements[0].is_replicate():
+            rank_indices = list(range(len(values)))
+            mesh_shape = tuple(values[0].device_mesh.mesh.shape)
+            if len(placements) == 2 and placements[0].is_replicate() and len(mesh_shape) == 2:
+                # Ranks are replica-major, shard-minor: keep one replica's shards
+                # and verify the dropped copies match.
+                replica_count, shard_count = mesh_shape
+                if replica_count * shard_count != len(values):
+                    raise ValueError(f"Mesh {mesh_shape} does not match {len(values)} rank states.")
+                rank_indices = list(range(shard_count))
+                for replica in range(1, replica_count):
+                    for shard_index in rank_indices:
+                        kept = values[shard_index].to_local()
+                        dropped = values[replica * shard_count + shard_index].to_local()
+                        if kept.shape != dropped.shape or not torch.equal(kept, dropped):
+                            raise ValueError(f"Replica state for {key!r} differs on rank {replica}.")
                 placements = placements[1:]
             if len(placements) != 1:
                 raise NotImplementedError(f"Unsupported DTensor placements {placements!r} for {key!r}.")
-            merged[key] = merge_placement([value.to_local() for value in values], placements[0])
+            merged[key] = merge_placement([values[index].to_local() for index in rank_indices], placements[0])
         else:
             reference = values[0]
             for rank, value in enumerate(values[1:], start=1):
@@ -69,7 +83,7 @@ def read_fsdp_model_state(checkpoint_path: str) -> dict[str, torch.Tensor]:
         raise ValueError(f"Not a verl FSDP rank checkpoint: {path}")
     world_size = int(match.group(1))
     if world_size == 1:
-        return torch.load(path, map_location="cpu", weights_only=True)
+        return _merge_state_dicts([torch.load(path, map_location="cpu", weights_only=True)])
     states = [
         torch.load(
             path.with_name(f"model_world_size_{world_size}_rank_{rank}.pt"),

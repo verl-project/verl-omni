@@ -24,10 +24,6 @@ NUM_GPUS=${NUM_GPUS:-1}
 IMAGE_RESOLUTION=${IMAGE_RESOLUTION:-512}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-5}
 PPO_MINI_BATCH_SIZE=4
-if (( PPO_MINI_BATCH_SIZE % NUM_GPUS != 0 )); then
-    echo "NUM_GPUS ($NUM_GPUS) must divide ppo_mini_batch_size ($PPO_MINI_BATCH_SIZE)." >&2
-    exit 1
-fi
 ATTN_BACKEND=native
 custom_chat_template='{% for message in messages %}{% if message['\''role'\''] == '\''user'\'' %}{{ message['\''content'\''] }}{% endif %}{% endfor %}'
 

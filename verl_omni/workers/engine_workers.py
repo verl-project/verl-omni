@@ -508,6 +508,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             data,
             pipeline_config=getattr(self.model_config, "pipeline", None),
         )
+        if diffusion_flops_meta is not None and self.config.model_type == "tdm_model":
+            # The TDM update runs a fixed pass set (student and fake updates plus
+            # no-grad forwards), so rollout length must not scale its FLOPs.
+            diffusion_flops_meta["num_timesteps"] = 1
+            diffusion_flops_meta["num_forward_passes"] = 3
 
         # inject engineering parameters if not specified
         default_keys = dict(

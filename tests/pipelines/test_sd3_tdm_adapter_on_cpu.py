@@ -34,8 +34,8 @@ def test_rollout_always_encodes_teacher_negatives():
     assert StableDiffusion3PipelineTDM.emit_clean_latents is True
 
 
-def test_rollout_preserves_request_batching():
-    assert StableDiffusion3PipelineTDM.supports_request_batch is True
+def test_rollout_disables_request_batching_for_mixed_negatives():
+    assert StableDiffusion3PipelineTDM.supports_request_batch is False
 
 
 def test_training_adapter_builds_negatives_without_student_cfg():

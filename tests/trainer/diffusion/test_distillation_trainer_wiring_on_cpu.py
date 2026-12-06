@@ -29,11 +29,13 @@ ENABLE = [
     "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
 ]
 
-# TDM route: distillation trainer + TDM loss + teacher switch.
+# TDM route: distillation trainer + TDM loss + full rollout window.
 TDM = [
     "algorithm.trainer_type=distillation",
     "algorithm.distillation_method=tdm",
     "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm",
+    "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
+    "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
 ]
 
 
@@ -143,6 +145,14 @@ class TestValidateDistillationConfig:
         with pytest.raises(ValueError, match="distillation.enabled=false"):
             validate_distillation_config(compose_cfg(TDM + ENABLE))
 
+    def test_tdm_requires_the_full_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=[0,3]"]))
+
+    def test_tdm_requires_a_configured_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
+
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):
             validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
@@ -221,6 +231,20 @@ class TestTrainerRouting:
         assert TDMDiffusionTrainerV1Sync._train_sampled_batch is not (
             PolicyGradientDiffusionTrainerV1Sync._train_sampled_batch
         )
+
+    def test_tdm_rejects_gpu_count_that_cannot_split_mini_batch(self):
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        config = compose_cfg(
+            TDM
+            + [
+                "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+                "trainer.n_gpus_per_node=3",
+                "trainer.nnodes=1",
+            ]
+        )
+        with pytest.raises(ValueError, match="divide the data-parallel"):
+            TDMDiffusionTrainerV1Sync(config)
 
 
 class TestTDMEngineWiring:

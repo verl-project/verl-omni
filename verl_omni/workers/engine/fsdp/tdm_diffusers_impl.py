@@ -89,8 +89,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self._active_adapter_trainable_params("default")
         if self._pending_fake_optimizer_state is not None:
             state = self._pending_fake_optimizer_state
-            self.fake_optimizer.load_state_dict(state["optimizer"])
-            self.fake_lr_scheduler.load_state_dict(state["lr_scheduler"])
+            if state.get("optimizer") is not None:
+                self.fake_optimizer.load_state_dict(state["optimizer"])
+            if state.get("lr_scheduler") is not None:
+                self.fake_lr_scheduler.load_state_dict(state["lr_scheduler"])
             self._pending_fake_optimizer_state = None
 
     def _optimizer_step(self, optimizer, clip_grad: float) -> float:
@@ -137,15 +139,22 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs) -> None:
         """Restore the fake-score optimizer state when it is applied to the first update."""
         state_path = self._fake_optimizer_state_path(local_path)
-        self._pending_fake_optimizer_state = (
-            torch.load(state_path, map_location="cpu", weights_only=True) if os.path.exists(state_path) else None
-        )
+        state = torch.load(state_path, map_location="cpu", weights_only=True) if os.path.exists(state_path) else None
         super().load_checkpoint(
             local_path=local_path,
             hdfs_path=hdfs_path,
             del_local_after_load=del_local_after_load,
             **kwargs,
         )
+        if state is None:
+            self._pending_fake_optimizer_state = None
+            return
+        # Mirror the checkpoint contents selection: optimizer state only follows
+        # an optimizer load, and the fake schedule follows the extra state load.
+        self._pending_fake_optimizer_state = {
+            "optimizer": state.get("optimizer") if self.checkpoint_manager.should_load_optimizer else None,
+            "lr_scheduler": state.get("lr_scheduler") if self.checkpoint_manager.should_load_extra else None,
+        }
 
     def _model_inputs(self, micro_batch: TensorDict, latents: torch.Tensor, timesteps: torch.Tensor):
         step_batch = micro_batch.copy()

@@ -1660,11 +1660,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         )
         return data
 
-    @SkipManager.annotate(role="actor_update")
     def _assign_actor_update_metadata(self, batch_td) -> None:
         """Hook for algorithm-specific actor-update metadata."""
         return
 
+    @SkipManager.annotate(role="actor_update")
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout

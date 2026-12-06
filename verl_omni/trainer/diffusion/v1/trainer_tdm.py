@@ -37,7 +37,24 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         # seed the configured TDM student LR there before worker initialization.
         with open_dict(config):
             config.actor_rollout_ref.actor.optim.lr = float(config.tdm.student_lr)
+        self._validate_batch_geometry(config)
         super().__init__(config)
+
+    @staticmethod
+    def _validate_batch_geometry(config) -> None:
+        """Reject a GPU count or SP degree that cannot split the TDM mini-batch."""
+        mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
+        world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
+        ulysses = int(config.actor_rollout_ref.actor.fsdp_config.get("ulysses_sequence_parallel_size", 1) or 1)
+        if ulysses <= 0 or world_size % ulysses != 0:
+            raise ValueError(f"Cannot derive the data-parallel size from {world_size} GPUs and ulysses={ulysses}.")
+        dp_size = world_size // ulysses
+        if mini_batch % dp_size != 0:
+            raise ValueError(
+                f"ppo_mini_batch_size * rollout.n ({mini_batch}) must divide the data-parallel size "
+                f"({dp_size}); adjust NUM_GPUS or the batch size."
+            )
 
     def _compute_metrics(self, batch_meta, metrics, timing_raw, global_steps, epoch):
         """TDM is reward-free; skip the PG reward/advantage metric fields."""
