@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check UniRL split membership, instructions, IDs, reference images, and reward metadata."""
+"""Check edit split membership, instructions, IDs, reference images, and reward metadata."""
 
 import copy
 import importlib.util
@@ -52,6 +52,7 @@ def test_actor_and_judge_share_ordered_original_bytes(tmp_path, count):
     original = copy.deepcopy(source)
     row = prepare.convert_record(source, tmp_path, "train", 7)
     assert source == original
+    assert row["data_source"] == "image_edit"
     assert row["prompt"][0]["content"].count("<image>") == count
     assert row["reward_model"] == {"style": "model", "ground_truth": source["prompt"]}
     for media, actor, judge in zip(source["media"], row["images"], row["extra_info"]["reference_images"], strict=True):
@@ -103,20 +104,22 @@ def test_conversion_preserves_splits_order_and_repeated_images(tmp_path):
     from datasets import Dataset
 
     train = [sample(tmp_path, identifier=f"train:{index}", prompt=f"Edit {index}.") for index in range(35)]
-    # The published splits can share a source image.
     test = [sample(tmp_path, identifier="test:0", prompt="<image>\nRemove the hat.")]
     test.append(copy.deepcopy(test[0]))
+    test[1].pop("metadata")
     for split, records in [("train", train), ("test", test)]:
         (tmp_path / f"{split}.jsonl").write_text(
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records), encoding="utf-8"
         )
     output = tmp_path / "converted"
-    prepare.main(SimpleNamespace(input_dir=tmp_path, output_dir=output))
+    prepare.main(SimpleNamespace(input_dir=tmp_path, output_dir=output, data_source="custom/edits"))
     for split, expected in [("train", train), ("test", test)]:
         rows = Dataset.from_parquet(str(output / f"{split}.parquet")).to_list()
         assert len(rows) == len(expected)
         for index, (row, source) in enumerate(zip(rows, expected, strict=True)):
-            assert row["extra_info"]["index"] == source["metadata"]["global_id"]
+            assert row["data_source"] == "custom/edits"
+            expected_id = source.get("metadata", {}).get("global_id", f"{split}:{index}")
+            assert row["extra_info"]["index"] == expected_id
             assert row["extra_info"]["source_index"] == index
             assert row["extra_info"]["split"] == split
             assert json.loads(row["extra_info"]["source_record"]) == source

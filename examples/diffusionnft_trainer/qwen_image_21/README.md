@@ -22,7 +22,9 @@ export QWEN21_MODEL_PATH=/models/Qwen-Image-2.1
 export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
 ```
 
-For OCR, convert the Flow-GRPO OCR Parquet files to single-user prompts. The converter preserves targets and splits.
+For OCR, pass training and validation Parquet files. Each row needs a `prompt` with one text user message
+and a text answer in `reward_model.ground_truth`. The converter keeps an existing `data_source` or uses
+`ocr` by default. It also accepts Flow-GRPO OCR files and removes their legacy system message.
 
 ```bash
 python "$recipe/prepare_ocr_data.py" --train /data/ocr/train.parquet \
@@ -33,14 +35,18 @@ export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr
 bash "$recipe/run_qwen_image_21_ocr_lora_v1.sh"
 ```
 
-For editing, place `train.jsonl`, `test.jsonl`, and the images under one directory. Use the relative image paths in
-`media[].uri`. The [UniRL editing split](https://github.com/Tencent-Hunyuan/UniRL/tree/d38b677ad642d3c7c86b1625850d86a6c406f6f1/datasets/image_edit)
-contains 19,000 training and 1,000 test records, each with one reference image. Conversion preserves record order, IDs,
-and the original image bytes for both the actor and judge. The judge scores each output using
-`sqrt(edit_success * preservation)`.
+For editing, place `train.jsonl`, `test.jsonl`, and the images under one directory. Each record needs a text
+`prompt` and one to four ordered `media` entries. Set `modality` to `image`, `role` to `condition`, and
+`uri` to a relative image path. The converter preserves `metadata.global_id` when supplied and uses the
+split and row number otherwise. It keeps the original image bytes for both the actor and the judge.
+The judge scores each output using `sqrt(edit_success * preservation)`.
+
+The [UniRL editing split](https://github.com/Tencent-Hunyuan/UniRL/tree/d38b677ad642d3c7c86b1625850d86a6c406f6f1/datasets/image_edit)
+uses this format. For custom data, omit `--data-source` to use the default label `image_edit`, or set your own label.
 
 ```bash
-python "$recipe/prepare_edit_data.py" --input-dir /data/unirl --output-dir /data/qwen21-edit
+python "$recipe/prepare_edit_data.py" --input-dir /data/unirl --output-dir /data/qwen21-edit \
+    --data-source unirl/image_edit
 export QWEN21_TRAIN_DATA=/data/qwen21-edit/train.parquet
 export QWEN21_VAL_DATA=/data/qwen21-edit/test.parquet
 export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-edit
