@@ -163,6 +163,9 @@ class OmniRewardLoopManager(RewardLoopManager):
     via ``reward.reward_model.rollout.profiler``.
     """
 
+    # An external owner can retain each replica even if a later placement fails.
+    _on_native_worker_created = None
+
     def __init__(self, config, rm_resource_pool=None, accelerator_resource_pool=None):
         self._score_lock = asyncio.Lock()
         self._preserve_reward_components = config.reward.get("aggregation") == "preserve_components"
@@ -358,13 +361,16 @@ class OmniRewardLoopManager(RewardLoopManager):
         model = self.multi_reward_model_manager.models[model_name]
         if model.placement.is_cpu:
             placement = model.placement
-            return [
-                self.reward_loop_workers_class.options(
+            workers = []
+            for index in range(placement.num_replicas):
+                worker = self.reward_loop_workers_class.options(
                     num_cpus=placement.cpus_per_worker,
                     name=f"{name_prefix}_{index}",
                 ).remote(config, None, specs)
-                for index in range(placement.num_replicas)
-            ]
+                if self._on_native_worker_created is not None:
+                    self._on_native_worker_created(worker)
+                workers.append(worker)
+            return workers
 
         from .accelerator_reward_workers import build_accelerator_reward_workers
 
@@ -378,6 +384,7 @@ class OmniRewardLoopManager(RewardLoopManager):
             reward_router_address=self.reward_router_address,
             reward_model_specs=specs,
             worker_name_prefix=name_prefix,
+            on_worker_created=self._on_native_worker_created,
         )
 
     def _create_fsdp_worker(self, config, spec, model):
