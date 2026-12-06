@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from importlib.util import find_spec
-
 from .diffusers_training_adapter import QwenImage21DiffusionNFT
+from .vllm_omni_rollout_adapter import QwenImage21DiffusionNFTPipeline
 
-__all__ = ["QwenImage21DiffusionNFT"]
-
-# Older vLLM-Omni pins can still register the other rollout pipelines.
-if find_spec("vllm_omni.diffusion.models.qwen_image_21") is not None:
-    from .vllm_omni_rollout_adapter import QwenImage21DiffusionNFTPipeline as QwenImage21DiffusionNFTPipeline
-
-    __all__.append("QwenImage21DiffusionNFTPipeline")
+__all__ = ["QwenImage21DiffusionNFT", "QwenImage21DiffusionNFTPipeline"]
