@@ -103,8 +103,10 @@ The native V1 launcher uses one named HPSv3 deployment on bundle `0` of the shar
 and parks its weights on CPU between scoring phases. Set `HPSV3_DEVICE_INDEX` to select another
 bundle and `HPSV3_BASE_MODEL_PATH` to use a local Qwen2-VL-7B-Instruct processor instead of the Hub ID.
 
-The executor groups up to 64 requests by default (`HPSV3_REQUEST_BATCH_SIZE`). Each model forward
-still uses at most four sampled frames (`HPSV3_FRAME_BATCH_SIZE`). To change the frame limit:
+The executor groups up to 64 requests by default. Set `HPSV3_REQUEST_BATCH_SIZE` to an integer from
+1 to 64. The same range applies to `reward.models.hpsv3.executor.kwargs.max_batch_size` when
+configuring the scorer directly, because the executor can queue up to 64 requests. Each model
+forward uses at most four sampled frames by default (`HPSV3_FRAME_BATCH_SIZE`).
 
 ```bash
 HPSV3_FRAME_BATCH_SIZE=8 \

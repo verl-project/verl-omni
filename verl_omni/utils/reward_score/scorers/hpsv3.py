@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = ["HPSv3Scorer", "compute_score_hpsv3_batched"]
 
-_DEFAULT_REQUEST_LIMIT = 64
+_MAX_REQUEST_LIMIT = 64
 _DEFAULT_FRAME_LIMIT = 4
 
 
@@ -41,17 +41,19 @@ _DEFAULT_FRAME_LIMIT = 4
 class HPSv3Scorer(RewardScorer):
     """Batch requests while limiting the number of frames in each model forward."""
 
-    max_batch_size = _DEFAULT_REQUEST_LIMIT
+    max_batch_size = _MAX_REQUEST_LIMIT
     supports_cpu_offload = True
 
     def __init__(
         self,
         model_path: str,
         base_model_path: str | None = None,
-        max_batch_size: int = _DEFAULT_REQUEST_LIMIT,
+        max_batch_size: int = _MAX_REQUEST_LIMIT,
         max_frames_per_forward: int = _DEFAULT_FRAME_LIMIT,
     ) -> None:
         self.max_batch_size = self._positive_int("max_batch_size", max_batch_size)
+        if self.max_batch_size > _MAX_REQUEST_LIMIT:
+            raise ValueError(f"max_batch_size must not exceed {_MAX_REQUEST_LIMIT}, got {self.max_batch_size}")
         self.max_frames_per_forward = self._positive_int("max_frames_per_forward", max_frames_per_forward)
         self.model_path = model_path
         self.base_model_path = base_model_path

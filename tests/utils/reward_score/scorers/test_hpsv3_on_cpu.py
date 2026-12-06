@@ -17,10 +17,22 @@ import subprocess
 import sys
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from verl_omni.utils.reward_score import hpsv3_reward
 from verl_omni.utils.reward_score.scorers.hpsv3 import HPSv3Scorer
+
+
+@pytest.mark.parametrize("limit", [1, 64])
+def test_hpsv3_accepts_supported_request_limits(limit):
+    assert HPSv3Scorer("checkpoint", max_batch_size=limit).max_batch_size == limit
+
+
+@pytest.mark.parametrize("limit", [65, 128])
+def test_hpsv3_rejects_requests_above_admission_capacity(limit):
+    with pytest.raises(ValueError, match="max_batch_size must not exceed 64"):
+        HPSv3Scorer("checkpoint", max_batch_size=limit)
 
 
 def test_hpsv3_is_registered_in_fresh_process():

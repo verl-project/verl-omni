@@ -101,7 +101,7 @@ def test_native_hydra_scoring_overrides_reach_named_scorer(tmp_path):
 
 @pytest.mark.parametrize(
     ("request_limit", "device", "expected_limit", "expected_device"),
-    [(None, None, 64, 0), ("7", "1", 7, 1)],
+    [(None, None, 64, 0), ("1", "0", 1, 0), ("7", "1", 7, 1), ("64", "1", 64, 1)],
 )
 def test_wan_request_limit_keeps_default_frame_limit(tmp_path, request_limit, device, expected_limit, expected_device):
     config = _launch_config(tmp_path, request_limit=request_limit, device=device)
@@ -110,6 +110,15 @@ def test_wan_request_limit_keeps_default_frame_limit(tmp_path, request_limit, de
     assert model.executor.kwargs["max_batch_size"] == expected_limit
     assert model.executor.kwargs["max_frames_per_forward"] == 4
     assert model.placement.devices == [expected_device]
+
+
+@pytest.mark.parametrize("request_limit", ["0", "65", "128", "1.5"])
+def test_wan_rejects_invalid_request_limits_before_trainer_start(tmp_path, request_limit):
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _launch_config(tmp_path, request_limit=request_limit)
+    assert error.value.returncode == 2
+    assert b"HPSV3_REQUEST_BATCH_SIZE must be an integer from 1 to 64" in error.value.stderr
+    assert not (tmp_path / "trainer-args").exists()
 
 
 @pytest.mark.parametrize(
