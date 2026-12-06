@@ -29,28 +29,48 @@ def test_ocr_conversion_preserves_records_and_splits(tmp_path):
             {"role": "system", "content": LEGACY_SYSTEM_PROMPT},
             {"role": "user", "content": 'The image displays "HELLO".'},
         ],
-        "negative_prompt": [{"role": "user", "content": " "}],
+        "negative_prompt": [
+            {"role": "system", "content": LEGACY_SYSTEM_PROMPT},
+            {"role": "user", "content": " "},
+        ],
         "reward_model": {"style": "model", "ground_truth": "HELLO"},
         "extra_info": {"index": 91, "split": "train"},
     }
     train = tmp_path / "original-train.parquet"
     val = tmp_path / "original-test.parquet"
     Dataset.from_list([row]).to_parquet(str(train))
-    val_row = {**row, "data_source": "custom/signs", "prompt": row["prompt"][1:]}
-    unlabeled_val_row = {**val_row, "data_source": None, "extra_info": {"index": 17, "split": "test"}}
+    val_row = {
+        **row,
+        "data_source": "custom/signs",
+        "prompt": row["prompt"][1:],
+        "negative_prompt": [{"role": "user", "content": "blurry lettering"}],
+    }
+    unlabeled_val_row = {
+        **val_row,
+        "data_source": None,
+        "negative_prompt": None,
+        "extra_info": {"index": 17, "split": "test"},
+    }
     Dataset.from_list([val_row, unlabeled_val_row]).to_parquet(str(val))
     output = tmp_path / "converted"
     main(SimpleNamespace(train=train, val=val, output_dir=output))
-    for split, originals in (("train", [row]), ("val", [val_row, unlabeled_val_row])):
+    blank = [{"role": "user", "content": " "}]
+    for split, originals, expected_negatives in (
+        ("train", [row], [blank]),
+        ("val", [val_row, unlabeled_val_row], [val_row["negative_prompt"], blank]),
+    ):
         converted_rows = Dataset.from_parquet(str(output / f"{split}.parquet"))
-        for converted, original in zip(converted_rows, originals, strict=True):
+        for converted, original, expected_negative in zip(converted_rows, originals, expected_negatives, strict=True):
             assert converted["prompt"] == row["prompt"][1:]
+            assert converted["negative_prompt"] == expected_negative
             assert converted["data_source"] == (original["data_source"] or "ocr")
             assert converted["reward_model"] == original["reward_model"]
             assert converted["extra_info"] == original["extra_info"]
 
 
-def test_ocr_conversion_rejects_unrecognized_system_instructions():
-    row = {"prompt": [{"role": "system", "content": "custom instructions"}, {"role": "user", "content": "hello"}]}
-    with pytest.raises(ValueError, match="documented legacy system"):
+@pytest.mark.parametrize("field", ["prompt", "negative_prompt"])
+def test_ocr_conversion_rejects_unrecognized_system_instructions(field):
+    messages = [{"role": "user", "content": "hello"}]
+    row = {"prompt": messages, field: [{"role": "system", "content": "custom instructions"}, *messages]}
+    with pytest.raises(ValueError, match=f"OCR {field}"):
         convert_record(row)

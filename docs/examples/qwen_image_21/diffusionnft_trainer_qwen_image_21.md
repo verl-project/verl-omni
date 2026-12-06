@@ -1,0 +1,1 @@
+../../../examples/diffusionnft_trainer/qwen_image_21/README.md

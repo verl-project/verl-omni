@@ -1,5 +1,7 @@
 # Qwen-Image 2.1 DiffusionNFT LoRA
 
+Last updated: 12/07/2026
+
 Train LoRA adapters for text-to-image OCR or image editing with one to four ordered reference images.
 Only the DiT adapters receive updates. The base DiT, Qwen3-VL encoder, VAE, and reward model stay frozen.
 
@@ -24,7 +26,8 @@ export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
 
 For OCR, pass training and validation Parquet files. Each row needs a `prompt` with one text user message
 and a text answer in `reward_model.ground_truth`. The converter keeps an existing `data_source` or uses
-`ocr` by default. It also accepts Flow-GRPO OCR files and removes their legacy system message.
+`ocr` by default. It keeps a text user message in `negative_prompt` or supplies a blank one. For Flow-GRPO
+OCR files, it removes the legacy system message from both prompts.
 
 ```bash
 python "$recipe/prepare_ocr_data.py" --train /data/ocr/train.parquet \

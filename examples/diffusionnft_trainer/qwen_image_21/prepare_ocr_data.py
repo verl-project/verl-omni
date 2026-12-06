@@ -25,15 +25,24 @@ LEGACY_SYSTEM_PROMPT = (
 )
 
 
-def convert_record(row: dict) -> dict:
-    """Normalize OCR prompts and keep the input source label when supplied."""
-    messages = row.get("prompt")
+def _normalize_messages(messages: object, field: str) -> list[dict]:
     if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
-        raise ValueError("OCR prompt must be a list of messages.")
+        raise ValueError(f"OCR {field} must be a list of messages.")
     if len(messages) == 2 and messages[0] == {"role": "system", "content": LEGACY_SYSTEM_PROMPT}:
         messages = messages[1:]
     if len(messages) != 1 or messages[0].get("role") != "user" or not isinstance(messages[0].get("content"), str):
-        raise ValueError("Expected an OCR text prompt with the documented legacy system message or one user message.")
+        raise ValueError(f"Expected OCR {field} with one text user message and an optional legacy system message.")
+    return messages
+
+
+def convert_record(row: dict) -> dict:
+    """Normalize OCR prompts and keep the input source label when supplied."""
+    prompt = _normalize_messages(row.get("prompt"), "prompt")
+    negative_prompt = row.get("negative_prompt")
+    if negative_prompt is None:
+        negative_prompt = [{"role": "user", "content": " "}]
+    else:
+        negative_prompt = _normalize_messages(negative_prompt, "negative_prompt")
     reward = row.get("reward_model")
     if not isinstance(reward, dict) or not isinstance(reward.get("ground_truth"), str):
         raise ValueError("OCR reward_model.ground_truth must be text.")
@@ -42,7 +51,7 @@ def convert_record(row: dict) -> dict:
         data_source = "ocr"
     if not isinstance(data_source, str) or not data_source.strip():
         raise ValueError("OCR data_source must be a nonempty string when supplied.")
-    return {"data_source": data_source, "prompt": messages, "negative_prompt": [{"role": "user", "content": " "}]}
+    return {"data_source": data_source, "prompt": prompt, "negative_prompt": negative_prompt}
 
 
 def main(args):
