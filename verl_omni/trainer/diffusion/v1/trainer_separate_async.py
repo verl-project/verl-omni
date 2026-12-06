@@ -64,6 +64,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
+from verl_omni.utils.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
 from verl_omni.workers.config.reward import reward_role_required, streaming_reward_enabled
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
@@ -283,7 +284,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
         standalone_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        step_execution = bool(standalone_rollout_config.get("step_execution", False))
+        step_execution = is_diffusion_step_execution_enabled(standalone_rollout_config)
         self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self.standalone_checkpoint_manager = OmniCheckpointEngineManager(
             config=standalone_ckpt_config,

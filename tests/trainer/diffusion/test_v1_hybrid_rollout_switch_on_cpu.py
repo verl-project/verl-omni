@@ -21,6 +21,7 @@ hybrid replicas join the balancer only after the naive sync has resumed them.
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -264,12 +265,15 @@ def test_diffusion_trainer_yaml_declares_upstream_hybrid_rollout_defaults():
     [
         ({}, {}, "keep"),
         ({"step_execution": True}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"step_execution": True}}}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"step-execution": True}}}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"streaming_output": True}}}, {}, "abort"),
         ({}, {"sync_compatible": True}, "abort"),
     ],
 )
 def test_setup_leaves_hybrid_in_rollout_mode_and_registered(
     monkeypatch: pytest.MonkeyPatch,
-    rollout_options: dict[str, bool],
+    rollout_options: dict[str, Any],
     separate_async_options: dict[str, bool],
     expected_pause_mode: str,
 ) -> None:
