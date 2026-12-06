@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-import re
 
 import torch
 import torch.distributed.tensor  # noqa: F401  (DTensor unpickling)
 from diffusers import SD3Transformer2DModel, StableDiffusion3Pipeline
 from peft import LoraConfig, get_peft_model
-from torch.distributed.tensor import DTensor
+
+from verl_omni.trainer.diffusion.distillation.fsdp_checkpoint import read_fsdp_model_state
 
 MODEL = os.environ.get("TDM_SAMPLE_MODEL", "stabilityai/stable-diffusion-3.5-medium")
 CKPT = os.environ.get(
@@ -28,10 +28,6 @@ CKPT = os.environ.get(
 OUT = os.environ.get("TDM_SAMPLE_OUT", "tdm_samples")
 os.makedirs(OUT, exist_ok=True)
 
-world_size = re.search(r"world_size_(\d+)", os.path.basename(CKPT))
-if world_size is not None and int(world_size.group(1)) > 1:
-    raise SystemExit("This sampler loads single-rank checkpoints; merge the FSDP shards first.")
-
 targets = ["to_q", "to_k", "to_v", "to_out.0", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]
 lora = LoraConfig(r=32, lora_alpha=64, target_modules=targets, init_lora_weights=True)
 transformer = SD3Transformer2DModel.from_pretrained(MODEL, subfolder="transformer", torch_dtype=torch.bfloat16)
@@ -39,13 +35,10 @@ peft_model = get_peft_model(transformer, lora)
 for name in ("fake", "ema"):
     peft_model.add_adapter(name, lora)
 
-state = torch.load(CKPT, map_location="cpu", weights_only=True)
+state = read_fsdp_model_state(CKPT)
 
 state = {
-    key.removeprefix("_fsdp_wrapped_module.").removeprefix("base_model.model."): (
-        value.to_local() if isinstance(value, DTensor) else value
-    )
-    for key, value in state.items()
+    key.removeprefix("_fsdp_wrapped_module.").removeprefix("base_model.model."): value for key, value in state.items()
 }
 missing, unexpected = peft_model.base_model.model.load_state_dict(state, strict=False)
 if unexpected or any("lora_" in key for key in missing):

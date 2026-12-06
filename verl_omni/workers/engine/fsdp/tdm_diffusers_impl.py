@@ -21,6 +21,7 @@ student forward is differentiable for the surrogate; teacher and fake-score
 targets are detached.
 """
 
+import os
 from collections import defaultdict
 from dataclasses import replace
 from typing import Callable
@@ -66,6 +67,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
         self.fake_optimizer = None
         self.fake_lr_scheduler = None
+        self._pending_fake_optimizer_state: dict | None = None
 
     def train_batch(self, data: TensorDict, loss_function: Callable) -> dict:
         """Run one TDM update; the two optimizer steps happen inside the batch."""
@@ -85,6 +87,11 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.fake_optimizer = build_optimizer(params, config)
         self.fake_lr_scheduler = self._build_lr_scheduler(self.fake_optimizer)
         self._active_adapter_trainable_params("default")
+        if self._pending_fake_optimizer_state is not None:
+            state = self._pending_fake_optimizer_state
+            self.fake_optimizer.load_state_dict(state["optimizer"])
+            self.fake_lr_scheduler.load_state_dict(state["lr_scheduler"])
+            self._pending_fake_optimizer_state = None
 
     def _optimizer_step(self, optimizer, clip_grad: float) -> float:
         saved_optimizer, saved_config = self.optimizer, self.optimizer_config
@@ -105,6 +112,40 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         if self.fake_lr_scheduler is not None:
             self.fake_lr_scheduler.step()
         return lr
+
+    def _fake_optimizer_state_path(self, local_path: str) -> str:
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+        return os.path.join(local_path, f"fake_optim_world_size_{world_size}_rank_{rank}.pt")
+
+    def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None, **kwargs) -> None:
+        """Save the student checkpoint and the lazily built fake-score optimizer state."""
+        super().save_checkpoint(
+            local_path=local_path,
+            hdfs_path=hdfs_path,
+            global_step=global_step,
+            max_ckpt_to_keep=max_ckpt_to_keep,
+            **kwargs,
+        )
+        if self.fake_optimizer is None:
+            return
+        torch.save(
+            {"optimizer": self.fake_optimizer.state_dict(), "lr_scheduler": self.fake_lr_scheduler.state_dict()},
+            self._fake_optimizer_state_path(local_path),
+        )
+
+    def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs) -> None:
+        """Restore the fake-score optimizer state when it is applied to the first update."""
+        state_path = self._fake_optimizer_state_path(local_path)
+        self._pending_fake_optimizer_state = (
+            torch.load(state_path, map_location="cpu", weights_only=True) if os.path.exists(state_path) else None
+        )
+        super().load_checkpoint(
+            local_path=local_path,
+            hdfs_path=hdfs_path,
+            del_local_after_load=del_local_after_load,
+            **kwargs,
+        )
 
     def _model_inputs(self, micro_batch: TensorDict, latents: torch.Tensor, timesteps: torch.Tensor):
         step_batch = micro_batch.copy()
