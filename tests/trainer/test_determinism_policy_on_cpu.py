@@ -63,6 +63,7 @@ def _entrypoint_stubs():
         "hydra": _module("hydra", main=lambda **kwargs: lambda function: function),
         "verl.trainer.constants_ppo": _module(
             "verl.trainer.constants_ppo",
+            BATCH_INVARIANT_ENV=BATCH_INVARIANT_ENV,
             available_physical_cores=lambda: 1,
             batch_invariant_requested=lambda config: False,
             export_batch_invariant_env=lambda: None,
@@ -163,6 +164,54 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
             module.run_diffusion(config, task_runner_class=Runner)
 
     assert events[:3] == ["determinism", "ray_init", "runner"]
+
+
+def _v1_runtime_env_config(user_env):
+    return OmegaConf.create(
+        {
+            "trainer": {"determinism": {"enable": True, "seed": 314}},
+            "global_profiler": {"tool": "console", "steps": None},
+            "transfer_queue": {"enable": False},
+            "ray_kwargs": {"ray_init": {"runtime_env": {"env_vars": user_env}}},
+        }
+    )
+
+
+def _run_v1_for_ray_init(monkeypatch, config):
+    module = _load_entrypoint(monkeypatch, "main_diffusion_v1.py")
+    events = []
+
+    class Runner:
+        @classmethod
+        def remote(cls):
+            events.append("runner")
+            return cls()
+
+        run = SimpleNamespace(remote=lambda config: None)
+
+    monkeypatch.setattr(module, "prepare_determinism", lambda config: True)
+    monkeypatch.setattr(module.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(module.ray, "init", lambda **kwargs: events.append(kwargs["runtime_env"]))
+    monkeypatch.setattr(module.ray, "get", lambda value: None)
+    module.run_diffusion_v1(config, task_runner_class=Runner)
+    return events
+
+
+def test_v1_entrypoint_enforces_policy_runtime_env_and_preserves_user_keys(monkeypatch):
+    events = _run_v1_for_ray_init(monkeypatch, _v1_runtime_env_config({"OMP_NUM_THREADS": "2"}))
+
+    env_vars = events[0]["env_vars"]
+    assert env_vars["OMP_NUM_THREADS"] == "2"
+    assert env_vars["VERL_FULL_DETERMINISM"] == "1"
+    assert env_vars["PYTHONHASHSEED"] == "314"
+    assert env_vars["VERL_SEED"] == "314"
+
+
+def test_v1_entrypoint_rejects_policy_runtime_env_override(monkeypatch):
+    config = _v1_runtime_env_config({"VERL_FULL_DETERMINISM": "0", "OMP_NUM_THREADS": "2"})
+
+    with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM"):
+        _run_v1_for_ray_init(monkeypatch, config)
 
 
 @pytest.mark.parametrize(

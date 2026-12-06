@@ -61,6 +61,8 @@ The same block is available to `main_diffusion` and `main_omni`. Megatron engine
 
 `trainer.determinism.seed` is required when the policy is enabled and must be in `[0, 2**32)` because the downstream determinism hook also seeds NumPy. A component seed may equal the master seed or retain its documented default (`42`, or `null` for data/window/validation seeds); a different non-default value is rejected as a conflict. The unified policy takes precedence over component `full_determinism` booleans. When it is disabled, component-level settings and environment behavior are unchanged.
 
+Policy-owned values in `ray_init.runtime_env.env_vars` must match the unified policy. A conflicting value such as `VERL_FULL_DETERMINISM=0` or a different `PYTHONHASHSEED` is rejected before `ray.init()`; unrelated settings such as `OMP_NUM_THREADS` are preserved.
+
 This policy configures the supported determinism layers; it does not by itself guarantee bitwise equality across request-completion order, distributed reductions, gradient accumulation, checkpoint resume, or async scheduling. End-to-end bitwise reward curves remain future work.
 
 ### Reward inference determinism
