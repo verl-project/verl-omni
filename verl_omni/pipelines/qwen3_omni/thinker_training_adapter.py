@@ -106,6 +106,10 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
             forward/embedding accessors redirected to thinker.
         """
         module = super().configure_model(module, model_config)
+        if getattr(model_config, "freeze_encoder_towers", False):
+            from .veomni import freeze_modality_towers
+
+            freeze_modality_towers(module)
         if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
             from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
 
