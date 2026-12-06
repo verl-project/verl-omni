@@ -89,6 +89,7 @@ def test_reward_extra_info_survives_tq_metric_read():
             keys=["b_0_0", "a_0_0"],
             partition_id="reward-diagnostics",
             fields=tu.get_tensordict({"uid": ["b", "a"]}),
+            tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
         )
         tq_utils.put_dataproto_fields_to_tq(meta, data, tq_utils.diffusion_persisted_tq_fields("policy_gradient"))
         for algorithm in ("policy_gradient", "direct_preference"):

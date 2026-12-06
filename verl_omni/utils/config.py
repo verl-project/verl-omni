@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -478,3 +480,82 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
         if adapter not in adapters:
             adapters.append(adapter)
     return ("default", *(adapter for adapter in adapters if adapter != "default"))
+
+
+def _effective_engine_reward_rollout(base_rollout: Any, model_rollout: Any) -> dict[str, Any]:
+    """Resolve effective determinism fields for a named engine reward model.
+
+    Mirrors ``_prepare_engine_config`` inheritance from ``reward.reward_model.rollout``:
+    per-model overrides win (including explicit ``full_determinism=False`` opt-out and
+    explicit ``seed=None`` / ``seed=0``), while omitted keys inherit from ``base_rollout``.
+    Reading through the attached nodes preserves Hydra interpolations without touching
+    unrelated missing keys such as ``name: ???``.
+    """
+    effective: dict[str, Any] = {}
+    for key in ("full_determinism", "seed"):
+        if (
+            model_rollout is not None
+            and key in model_rollout
+            and not (OmegaConf.is_config(model_rollout) and OmegaConf.is_missing(model_rollout, key))
+        ):
+            effective[key] = model_rollout.get(key)
+        elif (
+            base_rollout is not None
+            and key in base_rollout
+            and not (OmegaConf.is_config(base_rollout) and OmegaConf.is_missing(base_rollout, key))
+        ):
+            effective[key] = base_rollout.get(key)
+    return effective
+
+
+def iter_deterministic_rollouts(config: Any) -> Iterator[Any]:
+    """Yield rollout configs with ``full_determinism=True`` across actor and reward models."""
+    actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
+    if actor_rollout is not None and actor_rollout.get("full_determinism", False):
+        yield actor_rollout
+
+    rm_cfg = OmegaConf.select(config, "reward.reward_model", default=None)
+    base_rm_rollout = rm_cfg.get("rollout", None) if rm_cfg is not None else None
+    if rm_cfg is not None and rm_cfg.get("enable", False):
+        if base_rm_rollout is not None and base_rm_rollout.get("full_determinism", False):
+            yield base_rm_rollout
+
+    models = OmegaConf.select(config, "reward.models", default=None) or {}
+    for model_cfg in models.values():
+        if model_cfg is None or model_cfg.get("backend") != "engine":
+            continue
+        effective_rollout = _effective_engine_reward_rollout(base_rm_rollout, model_cfg.get("rollout", None))
+        if effective_rollout.get("full_determinism", False):
+            yield effective_rollout
+
+
+def determinism_requested(config: Any) -> bool:
+    """Whether actor rollout or reward inference determinism is requested."""
+    return any(iter_deterministic_rollouts(config))
+
+
+def export_full_determinism_env(config: Any) -> bool:
+    """Set job-wide determinism routing switch env vars before ``ray.init()`` when requested.
+
+    Exports ``VERL_FULL_DETERMINISM=1`` (for deterministic router tie-breaking) and
+    ``PYTHONHASHSEED`` only. ``VLLM_BATCH_INVARIANT`` is intentionally left to each
+    opted-in rollout server (``vLLMOmniHttpServer._post_init`` /
+    ``vLLMHttpServer.__init__``) before its engine starts, so enabling
+    ``full_determinism`` on one component (for example, a diffusion actor) does not
+    force batch-invariant kernels or disable TF32 on a co-running non-deterministic
+    vLLM server (for example, an OCR reward worker with ``full_determinism=false``).
+
+    Returns ``True`` if determinism env vars were exported, ``False`` otherwise.
+    """
+    deterministic_rollouts = list(iter_deterministic_rollouts(config))
+    if not deterministic_rollouts:
+        return False
+    seed = 42
+    for rollout_cfg in deterministic_rollouts:
+        configured_seed = rollout_cfg.get("seed", None)
+        if configured_seed is not None:
+            seed = int(configured_seed)
+            break
+    os.environ["VERL_FULL_DETERMINISM"] = "1"
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    return True

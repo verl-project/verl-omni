@@ -99,7 +99,7 @@ def _to_token_list(value: Any) -> list[int] | None:
     return None
 
 
-def _extract_extra_prompt_ids(prompts: list, key: str = "extra_prompt_ids") -> dict[str, list[list[int]]] | None:
+def extract_extra_prompt_ids(prompts: list, key: str = "extra_prompt_ids") -> dict[str, list[list[int]]] | None:
     """Extract per-text-encoder token ids (agent-loop tokenized) from request prompts.
 
     Returns ``{encoder_name: [ids_per_prompt, ...]}`` or None when any request
@@ -362,9 +362,9 @@ class StableDiffusion3PipelineWithLogProb(SD3TokenIdPromptMixin, StableDiffusion
         request_batch = req if isinstance(req, DiffusionRequestBatch) else DiffusionRequestBatch(requests=[req])
         return_batch = isinstance(req, DiffusionRequestBatch)
         req_prompts = request_batch.prompts or []
-        extra_prompt_ids = _extract_extra_prompt_ids(req_prompts)
+        extra_prompt_ids = extract_extra_prompt_ids(req_prompts)
         negative_extra_prompt_ids = (
-            _extract_extra_prompt_ids(req_prompts, key="negative_extra_prompt_ids")
+            extract_extra_prompt_ids(req_prompts, key="negative_extra_prompt_ids")
             if extra_prompt_ids is not None
             else None
         )
