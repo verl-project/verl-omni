@@ -550,6 +550,40 @@ def build_multimodal_teacher_prompt(
         multi_modal_data=mm_data,
         mm_processor_kwargs=proc_kwargs,
     )
+    # Guard against 1-2 token BPE/chat-template boundary overshoot exceeding max_model_len.
+    if effective_budget is not None and len(teacher_prompt_ids) > effective_budget:
+        overshoot = len(teacher_prompt_ids) - effective_budget
+        tighter_added = (allowed_added_tokens if allowed_added_tokens is not None else 0) - overshoot
+        fitted_text, _, context_retained = _fit_privileged_text_to_budget(
+            privileged_text,
+            reprompt_template=cfg.reprompt_template,
+            tokenizer=tokenizer,
+            allowed_added_tokens=tighter_added,
+        )
+        trimmed = True
+        if context_retained:
+            teacher_messages = reprompt_multimodal_messages(
+                raw_prompt,
+                fitted_text,
+                reprompt_template=cfg.reprompt_template,
+            )
+            teacher_prompt_ids = _tokenize_teacher_prompt(
+                teacher_messages,
+                tokenizer=tokenizer,
+                processor=processor,
+                multi_modal_data=mm_data,
+                mm_processor_kwargs=proc_kwargs,
+            )
+        if not context_retained or len(teacher_prompt_ids) > effective_budget:
+            return RepromptedTeacherSample(
+                teacher_messages=raw_prompt,
+                teacher_prompt_ids=list(student_prompt_ids),
+                multi_modal_data=mm_data,
+                mm_processor_kwargs=proc_kwargs,
+                added_prompt_tokens=0,
+                trimmed_context=True,
+                context_retained=False,
+            )
     return RepromptedTeacherSample(
         teacher_messages=teacher_messages,
         teacher_prompt_ids=teacher_prompt_ids,

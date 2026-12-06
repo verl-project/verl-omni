@@ -1132,10 +1132,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             data["teacher_unembeds"] = NonTensorData(self._teacher_unembeds)
             data["teacher_key_to_id"] = NonTensorData({key: i for i, key in enumerate(self._teacher_key_vocab)})
         output = self.actor.train_mini_batch(data=data)
-        if self._ema_teacher_state is not None:
+        ema_state = getattr(self, "_ema_teacher_state", None)
+        if ema_state is not None:
             actor_module = self._get_actor_ema_module()
             if actor_module is not None:
-                self._ema_teacher_state.update(actor_module)
+                ema_state.update(actor_module)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

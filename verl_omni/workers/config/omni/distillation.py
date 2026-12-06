@@ -52,7 +52,8 @@ SELF_DISTILLATION_MODES = ("sdpo", "opsd", "auto")
 SELF_TEACHER_SOURCES = ("policy", "ema")
 
 DEFAULT_SELF_DISTILLATION_TEMPLATE = (
-    "\n\n[Additional reference context for verification — answer the original request directly.]\n{context}"
+    "\n\nUse the following additional information to guide your reasoning and produce a correct response:\n"
+    "{context}\n\nProvide a clear, accurate response directly without mentioning the hint."
 )
 
 

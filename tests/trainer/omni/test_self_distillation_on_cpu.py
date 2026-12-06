@@ -878,7 +878,12 @@ class TestSelfDistillationTrainerWiring:
         trainer.tokenizer = tok
         trainer.processor = None
         trainer.global_steps = 3
-        trainer.config = OmegaConf.create({"data": {"mm_processor_kwargs": {}}})
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "actor_rollout_ref": {"rollout": {"name": "vllm_omni"}},
+            }
+        )
         trainer.distillation_config = OmniDistillationConfig(
             enabled=True,
             nnodes=0,
@@ -919,6 +924,9 @@ class TestSelfDistillationTrainerWiring:
                 return True
 
         class _FakeCheckpointMgr:
+            def sleep_replicas(self) -> None:
+                events.append("sleep")
+
             def update_weights(self, step: int) -> None:
                 events.append(f"sync:{step}")
 
@@ -939,12 +947,22 @@ class TestSelfDistillationTrainerWiring:
         trainer.get_llm_client = lambda: _FakeLLMClient()
 
         batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train", fields=list(tq_data.keys()))
+        # With colocated replicas initially awake, EMA scoring sleeps them before swapping/syncing.
         with (
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
         ):
-            trainer._compute_self_teacher_log_probs(batch, {})
+            trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=False)
 
+        assert events == ["sleep", "swap:True", "sync:3", "resume", "generate", "swap:False"]
+
+        # When colocated replicas are already asleep (colocated_rm=True), skip extra sleep.
+        events.clear()
+        with (
+            patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
+            patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
+        ):
+            trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=True)
         assert events == ["swap:True", "sync:3", "resume", "generate", "swap:False"]
 
         # Verify live weights are still restored even when scoring raises.
@@ -960,7 +978,7 @@ class TestSelfDistillationTrainerWiring:
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
             pytest.raises(RuntimeError, match="server error"),
         ):
-            trainer._compute_self_teacher_log_probs(batch, {})
+            trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=True)
         assert events == ["swap:True", "sync:3", "resume", "generate_fail", "swap:False"]
 
     def test_separate_async_supports_policy_and_rejects_ema_teacher_source(self):
@@ -969,7 +987,12 @@ class TestSelfDistillationTrainerWiring:
         trainer.tokenizer = tok
         trainer.processor = None
         trainer.standalone_server_manager = object()
-        trainer.config = OmegaConf.create({"data": {"mm_processor_kwargs": {}}})
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "actor_rollout_ref": {"rollout": {"name": "vllm_omni"}},
+            }
+        )
 
         # EMA must raise at trainer init on omni_separate_async before step 1 runs.
         trainer.config = OmegaConf.create(
@@ -1015,8 +1038,17 @@ class TestSelfDistillationTrainerWiring:
         with pytest.raises(ValueError, match="max_logprobs"):
             trainer._init_teacher_loop_manager()
 
-        # Policy self-distillation works on separate_async via standalone get_llm_client().
-        trainer.config = OmegaConf.create({"data": {"mm_processor_kwargs": {}}})
+        # Policy self-distillation on separate_async must request the base LLMServerClient
+        # (not FullyAsyncLLMServerClient) from standalone_server_manager so prompt_ids/prompt_logprobs survive.
+        from verl.workers.rollout.llm_server import LLMServerClient
+        from verl.workers.rollout.replica import TokenOutput
+
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "actor_rollout_ref": {"rollout": {"name": "vllm_omni"}},
+            }
+        )
         batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
         trainer.distillation_config = OmniDistillationConfig(
             enabled=True,
@@ -1044,21 +1076,47 @@ class TestSelfDistillationTrainerWiring:
             batch_size=[1],
         )
 
-        class _FakeStandaloneClient:
-            async def generate(self, **kwargs):
+        class _FakeRemoteGenerate:
+            def remote(self, **kwargs):
                 seq_len = len(kwargs["prompt_ids"])
                 topk = kwargs["sampling_params"]["prompt_logprobs"]
                 ids = [[pos * 10 + k for k in range(topk)] for pos in range(seq_len)]
                 lps = [[-0.25 for _ in range(topk)] for _ in range(seq_len)]
-                return SimpleNamespace(extra_fields={"prompt_ids": ids, "prompt_logprobs": lps})
 
-        trainer.get_llm_client = lambda: _FakeStandaloneClient()
+                async def _done():
+                    return TokenOutput(
+                        token_ids=[1],
+                        extra_fields={"prompt_ids": ids, "prompt_logprobs": lps},
+                    )
+
+                return _done()
+
+        real_client = LLMServerClient(config=trainer.config, load_balancer_handle=None)
+
+        async def _acquire(request_id, **kwargs):
+            return "s0", SimpleNamespace(generate=_FakeRemoteGenerate())
+
+        def _release(server_id, **kwargs):
+            return None
+
+        real_client._acquire_server = _acquire
+        real_client._release_server = _release
+
+        client_cls_calls: list[object] = []
+
+        class _FakeStandaloneManager:
+            def get_client(self, client_cls=None, **kwargs):
+                client_cls_calls.append(client_cls)
+                return real_client
+
+        trainer.standalone_server_manager = _FakeStandaloneManager()
         metrics: dict[str, float] = {}
         with (
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
         ):
             trainer._compute_self_teacher_log_probs(batch, metrics)
+        assert client_cls_calls == [None]
         assert metrics["self_distillation/valid_ratio"] == pytest.approx(1.0)
         assert metrics["self_distillation/source_reference_ratio"] == pytest.approx(1.0)
 
@@ -1340,3 +1398,144 @@ class TestSelfDistillationTrainerWiring:
             pytest.raises(RuntimeError, match="bad media url"),
         ):
             asyncio.run(trainer._resolve_self_teacher_multimodal_data(raw_prompt, None))
+
+    def test_step_once_colocated_rm_ema_avoids_redundant_wake_and_separate_async_ends_sample_in_gen(self):
+        def _make_trainer(cls, *, colocated_rm: bool, is_separate_async: bool, teacher_source: str):
+            events: list[str] = []
+            trainer = cls.__new__(cls)
+            trainer.global_steps = 1
+            trainer.use_reference_policy = False
+            trainer.use_critic = False
+            trainer.config = OmegaConf.create(
+                {
+                    "actor_rollout_ref": {"rollout": {"temperature": 1.0}},
+                    "trainer": {"critic_warmup": 0},
+                }
+            )
+            trainer.distillation_config = OmniDistillationConfig(
+                enabled=True,
+                nnodes=0,
+                n_gpus_per_node=0,
+                distillation_loss=OmniDistillationLossConfig(loss_mode="forward_kl_topk", topk=2),
+                self_teacher=SelfDistillationConfig(enabled=True, mode="sdpo", teacher_source=teacher_source),
+            )
+            trainer.standalone_server_manager = object() if is_separate_async else None
+            trainer.reward_loop_manager = SimpleNamespace(
+                reward_loop_worker_handles=None if colocated_rm else ["rm_worker"]
+            )
+            batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
+            trainer.replay_buffer = SimpleNamespace(sample=lambda **kw: (batch, {}))
+            trainer.on_sample_begin = lambda: events.append("sample_begin")
+            trainer.on_sample_end = lambda: events.append("sample_end")
+            trainer._compute_reward_colocate = lambda b, metrics: events.append("reward") or b
+            trainer.checkpoint_manager = SimpleNamespace(
+                update_weights=lambda step: events.append(f"sync:{step}"),
+                resume_generation_replicas=lambda: events.append("resume"),
+            )
+
+            def _fake_self_teacher(b, metrics, *, replicas_asleep=False):
+                events.append(f"self_teacher:asleep={replicas_asleep}")
+                trainer._self_teacher_replicas_awake = not replicas_asleep or teacher_source == "ema"
+                return b
+
+            trainer._compute_self_teacher_log_probs = _fake_self_teacher
+            trainer._balance_batch = lambda b, metrics: b
+            trainer._compute_old_log_prob = lambda b, metrics: b
+            trainer._compute_advantage = lambda b, metrics: b
+            trainer._update_actor = lambda b, metrics: b
+            return trainer, events
+
+        # 1. omni_sync + colocated_rm + ema: sleeps in gen, skips live wake before self_teacher, sleeps after.
+        t_ema, ev_ema = _make_trainer(
+            OmniPPOTrainerSync, colocated_rm=True, is_separate_async=False, teacher_source="ema"
+        )
+        t_ema._step_once({}, {}, sample_batch_size=1)
+        assert ev_ema == ["sample_begin", "sample_end", "reward", "self_teacher:asleep=True", "sample_end"]
+
+        # 2. omni_separate_async: on_sample_end runs inside gen (before self_teacher), not deferred past it.
+        t_async, ev_async = _make_trainer(
+            OmniPPOTrainerSeparateAsync, colocated_rm=False, is_separate_async=True, teacher_source="policy"
+        )
+        t_async._step_once({}, {}, sample_batch_size=1)
+        assert ev_async == ["sample_begin", "sample_end", "self_teacher:asleep=False"]
+
+    def test_post_tokenization_budget_overshoot_shrinks_or_falls_back(self):
+        class _OvershootTokenizer(_DummyTokenizer):
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                # Inject 3 extra boundary tokens when reprompted so pre-tokenization estimate undercounts.
+                text = super().apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=add_generation_prompt
+                )
+                if "CTX:" in text:
+                    text = text + " b1 b2 b3"
+                return self.encode(text) if tokenize else text
+
+        tok = _OvershootTokenizer()
+        cfg = SelfDistillationConfig(enabled=True, mode="opsd", reprompt_template=" CTX: {context}")
+        student_ids = tok.encode("<user> q <assistant>")
+        raw_prompt = [{"role": "user", "content": "q"}]
+        # Allow enough budget that the 1-pass shrink still fits within max_prompt_tokens.
+        max_tokens = len(student_ids) + 7
+        res = build_multimodal_teacher_prompt(
+            raw_prompt=raw_prompt,
+            student_prompt_ids=student_ids,
+            privileged_text="w1 w2 w3 w4 w5 w6",
+            tokenizer=tok,
+            config=cfg,
+            max_prompt_tokens=max_tokens,
+        )
+        assert res.context_retained is True
+        assert res.trimmed_context is True
+        assert len(res.teacher_prompt_ids) <= max_tokens
+
+        # When even the shortest context overshoots due to boundary tokens, fall back cleanly.
+        tight = build_multimodal_teacher_prompt(
+            raw_prompt=raw_prompt,
+            student_prompt_ids=student_ids,
+            privileged_text="w1 w2",
+            tokenizer=tok,
+            config=cfg,
+            max_prompt_tokens=len(student_ids) + 3,
+        )
+        assert tight.context_retained is False
+        assert tight.teacher_prompt_ids == student_ids
+
+    def test_update_actor_reads_rollout_correction_score_centering_and_template_unified(self):
+        from pathlib import Path
+
+        trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
+        trainer.config = OmegaConf.create(
+            {
+                "actor_rollout_ref": {
+                    "actor": {
+                        "calculate_entropy": False,
+                        "entropy_coeff": 0.0,
+                        "ppo_mini_batch_size": 2,
+                        "ppo_epochs": 1,
+                        "data_loader_seed": 0,
+                        "shuffle": False,
+                        "policy_loss": {"rollout_correction": {"score_centering": True}},
+                    },
+                    "rollout": {"n": 2, "temperature": 1.0},
+                },
+                "distillation": {"enabled": True, "self_teacher": {"enabled": True}},
+            }
+        )
+        trainer.distillation_config = OmniDistillationConfig(
+            enabled=True,
+            nnodes=0,
+            n_gpus_per_node=0,
+            distillation_loss=OmniDistillationLossConfig(loss_mode="forward_kl_topk", topk=4),
+            self_teacher=SelfDistillationConfig(enabled=True, mode="sdpo"),
+        )
+        trainer.actor_rollout_wg = MagicMock()
+        trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.1}}
+        batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
+        trainer._update_actor(batch, {})
+        assert batch.extra_info["score_centering"] is True
+
+        # Verify SelfDistillationConfig default template matches YAML defaults.
+        repo_root = Path(__file__).resolve().parents[3]
+        for yaml_name in ("omni_trainer.yaml", "omni_megatron_trainer.yaml"):
+            cfg = OmegaConf.load(repo_root / "verl_omni" / "trainer" / "config" / yaml_name)
+            assert cfg.distillation.self_teacher.reprompt_template == SelfDistillationConfig().reprompt_template

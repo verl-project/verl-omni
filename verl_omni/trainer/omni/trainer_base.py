@@ -547,9 +547,46 @@ class OmniPPOTrainer(PPOTrainer):
             )
         return raw_prompts[index]
 
-    def _run_self_teacher_scoring(self, self_cfg, has_any_teacher_query: bool, score_all_coro):
-        if not (self_cfg.teacher_source == "ema" and has_any_teacher_query):
-            return asyncio.run(score_all_coro())
+    def _get_self_teacher_llm_client(self):
+        """Return an ``LLMServerClient`` that forwards ``prompt_ids`` and ``prompt_logprobs``.
+
+        In ``omni_separate_async``, ``get_llm_client()`` returns
+        ``FullyAsyncLLMServerClient``, whose ``generate()`` drops prompt-logprob
+        ``extra_fields``; request the base client from ``standalone_server_manager``.
+        """
+        standalone_mgr = getattr(self, "standalone_server_manager", None)
+        if standalone_mgr is not None:
+            return standalone_mgr.get_client()
+        return self.get_llm_client()
+
+    def _wake_colocated_rollout_replicas(self) -> None:
+        self.checkpoint_manager.update_weights(getattr(self, "global_steps", 0))
+        resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
+        if callable(resume_fn):
+            resume_fn()
+
+    def _run_self_teacher_scoring(
+        self,
+        self_cfg,
+        has_any_teacher_query: bool,
+        score_all_coro,
+        *,
+        replicas_asleep: bool = False,
+    ) -> tuple[list, bool]:
+        """Run self-teacher scoring and return ``(results, replicas_awake_after)``."""
+        is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        if not has_any_teacher_query:
+            return asyncio.run(score_all_coro()), not replicas_asleep
+
+        if self_cfg.teacher_source != "ema":
+            if replicas_asleep and not is_separate_async:
+                self._wake_colocated_rollout_replicas()
+                return asyncio.run(score_all_coro()), True
+            return asyncio.run(score_all_coro()), not replicas_asleep
+
+        # Colocated rollout replicas must be asleep before syncing swapped EMA weights.
+        if not replicas_asleep and not is_separate_async:
+            self.checkpoint_manager.sleep_replicas()
         try:
             swap_res = self.actor_rollout_wg.swap_ema_weights(use_ema=True)
             swap_flags = list(swap_res) if isinstance(swap_res, list | tuple) else [swap_res]
@@ -557,15 +594,12 @@ class OmniPPOTrainer(PPOTrainer):
                 raise RuntimeError(
                     f"EMA self-teacher swap failed on one or more actor ranks (swap_ema_weights={swap_res!r})."
                 )
-            self.checkpoint_manager.update_weights(getattr(self, "global_steps", 0))
-            resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
-            if callable(resume_fn):
-                resume_fn()
-            return asyncio.run(score_all_coro())
+            self._wake_colocated_rollout_replicas()
+            return asyncio.run(score_all_coro()), True
         finally:
             self.actor_rollout_wg.swap_ema_weights(use_ema=False)
 
-    def _compute_self_teacher_log_probs(self, batch, metrics: dict):
+    def _compute_self_teacher_log_probs(self, batch, metrics: dict, *, replicas_asleep: bool = False):
         """Build reprompted multimodal teacher sequences and score them on the student's rollout server."""
         self_cfg = self.distillation_config.self_teacher
         fb_key = self_cfg.environment_feedback_key
@@ -643,7 +677,7 @@ class OmniPPOTrainer(PPOTrainer):
         }
         default_mm_kwargs = dict(self.config.data.get("mm_processor_kwargs", {}) or {})
         effective_rollout_limit = self._resolve_self_teacher_rollout_limit()
-        llm_client = self.get_llm_client()
+        llm_client = self._get_self_teacher_llm_client()
 
         def _neutral_row(student_prompt_len: int, response_len: int):
             neutral_ids, neutral_lps = build_neutral_teacher_outputs(
@@ -719,7 +753,12 @@ class OmniPPOTrainer(PPOTrainer):
         async def _score_all():
             return await asyncio.gather(*[_score_one(i) for i in range(batch_size)])
 
-        results = self._run_self_teacher_scoring(self_cfg, any(d.has_context for d in decisions), _score_all)
+        results, self._self_teacher_replicas_awake = self._run_self_teacher_scoring(
+            self_cfg,
+            any(d.has_context for d in decisions),
+            _score_all,
+            replicas_asleep=replicas_asleep,
+        )
 
         teacher_ids_list = [row[0] for row in results]
         teacher_logprobs_list = [row[1] for row in results]
@@ -771,7 +810,7 @@ class OmniPPOTrainer(PPOTrainer):
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            if colocated_rm:
+            if colocated_rm or is_separate_async:
                 self.on_sample_end()
 
         # 2. [OPTIONAL] compute reward score with colocated reward model
@@ -780,15 +819,14 @@ class OmniPPOTrainer(PPOTrainer):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
 
         # 2.5 [DIFF vs upstream] score reprompted self-teacher sequences on student rollout servers
-        if colocated_rm and not is_separate_async:
-            with marked_timer("self_teacher_wake", timing_raw, color="magenta"):
-                self.checkpoint_manager.update_weights(self.global_steps)
-                resume_fn = getattr(self.checkpoint_manager, "resume_generation_replicas", None)
-                if callable(resume_fn):
-                    resume_fn()
+        replicas_asleep = colocated_rm and not is_separate_async
         with marked_timer("self_teacher", timing_raw, color="magenta"):
-            batch = self._compute_self_teacher_log_probs(batch, metrics=metrics)
-        if not colocated_rm or not is_separate_async:
+            batch = self._compute_self_teacher_log_probs(
+                batch,
+                metrics=metrics,
+                replicas_asleep=replicas_asleep,
+            )
+        if not is_separate_async and getattr(self, "_self_teacher_replicas_awake", not replicas_asleep):
             self.on_sample_end()
 
         # 3. balance batch across data parallel groups
@@ -858,7 +896,7 @@ class OmniPPOTrainer(PPOTrainer):
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
         score_centering = OmegaConf.select(
-            self.config, "actor_rollout_ref.actor.policy_loss.score_centering", default=None
+            self.config, "actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering", default=None
         )
         extra_info = {
             "calculate_entropy": calculate_entropy,
