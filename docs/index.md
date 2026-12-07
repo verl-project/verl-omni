@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/03/2026
+Last updated: 12/07/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -136,6 +136,13 @@ perf/offline_microbatch_tuner.md
 perf/diffusion_mfu.md
 perf/profiler.md
 perf/diffusion_consistency.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Design Proposals
+
+design/audio_video_data_plane.md
 ```
 
 ```{toctree}
