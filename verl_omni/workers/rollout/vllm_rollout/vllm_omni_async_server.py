@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, Optional
 
@@ -72,6 +72,15 @@ _ENGINE_ARGS_DEFAULTS: dict | None = None
 
 
 def _engine_step_execution_mode(engine: Any) -> bool | None:
+    get_od_config = getattr(engine, "get_diffusion_od_config", None)
+    if callable(get_od_config):
+        od_config = get_od_config()
+        step_execution = getattr(od_config, "step_execution", None)
+        if step_execution is True or getattr(od_config, "streaming_output", False) is True:
+            return True
+        if isinstance(step_execution, bool):
+            return False
+
     stage_configs = getattr(getattr(engine, "engine", None), "stage_configs", None)
     if isinstance(stage_configs, Sequence) and not isinstance(stage_configs, str | bytes):
         diffusion_stages = [stage for stage in stage_configs if getattr(stage, "stage_type", None) == "diffusion"]
@@ -81,25 +90,32 @@ def _engine_step_execution_mode(engine: Any) -> bool | None:
             for config in diffusion_configs
         ):
             return True
-        if diffusion_configs and all(
-            isinstance(getattr(config, "step_execution", None), bool) for config in diffusion_configs
-        ):
-            return False
-        if any(
-            value is True and isinstance(key, str) and key.replace("-", "_") in _DIFFUSION_STEP_EXECUTION_KEYS
-            for stage in diffusion_stages
-            for engine_args in (getattr(stage, "yaml_engine_args", None), getattr(stage, "engine_args", None))
-            if isinstance(engine_args, Mapping)
-            for key, value in engine_args.items()
-        ):
-            return True
-
-    get_od_config = getattr(engine, "get_diffusion_od_config", None)
-    if callable(get_od_config):
-        od_config = get_od_config()
-        if getattr(od_config, "step_execution", False) is True or getattr(od_config, "streaming_output", False) is True:
-            return True
+        for stage in diffusion_stages:
+            engine_args = (getattr(stage, "yaml_engine_args", None), getattr(stage, "engine_args", None))
+            args_sources = (
+                *engine_args,
+                getattr(stage, "engine_extras", None),
+                *(args.get("engine_extras") for args in engine_args if isinstance(args, Mapping)),
+            )
+            if any(
+                value is True and isinstance(key, str) and key.replace("-", "_") in _DIFFUSION_STEP_EXECUTION_KEYS
+                for args in args_sources
+                if isinstance(args, Mapping)
+                for key, value in args.items()
+            ):
+                return True
     return None
+
+
+async def _gather_shielded(*awaitables: Awaitable[Any]) -> list[Any]:
+    """Settle rollback work before the caller re-raises the original pause failure."""
+    pending = asyncio.gather(*awaitables, return_exceptions=True)
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+    return pending.result()
 
 
 def _validate_collective_rpc_reply(method: str, result: Any) -> None:
@@ -891,30 +907,28 @@ class vLLMOmniReplica(vLLMReplica):
         return "vllm_omni_"
 
     async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> None:
-        """Pause generation across all server actors in the replica."""
+        """Pause generation in keep mode across all server actors in the replica."""
+        if mode != "keep":
+            raise ValueError(
+                f"vLLMOmniReplica.pause_generation only supports mode='keep', got {mode!r}; "
+                "use abort_all_requests() instead."
+            )
         servers = tuple(self.servers)
         if not servers:
-            return
-        if mode != "keep":
-            await asyncio.gather(
-                *(
-                    server.pause_generation.remote(mode=mode, reset_prefix_cache=reset_prefix_cache)
-                    for server in servers
-                )
-            )
             return
 
         async def _pause_server(server: Any) -> Any:
             return await server.pause_generation.remote(mode=mode, reset_prefix_cache=reset_prefix_cache)
 
         tasks = [asyncio.create_task(_pause_server(server)) for server in servers]
+        pending_pauses = asyncio.gather(*tasks, return_exceptions=True)
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.shield(pending_pauses)
         except asyncio.CancelledError:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await _gather_shielded(pending_pauses)
             await self._resume_servers_after_failed_keep_pause(servers)
             raise
 
@@ -924,9 +938,10 @@ class vLLMOmniReplica(vLLMReplica):
             raise failures[0]
 
     async def _resume_servers_after_failed_keep_pause(self, servers: tuple[Any, ...]) -> None:
-        resume_results = await asyncio.gather(
-            *(server.resume_generation.remote() for server in servers), return_exceptions=True
-        )
+        async def _resume_server(server: Any) -> Any:
+            return await server.resume_generation.remote()
+
+        resume_results = await _gather_shielded(*(_resume_server(server) for server in servers))
         for idx, result in enumerate(resume_results):
             if isinstance(result, BaseException):
                 logger.warning("Failed to resume server %d after keep-pause failure: %r", idx, result)

@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import logging
+from collections.abc import Awaitable
 from typing import Any
 
 import ray
@@ -81,6 +82,17 @@ def _flatten_flush_stream(flushes):
             yield f"{name}#{flush_idx}", tensor
 
 
+async def _gather_shielded(*awaitables: Awaitable[Any]) -> list[Any]:
+    """Settle rollback work before the caller re-raises the original pause failure."""
+    pending = asyncio.gather(*awaitables, return_exceptions=True)
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+    return pending.result()
+
+
 class OmniCheckpointEngineManager(CheckpointEngineManager):
     """Coordinate rollout pausing and LoRA metadata for weight sync."""
 
@@ -99,13 +111,14 @@ class OmniCheckpointEngineManager(CheckpointEngineManager):
                 return
 
             pause_tasks = [asyncio.create_task(replica.pause_generation(mode="keep")) for replica in replicas]
+            pending_pauses = asyncio.gather(*pause_tasks, return_exceptions=True)
             try:
-                pause_results = await asyncio.gather(*pause_tasks, return_exceptions=True)
+                pause_results = await asyncio.shield(pending_pauses)
             except asyncio.CancelledError:
                 for task in pause_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*pause_tasks, return_exceptions=True)
+                await _gather_shielded(pending_pauses)
                 await self._resume_after_failed_keep_pause(replicas)
                 raise
 
@@ -117,9 +130,10 @@ class OmniCheckpointEngineManager(CheckpointEngineManager):
             await super().abort_replicas(reject_request=reject_request)
 
     async def _resume_after_failed_keep_pause(self, replicas: tuple[Any, ...]) -> None:
-        resume_results = await asyncio.gather(
-            *(replica.resume_generation() for replica in replicas), return_exceptions=True
-        )
+        async def _resume_replica(replica: Any) -> Any:
+            return await replica.resume_generation()
+
+        resume_results = await _gather_shielded(*(_resume_replica(replica) for replica in replicas))
         for idx, result in enumerate(resume_results):
             if isinstance(result, BaseException):
                 logger.warning("Failed to resume replica %d after keep-pause failure: %r", idx, result)

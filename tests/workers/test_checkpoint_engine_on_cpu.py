@@ -61,13 +61,22 @@ async def test_abort_replicas_keeps_requests() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_resume", [False, True], ids=["rollback-succeeds", "rollback-fails"])
+@pytest.mark.parametrize(
+    ("fail_resume", "cancel_during_resume"),
+    [
+        pytest.param(False, False, id="rollback-succeeds"),
+        pytest.param(True, False, id="rollback-fails"),
+        pytest.param(False, True, id="caller-cancelled-during-rollback"),
+    ],
+)
 async def test_abort_replicas_keep_rolls_back_after_all_pause_attempts_settle(
-    fail_resume: bool, caplog: pytest.LogCaptureFixture
+    fail_resume: bool, cancel_during_resume: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     second_pause_failed = asyncio.Event()
     allow_first_pause_to_settle = asyncio.Event()
     first_pause_settled = asyncio.Event()
+    resume_started = asyncio.Event()
+    allow_resumes_to_finish = asyncio.Event()
     pause_error = TimeoutError("pause barrier timed out")
     resume_error = RuntimeError("dead replica") if fail_resume else None
     resume_after_pause: list[bool] = []
@@ -87,8 +96,11 @@ async def test_abort_replicas_keep_rolls_back_after_all_pause_attempts_settle(
         task.add_done_callback(mark_second_pause_done)
         raise pause_error
 
-    def resume_replica(error: RuntimeError | None = None) -> None:
-        resume_after_pause.append(first_pause_settled.is_set())
+    async def resume_replica(error: RuntimeError | None = None) -> None:
+        pause_settled = first_pause_settled.is_set()
+        resume_started.set()
+        await allow_resumes_to_finish.wait()
+        resume_after_pause.append(pause_settled)
         if error is not None:
             raise error
 
@@ -104,8 +116,18 @@ async def test_abort_replicas_keep_rolls_back_after_all_pause_attempts_settle(
     manager = OmniCheckpointEngineManager(CheckpointEngineConfig(), object(), replicas, pause_mode="keep")
     with closing(manager):
         pause_task = asyncio.create_task(manager.abort_replicas())
-        await asyncio.wait_for(second_pause_failed.wait(), timeout=5)
-        allow_first_pause_to_settle.set()
+        try:
+            await asyncio.wait_for(second_pause_failed.wait(), timeout=5)
+            allow_first_pause_to_settle.set()
+            if cancel_during_resume:
+                await asyncio.wait_for(resume_started.wait(), timeout=5)
+                for _ in range(2):
+                    assert pause_task.cancel()
+                    await asyncio.sleep(0)
+                    assert not pause_task.done()
+        finally:
+            allow_first_pause_to_settle.set()
+            allow_resumes_to_finish.set()
         with pytest.raises(TimeoutError, match="pause barrier timed out") as error:
             await asyncio.wait_for(pause_task, timeout=5)
 
@@ -123,10 +145,36 @@ async def test_abort_replicas_keep_rolls_back_after_all_pause_attempts_settle(
 
 
 @pytest.mark.asyncio
+async def test_abort_replicas_keep_rolls_back_after_sync_resume_failure(caplog: pytest.LogCaptureFixture) -> None:
+    pause_error = TimeoutError("pause barrier timed out")
+    resume_error = RuntimeError("sync submit boom")
+    first_resume = Mock(side_effect=resume_error)
+    second_resume = AsyncMock()
+    replicas = [
+        SimpleNamespace(pause_generation=AsyncMock(), resume_generation=first_resume),
+        SimpleNamespace(pause_generation=AsyncMock(side_effect=pause_error), resume_generation=second_resume),
+    ]
+    manager = OmniCheckpointEngineManager(CheckpointEngineConfig(), object(), replicas, pause_mode="keep")
+    with closing(manager), pytest.raises(TimeoutError, match="pause barrier timed out") as error:
+        await manager.abort_replicas()
+
+    assert error.value is pause_error
+    first_resume.assert_called_once_with()
+    second_resume.assert_awaited_once_with()
+    assert (
+        OmniCheckpointEngineManager.__module__,
+        logging.WARNING,
+        f"Failed to resume replica 0 after keep-pause failure: {resume_error!r}",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
 async def test_abort_replicas_keep_resumes_original_replicas_on_caller_cancellation() -> None:
     first_pause_settled = asyncio.Event()
     second_pause_started = asyncio.Event()
     second_pause_cancelled = asyncio.Event()
+    allow_second_pause_to_settle = asyncio.Event()
+    second_pause_settled = asyncio.Event()
     resume_started = asyncio.Event()
     allow_resumes_to_finish = asyncio.Event()
     resumed_after_pauses_settled: list[bool] = []
@@ -140,10 +188,12 @@ async def test_abort_replicas_keep_resumes_original_replicas_on_caller_cancellat
             await asyncio.Future()
         except asyncio.CancelledError:
             second_pause_cancelled.set()
+            await allow_second_pause_to_settle.wait()
+            second_pause_settled.set()
             raise
 
     async def resume_replica() -> None:
-        pauses_settled = first_pause_settled.is_set() and second_pause_cancelled.is_set()
+        pauses_settled = first_pause_settled.is_set() and second_pause_settled.is_set()
         resume_started.set()
         await allow_resumes_to_finish.wait()
         resumed_after_pauses_settled.append(pauses_settled)
@@ -158,15 +208,25 @@ async def test_abort_replicas_keep_resumes_original_replicas_on_caller_cancellat
     manager = OmniCheckpointEngineManager(CheckpointEngineConfig(), object(), list(replicas), pause_mode="keep")
     with closing(manager):
         pause_task = asyncio.create_task(manager.abort_replicas())
-        await asyncio.wait_for(asyncio.gather(first_pause_settled.wait(), second_pause_started.wait()), timeout=5)
-        manager.replicas[:] = [replacement]
-        pause_task.cancel()
         try:
+            await asyncio.wait_for(asyncio.gather(first_pause_settled.wait(), second_pause_started.wait()), timeout=5)
+            manager.replicas[:] = [replacement]
+            assert pause_task.cancel("original cancellation")
+            await asyncio.wait_for(second_pause_cancelled.wait(), timeout=5)
+            for _ in range(2):
+                assert pause_task.cancel("cancellation while settling")
+                await asyncio.sleep(0)
+                assert not resume_started.is_set()
+            allow_second_pause_to_settle.set()
             await asyncio.wait_for(resume_started.wait(), timeout=5)
-            assert not pause_task.done()
+            for _ in range(2):
+                assert pause_task.cancel("cancellation while resuming")
+                await asyncio.sleep(0)
+                assert not pause_task.done()
         finally:
+            allow_second_pause_to_settle.set()
             allow_resumes_to_finish.set()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError, match="^original cancellation$"):
             await asyncio.wait_for(pause_task, timeout=5)
 
     assert resumed_after_pauses_settled == [True, True]
