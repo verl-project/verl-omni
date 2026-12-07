@@ -11,17 +11,16 @@ Use a checkpoint with `processor`, `text_encoder`, `transformer`, `vae`, and `sc
 If `processor/config.json` is missing, the launcher needs write access to copy it from `text_encoder/config.json`.
 See [GPU dependencies](../../../pyproject.toml) for the current package versions.
 
-The 200-step experiments used PyTorch 2.13.0+cu130, vLLM 0.30.0, Transformers 5.14.1, and a vLLM-Omni
+The 200-step OCR experiment used PyTorch 2.13.0+cu130, vLLM 0.30.0, Transformers 5.14.1, and a vLLM-Omni
 wheel built from `f35e1b592eeb5377b14dc5764e39089aa5321df6` with Diffusers pinned to 0.41.0.
 
 ## Prepare data
 
-Run the commands from the repository root. Set the model paths for both tasks:
+Run the commands from the repository root. Set the generation model path for both tasks:
 
 ```bash
 recipe=examples/diffusionnft_trainer/qwen_image_21
 export QWEN21_MODEL_PATH=/models/Qwen-Image-2.1
-export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
 ```
 
 For OCR, pass training and validation Parquet files. Each row needs a `prompt` with one text user message
@@ -35,14 +34,16 @@ python "$recipe/prepare_ocr_data.py" --train /data/ocr/train.parquet \
 export QWEN21_TRAIN_DATA=/data/qwen21-ocr/train.parquet
 export QWEN21_VAL_DATA=/data/qwen21-ocr/val.parquet
 export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr
+export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
 bash "$recipe/run_qwen_image_21_ocr_lora_v1.sh"
 ```
 
 For editing, place `train.jsonl`, `test.jsonl`, and the images under one directory. Each record needs a text
 `prompt` and one to four ordered `media` entries. Set `modality` to `image`, `role` to `condition`, and
 `uri` to a relative image path. The converter preserves `metadata.global_id` when supplied and uses the
-split and row number otherwise. It keeps the original image bytes for both the actor and the judge.
-The judge scores each output using `sqrt(edit_success * preservation)`.
+split and row number otherwise. It stores the original reference images for generation.
+PickScore compares the generated image with the editing instruction. It scores RGBA images on a white
+background. Set `PICKSCORE_MODEL_PATH` to use a local checkpoint. The default is `yuvalkirstain/PickScore_v1`.
 
 The [UniRL editing split](https://github.com/Tencent-Hunyuan/UniRL/tree/d38b677ad642d3c7c86b1625850d86a6c406f6f1/datasets/image_edit)
 uses this format. For custom data, omit `--data-source` to use the default label `image_edit`, or set your own label.

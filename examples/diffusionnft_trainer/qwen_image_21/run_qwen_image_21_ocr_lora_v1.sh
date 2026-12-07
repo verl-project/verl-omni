@@ -2,14 +2,43 @@
 set -euo pipefail
 
 : "${QWEN21_MODEL_PATH:?Set the local path of the pinned Qwen-Image 2.1 checkpoint}"
-: "${QWEN21_REWARD_MODEL_PATH:?Set the local Qwen3-VL-8B-Instruct checkpoint path}"
-: "${QWEN21_TRAIN_DATA:?Set the OCR training parquet path}"
-: "${QWEN21_VAL_DATA:?Set the held-out OCR parquet path}"
+: "${QWEN21_TRAIN_DATA:?Set the training Parquet path}"
+: "${QWEN21_VAL_DATA:?Set the validation Parquet path}"
 : "${QWEN21_OUTPUT_DIR:?Set a writable local checkpoint directory}"
 
 resolution=${QWEN21_RESOLUTION:-512}
 updates=${QWEN21_UPDATES:-20}
 seed=${QWEN21_SEED:-42}
+
+if [[ "${QWEN21_EDIT_MODE:-0}" == 1 ]]; then
+    task_args=(
+        actor_rollout_ref.rollout.max_prompt_embed_length=32768
+        reward.reward_model.enable=false
+        reward.reward_manager.name=MultiVisualRewardManager
+        +reward.models.pickscore.backend=native
+        "+reward.models.pickscore.model_path=${PICKSCORE_MODEL_PATH:-yuvalkirstain/PickScore_v1}"
+        '+reward.models.pickscore.placement.devices=[0]'
+        +reward.models.pickscore.offload=true
+        +reward.models.pickscore.executor.model=pkg://verl_omni.utils.reward_score.scorers.pickscore:PickScoreScorer
+        +reward.models.pickscore.executor.kwargs.composite_alpha_on_white=true
+        +reward.scorers.pickscore.path=pkg://verl_omni.utils.reward_score.scorers.pickscore
+        +reward.scorers.pickscore.name=compute_score_pickscore_batched
+        +reward.scorers.pickscore.required=true
+        trainer.experiment_name=edit_lora_v1
+    )
+else
+    : "${QWEN21_REWARD_MODEL_PATH:?Set the local Qwen3-VL-8B-Instruct checkpoint path}"
+    task_args=(
+        actor_rollout_ref.rollout.max_prompt_embed_length=2048
+        reward.reward_model.enable=true
+        "reward.reward_model.model_path=$QWEN21_REWARD_MODEL_PATH"
+        reward.reward_model.rollout.name=vllm
+        reward.reward_model.rollout.tensor_model_parallel_size=4
+        reward.custom_reward_function.path=verl_omni/utils/reward_score/genrm_ocr.py
+        reward.custom_reward_function.name=compute_score_ocr
+        trainer.experiment_name=ocr_lora_v1
+    )
+fi
 
 python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.train_files="$QWEN21_TRAIN_DATA" \
@@ -46,7 +75,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.agent.num_workers=4 \
     actor_rollout_ref.rollout.max_num_seqs=1 \
-    actor_rollout_ref.rollout.max_prompt_embed_length=2048 \
     actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA \
     actor_rollout_ref.rollout.enforce_eager=true \
     actor_rollout_ref.rollout.calculate_log_probs=false \
@@ -66,16 +94,9 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     algorithm.old_policy_update_interval=2 \
     algorithm.adv_mode=continuous \
     reward.num_workers=1 \
-    reward.reward_model.enable=true \
-    reward.reward_model.model_path="$QWEN21_REWARD_MODEL_PATH" \
-    reward.reward_model.rollout.name=vllm \
-    reward.reward_model.rollout.tensor_model_parallel_size=4 \
-    reward.custom_reward_function.path=verl_omni/utils/reward_score/genrm_ocr.py \
-    reward.custom_reward_function.name=compute_score_ocr \
     trainer.default_local_dir="$QWEN21_OUTPUT_DIR" \
     trainer.logger='[console]' \
     trainer.project_name=qwen_image_21_diffusion_nft \
-    trainer.experiment_name=ocr_lora_v1 \
     trainer.val_before_train=false \
     trainer.n_gpus_per_node=4 \
     trainer.nnodes=1 \
@@ -84,4 +105,4 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.total_epochs=100 \
     trainer.total_training_steps="$updates" \
     trainer.use_v1=true \
-    trainer.v1.trainer_mode=sync "$@"
+    trainer.v1.trainer_mode=sync "${task_args[@]}" "$@"

@@ -47,7 +47,7 @@ def sample(tmp_path, identifier="example", count=1, prompt="Add a blue hat."):
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
-def test_actor_and_judge_share_ordered_original_bytes(tmp_path, count):
+def test_actor_receives_ordered_original_bytes(tmp_path, count):
     source = sample(tmp_path, count=count)
     original = copy.deepcopy(source)
     row = prepare.convert_record(source, tmp_path, "train", 7)
@@ -55,9 +55,8 @@ def test_actor_and_judge_share_ordered_original_bytes(tmp_path, count):
     assert row["data_source"] == "image_edit"
     assert row["prompt"][0]["content"].count("<image>") == count
     assert row["reward_model"] == {"style": "model", "ground_truth": source["prompt"]}
-    for media, actor, judge in zip(source["media"], row["images"], row["extra_info"]["reference_images"], strict=True):
-        assert actor["bytes"] == judge["bytes"] == (tmp_path / media["uri"]).read_bytes()
-        assert actor is not judge
+    for media, actor in zip(source["media"], row["images"], strict=True):
+        assert actor["bytes"] == (tmp_path / media["uri"]).read_bytes()
         with Image.open(BytesIO(actor["bytes"])) as image:
             assert image.size == (3, 2) and image.mode == "RGBA"
     assert row["extra_info"]["index"] == "example"
@@ -124,4 +123,4 @@ def test_conversion_preserves_splits_order_and_repeated_images(tmp_path):
             assert row["extra_info"]["split"] == split
             assert json.loads(row["extra_info"]["source_record"]) == source
             assert row["reward_model"] == {"style": "model", "ground_truth": source["prompt"]}
-            assert row["images"] == row["extra_info"]["reference_images"]
+            assert row["images"] == [{"bytes": (tmp_path / media["uri"]).read_bytes()} for media in source["media"]]

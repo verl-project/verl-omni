@@ -26,7 +26,7 @@ from PIL import Image
 def convert_record(
     sample: dict, input_dir: Path, split: str, source_index: int, *, data_source: str = "image_edit"
 ) -> dict:
-    """Preserve the instruction and reference images for the actor and edit scorer."""
+    """Preserve the conditioning images and the instruction used for scoring."""
     instruction = sample.get("prompt")
     if not isinstance(instruction, str) or not instruction.strip():
         raise ValueError("The editing prompt must be nonempty text.")
@@ -63,8 +63,7 @@ def convert_record(
         "data_source": data_source,
         "prompt": [{"role": "user", "content": prompt}],
         "negative_prompt": [{"role": "user", "content": " "}],
-        # RLHFDataset mutates the actor image dictionary. The scorer needs a separate copy.
-        "images": [dict(reference) for reference in references],
+        "images": references,
         "reward_model": {"style": "model", "ground_truth": instruction},
         "extra_info": {
             "index": sample_id,
@@ -72,7 +71,6 @@ def convert_record(
             "split": split,
             "source_index": source_index,
             "source_record": json.dumps(sample, ensure_ascii=False),
-            "reference_images": references,
         },
     }
 

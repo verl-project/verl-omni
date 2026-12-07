@@ -56,12 +56,14 @@ def to_rgb_image(image) -> Image.Image:
     return image.convert("RGB")
 
 
-def decoded_reward_image(solution_image, extra_info: dict | None, *, scorer: str) -> Image.Image:
+def decoded_reward_image(
+    solution_image, extra_info: dict | None, *, scorer: str, alpha_background: tuple[int, int, int] | None = None
+) -> Image.Image:
     """Select the one declared decoded image; latent responses are rejected."""
     frames = visual_reward_frames(solution_image, extra_info or {})
     if len(frames) != 1:
         raise ValueError(f"{scorer} requires a single decoded image")
-    return image_tensor_to_pil(frames[0])
+    return image_tensor_to_pil(frames[0], alpha_background=alpha_background)
 
 
 class RequestBatcher:

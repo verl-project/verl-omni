@@ -153,6 +153,21 @@ def test_registered_score_batch_scores_on_cpu(fake_inferencer):
         assert result["pickscore_raw"] == pytest.approx(expected)
 
 
+def test_score_batch_can_composite_rgba_over_white(fake_inferencer):
+    rgba = torch.zeros(4, 1, 1, dtype=torch.uint8)
+    default = port.PickScoreScorer()
+    default.load(torch.device("cpu"))
+    request = _request("cat", seed=0, solution_image=rgba)
+    assert default.score_batch([request])[0]["score"] == pytest.approx(100.0 / 26.0)
+
+    scorer = port.PickScoreScorer(composite_alpha_on_white=True)
+    scorer.load(torch.device("cpu"))
+    results = scorer.score_batch([request, {**request, "solution_image": rgba[:3]}])
+    assert results[0]["score"] == 0.0
+    assert results[1]["score"] == pytest.approx(100.0 / 26.0)
+    torch.testing.assert_close(rgba, torch.zeros_like(rgba))
+
+
 def test_score_batch_isolates_per_request_failures_and_keeps_request_order(fake_inferencer):
     scorer = port.PickScoreScorer()
     scorer.load(torch.device("cpu"))
