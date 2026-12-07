@@ -57,7 +57,6 @@ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
-from verl.utils.profiler.nvtx_profile import RAY_NSIGHT_LOG_DIR
 from verl.utils.py_functional import rename_dict
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
@@ -134,6 +133,18 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_DEFAULT_RAY_NSIGHT_LOG_DIR = "/tmp/ray/session_latest/logs/nsight"
+
+
+def _ray_nsight_log_dir() -> str:
+    try:
+        from verl.utils.profiler.nvtx_profile import RAY_NSIGHT_LOG_DIR
+    except ModuleNotFoundError as exc:
+        if exc.name != "nvtx":
+            raise
+        return _DEFAULT_RAY_NSIGHT_LOG_DIR
+    return RAY_NSIGHT_LOG_DIR
 
 
 def _tq_supports_checkpoint() -> bool:
@@ -790,7 +801,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     role: "all" if config.all_ranks else list(config.ranks or [0]) for role, config in configs.items()
                 },
                 "artifact_paths": {
-                    role: RAY_NSIGHT_LOG_DIR
+                    role: _ray_nsight_log_dir()
                     if profiler.tool == "nsys" and not (config.relocate_results and config.save_path)
                     else config.save_path
                     for role, config in configs.items()

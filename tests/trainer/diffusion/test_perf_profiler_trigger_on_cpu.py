@@ -14,6 +14,8 @@
 """Replay step-time evidence and exercise the synchronous diffusion V1 fit boundary."""
 
 import json
+import subprocess
+import sys
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -30,6 +32,38 @@ from verl_omni.trainer.diffusion.perf_profiler_trigger import PerfProfilerTrigge
 from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+
+def test_ray_nsight_log_dir_without_nvtx(monkeypatch):
+    monkeypatch.setitem(sys.modules, "nvtx", None)
+    monkeypatch.delitem(sys.modules, "verl.utils.profiler.nvtx_profile", raising=False)
+
+    assert trainer_base._ray_nsight_log_dir() == "/tmp/ray/session_latest/logs/nsight"
+
+
+def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
+    module_name = "verl.utils.profiler.nvtx_profile"
+    monkeypatch.setitem(sys.modules, module_name, None)
+
+    with pytest.raises(ModuleNotFoundError) as exc_info:
+        trainer_base._ray_nsight_log_dir()
+    assert exc_info.value.name == module_name
+
+
+def test_trainer_base_import_without_nvtx():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            'import sys\nsys.modules["nvtx"] = None\nimport verl_omni.trainer.diffusion.v1.trainer_base',
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def _trigger(**options):
