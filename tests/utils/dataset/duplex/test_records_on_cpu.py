@@ -14,6 +14,7 @@
 """CPU tests for the trainer-side record-set wire mirror."""
 
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -58,6 +59,26 @@ def test_forced_kinds_and_origins_pass_validation():
     assert kinds == [ACTION_FORCED, ACTION_FORCED, ACTION_REEMIT]
     origins = [record.input_chunk.origin for record in record_set.records()]
     assert origins == ["engine", "client", "client"]
+
+
+@pytest.mark.parametrize(
+    ("column", "expected"),
+    [
+        pytest.param((), [{}, {}, {}], id="absent-column"),
+        pytest.param((({"k": 1}, {"k": 2}),), [{"k": 1}, {"k": 2}, {}], id="short-column"),
+        pytest.param((({"k": 1},), ({"k": 3},)), [{"k": 1}, {}, {"k": 3}], id="short-unit"),
+    ],
+)
+def test_records_tolerate_a_missing_or_partial_model_actions_column(column, expected):
+    wire = record_set_wire(
+        units=[
+            {"actions": [(LISTEN_TOKEN_ID, ACTION_SAMPLED, -0.1), (CHUNK_EOS_TOKEN_ID, ACTION_SAMPLED, -0.2)]},
+            {"action": (LISTEN_TOKEN_ID, ACTION_SAMPLED, -0.3)},
+        ]
+    )
+    record_set = replace(DuplexActionRecordSet.from_wire(wire), model_actions=column)
+    models = [action.model for record in record_set.records() for action in record.actions]
+    assert models == expected
 
 
 def test_records_view_splits_units_at_offsets():
