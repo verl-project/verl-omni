@@ -189,7 +189,7 @@ def diffusion_tq_batch_to_dataproto(
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
         whose ``non_tensor_batch`` carries row metadata and ``extra_fields``.
     """
-    sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys))
+    sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
     keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id
 
@@ -288,7 +288,7 @@ def put_dataproto_fields_to_tq(
                 output[field] = reward_extra_info
     if not output:
         return
-    sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys))
+    sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
     sorted_keys = [batch_meta.keys[i] for i in sort_idx]
     tq.kv_batch_put(
         keys=sorted_keys,
@@ -343,7 +343,7 @@ class DiffusionStepSidecar:
             if Counter(keys) != Counter(batch_meta.keys):
                 raise ValueError("Diffusion step sidecar row keys do not match the sampled queue keys")
         else:
-            keys = [batch_meta.keys[i] for i in sort_diffusion_tq_keys(list(batch_meta.keys))]
+            keys = [batch_meta.keys[i] for i in sort_diffusion_tq_meta_keys(batch_meta)]
 
         batch = data_rows.batch
         fields = (
@@ -378,7 +378,7 @@ class DiffusionStepSidecar:
         ):
             return None
 
-        rows = [self._rows[keys[i]] for i in sort_diffusion_tq_keys(list(batch_meta.keys))]
+        rows = [self._rows[keys[i]] for i in sort_diffusion_tq_meta_keys(batch_meta)]
         tensors = {}
         for name in rows[0].tensors:
             if all(name in row.tensors for row in rows):
@@ -418,18 +418,6 @@ class DiffusionStepSidecar:
         return len(self._rows)
 
 
-def sort_diffusion_tq_keys(keys: list[str]) -> list[int]:
-    """Return indices that sort TransferQueue keys in rollout order.
-
-    Args:
-        keys: TransferQueue row keys from ``KVBatchMeta.keys``.
-
-    Returns:
-        Permutation indices that reorder ``keys`` by ``(uid, rollout, output)``.
-    """
-    return sorted(range(len(keys)), key=lambda i: _parse_tq_key(keys[i]))
-
-
 def _parse_tq_key(key: str) -> tuple[str, int, int]:
     """Split a ``{uid}_{session}_{output}`` TransferQueue key."""
     parts = key.rsplit("_", 2)
@@ -439,6 +427,36 @@ def _parse_tq_key(key: str) -> tuple[str, int, int]:
         except ValueError:
             return key, 0, 0
     return key, 0, 0
+
+
+def sort_diffusion_tq_meta_keys(batch_meta: KVBatchMeta) -> list[int]:
+    """Return canonical row indices for ``batch_meta``.
+
+    Orders rows by ``(gen_batch_seq, prompt_index, session, output)`` so
+    cross-run ordering matches v0 prompt-major order and does not depend on
+    random ``uuid4`` prompt UIDs.
+
+    Raises:
+        ValueError: Any row tag in a multi-row batch lacks
+            ``gen_batch_seq`` or ``prompt_index``.
+    """
+    keys = batch_meta.keys
+    if len(keys) < 2:
+        return list(range(len(keys)))
+
+    sort_keys: list[tuple[int, int, int, int]] = []
+    for key, tag in zip(keys, batch_meta.tags, strict=True):
+        gen_batch_seq = tag.get("gen_batch_seq")
+        prompt_index = tag.get("prompt_index")
+        if gen_batch_seq is None or prompt_index is None:
+            raise ValueError(
+                f"TransferQueue row {key!r} is missing (gen_batch_seq, prompt_index) tags "
+                f"required for canonical ordering (partition={batch_meta.partition_id!r}, tag={tag!r})"
+            )
+        _, session, output = _parse_tq_key(key)
+        sort_keys.append((int(gen_batch_seq), int(prompt_index), session, output))
+
+    return sorted(range(len(keys)), key=sort_keys.__getitem__)
 
 
 def canonicalize_diffusion_tq_meta(batch_meta: KVBatchMeta) -> KVBatchMeta:
@@ -452,22 +470,13 @@ def canonicalize_diffusion_tq_meta(batch_meta: KVBatchMeta) -> KVBatchMeta:
     prompt_index)`` — the per-run generation-batch number plus the position
     inside it — which stays unique across every path that can mix batches in
     one sample (DAPO speculative refills, incomplete-group replacement,
-    multi-chunk generation dispatches). Rows whose tag predates the pair fall
-    back to uid order, which is deterministic but not dataset order.
+    multi-chunk generation dispatches). Multi-row batches missing either tag
+    raise ``ValueError``.
     """
     if len(batch_meta.keys) < 2:
         return batch_meta
 
-    def sort_key(i: int) -> tuple:
-        uid, session, output = _parse_tq_key(batch_meta.keys[i])
-        tag = batch_meta.tags[i]
-        prompt_index = tag.get("prompt_index") if isinstance(tag, dict) else None
-        gen_batch_seq = tag.get("gen_batch_seq") if isinstance(tag, dict) else None
-        if prompt_index is None or gen_batch_seq is None:
-            return (1, uid, session, output)
-        return (0, int(gen_batch_seq), int(prompt_index), session, output)
-
-    perm = sorted(range(len(batch_meta.keys)), key=sort_key)
+    perm = sort_diffusion_tq_meta_keys(batch_meta)
     # replace() carries fields/extra_info over so future consumers reading
     # them (e.g. a kv_batch_get driven by batch_meta.fields) see real values.
     return dataclasses.replace(

@@ -125,7 +125,12 @@ def test_dpo_train_step_skips_old_log_prob_and_pairs_batch(monkeypatch):
     batch_meta = KVBatchMeta(
         partition_id="train",
         keys=["p0_0_0", "p0_1_0", "p1_0_0", "p1_1_0"],
-        tags=[{"is_padding": False}] * 4,
+        tags=[
+            {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 0},
+            {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 0},
+            {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 1},
+            {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 1},
+        ],
     )
     result = trainer._train_sampled_batch({}, {}, batch_meta)
 

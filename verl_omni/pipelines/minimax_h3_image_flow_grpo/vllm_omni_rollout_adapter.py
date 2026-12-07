@@ -123,7 +123,9 @@ class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3I
             raise ValueError("H3 Image training windows must exclude the terminal transition to sigma zero.")
         if not option("sde_contiguous", True):
             raise ValueError("H3 Image supports contiguous SDE windows.")
-        window_seed = option("sde_window_seed", 42) + max(int(option("global_steps", 1)) - 1, 0)
+        window_seed = option("sde_window_seed", 42)
+        window_seed = 42 if window_seed is None else int(window_seed)
+        window_seed = window_seed + max(int(option("global_steps", 1)) - 1, 0)
         [(start, end)] = sample_per_sample_sde_windows(
             sde_window_size=size,
             sde_window_range=bounds,

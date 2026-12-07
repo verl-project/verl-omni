@@ -221,8 +221,10 @@ def main() -> None:
         {
             "status": "success",
             "response_shape": tuple(payload["responses"].shape[1:]),
+            "gen_batch_seq": 0,
+            "prompt_index": idx,
         }
-        for _ in keys
+        for idx, _ in enumerate(keys)
     ]
     try:
         projected_fields = list(DIFFUSION_TQ_DRIVER_FIELDS) if training else diffusion_metric_tq_fields(args.algorithm)
