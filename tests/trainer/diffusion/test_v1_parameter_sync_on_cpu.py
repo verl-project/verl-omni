@@ -181,8 +181,7 @@ class _SyncTrainerStub(PolicyGradientDiffusionTrainerV1):
         pass
 
 
-def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
-    """Duplicated pad rows from _balance_batch must not feed the loss (#561)."""
+def test_sync_balance_batch_marks_duplicated_pad_rows():
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
     trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
@@ -204,15 +203,6 @@ def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
     assert is_pad.sum().item() == 2
     assert is_pad[-1] and is_pad[-2]
     assert not is_pad[:-2].any()
-
-    # _compute_advantage would recompute advantages; simulate that by restoring real
-    # advantages on every row (including the duplicated pad rows), then zeroing.
-    padded.batch["advantages"] = torch.arange(1, 9, dtype=torch.float32)
-    zeroed = trainer._zero_pad_row_advantages(padded)
-
-    assert torch.all(zeroed.batch["advantages"][is_pad] == 0.0)
-    assert torch.all(zeroed.batch["advantages"][~is_pad] != 0.0)
-    assert "_balance_is_pad" not in zeroed.non_tensor_batch
 
 
 @pytest.mark.parametrize("global_std", [True, False])
@@ -239,10 +229,12 @@ def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
     expected = trainer._compute_advantage(rollout_batch()).batch["advantages"]
     # dp_size=4 and mini-batch 2 * n=2 pad the 6 rows to 8 with copies of the two p0 rows.
     padded = trainer._balance_batch(rollout_batch(), {})
-    advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
+    advantage_batch = trainer._compute_advantage(padded)
+    advantages = advantage_batch.batch["advantages"]
 
     torch.testing.assert_close(advantages[:6], expected)
     assert torch.all(advantages[6:] == 0.0)
+    assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
 
 
 @pytest.mark.parametrize("global_std", [True, False])
@@ -262,7 +254,7 @@ def test_sync_padded_single_score_has_zero_advantage(global_std):
     )
 
     padded = trainer._balance_batch(data, {})
-    advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
+    advantages = trainer._compute_advantage(padded).batch["advantages"]
 
     torch.testing.assert_close(advantages, torch.zeros(2, 1))
 
@@ -292,7 +284,7 @@ def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
     )
 
     padded = trainer._balance_batch(data, {})
-    advantages = trainer._zero_pad_row_advantages(trainer._compute_advantage(padded)).batch["advantages"]
+    advantages = trainer._compute_advantage(padded).batch["advantages"]
 
     torch.testing.assert_close(advantages, torch.tensor([[0.5], [-0.5], [0.0], [0.0]]))
 

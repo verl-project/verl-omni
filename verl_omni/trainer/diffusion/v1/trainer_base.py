@@ -769,11 +769,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         with marked_timer("adv", timing_raw, color="brown"):
             data = self._compute_advantage(data)
 
-        # Zero advantages of rows appended by _balance_batch so the unmasked
-        # FlowGRPO loss mean is not corrupted by duplicated real advantages.
-        # _compute_advantage recomputes advantages, so this must run after it.
-        data = self._zero_pad_row_advantages(data)
-
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._update_actor(data)
             actor_metrics = reduce_metrics(actor_output.meta_info["metrics"])
@@ -1543,27 +1538,12 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             # pad_dataproto_to_divisor pads by duplicating real rows, uid included,
             # which would skew the group advantage statistics and carry real
             # advantages into the unmasked FlowGRPO loss mean. Mark the duplicated
-            # tail so _compute_advantage leaves it out of the statistics and
-            # _zero_pad_row_advantages zeroes it before the actor update.
+            # tail so _compute_advantage leaves it out of the statistics and gives
+            # it zero advantages.
             data, pad_size = pad_dataproto_to_divisor(data, size_divisor=batch_multiple)
             is_pad = np.zeros(len(data), dtype=bool)
             is_pad[-pad_size:] = True
             data.non_tensor_batch["_balance_is_pad"] = is_pad
-        return data
-
-    def _zero_pad_row_advantages(self, data: DataProto) -> DataProto:
-        """Zero advantages of rows appended by ``_balance_batch``.
-
-        ``_compute_advantage`` recomputes advantages, so this must run after it.
-        Pad rows then contribute nothing to the unmasked ``torch.mean`` loss.
-        No-op when no padding occurred.
-        """
-        is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
-        if is_pad is None or not is_pad.any():
-            return data
-        advantages = data.batch["advantages"]
-        is_pad = torch.from_numpy(is_pad).to(advantages.device)
-        advantages[is_pad] = 0.0
         return data
 
     @SkipManager.annotate(role="old_log_prob")
@@ -1634,7 +1614,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         num_timesteps = data.batch["all_timesteps"].shape[1]
         data.batch["sample_level_rewards"] = data.batch["sample_level_scores"].expand(-1, num_timesteps)
 
-        is_pad = data.non_tensor_batch.get("_balance_is_pad")
+        is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
         advantage_data = data
         if is_pad is not None:
             batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in data.batch]
