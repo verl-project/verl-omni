@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 11/27/2026
+Last updated: 12/01/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -301,7 +301,7 @@ OCR_WORKSPACE=/path/to/workspace bash examples/flowgrpo_trainer/sd35/run_sd35_me
 ```
 
 Caller overrides remain last. This recipe opts into
-`reward.reward_functions.ocr.use_rollout_sampling_params=true` to forward the
+`reward.scorers.ocr.use_rollout_sampling_params=true` to forward the
 response length (when set), tuned temperature/top-p/top-k and optional
 deterministic seed from the model's rollout settings, falling back to
 `reward.reward_model.rollout`. Temperature and top-p are forwarded together once
@@ -311,6 +311,9 @@ Explicit scorer `sampling_params` take precedence, and a deterministic seed is
 supplied only when `rollout.full_determinism=true`. Existing named rewards
 without this opt-in keep their scorer defaults (OCR defaults to 256 output
 tokens).
+
+Set scorer values under either `reward.scorers` or legacy
+`reward.reward_functions` in a given invocation.
 
 ### Judge output budget
 
@@ -325,10 +328,10 @@ runs to the limit at single-sequence decode speed while the whole step waits.
 The OCR recipes therefore set `response_length=256`. The budget is resolved in
 this order:
 
-1. An explicit `reward.reward_functions.<term>.sampling_params` replaces the
-   rollout-derived parameters as a whole. Its `max_tokens` is the budget; a
-   mapping without `max_tokens` falls through to step 3, not to
-   `rollout.response_length`.
+1. An explicit `reward.scorers.<term>.kwargs.sampling_params` replaces the
+   rollout-derived parameters as a whole. In legacy configs, use
+   `reward.reward_functions.<term>.sampling_params`. Its `max_tokens` is the
+   budget. A mapping without `max_tokens` uses the default in step 3.
 2. Otherwise, with `use_rollout_sampling_params=true`, the model's
    `rollout.response_length` when it is set.
 3. The scorer default (256).
@@ -791,9 +794,18 @@ All engine allocations are carved out first in configuration order. Each
 native model then receives an independent subpool at the parent-pool bundle
 indices listed in `placement.devices`. These are global indices within the
 trainer-selected parent resource pool, not physical CUDA/NPU IDs and not
-tensor-parallel ranks. Indices may be non-contiguous, but cannot overlap another
-native model or the engine allocation. Each index creates one complete native
-replica in this PR; it does not identify a rank in a sharded model group.
+tensor-parallel ranks. Indices may be non-contiguous. Each index creates a
+complete native replica, and native models cannot overlap an engine allocation.
+
+Class-based native scorers can share a bundle by selecting the same single
+index, for example `placement.devices: [0]` on both models. One worker owns
+separate executors and queues for those scorers. It serializes `score_batch`
+with device-side load, wake, offload, close and cache cleanup. Each reward term
+keeps its weight, error handling, and metrics.
+Co-located scorers must use the same `offload` setting and static dispatch
+(omit `dispatch_batch_size`). The bundle must fit all active scorers together.
+Legacy `infer()` adapters, multi-device deployments, and FSDP groups require
+their own bundles.
 
 An engine model's world size is
 `replicas * TP * DP * PP`. If `n_gpus_per_node` and `nnodes` are set on that

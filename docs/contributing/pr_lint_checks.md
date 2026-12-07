@@ -1,12 +1,11 @@
 # PR Lint Checks
 
-Last updated: 11/28/2026.
+Last updated: 12/03/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
-(`.github/workflows/pr-lint.yml`) and `Protect CI checks`
-(`.github/workflows/protect-ci-checks.yml`) as part of full PR CI (single-use;
+(`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
 `drop-ci-labels.yml` removes labels containing `ci` on push), or apply the
-persistent `auto-lint` label to run them and re-run them automatically on every
+persistent `auto-lint` label to run it and re-run it automatically on every
 subsequent push (`auto-lint` stays attached across pushes). Labeled GPU and NPU
 workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs repository Ruff lint/format,
@@ -15,17 +14,27 @@ fast sanity hooks (`check-license`, `validate-structure`,
 `compileall`), CI-policy enforcement (`check_ci_policy.py`), and incremental
 `check-pr-lint`.
 
+The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
+branch regardless of labels. Review the changes going into each commit with
+the [code-quality skill](../../.agents/skills/code-quality/SKILL.md) and add the
+`Comment-Cleanup: done` trailer to its commit message after review. The job
+verifies the trailer in every commit unique to the PR branch. The trailer is a
+self-reported declaration.
+
 ## Running Locally
 
 ```bash
 # Check staged changes (reads the Git index without importing or running code)
 uvx pre-commit run check-pr-lint
 
+# Check comment cleanup trailers against the PR's target branch
+uv run --no-project python tests/special_sanity/check_comment_cleanup.py upstream/main HEAD
+
 # Run checker regression suites
 uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.2 pytest -q \
   tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py \
   tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py \
-  tests/special_sanity/test_example_recipes.py
+  tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
 ```
 
 ## Rule Catalog

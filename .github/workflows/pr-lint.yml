@@ -15,6 +15,21 @@ permissions:
   contents: read
 
 jobs:
+  comment-cleanup:
+    name: code-quality commit check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check every PR commit for the comment cleanup declaration
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tests/special_sanity/check_comment_cleanup.py "$BASE_SHA" "$HEAD_SHA"
+
   lint:
     if: >-
       inputs.bypass_label_gate == true ||
@@ -58,4 +73,4 @@ jobs:
           uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.2 pytest -q
           tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py
           tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py
-          tests/special_sanity/test_example_recipes.py
+          tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py

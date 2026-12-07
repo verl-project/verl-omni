@@ -105,7 +105,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_dump_tq_fields,
     diffusion_metric_tq_fields,
     diffusion_tq_batch_to_dataproto,
-    sort_diffusion_tq_keys,
+    sort_diffusion_tq_meta_keys,
 )
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
@@ -681,7 +681,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
             raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
-        order = sort_diffusion_tq_keys(list(batch_meta.keys), batch_meta.tags)
+        order = sort_diffusion_tq_meta_keys(batch_meta)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
         return batch
 
@@ -1931,9 +1931,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             )
             inputs = self.tokenizer.batch_decode(data.batch["prompts"], skip_special_tokens=True)
             outputs = data.batch["responses"]
-            sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys), getattr(batch_meta, "tags", None))
             if sidecar_scores is not None:
-                scores = [sidecar_scores[i] for i in sort_idx]
+                scores = sidecar_scores
             elif "sample_level_scores" in data.batch:
                 scores = data.batch["sample_level_scores"].sum(-1).cpu().tolist()
             elif "rm_scores" in data.batch:
@@ -1952,6 +1951,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             media_kinds = _resolve_rollout_media_field(data, tool_extra, "media_kind")
             previews = previews_from_batch(data)
 
+            sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
+            # The converter orders rollout rows canonically, while sidecar scores follow batch_meta.keys.
+            if sidecar_scores is not None:
+                scores = [scores[i] for i in sort_idx]
             reward_extra_infos_dict = {"uid": [batch_meta.keys[i] for i in sort_idx]}
             self._dump_generations(
                 inputs=inputs,
