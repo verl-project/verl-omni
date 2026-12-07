@@ -113,7 +113,6 @@ class RecipeCase:
     prompt_length: int | None = None
     do_sample: bool | None = None
     temperature: float | None = None
-    full_determinism: bool = False
     seed: int | None = None
     trainer_mode: str = "sync"
     reward_num_workers: int = 1
@@ -187,7 +186,6 @@ def _nightly_qwen_image(case_id: str, recipe: str) -> RecipeCase:
         prompt_length=256,
         do_sample=False,
         temperature=0.0,
-        full_determinism=True,
         seed=42,
     )
 
@@ -374,7 +372,11 @@ def _run_capture_env(
 ) -> dict[str, str]:
     resolved_workspace = workspace if workspace is not None else tmp_path / "workspace"
     env = {
-        **{k: v for k, v in os.environ.items() if k != "REWARD_MODEL_PATH"},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"REWARD_MODEL_PATH", "NIGHTLY_REWARD_FULL_DETERMINISM", "NIGHTLY_DETERMINISTIC_SEED"}
+        },
         "HYDRA_PYTHON": sys.executable,
         "OCR_WORKSPACE": str(resolved_workspace),
         "FA3": "0",
@@ -443,8 +445,16 @@ def _compose_recipe(
         return compose(config_name="diffusion_trainer", overrides=overrides)
 
 
-@pytest.mark.parametrize("case", RECIPES, ids=lambda case: case.case_id)
-def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("case", "full_determinism"),
+    [pytest.param(case, False, id=case.case_id) for case in RECIPES]
+    + [
+        pytest.param(case, True, id=f"{case.case_id}-deterministic")
+        for case in RECIPES
+        if case.case_id.startswith("nightly_")
+    ],
+)
+def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, full_determinism: bool, tmp_path: Path):
     recipe_text = (ROOT / case.recipe).read_text()
     assert "reward.custom_reward_function" not in recipe_text
     assert "reward.reward_model.enable=True" not in recipe_text
@@ -452,7 +462,8 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
     assert "reward.reward_model.rollout." not in recipe_text
     assert "+reward.models." in recipe_text
 
-    raw_config = _compose_recipe(case, tmp_path)
+    extra_env = {"NIGHTLY_REWARD_FULL_DETERMINISM": "True"} if full_determinism else None
+    raw_config = _compose_recipe(case, tmp_path, extra_env=extra_env)
     if case is FLOWGRPO_SD35_CASE:
         assert not raw_config.reward.reward_functions
         assert list(raw_config.reward.scorers) == ["ocr"]
@@ -519,7 +530,7 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
         assert prepared.rollout.do_sample is case.do_sample
     if case.temperature is not None:
         assert prepared.rollout.temperature == pytest.approx(case.temperature)
-    assert prepared.rollout.full_determinism is case.full_determinism
+    assert prepared.rollout.full_determinism is full_determinism
     if case.seed is not None:
         assert prepared.rollout.seed == case.seed
     assert prepared.rollout.free_cache_engine is case.offload
@@ -530,8 +541,8 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
     if case.temperature is not None and case.temperature != 1.0:
         expected_sampling_params["temperature"] = case.temperature
         expected_sampling_params["top_p"] = 1.0
-    if case.full_determinism:
-        expected_sampling_params["seed"] = 42 if case.seed is None else case.seed
+    if full_determinism:
+        expected_sampling_params["seed"] = case.seed
     assert _sampling_params_from_rollout(effective_rollout) == expected_sampling_params
 
     assert set(config.reward.reward_functions) == {term.name for term in case.terms}
