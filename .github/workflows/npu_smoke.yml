@@ -103,8 +103,7 @@ jobs:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
     runs-on: >-
       ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 888 &&
-          github.event.label.name == 'ci-npu' && 'linux-aarch64-a2b4-omni-karc-fed-8' ||
-          'linux-aarch64-a2b4-omni-fed-8' }}
+          'linux-aarch64-a2b4-omni-karc-fed-8' || 'linux-aarch64-a2b4-omni-fed-8' }}
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
