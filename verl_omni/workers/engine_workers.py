@@ -1151,11 +1151,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.ema_update_adapter(source=source, target=target, decay=decay)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_rollout_adapter(self, adapter_name: str = "default") -> str:
-        """Select which named actor LoRA adapter rollout weight sync exports."""
+    def set_rollout_adapter(self, adapter_name: str = "default") -> None:
+        """Select which named actor LoRA adapter rollout weight sync exports.
+
+        Callers switching away from the default adapter must restore the previous
+        adapter name in a ``finally`` block.
+        """
         assert "actor" in self.role, "set_rollout_adapter only supports actor role"
+        if adapter_name not in self.lora_settings.adapters:
+            raise ValueError(
+                f"Unknown rollout_adapter {adapter_name!r}; "
+                f"configured adapters are {list(self.lora_settings.adapters)}."
+            )
         self.rollout_adapter = adapter_name
-        return self.rollout_adapter
 
     def _offload_actor_and_empty_cache(self, timings: Optional[dict] = None, device_index: Optional[int] = None):
         """Offload actor params to CPU and free cached GPU memory.

@@ -207,8 +207,10 @@ class OmniPPOTrainer(PPOTrainer):
 
     def _uses_ema_self_teacher(self) -> bool:
         """Return True when self-distillation is configured to score against the EMA adapter."""
-        distill_cfg = getattr(self, "distillation_config", None)
-        return is_self_distillation_enabled(distill_cfg) and distill_cfg.self_teacher.teacher_source == "ema"
+        return (
+            is_self_distillation_enabled(self.distillation_config)
+            and self.distillation_config.self_teacher.teacher_source == "ema"
+        )
 
     def _validate_self_teacher_trainer_config(self) -> None:
         """Cross-section validation for self-distillation at trainer init (read-only)."""

@@ -1056,10 +1056,15 @@ class TestSelfDistillationTrainerWiring:
         worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
         worker.role = "actor_rollout"
         worker.rollout_adapter = "default"
+        worker.lora_settings = SimpleNamespace(adapters=("default", "ema"))
 
-        assert worker.set_rollout_adapter("ema") == "ema"
+        assert worker.set_rollout_adapter("ema") is None
         assert worker.rollout_adapter == "ema"
-        assert worker.set_rollout_adapter("default") == "default"
+        assert worker.set_rollout_adapter("default") is None
+        assert worker.rollout_adapter == "default"
+
+        with pytest.raises(ValueError, match="Unknown rollout_adapter"):
+            worker.set_rollout_adapter("old")
         assert worker.rollout_adapter == "default"
 
     def test_update_actor_disables_distillation_only_when_fallback_to_pg_enabled(self):

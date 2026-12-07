@@ -30,6 +30,14 @@ MODEL_PATH=${MODEL_PATH:-"$HOME/models/Qwen/Qwen3-Omni-30B-A3B-Instruct"}
 TRAIN_FILE=${TRAIN_FILE:-"$HOME/data/mmk12/train.parquet"}
 VAL_FILE=${VAL_FILE:-"$HOME/data/mmk12/test.parquet"}
 SDPO_MODE=${SDPO_MODE:-"sdpo"}
+TEACHER_SOURCE=${TEACHER_SOURCE:-"policy"}
+if [[ "${TEACHER_SOURCE}" == "ema" ]]; then
+    LORA_MERGE=${LORA_MERGE:-"False"}
+    POLICY_STATE_ADAPTERS=${POLICY_STATE_ADAPTERS:-'["default","ema"]'}
+else
+    LORA_MERGE=${LORA_MERGE:-"True"}
+    POLICY_STATE_ADAPTERS=${POLICY_STATE_ADAPTERS:-'["default"]'}
+fi
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-4}
 ROLLOUT_N=${ROLLOUT_N:-8}
 TOPK=${TOPK:-64}
@@ -46,7 +54,8 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.model.lora_rank=32 \
     actor_rollout_ref.model.lora_alpha=64 \
     actor_rollout_ref.model.lora_dtype=float32 \
-    actor_rollout_ref.model.lora.merge=True \
+    actor_rollout_ref.model.lora.merge="${LORA_MERGE}" \
+    actor_rollout_ref.model.policy_state_adapters="${POLICY_STATE_ADAPTERS}" \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.exclude_modules=".*talker.*|.*code2wav.*|.*code_predictor.*|.*visual.*|.*audio_tower.*" \
@@ -108,7 +117,7 @@ python3 -m verl_omni.trainer.main_omni \
     distillation.n_gpus_per_node=0 \
     distillation.self_teacher.enabled=true \
     distillation.self_teacher.mode="${SDPO_MODE}" \
-    distillation.self_teacher.teacher_source=policy \
+    distillation.self_teacher.teacher_source="${TEACHER_SOURCE}" \
     distillation.self_teacher.fallback_to_pg=true \
     distillation.self_teacher.reward_threshold=0.5 \
     distillation.distillation_loss.loss_mode=forward_kl_topk \
