@@ -205,6 +205,11 @@ class OmniPPOTrainer(PPOTrainer):
             return None
         return super().get_teacher_client()
 
+    def _uses_ema_self_teacher(self) -> bool:
+        """Return True when self-distillation is configured to score against the EMA adapter."""
+        distill_cfg = getattr(self, "distillation_config", None)
+        return is_self_distillation_enabled(distill_cfg) and distill_cfg.self_teacher.teacher_source == "ema"
+
     def _validate_self_teacher_trainer_config(self) -> None:
         """Cross-section validation for self-distillation at trainer init (read-only)."""
         self_cfg = self.distillation_config.self_teacher
@@ -212,12 +217,37 @@ class OmniPPOTrainer(PPOTrainer):
             OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None) == "omni_separate_async"
             or getattr(self, "standalone_server_manager", None) is not None
         )
-        if self_cfg.teacher_source == "ema" and is_separate_async:
-            raise NotImplementedError(
-                "distillation.self_teacher.teacher_source='ema' is not supported with omni_separate_async "
-                "because standalone rollout replicas serve live policy rollouts concurrently. "
-                "Use teacher_source='policy' for omni_separate_async or switch to omni_sync for EMA."
-            )
+        if self_cfg.teacher_source == "ema":
+            if is_separate_async:
+                raise NotImplementedError(
+                    "distillation.self_teacher.teacher_source='ema' is not supported with omni_separate_async "
+                    "because standalone rollout replicas serve live policy rollouts concurrently. "
+                    "Use teacher_source='policy' for omni_separate_async or switch to omni_sync for EMA."
+                )
+            strategy = OmegaConf.select(self.config, "actor_rollout_ref.actor.strategy", default=None)
+            if strategy not in ("fsdp", "fsdp2"):
+                raise NotImplementedError(
+                    "distillation.self_teacher.teacher_source='ema' requires FSDP/FSDP2 actor strategy "
+                    f"(Megatron does not mix in LoRAAdapterMixin); got actor.strategy={strategy!r}."
+                )
+            model_cfg = OmegaConf.select(self.config, "actor_rollout_ref.model", default=None)
+            lora_settings = resolve_lora_config(model_cfg)
+            if not lora_settings.enabled:
+                raise ValueError(
+                    "distillation.self_teacher.teacher_source='ema' requires LoRA to be enabled "
+                    "(set actor_rollout_ref.model.lora_rank > 0 or lora_adapter_path) with "
+                    "actor_rollout_ref.model.policy_state_adapters=['default', 'ema']."
+                )
+            if "ema" not in lora_settings.adapters:
+                raise ValueError(
+                    "distillation.self_teacher.teacher_source='ema' requires 'ema' in "
+                    f"actor_rollout_ref.model.policy_state_adapters (got {list(lora_settings.adapters)})."
+                )
+            if lora_settings.merge:
+                raise ValueError(
+                    "distillation.self_teacher.teacher_source='ema' requires adapter-mode rollout sync "
+                    "(actor_rollout_ref.model.lora.merge=False); merge=True exports only the active 'default' adapter."
+                )
 
         loss_cfg = self.distillation_config.distillation_loss
         if not loss_cfg.loss_settings.use_topk:
@@ -415,6 +445,9 @@ class OmniPPOTrainer(PPOTrainer):
 
         # sleep all replicas to load checkpoint
         self.checkpoint_manager.sleep_replicas()
+        # DIFF vs upstream: seed the EMA self-teacher adapter from default before checkpoint resume.
+        if self._uses_ema_self_teacher():
+            self.actor_rollout_wg.copy_adapter(source="default", target="ema")
         self._load_checkpoint()
 
         logger.info("all initialize finished, ready to fit")
@@ -584,20 +617,15 @@ class OmniPPOTrainer(PPOTrainer):
                 return asyncio.run(score_all_coro()), True
             return asyncio.run(score_all_coro()), not replicas_asleep
 
-        # Colocated rollout replicas must be asleep before syncing swapped EMA weights.
+        # Colocated rollout replicas must be asleep before syncing the EMA adapter.
         if not replicas_asleep and not is_separate_async:
             self.checkpoint_manager.sleep_replicas()
+        self.actor_rollout_wg.set_rollout_adapter("ema")
         try:
-            swap_res = self.actor_rollout_wg.swap_ema_weights(use_ema=True)
-            swap_flags = list(swap_res) if isinstance(swap_res, list | tuple) else [swap_res]
-            if not swap_flags or not all(bool(flag) for flag in swap_flags):
-                raise RuntimeError(
-                    f"EMA self-teacher swap failed on one or more actor ranks (swap_ema_weights={swap_res!r})."
-                )
             self._wake_colocated_rollout_replicas()
             return asyncio.run(score_all_coro()), True
         finally:
-            self.actor_rollout_wg.swap_ema_weights(use_ema=False)
+            self.actor_rollout_wg.set_rollout_adapter("default")
 
     def _compute_self_teacher_log_probs(self, batch, metrics: dict, *, replicas_asleep: bool = False):
         """Build reprompted multimodal teacher sequences and score them on the student's rollout server."""
@@ -859,6 +887,11 @@ class OmniPPOTrainer(PPOTrainer):
         if self.config.trainer.critic_warmup <= self.global_steps:
             with marked_timer("update_actor", timing_raw, color="red"):
                 batch = self._update_actor(batch, metrics=metrics)
+            # DIFF vs upstream: refresh the EMA self-teacher adapter after actor updates.
+            if self._uses_ema_self_teacher():
+                decay = float(self.distillation_config.self_teacher.ema_decay)
+                self.actor_rollout_wg.ema_update_adapter(source="default", target="ema", decay=decay)
+                metrics["self_distillation/ema_decay"] = decay
 
         return batch
 

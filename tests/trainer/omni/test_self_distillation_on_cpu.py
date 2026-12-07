@@ -32,7 +32,6 @@ from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
 from verl_omni.trainer.distillation.self_distillation import (
-    EMATeacherState,
     align_teacher_sequence_outputs,
     build_multimodal_teacher_prompt,
     build_neutral_teacher_outputs,
@@ -580,128 +579,6 @@ class TestSelfDistillationMixedFallbackLoss:
         assert torch.isfinite(lp1.grad).all()
 
 
-class TestEMATeacherState:
-    def test_update_backup_load_and_restore(self):
-        model = torch.nn.Linear(3, 2, bias=False)
-        with torch.no_grad():
-            model.weight.fill_(1.0)
-        ema = EMATeacherState(decay=0.9)
-        ema.initialize(model)
-
-        with torch.no_grad():
-            model.weight.fill_(3.0)
-        ema.update(model)
-        # 0.9 * 1.0 + 0.1 * 3.0 = 1.2
-        torch.testing.assert_close(ema.shadow["weight"], torch.full((2, 3), 1.2))
-        assert ema.num_updates == 1
-
-        backups = ema.backup(model)
-        ema.load_into(model)
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
-        ema.restore(model, backups)
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 3.0))
-
-    def test_skips_frozen_base_weights_and_unwraps_dtensor_local_shards(self, tmp_path):
-        class _FakeDTensor(torch.Tensor):
-            @staticmethod
-            def __new__(cls, local_tensor: torch.Tensor):
-                return torch.Tensor._make_subclass(cls, local_tensor, require_grad=True)
-
-            def to_local(self) -> torch.Tensor:
-                return torch.Tensor.as_subclass(self, torch.Tensor)
-
-        class _LoRAModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.base = torch.nn.Linear(4, 4, bias=False)
-                self.base.weight.requires_grad_(False)
-                self.lora_a = torch.nn.Linear(4, 2, bias=False)
-                self.lora_b = torch.nn.Linear(2, 4, bias=False)
-                self.sharded = torch.nn.Parameter(_FakeDTensor(torch.full((2, 2), 5.0)), requires_grad=True)
-
-        model = _LoRAModel()
-        with torch.no_grad():
-            model.base.weight.fill_(7.0)
-            model.lora_a.weight.fill_(1.0)
-            model.lora_b.weight.fill_(2.0)
-
-        ema = EMATeacherState(decay=0.5)
-        ema.initialize(model)
-        assert set(ema.shadow.keys()) == {"lora_a.weight", "lora_b.weight", "sharded"}
-        assert "base.weight" not in ema.shadow
-        assert type(ema.shadow["sharded"]) is torch.Tensor
-
-        with torch.no_grad():
-            model.lora_a.weight.fill_(3.0)
-            model.lora_b.weight.fill_(4.0)
-            model.sharded.to_local().fill_(9.0)
-        assert ema.update(model) == 3
-        torch.testing.assert_close(ema.shadow["lora_a.weight"], torch.full_like(model.lora_a.weight, 2.0))
-        torch.testing.assert_close(ema.shadow["sharded"], torch.full((2, 2), 7.0))
-
-        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
-        worker.role = "actor"
-        worker.actor = SimpleNamespace(
-            engine=SimpleNamespace(module=model),
-            save_checkpoint=lambda *a, **kw: None,
-            load_checkpoint=lambda *a, **kw: None,
-        )
-        worker._ema_teacher_state = ema
-        worker._ema_live_backups = None
-
-        assert worker.swap_ema_weights(use_ema=True) is True
-        assert set(worker._ema_live_backups.keys()) == {"lora_a.weight", "lora_b.weight", "sharded"}
-        torch.testing.assert_close(model.base.weight, torch.full_like(model.base.weight, 7.0))
-        torch.testing.assert_close(model.lora_a.weight, torch.full_like(model.lora_a.weight, 2.0))
-        torch.testing.assert_close(model.sharded.to_local(), torch.full((2, 2), 7.0))
-        assert worker.swap_ema_weights(use_ema=False) is True
-        torch.testing.assert_close(model.lora_a.weight, torch.full_like(model.lora_a.weight, 3.0))
-        torch.testing.assert_close(model.sharded.to_local(), torch.full((2, 2), 9.0))
-
-        # Plain local tensor shadows round-trip with weights_only=True.
-        ckpt_dir = str(tmp_path / "ckpt_dtensor")
-        worker.save_checkpoint(ckpt_dir)
-        ema.shadow["sharded"].fill_(999.0)
-        worker.load_checkpoint(ckpt_dir)
-        torch.testing.assert_close(ema.shadow["sharded"], torch.full((2, 2), 7.0))
-
-    def test_worker_swap_rolls_back_on_partial_copy_failure_and_checkpoint_round_trip(self, tmp_path):
-        model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False))
-        with torch.no_grad():
-            model[0].weight.fill_(1.0)
-            model[1].weight.fill_(2.0)
-
-        worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
-        worker.role = "actor"
-        worker.actor = SimpleNamespace(
-            engine=SimpleNamespace(module=model),
-            save_checkpoint=lambda *a, **kw: None,
-            load_checkpoint=lambda *a, **kw: None,
-        )
-        worker._ema_teacher_state = EMATeacherState(decay=0.5)
-        worker._ema_teacher_state.initialize(model)
-        worker._ema_live_backups = None
-
-        with torch.no_grad():
-            model[0].weight.fill_(3.0)
-            model[1].weight.fill_(4.0)
-        worker._ema_teacher_state.update(model)
-
-        ckpt_dir = str(tmp_path / "ckpt_1")
-        worker.save_checkpoint(ckpt_dir)
-        saved_shadow_0 = worker._ema_teacher_state.shadow["0.weight"].clone()
-        worker._ema_teacher_state.shadow["0.weight"].fill_(999.0)
-        worker.load_checkpoint(ckpt_dir)
-        assert torch.allclose(worker._ema_teacher_state.shadow["0.weight"], saved_shadow_0)
-
-        # Inject a shape mismatch on the second param to force a copy failure mid-swap.
-        worker._ema_teacher_state.shadow["1.weight"] = torch.zeros(3, 3)
-        with pytest.raises(RuntimeError):
-            worker.swap_ema_weights(use_ema=True)
-        assert torch.allclose(model[0].weight, torch.full_like(model[0].weight, 3.0))
-        assert worker._ema_live_backups is None
-
-
 class TestSelfDistillationTrainerWiring:
     def test_resource_pool_mgr_skips_teacher_pool_for_self_distillation(self):
         trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
@@ -872,7 +749,7 @@ class TestSelfDistillationTrainerWiring:
         assert metrics["self_distillation/mean_reprompt_delta_tokens"] > 0.0
         assert "self_distill_mask" in out_batch.fields
 
-    def test_ema_teacher_source_swaps_syncs_and_restores_in_omni_sync(self):
+    def test_ema_teacher_source_switches_rollout_adapter_and_restores_in_omni_sync(self):
         tok = _DummyTokenizer()
         trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
         trainer.tokenizer = tok
@@ -919,9 +796,9 @@ class TestSelfDistillationTrainerWiring:
         events: list[str] = []
 
         class _FakeActorWG:
-            def swap_ema_weights(self, use_ema: bool) -> bool:
-                events.append(f"swap:{use_ema}")
-                return True
+            def set_rollout_adapter(self, adapter_name: str = "default") -> str:
+                events.append(f"adapter:{adapter_name}")
+                return adapter_name
 
         class _FakeCheckpointMgr:
             def sleep_replicas(self) -> None:
@@ -947,14 +824,14 @@ class TestSelfDistillationTrainerWiring:
         trainer.get_llm_client = lambda: _FakeLLMClient()
 
         batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train", fields=list(tq_data.keys()))
-        # With colocated replicas initially awake, EMA scoring sleeps them before swapping/syncing.
+        # With colocated replicas initially awake, EMA scoring sleeps them before syncing the ema adapter.
         with (
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
         ):
             trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=False)
 
-        assert events == ["sleep", "swap:True", "sync:3", "resume", "generate", "swap:False"]
+        assert events == ["sleep", "adapter:ema", "sync:3", "resume", "generate", "adapter:default"]
 
         # When colocated replicas are already asleep (colocated_rm=True), skip extra sleep.
         events.clear()
@@ -963,9 +840,9 @@ class TestSelfDistillationTrainerWiring:
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
         ):
             trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=True)
-        assert events == ["swap:True", "sync:3", "resume", "generate", "swap:False"]
+        assert events == ["adapter:ema", "sync:3", "resume", "generate", "adapter:default"]
 
-        # Verify live weights are still restored even when scoring raises.
+        # Verify rollout_adapter is restored to "default" even when scoring raises.
         events.clear()
 
         class _FailingLLMClient:
@@ -979,7 +856,62 @@ class TestSelfDistillationTrainerWiring:
             pytest.raises(RuntimeError, match="server error"),
         ):
             trainer._compute_self_teacher_log_probs(batch, {}, replicas_asleep=True)
-        assert events == ["swap:True", "sync:3", "resume", "generate_fail", "swap:False"]
+        assert events == ["adapter:ema", "sync:3", "resume", "generate_fail", "adapter:default"]
+
+    def test_ema_teacher_source_init_validation(self):
+        def _make_cfg(
+            *,
+            strategy: str = "fsdp2",
+            lora_rank: int = 16,
+            policy_state_adapters: list[str] | None = None,
+            merge: bool = False,
+        ):
+            return OmegaConf.create(
+                {
+                    "trainer": {"v1": {"trainer_mode": "omni_sync"}},
+                    "actor_rollout_ref": {
+                        "actor": {"strategy": strategy},
+                        "model": {
+                            "lora_rank": lora_rank,
+                            "lora_alpha": 32,
+                            "lora_adapter_path": None,
+                            "policy_state_adapters": (
+                                ["default", "ema"] if policy_state_adapters is None else policy_state_adapters
+                            ),
+                            "lora": {"merge": merge},
+                        },
+                        "rollout": {"name": "vllm_omni", "engine_kwargs": {}},
+                    },
+                    "distillation": {
+                        "_target_": "verl_omni.workers.config.omni.distillation.OmniDistillationConfig",
+                        "enabled": True,
+                        "nnodes": 0,
+                        "n_gpus_per_node": 0,
+                        "self_teacher": {"enabled": True, "mode": "sdpo", "teacher_source": "ema"},
+                    },
+                }
+            )
+
+        trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
+        trainer.config = _make_cfg(strategy="megatron")
+        with pytest.raises(NotImplementedError, match="LoRAAdapterMixin"):
+            trainer._init_teacher_loop_manager()
+
+        trainer.config = _make_cfg(lora_rank=0)
+        with pytest.raises(ValueError, match="requires LoRA"):
+            trainer._init_teacher_loop_manager()
+
+        trainer.config = _make_cfg(policy_state_adapters=["default"])
+        with pytest.raises(ValueError, match="policy_state_adapters"):
+            trainer._init_teacher_loop_manager()
+
+        trainer.config = _make_cfg(merge=True)
+        with pytest.raises(ValueError, match="lora.merge=False"):
+            trainer._init_teacher_loop_manager()
+
+        trainer.config = _make_cfg()
+        trainer._init_teacher_loop_manager()
+        assert trainer.distillation_config.self_teacher.teacher_source == "ema"
 
     def test_separate_async_supports_policy_and_rejects_ema_teacher_source(self):
         tok = _DummyTokenizer()
@@ -1120,32 +1052,15 @@ class TestSelfDistillationTrainerWiring:
         assert metrics["self_distillation/valid_ratio"] == pytest.approx(1.0)
         assert metrics["self_distillation/source_reference_ratio"] == pytest.approx(1.0)
 
-    def test_actor_worker_swap_ema_weights_and_update(self):
-        model = torch.nn.Linear(3, 2, bias=False)
-        with torch.no_grad():
-            model.weight.fill_(1.0)
-
+    def test_actor_worker_set_rollout_adapter(self):
         worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
         worker.role = "actor_rollout"
-        worker._ema_teacher_state = EMATeacherState(decay=0.8)
-        worker._ema_teacher_state.initialize(model)
-        worker._ema_live_backups = None
-        worker.actor = SimpleNamespace(engine=SimpleNamespace(module=model))
+        worker.rollout_adapter = "default"
 
-        # Live weights advance to 2.0, EMA moves to 0.8*1.0 + 0.2*2.0 = 1.2.
-        with torch.no_grad():
-            model.weight.fill_(2.0)
-        worker._ema_teacher_state.update(model)
-
-        # Swap EMA in (idempotent on double-call), then restore live weights.
-        assert worker.swap_ema_weights(use_ema=True) is True
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
-        assert worker.swap_ema_weights(use_ema=True) is True
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 1.2))
-
-        assert worker.swap_ema_weights(use_ema=False) is True
-        torch.testing.assert_close(model.weight, torch.full((2, 3), 2.0))
-        assert worker.swap_ema_weights(use_ema=False) is False
+        assert worker.set_rollout_adapter("ema") == "ema"
+        assert worker.rollout_adapter == "ema"
+        assert worker.set_rollout_adapter("default") == "default"
+        assert worker.rollout_adapter == "default"
 
     def test_update_actor_disables_distillation_only_when_fallback_to_pg_enabled(self):
         def _run_update(fallback_to_pg: bool) -> dict:
@@ -1442,22 +1357,38 @@ class TestSelfDistillationTrainerWiring:
             trainer._balance_batch = lambda b, metrics: b
             trainer._compute_old_log_prob = lambda b, metrics: b
             trainer._compute_advantage = lambda b, metrics: b
-            trainer._update_actor = lambda b, metrics: b
+            trainer._update_actor = lambda b, metrics: events.append("update_actor") or b
+            trainer.actor_rollout_wg = SimpleNamespace(
+                ema_update_adapter=lambda source="default", target="ema", decay=0.0: events.append(
+                    f"ema_update:{source}->{target}:{decay}"
+                )
+            )
             return trainer, events
 
-        # 1. omni_sync + colocated_rm + ema: sleeps in gen, skips live wake before self_teacher, sleeps after.
+        # 1. omni_sync + colocated_rm + ema: sleeps in gen, skips live wake before self_teacher,
+        # sleeps after scoring, and refreshes the ema adapter after _update_actor.
         t_ema, ev_ema = _make_trainer(
             OmniPPOTrainerSync, colocated_rm=True, is_separate_async=False, teacher_source="ema"
         )
-        t_ema._step_once({}, {}, sample_batch_size=1)
-        assert ev_ema == ["sample_begin", "sample_end", "reward", "self_teacher:asleep=True", "sample_end"]
+        ema_metrics: dict[str, float] = {}
+        t_ema._step_once(ema_metrics, {}, sample_batch_size=1)
+        assert ev_ema == [
+            "sample_begin",
+            "sample_end",
+            "reward",
+            "self_teacher:asleep=True",
+            "sample_end",
+            "update_actor",
+            "ema_update:default->ema:0.99",
+        ]
+        assert ema_metrics["self_distillation/ema_decay"] == pytest.approx(0.99)
 
         # 2. omni_separate_async: on_sample_end runs inside gen (before self_teacher), not deferred past it.
         t_async, ev_async = _make_trainer(
             OmniPPOTrainerSeparateAsync, colocated_rm=False, is_separate_async=True, teacher_source="policy"
         )
         t_async._step_once({}, {}, sample_batch_size=1)
-        assert ev_async == ["sample_begin", "sample_end", "self_teacher:asleep=False"]
+        assert ev_async == ["sample_begin", "sample_end", "self_teacher:asleep=False", "update_actor"]
 
     def test_post_tokenization_budget_overshoot_shrinks_or_falls_back(self):
         class _OvershootTokenizer(_DummyTokenizer):

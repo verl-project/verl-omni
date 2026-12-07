@@ -23,7 +23,6 @@ Provides:
 - Exact response-token alignment mapping teacher sequence logprobs and top-k
   token IDs from length ``P_t + R`` back onto student sequence length ``P_s + R``
   matching verl's ``no_padding_2_padding`` left-shift convention.
-- Optional EMA shadow-weight tracker for ``teacher_source="ema"``.
 """
 
 from __future__ import annotations
@@ -34,14 +33,12 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import torch
-import torch.nn as nn
 
 from verl_omni.workers.config.omni.distillation import SelfDistillationConfig
 
 __all__ = [
     "MEDIA_BLOCK_SPECS",
     "MEDIA_BLOCK_TYPES",
-    "EMATeacherState",
     "RepromptedTeacherSample",
     "TeacherContextDecision",
     "align_teacher_sequence_outputs",
@@ -712,97 +709,3 @@ def summarize_self_distillation_metrics(
             sum(added_prompt_tokens) / len(added_prompt_tokens)
         )
     return metrics
-
-
-def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Return the underlying local ``torch.Tensor`` shard (unwrapping ``DTensor`` if present)."""
-    to_local = getattr(tensor, "to_local", None)
-    return to_local() if callable(to_local) else tensor
-
-
-class EMATeacherState:
-    """CPU-offloaded exponential moving average shadow weights for self-teacher scoring."""
-
-    def __init__(self, decay: float = 0.99, trainable_only: bool = True) -> None:
-        if not (0.0 < float(decay) < 1.0):
-            raise ValueError(f"ema_decay must be in (0, 1), got {decay!r}.")
-        self.decay = float(decay)
-        self.trainable_only = bool(trainable_only)
-        self.shadow: dict[str, torch.Tensor] = {}
-        self.num_updates: int = 0
-        self._initialized: bool = False
-
-    def _should_track(self, param: nn.Parameter) -> bool:
-        return param.is_floating_point() and (param.requires_grad or not self.trainable_only)
-
-    @torch.no_grad()
-    def initialize(self, model: nn.Module) -> None:
-        """Snapshot tracked floating-point parameters of ``model`` onto CPU as plain local tensors.
-
-        When ``trainable_only=True`` (the default), frozen parameters such as
-        LoRA base weights are excluded from the CPU shadow and remain untouched
-        on ``model`` during EMA swaps. Under FSDP2, ``DTensor`` shards are
-        unwrapped via ``to_local()`` so checkpoint save/load uses plain tensors.
-        """
-        self.shadow = {
-            name: _local_tensor(param.detach()).to(device="cpu", dtype=torch.float32, copy=True)
-            for name, param in model.named_parameters()
-            if self._should_track(param)
-        }
-        self.num_updates = 0
-        self._initialized = True
-
-    @torch.no_grad()
-    def update(self, model: nn.Module) -> int:
-        """Update EMA shadow parameters in place from ``model``."""
-        if not self._initialized:
-            self.initialize(model)
-            return len(self.shadow)
-        updated = 0
-        for name, param in model.named_parameters():
-            if not param.is_floating_point():
-                continue
-            if self.trainable_only and not param.requires_grad and name not in self.shadow:
-                continue
-            local = _local_tensor(param.detach())
-            if name not in self.shadow:
-                self.shadow[name] = local.to(device="cpu", dtype=torch.float32, copy=True)
-            else:
-                src = local.to(device="cpu", dtype=torch.float32)
-                self.shadow[name].mul_(self.decay).add_(src, alpha=1.0 - self.decay)
-            updated += 1
-        self.num_updates += 1
-        return updated
-
-    @torch.no_grad()
-    def backup(self, model: nn.Module) -> dict[str, torch.Tensor]:
-        """Copy live values of tracked parameters onto CPU as plain local tensors."""
-        named_params = dict(model.named_parameters())
-        backups: dict[str, torch.Tensor] = {}
-        for name in self.shadow:
-            param = named_params.get(name)
-            if param is not None:
-                backups[name] = _local_tensor(param.data).detach().to(device="cpu", copy=True)
-        return backups
-
-    @torch.no_grad()
-    def load_into(self, model: nn.Module) -> None:
-        """Copy EMA shadow weights into tracked parameters of ``model`` in place."""
-        named_params = dict(model.named_parameters())
-        for name, shadow_tensor in self.shadow.items():
-            param = named_params.get(name)
-            if param is None:
-                continue
-            target = _local_tensor(param.data)
-            target.copy_(shadow_tensor.to(device=target.device, dtype=target.dtype))
-
-    @torch.no_grad()
-    def restore(self, model: nn.Module, backups: Mapping[str, torch.Tensor]) -> None:
-        """Restore previously backed-up live parameters into ``model`` in place."""
-        named_params = dict(model.named_parameters())
-        for name, backup_tensor in backups.items():
-            param = named_params.get(name)
-            if param is None:
-                continue
-            target = _local_tensor(param.data)
-            target.copy_(backup_tensor.to(device=target.device, dtype=target.dtype))

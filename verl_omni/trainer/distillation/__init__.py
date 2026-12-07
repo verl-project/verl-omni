@@ -14,7 +14,6 @@
 """Omni distillation helpers (hidden-state nitrobrew and multimodal SDPO/OPSD self-distillation)."""
 
 from verl_omni.trainer.distillation.self_distillation import (
-    EMATeacherState,
     RepromptedTeacherSample,
     TeacherContextDecision,
     align_teacher_sequence_outputs,
@@ -28,7 +27,6 @@ from verl_omni.trainer.distillation.self_distillation import (
 )
 
 __all__ = [
-    "EMATeacherState",
     "RepromptedTeacherSample",
     "TeacherContextDecision",
     "align_teacher_sequence_outputs",

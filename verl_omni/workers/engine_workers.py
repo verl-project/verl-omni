@@ -689,8 +689,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.teachers: dict[str, TrainingWorker] = {}
         self.rollout: BaseRollout = None
         self._trajectory_materializer: Callable[[TensorDict], TensorDict] | None = None
-        self._ema_teacher_state = None
-        self._ema_live_backups: dict[str, torch.Tensor] | None = None
         assert self.role in ["actor", "rollout", "ref", "teacher", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
@@ -734,24 +732,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def _uses_omni_distillation_loss(distillation_config: Optional[DistillationConfig]) -> bool:
         loss_mode = distillation_config.distillation_loss.loss_mode
         return loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config)
-
-    def _init_ema_teacher_state(self, distillation_config: Optional[DistillationConfig]) -> None:
-        if not (
-            distillation_config is not None
-            and is_self_distillation_enabled(distillation_config)
-            and distillation_config.self_teacher.teacher_source == "ema"
-        ):
-            return
-        from verl_omni.trainer.distillation.self_distillation import EMATeacherState
-
-        self._ema_teacher_state = EMATeacherState(decay=distillation_config.self_teacher.ema_decay)
-        actor_module = self._get_actor_ema_module()
-        if actor_module is None:
-            raise RuntimeError(
-                "distillation.self_teacher.teacher_source='ema' requires the actor engine to expose "
-                "a torch.nn.Module (or sequence of nn.Module chunks), but none was found."
-            )
-        self._ema_teacher_state.initialize(actor_module)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
@@ -911,7 +891,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.actor = TrainingWorker(config=actor_training_config)
             self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
-            self._init_ema_teacher_state(distillation_config)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # 2.5 build frozen teachers for diffusion on-policy distillation
@@ -1008,7 +987,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # starts False (the rollout never loaded real base weights).
         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
         self.layered_summon = self.config.rollout.get("layered_summon", False)
-        # diffusion-only dual-adapter knob; the omni rollout config has no such field
+        # Named actor LoRA adapter exported on rollout weight sync.
         self.rollout_adapter: str = self.config.rollout.get("rollout_adapter", "default")
         self.lora_settings: LoRASettings = resolve_lora_config(model_config)
         self._zmq_update_seq = 0
@@ -1071,53 +1050,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         }
         self._teacher_key_vocab: list[str] = sorted(teacher_unembeds.keys())
 
-    def _get_actor_ema_module(self) -> torch.nn.Module | None:
-        """Return the underlying actor ``nn.Module`` tracked by ``EMATeacherState``."""
-        engine = getattr(self.actor, "engine", None)
-        module = getattr(engine, "module", None)
-        if isinstance(module, torch.nn.Module):
-            return module
-        if isinstance(module, list | tuple) and module and all(isinstance(chunk, torch.nn.Module) for chunk in module):
-            return torch.nn.ModuleList(module)
-        return None
-
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def swap_ema_weights(self, use_ema: bool) -> bool:
-        """Swap EMA self-teacher weights into or out of the actor module for rollout sync.
-
-        When ``use_ema=True``, live actor parameters are backed up on CPU and
-        replaced in place by the EMA shadow weights so the standard checkpoint
-        engine syncs EMA weights to rollout replicas. When ``use_ema=False``,
-        the backed-up live parameters are restored in place.
-        """
-        assert "actor" in self.role, "swap_ema_weights is only valid for actor workers"
-        if self._ema_teacher_state is None:
-            return False
-        actor_module = self._get_actor_ema_module()
-        if actor_module is None:
-            return False
-
-        if use_ema:
-            if self._ema_live_backups is not None:
-                # Already swapped to EMA; keep existing live backup intact.
-                return True
-            if not self._ema_teacher_state._initialized:
-                self._ema_teacher_state.initialize(actor_module)
-            backups = self._ema_teacher_state.backup(actor_module)
-            try:
-                self._ema_teacher_state.load_into(actor_module)
-            except Exception:
-                self._ema_teacher_state.restore(actor_module, backups)
-                raise
-            self._ema_live_backups = backups
-            return True
-
-        if self._ema_live_backups is None:
-            return False
-        self._ema_teacher_state.restore(actor_module, self._ema_live_backups)
-        self._ema_live_backups = None
-        return True
-
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_materialized_trajectory
@@ -1132,11 +1064,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             data["teacher_unembeds"] = NonTensorData(self._teacher_unembeds)
             data["teacher_key_to_id"] = NonTensorData({key: i for i, key in enumerate(self._teacher_key_vocab)})
         output = self.actor.train_mini_batch(data=data)
-        ema_state = getattr(self, "_ema_teacher_state", None)
-        if ema_state is not None:
-            actor_module = self._get_actor_ema_module()
-            if actor_module is not None:
-                ema_state.update(actor_module)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -1223,6 +1150,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         assert "actor" in self.role, "ema_update_adapter only supports actor role"
         self.actor.ema_update_adapter(source=source, target=target, decay=decay)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_rollout_adapter(self, adapter_name: str = "default") -> str:
+        """Select which named actor LoRA adapter rollout weight sync exports."""
+        assert "actor" in self.role, "set_rollout_adapter only supports actor role"
+        self.rollout_adapter = adapter_name
+        return self.rollout_adapter
+
     def _offload_actor_and_empty_cache(self, timings: Optional[dict] = None, device_index: Optional[int] = None):
         """Offload actor params to CPU and free cached GPU memory.
 
@@ -1261,36 +1195,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             timings["get_per_tensor_param"] = time.perf_counter() - gather_start
         return lora_weights, peft_config
 
-    def _ema_checkpoint_path(self, local_path: str) -> str:
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        return os.path.join(local_path, f"ema_teacher_state_rank_{rank}.pt")
-
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
-        if self._ema_teacher_state is not None:
-            ema_path = self._ema_checkpoint_path(local_path)
-            if os.path.isfile(ema_path):
-                saved = torch.load(ema_path, map_location="cpu", weights_only=True)
-                self._ema_teacher_state.shadow = dict(saved.get("shadow", {}))
-                self._ema_teacher_state.num_updates = int(saved.get("num_updates", 0))
-                self._ema_teacher_state._initialized = True
-            else:
-                actor_module = self._get_actor_ema_module()
-                if actor_module is not None:
-                    self._ema_teacher_state.initialize(actor_module)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
-        if self._ema_teacher_state is not None and self._ema_teacher_state.shadow:
-            os.makedirs(local_path, exist_ok=True)
-            torch.save(
-                {"shadow": self._ema_teacher_state.shadow, "num_updates": self._ema_teacher_state.num_updates},
-                self._ema_checkpoint_path(local_path),
-            )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     @_restore_expandable_segments_on_exit
