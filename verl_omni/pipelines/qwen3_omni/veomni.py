@@ -50,21 +50,15 @@ _MODALITY_TENSOR_KEYS = {
 
 
 def patch_veomni_causal_mask_kwargs() -> bool:
-    """Drop ``create_causal_mask`` kwargs the pinned Transformers no longer takes.
+    """Preserve the causal-mask shim for generated VeOmni GPU models.
 
-    veomni's generated ``qwen3_omni_moe`` modeling targets an older
-    ``create_causal_mask`` signature that still accepted ``cache_position``.
-    Transformers removed it, so the Thinker forward raises ``TypeError`` on every
-    log-prob and training pass. Rebind the module-level symbol to a wrapper that
-    removes only the obsolete ``cache_position`` argument.
+    The published VeOmni 0.1.12 GPU model already omits ``cache_position``
+    in its mask call. When the generated module is present and Transformers
+    does not accept ``cache_position``, the existing shim still strips that
+    keyword if supplied. VeOmni 0.1.14 uses standalone modeling without
+    the generated module, so this function skips the shim.
 
-    This shim is specific to VeOmni 0.1.12's generated GPU model: the masked
-    signature was re-verified at Transformers 5.19.0, and end-to-end behavior
-    was last validated at Transformers 5.14.1. When VeOmni uses standalone
-    modeling without the ``generated`` package (0.1.14+), this function is a
-    no-op.
-
-    Returns True when the shim was installed, False when it is unnecessary.
+    Return True if the shim was installed and False otherwise.
     """
 
     from transformers.masking_utils import create_causal_mask
