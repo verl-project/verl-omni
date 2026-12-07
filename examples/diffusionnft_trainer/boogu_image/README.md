@@ -145,6 +145,104 @@ CUSTOM_REWARD_MODEL_PATH=/path/to/HPS_v2.1_compressed.pt \
 bash examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh
 ```
 
+The command above uses the legacy PreferenceMix adapter and shares GPUs with
+actor/rollout. For three separate native scorers, use a dedicated reward pool with
+one GPU per scorer. The example below requests four actor/rollout GPUs and three
+reward GPUs, so reserve at least seven schedulable GPUs on one Ray node.
+`NUM_GPUS` controls the actor/rollout count in this example. The reward devices
+`0`, `1`, and `2` are bundle indices within the reward pool. Use the legacy
+configuration if you can only allocate two reward GPUs.
+
+Save this Hydra config as `boogu_preference_three_bundle.yaml` in a directory of
+your choice and set the two HPSv2.1 checkpoint paths. The three term names produce
+`reward/hpsv2`, `reward/pickscore`, and `reward/clipscore` metrics with each scorer's
+raw value under its term namespace. PickScore uses its existing FP32 default.
+
+```yaml
+defaults:
+  - diffusion_trainer
+  - _self_
+
+reward:
+  reward_manager:
+    name: MultiVisualRewardManager
+  reward_model:
+    enable: false
+    enable_resource_pool: true
+    n_gpus_per_node: 3
+    nnodes: 1
+  models:
+    hpsv2:
+      backend: native
+      offload: false
+      model_path: /models/HPS_v2.1_compressed.pt
+      placement:
+        devices: [0]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.hpsv2:HPSv2Scorer
+        kwargs:
+          pretrained_path: /models/open_clip_pytorch_model.bin
+    pickscore:
+      backend: native
+      offload: false
+      placement:
+        devices: [1]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.pickscore:PickScoreScorer
+    clipscore:
+      backend: native
+      offload: false
+      placement:
+        devices: [2]
+      executor:
+        model: pkg://verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer
+  reward_functions:
+    hpsv2:
+      model: hpsv2
+      path: pkg://verl_omni.utils.reward_score.scorers.hpsv2
+      name: compute_score_hpsv2_batched
+      weight: 1.0
+      required: true
+    pickscore:
+      model: pickscore
+      path: pkg://verl_omni.utils.reward_score.scorers.pickscore
+      name: compute_score_pickscore_batched
+      weight: 1.0
+      required: true
+      score_divisor: 26.0
+    clipscore:
+      model: clipscore
+      path: pkg://verl_omni.utils.reward_score.scorers.clipscore
+      name: compute_score_clipscore_batched
+      weight: 1.0
+      required: true
+      scale_factor: 2.5
+```
+
+Put the Hydra overrides before the config directory and name. These overrides
+enable the dedicated pool and remove the legacy model and scoring term added by
+the launcher. Set the environment variables to the same HPSv2.1 files as in the YAML;
+the launcher checks both paths at startup. Use a separate experiment name and
+output directory when switching from an existing PreferenceMix run.
+
+```bash
+NUM_GPUS=4 \
+EXPERIMENT_NAME=boogu_image_preference_three_bundle_v1 \
+HPSV2_PRETRAINED_PATH=/models/open_clip_pytorch_model.bin \
+CUSTOM_REWARD_MODEL_PATH=/models/HPS_v2.1_compressed.pt \
+bash examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh \
+    reward.reward_model.enable_resource_pool=true \
+    reward.reward_model.n_gpus_per_node=3 \
+    '~reward.models.preference_mix' \
+    '~reward.reward_functions.preference_mix' \
+    --config-dir /path/to/overrides \
+    --config-name boogu_preference_three_bundle
+```
+
+Append `--cfg job` to inspect the effective Hydra config before starting
+training. Check for three named models and terms, a three-GPU reward pool, and
+four GPUs in the trainer config.
+
 The recipe samples from a dataset capped at 5,760 Pick-a-Pic v1 prompts; the default 60-step
 run consumes 1,440 prompt groups (24 per step). Validation uses 256 fixed prompts with a fixed
 seed.
