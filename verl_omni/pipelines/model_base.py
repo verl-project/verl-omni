@@ -15,7 +15,7 @@
 import functools
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 from diffusers import ModelMixin, SchedulerMixin
@@ -23,6 +23,9 @@ from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.workers.config import DiffusionModelConfig
+
+if TYPE_CHECKING:
+    from verl_omni.workers.config import OmniModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -782,8 +785,11 @@ class OmniModelBase(ABC):
         return
 
     @classmethod
-    def register_true_on_policy_implementations(cls) -> dict[str, str]:
+    def register_true_on_policy_implementations(cls, model_config: "OmniModelConfig") -> dict[str, str]:
         """Register the Transformers kernels used under ``true_on_policy``.
+
+        Args:
+            model_config: The ``OmniModelConfig``.
 
         Returns:
             The ``*_implementation`` names to build the HF config with, e.g.
