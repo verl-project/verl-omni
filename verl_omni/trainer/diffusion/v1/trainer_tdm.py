@@ -28,6 +28,7 @@ from verl.utils.metric import reduce_metrics
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.workers.config import DiffusionTDMConfig
+from verl_omni.workers.config.reward import reward_is_enabled
 
 
 @register_diffusion_trainer("tdm")
@@ -66,6 +67,12 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
         for key, value in timing_raw.items():
             metrics.setdefault(f"timing/{key}", value)
         return metrics
+
+    def get_reward_handles(self):
+        """Keep configured reward workers for validation; reward-free runs get none."""
+        if not reward_is_enabled(self.config):
+            return None
+        return super().get_reward_handles()
 
     def _assign_actor_update_metadata(self, batch_td) -> None:
         """Forward the TDM knobs that the engine reads from the training batch."""
