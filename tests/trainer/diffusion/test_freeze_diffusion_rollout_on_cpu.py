@@ -86,6 +86,24 @@ def test_train_ar_without_composite_trainer_type_stays_on_policy_gradient():
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
 
 
+def test_freeze_diffusion_without_composite_trainer_type_rejects_before_ray(monkeypatch):
+    """V0 defaults + train_ar + freeze_diffusion must not reach the ordinary DiT trainer."""
+    config = _compose_config(
+        "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.freeze_diffusion=true",
+    )
+    # Leave algorithm.trainer_type at its shipped default (policy_gradient).
+    assert OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient") == "policy_gradient"
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
+    monkeypatch.setattr(
+        main_diffusion.ray,
+        "is_initialized",
+        lambda: pytest.fail("Ray must not be inspected before freeze_diffusion trainer_type validation"),
+    )
+    with pytest.raises(ValueError, match="freeze_diffusion=true requires.*composite_policy_gradient"):
+        main_diffusion.run_diffusion(config)
+
+
 def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
     config = _frozen_diffusion_config(
         "algorithm.trainer_type=composite_policy_gradient",

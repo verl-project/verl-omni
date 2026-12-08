@@ -223,7 +223,8 @@ class DiffusionModelConfig(BaseConfig):
     # algorithm.trainer_type is composite_policy_gradient.
     train_ar: bool = False
 
-    # Joint training or AR-only training only (requires train_ar): skip DiT old_log_prob /
+    # AR-only training on the composite path only (requires train_ar and
+    # algorithm.trainer_type=composite_policy_gradient): skip DiT old_log_prob /
     # policy-gradient update, skip building the DiT training engine, and keep
     # the composite stage on AR. Weight sync then exports only text_encoder.*, so
     # rollout.load_format must be non-dummy and the rollout must load pretrained DiT weights.

@@ -29,7 +29,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from verl.base_config import BaseConfig
@@ -138,10 +138,17 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
 
         if self.reward_loop_worker_handles is not None:
+            # When DiT is trained, DiT applies reward/combined as reward outcome.
+            # When DiT is trained, and AR applies reward/ar as reward outcome, AR weight must be 0.
+            # If AR does not apply reward/ar as reward outcome, AR applies reward/combined as reward outcome.
             ar_cfg = self.config.reward.get("reward_functions", {}).get("ar", None)
-            dit_cfg = self.config.reward.get("reward_functions", {}).get("dit", None)
-            if ar_cfg is not None and dit_cfg is not None:
-                assert ar_cfg.get("weight", 1.0) == 0, "AR weight must be 0 for AR reward when joint training"
+            freeze_diffusion = bool(
+                OmegaConf.select(self.config, "actor_rollout_ref.model.freeze_diffusion", default=False)
+            )
+            if ar_cfg is not None and not freeze_diffusion:
+                assert ar_cfg.get("weight", 1.0) == 0, (
+                    "AR weight must be 0 when DiT is trained so reward/ar is not folded into reward/combined"
+                )
 
     async def generate_sequences(self, batch: DataProto) -> tuple[DataProto, DataProto]:
         """Generate sequences from agent loop.
