@@ -111,7 +111,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.profiler import ControllerNsightProfiler
-from verl_omni.utils.profiling.ray_profile import _create_gpu_metrics_profiler
+from verl_omni.utils.profiling.nsight import _create_gpu_metrics_profiler
 from verl_omni.utils.skip import init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (

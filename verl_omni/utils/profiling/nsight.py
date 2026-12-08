@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Nsight launch configuration for independently profiled roles."""
+"""Nsight launch configuration and GPU metrics collection for independently profiled roles."""
 
 import copy
 from dataclasses import is_dataclass, replace
 
+import ray
 from omegaconf import OmegaConf, open_dict
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+from verl.plugin.platform import get_platform
+from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
 from verl.utils.profiler.nsight import (
     config_select,
     profile_rank_selected,
@@ -25,6 +29,8 @@ from verl.utils.profiler.nsight import (
     resolve_nsight_capture_options,
     rollout_replica_ranks,
 )
+
+from .ray_profile import _RayActorProfilerMixin
 
 
 def _ray_actor_profile_enabled(profiler_config) -> bool:
@@ -135,3 +141,62 @@ def _build_gpu_metrics_nsight_launch_options(config) -> dict:
     return resolve_nsight_capture_options(
         options, config.global_profiler.steps, config.global_profiler.profile_continuous_steps
     )
+
+
+@ray.remote
+class _GpuMetricsProfilerActor(_RayActorProfilerMixin):
+    """Own the single Nsight session allowed to use device-level GPU metrics."""
+
+    def __init__(self, profiler_config) -> None:
+        self.init_profiler(rank=0, global_profiler_config=profiler_config, role="gpu_metrics")
+
+
+class _GpuMetricsProfilerManager:
+    """Synchronously control the dedicated GPU-metrics actor from a trainer."""
+
+    def __init__(self, actor) -> None:
+        self.actor = actor
+
+    def start_profile(self, **kwargs) -> None:
+        ray.get(self.actor.start_profile.remote(**kwargs))
+
+    def stop_profile(self, run_command: bool = True) -> None:
+        ray.get(self.actor.stop_profile.remote(run_command=run_command))
+
+
+def _create_gpu_metrics_profiler(config) -> _GpuMetricsProfilerManager | None:
+    """Create the sole GPU-metrics actor without a separate readiness RPC.
+
+    Ray orders actor method calls after construction, and the trainer synchronously waits for
+    ``start_profile``. That first start call therefore also serves as the readiness barrier.
+    """
+    if not _is_gpu_metrics_profile_enabled(config):
+        return None
+
+    nsight_options = _build_gpu_metrics_nsight_launch_options(config)
+    global_profiler = config.global_profiler
+    profiler_config = ProfilerConfig(
+        tool="nsys",
+        enable=True,
+        ranks=[0],
+        save_path=global_profiler.save_path,
+        tool_config={"nsys": NsightToolConfig(discrete=False)},
+        ray_actor_nsight_options=nsight_options,
+        relocate_results=config_select(global_profiler, "relocate_results", default=False),
+        finish_hook_cmd=config_select(global_profiler, "finish_hook_cmd"),
+        finish_hook_all_ranks=config_select(global_profiler, "finish_hook_all_ranks", default=False),
+        finish_hook_ranks=list(config_select(global_profiler, "finish_hook_ranks", default=[]) or []),
+    )
+
+    actor = _GpuMetricsProfilerActor.options(
+        num_cpus=0,
+        runtime_env={
+            "nsight": nsight_options,
+            "env_vars": {name: "1" for name in get_platform().ray_noset_envvars()},
+        },
+        scheduling_strategy=NodeAffinitySchedulingStrategy(
+            node_id=ray.get_runtime_context().get_node_id(),
+            soft=False,
+        ),
+    ).remote(profiler_config)
+    return _GpuMetricsProfilerManager(actor)
