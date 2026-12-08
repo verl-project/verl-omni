@@ -187,7 +187,7 @@ def _nightly_qwen_image(case_id: str, recipe: str) -> RecipeCase:
         prompt_length=256,
         do_sample=False,
         temperature=0.0,
-        full_determinism=True,
+        full_determinism=False,
         seed=42,
     )
 
@@ -374,7 +374,7 @@ def _run_capture_env(
 ) -> dict[str, str]:
     resolved_workspace = workspace if workspace is not None else tmp_path / "workspace"
     env = {
-        **{k: v for k, v in os.environ.items() if k != "REWARD_MODEL_PATH"},
+        **{k: v for k, v in os.environ.items() if k not in {"REWARD_MODEL_PATH", "NIGHTLY_REWARD_FULL_DETERMINISM"}},
         "HYDRA_PYTHON": sys.executable,
         "OCR_WORKSPACE": str(resolved_workspace),
         "FA3": "0",
@@ -795,6 +795,31 @@ def test_special_e2e_ocr_scripts_inherit_npu_weight_nz_guard(case: RecipeCase, t
     model = parse_reward_model_config(case.model_name, config.reward.models[case.model_name])
     prepared = _prepare_engine_config(model, config.reward.reward_model)
     assert prepared.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        case
+        for case in RECIPES
+        if case.case_id
+        in {"nightly_flowgrpo_qwen_image", "nightly_diffusionnft_qwen_image", "nightly_online_dpo_qwen_image"}
+    ],
+    ids=lambda case: case.case_id,
+)
+def test_nightly_ocr_recipes_opt_in_to_full_determinism(case: RecipeCase, tmp_path: Path):
+    """Ensure NIGHTLY_REWARD_FULL_DETERMINISM=True restores deterministic reward rollout."""
+    config = _compose_recipe(
+        case,
+        tmp_path,
+        extra_env={"NIGHTLY_REWARD_FULL_DETERMINISM": "True"},
+    )
+    model = parse_reward_model_config(case.model_name, config.reward.models[case.model_name])
+    prepared = _prepare_engine_config(model, config.reward.reward_model)
+    assert prepared.rollout.full_determinism is True
+    assert prepared.rollout.seed == 42
+    effective_rollout = ChainMap(model.rollout, config.reward.reward_model.rollout)
+    assert _sampling_params_from_rollout(effective_rollout)["seed"] == 42
 
 
 def test_nightly_flowgrpo_trajectory_ab_uses_rollout_rule_reward(tmp_path: Path):
