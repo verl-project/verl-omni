@@ -1,6 +1,6 @@
 ---
 name: train-infer-consistency
-description: Route verl-omni training/inference consistency checks through MindStudio's MSProbe collection and root-cause analysis skills. Use when collecting paired rollout/actor dumps or investigating numerical differences in diffusion or omni models.
+description: Diagnose stale LoRA weights in colocated V1 Qwen-Image rollouts or collect paired actor and rollout dumps for verl-omni numerical differences using MindStudio's MSProbe skills.
 ---
 
 # Training/Inference Consistency
@@ -12,6 +12,18 @@ this skill connects their inputs and outputs without repeating their procedures.
 | --- | --- |
 | Collect dumps | [verl-omni-msprobe-dump](https://github.com/Ascend/msagent/tree/master/skills/accuracy/verl-omni-msprobe-dump) |
 | Analyze differences | [rl-consistency-analysis](https://github.com/Ascend/msagent/tree/master/skills/accuracy/rl-consistency-analysis) |
+
+## Screen stale diffusion LoRA weights
+
+For colocated V1 Qwen-Image requests with `step_execution=false` and an
+unmerged BF16 PEFT adapter at TP=1, start with the
+[V1 stale-LoRA procedure](../../../docs/start/diffusion_v1.md#troubleshooting) before capturing
+full MSProbe dumps. Compare the same slice from the actor, sender, IPC receiver,
+and active GPU layer on a fresh request tied to the same update and IPC
+transfer. Report the first mismatch between adjacent readings. Mark the screen
+inconclusive when a reading is missing or cannot be tied to that transfer.
+If all four readings agree and a numerical difference persists, continue with
+paired MSProbe collection below.
 
 ## Prerequisite — MSProbe
 
