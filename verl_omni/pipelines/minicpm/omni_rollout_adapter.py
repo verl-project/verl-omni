@@ -78,12 +78,24 @@ MINICPMO_4_5_TALKER_AUDIO_PIPELINE = PipelineConfig(
     model_arch="MiniCPMO45OmniForConditionalGeneration",
     hf_architectures=("MiniCPMO", "MiniCPMO45OmniForConditionalGeneration"),
     hf_config_predicate=lambda config: str(getattr(config, "version", "")) == "4.5",
-    # The engine's own three-stage topology, verbatim: the thinker bridges to
-    # the talker over llm2tts, and the talker's codec frames flow to the frozen
-    # Code2Wav stage whose audio output is the pipeline's final output —
-    # ``rollout_flags`` demotes the thinker from its serving-config final role
-    # at runtime instead of cloning it away here.
-    stages=MINICPMO_4_5_PIPELINE.stages,
+    # The engine's own three-stage topology: the thinker bridges to the talker
+    # over llm2tts and the talker's codec frames flow to the frozen Code2Wav
+    # stage whose audio is the pipeline's final output. The talker is promoted
+    # to a final codec output — the orchestrator publishes completion outputs
+    # for final stages only, and the training rollout needs the talker
+    # trajectory next to the decoded audio — the same promotion the serving
+    # stack accepts for its two final stages, so a final stage can still
+    # bridge onward. ``rollout_flags`` demotes the thinker from its
+    # serving-config final role at runtime.
+    stages=(
+        MINICPMO_4_5_PIPELINE.stages[0],
+        replace(
+            MINICPMO_4_5_PIPELINE.stages[1],
+            final_output=True,
+            final_output_type="codec",
+        ),
+        MINICPMO_4_5_PIPELINE.stages[2],
+    ),
 )
 
 

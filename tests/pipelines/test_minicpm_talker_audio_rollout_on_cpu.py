@@ -153,9 +153,15 @@ def test_postprocess_flags_a_length_capped_response_as_not_ended():
     assert processed.extra_fields["talker_ended_on_stop"] is False
 
 
-def test_the_audio_pipeline_clones_the_engine_topology_verbatim():
+def test_the_audio_pipeline_promotes_the_talker_to_a_final_output():
     engine = adapter_module.MINICPMO_4_5_PIPELINE.stages
     audio = adapter_module.MINICPMO_4_5_TALKER_AUDIO_PIPELINE.stages
 
-    assert tuple(audio) == tuple(engine)
+    # The thinker and the decoder are the engine's own stage objects; only
+    # the talker is promoted — the orchestrator publishes completion outputs
+    # for final stages only, so the training rollout needs the talker final.
+    assert audio[0] is engine[0]
+    assert audio[2] is engine[2]
+    assert audio[1].final_output is True
+    assert audio[1].final_output_type == "codec"
     assert adapter_module.MINICPMO_4_5_TALKER_AUDIO_PIPELINE.model_type == "minicpmo_4_5_talker_audio"
