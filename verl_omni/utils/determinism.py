@@ -105,6 +105,72 @@ def _validation_node(config: Any) -> Any:
     return val_kwargs
 
 
+def _policy_nodes(config: Any) -> dict[str, Any]:
+    rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
+    if rollout is None:
+        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.rollout.")
+    actor = OmegaConf.select(config, "actor_rollout_ref.actor", default=None)
+    if actor is None:
+        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.actor.")
+    return {
+        "rollout": rollout,
+        "algo": OmegaConf.select(rollout, "algo", default=_MISSING),
+        "actor": actor,
+        "data": OmegaConf.select(config, "data", default=None),
+        "engines": _engine_nodes(config),
+        "reward_rollouts": _reward_rollout_nodes(config),
+        "validation": _validation_node(config),
+    }
+
+
+def _check_seed_conflicts(nodes: dict[str, Any], seed: int) -> None:
+    rollout = nodes["rollout"]
+    _check_seed(rollout, "seed", 42, seed, "actor_rollout_ref.rollout.seed")
+    algo = nodes["algo"]
+    if algo is not _MISSING and algo is not None:
+        _check_seed(algo, "sde_window_seed", None, seed, "actor_rollout_ref.rollout.algo.sde_window_seed")
+    _check_seed(nodes["actor"], "data_loader_seed", 42, seed, "actor_rollout_ref.actor.data_loader_seed")
+    data = nodes["data"]
+    if data is not None:
+        _check_seed(data, "seed", None, seed, "data.seed")
+    for role, engine, node, _ in nodes["engines"]:
+        _check_seed(node, "seed", 42, seed, f"actor_rollout_ref.{role}.{engine}.seed")
+    for path, node in nodes["reward_rollouts"]:
+        _check_seed(node, "seed", 42, seed, f"{path}.seed")
+    validation = nodes["validation"]
+    if validation is not None:
+        _check_seed(validation, "seed", 42, seed, "actor_rollout_ref.rollout.val_kwargs.seed")
+
+
+def _apply_seed_policy(nodes: dict[str, Any], seed: int) -> None:
+    with open_dict(nodes["rollout"]):
+        nodes["rollout"]["full_determinism"] = True
+        nodes["rollout"]["seed"] = seed
+    algo = nodes["algo"]
+    if algo is not _MISSING and algo is not None:
+        with open_dict(algo):
+            algo["sde_window_seed"] = seed
+    validation = nodes["validation"]
+    if validation is not None:
+        with open_dict(validation):
+            validation["seed"] = seed
+    for _, engine, node, diffusion in nodes["engines"]:
+        with open_dict(node):
+            node["full_determinism"] = True
+            node["seed"] = seed
+            if engine == "fsdp_config" and not diffusion:
+                node["batch_invariant"] = True
+    for _, node in nodes["reward_rollouts"]:
+        with open_dict(node):
+            node["full_determinism"] = True
+            node["seed"] = seed
+    with open_dict(nodes["actor"]):
+        nodes["actor"]["data_loader_seed"] = seed
+    if nodes["data"] is not None:
+        with open_dict(nodes["data"]):
+            nodes["data"]["seed"] = seed
+
+
 def prepare_determinism(config: Any) -> bool:
     """Apply the configured determinism policy and require a fresh Ray cluster."""
     policy = _policy(config)
@@ -120,57 +186,9 @@ def prepare_determinism(config: Any) -> bool:
             "Shut down Ray or disable trainer.determinism."
         )
 
-    seed = policy.seed
-    rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
-    if rollout is None:
-        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.rollout.")
-    _check_seed(rollout, "seed", 42, seed, "actor_rollout_ref.rollout.seed")
-    algo = OmegaConf.select(rollout, "algo", default=_MISSING)
-    if algo is not _MISSING and algo is not None:
-        _check_seed(algo, "sde_window_seed", None, seed, "actor_rollout_ref.rollout.algo.sde_window_seed")
-
-    actor = OmegaConf.select(config, "actor_rollout_ref.actor", default=None)
-    if actor is None:
-        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.actor.")
-    _check_seed(actor, "data_loader_seed", 42, seed, "actor_rollout_ref.actor.data_loader_seed")
-    data = OmegaConf.select(config, "data", default=None)
-    if data is not None:
-        _check_seed(data, "seed", None, seed, "data.seed")
-
-    engines = _engine_nodes(config)
-    for role, engine, node, _ in engines:
-        _check_seed(node, "seed", 42, seed, f"actor_rollout_ref.{role}.{engine}.seed")
-    reward_rollouts = _reward_rollout_nodes(config)
-    for path, node in reward_rollouts:
-        _check_seed(node, "seed", 42, seed, f"{path}.seed")
-    validation = _validation_node(config)
-    if validation is not None:
-        _check_seed(validation, "seed", 42, seed, "actor_rollout_ref.rollout.val_kwargs.seed")
-
-    with open_dict(rollout):
-        rollout["full_determinism"] = True
-        rollout["seed"] = seed
-    if algo is not _MISSING and algo is not None:
-        with open_dict(algo):
-            algo["sde_window_seed"] = seed
-    if validation is not None:
-        with open_dict(validation):
-            validation["seed"] = seed
-    for _, engine, node, diffusion in engines:
-        with open_dict(node):
-            node["full_determinism"] = True
-            node["seed"] = seed
-            if engine == "fsdp_config" and not diffusion:
-                node["batch_invariant"] = True
-    for _, node in reward_rollouts:
-        with open_dict(node):
-            node["full_determinism"] = True
-            node["seed"] = seed
-    with open_dict(actor):
-        actor["data_loader_seed"] = seed
-    if data is not None:
-        with open_dict(data):
-            data["seed"] = seed
+    nodes = _policy_nodes(config)
+    _check_seed_conflicts(nodes, policy.seed)
+    _apply_seed_policy(nodes, policy.seed)
     return True
 
 
