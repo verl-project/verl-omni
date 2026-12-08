@@ -15,13 +15,18 @@
 
 import argparse
 import json
+import os
 import socket
 from pathlib import Path
 from unittest.mock import patch
 
+# The helper runs on CPU-only machines; without this vllm 0.34+ selects the
+# accelerator platform and cannot infer a device type.
+os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
+
 import torch
 from safetensors import safe_open
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -48,7 +53,7 @@ def main() -> None:
     parser.add_argument("artifact", type=Path)
     args = parser.parse_args()
     config = json.loads((args.artifact / "transformer/config.json").read_text())
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
         init_distributed_environment(
             world_size=1,
             rank=0,
