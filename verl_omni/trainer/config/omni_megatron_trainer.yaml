@@ -166,3 +166,9 @@ distillation:
 
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
       _target_: verl_omni.workers.config.omni.distillation.OmniDistillationTeacherModelConfig
+
+# Trainer configuration.
+trainer:
+
+  # Reuse the detached training log-probs as the proximal anchor for a single update.
+  reuse_proximal_anchor: false

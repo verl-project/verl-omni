@@ -1091,6 +1091,7 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+  reuse_proximal_anchor: false
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null
