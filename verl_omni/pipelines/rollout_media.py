@@ -98,6 +98,15 @@ ARTIFACT_SPECS = "media_artifact_specs"
 PRIMARY_ARTIFACT = "primary_artifact"
 PREVIEW_ARTIFACT = "preview_artifact"
 ARTIFACT_CONTEXT = "media_artifact_context"
+ROLLOUT_MEDIA_METADATA_KEYS = (
+    ARTIFACT_SPECS,
+    PRIMARY_ARTIFACT,
+    PREVIEW_ARTIFACT,
+    ARTIFACT_CONTEXT,
+    "media_kind",
+    "audio_sample_rate",
+    "audio_layout",
+)
 
 
 class ArtifactContractError(ValueError):

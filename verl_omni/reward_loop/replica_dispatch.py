@@ -17,6 +17,8 @@ import asyncio
 
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+
 
 async def dispatch_reward_groups(
     data: DataProto, worker_groups: dict, batch_sizes: dict[str, int], rpc_owners: dict | None = None
@@ -90,9 +92,12 @@ async def dispatch_reward_groups(
             # Remote work can outlive a cancelled await; keep its ownership until completion.
             stopped = True
             cancellation = exc
+    fatal = next((result for result in results if isinstance(result, ArtifactContractError)), None)
+    if fatal is not None:
+        raise fatal
     if cancellation is not None:
         raise cancellation
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    failure = next((result for result in results if isinstance(result, BaseException)), None)
+    if failure is not None:
+        raise failure
     return {name: values[: len(data)] for name, values in outputs.items()}
