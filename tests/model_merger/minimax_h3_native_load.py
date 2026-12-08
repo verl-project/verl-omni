@@ -15,14 +15,9 @@
 
 import argparse
 import json
-import os
 import socket
 from pathlib import Path
 from unittest.mock import patch
-
-# The helper runs on CPU-only machines; without this vllm 0.34+ selects the
-# accelerator platform and cannot infer a device type.
-os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
 
 import torch
 from safetensors import safe_open
