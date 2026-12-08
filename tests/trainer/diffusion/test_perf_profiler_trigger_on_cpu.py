@@ -26,11 +26,16 @@ import numpy as np
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 
 import verl_omni
-from verl_omni.trainer.diffusion.perf_profiler_trigger import PerfProfilerTrigger
+from verl_omni.trainer.diffusion import perf_profiler_trigger
+from verl_omni.trainer.diffusion.perf_profiler_trigger import (
+    PerfProfilerTrigger,
+    PerfProfilerTriggerController,
+    build_perf_profiler_controller,
+)
 from verl_omni.trainer.diffusion.v1 import trainer_base
-from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
@@ -38,7 +43,7 @@ def test_ray_nsight_log_dir_without_nvtx(monkeypatch):
     monkeypatch.setitem(sys.modules, "nvtx", None)
     monkeypatch.delitem(sys.modules, "verl.utils.profiler.nvtx_profile", raising=False)
 
-    assert trainer_base._ray_nsight_log_dir() == "/tmp/ray/session_latest/logs/nsight"
+    assert perf_profiler_trigger._ray_nsight_log_dir() == "/tmp/ray/session_latest/logs/nsight"
 
 
 def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
@@ -46,7 +51,7 @@ def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, module_name, None)
 
     with pytest.raises(ModuleNotFoundError) as exc_info:
-        trainer_base._ray_nsight_log_dir()
+        perf_profiler_trigger._ray_nsight_log_dir()
     assert exc_info.value.name == module_name
 
 
@@ -239,14 +244,14 @@ def test_measured_in_step_phase_outweighs_weight_sync(phase, step_metric, phase_
 
 
 def test_large_even_timing_windows_write_finite_report(tmp_path):
-    trigger = _trigger(report_dir=str(tmp_path))
+    trigger = _trigger()
     for step, seconds in enumerate((5e307, 5e307, 1e308, 1e308), 1):
         decision = trigger.observe(step, _timings(seconds, gen=seconds))
     assert decision.should_profile
     trigger.observe(5, _timings(1e308), profiled=True)
     report = trigger.build_report(decision, _timings(1e308), None)
-    path = trigger.write_report(report, None)
-    assert path is not None
+    path = trigger.write_report(report, str(tmp_path))
+    assert path == tmp_path / "perf_trigger_step_5.json"
     assert json.loads(path.read_text()) == report.to_dict()
     assert decision.current_median_s == 1e308
     assert decision.slowdown_ratio == 2.0
@@ -332,14 +337,6 @@ def test_earliest_next_capture_accounts_for_warmup_baseline_and_cooldown():
         ("min_slowdown_s", float("nan")),
         ("step_metric", ""),
         ("require_in_scope_phase", "yes"),
-        ("roles", "rollout"),
-        ("roles", [[]]),
-        ("roles", ["actor"]),
-        ("ranks", [True]),
-        ("ranks", [-1]),
-        ("ranks", (0,)),
-        ("report_dir", 3),
-        ("trace_url_base", ""),
     ],
 )
 def test_strict_config(field, value):
@@ -347,65 +344,122 @@ def test_strict_config(field, value):
         _trigger(**{field: value})
 
 
-def _trainer(monkeypatch, overrides=(), mode="sync"):
+def _trainer_config(overrides=()):
     config_dir = Path(verl_omni.__file__).parent / "trainer/config"
-    cls = PolicyGradientDiffusionTrainerV1Sync if mode == "sync" else PolicyGradientDiffusionTrainerV1SeparateAsync
-    mode_overrides = [f"trainer.v1.trainer_mode={mode}"]
-    if mode == "separate_async":
-        mode_overrides.extend(
-            [
-                "actor_rollout_ref.rollout.nnodes=1",
-                "actor_rollout_ref.rollout.n_gpus_per_node=1",
-                "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl",
-            ]
-        )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
-        config = compose(config_name="diffusion_trainer", overrides=[*mode_overrides, *overrides])
-    monkeypatch.setattr(cls, "_build_replay_buffer", lambda self: None)
-    return cls(config)
+        return compose(config_name="diffusion_trainer", overrides=list(overrides))
+
+
+def _controller(config, *, use_reference_policy=False, use_teacher_policy=False, distillation_nnodes=0):
+    return build_perf_profiler_controller(
+        config,
+        trainer_mode=config.trainer.v1.trainer_mode,
+        use_reference_policy=use_reference_policy,
+        use_teacher_policy=use_teacher_policy,
+        distillation_nnodes=distillation_nnodes,
+    )
+
+
+def test_trigger_has_one_disabled_by_default_switch():
+    config = _trainer_config()
+    assert OmegaConf.to_container(config.global_profiler.perf_profiler_trigger) == {"enabled": False}
+    assert _controller(config) is None
+    config.global_profiler.perf_profiler_trigger.enabled = True
+    config.global_profiler.tool = "torch"
+    config.actor_rollout_ref.actor.profiler.enable = True
+    controller = _controller(config)
+    assert isinstance(controller, PerfProfilerTriggerController)
+    trigger = controller.trigger
+    assert trigger.warmup_steps == 5
+    assert trigger.baseline_window_size == 10
+    assert trigger.min_baseline_steps == 5
+    assert trigger.sustained_steps == 3
+    assert trigger.min_slowdown_ratio == 1.25
+    assert trigger.min_slowdown_s == 0.5
+    assert trigger.cooldown_steps == 20
+    assert trigger.max_triggers_per_run == 3
+    assert trigger.step_metric == "timing_s/step"
+    assert trigger.require_in_scope_phase is True
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", "null"])
+def test_trigger_enabled_requires_a_boolean(value):
+    config = _trainer_config([f"global_profiler.perf_profiler_trigger.enabled={value}"])
+    with pytest.raises(ValueError, match="enabled must be a boolean"):
+        _controller(config)
 
 
 @pytest.mark.parametrize(
-    ("mode", "override", "message"),
+    ("overrides", "message"),
     [
-        ("sync", 'trainer.v1.perf_profiler_trigger.enabled="yes"', "enabled must be a boolean"),
-        ("separate_async", "global_profiler.tool=torch", "requires trainer.v1.trainer_mode=sync"),
-        ("sync", "global_profiler.tool=precision_debugger", "supports global_profiler.tool="),
-        ("sync", "global_profiler.tool=nsys", "nonempty global_profiler.steps"),
-        ("sync", "global_profiler.steps=[]", "nonempty global_profiler.steps"),
+        (("trainer.v1.trainer_mode=separate_async",), "sync"),
+        (("global_profiler.tool=precision_debugger",), "global_profiler.tool"),
+        (("global_profiler.tool=nsys",), "global_profiler.steps"),
+        (("global_profiler.tool=nsys", "global_profiler.steps=[]"), "global_profiler.steps"),
+        (("actor_rollout_ref.actor.profiler.enable=false",), "profiler"),
+        (("actor_rollout_ref.actor.profiler.tool=null",), "profiler"),
+        (("actor_rollout_ref.actor.profiler.tool=npu",), "profiler"),
     ],
 )
-def test_trainer_rejects_invalid_trigger_config(monkeypatch, mode, override, message):
-    config = {"trainer.v1.perf_profiler_trigger.enabled": "true", "global_profiler.tool": "nsys"}
-    key, value = override.split("=", 1)
-    config[key] = value
+def test_controller_rejects_invalid_trigger_config(overrides, message):
+    config = _trainer_config(
+        [
+            "global_profiler.perf_profiler_trigger.enabled=true",
+            "global_profiler.tool=torch",
+            "actor_rollout_ref.actor.profiler.enable=true",
+            *overrides,
+        ],
+    )
     with pytest.raises(ValueError, match=message):
-        _trainer(monkeypatch, [f"{key}={value}" for key, value in config.items()], mode=mode)
+        _controller(config)
 
 
 @pytest.mark.parametrize("tool", ["torch", "torch_memory", "npu", "nsys"])
-def test_trainer_accepts_supported_tools(monkeypatch, tool):
-    trainer = _trainer(
-        monkeypatch,
+def test_controller_accepts_supported_tools(tool):
+    config = _trainer_config(
         [
-            "trainer.v1.perf_profiler_trigger.enabled=true",
+            "global_profiler.perf_profiler_trigger.enabled=true",
             f"global_profiler.tool={tool}",
             "global_profiler.steps=[1]" if tool == "nsys" else "global_profiler.steps=null",
+            "actor_rollout_ref.actor.profiler.enable=true",
+            f"actor_rollout_ref.actor.profiler.tool={tool}",
         ],
     )
-    assert isinstance(trainer._perf_profiler_trigger, PerfProfilerTrigger)
+    assert isinstance(_controller(config), PerfProfilerTriggerController)
 
 
-def _fit_trainer(monkeypatch, save_path, *, enabled=None, static_steps=(), fail_at=None, overrides=()):
-    prefix = "trainer.v1.perf_profiler_trigger"
+@pytest.mark.parametrize("distillation_nnodes", [0, 1])
+def test_worker_targets_use_the_profiler_of_their_actual_worker_group(distillation_nnodes):
+    config = _trainer_config(
+        [
+            "global_profiler.perf_profiler_trigger.enabled=true",
+            "global_profiler.tool=torch",
+            "actor_rollout_ref.actor.profiler.enable=true",
+            "actor_rollout_ref.actor.profiler.ranks=[0,2]",
+            "actor_rollout_ref.ref.profiler.enable=true",
+            "actor_rollout_ref.ref.profiler.ranks=[1,3]",
+        ],
+    )
+    controller = _controller(
+        config, use_reference_policy=True, use_teacher_policy=True, distillation_nnodes=distillation_nnodes
+    )
+    actor = config.actor_rollout_ref.actor.profiler
+    teacher = config.actor_rollout_ref.ref.profiler if distillation_nnodes else actor
+    assert controller.effective_target_configs({"train", "ref", "teacher"}, has_rollout_managers=False) == {
+        "train": actor,
+        "ref": actor,
+        "teacher": teacher,
+    }
+    assert controller.effective_target_configs({"train"}, has_rollout_managers=False) == {"train": actor}
+
+
+def _fit_trainer(
+    monkeypatch, save_path, *, enabled=None, static_steps=(), fail_at=None, overrides=(), trigger_options=None
+):
     options = [
-        f"{prefix}.warmup_steps=0",
-        f"{prefix}.min_baseline_steps=2",
-        f"{prefix}.sustained_steps=2",
-        f"{prefix}.roles=[train]",
-        f"{prefix}.trace_url_base=https://traces.example",
         "global_profiler.tool=torch",
         "global_profiler.profile_continuous_steps=true",
+        "global_profiler.finish_hook_cmd=test-hook",
         f"global_profiler.save_path={save_path}",
         f"global_profiler.steps={list(static_steps)}",
         "actor_rollout_ref.actor.profiler.enable=true",
@@ -416,8 +470,11 @@ def _fit_trainer(monkeypatch, save_path, *, enabled=None, static_steps=(), fail_
         "trainer.total_epochs=1",
     ]
     if enabled is not None:
-        options.append(f"{prefix}.enabled={str(enabled).lower()}")
-    trainer = _trainer(monkeypatch, [*options, *overrides])
+        options.append(f"global_profiler.perf_profiler_trigger.enabled={str(enabled).lower()}")
+    monkeypatch.setattr(PolicyGradientDiffusionTrainerV1Sync, "_build_replay_buffer", lambda self: None)
+    trainer = PolicyGradientDiffusionTrainerV1Sync(_trainer_config([*options, *overrides]))
+    if trainer._perf_profiler_controller is not None:
+        trainer._perf_profiler_controller.trigger = _trigger(**(trigger_options or {}))
     trainer.global_steps = 0
     trainer.steps_per_epoch = 9
     trainer.total_training_steps = 9
@@ -498,20 +555,26 @@ def _assert_training_parity(baseline, treatment):
 
 
 def test_disabled_fit_matches_default_without_constructing_trigger(monkeypatch, tmp_path):
-    monkeypatch.setattr(trainer_base, "PerfProfilerTrigger", Mock(side_effect=AssertionError("constructed")))
+    monkeypatch.setattr(perf_profiler_trigger, "PerfProfilerTrigger", Mock(side_effect=AssertionError("constructed")))
     default = _run_fit(monkeypatch, tmp_path, static_steps=(1, 2, 5))
     disabled = _run_fit(monkeypatch, tmp_path, enabled=False, static_steps=(1, 2, 5))
     _assert_training_parity(default, disabled)
     assert default[4:] == disabled[4:]
     assert default[0].actor_rollout_wg.mock_calls == disabled[0].actor_rollout_wg.mock_calls
     assert default[0].llm_server_manager.mock_calls == disabled[0].llm_server_manager.mock_calls
-    assert disabled[0]._perf_profiler_trigger is None
+    assert disabled[0]._perf_profiler_controller is None
     assert not list(tmp_path.iterdir())
 
 
 def test_fit_captures_only_next_step_and_writes_report_with_training_parity(monkeypatch, tmp_path):
-    baseline = _run_fit(monkeypatch, tmp_path / "trace files", enabled=False)
-    treatment = _run_fit(monkeypatch, tmp_path / "trace files", enabled=True)
+    trace_dir = tmp_path / "trace files"
+    report_dir = tmp_path / "reports"
+    overrides = (
+        f"actor_rollout_ref.actor.profiler.save_path={trace_dir}",
+        "actor_rollout_ref.actor.profiler.ranks=[1,3]",
+    )
+    baseline = _run_fit(monkeypatch, report_dir, enabled=False, overrides=overrides)
+    treatment = _run_fit(monkeypatch, report_dir, enabled=True, overrides=overrides)
     _assert_training_parity(baseline, treatment)
     trainer, _, _, _, rows, events = treatment
     trainer.actor_rollout_wg.start_profile.assert_called_once_with(role="train", profile_step=5)
@@ -525,15 +588,14 @@ def test_fit_captures_only_next_step_and_writes_report_with_training_parity(monk
     assert [row["step"] for row in rows if row["data"]["perf_trigger/triggered"]] == [4]
     assert [row["step"] for row in rows if row["data"]["perf_trigger/captured"]] == [5]
     assert rows[4]["data"]["perf_trigger/capture_step_time_s"] == 4.0
-    (report_file,) = (tmp_path / "trace files").iterdir()
+    (report_file,) = report_dir.iterdir()
     assert report_file.name == "perf_trigger_step_5.json"
     report = json.loads(report_file.read_text())
-    assert report == trainer._last_perf_trigger_report.to_dict()
+    assert report == trainer._perf_profiler_controller.last_report.to_dict()
     assert report["capture_step_time_s"] == 4.0
-    assert report["trace_artifact_path"] == str(tmp_path / "trace files")
-    assert report["trace_artifact_url"] == "https://traces.example/trace%20files"
+    assert report["trace_artifact_path"] == str(trace_dir)
     assert report["trace_scope"]["roles"] == ["train"]
-    assert report["trace_scope"]["ranks_by_role"] == {"train": [0]}
+    assert report["trace_scope"]["ranks_by_role"] == {"train": [1, 3]}
     assert report["baseline_window_s"] == [2.0, 2.0]
     assert report["current_window_s"] == [4.0, 4.0]
     assert report["phase_deltas"] == {"timing_s/gen": 2.0}
@@ -542,31 +604,25 @@ def test_fit_captures_only_next_step_and_writes_report_with_training_parity(monk
 def test_fit_completes_when_report_directory_is_a_file(monkeypatch, tmp_path, caplog):
     report_dir = tmp_path / "report"
     report_dir.touch()
-    trainer, _, _, rows, events = _fit_trainer(
-        monkeypatch,
-        tmp_path / "traces",
-        enabled=True,
-        overrides=(f"trainer.v1.perf_profiler_trigger.report_dir={report_dir}",),
-    )
+    trainer, _, _, rows, events = _fit_trainer(monkeypatch, report_dir, enabled=True)
+    controller = trainer._perf_profiler_controller
     clear_queue = trainer_base.tq.kv_clear
 
     def check_capture_state(*, keys, partition_id):
         assert (keys, partition_id) == (["sample"], "train")
         if trainer.global_steps == 5:
-            assert trainer._last_perf_trigger_report.capture_step == 5
-            assert trainer._triggered_profile_step is None
-            assert trainer._active_triggered_profile_step is None
-            assert trainer._pending_perf_trigger_report is None
+            assert controller.last_report.capture_step == 5
+            assert not controller.is_triggered_step(5)
             assert not trainer._active_profile_targets
             assert not trainer._profile_window_active
 
     clear_queue.side_effect = check_capture_state
-    with caplog.at_level("WARNING", logger=trainer_base.__name__):
+    with caplog.at_level("WARNING", logger=perf_profiler_trigger.__name__):
         trainer.fit(None)
 
     (warning,) = [record for record in caplog.records if record.msg == "Failed to write step-time profiler report: %s"]
     assert isinstance(warning.args[0], OSError)
-    assert trainer._last_perf_trigger_report.capture_step == 5
+    assert controller.last_report.capture_step == 5
     assert [step for action, step in events if action == "update"] == list(range(1, 10))
     assert [row["step"] for row in rows] == list(range(1, 10))
     assert [row["step"] for row in rows if row["data"]["perf_trigger/captured"]] == [5]
@@ -604,93 +660,148 @@ def test_trigger_does_not_split_static_capture_window(monkeypatch, tmp_path):
         ("stop", 9),
     ]
     assert [row["step"] for row in rows if row["data"]["perf_trigger/triggered"]] == [8]
-    assert trainer._last_perf_trigger_report.capture_step == 9
+    assert trainer._perf_profiler_controller.last_report.capture_step == 9
 
 
 @pytest.mark.parametrize(
-    ("tool", "discrete", "live_manager"),
+    ("tool", "discrete", "rollout_eligible"),
     [
-        ("torch", False, True),
-        ("torch", True, False),
+        ("torch", False, False),
         ("torch", True, True),
-        ("torch_memory", None, True),
-        ("npu", False, True),
+        ("torch_memory", None, False),
+        ("npu", False, False),
         ("npu", True, True),
     ],
 )
-def test_rollout_only_trigger_requires_an_effective_target(monkeypatch, tmp_path, caplog, tool, discrete, live_manager):
+def test_controller_filters_rollout_by_tool_and_discrete_mode(tool, discrete, rollout_eligible):
     overrides = [
-        "trainer.v1.perf_profiler_trigger.roles=[rollout]",
+        "global_profiler.perf_profiler_trigger.enabled=true",
         f"global_profiler.tool={tool}",
-        "global_profiler.profile_continuous_steps=false",
+        "actor_rollout_ref.rollout.profiler.enable=true",
         f"actor_rollout_ref.rollout.profiler.tool={tool}",
     ]
     if discrete is not None:
         overrides.append(f"actor_rollout_ref.rollout.profiler.tool_config.{tool}.discrete={str(discrete).lower()}")
+    config = _trainer_config(overrides)
+    if not rollout_eligible:
+        with pytest.raises(ValueError, match="profiler"):
+            _controller(config)
+        return
+    controller = _controller(config)
+    assert controller.effective_target_configs(set(), has_rollout_managers=True) == {
+        "rollout": config.actor_rollout_ref.rollout.profiler
+    }
+    assert controller.effective_target_configs(set(), has_rollout_managers=False) == {}
+
+
+@pytest.mark.parametrize("live_manager", [False, True])
+def test_rollout_only_trigger_requires_an_effective_target(monkeypatch, tmp_path, caplog, live_manager):
     trainer, _, _, rows, _ = _fit_trainer(
         monkeypatch,
         tmp_path,
         enabled=True,
-        overrides=overrides,
+        overrides=(
+            "global_profiler.profile_continuous_steps=false",
+            "actor_rollout_ref.actor.profiler.enable=false",
+            "actor_rollout_ref.rollout.profiler.tool_config.torch.discrete=true",
+        ),
     )
     manager = trainer.llm_server_manager
     if not live_manager:
         del trainer.llm_server_manager
-    with caplog.at_level("DEBUG", logger=trainer_base.__name__):
+    with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
         trainer.fit(None)
 
-    trainer.actor_rollout_wg.start_profile.assert_not_called()
+    assert trainer.actor_rollout_wg.mock_calls == []
+    controller = trainer._perf_profiler_controller
     captures = [row["step"] for row in rows if row["data"]["perf_trigger/captured"]]
-    if discrete and live_manager:
+    if live_manager:
         assert captures == [5]
-        assert trainer._perf_profiler_trigger.triggers_emitted == 1
+        assert controller.trigger.triggers_emitted == 1
         assert manager.mock_calls == [call.start_profile(), call.stop_profile()]
-        assert trainer._last_perf_trigger_report.decision.trace_scope["roles"] == ["rollout"]
-        assert not trainer._profile_finish_command_ran
+        assert controller.last_report.decision.trace_scope["roles"] == ["rollout"]
         assert (tmp_path / "perf_trigger_step_5.json").is_file()
     else:
         assert not captures
-        assert trainer._perf_profiler_trigger.triggers_emitted == 0
+        assert controller.trigger.triggers_emitted == 0
         assert all(row["data"]["perf_trigger/triggers_emitted"] == 0 for row in rows)
         assert "step=4 status=insufficient_evidence reason=no_enabled_profiler_targets" in caplog.text
         assert manager.mock_calls == []
         assert not list(tmp_path.iterdir())
 
 
-def test_rollout_only_closure_does_not_consume_finish_command(monkeypatch, tmp_path):
-    trainer, _, _, _, _ = _fit_trainer(monkeypatch, tmp_path, enabled=True)
-    trainer.global_steps = trainer.total_training_steps
-    trainer._open_profile_window({"rollout"})
-
-    assert trainer._should_run_profile_finish_command(is_last_step=True) is False
-    assert not trainer._profile_finish_command_ran
-    trainer._close_profile_window(run_command=False, close_rollout=True)
+def test_rollout_only_closure_does_not_consume_finish_command():
+    config = _trainer_config(
+        [
+            "global_profiler.perf_profiler_trigger.enabled=true",
+            "global_profiler.tool=torch",
+            "actor_rollout_ref.actor.profiler.enable=true",
+        ],
+    )
+    controller = _controller(config)
+    options = {
+        "is_last_step": True,
+        "step_limit": 1,
+        "static_steps": (),
+        "worker_roles": {"train"},
+        "has_rollout_managers": True,
+    }
+    assert not controller.should_run_finish_command(1, has_active_worker_targets=False, **options)
+    assert controller.should_run_finish_command(1, has_active_worker_targets=True, **options)
+    assert not controller.should_run_finish_command(1, has_active_worker_targets=True, **options)
 
 
 def test_finish_command_runs_once_on_final_capture(monkeypatch, tmp_path):
-    trainer, _, _, _, rows, events = _run_fit(
+    trainer, _, _, rows, events = _fit_trainer(
         monkeypatch,
         tmp_path,
         enabled=True,
         static_steps=(1,),
-        overrides=(
-            "trainer.v1.perf_profiler_trigger.min_baseline_steps=1",
-            "trainer.v1.perf_profiler_trigger.cooldown_steps=0",
-            "trainer.v1.perf_profiler_trigger.max_triggers_per_run=2",
-        ),
+        trigger_options={"min_baseline_steps": 1, "cooldown_steps": 0, "max_triggers_per_run": 2},
     )
-    assert [row["step"] for row in rows if row["data"]["perf_trigger/captured"]] == [5, 8]
-    assert [step for action, step in events if action == "stop"] == [1, 5, 8]
-    assert trainer.actor_rollout_wg.stop_profile.call_args_list == [
-        call(run_command=False),
-        call(run_command=False),
-        call(run_command=True),
-    ]
+    for _ in range(2):
+        trainer.fit(None)
+        assert [row["step"] for row in rows if row["data"]["perf_trigger/captured"]] == [5, 8]
+        assert [step for action, step in events if action == "stop"] == [1, 5, 8]
+        assert trainer.actor_rollout_wg.stop_profile.call_args_list == [
+            call(run_command=False),
+            call(run_command=False),
+            call(run_command=True),
+        ]
+        trainer.global_steps = 0
+        trainer.actor_rollout_wg.reset_mock()
+        rows.clear()
+        events.clear()
+
+
+@pytest.mark.parametrize(
+    ("range_end", "expected"),
+    [("null", "repeat-shutdown:30"), ("repeat:11", "repeat:11")],
+)
+def test_nsys_worker_options_budget_triggered_windows(range_end, expected):
+    config = _trainer_config(
+        [
+            "global_profiler.perf_profiler_trigger.enabled=true",
+            "global_profiler.tool=nsys",
+            "global_profiler.steps=[1,2]",
+            f"global_profiler.global_tool_config.nsys.worker_nsight_options.capture-range-end={range_end}",
+            "actor_rollout_ref.actor.profiler.enable=true",
+            "actor_rollout_ref.actor.profiler.tool=nsys",
+        ],
+    )
+    original_options = config.global_profiler.global_tool_config.nsys.worker_nsight_options
+    wg_kwargs = {
+        "profile_steps": config.global_profiler.steps,
+        "worker_nsight_options": OmegaConf.to_container(original_options),
+    }
+    _controller(config).configure_nsight_options(wg_kwargs)
+    assert wg_kwargs["worker_nsight_options"]["capture-range-end"] == expected
+    assert original_options["capture-range-end"] == (None if range_end == "null" else range_end)
 
 
 @pytest.mark.parametrize(("range_end", "discrete"), [("repeat-shutdown:1", False), ("repeat:11", True)])
 def test_nsys_static_window_consumes_explicit_capture_capacity(monkeypatch, tmp_path, caplog, range_end, discrete):
-    with caplog.at_level("DEBUG", logger=trainer_base.__name__):
+    with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
         trainer, _, _, _, rows, _ = _run_fit(
             monkeypatch,
             tmp_path,
@@ -706,7 +817,55 @@ def test_nsys_static_window_consumes_explicit_capture_capacity(monkeypatch, tmp_
     trainer.actor_rollout_wg.start_profile.assert_called_once_with(role="train", profile_step=1)
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=True)
     assert not any(row["data"]["perf_trigger/captured"] for row in rows)
-    assert trainer._perf_profiler_trigger.triggers_emitted == 0
+    assert trainer._perf_profiler_controller.trigger.triggers_emitted == 0
+    assert "step=5 status=insufficient_evidence reason=nsys_capture_range_exhausted" in caplog.text
+
+
+def _single_range_nsys_controller(static_step):
+    profiler = OmegaConf.create(
+        {
+            "tool": "nsys",
+            "steps": [static_step],
+            "global_tool_config": {"nsys": {"worker_nsight_options": {"capture-range-end": "repeat:1"}}},
+        }
+    )
+    return PerfProfilerTriggerController(_trigger(), profiler, {"train": profiler})
+
+
+def _observe_nsys_regression(controller):
+    for step in (2, 3):
+        controller.trigger.observe(step, _timings())
+    slow_metrics = _timings(4.0, gen=2.0)
+    controller.trigger.observe(4, slow_metrics)
+    return controller.on_step_metrics(
+        5,
+        slow_metrics,
+        workload={},
+        prev_step_profile=False,
+        next_step_profile=False,
+        step_limit=7,
+        maintenance=False,
+        worker_roles={"train"},
+        has_rollout_managers=False,
+    )
+
+
+def test_nsys_dynamic_capture_reserves_range_for_future_static_window(caplog):
+    controller = _single_range_nsys_controller(static_step=7)
+
+    with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
+        assert not _observe_nsys_regression(controller)
+    assert "step=5 status=insufficient_evidence reason=nsys_capture_range_exhausted" in caplog.text
+
+
+def test_nsys_fit_reset_preserves_consumed_worker_ranges(caplog):
+    controller = _single_range_nsys_controller(static_step=1)
+    controller.on_window_opened(has_active_worker_targets=True)
+    controller.reset()
+
+    with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
+        assert not _observe_nsys_regression(controller)
+    assert controller._nsys_capture_ranges_used == 1
     assert "step=5 status=insufficient_evidence reason=nsys_capture_range_exhausted" in caplog.text
 
 
@@ -717,26 +876,25 @@ def test_fit_excludes_maintenance_without_timers(monkeypatch, tmp_path, caplog, 
     monkeypatch.setattr(trainer, "_validate", Mock(return_value={}))
     monkeypatch.setattr(trainer, "on_validate_begin", Mock())
     monkeypatch.setattr(trainer, "on_validate_end", Mock())
-    with caplog.at_level("DEBUG", logger=trainer_base.__name__):
+    with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
         trainer.fit(None)
     assert "step=2 status=insufficient_evidence reason=non_comparable_maintenance_step" in caplog.text
     assert "step=3 status=insufficient_evidence reason=collecting_baseline" in caplog.text
-    assert trainer._perf_profiler_trigger.triggers_emitted == 0
+    assert trainer._perf_profiler_controller.trigger.triggers_emitted == 0
 
 
 def test_fit_resets_trigger_and_cleans_up_failed_capture(monkeypatch, tmp_path):
     trainer, _, _, _, events = _fit_trainer(monkeypatch, tmp_path, enabled=True, fail_at=5)
-    trainer._perf_profiler_trigger.observe(100, _timings())
+    controller = trainer._perf_profiler_controller
+    controller.trigger.observe(100, _timings())
     with pytest.raises(RuntimeError, match="compute failed"):
         trainer.fit(None)
 
     trainer.actor_rollout_wg.start_profile.assert_called_once_with(role="train", profile_step=5)
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)
     assert events[-3:] == [("start", 5), ("update", 5), ("stop", 5)]
-    assert trainer._triggered_profile_step is None
-    assert trainer._active_triggered_profile_step is None
-    assert trainer._pending_perf_trigger_report is None
-    assert trainer._last_perf_trigger_report is None
+    assert not controller.is_triggered_step(5)
+    assert controller.last_report is None
     assert not trainer._active_profile_targets
     assert not trainer._profile_window_active
     assert not list(tmp_path.iterdir())

@@ -284,54 +284,6 @@ trainer:
       # Optional maximum trajectory staleness in model versions; null disables this rule.
       max_staleness: null
 
-    # Request a one-step profile after a sustained comparable slowdown in sync mode.
-    perf_profiler_trigger:
-
-      # Opt in to regression detection and capture reports.
-      enabled: false
-
-      # Completed steps excluded from the baseline at the start of each fit.
-      warmup_steps: 5
-
-      # Maximum number of comparable normal steps retained for the median baseline.
-      baseline_window_size: 10
-
-      # Minimum baseline samples before testing for a regression.
-      min_baseline_steps: 5
-
-      # Consecutive slow samples required to trigger a capture, with a minimum of two.
-      sustained_steps: 3
-
-      # Minimum step-time ratio relative to the baseline median.
-      min_slowdown_ratio: 1.25
-
-      # Minimum slowdown in seconds relative to the baseline median.
-      min_slowdown_s: 0.5
-
-      # Minimum difference in training step numbers between trigger decisions.
-      cooldown_steps: 20
-
-      # Maximum captures scheduled per fit.
-      max_triggers_per_run: 3
-
-      # Existing scalar metric to compare across completed steps, in seconds.
-      step_metric: timing_s/step
-
-      # Reject regressions when positive post-step phase deltas dominate in-step deltas.
-      require_in_scope_phase: true
-
-      # Optional subset of train, ref, teacher, rollout. Null uses enabled profiler targets.
-      roles: null
-
-      # Optional global rank list for selected profiler targets. Null uses existing ranks.
-      ranks: null
-
-      # Optional report directory. Null uses global_profiler.save_path when set.
-      report_dir: null
-
-      # Optional URL prefix to which the trace directory name is appended.
-      trace_url_base: null
-
     # Trainer mode: "sync", "separate_async".
     trainer_mode: sync
 
@@ -428,8 +380,15 @@ global_profiler:
   # Profiling tool: choose between nsys, npu, torch, torch_memory
   tool: null
 
-  # Steps at which profiling should be performed (e.g. [1, 2, 5]). null disables profiling.
+  # Steps scheduled for static profiling (e.g. [1, 2, 5]). null disables static profiling.
   steps: null
+
+  # Optional step-time regression trigger (Diffusion V1 sync).
+  # Reuses existing profiler tool, role, rank, and save_path settings with built-in defaults.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
 
   # Whether to combine continuous steps into one database.
   # If True, worker.profiler.discrete must be False, [1,2] in one db, [5] in another.
