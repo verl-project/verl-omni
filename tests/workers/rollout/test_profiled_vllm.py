@@ -179,7 +179,7 @@ class TestVllmProfiler:
         with patch.object(backend, "build_rollout_dist_profiler") as build_profiler:
             server._init_profiler()
 
-        build_profiler.assert_called_once_with(3, 2, config=profiler_config, tool_config=NsightToolConfig())
+        build_profiler.assert_called_once_with(3, 2, config=profiler_config, supported_tools=("torch", "npu", "nsys"))
         assert server.profiler_controller is build_profiler.return_value
         assert server.profiler_controller.save_file_prefix == "rollout_server_node_1"
 

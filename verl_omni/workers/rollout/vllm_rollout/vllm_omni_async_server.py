@@ -23,7 +23,6 @@ import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
 from omegaconf import DictConfig, OmegaConf
-from verl.utils.profiler import build_rollout_dist_profiler
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, TokenOutput
@@ -223,18 +222,13 @@ class vLLMOmniHttpServer(ProfiledVLLMHttpServer):
     def _validate_configs(self) -> None:
         self._generate_strategy.validate_configs()
 
+    def _get_replica_world_size(self) -> int:
+        """Include sequence parallelism in the replica footprint."""
+        return get_rollout_world_size(self.config)
+
     def _post_init(self, cuda_visible_devices: str) -> None:
         """Run strategy post-init and preserve the replica device list."""
         _normalize_rollout_logging_level()
-        if get_rollout_sequence_parallel_size(self.config) > 1:
-            self.replica_world_size = get_rollout_world_size(self.config)
-            profiler = self.profiler_controller
-            self.profiler_controller = build_rollout_dist_profiler(
-                self.replica_rank,
-                self.replica_world_size,
-                config=self.config.profiler if profiler.config is not None else None,
-                tool_config=profiler.tool_config,
-            )
         if getattr(self.config, "full_determinism", False):
             from verl.workers.engine.utils import enable_full_determinism
 

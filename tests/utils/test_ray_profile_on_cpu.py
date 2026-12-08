@@ -27,60 +27,29 @@ from verl_omni.utils.profiling.ray_profile import (
 )
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        ProfilerConfig(
-            tool="nsys", enable=True, ranks=[2], save_path="traces", tool_config={"nsys": {"discrete": False}}
-        ),
-        OmegaConf.create(
-            {
-                "tool": "nsys",
-                "enable": True,
-                "ranks": [2],
-                "save_path": "traces",
-                "tool_config": {"nsys": {"discrete": False}},
-            }
-        ),
-    ],
-    ids=["dataclass", "omegaconf"],
-)
-def test_init_profiler_converts_nsight_config(config):
-    worker = _RayActorProfilerMixin()
-    with patch("verl_omni.utils.profiling.ray_profile.DistProfiler") as profiler:
-        worker.init_profiler(2, config, role="reward_loop")
-
-    converted = profiler.call_args.kwargs["config"]
-    assert isinstance(converted, ProfilerConfig)
-    assert converted.tool == "nsys"
-    assert converted.enable is True
-    assert converted.ranks == [2]
-    assert converted.save_path == "traces"
-    tool_config = profiler.call_args.kwargs["tool_config"]
-    assert isinstance(tool_config, NsightToolConfig)
-    assert tool_config.discrete is False
-    profiler.assert_called_once_with(rank=2, config=converted, tool_config=tool_config, save_file_prefix="reward_loop")
-    assert worker.profiler is profiler.return_value
-
-
-def test_init_profiler_defaults_nsight_tool_config():
-    worker = _RayActorProfilerMixin()
-    config = ProfilerConfig(tool="nsys", tool_config=None)
-    with patch("verl_omni.utils.profiling.ray_profile.DistProfiler") as profiler:
-        worker.init_profiler(0, config, role="reward_loop")
-
-    profiler.assert_called_once_with(
-        rank=0, config=config, tool_config=NsightToolConfig(), save_file_prefix="reward_loop"
+def test_init_profiler_resolves_nsight_config():
+    config = OmegaConf.create(
+        {
+            "tool": "nsys",
+            "enable": True,
+            "ranks": [2],
+            "save_path": "traces",
+            "tool_config": {"nsys": {"_target_": "verl.utils.profiler.config.NsightToolConfig", "discrete": True}},
+        }
     )
-
-
-def test_init_profiler_ignores_nsight_config_for_other_tools():
     worker = _RayActorProfilerMixin()
-    config = ProfilerConfig(tool=None, tool_config={"nsys": {"discrete": True}})
-    with patch("verl_omni.utils.profiling.ray_profile.DistProfiler") as profiler:
-        worker.init_profiler(0, config, role="reward_loop")
+    worker.init_profiler(2, config, role="reward_loop")
 
-    profiler.assert_called_once_with(rank=0, config=config, tool_config=None, save_file_prefix="reward_loop")
+    assert worker.profiler.tool_config == NsightToolConfig(discrete=True)
+    assert worker.profiler.check_enable()
+    assert worker.profiler.check_this_rank()
+    assert worker.profiler.save_file_prefix == "reward_loop"
+
+
+def test_init_profiler_rejects_other_tools():
+    worker = _RayActorProfilerMixin()
+    worker.init_profiler(0, ProfilerConfig(tool="torch", enable=True), role="reward_loop")
+    assert not worker.profiler.check_enable()
 
 
 def test_start_profile_forwards_arguments():

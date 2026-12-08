@@ -17,7 +17,6 @@
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from verl.plugin.platform import get_platform
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
 from verl.utils.profiler.nsight import config_select
 from verl.utils.profiler.profile import DistProfiler
@@ -33,13 +32,9 @@ class _RayActorProfilerMixin:
 
     def init_profiler(self, rank: int, global_profiler_config, role: str) -> None:
         """Initialize the rank-selected profiler from a role config before lifecycle RPCs."""
-        config = omega_conf_to_dataclass(global_profiler_config, dataclass_type=ProfilerConfig)
-        tool_config = (
-            omega_conf_to_dataclass((config.tool_config or {}).get("nsys"), dataclass_type=NsightToolConfig)
-            if config.tool == "nsys"
-            else None
+        self.profiler = DistProfiler(
+            rank=rank, config=global_profiler_config, save_file_prefix=role, supported_tools=["nsys"]
         )
-        self.profiler = DistProfiler(rank=rank, config=config, tool_config=tool_config, save_file_prefix=role)
 
     def start_profile(self, **kwargs) -> None:
         """Start capture, forwarding the open parameter mapping to DistProfiler."""

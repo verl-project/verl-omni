@@ -42,7 +42,7 @@ from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.metric.utils import Metric
-from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
+from verl.utils.profiler import DistProfiler, DistProfilerExtension, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 from verl.utils.torch_functional import allgather_dict_into_dict
@@ -205,14 +205,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine_config.use_fused_kernels = self.model_config.get("use_fused_kernels", False)
 
         self.profiler_config = self.config.profiler_config
-        if self.profiler_config is not None:
-            self.profiler_tool_config = self.profiler_config.tool_config.get(self.profiler_config.tool, {})
-        else:
-            self.profiler_tool_config = None
 
-        DistProfilerExtension.__init__(
-            self, DistProfiler(rank=self.rank, config=self.profiler_config, tool_config=self.profiler_tool_config)
-        )
+        DistProfilerExtension.__init__(self, DistProfiler(rank=self.rank, config=self.profiler_config))
 
         self.model_config.model_type = self.config.model_type
         self.engine: BaseEngine = EngineRegistry.new(
@@ -665,20 +659,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             omega_profiler_config = config.ref.get("profiler", {})
 
-        profiler_config = omega_conf_to_dataclass(omega_profiler_config, dataclass_type=ProfilerConfig)
-        if omega_profiler_config.get("tool", None) in ["npu", "nsys", "torch", "torch_memory", "precision_debugger"]:
-            tool_config = omega_conf_to_dataclass(
-                omega_profiler_config.get("tool_config", {}).get(omega_profiler_config.get("tool"))
-            )
-        else:
-            tool_config = None
-
         self.enable_routing_replay = (
             self.config.actor.strategy == "megatron" and self.config.actor.megatron.router_replay.mode != "disabled"
         )
 
         DistProfilerExtension.__init__(
-            self, DistProfiler(rank=self.rank, config=profiler_config, tool_config=tool_config)
+            self,
+            DistProfiler(
+                rank=self.rank,
+                config=omega_profiler_config,
+                supported_tools=["npu", "nsys", "torch", "torch_memory", "precision_debugger"],
+            ),
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

@@ -246,17 +246,16 @@ def test_http_profiler_uses_sp_footprint(monkeypatch):
         name="vllm_omni",
         tensor_model_parallel_size=1,
         ulysses_degree=4,
-        profiler=ProfilerConfig(tool="torch", ranks=[4]),
+        profiler=ProfilerConfig(tool="torch", enable=True, ranks=[4], tool_config={"torch": TorchProfilerToolConfig()}),
     )
     server.replica_rank = 1
-    server.replica_world_size = 1
-    server.profiler_controller = SimpleNamespace(
-        config=ProfilerConfig(tool="torch", ranks=[4]),
-        tool_config=TorchProfilerToolConfig(),
-    )
+    server.node_rank = 0
+    server._init_profiler()
+    controller = server.profiler_controller
     server._generate_strategy = SimpleNamespace(post_init=Mock())
     monkeypatch.setattr(module.ProfiledVLLMHttpServer, "_post_init", lambda self, cuda_visible_devices: None)
     server._post_init("0")
+    assert server.profiler_controller is controller
     assert server.replica_world_size == 4
     assert server.profiler_controller.config.ranks == [1]
     assert server.config.profiler.ranks == [4]
