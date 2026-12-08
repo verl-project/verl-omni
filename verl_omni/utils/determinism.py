@@ -19,172 +19,98 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from hydra.errors import InstantiationException
 from omegaconf import OmegaConf, open_dict
+from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
+from verl.utils.config import omega_conf_to_dataclass
 
 _MISSING = object()
-_MAX_SEED = 2**32
+_DIFFUSION_ACTOR_TARGET = "verl_omni.workers.config.diffusion."
+_POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_ENV)
 
 
-def _read(config: Any, path: tuple[str, ...], default: Any = None) -> Any:
-    if OmegaConf.is_config(config):
-        node = config
-        for part in path:
-            if not OmegaConf.is_config(node) or part not in node:
-                return default
-            node = node[part]
-        return node
-    value = config
-    for part in path:
-        if not isinstance(value, dict) or part not in value:
-            return default
-        value = value[part]
-    return value
-
-
-def _write(config: Any, path: tuple[str, ...], value: Any) -> None:
-    if OmegaConf.is_config(config):
-        node = config
-        for part in path[:-1]:
-            if part not in node or node[part] is None:
-                with open_dict(node):
-                    node[part] = {}
-            node = node[part]
-        with open_dict(node):
-            node[path[-1]] = value
-        return
-    node = config
-    for part in path[:-1]:
-        if node.get(part) is None:
-            node[part] = {}
-        node = node[part]
-    node[path[-1]] = value
-
-
-def _policy_seed(config: Any) -> int | None:
-    policy = _read(config, ("trainer", "determinism"), _MISSING)
-    if policy is _MISSING or not _read(policy, ("enable",), False):
+def _policy(config: Any):
+    node = OmegaConf.select(config, "trainer.determinism", default=None)
+    if node is None or not node.get("enable", False):
         return None
-    seed = _read(policy, ("seed",), None)
-    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < _MAX_SEED:
-        raise ValueError(
-            "trainer.determinism.seed must be an integer in "
-            f"[0, {_MAX_SEED}) when trainer.determinism.enable=true, got {seed!r}."
-        )
-    return seed
+    try:
+        return omega_conf_to_dataclass(node)
+    except InstantiationException as exc:
+        if isinstance(exc.__cause__, ValueError):
+            raise exc.__cause__ from exc
+        raise
 
 
-def _check_seed(config: Any, path: tuple[str, ...], default: int | None, seed: int) -> None:
-    current = _read(config, path, _MISSING)
+def _check_seed(node: Any, field: str, default: int | None, seed: int, path: str) -> None:
+    current = OmegaConf.select(node, field, default=_MISSING)
     if current is _MISSING or current is None or current == default or current == seed:
         return
     raise ValueError(
-        f"{'.'.join(path)}={current!r} conflicts with trainer.determinism.seed={seed}. "
+        f"{path}={current!r} conflicts with trainer.determinism.seed={seed}. "
         "Use the same seed or restore the component default so the unified policy can derive it."
     )
 
 
-def _engine_paths(config: Any) -> list[tuple[str, ...]]:
+def _engine_nodes(config: Any) -> list[tuple[str, str, Any, bool]]:
+    diffusion = str(OmegaConf.select(config, "actor_rollout_ref.actor._target_", default="")).startswith(
+        _DIFFUSION_ACTOR_TARGET
+    )
+    engines = []
     for role in ("actor", "ref"):
-        if _read(config, ("actor_rollout_ref", role, "megatron"), _MISSING) is not _MISSING:
+        if OmegaConf.select(config, f"actor_rollout_ref.{role}.megatron", default=_MISSING) is not _MISSING:
             raise ValueError(
                 "trainer.determinism.enable=true does not support the Megatron engine; "
                 "use an FSDP or VeOmni engine configuration."
             )
-    paths = []
-    for role in ("actor", "ref"):
         for engine in ("fsdp_config", "veomni_config"):
-            path = ("actor_rollout_ref", role, engine)
-            if _read(config, path, _MISSING) is not _MISSING:
-                paths.append(path)
-    if not paths:
+            node = OmegaConf.select(config, f"actor_rollout_ref.{role}.{engine}", default=None)
+            if node is not None:
+                engines.append((role, engine, node, diffusion))
+    if not engines:
         raise ValueError("trainer.determinism.enable=true requires an actor or ref engine config with a seed.")
-    return paths
+    return engines
 
 
-def _reward_rollout_paths(config: Any) -> list[tuple[str, ...]]:
-    paths = []
-    legacy = ("reward", "reward_model", "rollout")
-    if _read(config, legacy, _MISSING) is not _MISSING:
-        paths.append(legacy)
-    models = _read(config, ("reward", "models"), {}) or {}
+def _rollout_node(parent: Any) -> Any:
+    rollout = parent.get("rollout")
+    if rollout is None:
+        with open_dict(parent):
+            parent["rollout"] = {}
+        rollout = parent["rollout"]
+    return rollout
+
+
+def _reward_rollout_nodes(config: Any) -> list[tuple[str, Any]]:
+    nodes = []
+    reward_model = OmegaConf.select(config, "reward.reward_model", default=_MISSING)
+    if reward_model is not _MISSING and reward_model is not None and "rollout" in reward_model:
+        nodes.append(("reward.reward_model.rollout", _rollout_node(reward_model)))
+    models = OmegaConf.select(config, "reward.models", default={}) or {}
     for name, model in models.items():
         if model.get("backend") == "engine" or "rollout" in model:
-            paths.append(("reward", "models", name, "rollout"))
-    return paths
+            nodes.append((f"reward.models.{name}.rollout", _rollout_node(model)))
+    return nodes
 
 
-def _validation_seed_path(config: Any) -> tuple[str, ...] | None:
-    val_kwargs = _read(config, ("actor_rollout_ref", "rollout", "val_kwargs"), _MISSING)
-    if val_kwargs is _MISSING:
+def _validation_node(config: Any) -> Any:
+    val_kwargs = OmegaConf.select(config, "actor_rollout_ref.rollout.val_kwargs", default=_MISSING)
+    if val_kwargs is _MISSING or val_kwargs is None:
         return None
-    target = _read(val_kwargs, ("_target_",), None)
+    target = OmegaConf.select(val_kwargs, "_target_", default=None)
     if (
         target != "verl_omni.workers.config.diffusion.DiffusionSamplingConfig"
-        and _read(val_kwargs, ("seed",), _MISSING) is _MISSING
+        and OmegaConf.select(val_kwargs, "seed", default=_MISSING) is _MISSING
     ):
         return None
-    return ("actor_rollout_ref", "rollout", "val_kwargs", "seed")
-
-
-def _environ_values(seed: int) -> dict[str, str]:
-    from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
-
-    return {
-        **BATCH_INVARIANT_ENV,
-        "VERL_FULL_DETERMINISM": "1",
-        "PYTHONHASHSEED": str(seed),
-        "VERL_SEED": str(seed),
-    }
+    return val_kwargs
 
 
 def prepare_determinism(config: Any) -> bool:
-    """Apply the configured determinism policy and export worker switches."""
-    seed = _policy_seed(config)
-    if seed is None:
+    """Apply the configured determinism policy and require a fresh Ray cluster."""
+    policy = _policy(config)
+    if policy is None:
         return False
 
-    engine_paths = _engine_paths(config)
-    reward_paths = _reward_rollout_paths(config)
-    validation_seed_path = _validation_seed_path(config)
-    seed_paths = [
-        (("actor_rollout_ref", "rollout", "seed"), 42),
-        (("actor_rollout_ref", "rollout", "algo", "sde_window_seed"), None),
-        (("actor_rollout_ref", "actor", "data_loader_seed"), 42),
-        (("data", "seed"), None),
-        *[((*path, "seed"), 42) for path in engine_paths],
-        *[((*path, "seed"), 42) for path in reward_paths],
-    ]
-    if validation_seed_path is not None:
-        seed_paths.append((validation_seed_path, None))
-    for path, default in seed_paths:
-        _check_seed(config, path, default, seed)
-
-    _write(config, ("actor_rollout_ref", "rollout", "full_determinism"), True)
-    _write(config, ("actor_rollout_ref", "rollout", "seed"), seed)
-    window_seed_path = ("actor_rollout_ref", "rollout", "algo", "sde_window_seed")
-    if _read(config, window_seed_path[:-1], _MISSING) is not _MISSING:
-        _write(config, window_seed_path, seed)
-    if validation_seed_path is not None:
-        _write(config, validation_seed_path, seed)
-    for path in engine_paths:
-        _write(config, (*path, "full_determinism"), True)
-        _write(config, (*path, "seed"), seed)
-        if path[-1] == "fsdp_config":
-            _write(config, (*path, "batch_invariant"), True)
-    for path in reward_paths:
-        _write(config, (*path, "full_determinism"), True)
-        _write(config, (*path, "seed"), seed)
-    _write(config, ("actor_rollout_ref", "actor", "data_loader_seed"), seed)
-    _write(config, ("data", "seed"), seed)
-
-    os.environ.update(_environ_values(seed))
-    return True
-
-
-def require_fresh_ray_for_determinism(config: Any) -> None:
-    """Fail before remote work when an existing Ray cluster cannot receive the policy env."""
-    if _policy_seed(config) is None:
-        return
     import ray
 
     if ray.is_initialized():
@@ -194,38 +120,80 @@ def require_fresh_ray_for_determinism(config: Any) -> None:
             "Shut down Ray or disable trainer.determinism."
         )
 
+    seed = policy.seed
+    rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
+    if rollout is None:
+        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.rollout.")
+    _check_seed(rollout, "seed", 42, seed, "actor_rollout_ref.rollout.seed")
+    algo = OmegaConf.select(rollout, "algo", default=_MISSING)
+    if algo is not _MISSING and algo is not None:
+        _check_seed(algo, "sde_window_seed", None, seed, "actor_rollout_ref.rollout.algo.sde_window_seed")
 
-def enforce_determinism_runtime_env(config: Any, runtime_env: Any) -> None:
-    """Reject conflicting policy-owned Ray env vars and enforce the expected values."""
-    seed = _policy_seed(config)
-    if seed is None:
+    actor = OmegaConf.select(config, "actor_rollout_ref.actor", default=None)
+    if actor is None:
+        raise ValueError("trainer.determinism.enable=true requires actor_rollout_ref.actor.")
+    _check_seed(actor, "data_loader_seed", 42, seed, "actor_rollout_ref.actor.data_loader_seed")
+    data = OmegaConf.select(config, "data", default=None)
+    if data is not None:
+        _check_seed(data, "seed", None, seed, "data.seed")
+
+    engines = _engine_nodes(config)
+    for role, engine, node, _ in engines:
+        _check_seed(node, "seed", 42, seed, f"actor_rollout_ref.{role}.{engine}.seed")
+    reward_rollouts = _reward_rollout_nodes(config)
+    for path, node in reward_rollouts:
+        _check_seed(node, "seed", 42, seed, f"{path}.seed")
+    validation = _validation_node(config)
+    if validation is not None:
+        _check_seed(validation, "seed", 42, seed, "actor_rollout_ref.rollout.val_kwargs.seed")
+
+    with open_dict(rollout):
+        rollout["full_determinism"] = True
+        rollout["seed"] = seed
+    if algo is not _MISSING and algo is not None:
+        with open_dict(algo):
+            algo["sde_window_seed"] = seed
+    if validation is not None:
+        with open_dict(validation):
+            validation["seed"] = seed
+    for _, engine, node, diffusion in engines:
+        with open_dict(node):
+            node["full_determinism"] = True
+            node["seed"] = seed
+            if engine == "fsdp_config" and not diffusion:
+                node["batch_invariant"] = True
+    for _, node in reward_rollouts:
+        with open_dict(node):
+            node["full_determinism"] = True
+            node["seed"] = seed
+    with open_dict(actor):
+        actor["data_loader_seed"] = seed
+    if data is not None:
+        with open_dict(data):
+            data["seed"] = seed
+    return True
+
+
+def validate_determinism_runtime_env(config: Any, runtime_env: Any) -> None:
+    """Reject runtime_env values that override the env exported by the determinism chain."""
+    if _policy(config) is None:
         return
-    expected = _environ_values(seed)
     current = runtime_env.get("env_vars", {}) or {}
-    for key, value in expected.items():
-        if key in current and str(current[key]) != value:
+    for key in _POLICY_ENV_KEYS:
+        expected = os.environ.get(key)
+        if expected is not None and key in current and str(current[key]) != expected:
             raise ValueError(
                 f"ray_init.runtime_env.env_vars.{key}={current[key]!r} conflicts with "
-                f"trainer.determinism.enable=true (expected {value!r}). Remove the override."
+                f"trainer.determinism.enable=true (expected {expected!r}). Remove the override."
             )
-    if OmegaConf.is_config(runtime_env):
-        with open_dict(runtime_env):
-            env_vars = runtime_env.get("env_vars")
-            if env_vars is None:
-                runtime_env["env_vars"] = {}
-                env_vars = runtime_env["env_vars"]
-            with open_dict(env_vars):
-                env_vars.update(expected)
-        return
-    runtime_env.setdefault("env_vars", {}).update(expected)
 
 
 def determinism_generator(config: Any):
     """Return a seeded loader generator when deterministic training is enabled."""
-    seed = _policy_seed(config)
-    if seed is None:
+    policy = _policy(config)
+    if policy is None:
         return None
 
     import torch
 
-    return torch.Generator().manual_seed(seed)
+    return torch.Generator().manual_seed(policy.seed)
