@@ -1,6 +1,6 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
-Last updated: 11/12/2026.
+Last updated: 12/01/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -297,7 +297,8 @@ Generation runs in vLLM-Omni server processes, so it needs its own profiler,
 driven by `actor_rollout_ref.rollout.profiler`. The trainer starts/stops it
 around the generation phase of each step in `global_profiler.steps`, and the
 servers record through vLLM's built-in torch profiler (`discrete=True` is
-required — the server rejects continuous mode):
+required — with `False` the server silently skips profiling and writes no
+trace):
 
 ```bash
 global_profiler.tool=torch \
@@ -311,7 +312,8 @@ actor_rollout_ref.rollout.profiler.tool_config.torch.discrete=True
 
 `ranks` selects global ranks within the rollout workers; the owning replicas
 collect traces. Each profiled replica writes its trace to
-`{save_path}/agent_loop_rollout_replica_{rank}`, next to the actor traces.
+`{save_path}/agent_loop_rollout_replica_{replica_rank}` (named by the replica
+index, not the selected global rank), next to the actor traces.
 For diffusion V1 rollout collection, keep
 `global_profiler.profile_continuous_steps=False`. V1 rejects continuous-step profiling
 when rollout profiling is enabled and profiling steps are configured;
@@ -341,8 +343,8 @@ The trainer starts/stops it around the phase where the servers actually
 score: the generation phase when reward computation streams with the rollout
 (`reward.reward_model.enable_resource_pool=True`), or the reward phase in
 colocate mode. Each profiled replica writes to
-`{save_path}/reward_model/agent_loop_rollout_replica_{rank}`, keeping reward
-traces apart from the actor rollout ones.
+`{save_path}/reward_model/agent_loop_rollout_replica_{replica_rank}`,
+keeping reward traces apart from the actor rollout ones.
 
 ### 7. Ascend NPU profiling (`npu`)
 
@@ -399,7 +401,7 @@ bash "$RECIPE" \
 The example selects actor rank 0 and the rollout replica that owns global rank 0.
 A tensor-parallel rollout engine collects across its whole replica. Profiling
 output is saved under `./outputs/profile`, with rollout output in a
-`agent_loop_rollout_replica_{rank}` subdirectory. To collect all ranks, set
+`agent_loop_rollout_replica_{replica_rank}` subdirectory. To collect all ranks, set
 `all_ranks=True` separately for each role. Profiling is disabled by default;
 select the global steps and explicitly enable each role to collect traces.
 These fields already exist, so use plain `key=value` overrides without a `+` prefix.
@@ -428,12 +430,13 @@ under `reward.reward_model.rollout.profiler` (recipe 6).
 
 `actor_rollout_ref.rollout.profiler.ranks` contains global
 ranks within the rollout workers, not replica IDs or physical device IDs.
-For replica world size `W = TP * DP * PP`, selecting rank `r` selects replica
-`r // W`; collection may
+For replica world size `W = TP * DP * PP * SP` — diffusion rollout multiplies
+in `SP = ulysses_degree * ring_degree`, 1 otherwise — selecting rank `r`
+selects replica `r // W`; collection may
 include all devices of that replica. In diffusion V1 `separate_async`, with
 `H` hybrid replicas preceding the
 standalone replicas, standalone ranks begin at `H * W`. For example, eight
-hybrid devices with `TP=2, DP=PP=1` occupy ranks 0–7: actor rank `[0]` and
+hybrid devices with `TP=2, DP=PP=1, SP=1` occupy ranks 0–7: actor rank `[0]` and
 standalone rollout rank `[8]` select disjoint devices, provided the resource
 pools are placed accordingly. Check actual replica placement; equal or unequal
 rank numbers across roles alone do not prove physical-device overlap.

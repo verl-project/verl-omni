@@ -87,20 +87,7 @@ grep -n 'verl_omni/' tests/special_sanity/check_docstrings.py
 
 ## Comments
 
-Default to no implementation comments. Put necessary caller-facing API contracts
-in concise docstrings. Keep an inline comment only for information the code
-cannot express: an algorithm's source or invariant, tensor layout, concurrency
-ordering, or a verified upstream workaround with its removal condition.
-
-Do not generate line-by-line narration, numbered step commentary, edit history
-(`Added`, `Updated`, `Changed`), decorative section banners, or commented-out
-code. Rename or simplify code that needs a comment merely to restate what it does.
-Long explanations belong in `docs/`; do not move noise into a docstring instead.
-
-`check-pr-lint` enforces these rules (`CM001`–`CM005`, Ruff `ERA001`), including
-rejecting PR/RFC/issue tracker references across code and docs (see
-[pr_lint_checks.md](../../docs/contributing/pr_lint_checks.md)). Preserve
-license headers, tooling directives, and required config comments ([config.md](config.md)).
+Follow the [code-quality skill](../skills/code-quality/SKILL.md) when reviewing comments.
 
 ## Imports and lint scope
 

@@ -45,10 +45,11 @@ class DiffusionRolloutAlgoConfig(BaseConfig):
     sde_window_range: Optional[list[int]] = None
     sde_contiguous: bool = True
 
-    # MixGRPO-only configs
+    # Sliding-window scheduler configs (MixGRPO; sde_window_seed also drives MiniMax-H3 and SD3.5)
     sample_strategy: str = "random"
     iters_per_group: int = 1
-    sde_window_seed: int = 0
+    # Base seed for per-step SDE window draws; unset or null keeps per-request seeds (SD3.5) and the H3/LTX2 default
+    sde_window_seed: Optional[int] = None
 
     def __post_init__(self):
         if self.sample_strategy not in ("random", "progressive"):

@@ -131,7 +131,8 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
         self._flow_grpo_window_range = extra_args.get("sde_window_range")
         self._flow_grpo_sde_contiguous = bool(extra_args.get("sde_contiguous", True))
         global_step = int(extra_args.get("global_steps", 1))
-        self._flow_grpo_seed = int(extra_args.get("sde_window_seed", 42)) + max(global_step - 1, 0)
+        window_seed = extra_args.get("sde_window_seed")
+        self._flow_grpo_seed = (42 if window_seed is None else int(window_seed)) + max(global_step - 1, 0)
         self._h3_max_text_len = int(request.sampling_params.max_sequence_length or 1024)
         self._flow_grpo_trajectory = {}
 

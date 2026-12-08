@@ -197,6 +197,7 @@ def test_requested_outputs_survive_sampling_lowering(nested):
 
     strategy = DiffusionStrategy(
         SimpleNamespace(
+            config=SimpleNamespace(full_determinism=False),
             model_config=None,
             engine=SimpleNamespace(
                 default_sampling_params_list=[None],

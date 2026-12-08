@@ -83,7 +83,11 @@ def storage(monkeypatch):
 
 def read_training_batch(projected=True):
     trainer = SimpleNamespace(worker_side_trajectory=projected, tokenizer=SimpleNamespace(pad_token_id=0))
-    meta = KVBatchMeta(keys=["b_0_0", "a_0_0"], tags=[{}, {}], partition_id="train")
+    meta = KVBatchMeta(
+        keys=["b_0_0", "a_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
+        partition_id="train",
+    )
     return trainer_base.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, meta)
 
 

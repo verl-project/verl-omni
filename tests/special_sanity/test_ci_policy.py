@@ -343,19 +343,19 @@ def test_lint_workflow_collects_every_checker_regression_module() -> None:
         assert any(fnmatch(relative, pattern) for pattern in patterns), relative
 
 
-def test_pr_lint_checker_is_wired_into_local_and_trusted_ci_entries() -> None:
+def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
     root = CHECKER.parents[2]
     config = yaml.load((root / ".pre-commit-config.yaml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     hook = next(hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "check-pr-lint")
     entry = split(hook["entry"])
     assert entry == ["python", "tests/special_sanity/check_pr_lint.py"]
     assert (root / entry[-1]).is_file()
-    trusted_steps = _workflow("protect-ci-checks.yml")["jobs"]["protect-ci-checks"]["steps"]
-    trusted_step = next(step for step in trusted_steps if "run" in step)
-    trusted_run = trusted_step["run"]
-    assert entry[-1] in split(trusted_run)
-    assert "refs/pull/${PR_NUMBER}/head" in trusted_run
-    assert "PR_NUMBER" in trusted_step["env"]
+    lint_steps = _workflow(LINT_WORKFLOW)["jobs"]["lint"]["steps"]
+    lint_step = next(step for step in lint_steps if step.get("name") == "Run pre-commit lint hooks")
+    lint_run = split(lint_step["run"])
+    assert "tests/special_sanity/check_ci_policy.py" in lint_run
+    assert hook["id"] in lint_run
+    assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA"}
 
 
 @pytest.mark.parametrize(
@@ -393,48 +393,6 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
     )
     assert "status=0" in lint_hooks
     assert 'exit "$status"' in lint_hooks
-
-    protect = _workflow("protect-ci-checks.yml")
-    assert "concurrency" not in protect
-    protect_types = set(protect["on"]["pull_request_target"]["types"])
-    assert {"opened", "labeled", "synchronize", "reopened", "edited"}.issubset(protect_types)
-    protect_job = protect["jobs"]["protect-ci-checks"]
-    assert "concurrency" in protect_job
-    protect_if = protect_job["if"]
-    protect_cases = [
-        ("labeled", (AUTO_LINT_LABEL,), AUTO_LINT_LABEL, True),
-        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, True),
-        ("labeled", ("ci-core",), "ci-core", True),
-        ("labeled", (AUTO_LINT_LABEL, READY_FOR_CI_LABEL, "bug"), "bug", False),
-        ("edited", (AUTO_LINT_LABEL,), "", True),
-        ("edited", (READY_FOR_CI_LABEL,), "", True),
-        ("edited", ("ci-core",), "", True),
-        ("edited", ("bug",), "", False),
-        ("synchronize", (AUTO_LINT_LABEL,), "", True),
-        ("synchronize", (AUTO_LINT_LABEL, READY_FOR_CI_LABEL), "", True),
-        ("synchronize", (READY_FOR_CI_LABEL,), "", False),
-        ("synchronize", ("ci-core",), "", False),
-        ("reopened", (AUTO_LINT_LABEL,), "", True),
-        ("reopened", (READY_FOR_CI_LABEL,), "", False),
-        ("opened", (AUTO_LINT_LABEL,), "", True),
-        ("opened", (READY_FOR_CI_LABEL,), "", False),
-        ("opened", (), "", False),
-    ]
-    for action, labels, event_label, expected in protect_cases:
-        assert (
-            _eval_gha_if(
-                protect_if,
-                action=action,
-                labels=labels,
-                event_label=event_label,
-            )
-            is expected
-        ), (action, labels, event_label)
-    checkout = protect_job["steps"][0]
-    assert checkout["with"]["ref"] == "${{ github.sha }}"
-    protect_run = protect_job["steps"][2]["run"]
-    assert "status=0" in protect_run
-    assert 'exit "$status"' in protect_run
 
     gpu_smoke = _workflow("gpu_smoke.yml")
     gpu_pr_lint_if = gpu_smoke["jobs"]["pr_lint"]["if"]

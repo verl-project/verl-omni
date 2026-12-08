@@ -392,8 +392,8 @@ def test_flow_grpo_loss_with_zeroed_pad_rows() -> None:
     """Pad rows zeroed by the v1 sync trainer must not bias the FlowGRPO objective (#561).
 
     ``_balance_batch`` pads by duplicating real rows. With the duplicated real
-    advantages still in place the unmasked mean is inflated; after
-    ``_zero_pad_row_advantages`` the loss is ``sum(real per_elem) / (N + P)`` —
+    advantages still in place the unmasked mean is inflated; once
+    ``_compute_advantage`` zeroes them, the loss is ``sum(real per_elem) / (N + P)`` —
     a uniform 1/(N+P) scale, deliberately not the unpadded mean, which would
     require a masked reduction or unpad-before-loss.
     """

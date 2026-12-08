@@ -95,6 +95,7 @@ dev = [
 ocr = [
     "Levenshtein",
 ]
+veomni = ["veomni==0.1.12"]
 
 # -------------------------------
 # tool.ruff - Linting configuration
