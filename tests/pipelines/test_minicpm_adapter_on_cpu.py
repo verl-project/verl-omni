@@ -675,3 +675,67 @@ def test_from_pretrained_applies_training_config_invariants(monkeypatch):
     assert result is loaded
     assert captured["config"] is config
     assert (config.init_tts, config.use_cache, config.stream_input) == (False, False, False)
+
+
+def test_wrapped_forward_routes_chunked_lm_head_and_falls_back_on_bias():
+    from verl.utils.torch_functional import entropy_from_logits, logprobs_from_logits_v2
+
+    from verl_omni.workers.engine.fsdp.chunked_lm_head import ChunkedLMHeadOutput, ChunkedLMHeadRequest
+
+    class _Backbone(nn.Module):
+        def __init__(self, embed: nn.Embedding):
+            super().__init__()
+            self.embed_tokens = embed
+
+        def forward(self, input_ids=None, position_ids=None, inputs_embeds=None, **kwargs):
+            del input_ids, position_ids, kwargs
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    torch.manual_seed(0)
+    module = _MiniCPMOStyle()
+    module.config = SimpleNamespace(version="4.5", audio_chunk_length=-1, stream_input=False)
+    module.llm.model = _Backbone(module.llm.embed)
+    module.llm.lm_head = nn.Linear(4, 8, bias=False)
+    configured = MiniCPMThinkerAdapter.configure_model(module, _model_config())
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    position_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+    labels = torch.tensor([2, 3, 4, 1], dtype=torch.long)
+    request = ChunkedLMHeadRequest(
+        labels=labels,
+        temperature=torch.ones(4),
+        calculate_entropy=True,
+        entropy_fn=entropy_from_logits,
+        is_unit_temperature=True,
+        chunk_size=2,
+    )
+
+    out = configured(input_ids=input_ids, position_ids=position_ids, _chunked_lm_head_request=request)
+    assert isinstance(out, ChunkedLMHeadOutput)
+    expected_logits = configured.llm.lm_head(configured.llm.embed(input_ids).squeeze(0))
+    torch.testing.assert_close(out.log_probs, logprobs_from_logits_v2(expected_logits, labels), atol=1e-5, rtol=1e-5)
+    assert out.entropy is not None
+    torch.testing.assert_close(out.entropy, entropy_from_logits(expected_logits), atol=1e-5, rtol=1e-5)
+
+    # Biased lm_head falls back cleanly to original_forward.
+    configured.llm.lm_head = nn.Linear(4, 8, bias=True)
+    fallback = configured(input_ids=input_ids, position_ids=position_ids, _chunked_lm_head_request=request)
+    assert not isinstance(fallback, ChunkedLMHeadOutput)
+    assert torch.equal(fallback, input_ids)
+
+
+def test_configure_model_skips_qwen3_fusions_under_true_on_policy(monkeypatch):
+    from verl_omni.models.transformers import qwen3_exact_fusions
+
+    calls = []
+    monkeypatch.setattr(qwen3_exact_fusions, "apply_exact_forward_qwen3_fusions", lambda llm: calls.append(llm) or True)
+
+    cfg = _model_config()
+    cfg.true_on_policy = True
+    MiniCPMThinkerAdapter.configure_model(_MiniCPMOStyle(), cfg)
+    assert calls == []
+
+    cfg.true_on_policy = False
+    module = _MiniCPMOStyle()
+    MiniCPMThinkerAdapter.configure_model(module, cfg)
+    assert calls == [module.llm]
