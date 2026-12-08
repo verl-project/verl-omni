@@ -48,6 +48,7 @@ def build_accelerator_reward_workers(
     reward_model_specs=None,
     bundle_indices=None,
     worker_name_prefix="reward_loop_worker",
+    on_worker_created=None,
 ):
     """Create reward workers bound one-per-bundle in an accelerator pool.
 
@@ -60,6 +61,7 @@ def build_accelerator_reward_workers(
         bundle_indices: Optional pool-relative bundle indices. When omitted,
             the first ``reward.num_workers`` bundles are selected.
         worker_name_prefix: Prefix for Ray actor names.
+        on_worker_created: Optional callback receiving each handle as soon as Ray returns it.
 
     Returns:
         A list of Ray reward-worker actor handles.
@@ -137,8 +139,9 @@ def build_accelerator_reward_workers(
         raise ValueError(f"reward.num_workers ({num_workers}) exceeds accelerator pool size ({len(bundles)})")
 
     accelerator_options = get_platform().ray_resource_options(1 / accelerator_resource_pool.max_colocate_count)
-    return [
-        reward_loop_workers_class.options(
+    workers = []
+    for worker_index, (placement_group, bundle_index) in enumerate(selected_bundles):
+        worker = reward_loop_workers_class.options(
             **accelerator_options,
             name=f"{worker_name_prefix}_{worker_index}",
             scheduling_strategy=PlacementGroupSchedulingStrategy(
@@ -146,5 +149,7 @@ def build_accelerator_reward_workers(
                 placement_group_bundle_index=bundle_index,
             ),
         ).remote(config, reward_router_address, reward_model_specs or {})
-        for worker_index, (placement_group, bundle_index) in enumerate(selected_bundles)
-    ]
+        if on_worker_created is not None:
+            on_worker_created(worker)
+        workers.append(worker)
+    return workers

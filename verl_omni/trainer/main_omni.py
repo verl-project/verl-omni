@@ -359,7 +359,10 @@ def run_omni(config, task_runner_class=None) -> None:
 
         config.trainer.use_v1 = True
         if task_runner_class is None:
-            task_runner_class = TaskRunnerV1
+            from verl.utils.import_utils import load_class_from_fqn
+
+            runner = config.trainer.get("task_runner_class")
+            task_runner_class = load_class_from_fqn(runner, "TaskRunner") if runner else TaskRunnerV1
         launch_ray_task_runner(
             config,
             task_runner_class,

@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import logging
-import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -44,10 +42,9 @@ from verl_omni.pipelines.request_batch import (
 from verl_omni.pipelines.request_batch import (
     split_diffusion_output_by_request as _split_diffusion_output_by_request,
 )
+from verl_omni.utils.prompt_rewrite import extract_prompt
 
 __all__ = ["QwenImagePipelineWithDualLogProb"]
-
-logger = logging.getLogger(__name__)
 
 
 def _seed_rollout_device(seed: int, device: torch.device) -> None:
@@ -84,22 +81,6 @@ def _token_rows_to_lists(value: torch.Tensor) -> list[list[int]]:
     row to the flat list ``_pad_token_ids`` expects.
     """
     return value.detach().cpu().tolist()
-
-
-def extract_prompt(texts: list[str]) -> list[str]:
-    """Extracts the refined prompt from the model's reasoning output."""
-    refined_prompts = []
-    for text in texts:
-        m = re.search(r"Revised Prompt:\n(.*)", text, re.DOTALL)
-        if not m:
-            m = re.search(r"Revised Prompt:(.*)", text, re.DOTALL)
-        if m:
-            refined_prompt = m.group(1).strip()
-        else:
-            logger.warning("Revised Prompt: regex missed; feeding full CoT into DiT.")
-            refined_prompt = text.strip()
-        refined_prompts.append(refined_prompt)
-    return refined_prompts
 
 
 @VllmOmniPipelineBase.register("QwenImagePipeline", algorithm="dual_grpo")
