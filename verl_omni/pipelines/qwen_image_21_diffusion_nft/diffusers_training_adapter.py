@@ -88,7 +88,7 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
         if hidden_states.shape[-1] != module.config.in_channels:
             raise ValueError("Latent channel count does not match the transformer configuration.")
         common = {
-            "hidden_states": hidden_states,
+            "hidden_states": hidden_states.to(dtype=module.img_in.weight.dtype),
             "timestep": timesteps / 1000.0,
             "img_shapes": shapes,
             "kv_cache": None,

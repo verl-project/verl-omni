@@ -68,7 +68,7 @@ def test_target_only_noising_and_tail_prediction(nrefs, condition_shape, target_
     scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
     noisy, time, context = Adapter.prepare_training_inputs(data, 0, scheduler)
     torch.testing.assert_close(noisy, torch.full_like(noisy, 3.0))
-    module = Mock(config=SimpleNamespace(in_channels=64))
+    module = Mock(config=SimpleNamespace(in_channels=64), img_in=torch.nn.Linear(64, 64, dtype=torch.float32))
     cfg = SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=1.0))
     positive, negative = Adapter.prepare_model_inputs(module, cfg, noisy, time, embeds, mask, None, None, data, 0)
     assert negative is None and positive["kv_cache"] is None and positive["kv_cache_mode"] is None
@@ -83,12 +83,29 @@ def test_target_only_noising_and_tail_prediction(nrefs, condition_shape, target_
     assert "_target_seq_len" not in module.call_args.kwargs
 
 
+@pytest.mark.parametrize("projection_dtype", [torch.bfloat16, torch.float32])
+def test_image_latents_match_projection_dtype(projection_dtype):
+    data, embeds, mask = batch(1)
+    scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
+    noisy, timestep, _ = Adapter.prepare_training_inputs(data, 0, scheduler)
+    module = SimpleNamespace(
+        config=SimpleNamespace(in_channels=64),
+        img_in=torch.nn.Linear(64, 64, dtype=projection_dtype),
+    )
+    cfg = SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=1.0))
+
+    positive, _ = Adapter.prepare_model_inputs(module, cfg, noisy, timestep, embeds, mask, None, None, data, 0)
+
+    assert module.img_in(positive["hidden_states"]).dtype == projection_dtype
+    assert noisy.dtype == positive["timestep"].dtype == torch.float32
+
+
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
 def test_cfg_preserves_conditions_and_has_no_norm_rescale(nrefs):
     """Apply guidance to the target tokens after slicing both predictions."""
     data, embeds, mask = batch(nrefs)
     cfg = SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=2.0))
-    module = Mock(config=SimpleNamespace(in_channels=64))
+    module = Mock(config=SimpleNamespace(in_channels=64), img_in=torch.nn.Linear(64, 64, dtype=torch.float32))
     positive, negative = Adapter.prepare_model_inputs(
         module, cfg, data["latents_clean"], data["train_timesteps"][:, 0], embeds, mask, embeds + 1, mask, data, 0
     )
@@ -106,7 +123,7 @@ def test_cfg_requires_both_negative_inputs(missing):
     data, embeds, mask = batch(1)
     with pytest.raises(ValueError, match="negative prompt embeddings and masks"):
         Adapter.prepare_model_inputs(
-            Mock(config=SimpleNamespace(in_channels=64)),
+            SimpleNamespace(config=SimpleNamespace(in_channels=64), img_in=torch.nn.Linear(64, 64)),
             SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=2.0)),
             data["latents_clean"],
             data["train_timesteps"][:, 0],
