@@ -154,3 +154,24 @@ The conditioning span is the text between the last `<|tts_bos|>` and the last
   default recipe therefore ships with `distillation.enabled=false` and
   `actor_rollout_ref.actor.use_kl_loss=true` (KL to the frozen reference
   policy), scored by `talker_codec_reward.compute_score`.
+### Acoustic-quality reward (SQUIM, decoded rollouts)
+
+`run_talker_squim_lora.sh` swaps the length-shaped reward for the real
+signal: the engine's frozen Code2Wav stage decodes every rollout —
+`pipeline_mode="thinker_talker_audio"` runs the pipeline's third stage, the
+talker keeps its codec-policy role, and weight sync still targets the talker
+alone. The rollout publishes the decoded waveform (`audio` /
+`audio_sample_rate`) next to a completion flag (`talker_ended_on_stop`),
+both of which reach the scorer's `extra_info` through the agent-loop reward
+worker (`reward.num_workers=1`).
+
+`talker_squim_reward.compute_score` then scores the decoded speech with
+[SQUIM](https://arxiv.org/abs/2304.10519) (STOI / PESQ / SI-SDR mapped into
+`[0, 1]`, the same merged scorer as the audio-reward path) and multiplies a
+truncated response by `truncation_penalty` (default 0.5): SQUIM measures
+acoustic quality, not completeness — offline, 73 of 96 truncated talker
+clips still scored above 0.8 — so the stop-token condition is what
+separates complete from truncated speech. The scorer needs the `omni` extra
+(torchaudio); the 28 MB SQUIM bundle downloads into the torch cache on
+first use.
+
