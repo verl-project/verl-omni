@@ -25,16 +25,21 @@ from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
 from verl_omni.utils.determinism import (
     determinism_generator,
-    enforce_determinism_runtime_env,
     prepare_determinism,
-    require_fresh_ray_for_determinism,
+    validate_determinism_runtime_env,
 )
 
 
 def _config(*, enable=True, seed=42, rollout_seed=42, data_seed=None):
     return OmegaConf.create(
         {
-            "trainer": {"determinism": {"enable": enable, "seed": seed}},
+            "trainer": {
+                "determinism": {
+                    "_target_": "verl_omni.trainer.config.DeterminismConfig",
+                    "enable": enable,
+                    "seed": seed,
+                }
+            },
             "actor_rollout_ref": {
                 "rollout": {
                     "full_determinism": False,
@@ -107,18 +112,15 @@ def test_enabled_switch_derives_flags_and_seeds():
     assert config.data.seed == 7
 
 
-def test_enabled_switch_exports_env_before_workers_start():
+def test_enabled_switch_leaves_env_export_to_component_flags():
     config = _config(seed=314)
 
     prepare_determinism(config)
 
-    assert os.environ["VERL_FULL_DETERMINISM"] == "1"
-    assert os.environ["VLLM_BATCH_INVARIANT"] == "1"
-    assert os.environ["PYTHONHASHSEED"] == "314"
-    assert os.environ["VERL_SEED"] == "314"
-    assert os.environ["VLLM_ALLREDUCE_USE_SYMM_MEM"] == "0"
-    assert os.environ["VLLM_USE_AOT_COMPILE"] == "0"
-    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
+    assert "VERL_FULL_DETERMINISM" not in os.environ
+    assert "VLLM_BATCH_INVARIANT" not in os.environ
+    assert "PYTHONHASHSEED" not in os.environ
+    assert "VERL_SEED" not in os.environ
 
 
 @pytest.mark.parametrize("seed", [None, True, 1.5, -1, 2**32, 2**63 - 1])
@@ -276,6 +278,25 @@ def test_determinism_generator_replays_stateful_dataloader_save_restore():
     )
 
 
+def test_enabled_switch_skips_batch_invariant_for_diffusion_engine():
+    config = _config(seed=7)
+    config.actor_rollout_ref.actor["_target_"] = "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig"
+
+    prepare_determinism(config)
+
+    assert "batch_invariant" not in config.actor_rollout_ref.actor.fsdp_config
+    assert "batch_invariant" not in config.actor_rollout_ref.ref.fsdp_config
+
+
+def test_enabled_switch_accepts_validation_seed_default_42():
+    config = _config(seed=7)
+    config.actor_rollout_ref.rollout.val_kwargs.seed = 42
+
+    prepare_determinism(config)
+
+    assert config.actor_rollout_ref.rollout.val_kwargs.seed == 7
+
+
 def test_fresh_ray_is_required_when_policy_is_enabled(monkeypatch):
     import ray
 
@@ -283,7 +304,7 @@ def test_fresh_ray_is_required_when_policy_is_enabled(monkeypatch):
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
 
     with pytest.raises(ValueError, match="already initialized"):
-        require_fresh_ray_for_determinism(config)
+        prepare_determinism(config)
 
 
 def test_fresh_ray_check_is_noop_when_policy_is_disabled(monkeypatch):
@@ -292,28 +313,28 @@ def test_fresh_ray_check_is_noop_when_policy_is_disabled(monkeypatch):
     config = _config(enable=False)
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
 
-    require_fresh_ray_for_determinism(config)
+    assert prepare_determinism(config) is False
 
 
-def test_runtime_env_rejects_policy_key_override():
+def test_runtime_env_rejects_policy_key_override(monkeypatch):
     config = _config(seed=314)
+    monkeypatch.setenv("VERL_FULL_DETERMINISM", "1")
+    monkeypatch.setenv("PYTHONHASHSEED", "314")
     runtime_env = OmegaConf.create(
         {"env_vars": {"VERL_FULL_DETERMINISM": "0", "PYTHONHASHSEED": "42", "OMP_NUM_THREADS": "2"}}
     )
 
     with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM"):
-        enforce_determinism_runtime_env(config, runtime_env)
+        validate_determinism_runtime_env(config, runtime_env)
 
 
-def test_runtime_env_enforces_policy_values_and_preserves_user_keys():
+def test_runtime_env_check_preserves_user_keys_without_writing(monkeypatch):
     config = _config(seed=314)
+    monkeypatch.setenv("VERL_FULL_DETERMINISM", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+    before = OmegaConf.to_container(runtime_env)
 
-    enforce_determinism_runtime_env(config, runtime_env)
+    validate_determinism_runtime_env(config, runtime_env)
 
-    assert runtime_env.env_vars["OMP_NUM_THREADS"] == "2"
-    assert runtime_env.env_vars["VERL_FULL_DETERMINISM"] == "1"
-    assert runtime_env.env_vars["PYTHONHASHSEED"] == "314"
-    assert runtime_env.env_vars["VERL_SEED"] == "314"
-    assert runtime_env.env_vars["VLLM_BATCH_INVARIANT"] == "1"
-    assert runtime_env.env_vars["CUBLASLT_WORKSPACE_SIZE"] == BATCH_INVARIANT_ENV["CUBLASLT_WORKSPACE_SIZE"]
+    assert OmegaConf.to_container(runtime_env) == before

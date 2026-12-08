@@ -1148,6 +1148,7 @@ trainer:
       enable_nonfinite_grad: true
       max_staleness: null
   determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
     enable: false
     seed: null
   reuse_proximal_anchor: false
