@@ -2264,6 +2264,7 @@ class TDMLoss(DiffusionLossFn):
         score_weight: float | torch.Tensor = 1.0,
         normalization_epsilon: float = 1e-6,
         gradient_mask: Optional[torch.Tensor] = None,
+        normalize_weight: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the stage-specific TDM loss from explicit tensors."""
         if stage == "student":
@@ -2298,6 +2299,7 @@ class TDMLoss(DiffusionLossFn):
                 target=target_x0,
                 weight=weight,
                 mask=gradient_mask,
+                normalize_weight=normalize_weight,
             )
             return loss, {
                 "tdm/fake_score_loss": loss.detach(),

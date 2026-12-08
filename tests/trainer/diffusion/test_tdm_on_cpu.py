@@ -27,6 +27,9 @@ from verl_omni.trainer.diffusion.diffusion_algos import DiffusionLossResult, TDM
 from verl_omni.trainer.diffusion.distillation.tdm import (
     build_flow_timestep_grid,
     effective_huber_c,
+    fake_score_weight,
+    flow_bridge_state,
+    flow_next_boundary,
     flow_renoise,
     flow_revised_x0,
     flow_score,
@@ -197,6 +200,51 @@ class TestFlowMath:
     @pytest.mark.parametrize("dim", [4, 16, 64])
     def test_effective_huber_c_matches_paper(self, dim):
         torch.testing.assert_close(effective_huber_c(dim), torch.tensor(0.00054 * math.sqrt(dim)))
+
+
+class TestReferenceBridge:
+    def test_next_boundary_uses_predicted_noise(self):
+        x_boundary = torch.randn(2, 3)
+        velocity = torch.randn(2, 3)
+        sigma_boundary = torch.tensor([0.75, 0.5])
+        sigma_next = torch.tensor([0.5, 0.25])
+        x0_hat, eps_hat, x_next = flow_next_boundary(x_boundary, velocity, sigma_boundary, sigma_next)
+        expected_x0 = x_boundary - sigma_boundary[:, None] * velocity
+        expected_eps = velocity + expected_x0
+        torch.testing.assert_close(x0_hat, expected_x0)
+        torch.testing.assert_close(eps_hat, expected_eps)
+        torch.testing.assert_close(x_next, (1 - sigma_next[:, None]) * expected_x0 + sigma_next[:, None] * expected_eps)
+
+    def test_bridge_at_the_next_boundary_is_identity(self):
+        x_next = torch.randn(2, 3)
+        eps_hat = torch.randn(2, 3)
+        sigma = torch.tensor([0.5, 0.25])
+        x_tau, mixed_noise = flow_bridge_state(x_next, eps_hat, sigma, sigma, torch.randn(2, 3))
+        torch.testing.assert_close(x_tau, x_next)
+        torch.testing.assert_close(mixed_noise, eps_hat)
+
+    def test_bridge_matches_reference_coefficients(self):
+        x_next = torch.ones(1, 2)
+        eps_hat = torch.ones(1, 2)
+        sigma_next = torch.tensor([0.25])
+        sigma_tau = torch.tensor([0.5])
+        x_tau, mixed_noise = flow_bridge_state(x_next, eps_hat, sigma_next, sigma_tau, torch.zeros(1, 2))
+        coef = (1 - 0.5) / (1 - 0.25)
+        torch.testing.assert_close(x_tau, torch.full((1, 2), float(coef)))
+        torch.testing.assert_close(mixed_noise, torch.full((1, 2), float(coef * 0.25 / 0.5)))
+
+    def test_fake_weight_is_capped_snr(self):
+        sigma = torch.tensor([0.5, 0.25])
+        weight = fake_score_weight(torch.zeros(2, 3), torch.zeros(2, 3), sigma)
+        torch.testing.assert_close(weight, torch.tensor([1.0, 5.0]))
+
+    def test_fake_score_loss_can_skip_weight_normalization(self):
+        prediction = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        target = torch.zeros_like(prediction)
+        weight = torch.tensor([1.0, 3.0])
+        per_sample = prediction.square().mean(dim=1)
+        loss, _ = tdm_fake_score_loss(prediction, target, weight=weight, normalize_weight=False)
+        torch.testing.assert_close(loss, (per_sample * weight).mean())
 
 
 class TestSurrogate:

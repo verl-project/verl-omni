@@ -26,6 +26,8 @@ CKPT = os.environ.get(
     "checkpoints/tdm/global_step_500/actor/model_world_size_1_rank_0.pt",
 )
 OUT = os.environ.get("TDM_SAMPLE_OUT", "tdm_samples")
+BASE_STEPS = int(os.environ.get("TDM_SAMPLE_BASE_STEPS", "4"))
+TRAINED_STEPS = int(os.environ.get("TDM_SAMPLE_STEPS", "4"))
 os.makedirs(OUT, exist_ok=True)
 
 targets = ["to_q", "to_k", "to_v", "to_out.0", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"]
@@ -57,10 +59,10 @@ prompts = [
 gen = torch.Generator(device="cuda").manual_seed(0)
 with torch.no_grad():
     with peft_model.disable_adapter():
-        base_images = pipe(prompts, num_inference_steps=4, guidance_scale=1.0, generator=gen).images
+        base_images = pipe(prompts, num_inference_steps=BASE_STEPS, guidance_scale=1.0, generator=gen).images
     peft_model.set_adapter("default")
     gen = torch.Generator(device="cuda").manual_seed(0)
-    trained_images = pipe(prompts, num_inference_steps=4, guidance_scale=1.0, generator=gen).images
+    trained_images = pipe(prompts, num_inference_steps=TRAINED_STEPS, guidance_scale=1.0, generator=gen).images
 
 for i, (b, t) in enumerate(zip(base_images, trained_images, strict=True)):
     b.save(os.path.join(OUT, f"base_{i}.png"))

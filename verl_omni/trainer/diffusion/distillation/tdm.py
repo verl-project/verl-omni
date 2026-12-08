@@ -33,6 +33,9 @@ __all__ = [
     "sample_interval",
     "flow_score",
     "flow_renoise",
+    "flow_next_boundary",
+    "flow_bridge_state",
+    "fake_score_weight",
     "flow_score_difference",
     "flow_revised_x0",
     "tdm_surrogate_loss",
@@ -158,6 +161,71 @@ def flow_renoise(anchor_x0: Tensor, sigma_tau: Tensor, noise: Tensor) -> Tensor:
     return (1 - sigma) * anchor_x0.float() + sigma * noise.float()
 
 
+def flow_next_boundary(
+    x_boundary: Tensor,
+    velocity: Tensor,
+    sigma_boundary: Tensor,
+    sigma_next: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return ``(x0_hat, eps_hat, x_next)`` for the reference next ODE boundary.
+
+    ``x_next`` re-noises the clean prediction with the *predicted* noise at the
+    interval's lower boundary, before the forward bridge to ``sigma_tau``.
+    """
+    if x_boundary.shape != velocity.shape:
+        raise ValueError("x_boundary and velocity must have identical shapes.")
+    sigma_boundary = _per_sample_like(sigma_boundary, x_boundary).float()
+    sigma_next = _per_sample_like(sigma_next, x_boundary).float()
+    x0_hat = velocity_to_x0(x_boundary, velocity, sigma_boundary)
+    eps_hat = velocity.float() + x0_hat
+    x_next = (1 - sigma_next) * x0_hat + sigma_next * eps_hat
+    return x0_hat, eps_hat, x_next
+
+
+def flow_bridge_state(
+    x_next: Tensor,
+    eps_hat: Tensor,
+    sigma_next: Tensor,
+    sigma_tau: Tensor,
+    noise: Tensor,
+    sigma_floor: float = 1e-3,
+) -> tuple[Tensor, Tensor]:
+    """Advance ``x_next`` to ``sigma_tau`` with the reference forward transition.
+
+    Returns ``(x_tau, mixed_noise)``. ``mixed_noise`` is the effective noise of
+    the bridge, used by the demo's importance weight.
+    """
+    if x_next.shape != eps_hat.shape or x_next.shape != noise.shape:
+        raise ValueError("x_next, eps_hat and noise must have identical shapes.")
+    sigma_next = _per_sample_like(sigma_next, x_next).float()
+    sigma_tau = _per_sample_like(sigma_tau, x_next).float().clamp_min(sigma_floor)
+    alpha_next = (1 - sigma_next).clamp_min(sigma_floor)
+    coef = (1 - sigma_tau) / alpha_next
+    beta = (sigma_tau.square() - (coef * sigma_next).square()).clamp_min(0).sqrt()
+    x_tau = coef * x_next.float() + beta * noise.float()
+    mixed_noise = (coef * sigma_next * eps_hat.float() + beta * noise.float()) / sigma_tau
+    return x_tau, mixed_noise
+
+
+def fake_score_weight(
+    mixed_noise: Tensor,
+    noise: Tensor,
+    sigma_tau: Tensor,
+    snr_cap: float = 5.0,
+    sigma_floor: float = 1e-3,
+) -> Tensor:
+    """Return the demo's per-sample ``min(SNR, cap) * importance`` fake-score weight."""
+    if mixed_noise.shape != noise.shape:
+        raise ValueError("mixed_noise and noise must have identical shapes.")
+    if snr_cap <= 0 or not math.isfinite(snr_cap):
+        raise ValueError("snr_cap must be finite and positive.")
+    sigma = _per_sample_like(sigma_tau, mixed_noise).float().clamp_min(sigma_floor)
+    snr = ((1 - sigma) / sigma).square().clamp_max(snr_cap).reshape(-1)
+    scaled_mixed = -0.5 * mixed_noise.float().flatten(1).square().mean(dim=1)
+    scaled_noise = -0.5 * noise.float().flatten(1).square().mean(dim=1)
+    return snr * (scaled_mixed - scaled_noise).exp()
+
+
 def flow_revised_x0(
     student_x0: Tensor,
     teacher_x0: Tensor,
@@ -221,8 +289,13 @@ def tdm_fake_score_loss(
     target: Tensor,
     weight: Optional[Tensor] = None,
     mask: Optional[Tensor] = None,
+    normalize_weight: bool = True,
 ) -> tuple[Tensor, int]:
-    """Weighted clean-prediction MSE for the TDM fake score."""
+    """Weighted clean-prediction MSE for the TDM fake score.
+
+    ``normalize_weight=True`` returns the weight-normalized mean; the demo
+    variant uses ``False`` to match its ``mean(mse * snr * importance)``.
+    """
     if prediction.shape != target.shape:
         raise ValueError("prediction and target must have identical shapes.")
     residual = prediction.float() - target.detach().float()
@@ -240,14 +313,16 @@ def tdm_fake_score_loss(
         weight = _per_sample_weight(weight, prediction.shape[0])[valid]
         if weight.numel() == 0 or not torch.isfinite(weight).all() or torch.any(weight < 0) or weight.sum() <= 0:
             raise ValueError("weight must be finite, non-negative, and have a positive sum.")
-        return (per_sample * weight).sum() / weight.sum(), active
+        weighted = per_sample * weight
+        return (weighted.sum() / weight.sum() if normalize_weight else weighted.mean()), active
     per_sample = residual.flatten(1).square().mean(dim=1)
     if weight is None:
         return per_sample.mean(), prediction.numel()
     weight = _per_sample_weight(weight, prediction.shape[0])
     if not torch.isfinite(weight).all() or torch.any(weight < 0) or weight.sum() <= 0:
         raise ValueError("weight must be finite, non-negative, and have a positive sum.")
-    return (per_sample * weight).sum() / weight.sum(), prediction.numel()
+    weighted = per_sample * weight
+    return (weighted.sum() / weight.sum() if normalize_weight else weighted.mean()), prediction.numel()
 
 
 def effective_huber_c(latent_dim: int) -> Tensor:

@@ -29,7 +29,7 @@ ENABLE = [
     "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
 ]
 
-# TDM route: distillation trainer + TDM loss + full rollout window.
+# TDM route: distillation trainer + TDM loss + full deterministic rollout window.
 TDM = [
     "algorithm.trainer_type=distillation",
     "algorithm.distillation_method=tdm",
@@ -37,6 +37,7 @@ TDM = [
     "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
     "actor_rollout_ref.rollout.algo.sde_window_size=4",
     "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
+    "actor_rollout_ref.rollout.algo.noise_level=0.0",
 ]
 
 
@@ -162,6 +163,14 @@ class TestValidateDistillationConfig:
         with pytest.raises(ValueError, match="sde_window_size"):
             validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
 
+    def test_tdm_rejects_stochastic_student_rollout(self):
+        with pytest.raises(ValueError, match="noise_level=0.0"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.noise_level=0.5"]))
+
+    def test_tdm_rejects_guided_student_rollout(self):
+        with pytest.raises(ValueError, match="guidance_scale"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"]))
+
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):
             validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
@@ -253,6 +262,13 @@ class TestTrainerRouting:
             ]
         )
         with pytest.raises(ValueError, match="divide the data-parallel"):
+            TDMDiffusionTrainerV1Sync(config)
+
+    def test_tdm_trainer_rejects_invalid_objective_variant(self):
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        config = compose_cfg(TDM + ["tdm.objective_variant=bogus"])
+        with pytest.raises(ValueError, match="objective_variant"):
             TDMDiffusionTrainerV1Sync(config)
 
 

@@ -21,6 +21,7 @@ student forward is differentiable for the surrogate; teacher and fake-score
 targets are detached.
 """
 
+import math
 import os
 from collections import defaultdict
 from dataclasses import replace
@@ -29,6 +30,8 @@ from typing import Callable
 import torch
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
+from verl.utils.device import get_device_name
+from verl.utils.fsdp_utils import load_fsdp_optimizer, offload_fsdp_optimizer
 from verl.workers.config.optimizer import build_optimizer
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.utils import prepare_micro_batches
@@ -36,7 +39,9 @@ from verl.workers.engine.utils import prepare_micro_batches
 from verl_omni.pipelines.utils import forward as diffusion_forward
 from verl_omni.trainer.diffusion.distillation.tdm import (
     effective_huber_c,
-    flow_renoise,
+    fake_score_weight,
+    flow_bridge_state,
+    flow_next_boundary,
     sample_interval,
     velocity_to_x0,
 )
@@ -68,6 +73,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.fake_optimizer = None
         self.fake_lr_scheduler = None
         self._pending_fake_optimizer_state: dict | None = None
+        if "ema" in tuple(self.model_config.get("policy_state_adapters", ())):
+            # Without an initial copy the EMA adapter lerps from its own random
+            # initialization instead of tracking the student.
+            self.copy_adapter(source="default", target="ema")
 
     def train_batch(self, data: TensorDict, loss_function: Callable) -> dict:
         """Run one TDM update; the two optimizer steps happen inside the batch."""
@@ -103,10 +112,22 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             grad_norm = self.optimizer_step()
         finally:
             self.optimizer, self.optimizer_config = saved_optimizer, saved_config
-        # Each micro-batch performs its own update, so the two adapters must not
-        # see gradients from earlier micro-batches or training steps.
+        # Gradients accumulate across micro-batches, so step once per phase and
+        # never let a stale or non-finite gradient reach the next update.
         optimizer.zero_grad()
+        if not math.isfinite(grad_norm):
+            raise FloatingPointError(f"TDM optimizer produced a non-finite gradient norm: {grad_norm}.")
         return grad_norm
+
+    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+        """Move the module and both TDM optimizers together."""
+        super().to(device=device, model=model, optimizer=optimizer, grad=grad)
+        if self.fake_optimizer is None or not optimizer:
+            return
+        if device == get_device_name():
+            load_fsdp_optimizer(self.fake_optimizer, device)
+        elif device == "cpu":
+            offload_fsdp_optimizer(self.fake_optimizer)
 
     def lr_scheduler_step(self):
         """Advance both TDM schedules once per actor update, as the worker contract expects."""
@@ -162,75 +183,126 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         step_batch["all_timesteps"] = timesteps.unsqueeze(1)
         return self.prepare_model_inputs(step_batch, 0)
 
-    def _tdm_microbatch(self, micro_batch: TensorDict, metrics: dict[str, list[float]]) -> None:
-        from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss
-
-        latents = micro_batch["all_latents"]
+    def _step_inputs(self, micro_batch: TensorDict, seed: int) -> dict:
+        latent_states = micro_batch["all_latents"]
         timesteps = micro_batch["all_timesteps"]
-        if timesteps.shape[1] == latents.shape[1] - 1:
+        if timesteps.shape[1] == latent_states.shape[1] - 1:
             timesteps = torch.cat([timesteps, torch.zeros_like(timesteps[:, :1])], dim=1)
-        batch_size = latents.shape[0]
-        generator = torch.Generator(device=latents.device)
-        generator.manual_seed(int(tu.get_non_tensor_data(micro_batch, "tdm_seed", default=0)))
+        batch_size = latent_states.shape[0]
+        generator = torch.Generator(device=latent_states.device)
+        generator.manual_seed(seed)
         index, tau, low, high = sample_interval(timesteps[0], batch_size, generator)
-        rows = torch.arange(batch_size, device=latents.device)
-        boundary_t = timesteps[rows, index]
-        x_boundary = latents[rows, index]
-        # The scheduler holds the K+1 step grid, not per-timestep sigmas; interpolate
-        # within the sampled interval instead of indexing by the raw timestep.
-        grid_sigmas = self.scheduler.sigmas.to(device=latents.device, dtype=torch.float32)
+        rows = torch.arange(batch_size, device=latent_states.device)
+        grid_sigmas = self.scheduler.sigmas.to(device=latent_states.device, dtype=torch.float32)
         idx = index.clamp(0, grid_sigmas.numel() - 2)
         sigma_boundary = grid_sigmas[idx]
         sigma_next = grid_sigmas[idx + 1]
         span = (high - low).float().clamp_min(1)
-        # Timesteps descend, so ``high`` holds sigma_boundary and ``low`` sigma_next.
         sigma_tau = sigma_boundary + (sigma_next - sigma_boundary) * ((high - tau).float() / span)
         sigma_floor = float(tu.get_non_tensor_data(micro_batch, "tdm_sigma_min", default=1e-3))
         sigma_tau = sigma_tau.clamp_min(sigma_floor)
+        x_boundary = latent_states[rows, index]
         noise = torch.randn(x_boundary.shape, generator=generator, device=x_boundary.device, dtype=x_boundary.dtype)
+        return {
+            "x_boundary": x_boundary,
+            "noise": noise,
+            "tau": tau,
+            "boundary_t": timesteps[rows, index],
+            "sigma_boundary": sigma_boundary,
+            "sigma_next": sigma_next,
+            "sigma_tau": sigma_tau,
+            "sigma_floor": sigma_floor,
+        }
 
-        pos_boundary, _ = self._model_inputs(micro_batch, x_boundary, boundary_t)
-
+    def _prepare_microbatch(self, micro_batch: TensorDict, seed: int) -> dict:
+        inputs = self._step_inputs(micro_batch, seed)
+        x_boundary = inputs["x_boundary"]
+        pos_boundary, _ = self._model_inputs(micro_batch, x_boundary, inputs["boundary_t"])
         with torch.no_grad(), self.use_adapter("default"):
             velocity = diffusion_forward(self.module, self.model_config, pos_boundary, None)
-            anchor = velocity_to_x0(x_boundary.to(velocity.device), velocity, sigma_boundary.to(velocity.device))
+        x0_hat, eps_hat, x_next = flow_next_boundary(
+            x_boundary.to(velocity.device),
+            velocity,
+            inputs["sigma_boundary"].to(velocity.device),
+            inputs["sigma_next"].to(velocity.device),
+        )
+        sigma_tau = inputs["sigma_tau"].to(x0_hat.device)
+        noise = inputs["noise"].to(x0_hat.device)
+        x_tau, mixed_noise = flow_bridge_state(
+            x_next, eps_hat, inputs["sigma_next"].to(x0_hat.device), sigma_tau, noise
+        )
+        pos_tau, negative_tau = self._model_inputs(micro_batch, x_tau, inputs["tau"])
+        return {
+            "x_boundary": x_boundary,
+            "boundary_t": inputs["boundary_t"],
+            "x_tau": x_tau,
+            "tau": inputs["tau"],
+            "x0_hat": x0_hat,
+            "mixed_noise": mixed_noise,
+            "noise": noise,
+            "sigma_boundary": inputs["sigma_boundary"],
+            "sigma_tau": sigma_tau,
+            "sigma_floor": inputs["sigma_floor"],
+            "pos_boundary": pos_boundary,
+            "pos_tau": pos_tau,
+            "negative_tau": negative_tau,
+        }
 
-        sigma_tau = sigma_tau.to(anchor.device)
-        noise = noise.to(anchor.device)
-        lambda_tau = sigma_tau.square() / (1 - sigma_tau).clamp_min(sigma_floor)
-        x_tau = flow_renoise(anchor, sigma_tau, noise)
-        pos_tau, negative_tau = self._model_inputs(micro_batch, x_tau, tau)
+    def _fake_phase(self, micro_batch: TensorDict, prepared: dict, scale: float, metrics: dict) -> None:
+        from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss
 
-        self._ensure_fake_optimizer(micro_batch)
-        clip_grad = float(tu.get_non_tensor_data(micro_batch, "tdm_max_grad_norm", default=1.0))
-
+        x_tau = prepared["x_tau"]
+        sigma_tau = prepared["sigma_tau"]
+        variant = tu.get_non_tensor_data(micro_batch, "tdm_objective_variant", default="paper")
+        if variant == "demo":
+            weight = fake_score_weight(prepared["mixed_noise"], prepared["noise"], sigma_tau)
+            normalize_weight = False
+        else:
+            weight = None
+            normalize_weight = True
         with self.use_adapter("fake"):
-            velocity_fake = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            velocity_fake = diffusion_forward(self.module, self.model_config, prepared["pos_tau"], None)
             fake_x0 = velocity_to_x0(x_tau, velocity_fake, sigma_tau.to(velocity_fake.device))
-            loss_fake, fake_metrics = TDMLoss.compute_loss(stage="fake_score", fake_x0=fake_x0, target_x0=anchor)
+            loss_fake, fake_metrics = TDMLoss.compute_loss(
+                stage="fake_score",
+                fake_x0=fake_x0,
+                target_x0=prepared["x0_hat"].detach(),
+                weight=weight,
+                normalize_weight=normalize_weight,
+            )
+            if not torch.isfinite(loss_fake):
+                raise FloatingPointError("TDM fake-score loss is non-finite.")
             # Backward must run under the fake adapter: gradient checkpointing
             # recomputes the forward with whichever adapter is active.
-            loss_fake.backward()
-        fake_grad_norm = self._optimizer_step(self.fake_optimizer, clip_grad)
-        metrics["tdm/fake_grad_norm"].append(fake_grad_norm)
+            (loss_fake * scale).backward()
+        for key, value in fake_metrics.items():
+            metrics[key].append(float(value))
 
+    def _student_phase(self, micro_batch: TensorDict, prepared: dict, scale: float, metrics: dict) -> None:
+        from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss
+
+        x_tau = prepared["x_tau"]
+        x_boundary = prepared["x_boundary"]
+        sigma_tau = prepared["sigma_tau"]
+        sigma_boundary = prepared["sigma_boundary"].to(x_boundary.device)
+        sigma_floor = prepared["sigma_floor"]
         guidance = float(tu.get_non_tensor_data(micro_batch, "tdm_teacher_guidance_scale", default=1.0))
-        if guidance > 1.0 and negative_tau is None:
+        if guidance > 1.0 and prepared["negative_tau"] is None:
             raise ValueError("TDM teacher guidance > 1 requires negative prompt embeds in the rollout batch.")
         with torch.no_grad(), self.use_adapter("reference"):
-            velocity_cond = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            velocity_cond = diffusion_forward(self.module, self.model_config, prepared["pos_tau"], None)
             if guidance > 1.0:
-                velocity_uncond = diffusion_forward(self.module, self.model_config, negative_tau, None)
+                velocity_uncond = diffusion_forward(self.module, self.model_config, prepared["negative_tau"], None)
                 velocity_teacher = standard_cfg(velocity_cond, velocity_uncond, guidance)
             else:
                 velocity_teacher = velocity_cond
         teacher_x0 = velocity_to_x0(x_tau, velocity_teacher, sigma_tau.to(velocity_teacher.device))
         with torch.no_grad(), self.use_adapter("fake"):
-            velocity_fake_score = diffusion_forward(self.module, self.model_config, pos_tau, None)
+            velocity_fake_score = diffusion_forward(self.module, self.model_config, prepared["pos_tau"], None)
             fake_x0_score = velocity_to_x0(x_tau, velocity_fake_score, sigma_tau.to(velocity_fake_score.device))
 
         with self.use_adapter("default"):
-            velocity_student = diffusion_forward(self.module, self.model_config, pos_boundary, None)
+            velocity_student = diffusion_forward(self.module, self.model_config, prepared["pos_boundary"], None)
             student_x0 = velocity_to_x0(
                 x_boundary.to(velocity_student.device), velocity_student, sigma_boundary.to(velocity_student.device)
             )
@@ -252,6 +324,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
             huber_c = tu.get_non_tensor_data(micro_batch, "tdm_huber_c", default=None)
             if huber_c is None:
                 huber_c = float(effective_huber_c(student_x0[0].numel()))
+            lambda_tau = sigma_tau.square() / (1 - sigma_tau).clamp_min(sigma_floor)
             loss_student, student_metrics = TDMLoss.compute_loss(
                 stage="student",
                 student_x0=student_x0,
@@ -266,17 +339,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
                     tu.get_non_tensor_data(micro_batch, "tdm_normalization_epsilon", default=1e-6)
                 ),
             )
-        loss_student.backward()
-        student_grad_norm = self._optimizer_step(self.optimizer, clip_grad)
-        metrics["tdm/student_grad_norm"].append(student_grad_norm)
-
-        decay = tu.get_non_tensor_data(micro_batch, "tdm_ema_decay", default=None)
-        if decay is not None:
-            if "ema" not in tuple(self.model_config.get("policy_state_adapters", ())):
-                raise ValueError("tdm.ema_decay requires the 'ema' policy-state adapter.")
-            self.ema_update_adapter("default", "ema", float(decay))
-
-        for key, value in {**fake_metrics, **student_metrics}.items():
+        if not torch.isfinite(loss_student):
+            raise FloatingPointError("TDM student loss is non-finite.")
+        (loss_student * scale).backward()
+        for key, value in student_metrics.items():
             metrics[key].append(float(value))
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only: bool = False) -> dict:
@@ -287,9 +353,35 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         micro_batches, _ = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
+        if not micro_batches:
+            return {"loss": [0.0], "metrics": {}, "model_output": None}
+        self._ensure_fake_optimizer(micro_batches[0])
+        clip_grad = float(tu.get_non_tensor_data(data, "tdm_max_grad_norm", default=1.0))
+        seed_base = int(tu.get_non_tensor_data(data, "tdm_seed", default=0))
+        rank = self.get_data_parallel_rank()
+        scale = 1.0 / len(micro_batches)
         metrics: dict[str, list[float]] = defaultdict(list)
-        for micro_batch in micro_batches:
-            self._tdm_microbatch(micro_batch, metrics)
+        # Accumulate both phases over the whole actor update so the number of
+        # optimizer steps does not depend on the micro-batch partition.
+        self.optimizer.zero_grad()
+        self.fake_optimizer.zero_grad()
+        prepared = [
+            self._prepare_microbatch(micro_batch, seed_base + rank * 1_000_003 + index)
+            for index, micro_batch in enumerate(micro_batches)
+        ]
+        for micro_batch, state in zip(micro_batches, prepared, strict=True):
+            self._fake_phase(micro_batch, state, scale, metrics)
+        metrics["tdm/fake_grad_norm"].append(self._optimizer_step(self.fake_optimizer, clip_grad))
+        for micro_batch, state in zip(micro_batches, prepared, strict=True):
+            self._student_phase(micro_batch, state, scale, metrics)
+        metrics["tdm/student_grad_norm"].append(self._optimizer_step(self.optimizer, clip_grad))
+
+        decay = tu.get_non_tensor_data(data, "tdm_ema_decay", default=None)
+        if decay is not None:
+            if "ema" not in tuple(self.model_config.get("policy_state_adapters", ())):
+                raise ValueError("tdm.ema_decay requires the 'ema' policy-state adapter.")
+            self.ema_update_adapter("default", "ema", float(decay))
+
         metrics_out = {name: list(values) for name, values in metrics.items() if values}
         losses = [float(value) for value in metrics_out.get("tdm/loss", [0.0])]
         return {"loss": losses, "metrics": metrics_out, "model_output": None}

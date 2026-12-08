@@ -131,6 +131,12 @@ def _validate_tdm_config(config, enabled: bool) -> None:
             f"TDM requires actor_rollout_ref.rollout.algo.sde_window_size={num_steps} and "
             f"sde_window_range=[0, {num_steps}]; got size={size} and range={window}."
         )
+    noise_level = rollout.algo.get("noise_level")
+    guidance = rollout.pipeline.get("guidance_scale")
+    if noise_level is None or float(noise_level) != 0.0:
+        raise ValueError("TDM requires a deterministic student rollout: set rollout.algo.noise_level=0.0.")
+    if guidance is not None and float(guidance) > 1.0:
+        raise ValueError("TDM requires an unguided student rollout: set rollout.pipeline.guidance_scale<=1.0.")
 
 
 def validate_distillation_config(config) -> None:

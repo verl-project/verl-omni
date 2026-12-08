@@ -21,11 +21,13 @@ update is owned by the model engine registered for ``model_type=tdm_model``.
 import torch
 from omegaconf import open_dict
 from verl.utils import tensordict_utils as tu
+from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
 
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+from verl_omni.workers.config import DiffusionTDMConfig
 
 
 @register_diffusion_trainer("tdm")
@@ -33,10 +35,12 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
     """TDM v1 trainer; the three-role update is delegated to the TDM engine."""
 
     def __init__(self, config):
+        # Instantiate the dataclass so __post_init__ validates the composed config.
+        self.tdm_config = omega_conf_to_dataclass(config.tdm, DiffusionTDMConfig)
         # The student optimizer and its scheduler are built from actor.optim, so
         # seed the configured TDM student LR there before worker initialization.
         with open_dict(config):
-            config.actor_rollout_ref.actor.optim.lr = float(config.tdm.student_lr)
+            config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
         self._validate_batch_geometry(config)
         super().__init__(config)
 
@@ -63,13 +67,9 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
             metrics.setdefault(f"timing/{key}", value)
         return metrics
 
-    def get_reward_handles(self):
-        """TDM is reward-free; never build or call reward workers."""
-        return None
-
     def _assign_actor_update_metadata(self, batch_td) -> None:
         """Forward the TDM knobs that the engine reads from the training batch."""
-        tdm = self.config.tdm
+        tdm = self.tdm_config
         seed = int(self.config.actor_rollout_ref.actor.data_loader_seed) + int(self.global_steps)
         for key, value in (
             ("tdm_fake_score_lr", float(tdm.fake_score_lr)),
