@@ -118,13 +118,35 @@ def _trainer(*, direct_preference=False):
     return trainer
 
 
-def _seed_rollouts(queue, keys, values, *, partition="train", scored=True, streaming_extras=None):
+def _seed_rollouts(
+    queue,
+    keys,
+    values,
+    *,
+    partition="train",
+    scored=True,
+    streaming_extras=None,
+    gen_batch_seq=0,
+    prompt_indices=None,
+):
+    uids = [key.rsplit("_", 2)[0] for key in keys]
+    if prompt_indices is None:
+        uid_to_idx = {uid: idx for idx, uid in enumerate(sorted(set(uids)))}
+        prompt_indices = [uid_to_idx[uid] for uid in uids]
     tags = [
-        {"response_shape": (3, 2, 2), "is_padding": False, "min_global_steps": 0, "max_global_steps": 0} for _ in keys
+        {
+            "response_shape": (3, 2, 2),
+            "is_padding": False,
+            "min_global_steps": 0,
+            "max_global_steps": 0,
+            "gen_batch_seq": gen_batch_seq,
+            "prompt_index": prompt_index,
+        }
+        for prompt_index in prompt_indices
     ]
     prompts = torch.tensor(values, dtype=torch.long).reshape(-1, 1)
     fields = {
-        "uid": [key.rsplit("_", 2)[0] for key in keys],
+        "uid": uids,
         "prompts": prompts,
         "responses": prompts.reshape(-1, 1, 1, 1).expand(-1, 3, 2, 2).to(torch.uint8),
         "all_timesteps": torch.tensor([[1.0, 0.5]]).repeat(len(keys), 1),
@@ -214,8 +236,8 @@ def test_parameter_sync_cycle_combines_rows_for_metrics_and_dump(queue):
     trainer.on_sample_end = lambda: None
     metas = iter(
         [
-            _seed_rollouts(queue, ["z_1_0", "z_0_0"], [9, 7]),
-            _seed_rollouts(queue, ["a_1_0", "a_0_0"], [5, 3]),
+            _seed_rollouts(queue, ["z_1_0", "z_0_0"], [9, 7], gen_batch_seq=1),
+            _seed_rollouts(queue, ["a_1_0", "a_0_0"], [5, 3], gen_batch_seq=0),
         ]
     )
     trainer._sample_training_batch = Mock(side_effect=lambda batch_size: (next(metas), {}))
@@ -272,7 +294,11 @@ def test_balance_padding_is_excluded_from_sidecar(queue):
 def test_sidecar_validates_declared_reward_extra_columns(column, message):
     trainer = _trainer()
     name = "reward/clap/errors"
-    meta = KVBatchMeta(partition_id="train", keys=["a_0_0", "b_0_0"], tags=[{}, {}])
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["a_0_0", "b_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+    )
     scores = torch.tensor([[2.0], [4.0]])
     data = DataProto.from_dict(
         tensors={"sample_level_scores": scores, "sample_level_rewards": scores},
@@ -378,7 +404,11 @@ def test_sidecar_metrics_pad_variable_length_timestep_rows():
         )
         trainer._record_step_sidecar(meta, data, "policy_gradient")
 
-    meta = KVBatchMeta(partition_id="train", keys=["z_0_0", "a_0_0"], tags=[{}, {}])
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["z_0_0", "a_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
+    )
     snapshot = trainer._step_sidecar.build_metrics_dataproto(meta)
 
     torch.testing.assert_close(snapshot.batch["sample_level_rewards"], torch.tensor([[2.0, 2.0, 0.0], [3.0, 3.0, 3.0]]))
@@ -479,3 +509,43 @@ def test_standalone_rollout_dump_falls_back_to_queue_scores(queue):
 
     assert trainer._dump_generations.call_args.kwargs["scores"] == [13.0, 28.0]
     assert trainer._dump_generations.call_args.kwargs["reward_extra_infos_dict"]["uid"] == meta.keys
+
+
+def test_sidecar_record_metrics_and_dump_preserve_canonical_order_over_random_uid(queue):
+    # prompt_index=0 gets uid="zzz" and prompt_index=1 gets uid="aaa", so
+    # lexicographical uid order disagrees with canonical (gen_batch_seq, prompt_index) order.
+    trainer = _trainer()
+    meta = _seed_rollouts(
+        queue,
+        ["aaa_1_0", "zzz_0_0", "aaa_0_0", "zzz_1_0"],
+        [21, 10, 20, 11],
+        prompt_indices=[1, 0, 1, 0],
+    )
+    canonical = tq_utils.canonicalize_diffusion_tq_meta(meta)
+    expected_keys = ["zzz_0_0", "zzz_1_0", "aaa_0_0", "aaa_1_0"]
+    assert list(canonical.keys) == expected_keys
+
+    data = trainer._read_training_batch(canonical)
+    assert data.non_tensor_batch["uid"].tolist() == ["zzz", "zzz", "aaa", "aaa"]
+    assert data.batch["prompts"].squeeze(-1).tolist() == [10, 11, 20, 21]
+    data.batch["sample_level_rewards"] = data.batch["rm_scores"].clone()
+    data.batch["sample_level_scores"] = data.batch["rm_scores"].clone()
+
+    sidecar = tq_utils.DiffusionStepSidecar()
+    sidecar.record(canonical, data, "policy_gradient")
+
+    for candidate in (canonical, meta):
+        metrics_data = sidecar.build_metrics_dataproto(candidate)
+        assert metrics_data is not None
+        assert metrics_data.non_tensor_batch["uid"].tolist() == ["zzz", "zzz", "aaa", "aaa"]
+        assert metrics_data.batch["sample_level_scores"].squeeze(-1).tolist() == [10.0, 11.0, 20.0, 21.0]
+
+        for active_sidecar in (sidecar, None):
+            trainer._step_sidecar = active_sidecar
+            trainer._dump_generations.reset_mock()
+            trainer._log_rollout_data(candidate, {}, "/tmp/rollouts")
+            dump_kwargs = trainer._dump_generations.call_args.kwargs
+            assert dump_kwargs["inputs"] == ["10", "11", "20", "21"]
+            assert dump_kwargs["outputs"][:, 0, 0, 0].tolist() == [10, 11, 20, 21]
+            assert dump_kwargs["scores"] == [10.0, 11.0, 20.0, 21.0]
+            assert dump_kwargs["reward_extra_infos_dict"]["uid"] == expected_keys

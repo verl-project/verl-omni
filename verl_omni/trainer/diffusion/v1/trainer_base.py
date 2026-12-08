@@ -105,7 +105,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_dump_tq_fields,
     diffusion_metric_tq_fields,
     diffusion_tq_batch_to_dataproto,
-    sort_diffusion_tq_keys,
+    sort_diffusion_tq_meta_keys,
 )
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
@@ -681,7 +681,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
             raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
-        order = sort_diffusion_tq_keys(list(batch_meta.keys))
+        order = sort_diffusion_tq_meta_keys(batch_meta)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
         return batch
 
@@ -768,11 +768,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         with marked_timer("adv", timing_raw, color="brown"):
             data = self._compute_advantage(data)
-
-        # Zero advantages of rows appended by _balance_batch so the unmasked
-        # FlowGRPO loss mean is not corrupted by duplicated real advantages.
-        # _compute_advantage recomputes advantages, so this must run after it.
-        data = self._zero_pad_row_advantages(data)
 
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._update_actor(data)
@@ -1540,29 +1535,15 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         batch_multiple = math.lcm(dp_size, actor_global_mini_batch_size)
         if len(data) % batch_multiple != 0:
-            # pad_dataproto_to_divisor pads by duplicating real rows, which would
-            # carry real advantages into the unmasked FlowGRPO loss mean and bias
-            # the gradient. Mark the duplicated tail so its advantages can be zeroed
-            # before the actor update (see _zero_pad_row_advantages).
+            # pad_dataproto_to_divisor pads by duplicating real rows, uid included,
+            # which would skew the group advantage statistics and carry real
+            # advantages into the unmasked FlowGRPO loss mean. Mark the duplicated
+            # tail so _compute_advantage leaves it out of the statistics and gives
+            # it zero advantages.
             data, pad_size = pad_dataproto_to_divisor(data, size_divisor=batch_multiple)
             is_pad = np.zeros(len(data), dtype=bool)
             is_pad[-pad_size:] = True
             data.non_tensor_batch["_balance_is_pad"] = is_pad
-        return data
-
-    def _zero_pad_row_advantages(self, data: DataProto) -> DataProto:
-        """Zero advantages of rows appended by ``_balance_batch``.
-
-        ``_compute_advantage`` recomputes advantages, so this must run after it.
-        Pad rows then contribute nothing to the unmasked ``torch.mean`` loss.
-        No-op when no padding occurred.
-        """
-        is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
-        if is_pad is None or not is_pad.any():
-            return data
-        advantages = data.batch["advantages"]
-        is_pad = torch.from_numpy(is_pad).to(advantages.device)
-        advantages[is_pad] = 0.0
         return data
 
     @SkipManager.annotate(role="old_log_prob")
@@ -1621,7 +1602,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     @SkipManager.annotate(role="advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
-        """Compute diffusion (Flow-GRPO) advantages on the driver."""
+        """Compute diffusion (Flow-GRPO) advantages on the driver.
+
+        Rows padded by ``_balance_batch`` are left out of the advantage statistics and get zero advantages.
+        """
         reward_tensor, reward_extra_infos_dict = extract_reward(data)
         data.batch["sample_level_scores"] = reward_tensor
         if reward_extra_infos_dict:
@@ -1630,14 +1614,29 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         num_timesteps = data.batch["all_timesteps"].shape[1]
         data.batch["sample_level_rewards"] = data.batch["sample_level_scores"].expand(-1, num_timesteps)
 
+        is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
+        advantage_data = data
+        if is_pad is not None:
+            batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in data.batch]
+            advantage_data = data.select(batch_keys=batch_keys, non_tensor_batch_keys=["uid"])
+            advantage_data = advantage_data.select_idxs(~is_pad)
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
-        data = compute_advantage(
-            data,
+        advantage_data = compute_advantage(
+            advantage_data,
             adv_estimator=self.config.algorithm.adv_estimator,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             global_std=self.config.algorithm.global_std,
             config=self.config.algorithm,
         )
+        if is_pad is None:
+            return advantage_data
+
+        is_real = torch.from_numpy(~is_pad)
+        for key in ("advantages", "returns"):
+            real_values = advantage_data.batch[key]
+            values = real_values.new_zeros((len(data), *real_values.shape[1:]))
+            values[is_real.to(values.device)] = real_values
+            data.batch[key] = values
         return data
 
     @SkipManager.annotate(role="actor_update")
@@ -1951,18 +1950,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             media_kinds = _resolve_rollout_media_field(data, tool_extra, "media_kind")
             previews = previews_from_batch(data)
 
-            sort_idx = sort_diffusion_tq_keys(list(batch_meta.keys))
-            if sidecar_scores is None:
-                if previews is not None:
-                    previews = [previews[i] for i in sort_idx]
-                inputs = [inputs[i] for i in sort_idx]
-                outputs = outputs[torch.tensor(sort_idx)]
-                gts = [gts[i] for i in sort_idx]
-                audios = [audios[i] for i in sort_idx]
-                audio_sample_rates = [audio_sample_rates[i] for i in sort_idx]
-                media_kinds = [media_kinds[i] for i in sort_idx]
+            sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
             # The converter orders rollout rows canonically, while sidecar scores follow batch_meta.keys.
-            scores = [scores[i] for i in sort_idx]
+            if sidecar_scores is not None:
+                scores = [scores[i] for i in sort_idx]
             reward_extra_infos_dict = {"uid": [batch_meta.keys[i] for i in sort_idx]}
             self._dump_generations(
                 inputs=inputs,

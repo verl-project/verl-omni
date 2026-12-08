@@ -25,6 +25,11 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
         self.model_forward = self.model_adapter_cls.get_megatron_forward()
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
+    @property
+    def supports_training_model_output(self):
+        """Use the inherited detached, row-ordered Megatron training outputs."""
+        return not self.engine_config.dynamic_context_parallel
+
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         """Use verl's non-fused LM flow, selecting Omni's direct BSHD model call."""
         batch = next(batch_iter).to(get_device_id())

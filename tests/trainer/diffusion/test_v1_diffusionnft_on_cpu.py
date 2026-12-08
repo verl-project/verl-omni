@@ -136,7 +136,11 @@ def test_nft_tq_rows_and_old_policy_schedule(monkeypatch, step, refresh):
         return DataProto.from_single_dict(data={}, meta_info={"metrics": {"actor/nft_loss": 0.1}})
 
     monkeypatch.setattr(trainer, "_update_actor", update)
-    meta = KVBatchMeta(partition_id="train", keys=keys, tags=[{"is_padding": False}] * 4)
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=keys,
+        tags=[{"is_padding": False, "gen_batch_seq": 0, "prompt_index": int(uid[1:])} for uid in uids],
+    )
     metrics = {}
 
     assert trainer._train_sampled_batch(metrics, {}, meta) is meta

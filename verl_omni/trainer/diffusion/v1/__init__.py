@@ -15,7 +15,6 @@
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     put_dataproto_fields_to_tq,
-    sort_diffusion_tq_keys,
 )
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     DIFFUSION_TRAINER_REGISTRY,
@@ -37,5 +36,4 @@ __all__ = [
     "register_diffusion_trainer",
     "diffusion_tq_batch_to_dataproto",
     "put_dataproto_fields_to_tq",
-    "sort_diffusion_tq_keys",
 ]
