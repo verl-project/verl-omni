@@ -48,7 +48,6 @@ from verl.single_controller.ray import (
 from verl.single_controller.ray.base import split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
-from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import Role, need_reference_policy
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator
@@ -78,6 +77,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+    extract_reward,
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
@@ -109,7 +109,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
 )
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import init_skip_manager, log_skip_summary
+from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
@@ -797,7 +797,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
         return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
         """Reference transformer output and shared flow tensors for DPO."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1508,7 +1508,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             self.checkpoint_manager.update_weights(self.global_steps)
         return reward
 
-    @SkipManager.annotate(role="reward")
+    @annotate_stage("reward")
     def _compute_reward_colocate(self, data: DataProto) -> DataProto:
         """Compute reward score with a colocated reward model on a DataProto batch."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
@@ -1521,11 +1521,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             return 1
         info = self.actor_rollout_wg._query_dispatch_info("actor")
         if isinstance(info, dict):
-            return max(info.values()) + 1 if info else 1
-        if isinstance(info, list | tuple | set):
-            return max(info) + 1 if info else 1
-        # ONE_TO_ALL dispatch may return a scalar dp rank per worker.
-        return int(info) + 1 if info is not None else 1
+            info = tuple(info.values())
+        elif not isinstance(info, list | tuple | set):
+            info = () if info is None else (info,)
+        # Newer verl returns DispatchInfo per worker. Older workers return the DP rank directly.
+        return max((int(getattr(worker, "dp_rank", worker)) for worker in info), default=0) + 1
 
     def _balance_batch(self, data: DataProto, metrics: dict) -> DataProto:
         dp_size = self._actor_dp_size
@@ -1557,7 +1557,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.non_tensor_batch["_balance_is_pad"] = is_pad
         return data
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1586,7 +1586,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             old_log_prob.meta_info["metrics"] = {"perf/mfu/actor_infer": mfu}
         return old_log_prob
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_log_prob(self, data: DataProto) -> DataProto:
         """Compute reference log-probs over diffusion latents."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1611,7 +1611,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             ref_dict["ref_prev_sample_mean"] = prev_sample_mean.float()
         return DataProto.from_tensordict(tu.get_tensordict(ref_dict))
 
-    @SkipManager.annotate(role="advantage")
+    @annotate_stage("advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
         """Compute diffusion (Flow-GRPO) advantages on the driver.
 
@@ -1650,7 +1650,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.batch[key] = values
         return data
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout

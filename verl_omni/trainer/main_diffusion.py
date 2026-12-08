@@ -232,7 +232,7 @@ class TaskRunner:
     def add_actor_rollout_worker(self, config):
         """Add actor (and optional rollout/ref) workers using the unified model engine."""
         from verl.single_controller.ray import RayWorkerGroup
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -289,14 +289,14 @@ class TaskRunner:
             teacher_pool = [distillation_config.n_gpus_per_node] * distillation_config.nnodes
             resource_pool_spec["teacher_pool"] = teacher_pool
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+        from verl.single_controller.ray import ResourcePoolManager
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
         return resource_pool_manager
 
     def add_reward_model_resource_pool(self, config):
         """Register reward-model GPU pool for online sampling (used by RewardLoopManager)."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         if config.algorithm.sample_source == "online":
             if reward_role_required(config):
@@ -311,7 +311,7 @@ class TaskRunner:
 
     def add_teacher_model_worker(self, config, teacher_model_cls):
         """Add standalone teacher model workers when distillation runs on its own resource pool."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         distillation_config = config.get("distillation")
         if is_distillation_enabled(distillation_config) and distillation_config.nnodes > 0:
@@ -326,7 +326,7 @@ class TaskRunner:
         if resolve_lora_config(config.actor_rollout_ref.model).enabled:
             return
 
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
         self.mapping[Role.RefPolicy] = "global_pool"
