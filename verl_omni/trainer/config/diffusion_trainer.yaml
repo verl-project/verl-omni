@@ -147,6 +147,9 @@ trainer:
   # Unified determinism policy for rollout, reward, actor engines, and data loading.
   determinism:
 
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
     # Enable the unified policy; derives component flags and seeds before Ray starts.
     enable: false
 

@@ -731,6 +731,7 @@ algorithm:
     rollout_rs_threshold: null
 trainer:
   determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
     enable: false
     seed: null
   total_epochs: 30

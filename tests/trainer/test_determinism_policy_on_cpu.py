@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib.util
-import os
 import sys
 import types
 from pathlib import Path
@@ -61,17 +60,8 @@ def _module(name, **attributes):
 def _entrypoint_stubs():
     return {
         "hydra": _module("hydra", main=lambda **kwargs: lambda function: function),
-        "verl.trainer.constants_ppo": _module(
-            "verl.trainer.constants_ppo",
-            BATCH_INVARIANT_ENV=BATCH_INVARIANT_ENV,
-            available_physical_cores=lambda: 1,
-            batch_invariant_requested=lambda config: False,
-            export_batch_invariant_env=lambda: None,
-            get_ppo_ray_runtime_env=lambda: {},
-        ),
         "verl.trainer.distillation": _module("verl.trainer.distillation", is_distillation_enabled=lambda config: False),
         "verl.trainer.ppo.utils": _module("verl.trainer.ppo.utils", need_reference_policy=lambda config: False),
-        "verl.utils.device": _module("verl.utils.device", auto_set_device=lambda config: None, is_cuda_available=False),
         "verl.utils.import_utils": _module("verl.utils.import_utils", load_class_from_fqn=lambda value: value),
         "verl_omni.trainer.omni": _module("verl_omni.trainer.omni"),
         "verl_omni.trainer.diffusion.ray_diffusion_trainer": _module(
@@ -81,13 +71,6 @@ def _entrypoint_stubs():
             PolicyGradientRayTrainer=object,
             use_composite_policy_gradient=lambda config: False,
             validate_separate_config=lambda config: None,
-        ),
-        "verl_omni.utils.config": _module(
-            "verl_omni.utils.config",
-            determinism_requested=lambda config: False,
-            export_full_determinism_env=lambda config: False,
-            resolve_lora_config=lambda config: None,
-            validate_config=lambda config: None,
         ),
         "verl_omni.utils.diffusion_attention": _module(
             "verl_omni.utils.diffusion_attention", validate_attention_consistency=lambda config: None
@@ -134,10 +117,24 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
 
     monkeypatch.setattr(module, "prepare_determinism", lambda config: events.append("determinism"))
     if entrypoint == "omni":
-        config = OmegaConf.create({"algorithm": {"sample_source": "offline", "trainer_type": "direct_preference"}})
-        monkeypatch.setattr(module, "launch_ray_task_runner", lambda config, runner: events.append("launch"))
-        module.run_omni(config, task_runner_class=object)
-        assert events == ["determinism", "launch"]
+        config = OmegaConf.create(
+            {
+                "actor_rollout_ref": {"actor": {}, "ref": {}},
+                "critic": {},
+                "global_profiler": {"tool": "console", "steps": None},
+                "ray_kwargs": {"ray_init": {}},
+            }
+        )
+        monkeypatch.setattr(module, "maybe_set_determinism_env", lambda config: None)
+        monkeypatch.setattr(module, "batch_invariant_requested", lambda config: False)
+        monkeypatch.setattr(
+            module, "get_platform", lambda: SimpleNamespace(get_ray_init_kwargs=lambda: {"runtime_env": {}})
+        )
+        monkeypatch.setattr(module.ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(module.ray, "init", lambda **kwargs: events.append("ray_init"))
+        monkeypatch.setattr(module.ray, "get", lambda value: events.append("ray_get"))
+        module.launch_ray_task_runner(config, Runner)
+        assert events[:3] == ["determinism", "ray_init", "runner"]
         return
 
     monkeypatch.setattr(module.ray, "is_initialized", lambda: events.append("ray_init") or True)
@@ -145,6 +142,8 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
     if entrypoint == "v1":
         config = OmegaConf.create(
             {
+                "actor_rollout_ref": {"actor": {}, "ref": {}},
+                "critic": {},
                 "global_profiler": {"tool": "console", "steps": None},
                 "transfer_queue": {"enable": False},
                 "ray_kwargs": {"ray_init": {}},
@@ -154,6 +153,8 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
     else:
         config = OmegaConf.create(
             {
+                "actor_rollout_ref": {"actor": {}, "ref": {}},
+                "critic": {},
                 "algorithm": {"sample_source": "online", "trainer_type": "policy_gradient"},
                 "reward": {"reward_model": {"enable": False, "rollout": {"full_determinism": False, "seed": 42}}},
                 "trainer": {},
@@ -169,7 +170,33 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
 def _v1_runtime_env_config(user_env):
     return OmegaConf.create(
         {
-            "trainer": {"determinism": {"enable": True, "seed": 314}},
+            "trainer": {
+                "determinism": {
+                    "_target_": "verl_omni.trainer.config.DeterminismConfig",
+                    "enable": True,
+                    "seed": 314,
+                }
+            },
+            "actor_rollout_ref": {
+                "actor": {
+                    "_target_": "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig",
+                    "fsdp_config": {"full_determinism": False, "seed": 42},
+                    "data_loader_seed": 42,
+                },
+                "ref": {"fsdp_config": {"full_determinism": False, "seed": 42}},
+                "rollout": {
+                    "full_determinism": False,
+                    "seed": 42,
+                    "algo": {"sde_window_seed": None},
+                    "val_kwargs": {
+                        "_target_": "verl_omni.workers.config.diffusion.DiffusionSamplingConfig",
+                        "seed": 42,
+                    },
+                },
+            },
+            "critic": {},
+            "reward": {"reward_model": {"enable": False, "rollout": {"full_determinism": False, "seed": 42}}},
+            "data": {"seed": None},
             "global_profiler": {"tool": "console", "steps": None},
             "transfer_queue": {"enable": False},
             "ray_kwargs": {"ray_init": {"runtime_env": {"env_vars": user_env}}},
@@ -189,7 +216,6 @@ def _run_v1_for_ray_init(monkeypatch, config):
 
         run = SimpleNamespace(remote=lambda config: None)
 
-    monkeypatch.setattr(module, "prepare_determinism", lambda config: True)
     monkeypatch.setattr(module.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(module.ray, "init", lambda **kwargs: events.append(kwargs["runtime_env"]))
     monkeypatch.setattr(module.ray, "get", lambda value: None)
@@ -204,7 +230,7 @@ def test_v1_entrypoint_enforces_policy_runtime_env_and_preserves_user_keys(monke
     assert env_vars["OMP_NUM_THREADS"] == "2"
     assert env_vars["VERL_FULL_DETERMINISM"] == "1"
     assert env_vars["PYTHONHASHSEED"] == "314"
-    assert env_vars["VERL_SEED"] == "314"
+    assert "VERL_SEED" not in env_vars
 
 
 def test_v1_entrypoint_rejects_policy_runtime_env_override(monkeypatch):
@@ -219,7 +245,6 @@ def test_diffusion_entrypoints_reject_initialized_ray_when_policy_is_enabled(mon
     filenames = {"v1": "main_diffusion_v1.py", "v0": "main_diffusion.py"}
     module = _load_entrypoint(monkeypatch, filenames[entrypoint])
     config = _v1_runtime_env_config({"OMP_NUM_THREADS": "2"})
-    monkeypatch.setattr(module, "prepare_determinism", lambda config: True)
     monkeypatch.setattr(module.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(module.ray, "init", lambda **kwargs: pytest.fail("ray.init must not run"))
 
@@ -240,14 +265,22 @@ def test_omni_launch_rejects_initialized_ray_when_policy_is_enabled(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "config_path, expects_validation_seed",
+    "config_path, expects_validation_seed, expects_batch_invariant",
     [
-        ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", True),
-        ("verl_omni/trainer/config/_generated_omni_trainer.yaml", False),
+        ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", True, False),
+        ("verl_omni/trainer/config/_generated_omni_trainer.yaml", False, True),
     ],
 )
-def test_real_config_exports_determinism_env_to_ray_runtime(config_path, expects_validation_seed):
-    from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+def test_real_config_exports_determinism_env_to_ray_runtime(
+    config_path, expects_validation_seed, expects_batch_invariant
+):
+    from verl.trainer.constants_ppo import (
+        batch_invariant_requested,
+        export_batch_invariant_env,
+        get_ppo_ray_runtime_env,
+    )
+
+    from verl_omni.utils.config import export_full_determinism_env
 
     config = OmegaConf.load(_ROOT / config_path)
     config.trainer.determinism.enable = True
@@ -258,13 +291,23 @@ def test_real_config_exports_determinism_env_to_ray_runtime(config_path, expects
         assert config.actor_rollout_ref.rollout.val_kwargs.seed == 314
     else:
         assert "seed" not in config.actor_rollout_ref.rollout.val_kwargs
+    export_full_determinism_env(config)
+    if expects_batch_invariant:
+        assert batch_invariant_requested(config) is True
+        export_batch_invariant_env()
+    else:
+        assert "critic" not in config
     runtime_env = get_ppo_ray_runtime_env()
     env_vars = runtime_env["env_vars"]
 
     assert env_vars["VERL_FULL_DETERMINISM"] == "1"
-    assert env_vars["VLLM_BATCH_INVARIANT"] == "1"
     assert env_vars["PYTHONHASHSEED"] == "314"
-    assert env_vars["VLLM_ALLREDUCE_USE_SYMM_MEM"] == "0"
-    assert env_vars["VLLM_USE_AOT_COMPILE"] == "0"
-    assert env_vars["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
-    assert os.environ["VERL_SEED"] == "314"
+    assert "VERL_SEED" not in env_vars
+    if expects_batch_invariant:
+        assert env_vars["VLLM_BATCH_INVARIANT"] == "1"
+        assert env_vars["VLLM_ALLREDUCE_USE_SYMM_MEM"] == "0"
+        assert env_vars["VLLM_USE_AOT_COMPILE"] == "0"
+        assert env_vars["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
+    else:
+        assert env_vars["VLLM_BATCH_INVARIANT"] == "0"
+        assert "CUBLAS_WORKSPACE_CONFIG" not in env_vars

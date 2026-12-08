@@ -1092,6 +1092,7 @@ trainer:
         name: null
       sampler_kwargs: {}
   determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
     enable: false
     seed: null
 global_profiler:

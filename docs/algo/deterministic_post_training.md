@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/03/2026.
+Last updated: 12/09/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -54,10 +54,11 @@ python -m verl_omni.trainer.main_diffusion_v1 \
 The same block is available to `main_diffusion` and `main_omni`. Megatron engine configs expose the block but reject `enable=true`; use FSDP or VeOmni. Before `ray.init()`, the policy:
 
 - sets `actor_rollout_ref.rollout.full_determinism=true` and derives rollout, diffusion validation-rollout, and diffusion SDE-window seeds; Omni validation keeps its schema-compatible rollout seeding rather than adding an unsupported `val_kwargs.seed`;
-- enables `full_determinism` on configured actor/ref FSDP or VeOmni engine blocks and derives their seeds; FSDP blocks also get `batch_invariant=true`, which the upstream Omni FSDP engine consumes, while VeOmni keeps its existing backend behavior;
+- enables `full_determinism` on configured actor/ref FSDP or VeOmni engine blocks and derives their seeds; non-diffusion FSDP blocks also get `batch_invariant=true`, which the upstream Omni FSDP engine consumes, while VeOmni and the diffusion-local FSDP engine keep their existing backend behavior;
 - enables the legacy reward rollout and each named engine reward rollout, deriving their seeds;
-- seeds `data.seed` and `actor.data_loader_seed`, and passes seeded generators to the diffusion train/validation loaders;
-- exports `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`, `VERL_SEED=<seed>`, and the upstream `BATCH_INVARIANT_ENV` settings (`VLLM_BATCH_INVARIANT=1`, `VLLM_ALLREDUCE_USE_SYMM_MEM=0`, `VLLM_USE_AOT_COMPILE=0`, and `CUBLAS_WORKSPACE_CONFIG=:16:8`).
+- seeds `data.seed` and `actor.data_loader_seed`, and passes seeded generators to the diffusion train/validation loaders.
+
+The entrypoints then run the existing component-level export chain: `export_full_determinism_env` publishes `VERL_FULL_DETERMINISM=1` and `PYTHONHASHSEED=<seed>`, and `export_batch_invariant_env` publishes the upstream `BATCH_INVARIANT_ENV` settings when a configured FSDP engine requests `batch_invariant`.
 
 `trainer.determinism.seed` is required when the policy is enabled and must be in `[0, 2**32)` because the downstream determinism hook also seeds NumPy. A component seed may equal the master seed or retain its documented default (`42`, or `null` for data/window/validation seeds); a different non-default value is rejected as a conflict. The unified policy takes precedence over component `full_determinism` booleans. When it is disabled, component-level settings and environment behavior are unchanged.
 
@@ -125,8 +126,6 @@ Sampling params (`temperature`, `top_k`, `top_p`) remain user-configured under `
 Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=vllm_omni`). Reproducibility is enforced across the driver, server actor, and spawned worker subprocesses.
 
 ### Env export before `ray.init()`
-
-When the unified policy is enabled, `prepare_determinism` derives the component settings and exports the switch environment in the main process **before** `ray.init()`, including the job-wide `BATCH_INVARIANT_ENV` because the unified policy opts in every configured rollout, reward, and FSDP engine. This is distinct from the component-level path below.
 
 When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
 

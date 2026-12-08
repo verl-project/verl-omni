@@ -22,7 +22,7 @@ from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import OLD_POLICY_DECAY_SCHEDULES
 
-__all__ = ["DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
+__all__ = ["DeterminismConfig", "DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
 
 
 @dataclass
@@ -78,6 +78,26 @@ class DiffusionAlgoConfig(BaseConfig):
                 )
         if self.train_timestep_count is not None and self.train_timestep_count <= 0:
             raise ValueError(f"train_timestep_count must be positive, got {self.train_timestep_count}.")
+
+
+@dataclass
+class DeterminismConfig(BaseConfig):
+    """Unified determinism switch and master seed."""
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: bool = False
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: Optional[int] = None
+
+    def __post_init__(self):
+        if not self.enable:
+            return
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:
+            raise ValueError(
+                "trainer.determinism.seed must be an integer in [0, 4294967296) when "
+                f"trainer.determinism.enable=true, got {self.seed!r}."
+            )
 
 
 @dataclass
