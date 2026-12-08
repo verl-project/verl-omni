@@ -1271,10 +1271,11 @@ def test_diffusion_strategy_preserves_engine_argument_preparation(monkeypatch):
 def test_diffusion_strategy_emits_canonical_prompt(num_stages, first_stage_type):
     defaults = [object() for _ in range(num_stages)]
     server = SimpleNamespace(
+        config=SimpleNamespace(full_determinism=False),
         engine=SimpleNamespace(
             default_sampling_params_list=defaults,
             engine=SimpleNamespace(get_stage_metadata=lambda stage_id: SimpleNamespace(stage_type=first_stage_type)),
-        )
+        ),
     )
     strategy = DiffusionStrategy(server)
     prompt_mask = torch.tensor([True, False])

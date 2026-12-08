@@ -14,11 +14,11 @@
 """CPU regression checks for the V1 OCR GenRM named-engine migration.
 
 Maintained V1 OCR recipes and test harnesses register a named
-``reward.models.<name>`` engine and bind ``reward.reward_functions.<term>`` to
-it instead of using the deprecated ``reward.reward_model.enable=True`` +
-``reward.custom_reward_function`` path. This suite composes every V1 OCR shell
-entry without a GPU and checks its engine, placement, offload lifecycle, judge
-output budget, scorer loadability, and reward-term bindings.
+``reward.models.<name>`` engine instead of using the deprecated
+``reward.reward_model.enable=True`` + ``reward.custom_reward_function`` path.
+This suite composes every V1 OCR shell entry without a GPU and checks its
+engine, placement, offload lifecycle, judge output budget, scorer loadability,
+reward-term bindings, and explicit-scorer compatibility.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+import sys
 import warnings
 from collections import ChainMap
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ from unittest.mock import AsyncMock
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from verl import DataProto
 from verl.utils.import_utils import load_extern_object
 
@@ -48,6 +51,7 @@ from verl_omni.utils.reward_score.genrm_ocr import DEFAULT_GRM_PROMPT
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
     RewardModelSpec,
+    normalize_reward_config,
     parse_reward_model_config,
     resolve_reward_model_name,
     reward_is_enabled,
@@ -183,7 +187,7 @@ def _nightly_qwen_image(case_id: str, recipe: str) -> RecipeCase:
         prompt_length=256,
         do_sample=False,
         temperature=0.0,
-        full_determinism=True,
+        full_determinism=False,
         seed=42,
     )
 
@@ -345,6 +349,8 @@ _PYTHON_CAPTURE_SHIM = (
     "shift 2; "
     'elif [[ "${1:-}" == */tests/nightly/run.py ]]; then '
     "shift 1; "
+    'elif [[ "${1:-}" == "-" && "${2:-}" == *reward=* ]]; then '
+    '"$HYDRA_PYTHON" "$@"; return; '
     "else return 0; fi; "
     'if [[ -n "${HYDRA_CAPTURE_DIR:-}" ]]; then '
     'idx=$(find "${HYDRA_CAPTURE_DIR}" -maxdepth 1 -name "*.overrides" | wc -l | tr -d " "); '
@@ -368,7 +374,8 @@ def _run_capture_env(
 ) -> dict[str, str]:
     resolved_workspace = workspace if workspace is not None else tmp_path / "workspace"
     env = {
-        **{k: v for k, v in os.environ.items() if k != "REWARD_MODEL_PATH"},
+        **{k: v for k, v in os.environ.items() if k not in {"REWARD_MODEL_PATH", "NIGHTLY_REWARD_FULL_DETERMINISM"}},
+        "HYDRA_PYTHON": sys.executable,
         "OCR_WORKSPACE": str(resolved_workspace),
         "FA3": "0",
         "ATTN_BACKEND": "native",
@@ -393,15 +400,15 @@ def _run_capture_env(
     return env
 
 
-def _compose_recipe(
+def _capture_recipe_overrides(
     case: RecipeCase,
     tmp_path: Path,
     *,
     workspace: Path | None = None,
     extra_overrides: tuple[str, ...] = ("trainer.logger=[console]",),
     extra_env: dict[str, str] | None = None,
-):
-    """Run a recipe or harness with a ``python3`` stub and compose its Hydra config."""
+) -> list[str]:
+    """Capture the trainer's arguments from a recipe or nightly harness."""
     recipe = ROOT / case.recipe
     capture_file = tmp_path / f"{case.case_id}.hydra_overrides"
     env = _run_capture_env(
@@ -418,13 +425,26 @@ def _compose_recipe(
     )
     assert capture_file.is_file(), f"{case.recipe} did not invoke the V1 trainer"
     raw = capture_file.read_bytes()
-    overrides = [token.decode() for token in raw.rstrip(b"\0").split(b"\0") if token]
+    return [token.decode() for token in raw.rstrip(b"\0").split(b"\0") if token]
+
+
+def _compose_recipe(
+    case: RecipeCase,
+    tmp_path: Path,
+    *,
+    workspace: Path | None = None,
+    extra_overrides: tuple[str, ...] = ("trainer.logger=[console]",),
+    extra_env: dict[str, str] | None = None,
+):
+    overrides = _capture_recipe_overrides(
+        case, tmp_path, workspace=workspace, extra_overrides=extra_overrides, extra_env=extra_env
+    )
     with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         return compose(config_name="diffusion_trainer", overrides=overrides)
 
 
 @pytest.mark.parametrize("case", RECIPES, ids=lambda case: case.case_id)
-def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: Path):
+def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp_path: Path):
     recipe_text = (ROOT / case.recipe).read_text()
     assert "reward.custom_reward_function" not in recipe_text
     assert "reward.reward_model.enable=True" not in recipe_text
@@ -432,7 +452,11 @@ def test_ocr_v1_recipe_keeps_legacy_reward_contract(case: RecipeCase, tmp_path: 
     assert "reward.reward_model.rollout." not in recipe_text
     assert "+reward.models." in recipe_text
 
-    config = _compose_recipe(case, tmp_path)
+    raw_config = _compose_recipe(case, tmp_path)
+    if case is FLOWGRPO_SD35_CASE:
+        assert not raw_config.reward.reward_functions
+        assert list(raw_config.reward.scorers) == ["ocr"]
+    config = normalize_reward_config(raw_config)
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == case.trainer_mode
 
@@ -623,25 +647,67 @@ async def test_mopd_ocr_scores_ground_truth_at_inherited_budget(tmp_path: Path, 
     assert metrics["reward/mixed/genrm_response"] == ground_truth
 
 
+@pytest.mark.parametrize(
+    ("reward_overrides", "legacy"),
+    [
+        pytest.param((), False, id="default"),
+        pytest.param(("reward.scorers.ocr.weight=0.5", "reward.scorers.ocr.required=False"), False, id="explicit"),
+        pytest.param(
+            ("reward.reward_functions.ocr.weight=0.5", "reward.reward_functions.ocr.required=False"),
+            True,
+            id="legacy",
+        ),
+        pytest.param(("reward={scorers:{ocr:{weight:0.5,required:false}}}",), False, id="explicit-grouped"),
+        pytest.param(("reward={reward_functions:{ocr:{weight:0.5,required:false}}}",), True, id="legacy-grouped"),
+        pytest.param(
+            (
+                "~reward.reward_functions.ocr",
+                f"+reward.scorers.ocr.path={OCR_SCORER_PATH}",
+                "+reward.scorers.ocr.name=compute_score_ocr",
+                "+reward.scorers.ocr.weight=0.5",
+                "+reward.scorers.ocr.required=false",
+                "+reward.scorers.ocr.use_rollout_sampling_params=true",
+            ),
+            False,
+            id="replace-legacy",
+        ),
+    ],
+)
 @pytest.mark.parametrize("executor_override", [None, "mp"])
 def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     tmp_path: Path,
+    reward_overrides: tuple[str, ...],
+    legacy: bool,
     executor_override: str | None,
 ):
     workspace = tmp_path / "workspace with spaces"
-    overrides = ["trainer.logger=[console]"]
+    overrides = ["trainer.logger=[console]", *reward_overrides]
+    expected_weight = 0.5 if reward_overrides else 1.0
+    expected_required = not reward_overrides
     if executor_override is not None:
         overrides.append(
             f"++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.distributed_executor_backend={executor_override}"
         )
 
-    config = _compose_recipe(
+    raw_config = _compose_recipe(
         FLOWGRPO_SD35_CASE,
         tmp_path,
         workspace=workspace,
         extra_overrides=tuple(overrides),
     )
+    if legacy:
+        assert raw_config.reward.get("scorers") is None
+    else:
+        assert not raw_config.reward.reward_functions
+        assert list(raw_config.reward.scorers) == ["ocr"]
+        assert raw_config.reward.scorers.ocr.path == OCR_SCORER_PATH
+        assert raw_config.reward.scorers.ocr.name == "compute_score_ocr"
+        assert raw_config.reward.scorers.ocr.weight == pytest.approx(expected_weight)
+        assert raw_config.reward.scorers.ocr.required is expected_required
+        assert raw_config.reward.scorers.ocr.use_rollout_sampling_params is True
+    config = normalize_reward_config(raw_config)
 
+    assert raw_config.reward.custom_reward_function.path is None
     validate_reward_model_terms(config)
     model = parse_reward_model_config("ocr", config.reward.models.ocr)
     assert model.backend == "engine"
@@ -651,8 +717,10 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
     assert model.rollout["response_length"] == EXPECTED_MAX_TOKENS
     assert config.reward.reward_model.enable is False
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
+    assert config.reward.reward_functions.ocr.path == OCR_SCORER_PATH
     assert config.reward.reward_functions.ocr.name == "compute_score_ocr"
-    assert config.reward.reward_functions.ocr.required is True
+    assert config.reward.reward_functions.ocr.weight == pytest.approx(expected_weight)
+    assert config.reward.reward_functions.ocr.required is expected_required
     assert config.reward.reward_functions.ocr.use_rollout_sampling_params is True
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == "sync"
@@ -663,6 +731,46 @@ def test_sd35_v1_ocr_recipe_handles_spaces_in_workspace_and_executor_override(
         )
     assert list(config.trainer.logger) == ["console"]
     assert config.data.train_files == str(workspace / "data/ocr/sd3/train.parquet")
+
+
+@pytest.mark.parametrize(
+    ("namespace", "choice_function", "neutral_choice"),
+    [
+        pytest.param("reward_functions", False, False, id="legacy-comma"),
+        pytest.param("reward_functions", True, False, id="legacy-choice"),
+        pytest.param("reward_functions", False, True, id="legacy-with-neutral-choice"),
+        pytest.param("scorers", False, False, id="canonical-comma"),
+        pytest.param("scorers", True, False, id="canonical-choice"),
+    ],
+)
+def test_sd35_ocr_grouped_choice_sweep(tmp_path: Path, namespace: str, choice_function: bool, neutral_choice: bool):
+    weights = (0.5, 1.0)
+    mappings = [f"{{{namespace}:{{ocr:{{weight:{weight}}}}}}}" for weight in weights]
+    if neutral_choice:
+        mappings[-1] = "{num_workers:2}"
+    choices = ",".join(mappings)
+    value = f"choice({choices})" if choice_function else choices
+    sweep = f"reward={value}"
+    argv = _capture_recipe_overrides(FLOWGRPO_SD35_CASE, tmp_path, extra_overrides=("--multirun", sweep))
+    assert argv[-2:] == ["--multirun", sweep]
+    argv.remove("--multirun")
+    batches = BasicSweeper.split_arguments(OverridesParser.create().parse_overrides(argv), max_batch_size=None)
+    (jobs,) = batches
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        for overrides, weight in zip(jobs, weights, strict=True):
+            raw_config = compose(config_name="diffusion_trainer", overrides=overrides)
+            config = normalize_reward_config(raw_config)
+            validate_reward_model_terms(config)
+            assert (raw_config.reward.scorers is None) == (namespace == "reward_functions")
+            assert raw_config.reward.custom_reward_function.path is None
+            term = config.reward.reward_functions.ocr
+            assert term.weight == pytest.approx(weight)
+            assert term.path == OCR_SCORER_PATH
+            assert term.name == "compute_score_ocr"
+            assert term.required is True
+            assert term.use_rollout_sampling_params is True
+            if neutral_choice and weight == weights[-1]:
+                assert config.reward.num_workers == 2
 
 
 @pytest.mark.parametrize(
@@ -687,6 +795,31 @@ def test_special_e2e_ocr_scripts_inherit_npu_weight_nz_guard(case: RecipeCase, t
     model = parse_reward_model_config(case.model_name, config.reward.models[case.model_name])
     prepared = _prepare_engine_config(model, config.reward.reward_model)
     assert prepared.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        case
+        for case in RECIPES
+        if case.case_id
+        in {"nightly_flowgrpo_qwen_image", "nightly_diffusionnft_qwen_image", "nightly_online_dpo_qwen_image"}
+    ],
+    ids=lambda case: case.case_id,
+)
+def test_nightly_ocr_recipes_opt_in_to_full_determinism(case: RecipeCase, tmp_path: Path):
+    """Ensure NIGHTLY_REWARD_FULL_DETERMINISM=True restores deterministic reward rollout."""
+    config = _compose_recipe(
+        case,
+        tmp_path,
+        extra_env={"NIGHTLY_REWARD_FULL_DETERMINISM": "True"},
+    )
+    model = parse_reward_model_config(case.model_name, config.reward.models[case.model_name])
+    prepared = _prepare_engine_config(model, config.reward.reward_model)
+    assert prepared.rollout.full_determinism is True
+    assert prepared.rollout.seed == 42
+    effective_rollout = ChainMap(model.rollout, config.reward.reward_model.rollout)
+    assert _sampling_params_from_rollout(effective_rollout)["seed"] == 42
 
 
 def test_nightly_flowgrpo_trajectory_ab_uses_rollout_rule_reward(tmp_path: Path):

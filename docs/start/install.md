@@ -73,6 +73,7 @@ In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"` and u
 | `audio`     | `qwen-omni-utils`, `audioread`                                 | Audio parsing (omni data) |
 | `dev`       | `pytest`, `pre-commit`, …                                     | Local development / CI   |
 | `ocr`       | `Levenshtein`                                                 | OCR reward               |
+| `veomni`    | [VeOmni training backend](engine_backends.md#installing-veomni-alongside-vllm) | Diffusion and Qwen3-Omni Thinker training |
 
 ### Flash Attention 3
 

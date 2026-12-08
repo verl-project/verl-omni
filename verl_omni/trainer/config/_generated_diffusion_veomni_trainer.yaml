@@ -47,7 +47,8 @@ actor_rollout_ref:
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
-      swiglu_mlp_implementation: eager
+      gated_mlp_implementation: null
+      swiglu_mlp_implementation: null
       rotary_pos_emb_implementation: eager
       load_balancing_loss_implementation: eager
       rms_norm_gated_implementation: eager
@@ -179,7 +180,8 @@ actor_rollout_ref:
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
-      swiglu_mlp_implementation: eager
+      gated_mlp_implementation: null
+      swiglu_mlp_implementation: null
       rotary_pos_emb_implementation: eager
       load_balancing_loss_implementation: eager
       rms_norm_gated_implementation: eager
@@ -367,7 +369,7 @@ actor_rollout_ref:
       sde_contiguous: true
       sample_strategy: random
       iters_per_group: 1
-      sde_window_seed: 0
+      sde_window_seed: null
     pipeline:
       _target_: verl_omni.workers.config.diffusion.DiffusionPipelineConfig
       height: 512

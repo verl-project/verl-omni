@@ -254,31 +254,7 @@ class OmniRewardLoopManager(RewardLoopManager):
                     # Start shared actors before native replicas reserve the available CPUs.
                     ray.get([worker.__ray_ready__.remote() for worker in workers])
 
-            for model_name, terms in terms_by_group.items():
-                model_config = parse_reward_model_config(model_name, models[model_name])
-                if model_config.dispatch_batch_size is not None:
-                    self._reward_dispatch_batch_sizes[model_name] = model_config.dispatch_batch_size
-                placement = self.multi_reward_model_manager.models[model_name].placement
-                group_config = self._copy_reward_config(terms)
-                with open_dict(group_config.reward):
-                    group_config.reward.num_workers = (
-                        1
-                        if placement.replica_groups
-                        else placement.num_replicas
-                        if placement.is_cpu
-                        else len(placement.devices)
-                    )
-                if model_config.placement.replica_groups:
-                    workers = self._create_fsdp_worker(group_config, specs[model_name], model_config)
-                else:
-                    workers = self._create_native_workers(
-                        group_config,
-                        {model_name: specs[model_name]},
-                        model_name,
-                        f"native_reward_loop_worker_{model_name}",
-                    )
-                self._register_worker_group(model_name, workers, group_config)
-                self.multi_reward_model_manager.bind_native_workers(model_name, workers)
+            self._register_native_worker_groups(terms_by_group, models, specs)
 
             if not self._reward_worker_groups:
                 raise ValueError("reward.models produced no reward worker groups")
@@ -339,6 +315,44 @@ class OmniRewardLoopManager(RewardLoopManager):
             ).remote(config, self.reward_router_address, specs)
             for index in range(config.reward.num_workers)
         ]
+
+    def _register_native_worker_groups(self, terms_by_model, models, specs):
+        groups = {}
+        single_device_owners = {}
+        for name in terms_by_model:
+            placement = self.multi_reward_model_manager.models[name].placement
+            group = name
+            if not placement.is_cpu and len(placement.devices) == 1:
+                group = single_device_owners.setdefault(placement.devices[0], name)
+            groups.setdefault(group, []).append(name)
+
+        for name, members in groups.items():
+            model = parse_reward_model_config(name, models[name])
+            if model.dispatch_batch_size is not None:
+                self._reward_dispatch_batch_sizes[name] = model.dispatch_batch_size
+            placement = model.placement
+            terms = {term_name: term for member in members for term_name, term in terms_by_model[member].items()}
+            group_config = self._copy_reward_config(terms)
+            with open_dict(group_config.reward):
+                group_config.reward.num_workers = (
+                    1
+                    if placement.replica_groups
+                    else placement.num_replicas
+                    if placement.is_cpu
+                    else len(placement.devices)
+                )
+            if placement.replica_groups:
+                workers = self._create_fsdp_worker(group_config, specs[name], model)
+            else:
+                workers = self._create_native_workers(
+                    group_config,
+                    {member: specs[member] for member in members},
+                    name,
+                    f"native_reward_loop_worker_{name}",
+                )
+            self._register_worker_group(name, workers, group_config)
+            for member in members:
+                self.multi_reward_model_manager.bind_native_workers(member, workers)
 
     def _create_native_workers(self, config, specs, model_name, name_prefix):
         model = self.multi_reward_model_manager.models[model_name]
