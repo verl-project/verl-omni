@@ -24,6 +24,8 @@ from verl import DataProto
 from verl.utils import tensordict_utils as tu
 
 import verl_omni
+from verl_omni.trainer.diffusion.v1 import trainer_colocate_async as module
+from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -74,19 +76,22 @@ def test_colocate_reward_keeps_trajectory_fields(monkeypatch):
     assert checkpoint_calls == []
 
 
-def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch):
-    """In sync mode the colocated-RM block must not wake the rollout engine.
+@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async"])
+def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch, trainer_mode):
+    """Both colocated modes keep rollout asleep through the actor update.
 
     ``update_weights`` resumes the rollout replicas' GPU weights (~55GB for
     Qwen-Image at rollout TP=1). If it runs between the reward phase and the
     actor update, every training phase (old log-prob, ref, advantage, actor
-    update) executes next to the resident rollout weights and OOMs. In sync
-    mode, waking and weight-syncing belongs to ``on_step_end``, after the
+    update) executes next to the resident rollout weights and OOMs. In both
+    colocated modes, waking and weight-syncing belongs to ``on_step_end``, after the
     actor update.
     """
-    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+    from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
 
-    trainer = PolicyGradientDiffusionTrainerV1Sync(compose_cfg(["reward.reward_model.enable=true"]))
+    trainer = get_diffusion_trainer_cls(trainer_mode)(
+        compose_cfg(["reward.reward_model.enable=true", f"trainer.v1.trainer_mode={trainer_mode}"])
+    )
     assert trainer.use_rm
 
     data = DataProto.from_tensordict(tu.get_tensordict({"all_timesteps": torch.zeros(2, 4)}))
@@ -123,6 +128,119 @@ def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch):
         trainer._train_sampled_batch({}, {}, object())
 
     assert calls == ["reward", "old_log_prob", "advantage", "update_actor"]
+
+
+def _remote(fn):
+    return SimpleNamespace(remote=fn)
+
+
+def test_routing_stays_closed_from_abort_through_weight_commit(monkeypatch):
+    """Failed weight commits never expose rollout replicas to new requests."""
+    trainer = PolicyGradientDiffusionTrainerV1ColocateAsync(
+        compose_cfg(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+            ]
+        )
+    )
+    events = []
+    trainer.global_steps = 3
+    trainer.timing_raw = {}
+    trainer.llm_server_manager = SimpleNamespace(
+        server_addresses=["server"],
+        server_handles=["handle"],
+        global_load_balancer=SimpleNamespace(
+            remove_servers=_remote(lambda servers: events.append(("remove", servers))),
+            add_servers=_remote(lambda servers: events.append(("add", servers))),
+        ),
+    )
+    trainer.checkpoint_manager = SimpleNamespace(
+        abort_replicas=lambda: events.append("abort"),
+        sleep_replicas=lambda: events.append("sleep"),
+        update_weights=lambda step: events.append(("commit", step)),
+        resume_generation_replicas=lambda: events.append("resume"),
+    )
+    monkeypatch.setattr(module.ray, "get", lambda result: result)
+    trainer.on_sample_end()
+    events.append("actor update")
+    trainer.on_step_end()
+    assert events == [
+        ("remove", ["server"]),
+        "abort",
+        "sleep",
+        "actor update",
+        ("commit", 3),
+        "resume",
+        ("add", {"server": "handle"}),
+    ]
+
+    # A failed sync never reopens routing.
+    events.clear()
+    trainer.checkpoint_manager.update_weights = lambda step: (_ for _ in ()).throw(RuntimeError("sync failed"))
+    with pytest.raises(RuntimeError, match="sync failed"):
+        trainer.on_step_end()
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    ("scenario", "free_cache"),
+    [("dedicated", True), ("colocated", True), ("colocated", False), ("drain_timeout", True)],
+)
+def test_validation_reclaims_rollout_only_for_colocated_reward(monkeypatch, scenario, free_cache):
+    """Dedicated reward GPUs do not require a rollout ownership switch during validation."""
+    separate_reward = scenario == "dedicated"
+    trainer = PolicyGradientDiffusionTrainerV1ColocateAsync(
+        compose_cfg(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                "reward.reward_model.enable=true",
+                f"reward.reward_model.enable_resource_pool={str(separate_reward).lower()}",
+                f"actor_rollout_ref.rollout.free_cache_engine={str(free_cache).lower()}",
+            ]
+        )
+    )
+    events = []
+    trainer.timing_raw = {"colocate_handoff_to_actor": 1.0, "update_weights": 2.0}
+    drain_error = TimeoutError("drain timed out") if scenario == "drain_timeout" else None
+
+    def record(name, *, failure=None):
+        def invoke(*_args):
+            events.append(name)
+            if failure is not None:
+                raise failure
+
+        return invoke
+
+    trainer.llm_server_manager = SimpleNamespace(
+        server_addresses=["server"],
+        server_handles=[SimpleNamespace(quiesce_generation=_remote(record("drain", failure=drain_error)))],
+        global_load_balancer=SimpleNamespace(
+            remove_servers=_remote(record("remove")),
+            add_servers=_remote(record("add")),
+        ),
+    )
+    trainer.checkpoint_manager = SimpleNamespace(
+        sleep_replicas=record("sleep"),
+        wake_up_replicas=record("wake"),
+        resume_generation_replicas=record("resume"),
+    )
+    monkeypatch.setattr(module.ray, "get", lambda result, **kwargs: result)
+    data = DataProto.from_dict(tensors={"prompts": torch.ones(1, 2)})
+    trainer._compute_reward_colocate = lambda value: (events.append("reward"), value)[1]
+
+    if scenario == "drain_timeout":
+        with pytest.raises(TimeoutError, match="drain timed out"):
+            trainer._compute_validation_reward(data)
+        assert events == ["remove", "drain"]
+    else:
+        assert trainer._compute_validation_reward(data) is data
+        expected = ["remove", "drain", "sleep", "reward", *(["wake"] if free_cache else []), "resume", "add"]
+        assert events == (["reward"] if separate_reward else expected)
+    assert trainer.timing_raw == {"colocate_handoff_to_actor": 1.0, "update_weights": 2.0}
 
 
 SEPARATE_ASYNC = [
@@ -281,7 +399,7 @@ def test_separate_async_colocate_reward_keeps_replicas_asleep_with_switching(mon
         wait_for_sampleable=lambda step, partition, threshold: (None, {}),
     )
     trainer.clear_sticky_cache = lambda: {}
-    trainer.prev_step_profile = False
+    trainer.curr_step_profile = False
     trainer.total_training_steps = 3
     trainer.current_mode = HybridEngineMode.ROLLOUT  # as _setup leaves it
 
