@@ -891,6 +891,7 @@ reward:
         transfer_backend: nixl
         bootstrap_port: null
         ib_device: null
+    _target_: verl.workers.config.reward.RewardModelConfig
     enable: false
     enable_resource_pool: false
     n_gpus_per_node: 8
@@ -1082,7 +1083,7 @@ trainer:
       sampler_kwargs: {}
   ray_master_port_range: null
 global_profiler:
-  _target_: verl.utils.profiler.ProfilerConfig
+  _target_: verl.utils.profiler.config.GlobalProfilerConfig
   tool: null
   steps: null
   profile_continuous_steps: false
@@ -1093,7 +1094,7 @@ global_profiler:
   finish_hook_ranks: []
   global_tool_config:
     nsys:
-      _target_: verl.utils.profiler.config.NsightToolConfig
+      _target_: verl_omni.trainer.config.GlobalNsightToolConfig
       discrete: false
       controller_nsight_options:
         trace: cuda,nvtx,cublas,ucx

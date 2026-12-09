@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from . import algorithm
+from . import algorithm, nsight
 from .algorithm import *  # noqa: F401,F403
+from .nsight import *  # noqa: F401,F403
 
-__all__ = list(algorithm.__all__)
+__all__ = list(algorithm.__all__) + list(nsight.__all__)

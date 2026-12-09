@@ -66,6 +66,7 @@ reward_manager:
 # Inference config for reward models,
 # support both discriminative and generative models
 reward_model:
+  _target_: verl.workers.config.reward.RewardModelConfig
   enable: False
 
   # Select the parent pool for the existing reward_model and named engine models.

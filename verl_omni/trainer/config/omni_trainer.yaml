@@ -123,3 +123,9 @@ distillation:
 
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
       _target_: verl_omni.workers.config.omni.distillation.OmniDistillationTeacherModelConfig
+
+# Use the global Nsight schema for the launch options inherited from verl.
+global_profiler:
+  global_tool_config:
+    nsys:
+      _target_: verl_omni.trainer.config.GlobalNsightToolConfig
