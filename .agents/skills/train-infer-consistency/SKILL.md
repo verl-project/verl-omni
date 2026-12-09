@@ -1,6 +1,6 @@
 ---
 name: train-infer-consistency
-description: Diagnose stale LoRA weights in colocated V1 Qwen-Image rollouts or collect paired actor and rollout dumps for verl-omni numerical differences using MindStudio's MSProbe skills.
+description: Route verl-omni training/inference consistency checks through MindStudio's MSProbe collection and root-cause analysis skills. Use when collecting paired rollout/actor dumps, investigating numerical differences in diffusion or omni models, or screening stale unmerged LoRA weights on a V1 diffusion rollout.
 ---
 
 # Training/Inference Consistency
@@ -15,15 +15,17 @@ this skill connects their inputs and outputs without repeating their procedures.
 
 ## Screen stale diffusion LoRA weights
 
-For colocated V1 Qwen-Image requests with `step_execution=false` and an
-unmerged BF16 PEFT adapter at TP=1, start with the
+For a V1 diffusion rollout that syncs an unmerged PEFT adapter, start with the
 [V1 stale-LoRA procedure](../../../docs/start/diffusion_v1.md#troubleshooting) before capturing
-full MSProbe dumps. Compare the same slice from the actor, sender, IPC receiver,
-and active GPU layer on a fresh request tied to the same update and IPC
-transfer. Report the first mismatch between adjacent readings. Mark the screen
-inconclusive when a reading is missing or cannot be tied to that transfer.
-If all four readings agree and a numerical difference persists, continue with
-paired MSProbe collection below.
+full MSProbe dumps. Compare the same LoRA A tensor from the actor, each
+sender, and the receiver on one rank, for a fresh request tied to the same
+update and transfer. The guide covers request-level and step execution, the
+colocated sender and a checkpoint-engine hop, and when the active A slot
+matches the post-map tensor or that rank's slice. Report the first
+mismatch between adjacent readings. Mark the screen inconclusive when a
+reading is missing or cannot be tied to that transfer. If the readings agree
+and a numerical difference persists, continue with paired MSProbe collection
+below.
 
 ## Prerequisite — MSProbe
 
