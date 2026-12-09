@@ -30,7 +30,6 @@ import transfer_queue as tq
 from tensordict import NonTensorData, TensorDict
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
-from verl.utils.ray_utils import auto_await
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _config_to_sampling_dict
@@ -280,7 +279,9 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
             if ar_output.ar_response_logprobs is not None:
                 field["rollout_ar_log_probs"] = _row_tensor(ar_output.ar_response_logprobs)
             if ar_output.ar_reward_score is not None:
-                field["rm_scores"] = torch.tensor([[float(ar_output.ar_reward_score)]], dtype=torch.float32)
+                # Per-row shape must be [1] so TQ stacking yields [B, 1]， otherwise,
+                # itbreaks Flow-GRPO's 2-D assert.
+                field["rm_scores"] = torch.tensor([float(ar_output.ar_reward_score)], dtype=torch.float32)
             extra = {
                 "text_encoder_responses": ar_output.extra_fields.get("text_encoder_responses"),
                 "min_global_steps": global_steps,
@@ -310,11 +311,3 @@ class CompositeAgentLoopManagerTQ(AgentLoopManagerTQ):
         # AgentLoopManagerTQ.__init__ would install the diffusion-only worker.
         self.agent_loop_workers_class = CompositeAgentLoopWorkerTQ
         AgentLoopManager.__init__(self, *args, **kwargs)
-
-
-@auto_await
-async def create_composite_agent_loop_manager(*args, **kwargs):
-    """Build a composite TransferQueue agent loop manager."""
-    manager = CompositeAgentLoopManagerTQ(*args, **kwargs)
-    await manager._init_agent_loop_workers()
-    return manager

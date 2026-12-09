@@ -79,9 +79,12 @@ def _diffusion_batch():
     )
 
 
-def _ar_batch():
+def _ar_batch(*, rm_scores=None):
+    tensors = {"responses": torch.zeros(4, 3, dtype=torch.long)}
+    if rm_scores is not None:
+        tensors["rm_scores"] = rm_scores
     return DataProto.from_dict(
-        tensors={"responses": torch.zeros(4, 3, dtype=torch.long)},
+        tensors=tensors,
         non_tensors={"uid": np.array(["p0", "p0", "p1", "p1"], dtype=object)},
     )
 
@@ -169,6 +172,61 @@ def test_joint_step_updates_ar_then_dit_and_groups_by_prompt(monkeypatch):
     torch.testing.assert_close(dit_group.sum(), torch.tensor(0.0), atol=1e-5, rtol=1e-5)
 
 
+def test_joint_step_accepts_async_ar_rm_scores_already_on_ar_rows(monkeypatch):
+    """Async reward writes AR ``rm_scores`` into the side partition before the trainer step.
+
+    Per-row TQ fields must stack to ``[B, 1]``. A nested ``[[score]]`` stacks to
+    ``[B, 1, 1]``; the trainer collapses trailing singleton dims so Flow-GRPO still
+    sees a 2-D outcome reward.
+    """
+    trainer = make_trainer(composite_overrides())
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
+    captured = {}
+
+    # Simulate the historical TQ writer bug: stacked per-row [[score]] -> [B, 1, 1].
+    buggy_ar_scores = torch.tensor([2.0, 0.0, 4.0, 2.0], dtype=torch.float32).view(4, 1, 1)
+
+    def ar_infer(batch):
+        return DataProto.from_dict(
+            tensors={
+                "old_log_probs": torch.zeros(len(batch), 3),
+                "entropys": torch.zeros(len(batch), 3),
+            }
+        )
+
+    def dit_infer(batch):
+        return DataProto.from_dict(tensors={"old_log_probs": torch.zeros(len(batch), 2)})
+
+    monkeypatch.setattr(trainer, "_balance_batch", lambda data, metrics, samples_per_prompt=None: data)
+    monkeypatch.setattr(
+        trainer,
+        "_read_composite_ar_batch",
+        lambda batch_meta, m, n: _ar_batch(rm_scores=buggy_ar_scores),
+    )
+    monkeypatch.setattr(trainer, "_compute_ar_old_log_prob", ar_infer)
+    monkeypatch.setattr(trainer, "_compute_old_log_prob", dit_infer)
+    monkeypatch.setattr(
+        trainer,
+        "_update_ar_actor",
+        lambda batch: (captured.update(ar=batch) or DataProto.from_single_dict(data={}, meta_info={"metrics": {}})),
+    )
+    monkeypatch.setattr(
+        trainer,
+        "_update_actor",
+        lambda batch: DataProto.from_single_dict(data={}, meta_info={"metrics": {"actor/loss": 0.0}}),
+    )
+    monkeypatch.setattr(
+        "verl_omni.trainer.diffusion.v1.trainer_base.diffusion_tq_batch_to_dataproto",
+        lambda *args, **kwargs: _diffusion_batch(),
+    )
+
+    trainer._train_sampled_batch({}, {}, _batch_meta())
+
+    assert captured["ar"].batch["sample_level_rewards"].shape == (4, 1)
+    assert captured["ar"].batch["advantages"].shape == (4, 3)
+
+
 def test_ar_only_step_skips_dit_infer_and_update(monkeypatch):
     trainer = make_trainer(composite_overrides(freeze=True))
     trainer.tokenizer = SimpleNamespace(pad_token_id=0)
@@ -253,11 +311,11 @@ def _launch_script(tmp_path, script):
 @pytest.mark.parametrize(
     ("relative_script", "freeze"),
     [
-        ("examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo_v1_trainer.sh", "true"),
-        ("examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1_trainer.sh", None),
+        ("examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo_v1.sh", "true"),
+        ("examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh", None),
     ],
 )
-def test_v1_trainer_scripts_select_composite_tq_manager(tmp_path, relative_script, freeze):
+def test_v1_scripts_run_with_composite_tq_manager(tmp_path, relative_script, freeze):
     overrides = _launch_script(tmp_path, REPO_ROOT / relative_script)
     assert overrides["trainer.use_v1"] == "true"
     assert overrides["trainer.v1.trainer_mode"] == "sync"
