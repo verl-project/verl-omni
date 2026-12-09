@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# DualGRPO async-reward e2e smoke (minimal runtime), composite agent loop.
+# DualGRPO async-reward e2e smoke (minimal runtime) on the v1 trainer
+# (main_diffusion_v1, sync + TransferQueue), composite agent loop.
 #
 # Exercises:
 #   dummy parquet -> composite_single_turn_agent (AR rewrite + DiT images) ->
@@ -79,9 +80,11 @@ python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --train_size "${synthetic_train_size}" \
     --val_size 4
 
-python3 -m verl_omni.trainer.main_diffusion \
-    trainer.use_v1=false \
+python3 -m verl_omni.trainer.main_diffusion_v1 \
+    trainer.use_v1=true \
+    trainer.v1.trainer_mode=sync \
     algorithm.adv_estimator=flow_grpo \
+    algorithm.trainer_type=composite_policy_gradient \
     data.train_files="${dummy_train_path}" \
     data.val_files="${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
@@ -90,6 +93,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.algorithm=dual_grpo \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
@@ -116,7 +120,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.m=${rollout_m} \
     actor_rollout_ref.rollout.n=${rollout_n} \
     actor_rollout_ref.rollout.agent.num_workers=1 \
-    +actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager \
+    +actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.agent_loop.composite_agent_loop_tq.CompositeAgentLoopManagerTQ \
     actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent \
     actor_rollout_ref.rollout.ar.response_length=32 \
     actor_rollout_ref.rollout.load_format=safetensors \
@@ -158,7 +162,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.genrm_ocr" \
     '+reward.reward_functions.dit.name=compute_score_ocr' \
     '+reward.reward_functions.dit.weight=1.0' \
-    trainer.train_ar=True \
     trainer.logger=console \
     trainer.project_name=verl-test \
     trainer.experiment_name=dualgrpo-qwen-image-async-reward-e2e \

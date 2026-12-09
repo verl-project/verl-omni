@@ -1805,8 +1805,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens."""
         ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
         ar_scores = ar_reward_tensor
+        # Outcome reward is one scalar per AR row. Collapse accidental trailing
+        # singleton dims (e.g. TQ per-row ``[[score]]`` stacked to ``[B, 1, 1]``).
+        while ar_scores.ndim > 2 and ar_scores.shape[-1] == 1:
+            ar_scores = ar_scores.squeeze(-1)
         if ar_scores.ndim == 1:
             ar_scores = ar_scores.unsqueeze(-1)
+        if ar_scores.ndim != 2 or ar_scores.shape[-1] != 1:
+            raise ValueError(f"AR outcome rewards must have shape [B, 1], got {tuple(ar_scores.shape)}")
         ar_batch.batch["sample_level_scores"] = ar_scores
         ar_batch.batch["sample_level_rewards"] = ar_scores
         if ar_reward_extra_infos_dict:
