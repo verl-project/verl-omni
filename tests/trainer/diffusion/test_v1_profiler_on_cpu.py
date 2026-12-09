@@ -19,6 +19,8 @@ from unittest.mock import Mock
 
 import pytest
 from omegaconf import OmegaConf
+from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
@@ -92,12 +94,14 @@ def test_training_windows_and_shared_reference_group(continuous, expected):
     trainer.config = OmegaConf.create(
         {
             "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
                 "steps": [1, 2, 4],
                 "profile_continuous_steps": continuous,
             },
             "trainer": {"total_epochs": 1},
         }
     )
+    trainer.global_profiler = omega_conf_to_dataclass(trainer.config.global_profiler)
     trainer.actor_rollout_wg = Mock()
     trainer.ref_policy_wg = trainer.actor_rollout_wg
     trainer.use_reference_policy = True
@@ -127,19 +131,23 @@ def _make_trainer(monkeypatch, *, steps=(1,), continuous=True, controller_enable
         {
             "trainer": {"total_epochs": 1},
             "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
                 "tool": "nsys",
                 "steps": list(steps),
                 "profile_continuous_steps": continuous,
                 "global_tool_config": {
                     "nsys": {
+                        "_target_": "verl_omni.trainer.config.GlobalNsightToolConfig",
+                        "worker_nsight_options": {},
                         "controller_nsight_options": {
                             "capture-range": "cudaProfilerApi" if controller_enabled else None
-                        }
+                        },
                     }
                 },
             },
         }
     )
+    trainer.global_profiler = omega_conf_to_dataclass(trainer.config.global_profiler)
     trainer.global_steps = 1
     trainer.total_training_steps = max(steps)
     trainer.steps_per_epoch = max(steps)
@@ -270,6 +278,7 @@ def test_target_failure_still_closes_controller_and_started_roles(monkeypatch, r
 def test_trainer_init_creates_metrics_profiler(monkeypatch):
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
     trainer.config = OmegaConf.create({})
+    trainer.global_profiler = GlobalProfilerConfig()
     trainer._setup = Mock()
     trainer._has_old_adapter = False
     trainer.on_init_end = Mock()
@@ -279,7 +288,7 @@ def test_trainer_init_creates_metrics_profiler(monkeypatch):
 
     trainer.init()
 
-    create_metrics.assert_called_once_with(trainer.config)
+    create_metrics.assert_called_once_with(trainer.global_profiler)
     assert trainer.gpu_metrics_profiler is metrics
 
 

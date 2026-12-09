@@ -19,6 +19,7 @@ from unittest.mock import Mock, call
 
 import pytest
 from omegaconf import OmegaConf
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_separate_async, trainer_sync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
@@ -31,7 +32,6 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     trainer = object.__new__(cls)
     trainer.config = OmegaConf.create(
         {
-            "global_profiler": {"steps": [1, 2, 4], "profile_continuous_steps": continuous},
             "actor_rollout_ref": {"actor": {"profiler": {"enable": True}}, "rollout": {"profiler": {"enable": True}}},
             "trainer": {
                 "project_name": "test",
@@ -46,6 +46,7 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         }
     )
     trainer.use_reference_policy = False
+    trainer.global_profiler = GlobalProfilerConfig(steps=[1, 2, 4], profile_continuous_steps=continuous)
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None
@@ -241,7 +242,7 @@ def test_start_failure_cleans_up_started_and_failing_targets(monkeypatch, failin
 
 def test_stop_failure_still_closes_remaining_targets(monkeypatch):
     trainer, events = make_trainer(monkeypatch, continuous=True)
-    trainer.config.global_profiler.steps = [1]
+    trainer.global_profiler.steps[:] = [1]
     trainer.use_reference_policy = True
     stop_error = RuntimeError("stop failed")
     trainer.ref_policy_wg = Mock()
@@ -276,7 +277,7 @@ def test_failed_step_end_closes_continuous_window(monkeypatch):
 @pytest.mark.parametrize("total_training_steps", [4, 100], ids=["step-limit", "epoch-limit"])
 def test_finish_hook_runs_at_last_reachable_selected_step(monkeypatch, total_training_steps):
     trainer, _ = make_trainer(monkeypatch)
-    trainer.config.global_profiler.steps = [1, 100]
+    trainer.global_profiler.steps[:] = [1, 100]
     trainer.total_training_steps = total_training_steps
     trainer.fit(Mock())
     assert [kwargs["run_command"] for name, kwargs in trainer.profile_stop_calls if name == "actor"] == [True]
@@ -285,7 +286,7 @@ def test_finish_hook_runs_at_last_reachable_selected_step(monkeypatch, total_tra
 @pytest.mark.parametrize("total_training_steps, expected_steps", [(2, 2), (100, 4)], ids=["step-limit", "epoch-limit"])
 def test_training_limit_closes_continuous_window(monkeypatch, total_training_steps, expected_steps):
     trainer, events = make_trainer(monkeypatch, continuous=True)
-    trainer.config.global_profiler.steps = [1, 2, 3, 4, 5]
+    trainer.global_profiler.steps[:] = [1, 2, 3, 4, 5]
     trainer.total_training_steps = total_training_steps
 
     trainer.fit(Mock())

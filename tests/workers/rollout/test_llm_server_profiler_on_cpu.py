@@ -23,25 +23,25 @@ from verl_omni.utils.profiling.llm_server import ProfiledLLMServerManager as LLM
 def test_manager_resolves_profiler_in_a_private_rollout_config():
     config = OmegaConf.create(
         {
+            "global_profiler": {"_target_": "verl.utils.profiler.config.GlobalProfilerConfig", "steps": [2]},
             "actor_rollout_ref": {
-                "rollout": {"nnodes": 1, "profiler": {"tool": "nsys"}},
+                "rollout": {
+                    "_target_": "verl.workers.config.RolloutConfig",
+                    "name": "vllm",
+                    "nnodes": 1,
+                    "profiler": {
+                        "_target_": "verl.utils.profiler.ProfilerConfig",
+                        "tool": "nsys",
+                        "ray_actor_nsight_options": {"capture-range": "cudaProfilerApi"},
+                    },
+                },
                 "model": {},
-            }
+            },
         }
     )
     original = copy.deepcopy(config)
-    resolved = OmegaConf.create({"tool": "nsys", "ray_actor_nsight_options": {"o": "resolved"}})
-    # The replica class is unrelated to configuration resolution; avoid backend imports.
-    with (
-        patch.object(LLMServerManager, "rollout_replica_class", Mock(), create=True),
-        patch(
-            "verl_omni.utils.profiling.llm_server._resolve_ray_actor_profiler_config", return_value=resolved
-        ) as resolve,
-    ):
+    with patch.object(LLMServerManager, "rollout_replica_class", Mock(), create=True):
         manager = LLMServerManager(config)
 
-    resolve.assert_called_once_with(original.actor_rollout_ref.rollout.profiler, config)
-    assert manager.rollout_config.profiler == resolved
-    # The resolver must receive a private copy of the nested profiler config.
-    resolve.call_args.args[0].tool = "modified-by-test"
+    assert manager.rollout_config.profiler.ray_actor_nsight_options["capture-range-end"] == "repeat-shutdown:1"
     assert config == original

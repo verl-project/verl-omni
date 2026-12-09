@@ -285,7 +285,14 @@ def test_standard_vllm_managers_select_profiled_replica(monkeypatch):
     from verl_omni.utils.profiling.llm_server import ProfiledLLMServerManager, ProfiledRewardModelManager
     from verl_omni.utils.profiling.vllm import ProfiledVLLMReplica, vLLMReplica
 
-    rollout = OmegaConf.create({"name": "vllm", "nnodes": 1, "disaggregation": {"enabled": False}})
+    rollout = OmegaConf.create(
+        {
+            "_target_": "verl.workers.config.RolloutConfig",
+            "name": "vllm",
+            "nnodes": 1,
+            "disaggregation": {"enabled": False},
+        }
+    )
     config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None))
     monkeypatch.setattr(llm_server, "get_rollout_replica_class", lambda *args, **kwargs: vLLMReplica)
     monkeypatch.setattr(reward_model, "get_rollout_replica_class", lambda *args, **kwargs: vLLMReplica)

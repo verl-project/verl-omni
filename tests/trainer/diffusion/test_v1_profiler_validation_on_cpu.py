@@ -18,6 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 from omegaconf import OmegaConf
+from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.trainer import main_diffusion_v1 as entrypoint
 
@@ -42,11 +43,13 @@ def config(*, tool="torch", mode="sync", steps=(1, 2), continuous=False, rollout
             "trainer": {"v1": {"trainer_mode": mode}},
             "transfer_queue": {"enable": False},
             "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
                 "tool": tool,
                 "steps": steps,
                 "profile_continuous_steps": continuous,
                 "global_tool_config": {
                     "nsys": {
+                        "_target_": "verl_omni.trainer.config.GlobalNsightToolConfig",
                         "controller_nsight_options": {},
                         "worker_nsight_options": {"capture-range": "cudaProfilerApi"},
                     }
@@ -127,7 +130,7 @@ def test_default_runner_reserves_one_cpu_on_the_class():
 def test_nsys_runner_adds_only_the_nsight_runtime_env(launch):
     cfg = _launch_config("nsys")
     entrypoint.run_diffusion_v1(cfg)
-    launch.build_options.assert_called_once_with(cfg)
+    launch.build_options.assert_called_once_with(omega_conf_to_dataclass(cfg.global_profiler))
     assert launch.calls == [{"runtime_env": {"nsight": {"trace": "nvtx"}}}]
 
 

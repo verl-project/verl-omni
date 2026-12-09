@@ -17,8 +17,9 @@ from unittest.mock import patch
 
 import pytest
 from omegaconf import OmegaConf
-from verl.utils.profiler.config import ProfilerConfig
+from verl.utils.profiler.config import GlobalProfilerConfig, ProfilerConfig
 
+from verl_omni.trainer.config import GlobalNsightToolConfig
 from verl_omni.utils.profiling.nsight import (
     _build_gpu_metrics_nsight_launch_options,
     _build_ray_actor_nsight_launch_options,
@@ -39,7 +40,12 @@ from verl_omni.utils.profiling.nsight import (
         ),
         (
             OmegaConf.create(
-                {"tool": "nsys", "ray_actor_nsight_options": {"o": "role", "trace": "cuda"}}, flags={"struct": True}
+                {
+                    "_target_": "verl.utils.profiler.ProfilerConfig",
+                    "tool": "nsys",
+                    "ray_actor_nsight_options": {"o": "role", "trace": "cuda"},
+                },
+                flags={"struct": True},
             ),
             {"o": "role", "trace": "cuda"},
         ),
@@ -48,7 +54,9 @@ from verl_omni.utils.profiling.nsight import (
             {"o": "global"},
         ),
         (
-            OmegaConf.create({"tool": "nsys"}, flags={"struct": True}),
+            OmegaConf.create(
+                {"_target_": "verl.utils.profiler.ProfilerConfig", "tool": "nsys"}, flags={"struct": True}
+            ),
             {"o": "global"},
         ),
         (ProfilerConfig(tool="nsys", ray_actor_nsight_options={}), {}),
@@ -65,9 +73,16 @@ def test_resolve_ray_actor_profiler_config(profiler_config, expected_options):
     config = OmegaConf.create(
         {
             "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
                 "steps": [1],
                 "profile_continuous_steps": False,
-                "global_tool_config": {"nsys": {"worker_nsight_options": {"o": "global"}}},
+                "save_path": "global",
+                "global_tool_config": {
+                    "nsys": {
+                        "_target_": "verl_omni.trainer.config.GlobalNsightToolConfig",
+                        "worker_nsight_options": {"o": "${global_profiler.save_path}"},
+                    }
+                },
             }
         }
     )
@@ -78,12 +93,10 @@ def test_resolve_ray_actor_profiler_config(profiler_config, expected_options):
     ) as resolve_options:
         result = _resolve_ray_actor_profiler_config(profiler_config, config)
     resolve_options.assert_called_once_with(expected_options, [1], False)
-    assert type(result) is type(profiler_config)
+    assert isinstance(result, ProfilerConfig)
     assert result is not profiler_config
     # The resolver result replaces the full option mapping, including removed fields.
     assert result.ray_actor_nsight_options == {"o": "resolved"}
-    if OmegaConf.is_config(result):
-        assert OmegaConf.is_struct(result) == OmegaConf.is_struct(profiler_config)
     result.ray_actor_nsight_options["o"] = "changed"
     assert profiler_config == original_role
     assert config == original_global
@@ -91,71 +104,55 @@ def test_resolve_ray_actor_profiler_config(profiler_config, expected_options):
 
 @pytest.mark.parametrize("profiler_config", [None, ProfilerConfig(tool="torch"), ProfilerConfig(tool="nsys")])
 def test_resolve_ray_actor_profiler_config_without_nsight_options_is_unchanged(profiler_config):
-    assert _resolve_ray_actor_profiler_config(profiler_config, {}) == profiler_config
+    assert _resolve_ray_actor_profiler_config(profiler_config, OmegaConf.create({})) == profiler_config
 
 
 @pytest.mark.parametrize(
     "tool, steps, options, expected",
     [
-        ("nsys", [1], {"gpu-metrics-devices": "all"}, True),
-        ("torch", [1], {"gpu-metrics-devices": "all"}, False),
-        ("nsys", [], {"gpu-metrics-devices": "all"}, False),
-        ("nsys", None, {"gpu-metrics-devices": "all"}, False),
+        ("nsys", [1], {"capture-range": "cudaProfilerApi"}, True),
+        ("torch", [1], {"capture-range": "cudaProfilerApi"}, False),
+        ("nsys", [], {"capture-range": "cudaProfilerApi"}, False),
+        ("nsys", None, {"capture-range": "cudaProfilerApi"}, False),
         ("nsys", [1], {}, False),
         ("nsys", [1], None, False),
     ],
-    ids=["enabled", "other-tool", "empty-steps", "null-steps", "empty-options", "null-options"],
 )
-def test_is_gpu_metrics_profile_enabled(tool, steps, options, expected):
-    config = OmegaConf.create(
-        {
-            "global_profiler": {
-                "tool": tool,
-                "steps": steps,
-                "global_tool_config": {"nsys": {"gpu_metrics_nsight_options": options}},
-            }
-        }
-    )
-    assert _is_gpu_metrics_profile_enabled(config) is expected
+def test_gpu_metrics_launch_selection(tool, steps, options, expected):
+    nsight = GlobalNsightToolConfig(worker_nsight_options={}, gpu_metrics_nsight_options=options)
+    profiler = GlobalProfilerConfig(tool=tool, steps=steps, global_tool_config={"nsys": nsight})
+    assert _is_gpu_metrics_profile_enabled(profiler) is expected
 
 
 def test_gpu_metrics_profiling_defaults_to_disabled():
-    assert _is_gpu_metrics_profile_enabled(OmegaConf.create({})) is False
+    assert not _is_gpu_metrics_profile_enabled(GlobalProfilerConfig())
 
 
-@pytest.mark.parametrize(
-    "options, message",
-    [
-        ({}, "must not be empty"),
-        (None, "must not be empty"),
-        ({"gpu-metrics-devices": "all"}, "cudaProfilerApi"),
-        ({"capture-range": "nvtx"}, "cudaProfilerApi"),
-    ],
-    ids=["empty-options", "null-options", "missing-capture-range", "other-capture-range"],
-)
-def test_build_gpu_metrics_nsight_launch_options_rejects_invalid_options(options, message):
-    config = OmegaConf.create(
-        {"global_profiler": {"global_tool_config": {"nsys": {"gpu_metrics_nsight_options": options}}}}
+@pytest.mark.parametrize("options", [{}, None])
+def test_build_gpu_metrics_nsight_launch_options_requires_enabled_session(options):
+    nsight = GlobalNsightToolConfig(gpu_metrics_nsight_options=options)
+    with pytest.raises(ValueError, match="must not be empty"):
+        _build_gpu_metrics_nsight_launch_options(GlobalProfilerConfig(global_tool_config={"nsys": nsight}))
+
+
+@pytest.mark.parametrize("options", [{"gpu-metrics-devices": "all"}, {"capture-range": "nvtx"}])
+def test_gpu_metrics_launch_rejects_invalid_capture_range(options):
+    profiler = GlobalProfilerConfig(
+        global_tool_config={"nsys": GlobalNsightToolConfig(gpu_metrics_nsight_options=options)}
     )
-    with pytest.raises(ValueError, match=message):
-        _build_gpu_metrics_nsight_launch_options(config)
+    with pytest.raises(ValueError, match="cudaProfilerApi"):
+        _build_gpu_metrics_nsight_launch_options(profiler)
 
 
 def test_build_gpu_metrics_nsight_launch_options():
     options = {"capture-range": "cudaProfilerApi", "gpu-metrics-devices": "all"}
-    config = OmegaConf.create(
-        {
-            "global_profiler": {
-                "steps": [1],
-                "profile_continuous_steps": False,
-                "global_tool_config": {"nsys": {"gpu_metrics_nsight_options": options}},
-            }
-        }
+    profiler = GlobalProfilerConfig(
+        steps=[1], global_tool_config={"nsys": GlobalNsightToolConfig(gpu_metrics_nsight_options=options)}
     )
     with patch(
         "verl_omni.utils.profiling.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}
     ) as resolve_options:
-        result = _build_gpu_metrics_nsight_launch_options(config)
+        result = _build_gpu_metrics_nsight_launch_options(profiler)
     resolve_options.assert_called_once_with(options, [1], False)
     assert result == {"o": "resolved"}
 
@@ -181,14 +178,9 @@ def test_ray_actor_profile_enabled(config, expected):
             "template",
             {"o": "rendered", "trace": "cuda"},
         ),
-        (
-            OmegaConf.create({"ray_actor_nsight_options": {"o": "template", "trace": "cuda"}}),
-            "template",
-            {"o": "rendered", "trace": "cuda"},
-        ),
         (ProfilerConfig(ray_actor_nsight_options={}), None, {"o": "rendered"}),
     ],
-    ids=["dataclass", "omegaconf", "default-output"],
+    ids=["configured-output", "default-output"],
 )
 def test_render_ray_actor_nsight_options(config, output, expected):
     original_config = copy.deepcopy(config)
@@ -291,6 +283,12 @@ def test_rollout_nsys_defaults_initialize_profiler():
                 "actor_rollout_ref.rollout.profiler.ranks=[0]",
             ],
         )
+
+    global_nsight = omega_conf_to_dataclass(cfg.global_profiler).global_tool_config["nsys"]
+    assert isinstance(global_nsight, GlobalNsightToolConfig)
+    assert global_nsight.gpu_metrics_nsight_options == {}
+    assert global_nsight.worker_nsight_options["capture-range"] == "cudaProfilerApi"
+
     profiler_config = omega_conf_to_dataclass(cfg.actor_rollout_ref.rollout.profiler)
     tool_config = omega_conf_to_dataclass(profiler_config.tool_config.get(profiler_config.tool))
     profiler = build_rollout_dist_profiler(0, 1, config=profiler_config, tool_config=tool_config)

@@ -15,8 +15,7 @@
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
-from omegaconf import OmegaConf
-from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
+from verl.utils.profiler.config import GlobalProfilerConfig, NsightToolConfig, ProfilerConfig
 
 from verl_omni.utils.profiling import nsight
 from verl_omni.utils.profiling.nsight import (
@@ -49,7 +48,7 @@ def test_manager_waits_for_remote_profiling_actions(stop_kwargs, run_command):
 
 
 def test_create_gpu_metrics_profiler_skips_disabled_collection():
-    config = OmegaConf.create({})
+    config = GlobalProfilerConfig()
     with (
         patch.object(nsight, "_is_gpu_metrics_profile_enabled", return_value=False) as is_enabled,
         patch.object(nsight, "_build_gpu_metrics_nsight_launch_options"),
@@ -74,7 +73,7 @@ def test_create_gpu_metrics_profiler_skips_disabled_collection():
     ids=["default-hooks", "configured-hooks"],
 )
 def test_create_gpu_metrics_profiler(hook_settings):
-    config = OmegaConf.create({"global_profiler": {"save_path": "traces", **hook_settings}})
+    config = GlobalProfilerConfig(save_path="traces", **hook_settings)
     options = {"capture-range": "cudaProfilerApi", "gpu-metrics-devices": "all"}
     with (
         patch.object(nsight, "_is_gpu_metrics_profile_enabled", return_value=True) as is_enabled,

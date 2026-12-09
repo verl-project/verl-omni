@@ -123,8 +123,8 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
             "n_gpus_per_node": 4,
             "nnodes": 2,
             "disable_log_stats": True,
-            "prometheus": {"enable": False},
-            "disaggregation": {"enabled": False},
+            "prometheus": {"_target_": "verl.workers.config.PrometheusConfig", "enable": False},
+            "disaggregation": {"_target_": "verl.workers.config.DisaggregationConfig", "enabled": False},
             "engine_kwargs": {},
         }
     )
@@ -150,7 +150,9 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
     assert len(manager.server_handles) == len(manager.server_addresses) == 8 // width
     configs = [replica.config for replica in manager.get_replicas()]
     assert len({id(config) for config in configs}) == len(configs)
+    assert isinstance(manager.rollout_config, DiffusionRolloutConfig)
     configs[0].engine_kwargs["replica_local"] = True
+    assert "replica_local" not in manager.rollout_config.engine_kwargs
     assert "replica_local" not in rollout.engine_kwargs
     assert all("replica_local" not in config.engine_kwargs for config in configs[1:])
 

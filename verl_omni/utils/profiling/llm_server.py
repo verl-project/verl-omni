@@ -14,9 +14,10 @@
 
 """Rollout manager configuration for independently profiled servers."""
 
-import copy
+from dataclasses import replace
 
 from verl.experimental.reward_loop.reward_model import RewardModelManager
+from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.rollout.llm_server import LLMServerManager
 
 from .nsight import _resolve_ray_actor_profiler_config
@@ -27,10 +28,9 @@ class ProfiledLLMServerManager(LLMServerManager):
 
     def __init__(self, config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
-        self.rollout_config = copy.deepcopy(config.actor_rollout_ref.rollout)
+        rollout = omega_conf_to_dataclass(self.rollout_config)
+        self.rollout_config = replace(rollout, profiler=_resolve_ray_actor_profiler_config(rollout.profiler, config))
         self.rollout_replica_class = _profiled_replica_class(self.rollout_replica_class, self.rollout_config)
-        if self.rollout_config.get("profiler") is not None:
-            self.rollout_config.profiler = _resolve_ray_actor_profiler_config(self.rollout_config.profiler, config)
 
 
 def _profiled_replica_class(replica_class, rollout_config):

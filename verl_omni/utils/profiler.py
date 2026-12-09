@@ -13,24 +13,21 @@
 # limitations under the License.
 """Shared Ray launch options and controller capture state for Omni profiling."""
 
-from omegaconf import OmegaConf
 from verl.plugin.platform import get_platform
+from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import is_cuda_available
 from verl.utils.profiler import build_controller_nsight_launch_options
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 
 def _build_controller_runner_options(config) -> dict:
     """Build the TaskRunner actor options for controller Nsight capture."""
-    if (
-        is_cuda_available
-        and OmegaConf.select(config, "global_profiler.tool") == "nsys"
-        and OmegaConf.select(config, "global_profiler.steps") is not None
-        and len(OmegaConf.select(config, "global_profiler.steps")) > 0
-    ):
+    profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
+    if is_cuda_available and profiler.tool == "nsys" and profiler.steps:
         from verl.utils.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        nsight_options = build_controller_nsight_launch_options(config)
+        nsight_options = build_controller_nsight_launch_options(profiler)
         return {"runtime_env": {"nsight": nsight_options}}
     return {}
 

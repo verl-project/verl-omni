@@ -1845,26 +1845,18 @@ def test_named_engine_resolves_profiler_after_model_overrides(monkeypatch):
             }
         }
     )
-    config.reward.reward_model.rollout.profiler = {"tool": "torch", "save_path": "base-reward-profile"}
-    resolved = OmegaConf.create({"tool": "nsys", "save_path": "resolved-reward-profile"})
-    calls = []
+    config.reward.reward_model.rollout.profiler.save_path = "base-reward-profile"
     observed = []
-
-    def resolve(profiler, global_config):
-        calls.append((profiler, global_config))
-        return resolved
 
     def create_manager(model_config, pool):
         observed.append(model_config)
         return SimpleNamespace(get_router_address=lambda: "router")
 
-    monkeypatch.setattr(reward_model_module, "_resolve_ray_actor_profiler_config", resolve)
     monkeypatch.setattr(reward_model_module, "RewardModelManager", create_manager)
     monkeypatch.setattr(reward_model_module, "split_resource_pool", lambda pool, sizes: [pool])
 
     MultiRewardModelManager(config, resource_pool=SimpleNamespace(world_size=2))
 
-    assert len(calls) == 1
-    assert calls[0][0] == {"tool": "nsys", "save_path": "model-reward-profile"}
-    assert calls[0][1] is config
-    assert observed[0].rollout.profiler == resolved
+    assert observed[0].rollout.profiler.tool == "nsys"
+    assert observed[0].rollout.profiler.save_path == "model-reward-profile"
+    assert config.reward.reward_model.rollout.profiler.save_path == "base-reward-profile"

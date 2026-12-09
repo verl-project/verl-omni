@@ -53,6 +53,7 @@ from verl.utils.profiler import (
     build_worker_group_profile_kwargs,
     is_controller_nsys_api_control_enabled,
 )
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.py_functional import rename_dict
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import ValidationGenerationsLogger
@@ -442,6 +443,7 @@ class BaseRayDiffusionTrainer(ABC):
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.global_profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
 
         self.separate = OmegaConf.select(config, "actor_rollout_ref.separate", default=False)
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
@@ -492,7 +494,7 @@ class BaseRayDiffusionTrainer(ABC):
 
         self.checkpoint_manager = None
         self._controller_profiler = ControllerNsightProfiler(
-            enabled=is_controller_nsys_api_control_enabled(self.config)
+            enabled=is_controller_nsys_api_control_enabled(self.global_profiler)
         )
 
         # initialize SkipManager (verl rollout skip + verl-omni stage skip; no-op until configured).
@@ -975,7 +977,7 @@ class BaseRayDiffusionTrainer(ABC):
         # Instead, directly pass different resource pool to different worker groups.
         # See https://github.com/volcengine/verl/blob/master/examples/ray/tutorial.ipynb for more information.
         all_wg = {}
-        wg_kwargs = build_worker_group_profile_kwargs(self.config, device_name=self.device_name)
+        wg_kwargs = build_worker_group_profile_kwargs(self.global_profiler, device_name=self.device_name)
         if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
             wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
 
@@ -1371,9 +1373,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
         # Profiler step state machine. Mirrors verl/trainer/ppo/ray_trainer.py.
         prev_step_profile = False
         curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         next_step_profile = False
 
@@ -1387,7 +1387,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
                         not prev_step_profile and curr_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
 
@@ -1570,13 +1570,13 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
-                        self.global_steps + 1 in self.config.global_profiler.steps
-                        if self.config.global_profiler.steps is not None
+                        self.global_steps + 1 in self.global_profiler.steps
+                        if self.global_profiler.steps is not None
                         else False
                     )
                     self._stop_profiling(
                         curr_step_profile and not next_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
                     prev_step_profile = curr_step_profile
@@ -1825,9 +1825,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
         # Profiler step state machine. Mirrors verl/trainer/ppo/ray_trainer.py.
         prev_step_profile = False
         curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         next_step_profile = False
 
@@ -1841,7 +1839,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
                         not prev_step_profile and curr_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
 
@@ -1989,13 +1987,13 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
-                        self.global_steps + 1 in self.config.global_profiler.steps
-                        if self.config.global_profiler.steps is not None
+                        self.global_steps + 1 in self.global_profiler.steps
+                        if self.global_profiler.steps is not None
                         else False
                     )
                     self._stop_profiling(
                         curr_step_profile and not next_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
                     prev_step_profile = curr_step_profile
@@ -2505,9 +2503,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         # Profiler step state machine. Mirrors verl/trainer/ppo/ray_trainer.py.
         prev_step_profile = False
         curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         next_step_profile = False
 
@@ -2521,7 +2517,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
                         not prev_step_profile and curr_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
 
@@ -2752,13 +2748,13 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
-                        self.global_steps + 1 in self.config.global_profiler.steps
-                        if self.config.global_profiler.steps is not None
+                        self.global_steps + 1 in self.global_profiler.steps
+                        if self.global_profiler.steps is not None
                         else False
                     )
                     self._stop_profiling(
                         curr_step_profile and not next_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
                     prev_step_profile = curr_step_profile

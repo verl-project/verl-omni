@@ -20,6 +20,7 @@ from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 from verl_omni.trainer.omni import ray_omni_trainer_separate_async
 from verl_omni.trainer.omni import trainer_base as omni_trainer_base
@@ -109,6 +110,7 @@ class _FakePoolManager:
 class _SetupHarness(OmniPPOTrainer):
     def __init__(self, config, use_critic=False):
         self.config = config
+        self.global_profiler = GlobalProfilerConfig()
         self.resource_pool_manager = _FakePoolManager()
         self.role_worker_mapping = {Role.ActorRolloutRef: object}
         if use_critic:
@@ -153,7 +155,6 @@ def _config(port_range=None, standalone_gpu_memory_utilization=None):
                 },
             },
             "reward": {"reward_model": {"enable": False}},
-            "global_profiler": {"steps": None},
             "critic": {
                 "model": {},
                 "engine": {},

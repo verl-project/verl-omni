@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from omegaconf import OmegaConf
+from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
@@ -227,7 +228,17 @@ def test_omni_entrypoint_forwards_controller_launch_options(monkeypatch):
             "actor_rollout_ref": {"actor": {}, "ref": {}},
             "critic": {},
             "ray_kwargs": {},
-            "global_profiler": {"tool": "nsys", "steps": [1]},
+            "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
+                "tool": "nsys",
+                "steps": [1],
+                "global_tool_config": {
+                    "nsys": {
+                        "_target_": "verl.utils.profiler.config.GlobalNsightToolConfig",
+                        "worker_nsight_options": {},
+                    }
+                },
+            },
         }
     )
     options = {"trace": "nvtx", "o": "controller-test"}
@@ -241,5 +252,5 @@ def test_omni_entrypoint_forwards_controller_launch_options(monkeypatch):
 
     main_omni.launch_ray_task_runner(config, runner)
 
-    build_options.assert_called_once_with(config)
+    build_options.assert_called_once_with(omega_conf_to_dataclass(config.global_profiler))
     runner.options.assert_called_once_with(runtime_env={"nsight": options})

@@ -115,17 +115,16 @@ class OmniPPOTrainer(PPOTrainer):
         # 3. create worker group for actor rollout and critic
         all_wg = {}
         wg_kwargs = {}  # Setting up kwargs for RayWorkerGroup
-        if OmegaConf.select(self.config.global_profiler, "steps") is not None:
-            wg_kwargs["profile_steps"] = OmegaConf.select(self.config.global_profiler, "steps")
+        steps = self.global_profiler.steps
+        if steps is not None:
+            wg_kwargs["profile_steps"] = steps
             # Only require nsight worker options when tool is nsys
-            if OmegaConf.select(self.config.global_profiler, "tool") == "nsys":
-                assert (
-                    OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
-                    is not None
-                ), "worker_nsight_options must be set when using nsys with profile_steps"
-                wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
-                    OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
+            if self.global_profiler.tool == "nsys":
+                nsight = self.global_profiler.global_tool_config.get("nsys")
+                assert nsight is not None and nsight.worker_nsight_options is not None, (
+                    "worker_nsight_options must be set when using nsys with profile_steps"
                 )
+                wg_kwargs["worker_nsight_options"] = nsight.worker_nsight_options
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 

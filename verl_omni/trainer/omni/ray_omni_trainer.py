@@ -44,6 +44,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.fs import local_mkdir_safe
 from verl.utils.metric import reduce_metrics
 from verl.utils.profiler import build_worker_group_profile_kwargs
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.py_functional import rename_dict
 from verl.utils.tracking import Tracking
 
@@ -189,6 +190,7 @@ class OmniDirectPreferenceRayTrainer:
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.global_profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
         self.hybrid_engine = config.actor_rollout_ref.get("hybrid_engine", True)
         self.role_worker_mapping = role_worker_mapping or {}
         self.resource_pool_manager = resource_pool_manager
@@ -348,7 +350,7 @@ class OmniDirectPreferenceRayTrainer:
             self.resource_pool_to_cls[resource_pool][str(Role.RefPolicy)] = ref_policy_cls
 
         all_wg = {}
-        wg_kwargs = build_worker_group_profile_kwargs(self.config, device_name=self.device_name)
+        wg_kwargs = build_worker_group_profile_kwargs(self.global_profiler, device_name=self.device_name)
         if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
             wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
 
@@ -693,9 +695,7 @@ class OmniDirectPreferenceRayTrainer:
 
         prev_step_profile = False
         curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         next_step_profile = False
         meta_info = self._omni_dpo_meta_info()
@@ -710,7 +710,7 @@ class OmniDirectPreferenceRayTrainer:
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
                         not prev_step_profile and curr_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
 
@@ -766,13 +766,13 @@ class OmniDirectPreferenceRayTrainer:
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
-                        self.global_steps + 1 in self.config.global_profiler.steps
-                        if self.config.global_profiler.steps is not None
+                        self.global_steps + 1 in self.global_profiler.steps
+                        if self.global_profiler.steps is not None
                         else False
                     )
                     self._stop_profiling(
                         curr_step_profile and not next_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
+                        if self.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
                     prev_step_profile = curr_step_profile

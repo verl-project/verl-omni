@@ -57,6 +57,7 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.metric import reduce_metrics
 from verl.utils.profiler import build_worker_group_profile_kwargs, is_controller_nsys_api_control_enabled
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.py_functional import rename_dict
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import Tracking, ValidationGenerationsLogger
@@ -192,6 +193,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def __init__(self, config):
         self.config = config
+        self.global_profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -290,7 +292,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Initialize workers, rollout server, reward loop, checkpoint engine."""
         self._setup()
         self.on_init_end()
-        self.gpu_metrics_profiler = _create_gpu_metrics_profiler(self.config)
+        self.gpu_metrics_profiler = _create_gpu_metrics_profiler(self.global_profiler)
 
     def _policy_adapter_specs(self) -> tuple[tuple[str, str], ...]:
         """Return adapter names and their algorithm config prefixes."""
@@ -321,7 +323,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     def _init_profile_state(self) -> None:
         """Initialize profiling targets without changing installed auxiliary managers."""
         self._controller_profiler = ControllerNsightProfiler(
-            enabled=is_controller_nsys_api_control_enabled(self.config)
+            enabled=is_controller_nsys_api_control_enabled(self.global_profiler)
         )
         self._profile_window_active = False
         self._active_profile_targets: list[object] = []
@@ -353,7 +355,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def _stop_rollout_profiling(self) -> None:
         """Close the rollout phase unless it belongs to a continuous window."""
-        if not self.config.global_profiler.profile_continuous_steps:
+        if not self.global_profiler.profile_continuous_steps:
             self._stop_profile_targets(self._active_rollout_profile_targets)
 
     def _profile_worker_groups(self) -> list[tuple[object, dict]]:
@@ -412,7 +414,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         # Phase-scoped rollout is closed by the mode hook. On failure, close
         # remaining rollout targets even if that hook has not run yet.
-        if close_rollout or self.config.global_profiler.profile_continuous_steps:
+        if close_rollout or self.global_profiler.profile_continuous_steps:
             try:
                 self._stop_profile_targets(self._active_rollout_profile_targets)
             except BaseException as exc:
@@ -440,7 +442,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Open a profiling window if this step starts a configured range."""
         do_profile = (
             not self.prev_step_profile and self.curr_step_profile
-            if self.config.global_profiler.profile_continuous_steps
+            if self.global_profiler.profile_continuous_steps
             else self.curr_step_profile
         )
         if do_profile:
@@ -450,23 +452,19 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Advance profiling step state and close a window at its boundary."""
         this_step_profile = self.curr_step_profile
         self.next_step_profile = (
-            self.global_steps + 1 in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps + 1 in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         is_last_step = self.global_steps >= self._training_step_limit
         do_profile = (
             this_step_profile and (not self.next_step_profile or is_last_step)
-            if self.config.global_profiler.profile_continuous_steps
+            if self.global_profiler.profile_continuous_steps
             else this_step_profile
         )
         self.prev_step_profile = this_step_profile
         self.curr_step_profile = self.next_step_profile
 
         if do_profile:
-            profiled_steps = [
-                step for step in (self.config.global_profiler.steps or []) if step <= self._training_step_limit
-            ]
+            profiled_steps = [step for step in (self.global_profiler.steps or []) if step <= self._training_step_limit]
             run_command = bool(
                 this_step_profile and profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step)
             )
@@ -512,9 +510,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self._reissue_inflight_prompts()
         self.prev_step_profile = False
         self.curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         self.next_step_profile = False
 
@@ -1243,7 +1239,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 }
 
         all_wg = {}
-        wg_kwargs = build_worker_group_profile_kwargs(self.config, device_name=self.config.trainer.device)
+        wg_kwargs = build_worker_group_profile_kwargs(self.global_profiler, device_name=self.config.trainer.device)
         pools = [(pool, class_dict) for pool, class_dict in self.resource_pool_to_cls.items() if class_dict]
         master_port_range = OmegaConf.select(self.config.trainer, "ray_master_port_range")
         port_ranges = worker_group_port_ranges(master_port_range, len(pools))

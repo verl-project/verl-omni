@@ -24,6 +24,7 @@ import verl.trainer.ppo.ray_trainer as upstream_ray_trainer
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
+from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion import ray_diffusion_trainer
@@ -293,13 +294,16 @@ def test_separate_task_runner_forwards_controller_nsight_options(monkeypatch, se
 
     main_diffusion.run_diffusion(separate_config, task_runner_class=runner_class)
 
-    build_options.assert_called_once_with(separate_config)
+    build_options.assert_called_once_with(
+        omega_conf_to_dataclass(separate_config.global_profiler),
+    )
     runner_class.options.assert_called_once_with(runtime_env={"nsight": options})
 
 
 def test_separate_actor_group_forwards_profile_kwargs(monkeypatch, separate_config):
     trainer = object.__new__(ray_diffusion_trainer.PolicyGradientRayTrainer)
     trainer.config = separate_config
+    trainer.global_profiler = omega_conf_to_dataclass(separate_config.global_profiler)
     trainer.hybrid_engine = False
     trainer.role_worker_mapping = {Role.Actor: object}
     trainer.use_reference_policy = False
@@ -319,6 +323,6 @@ def test_separate_actor_group_forwards_profile_kwargs(monkeypatch, separate_conf
 
     trainer._init_colocated_workers()
 
-    build_kwargs.assert_called_once_with(separate_config, device_name="cpu")
+    build_kwargs.assert_called_once_with(trainer.global_profiler, device_name="cpu")
     for key, value in profile_kwargs.items():
         assert trainer.ray_worker_group_cls.call_args.kwargs[key] == value

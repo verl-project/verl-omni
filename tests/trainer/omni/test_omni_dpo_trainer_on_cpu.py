@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 from verl.protocol import DataProto
 from verl.utils import tensordict_utils as tu
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
 
@@ -110,6 +111,7 @@ class TestOmniDirectPreferenceRayTrainerHelpers:
         config = _make_config(trainer={"ray_master_port_range": [21000, 22000]})
         trainer = OmniDirectPreferenceRayTrainer.__new__(OmniDirectPreferenceRayTrainer)
         trainer.config = config
+        trainer.global_profiler = GlobalProfilerConfig()
         trainer.hybrid_engine = True
         trainer.role_worker_mapping = {Role.Actor: object}
         trainer.use_reference_policy = False
@@ -136,7 +138,7 @@ class TestOmniDirectPreferenceRayTrainerHelpers:
         ):
             trainer._init_colocated_workers()
 
-        profile_kwargs.assert_called_once_with(config, device_name="cpu")
+        profile_kwargs.assert_called_once_with(trainer.global_profiler, device_name="cpu")
         assert ray_worker_group.call_args.kwargs["worker_nsight_options"] == {"trace": "nvtx"}
         assert ray_worker_group.call_args.kwargs["master_port_range"] == [21000, 22000]
 

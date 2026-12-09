@@ -15,11 +15,12 @@
 
 """Reward-loop profiling shared by Omni reward configurations."""
 
-import copy
+from dataclasses import replace
 
 import ray
 from verl.experimental.reward_loop.reward_loop import RewardLoopManager, RewardLoopWorker
 from verl.plugin.platform import get_platform
+from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.utils.profiling.llm_server import ProfiledRewardModelManager as RewardModelManager
 from verl_omni.utils.profiling.nsight import (
@@ -46,11 +47,9 @@ class ProfiledRewardLoopManager(RewardLoopManager):
 
     def _create_reward_model_manager(self, config, resource_pool):
         """Resolve a private config before creating the profiled reward model manager."""
-        reward_model_config = copy.deepcopy(config)
-        profiler_config = reward_model_config.rollout.get("profiler")
-        if profiler_config is not None:
-            reward_model_config.rollout.profiler = _resolve_ray_actor_profiler_config(profiler_config, self.config)
-        return RewardModelManager(reward_model_config, resource_pool)
+        model = omega_conf_to_dataclass(config)
+        profiler = _resolve_ray_actor_profiler_config(model.rollout.profiler, self.config)
+        return RewardModelManager(replace(model, rollout=replace(model.rollout, profiler=profiler)), resource_pool)
 
     def _init_reward_loop_workers(self):
         """Create workers using _reward_loop_worker_class; subclasses may override."""

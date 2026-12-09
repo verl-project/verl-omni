@@ -18,6 +18,7 @@ from unittest.mock import Mock, call, patch, sentinel
 
 import pytest
 from omegaconf import OmegaConf
+from verl.workers.config.reward import RewardModelConfig
 
 from verl_omni.reward_loop import profiler as reward_loop
 from verl_omni.reward_loop.profiler import (
@@ -124,20 +125,32 @@ def test_manager_initializes_and_controls_worker_profilers(manager, enabled, sto
 def test_constructor_resolves_a_private_reward_model_config_and_initializes_worker_profilers():
     config = OmegaConf.create(
         {
+            "global_profiler": {"_target_": "verl.utils.profiler.config.GlobalProfilerConfig", "steps": [1, 3]},
             "reward": {
-                "reward_model": {"enable": True, "rollout": {"full_determinism": False, "profiler": {"tool": "nsys"}}}
-            }
+                "reward_model": {
+                    "_target_": "verl.workers.config.reward.RewardModelConfig",
+                    "enable": True,
+                    "rollout": {
+                        "_target_": "verl.workers.config.RolloutConfig",
+                        "name": "vllm",
+                        "full_determinism": False,
+                        "profiler": {
+                            "_target_": "verl.utils.profiler.ProfilerConfig",
+                            "tool": "nsys",
+                            "ray_actor_nsight_options": {"capture-range": "cudaProfilerApi"},
+                        },
+                    },
+                }
+            },
         }
     )
     OmegaConf.set_struct(config, True)
     original = copy.deepcopy(config)
-    resolved = OmegaConf.create({"ray_actor_nsight_options": {"o": "resolved"}})
     events = Mock()
     with (
         patch.object(reward_loop.ray, "remote"),
         patch("verl.experimental.reward_loop.reward_loop.resolve_reward_manager_cls"),
         patch.object(reward_loop, "RewardModelManager") as model_manager,
-        patch.object(reward_loop, "_resolve_ray_actor_profiler_config", return_value=resolved) as resolve,
         patch.object(RewardLoopManager, "_init_reward_loop_workers") as create_workers,
         patch.object(RewardLoopManager, "_init_reward_loop_profilers") as init_profilers,
     ):
@@ -145,11 +158,10 @@ def test_constructor_resolves_a_private_reward_model_config_and_initializes_work
         events.attach_mock(init_profilers, "init_profilers")
         RewardLoopManager(config, rm_resource_pool=sentinel.pool)
 
-    resolve.assert_called_once_with(original.reward.reward_model.rollout.profiler, config)
     model_config = model_manager.call_args.args[0]
-    assert model_config.rollout.profiler == resolved
+    assert isinstance(model_config, RewardModelConfig)
+    assert model_config.rollout.profiler.ray_actor_nsight_options["capture-range-end"] == "repeat-shutdown:2"
     assert model_manager.call_args.args[1] is sentinel.pool
-    resolve.call_args.args[0].tool = "modified-by-test"
     assert config == original
     assert events.mock_calls == [call.create_workers(), call.init_profilers()]
 
@@ -160,7 +172,17 @@ def test_constructor_resolves_a_private_reward_model_config_and_initializes_work
     ids=["missing-profiler", "null-profiler"],
 )
 def test_constructor_preserves_unconfigured_reward_model_profiler(rollout):
-    config = OmegaConf.create({"reward": {"reward_model": {"enable": True, "rollout": rollout}}})
+    config = OmegaConf.create(
+        {
+            "reward": {
+                "reward_model": {
+                    "_target_": "verl.workers.config.reward.RewardModelConfig",
+                    "enable": True,
+                    "rollout": {"_target_": "verl.workers.config.RolloutConfig", "name": "vllm", **rollout},
+                }
+            }
+        }
+    )
     OmegaConf.set_struct(config, True)
     original = copy.deepcopy(config)
     with (
@@ -172,5 +194,5 @@ def test_constructor_preserves_unconfigured_reward_model_profiler(rollout):
     ):
         RewardLoopManager(config)
 
-    assert model_manager.call_args.args[0] == original.reward.reward_model
+    assert model_manager.call_args.args[0].rollout.profiler is None
     assert config == original

@@ -18,10 +18,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from typing import Any
 
 from omegaconf import OmegaConf
 from verl.single_controller.ray.base import split_resource_pool
+from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.utils.profiling.llm_server import ProfiledRewardModelManager as RewardModelManager
@@ -76,11 +78,9 @@ class MultiRewardModelManager:
 
         for name, model in entries:
             if isinstance(model, EngineRewardModelConfig):
-                model_config = _prepare_engine_config(model, base_config, fallback_model)
-                if model_config.rollout.get("profiler") is not None:
-                    model_config.rollout.profiler = _resolve_ray_actor_profiler_config(
-                        model_config.rollout.profiler, config
-                    )
+                model_config = omega_conf_to_dataclass(_prepare_engine_config(model, base_config, fallback_model))
+                profiler = _resolve_ray_actor_profiler_config(model_config.rollout.profiler, config)
+                model_config = replace(model_config, rollout=replace(model_config.rollout, profiler=profiler))
                 self.models[name] = EngineManagedRewardModel(
                     name, model_config, engine_pools.get(name), offload=model.resolved_offload
                 )
