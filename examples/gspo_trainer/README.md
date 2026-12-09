@@ -180,8 +180,9 @@ with KL-to-reference, 32 steps per arm):
 | `n=4`, `seq-mean-token-mean` | 115 → 129 (stable) | **0.20 → 0.43 (rises)** | 3.9 → 4.9 flat |
 
 These measurements establish the contrast over 32 steps on one workload;
-neither aggregation mode can rescue a degenerate group (all samples with the
-same reward have zero centered advantages either way).
+neither aggregation mode can rescue a degenerate group of more than one
+sample (samples sharing one reward have zero centered advantages either
+way — a singleton with a positive reward keeps its raw-score advantage).
 
 **Guidance:** when raising `rollout.n` on a heavy-tailed workload, set
 `actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean` in the same
