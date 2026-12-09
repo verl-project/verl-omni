@@ -311,6 +311,41 @@ def _validate_true_on_policy(config: Any) -> None:
         raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
 
 
+def _validate_diffusion_colocate_async(config: Any) -> None:
+    if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
+        return
+
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError("colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive")
+    if not _select(rollout, "free_cache_engine") and _select(rollout, "step_execution"):
+        raise ValueError("resident colocate_async requires request-level execution (step_execution=false)")
+    colocate = _select(config, "trainer.v1.colocate_async", {})
+    sync_step = (
+        colocate.get("parameter_sync_step", 1)
+        if isinstance(colocate, Mapping)
+        else getattr(colocate, "parameter_sync_step", 1)
+    )
+    if sync_step != 1:
+        raise ValueError("colocate_async supports one parameter sync per step (parameter_sync_step=1)")
+    warmup = _select(colocate, "num_warmup_batches")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError("colocate_async.num_warmup_batches must be a nonnegative integer")
+    if (
+        _select(config, "algorithm.trainer_type") != "policy_gradient"
+        or _select(config, "actor_rollout_ref.model.algorithm") != "flow_grpo"
+    ):
+        raise ValueError("colocate_async currently supports FlowGRPO policy-gradient training")
+    train_batch_size = _select(config, "data.train_batch_size")
+    mini_batch_size = _select(config, "actor_rollout_ref.actor.ppo_mini_batch_size")
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size <= 0 for size in (train_batch_size, mini_batch_size)
+    ):
+        raise ValueError("colocate_async requires positive integer train_batch_size and ppo_mini_batch_size")
+    if train_batch_size % mini_batch_size:
+        raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
@@ -321,6 +356,8 @@ def validate_config(config: Any) -> None:
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)
+
+    _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):
         strategy = _select(config, "actor_rollout_ref.actor.strategy")
