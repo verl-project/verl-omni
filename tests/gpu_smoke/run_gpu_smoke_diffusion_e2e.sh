@@ -80,6 +80,20 @@ run_test 10 "Boogu-Image DiffusionNFT trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" BOOGU_REQUIRED=1 \
     bash tests/special_e2e/run_diffusionnft_boogu_image.sh "${diffusion_trainer_args[@]}"
 
+run_sd3_colocate_async_e2e() {
+    if ! env CUDA_VISIBLE_DEVICES="" python -m pytest -q tests/trainer/diffusion/test_v1_checkpoint_recovery.py; then
+        return 1
+    fi
+    local model_path="${SD3_MODEL_PATH:-${HOME}/models/tiny-random/sd3-colocate-async}"
+    if ! python tests/special_e2e/build_sd3_tiny_random.py \
+        --output-dir "${model_path}" --hidden-size 64 --dtype bfloat16; then
+        return 1
+    fi
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST%%,*}" MODEL_PATH="${model_path}" \
+        OUTPUT_DIR="${LOG_DIR}/sd3_colocate_async" \
+        bash tests/special_e2e/run_flowgrpo_sd35_v1_colocate_async.sh "${diffusion_trainer_args[@]}"
+}
+
 run_test 11 "Named image previews and MiniMax-H3 offload placeholders" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     pytest -q tests/trainer/diffusion/test_artifact_preview_dump.py tests/pipelines/test_minimax_h3_meta_output.py
@@ -100,11 +114,14 @@ run_test 15 "Qwen-Image VeOmni LoRA FlowGRPO e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" BACKEND=veomni TOTAL_TRAIN_STEPS=2 \
     bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh "${diffusion_trainer_args[@]}" trainer.val_before_train=false
 
-run_test 16 "Qwen-Image 2.1 DiffusionNFT LoRA T2I e2e" \
+run_test 16 "SD3 FlowGRPO v1 colocate_async trainer e2e" \
+    run_sd3_colocate_async_e2e
+
+run_test 17 "Qwen-Image 2.1 DiffusionNFT LoRA T2I e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" NUM_REFERENCE_IMAGES=0 \
     bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh "${diffusion_trainer_args[@]}"
 
-run_test 17 "Qwen-Image 2.1 DiffusionNFT LoRA editing e2e" \
+run_test 18 "Qwen-Image 2.1 DiffusionNFT LoRA editing e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" NUM_REFERENCE_IMAGES=1 \
     bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh "${diffusion_trainer_args[@]}"
 

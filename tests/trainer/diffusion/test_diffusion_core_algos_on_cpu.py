@@ -392,8 +392,8 @@ def test_flow_grpo_loss_with_zeroed_pad_rows() -> None:
     """Pad rows zeroed by the v1 sync trainer must not bias the FlowGRPO objective (#561).
 
     ``_balance_batch`` pads by duplicating real rows. With the duplicated real
-    advantages still in place the unmasked mean is inflated; after
-    ``_zero_pad_row_advantages`` the loss is ``sum(real per_elem) / (N + P)`` —
+    advantages still in place the unmasked mean is inflated; once
+    ``_compute_advantage`` zeroes them, the loss is ``sum(real per_elem) / (N + P)`` —
     a uniform 1/(N+P) scale, deliberately not the unpadded mean, which would
     require a masked reduction or unpad-before-loss.
     """
@@ -1256,3 +1256,25 @@ def test_dance_grpo_advantage_return(norm_adv_by_std_in_grpo: bool, global_std: 
     )
 
     assert advantages.shape == returns.shape == (batch_size, steps)
+
+
+@pytest.mark.parametrize("norm_adv_by_std_in_grpo", [True, False])
+@pytest.mark.parametrize("global_std", [True, False])
+def test_dance_grpo_dispatch_forwards_normalization_options(norm_adv_by_std_in_grpo: bool, global_std: bool) -> None:
+    from verl import DataProto
+
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import compute_advantage
+
+    sample_level_rewards = torch.tensor([[1.0], [3.0], [10.0], [30.0]]).repeat(1, 3)
+    uid = np.array(["a", "a", "b", "b"], dtype=object)
+    data = DataProto.from_dict(tensors={"sample_level_rewards": sample_level_rewards.clone()}, non_tensors={"uid": uid})
+
+    data = compute_advantage(data, "dance_grpo", norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo, global_std=global_std)
+    expected, _ = diffusion_algos.compute_flow_grpo_outcome_advantage(
+        sample_level_rewards=sample_level_rewards,
+        index=uid,
+        norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+        global_std=global_std,
+    )
+
+    torch.testing.assert_close(data.batch["advantages"], expected)

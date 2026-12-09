@@ -23,6 +23,7 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 from verl.protocol import DataProto
+from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
@@ -57,6 +58,28 @@ class _DummyDiffusionAgentLoopWorker:
 
     def __init__(self, reward_loop_worker_handle: _FakeRewardLoopWorkerHandle):
         self.reward_loop_worker_handles = [reward_loop_worker_handle]
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_and_settles_owned_prompt_tasks():
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def prompt():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+
+    task = asyncio.create_task(prompt())
+    worker.background_tasks = {task}
+    task.add_done_callback(worker.background_tasks.discard)
+    await started.wait()
+    await worker.close()
+    assert cleaned.is_set() and task.cancelled() and not worker.background_tasks
 
 
 @pytest.mark.parametrize(
@@ -248,6 +271,7 @@ def test_reference_row_padding_rejects_invalid_inputs(value, count, target_lengt
 async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(monkeypatch):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.max_prompt_embed_length = 16
     captured = {}
     img_shapes = [(1, 32, 32), (1, 64, 64)]
     internal = SimpleNamespace(
@@ -299,6 +323,7 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.max_prompt_embed_length = 16
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
 
     def make_output(*, with_log_probs: bool):
@@ -348,16 +373,17 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
 async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkeypatch):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.max_prompt_embed_length = 16
     puts = []
 
-    def make_internal(with_reward: bool):
+    def make_internal(with_reward: bool, step: int):
         internal = SimpleNamespace(
             prompt_ids=torch.tensor([[1, 2]]),
             response_diffusion_output=torch.zeros(1, 3, 2, 2),
             response_logprobs=None,
             reward_score=0.5 if with_reward else None,
             num_turns=1,
-            extra_fields={},
+            extra_fields={"global_steps": step, "min_global_steps": step, "max_global_steps": step},
         )
         return internal
 
@@ -371,7 +397,7 @@ async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkey
     # Session 1 carries rm_scores, sessions 0/2 do not: rows split by field
     # signature instead of crashing on missing keys.
     await worker._write_trajectories_to_tq(
-        [(0, make_internal(False)), (1, make_internal(True)), (2, make_internal(False))],
+        [(0, make_internal(False, 8)), (1, make_internal(True, 9)), (2, make_internal(False, 10))],
         uid="sample",
         trajectory={"step": 7},
         validate=False,
@@ -382,12 +408,69 @@ async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkey
     assert [put["keys"] for put in puts] == [["sample_0_0", "sample_2_0"], ["sample_1_0"]]
     assert "rm_scores" in puts[1]["fields"][0]
     assert all("rm_scores" not in put["fields"][0] for put in puts[:1])
-    assert all(tag["global_steps"] == 7 for put in puts for tag in put["tags"])
+    for put in puts:
+        for key, row, tag in zip(put["keys"], put["fields"], put["tags"], strict=True):
+            step = 8 + int(key.split("_")[1])
+            assert tag["global_steps"] == step
+            assert row["extra_fields"]["min_global_steps"] == tag["min_global_steps"] == step
+            assert row["extra_fields"]["max_global_steps"] == tag["max_global_steps"] == step
     # The prompt identity rides in the tags so the trainer can restore the
     # v0 prompt-major row order: batch-local position plus the per-run
     # generation-batch number.
     assert all(tag["prompt_index"] == 3 for put in puts for tag in put["tags"])
     assert all(tag["gen_batch_seq"] == 5 for put in puts for tag in put["tags"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versions, threshold, expected_count", [([3, 4], 1, 0), ([3, 4], 2, 1)])
+async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch, versions, threshold, expected_count):
+    """Replay eligibility follows the oldest successful session in a complete group."""
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.max_prompt_embed_length = 16
+    worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
+    tags = {"sample": {"is_prompt": True, "status": "pending", "global_steps": 1}}
+
+    async def put(*, key, partition_id, tag):
+        assert partition_id == "train"
+        tags.setdefault(key, {}).update(tag)
+
+    async def batch_put(*, keys, tags: list[dict], **kwargs):
+        for key, tag in zip(keys, tags, strict=True):
+            await put(key=key, partition_id=kwargs["partition_id"], tag=tag)
+
+    async def run_agent_loop(sampling_params, *, session_id, **kwargs):
+        version = versions[session_id]
+        return SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=None,
+            reward_score=None,
+            num_turns=1,
+            extra_fields={"global_steps": version, "min_global_steps": version, "max_global_steps": version},
+        )
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", put)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", batch_put)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "kv_list", lambda: {"train": tags})
+    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda value: value)
+    worker._run_agent_loop = run_agent_loop
+    await worker._run_prompt(
+        prompt={"uid": "sample"},
+        sampling_params={"global_steps": 1},
+        trajectory={"step": 1, "validate": False},
+        prompt_index=0,
+    )
+
+    replay = ReplayBufferAsync(
+        trainer_mode="colocate_async",
+        trainer_config={},
+        max_off_policy_threshold=threshold,
+        max_off_policy_strategy="drop",
+        sampler_kwargs={},
+    )
+    assert replay.get_sampleable_count(global_steps=5, partition_id="train") == expected_count
+    assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
 
 
 def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):

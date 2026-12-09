@@ -15,6 +15,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -24,6 +25,7 @@ from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
+from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -179,8 +181,7 @@ class _SyncTrainerStub(PolicyGradientDiffusionTrainerV1):
         pass
 
 
-def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
-    """Duplicated pad rows from _balance_batch must not feed the loss (#561)."""
+def test_sync_balance_batch_marks_duplicated_pad_rows():
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
     trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
@@ -203,14 +204,89 @@ def test_sync_balance_batch_zeros_duplicated_pad_row_advantages():
     assert is_pad[-1] and is_pad[-2]
     assert not is_pad[:-2].any()
 
-    # _compute_advantage would recompute advantages; simulate that by restoring real
-    # advantages on every row (including the duplicated pad rows), then zeroing.
-    padded.batch["advantages"] = torch.arange(1, 9, dtype=torch.float32)
-    zeroed = trainer._zero_pad_row_advantages(padded)
 
-    assert torch.all(zeroed.batch["advantages"][is_pad] == 0.0)
-    assert torch.all(zeroed.batch["advantages"][~is_pad] != 0.0)
-    assert "_balance_is_pad" not in zeroed.non_tensor_batch
+@pytest.mark.parametrize("global_std", [True, False])
+def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.trainer_mode = "sync"
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 2}, "rollout": {"n": 2}},
+            "algorithm": {"adv_estimator": "flow_grpo", "global_std": global_std, "norm_adv_by_std_in_grpo": True},
+        }
+    )
+
+    def rollout_batch():
+        return DataProto.from_dict(
+            tensors={
+                "rm_scores": torch.tensor([[1.0], [0.0], [0.0], [1.0], [0.5], [0.25]]),
+                "all_timesteps": torch.zeros(6, 2),
+            },
+            non_tensors={"uid": np.array(["p0", "p0", "p1", "p1", "p2", "p2"], dtype=object)},
+        )
+
+    expected = trainer._compute_advantage(rollout_batch()).batch["advantages"]
+    # dp_size=4 and mini-batch 2 * n=2 pad the 6 rows to 8 with copies of the two p0 rows.
+    padded = trainer._balance_batch(rollout_batch(), {})
+    advantage_batch = trainer._compute_advantage(padded)
+    advantages = advantage_batch.batch["advantages"]
+
+    torch.testing.assert_close(advantages[:6], expected)
+    assert torch.all(advantages[6:] == 0.0)
+    assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
+
+
+@pytest.mark.parametrize("global_std", [True, False])
+def test_sync_padded_single_score_has_zero_advantage(global_std):
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.trainer_mode = "sync"
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1])
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 2}},
+            "algorithm": {"adv_estimator": "flow_grpo", "global_std": global_std, "norm_adv_by_std_in_grpo": True},
+        }
+    )
+    data = DataProto.from_dict(
+        tensors={"rm_scores": torch.tensor([[0.75]]), "all_timesteps": torch.zeros(1, 1)},
+        non_tensors={"uid": np.array(["p0"], dtype=object)},
+    )
+
+    padded = trainer._balance_batch(data, {})
+    advantages = trainer._compute_advantage(padded).batch["advantages"]
+
+    torch.testing.assert_close(advantages, torch.zeros(2, 1))
+
+
+def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
+    def baseline_shift(sample_level_rewards, index, reward_baselines, config=None):
+        advantages = sample_level_rewards - reward_baselines
+        return advantages, advantages
+
+    monkeypatch.setitem(DIFFUSION_ADV_ESTIMATOR_REGISTRY, "baseline_shift", baseline_shift)
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.trainer_mode = "sync"
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 2}},
+            "algorithm": {"adv_estimator": "baseline_shift", "global_std": True},
+        }
+    )
+    data = DataProto.from_dict(
+        tensors={
+            "rm_scores": torch.tensor([[1.0], [0.0]]),
+            "reward_baselines": torch.tensor([[0.5], [0.5]]),
+            "all_timesteps": torch.zeros(2, 1),
+        },
+        non_tensors={"uid": np.array(["p0", "p0"], dtype=object)},
+    )
+
+    padded = trainer._balance_batch(data, {})
+    advantages = trainer._compute_advantage(padded).batch["advantages"]
+
+    torch.testing.assert_close(advantages, torch.tensor([[0.5], [-0.5], [0.0], [0.0]]))
 
 
 def test_sync_balance_batch_queries_actor_dispatch_info_once():
@@ -327,7 +403,7 @@ def test_on_step_end_syncs_every_outer_step():
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     events = []
     trainer.global_steps = 1
-    trainer.prev_step_profile = False
+    trainer.curr_step_profile = False
     trainer.timing_raw = {}
     trainer.hybrid_rollout_config = HybridRolloutSwitchConfig(enable_switch=False)
     trainer.standalone_checkpoint_manager = SimpleNamespace(
