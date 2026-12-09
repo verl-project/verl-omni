@@ -546,3 +546,34 @@ described above.
 Ray workers cannot import `transfer_queue`
 : Stop the existing Ray cluster with `ray stop`, activate the environment where
   TransferQueue is installed, and launch the recipe again.
+
+A diffusion rollout still uses old LoRA weights after an update
+: For the colocated V1 Qwen-Image recipe with request-level execution
+  (`step_execution=false`) and an unmerged BF16 PEFT adapter at TP=1, capture
+  the same LoRA A slice at four points. First read the actor's
+  intended update. Then read the tensor handed to the bucketed sender and the
+  tensor reconstructed by the CUDA IPC receiver. Finally, read the GPU layer's
+  active slice after the request selects its adapter and before the model
+  runner starts denoising. Record the update, IPC transfer, request, stage,
+  worker instance, and active adapter IDs alongside the tensor name, dtype,
+  and coordinates.
+
+  Sample the tensor passed to verl's `BucketedWeightSender.async_send_weights`
+  and the bucket callback in
+  [`vLLMOmniColocateWorkerExtension.update_weights_from_ipc`](../../verl_omni/workers/rollout/vllm_rollout/utils.py).
+  For the worker readback, inspect the layer's active CUDA buffer in
+  `DiffusionWorker.execute_model` or `DiffusionWorker.execute_model_batch`,
+  whichever handles the request. Read it after `set_request_adapter` and
+  before the corresponding model runner call.
+
+  If the actor and sender disagree, inspect which adapter snapshot the publisher
+  selected. If the sender and receiver disagree, inspect transport and tensor
+  lifetime. If the receiver and active layer disagree, inspect adapter
+  activation and slot binding. Acknowledgements for intermediate IPC buckets
+  let the sender continue. The final acknowledgement marks the end of IPC
+  reception. The extension registers the collected adapter after
+  `receive_weights` returns. The active-layer readback shows which sampled
+  bytes the request can use. After a correction, resend the intended update to
+  the same worker and check a fresh request. Treat a missing readback as
+  incomplete evidence. A matching slice establishes agreement for those
+  sampled bytes.
