@@ -31,6 +31,7 @@ from verl.utils import hf_tokenizer
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fs import copy_to_local
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import import_from_spec
@@ -70,7 +71,7 @@ class _ScorerRuntimeStats:
         return vars(self).copy()
 
 
-def _future_error(error: Exception) -> Exception:
+def _future_error(error: BaseException) -> BaseException:
     # asyncio Futures reject StopIteration rather than delivering it to the
     # awaiting request. Preserve the scorer's error as the explicit cause.
     if isinstance(error, StopIteration):
@@ -80,18 +81,24 @@ def _future_error(error: Exception) -> Exception:
     return error
 
 
-async def _run_sync_owned(method, *args, **kwargs):
+async def _run_sync_owned(method, args, kwargs=None, *, settle_result=False):
     """Join a synchronous reward call even during global event-loop shutdown."""
     context = contextvars.copy_context()
 
     def forward():
         try:
-            return context.run(method, *args, **kwargs)
+            return context.run(method, *args, **(kwargs or {}))
         except StopIteration as error:
             # asyncio cannot chain StopIteration into its executor Future.
             raise _future_error(error) from error
 
-    return await await_owned(asyncio.get_running_loop().run_in_executor(None, forward))
+    future = asyncio.get_running_loop().run_in_executor(None, forward)
+    try:
+        return await await_owned(future)
+    except asyncio.CancelledError:
+        if settle_result and not future.cancelled():
+            return future.result()
+        raise
 
 
 class EngineRouterClient:
@@ -321,7 +328,7 @@ class NativeRewardExecutor:
             if inspect.iscoroutinefunction(infer_fn):
                 result = await infer_fn(*args, **kwargs)
             else:
-                result = await _run_sync_owned(infer_fn, *args, **kwargs)
+                result = await _run_sync_owned(infer_fn, args, kwargs)
             return await result if inspect.isawaitable(result) else result
         finally:
             async with self._lock:
@@ -436,7 +443,7 @@ class NativeRewardExecutor:
 
     @staticmethod
     async def _call(method, *args):
-        result = await method(*args) if inspect.iscoroutinefunction(method) else await _run_sync_owned(method, *args)
+        result = await method(*args) if inspect.iscoroutinefunction(method) else await _run_sync_owned(method, args)
         return await result if inspect.isawaitable(result) else result
 
     def _placement_device(self) -> torch.device:
@@ -570,7 +577,8 @@ class ScorerMicrobatcher:
                 including via a consumer that was cancelled.
             asyncio.CancelledError: the caller left. A request not yet accepted
                 is withdrawn (never scored); an accepted one settles first —
-                its outcome is consumed — and the cancellation re-raises after.
+                cancellation propagates after settlement unless the score fails with
+                ArtifactContractError, which takes precedence.
         """
         self._bind_loop()
         entry: tuple[dict[str, Any], asyncio.Future] | None = None
@@ -619,6 +627,8 @@ class ScorerMicrobatcher:
                 if not await self._withdraw_owned(entry):
                     try:
                         await await_owned(future)
+                    except ArtifactContractError:
+                        raise
                     except BaseException:
                         pass
             raise
@@ -758,8 +768,6 @@ class ScorerMicrobatcher:
                     results = await self._forward([request for request, _ in batch])
                 finally:
                     self._stats.forward_seconds += perf_counter() - forward_started
-            if asyncio.current_task().cancelling():
-                raise asyncio.CancelledError
             if not isinstance(results, list | tuple) or len(results) != len(batch):
                 raise ValueError(
                     f"score_batch for {self._name!r} must return one entry per request in input order, "
@@ -770,27 +778,29 @@ class ScorerMicrobatcher:
             self._stats.failed_batches += 1
             # A scorer may translate or suppress cancellation while cleaning up.
             # The consumer still owns its requested cancellation after it settles.
-            if asyncio.current_task().cancelling():
+            if asyncio.current_task().cancelling() and not isinstance(error, ArtifactContractError):
                 raise asyncio.CancelledError from error
             if isinstance(error, asyncio.CancelledError):
                 failure = RuntimeError(f"Reward scorer {self._name!r} cancelled its batch")
                 failure.__cause__ = error
                 error = failure
             logger.error("Reward scorer %r microbatch failed", self._name, exc_info=error)
-            for _, future in batch:
-                if not future.done():
-                    self._stats.failed_requests += 1
-                    future.set_exception(error)
-            return
-        failed_slot = any(isinstance(result, Exception) for result in results)
+            results = [error] * len(batch)
+        else:
+            self._stats.failed_batches += bool(
+                asyncio.current_task().cancelling() or any(isinstance(result, BaseException) for result in results)
+            )
+        cancelled = asyncio.current_task().cancelling()
         for (_, future), result in zip(batch, results, strict=True):
-            if isinstance(result, Exception) and not future.done():
+            if cancelled and not isinstance(result, ArtifactContractError):
+                continue
+            if isinstance(result, BaseException):
                 self._stats.failed_requests += 1
                 future.set_exception(_future_error(result))
-            elif not future.done():
+            else:
                 future.set_result(result)
-        if failed_slot:
-            self._stats.failed_batches += 1
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _forward(self, requests: list[dict[str, Any]]) -> list[Any]:
         if self._is_async:
@@ -798,7 +808,7 @@ class ScorerMicrobatcher:
         else:
             # Keep the thread owned through consumer cancellation and loop shutdown,
             # so weights are never offloaded under a live forward.
-            result = await _run_sync_owned(self._score_batch, requests)
+            result = await _run_sync_owned(self._score_batch, (requests,), settle_result=True)
         return await result if inspect.isawaitable(result) else result
 
 

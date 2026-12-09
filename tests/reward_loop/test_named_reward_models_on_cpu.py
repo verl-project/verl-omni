@@ -29,6 +29,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.metric_utils import process_validation_metrics
 from verl.trainer.ppo.reward import extract_reward
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.reward_loop import reward_model as reward_model_module
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_loop import (
@@ -1406,8 +1407,43 @@ async def test_named_model_groups_merge_scores_and_extra_info():
     assert result.meta_info["reward_extra_keys"] == ["reward/ocr", "reward/pickscore", "reward/combined"]
 
 
+def test_named_batch_accepts_score_only_results_with_streaming_disabled():
+    class _ScoreOnlyRewardManager(MultiVisualRewardManager):
+        async def run_single(self, data):
+            return {"reward_score": float(data.batch["responses"].item()) + 0.25}
+
+    config = _config({"quality": {"backend": "native"}})
+    assert not streaming_reward_enabled(config)
+    worker = object.__new__(OmniRewardLoopWorker)
+    worker.config = config
+    worker.reward_manager = object.__new__(_ScoreOnlyRewardManager)
+
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = config
+    manager._preserve_reward_components = False
+    manager._score_lock = asyncio.Lock()
+    manager.reward_manager_cls = _ScoreOnlyRewardManager
+    manager.multi_reward_model_manager = SimpleNamespace(
+        models={"quality": object()}, wake_up=AsyncMock(), sleep=AsyncMock()
+    )
+    manager._reward_worker_groups = {
+        "quality": [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=worker.compute_score_batch))]
+    }
+    manager._reward_dispatch_batch_sizes = {}
+    data = DataProto.from_dict(tensors={"responses": torch.tensor([[0], [1]])})
+
+    result = manager.compute_rm_score(data)
+
+    assert torch.equal(result.batch["rm_scores"], torch.tensor([[0.25], [1.25]]))
+    assert result.non_tensor_batch["reward/combined"].tolist() == [0.25, 1.25]
+    assert result.meta_info["reward_extra_keys"] == ["reward/combined"]
+    manager.multi_reward_model_manager.wake_up.assert_awaited_once_with()
+    manager.multi_reward_model_manager.sleep.assert_awaited_once_with()
+
+
 @pytest.mark.asyncio
-async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep():
+@pytest.mark.parametrize("fatal", [False, True])
+async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep(fatal):
     calls = []
     shared_sibling_entered = asyncio.Event()
     native_entered = asyncio.Event()
@@ -1426,6 +1462,8 @@ async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep
         shared_sibling_entered.set()
         await release_shared_sibling.wait()
         calls.append(("shared_exit", sample_id))
+        if fatal:
+            raise ArtifactContractError("shared sample failed")
         return {"reward_score": 1.0}
 
     async def compute_native_batch(data):
@@ -1465,7 +1503,7 @@ async def test_mixed_group_failure_drains_all_sample_work_before_lifecycle_sleep
     await asyncio.sleep(0)
     assert "sleep" not in calls
     release_shared_sibling.set()
-    with pytest.raises(RuntimeError, match="shared sample failed"):
+    with pytest.raises(ArtifactContractError if fatal else RuntimeError, match="shared sample failed"):
         await task
 
     assert calls.index(("native_exit", 2)) < calls.index("sleep")

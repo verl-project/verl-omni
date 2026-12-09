@@ -1,7 +1,7 @@
 (async_reward)=
 # Async Reward for Diffusion Training
 
-Last updated: 11/14/2026
+Last updated: 12/02/2026
 
 Async reward lets VeRL-Omni score completed rollout samples through reward-loop
 workers while other samples are still being generated. It is useful when reward
@@ -107,33 +107,32 @@ The base reward config documents these fields in
 ## How it plugs in
 
 Async reward is enabled by passing reward-loop worker handles into the rollout
-agent loop. This happens when either there is no reward model, or when the reward
-model has its own resource pool:
+agent loop. The reward manager owns the eligibility decision. Legacy reward
+functions stream when there is no reward model, or when the legacy model has its
+own pool. Named models additionally require the explicit streaming opt-in and
+dedicated resident placement described in
+[Named Reward Models](named_reward_models.md#sample-level-streaming).
 
 ```python
-enable_agent_reward_loop = (
-    not self.use_rm or self.config.reward.reward_model.enable_resource_pool
-)
-reward_loop_worker_handles = (
-    self.reward_loop_manager.reward_loop_workers
-    if enable_agent_reward_loop
-    else None
-)
+reward_loop_worker_handles = self.reward_loop_manager.reward_loop_worker_handles
 ```
 
 The diffusion agent loop runs one async task per rollout sample. After a sample
 finishes generation, `_compute_score` builds a one-sample `DataProto` containing
 the prompt, visual response, and reward metadata, then sends it to a reward-loop
-worker:
+worker. Both legacy and named handles are adapted to `AsyncRewardClient` inside
+each agent worker. The agent calls the same scoring interface:
 
 ```python
-selected_reward_loop_worker_handle = random.choice(
-    self.reward_loop_worker_handles
-)
-result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+result = await self.async_reward_client.compute_score(data)
 output.reward_score = result["reward_score"]
 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
 ```
+
+The legacy adapter keeps the existing single-worker RPC. The named adapter
+dispatches to one replica per group and merges their weighted results. See
+[sample-level streaming](named_reward_models.md#sample-level-streaming) for
+admission, score expiry and shutdown.
 
 When the rollout manager returns to the trainer, samples that were scored through
 the reward loop already contain `rm_scores`. The trainer therefore skips the
@@ -144,9 +143,6 @@ if self.use_rm and "rm_scores" not in batch.batch.keys():
     batch_reward = self._compute_reward_colocate(batch)
     batch = batch.union(batch_reward)
 ```
-
-This is why async reward can reduce the measured `reward` section in the trainer
-timer: the reward work has already been streamed during generation.
 
 ## Profiling the reward servers
 
