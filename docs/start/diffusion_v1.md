@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 11/28/2026
+Last updated: 12/09/2026
 
 This guide runs the diffusion V1 trainer in synchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -548,32 +548,46 @@ Ray workers cannot import `transfer_queue`
   TransferQueue is installed, and launch the recipe again.
 
 A diffusion rollout still uses old LoRA weights after an update
-: For the colocated V1 Qwen-Image recipe with request-level execution
-  (`step_execution=false`) and an unmerged BF16 PEFT adapter at TP=1, capture
-  the same LoRA A slice at four points. First read the actor's
-  intended update. Then read the tensor handed to the bucketed sender and the
-  tensor reconstructed by the CUDA IPC receiver. Finally, read the GPU layer's
-  active slice after the request selects its adapter and before the model
-  runner starts denoising. Record the update, IPC transfer, request, stage,
-  worker instance, and active adapter IDs alongside the tensor name, dtype,
-  and coordinates.
+: For a V1 diffusion rollout that syncs an unmerged PEFT adapter, capture
+  the same LoRA A tensor on one rank at the actor, at each sender, and at
+  the receiver, then read the layer's active device buffer. Read that buffer
+  after the request selects its adapter and before the model runner starts
+  denoising. Record the update, transfer, request, stage, worker instance,
+  and active adapter IDs alongside the tensor name, dtype, and coordinates.
+  Merged LoRA loads full weights and has no adapter buffer to sample.
 
-  Sample the tensor passed to verl's `BucketedWeightSender.async_send_weights`
-  and the bucket callback in
+  Sample the tensor passed to verl's `BucketedWeightSender.async_send_weights`.
+  That call uses CUDA IPC, or shared memory on devices that do not support
+  IPC. Colocated sync reaches it from the actor, either directly or through
+  `ServerAdapter.update_weights`. Separate-async publishes first through the
+  checkpoint engine's `send_weights`; the rollout then calls
+  `async_send_weights` from `ServerAdapter.update_weights`. Sample that engine
+  payload as its own hop. The receiver is the bucket callback in
   [`vLLMOmniColocateWorkerExtension.update_weights_from_ipc`](../../verl_omni/workers/rollout/vllm_rollout/utils.py).
-  For the worker readback, inspect the layer's active CUDA buffer in
-  `DiffusionWorker.execute_model` or `DiffusionWorker.execute_model_batch`,
-  whichever handles the request. Read it after `set_request_adapter` and
-  before the corresponding model runner call.
+  Those hops carry the exported A values. After the receiver callback,
+  `add_lora` may rename or reorder tensors, and it folds `alpha / rank`
+  into B when that ratio is not 1. The active A slot matches that post-map
+  A when `slice_lora_a` does not shard it, including `tp_size` of 1 and
+  layers that return A unchanged. Otherwise compare the slot to that rank's
+  slice. Do not compare active B to the received B. The scale fold, a mapper
+  reorder, and the request scale — multiplied at bind, or stored separately
+  on the epilogue-scale path — are expected.
+  For request-level execution, read the active buffer in
+  `DiffusionWorker.execute_model` or `DiffusionWorker.execute_model_batch`
+  after `set_request_adapter` and before the model runner call. For step
+  execution, read it in `DiffusionWorker.execute_stepwise` after
+  `_activate_step_lora` and before that method's model runner call.
 
-  If the actor and sender disagree, inspect which adapter snapshot the publisher
-  selected. If the sender and receiver disagree, inspect transport and tensor
-  lifetime. If the receiver and active layer disagree, inspect adapter
-  activation and slot binding. Acknowledgements for intermediate IPC buckets
-  let the sender continue. The final acknowledgement marks the end of IPC
-  reception. The extension registers the collected adapter after
-  `receive_weights` returns. The active-layer readback shows which sampled
-  bytes the request can use. After a correction, resend the intended update to
-  the same worker and check a fresh request. Treat a missing readback as
-  incomplete evidence. A matching slice establishes agreement for those
-  sampled bytes.
+  If the actor and the first sender disagree, inspect which adapter snapshot
+  the publisher selected. If a sender and the next hop disagree, inspect that
+  hop's transport and tensor lifetime. If the receiver and the active layer
+  disagree, inspect adapter activation and slot binding. A difference that is
+  only a post-receive rename or reorder, the `alpha / rank` fold, a
+  tensor-parallel slice, or the request scale is that transform.
+  Acknowledgements for intermediate buckets let the sender
+  continue. The final acknowledgement marks the end of reception. The
+  extension registers the collected adapter after `receive_weights` returns.
+  The active-layer readback shows which sampled bytes the request can use.
+  After a correction, resend the intended update to the same worker and check
+  a fresh request. Treat a missing readback as incomplete evidence. A
+  matching slice establishes agreement for those sampled bytes.
