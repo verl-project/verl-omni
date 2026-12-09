@@ -52,8 +52,8 @@ permissions:
   pull-requests: read
 
 env:
-  IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130"
-  DYNAMIC_RUNNER_ENDPOINT: "https://sd7upeujs1b9g1a958pn0.apigateway-cn-beijing.volceapi.com/runner"
+  IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130.dev5"
+  DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:
   pr_lint:
@@ -147,7 +147,11 @@ jobs:
 
   gpu_smoke:
     needs: setup_runner
-    if: needs.setup_runner.outputs.mode != 'none'
+    # A status function is required so a skipped pr_lint does not skip this job.
+    if: >-
+      !cancelled() &&
+      needs.setup_runner.result == 'success' &&
+      needs.setup_runner.outputs.mode != 'none'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
     timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
     env:

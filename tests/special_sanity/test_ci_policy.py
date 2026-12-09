@@ -358,6 +358,21 @@ def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
     assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA"}
 
 
+@pytest.mark.parametrize("workflow", ["gpu_smoke.yml", "gpu_smoke_verl_latest.yml", "l3_nightly.yml"])
+def test_gpu_workflows_use_live_verl_runner(workflow: str) -> None:
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    assert 'IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130.dev5"' in text
+    assert 'DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"' in text
+    assert 'verl:uv.cu130"' not in text
+
+
+def test_gpu_smoke_job_runs_when_pr_lint_is_skipped() -> None:
+    job_if = _workflow("gpu_smoke.yml")["jobs"]["gpu_smoke"]["if"]
+    assert "!cancelled()" in job_if
+    assert "needs.setup_runner.result == 'success'" in job_if
+    assert "needs.setup_runner.outputs.mode != 'none'" in job_if
+
+
 @pytest.mark.parametrize(
     ("workflow", "accelerator_job"), [("gpu_smoke.yml", "setup_runner"), ("npu_smoke.yml", "npu_smoke")]
 )
