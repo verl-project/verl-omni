@@ -139,7 +139,7 @@ async def test_run_server_preserves_etp_at_engine_boundary(monkeypatch, algorith
         captured.update(kwargs)
         raise EngineBoundaryReached
 
-    monkeypatch.setattr(server_module, "AsyncOmni", capture_engine)
+    monkeypatch.setattr(server_module, "_RolloutAsyncOmni", capture_engine)
     with pytest.raises(EngineBoundaryReached):
         await server_module.vLLMOmniHttpServer.run_server(
             server, Namespace(tensor_parallel_size=4, text_encoder_tp_size=cli)

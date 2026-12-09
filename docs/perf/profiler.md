@@ -323,6 +323,13 @@ layout, rather than using replica indices or physical device IDs.
 Combine with recipe 1 to capture the actor train phase and the rollout in the
 same step.
 
+In diffusion V1 `colocate_async`, rollout profiling ends at the handoff to the
+actor. The actor profiling window stays open through weight synchronization
+and the rollout handoff back. For controller-side timing, use Nsight Systems
+with NVTX tracing and inspect `colocate_weight_sync`, `colocate_resume`, and
+`colocate_route_open` in the controller report. The rollout trace does not
+contain these controller ranges.
+
 ### 6. Reward-model servers
 
 When `reward.reward_model.enable=True`, the reward model runs in its own
