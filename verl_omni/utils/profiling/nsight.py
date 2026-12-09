@@ -119,8 +119,6 @@ def _build_gpu_metrics_nsight_launch_options(profiler: GlobalProfilerConfig) -> 
     options = profiler.global_tool_config["nsys"].gpu_metrics_nsight_options
     if not options:
         raise ValueError("gpu_metrics_nsight_options must not be empty when GPU metrics profiling is enabled")
-    if options.get("capture-range") != "cudaProfilerApi":
-        raise ValueError("GPU metrics profiling requires capture-range=cudaProfilerApi")
     return resolve_nsight_capture_options(options, profiler.steps, profiler.profile_continuous_steps)
 
 

@@ -28,3 +28,9 @@ class GlobalNsightToolConfig(VerlGlobalNsightToolConfig):
 
     # An empty mapping disables the dedicated GPU metrics session.
     gpu_metrics_nsight_options: dict[str, Any] | None = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        options = self.gpu_metrics_nsight_options
+        if options and options.get("capture-range") != "cudaProfilerApi":
+            raise ValueError("GPU metrics profiling requires capture-range=cudaProfilerApi")

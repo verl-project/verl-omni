@@ -120,11 +120,9 @@ class OmniPPOTrainer(PPOTrainer):
             wg_kwargs["profile_steps"] = steps
             # Only require nsight worker options when tool is nsys
             if self.global_profiler.tool == "nsys":
-                nsight = self.global_profiler.global_tool_config.get("nsys")
-                assert nsight is not None and nsight.worker_nsight_options is not None, (
-                    "worker_nsight_options must be set when using nsys with profile_steps"
-                )
-                wg_kwargs["worker_nsight_options"] = nsight.worker_nsight_options
+                wg_kwargs["worker_nsight_options"] = self.global_profiler.global_tool_config[
+                    "nsys"
+                ].worker_nsight_options
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 

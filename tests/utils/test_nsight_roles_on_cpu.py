@@ -136,12 +136,32 @@ def test_build_gpu_metrics_nsight_launch_options_requires_enabled_session(option
 
 
 @pytest.mark.parametrize("options", [{"gpu-metrics-devices": "all"}, {"capture-range": "nvtx"}])
-def test_gpu_metrics_launch_rejects_invalid_capture_range(options):
-    profiler = GlobalProfilerConfig(
-        global_tool_config={"nsys": GlobalNsightToolConfig(gpu_metrics_nsight_options=options)}
-    )
+def test_global_nsight_config_rejects_invalid_capture_range(options):
     with pytest.raises(ValueError, match="cudaProfilerApi"):
-        _build_gpu_metrics_nsight_launch_options(profiler)
+        GlobalNsightToolConfig(gpu_metrics_nsight_options=options)
+
+
+def test_controller_setup_validates_configured_gpu_metrics_for_other_tools():
+    from hydra.errors import InstantiationException
+
+    from verl_omni.utils.profiler import _build_controller_runner_options
+
+    config = OmegaConf.create(
+        {
+            "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
+                "tool": "torch",
+                "global_tool_config": {
+                    "nsys": {
+                        "_target_": "verl_omni.trainer.config.GlobalNsightToolConfig",
+                        "gpu_metrics_nsight_options": {"capture-range": "nvtx"},
+                    }
+                },
+            }
+        }
+    )
+    with pytest.raises(InstantiationException, match="cudaProfilerApi"):
+        _build_controller_runner_options(config)
 
 
 def test_build_gpu_metrics_nsight_launch_options():
