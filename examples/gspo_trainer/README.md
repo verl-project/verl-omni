@@ -148,16 +148,18 @@ Healthy signals (gsm8k, 4×H800, LoRA r=32):
 `actor_rollout_ref.actor.loss_agg_mode` interacts strongly with
 `actor_rollout_ref.rollout.n` — the actor-config default
 `loss_agg_mode=token-mean`, when combined with `rollout.n>1` and not
-overridden, is a silent destabilizer on workloads whose response lengths
-have a heavy tail (long generations, speech codec streams, multi-turn
-trajectories):
+overridden, crashed the measured MiniCPM-o 4.5 talker run: response
+lengths there follow a heavy-tailed speech-codec distribution, and the
+length-weighted `agg_loss` lets the longest suppressed samples dominate
+the gradient.
 
 - **`rollout.n=1`** — each `uid` group holds a single sample, so GRPO
   advantages degenerate to the raw score (uncentered; for
   positive-outcome rewards such as 0/1 accuracy or length-shaped scores,
   every sample's advantage is positive). Every sampled sequence is
-  reinforced, per-token entropy climbs, and long runs eventually
-  destabilize the policy.
+  reinforced and per-token entropy climbs; on the measured arm the run
+  still learns — validation reward 0.29 → 0.52, response length
+  116 → 68.
 - **`rollout.n>1` + `token-mean`** — advantages are correctly group-centered,
   but the loss is weighted by token count, so the longest *suppressed*
   samples dominate the gradient and training can drift away from the reward
@@ -168,9 +170,8 @@ trajectories):
   `compute_policy_loss_gspo` documents as differing from the default). The
   heavy tail stops dominating.
 
-Measured on a MiniCPM-o 4.5 talker length-control run (8×H100, LoRA + GSPO,
-32 steps per arm; see [#982](https://github.com/verl-project/verl-omni/issues/982)
-for the full experiment matrix):
+Measured on a MiniCPM-o 4.5 talker length-control run (8×H100, LoRA + GSPO
+with KL-to-reference, 32 steps per arm):
 
 | Config | Response length | Validation reward | Entropy |
 |---|---|---|---|
