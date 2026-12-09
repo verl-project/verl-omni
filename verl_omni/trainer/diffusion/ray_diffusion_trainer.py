@@ -118,13 +118,96 @@ def _json_encode_default(obj):
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def use_composite_policy_gradient(config) -> bool:
-    """Return whether this run trains an AR and a diffusion together.
+def validate_composite_policy_gradient_config(config) -> None:
+    """Validate the composite policy gradient configuration.
 
-    Joint-training sets ``trainer.train_ar=True``.
+    ``algorithm.trainer_type=composite_policy_gradient`` selects the composite trainer
+    and requires ``actor_rollout_ref.model.train_ar=true``.
+    ``actor_rollout_ref.model.freeze_diffusion`` only applies on that composite path and
+    also requires a non-dummy ``actor_rollout_ref.rollout.load_format``.
     """
-    train_ar = bool(OmegaConf.select(config, "trainer.train_ar", default=False))
-    return train_ar
+    trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
+    if trainer_type != "composite_policy_gradient":
+        return
+    train_ar = bool(OmegaConf.select(config, "actor_rollout_ref.model.train_ar", default=False))
+    freeze_diffusion = bool(OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False))
+    if freeze_diffusion and not train_ar:
+        raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
+    if not train_ar:
+        raise ValueError(
+            "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
+        )
+    if freeze_diffusion:
+        # Require pretrained DiT weights when weight sync cannot supply them.
+        # ``str(None)`` is ``"None"`` and would slip past a substring check.
+        load_format = OmegaConf.select(config, "actor_rollout_ref.rollout.load_format", default="dummy")
+        if not isinstance(load_format, str) or "dummy" in load_format:
+            raise ValueError(
+                "actor_rollout_ref.model.freeze_diffusion=true skips the DiT training engine, so the first "
+                "weight sync exports only text_encoder.* and cannot supply DiT weights to a dummy-loaded rollout. "
+                "Set actor_rollout_ref.rollout.load_format to a non-dummy format (for example safetensors) so the "
+                f"rollout loads pretrained DiT weights; got {load_format!r}."
+            )
+
+
+def validate_composite_v1_config(config) -> None:
+    """Validate composite policy gradient settings for the v1 trainer.
+
+    The composite engine advances its AR/DiT stage on every infer and on every
+    actor update. v1 therefore runs one AR infer, one DiT infer, one AR update,
+    and one DiT update, in that order, and only on the synchronous trainer.
+    """
+    validate_composite_policy_gradient_config(config)
+    trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
+    if trainer_type != "composite_policy_gradient":
+        return
+
+    from verl_omni.agent_loop.composite_agent_loop_tq import COMPOSITE_V1_AGENT_LOOP_MANAGER
+    from verl_omni.utils.config import resolve_lora_config
+
+    if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") != "sync":
+        raise ValueError("Composite v1 training requires trainer.v1.trainer_mode=sync.")
+    if bool(OmegaConf.select(config, "actor_rollout_ref.separate", default=False)):
+        raise ValueError("Composite v1 training requires actor_rollout_ref.separate=false.")
+    if bool(OmegaConf.select(config, "trainer.v1.worker_side_trajectory", default=False)):
+        raise ValueError("Composite v1 training requires trainer.v1.worker_side_trajectory=false.")
+    if need_reference_policy(config):
+        raise ValueError("Composite trainer does not support a reference model.")
+    if is_distillation_enabled(config.get("distillation")):
+        raise ValueError("Composite trainer does not support a teacher model.")
+
+    rollout_corr = OmegaConf.select(config, "algorithm.rollout_correction", default=None)
+    if rollout_corr is not None and bool(rollout_corr.get("bypass_mode", False)):
+        raise ValueError(
+            "Composite v1 training does not support algorithm.rollout_correction.bypass_mode. "
+            "Skipping one of the paired infer calls would leave the composite engine on the wrong stage."
+        )
+
+    freeze_diffusion = bool(OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False))
+    if not freeze_diffusion and skip_old_log_prob(config):
+        raise ValueError(
+            "Composite joint training cannot skip the DiT old_log_prob stage. "
+            "The composite engine advances stage on every infer call."
+        )
+
+    lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
+    if lora_settings.enabled and not lora_settings.merge:
+        raise ValueError(
+            "Composite v1 LoRA training requires actor_rollout_ref.model.lora.merge=true "
+            "so AR and DiT sync merged weights."
+        )
+
+    manager_fqn = OmegaConf.select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", default=None)
+    if manager_fqn != COMPOSITE_V1_AGENT_LOOP_MANAGER:
+        raise ValueError(
+            "Composite v1 training requires "
+            f"actor_rollout_ref.rollout.agent.agent_loop_manager_class={COMPOSITE_V1_AGENT_LOOP_MANAGER}."
+        )
+
+    rollout_m = int(OmegaConf.select(config, "actor_rollout_ref.rollout.m", default=1))
+    rollout_n = int(OmegaConf.select(config, "actor_rollout_ref.rollout.n", default=1))
+    if rollout_m < 1 or rollout_n < 1:
+        raise ValueError("Composite training requires actor_rollout_ref.rollout.m >= 1 and rollout.n >= 1.")
 
 
 def validate_separate_config(config) -> None:
@@ -2054,6 +2137,11 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
     trace, then applies policy-gradient loss to the AR and to the DiT respectively.
     The composite engine alternates those stages on one worker.
 
+    With ``actor_rollout_ref.model.freeze_diffusion=true``, DiT old_log_prob /
+    policy-gradient update are skipped (images are still rolled out for AR
+    rewards). ``CompositeFSDPEngine`` reads the same flag, skips building the
+    DiT training engine, and keeps the stage fixed on AR.
+
     A reference model or teacher is not supported in this trainer.
     """
 
@@ -2063,6 +2151,16 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         if self.use_reference_policy or self.use_teacher_policy:
             raise ValueError("Composite trainer does not support a reference model or teacher yet.")
+
+        self.freeze_diffusion = bool(
+            OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False)
+        )
+        if self.skip_old_log_prob:
+            # Base trainer logs a full old_log_prob skip; AR still recomputes for the AR update.
+            sys_logger.info(
+                "The DiT loss reads no log-probs; skipping DiT old_log_prob only "
+                "(AR old_log_prob still runs for the AR update)."
+            )
 
     def _builtin_agent_loop_manager(self):
         """Return the agent loop that emits one AR trace and its diffusion samples."""
@@ -2102,13 +2200,18 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     def _extract_ar_reward_tensor(self, batch_reward: Any, ar_batch: DataProto, avg_size: int) -> Any:
         if "rm_scores" not in ar_batch.batch.keys():
-            assert "reward/ar" in batch_reward.non_tensor_batch.keys(), (
-                "`ar` must be used as reward function name for "
-                "ar reward computation when using MultiVisualRewardManager"
+            # A dedicated ``ar`` term (weight 0) is averaged and removed from the diffusion
+            # metrics. Without it, the AR advantage is the mean of the combined reward and
+            # the per-sample diffusion metrics stay in place.
+            detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
+            reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
+            assert reward_key in batch_reward.non_tensor_batch.keys(), (
+                "AR reward needs reward/ar, or reward/combined when no separate AR term is configured"
             )
 
-            # extract raw scores for prompt-image pairs
-            reward_scores = batch_reward.non_tensor_batch.pop("reward/ar")
+            reward_scores = batch_reward.non_tensor_batch[reward_key]
+            if detach_from_diffusion:
+                batch_reward.non_tensor_batch.pop(reward_key)
 
             # compute average score for each raw-refined prompt pairs
             num_rewards = ar_batch.batch["responses"].shape[0]
@@ -2116,16 +2219,20 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
             )
             reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-            reward_tensor = torch.from_numpy(reward_mean).float()
-            ar_batch.batch["rm_scores"] = reward_tensor
-            ar_batch.non_tensor_batch["reward/ar"] = reward_mean
+            ar_batch.batch["rm_scores"] = torch.from_numpy(reward_mean).float()
+            ar_batch.non_tensor_batch[reward_key] = reward_mean
 
-            batch_reward.meta_info["reward_extra_keys"].remove("reward/ar")
+            if detach_from_diffusion:
+                batch_reward.meta_info["reward_extra_keys"].remove(reward_key)
             all_reward_keys = list(batch_reward.meta_info["reward_extra_keys"])
-            reward_extra_keys = ["reward/ar"]
+            reward_extra_keys = [reward_key]
+            sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
             for key in all_reward_keys:
-                if key.startswith("reward/ar/"):
-                    sub_scores = batch_reward.non_tensor_batch.pop(key)
+                if key.startswith(sub_prefix):
+                    sub_scores = batch_reward.non_tensor_batch[key]
+                    if detach_from_diffusion:
+                        batch_reward.non_tensor_batch.pop(key)
+                        batch_reward.meta_info["reward_extra_keys"].remove(key)
                     is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
                     if is_number:
                         if sub_scores.ndim == 1:
@@ -2134,9 +2241,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     else:
                         sub_reward = sub_scores[::avg_size]
                     ar_batch.non_tensor_batch[key] = sub_reward
-
                     reward_extra_keys.append(key)
-                    batch_reward.meta_info["reward_extra_keys"].remove(key)
             ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
     @SkipManager.annotate(role="actor_update")
@@ -2448,6 +2553,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         """Run joint training: AR and diffusion policy gradient in one step.
 
         AR and DiT may return batches with different batch sizes and shapes.
+        When ``freeze_diffusion`` is set, only the AR policy is updated.
         """
         from omegaconf import OmegaConf
         from verl.utils.tracking import Tracking
@@ -2589,32 +2695,41 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         ar_batch.batch["old_log_probs"] = ar_batch.batch["rollout_ar_log_probs"]
-                        apply_bypass_mode_to_diffusion_batch(batch)
-                    elif not self.skip_old_log_prob:  # Recompute old_log_probs
+                        if not self.freeze_diffusion:
+                            apply_bypass_mode_to_diffusion_batch(batch)
+                    else:
+                        # AR always needs old_log_probs for the AR update.
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
                             ar_old_log_prob, ar_old_log_prob_mfu = self._compute_ar_old_log_prob(ar_batch)
                             if ar_old_log_prob_mfu is not None:
                                 metrics.update({"perf/ar/mfu/actor_infer": ar_old_log_prob_mfu})
                             ar_batch = ar_batch.union(ar_old_log_prob)
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
-                            if old_log_prob_mfu is not None:
-                                metrics.update({"perf/mfu/actor_infer": old_log_prob_mfu})
-                            batch = batch.union(old_log_prob)
+                            if not self.freeze_diffusion and not self.skip_old_log_prob:
+                                old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                                if old_log_prob_mfu is not None:
+                                    metrics.update({"perf/mfu/actor_infer": old_log_prob_mfu})
+                                batch = batch.union(old_log_prob)
 
                     assert "old_log_probs" in ar_batch.batch, f'"old_log_probs" not in {ar_batch.batch.keys()=}'
-                    assert "old_log_probs" in batch.batch, f'"old_log_probs" not in {batch.batch.keys()=}'
+                    if not self.freeze_diffusion and not self.skip_old_log_prob:
+                        assert "old_log_probs" in batch.batch, f'"old_log_probs" not in {batch.batch.keys()=}'
 
                     # TODO: add AR rollout correction metrics computation
-                    metrics.update(
-                        compute_rollout_corr_metrics_from_batch(
-                            batch,
-                            bypass_mode=bool(bypass_recomputing_logprobs),
+                    if not self.freeze_diffusion:
+                        metrics.update(
+                            compute_rollout_corr_metrics_from_batch(
+                                batch,
+                                bypass_mode=bool(bypass_recomputing_logprobs),
+                            )
                         )
-                    )
 
                     # Decoupled-mode rollout correction (old vs rollout).
                     # In bypass mode old == rollout, so correction runs per-step in ``diffusion_loss``.
-                    if not bypass_recomputing_logprobs and rollout_correction_enabled(rollout_corr_config):
+                    if (
+                        not self.freeze_diffusion
+                        and not bypass_recomputing_logprobs
+                        and rollout_correction_enabled(rollout_corr_config)
+                    ):
                         with marked_timer("rollout_corr", timing_raw, color="cyan"):
                             batch, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(
                                 batch, rollout_corr_config
@@ -2639,13 +2754,14 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                             "norm_adv_by_std_in_grpo", True
                         )  # GRPO adv normalization factor
 
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            global_std=self.config.algorithm.global_std,
-                            config=self.config.algorithm,
-                        )
+                        if not self.freeze_diffusion:
+                            batch = compute_advantage(
+                                batch,
+                                adv_estimator=self.config.algorithm.adv_estimator,
+                                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                                global_std=self.config.algorithm.global_std,
+                                config=self.config.algorithm,
+                            )
 
                         # One scalar per trace. Repeating it across response tokens before
                         # the group std counts each reward once per token, including pads.
@@ -2674,7 +2790,11 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     # update actor
                     with marked_timer("update_actor", timing_raw, color="red"):
                         ar_actor_output = self._update_ar_actor(ar_batch)
-                        actor_output = self._update_actor(batch)
+                        if self.freeze_diffusion:
+                            # Composite engine stays on AR when freeze_diffusion is set.
+                            actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": {}})
+                        else:
+                            actor_output = self._update_actor(batch)
 
                     self._maybe_save_checkpoint(is_last_step, timing_raw)
 
@@ -2730,15 +2850,18 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 # collect metrics
                 metrics.update(compute_data_metrics_diffusion(batch=batch))
                 n_gpus = self.resource_pool_manager.get_n_gpus()
-                num_images = batch.batch["advantages"].shape[0]
+                num_images = batch.batch["sample_level_rewards"].shape[0]
                 metrics.update(compute_timing_metrics_diffusion(timing_raw=timing_raw, num_images=num_images))
                 metrics.update(compute_throughput_metrics_diffusion(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
                 metrics.update(compute_reward_extra_metrics_diffusion(reward_extra_infos_dict))
-                # compute variance proxy metrics
-                gradient_norm = metrics.get("actor/grad_norm", None)
-                metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
-                self._nonfinite_grad_streak = track_nonfinite_grad_streak(self._nonfinite_grad_streak, gradient_norm)
-                metrics["train/nonfinite_grad_steps"] = self._nonfinite_grad_streak
+                # compute variance proxy metrics (DiT PG only)
+                if not self.freeze_diffusion:
+                    gradient_norm = metrics.get("actor/grad_norm", None)
+                    metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
+                    self._nonfinite_grad_streak = track_nonfinite_grad_streak(
+                        self._nonfinite_grad_streak, gradient_norm
+                    )
+                    metrics["train/nonfinite_grad_steps"] = self._nonfinite_grad_streak
 
                 logger.log(data=metrics, step=self.global_steps)
 
