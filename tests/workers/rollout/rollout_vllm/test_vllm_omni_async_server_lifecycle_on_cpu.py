@@ -677,12 +677,23 @@ async def test_resident_rollout_pauses_until_explicit_resume_without_sleeping():
     assert engine.resumed == 1
 
 
-@pytest.mark.parametrize("step_execution", [False, True])
-async def test_resident_standalone_pause_uses_supported_engine_mode(step_execution):
+@pytest.mark.parametrize(
+    ("step_execution", "nested_step_execution", "use_keep_pause"),
+    [
+        pytest.param(False, False, False, id="request-batch"),
+        pytest.param(True, False, False, id="step-batch"),
+        pytest.param(False, True, False, id="nested-step-abort"),
+        pytest.param(False, True, True, id="nested-step-keep-fallback"),
+    ],
+)
+async def test_resident_standalone_pause_uses_supported_engine_mode(
+    step_execution, nested_step_execution, use_keep_pause
+):
     from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
     from vllm_omni.entrypoints import AsyncOmni
 
-    execution_mode = DiffusionExecutionMode.STEP_BATCH if step_execution else DiffusionExecutionMode.REQUEST_BATCH
+    step_batch = step_execution or nested_step_execution
+    execution_mode = DiffusionExecutionMode.STEP_BATCH if step_batch else DiffusionExecutionMode.REQUEST_BATCH
 
     async def engine_rpc(method, *, stage_ids, kwargs):
         DiffusionEngine._check_pause_request(SimpleNamespace(execution_mode=execution_mode), kwargs)
@@ -704,8 +715,13 @@ async def test_resident_standalone_pause_uses_supported_engine_mode(step_executi
     engine.pause_generation = pause
     server = _make_server(engine, rollout_mode=RolloutMode.STANDALONE, free_cache_engine=False)
     server.config.step_execution = step_execution
-    await server.abort_all_requests()
-    assert [call["mode"] for call in engine.pause_calls] == (["abort"] if step_execution else ["keep", "abort"])
+    if nested_step_execution:
+        server.config.engine_kwargs = {"vllm_omni": {"step_execution": True}}
+    if use_keep_pause:
+        await server.pause_generation(mode="keep")
+    else:
+        await server.abort_all_requests()
+    assert [call["mode"] for call in engine.pause_calls] == (["abort"] if step_batch else ["keep", "abort"])
     assert frontend._paused and server._submission_paused
 
 

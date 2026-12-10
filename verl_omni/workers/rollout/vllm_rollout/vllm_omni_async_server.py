@@ -117,8 +117,10 @@ _ENGINE_ARGS_DEFAULTS: dict | None = None
 
 
 def _engine_step_execution_mode(engine: Any) -> bool | None:
+    inner_engine = getattr(engine, "engine", None)
+    stage_configs = getattr(inner_engine, "stage_configs", None)
     get_od_config = getattr(engine, "get_diffusion_od_config", None)
-    if callable(get_od_config):
+    if callable(get_od_config) and (inner_engine is None or stage_configs is not None):
         od_config = get_od_config()
         step_execution = getattr(od_config, "step_execution", None)
         if step_execution is True or getattr(od_config, "streaming_output", False) is True:
@@ -126,7 +128,6 @@ def _engine_step_execution_mode(engine: Any) -> bool | None:
         if isinstance(step_execution, bool):
             return False
 
-    stage_configs = getattr(getattr(engine, "engine", None), "stage_configs", None)
     if isinstance(stage_configs, Sequence) and not isinstance(stage_configs, str | bytes):
         diffusion_stages = [stage for stage in stage_configs if getattr(stage, "stage_type", None) == "diffusion"]
         diffusion_configs = [getattr(stage, "diffusion_config", None) for stage in diffusion_stages]
@@ -802,7 +803,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             self._rejecting = reject_request
             self._resume_event.clear()
 
-        if not self.config.free_cache_engine and not getattr(self.config, "step_execution", False) and not abort_only:
+        if not self.config.free_cache_engine and not self._is_step_execution_enabled() and not abort_only:
             try:
                 await engine.pause_generation(mode="keep", clear_cache=reset_prefix_cache)
             except BaseException:
