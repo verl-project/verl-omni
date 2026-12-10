@@ -206,10 +206,10 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
 
         In ``thinker_talker`` mode the Thinker's output is an internal latent
         (not a final output) and the Talker emits the final codec frames. In
-        ``thinker_talker_audio`` mode the Talker keeps its engine-config role
-        — a non-final stage bridging to the frozen Code2Wav decoder — so only
-        the Thinker needs the runtime demotion; the decoder's audio stays the
-        pipeline's final output.
+        ``thinker_talker_audio`` mode the Talker is a final codec-output stage
+        that also bridges onward to the frozen Code2Wav decoder (whose audio
+        stays the pipeline's other final output), so only the Thinker needs
+        the runtime demotion.
         """
         cls._check_mode(pipeline_mode)
         if pipeline_mode == "thinker_talker":
