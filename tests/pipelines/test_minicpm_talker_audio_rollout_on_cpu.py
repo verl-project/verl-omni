@@ -13,15 +13,30 @@
 # limitations under the License.
 """CPU tests for the thinker_talker_audio rollout mode and its reward fields."""
 
+import importlib.util
+import unittest
 from types import SimpleNamespace
 
 import pytest
 import torch
-from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
 
-from verl_omni.pipelines.minicpm import omni_rollout_adapter as adapter_module
-from verl_omni.pipelines.minicpm.omni_rollout_adapter import MiniCPMORolloutAdapter
-from verl_omni.pipelines.minicpm.talker_training_adapter import MINICPM_TALKER_REPLAY_KEY
+_STACK_MISSING = importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm_omni") is None
+
+
+def _load_stack_module(name: str):
+    """Import a verl_omni module, skipping the test when the stack is absent."""
+    if _STACK_MISSING:
+        raise unittest.SkipTest("requires the verl_omni dependency stack")
+    return importlib.import_module(name)
+
+
+adapter_module = _load_stack_module("verl_omni.pipelines.minicpm.omni_rollout_adapter")
+MiniCPMORolloutAdapter = adapter_module.MiniCPMORolloutAdapter
+MINICPM_TALKER_REPLAY_KEY = _load_stack_module(
+    "verl_omni.pipelines.minicpm.talker_training_adapter"
+).MINICPM_TALKER_REPLAY_KEY
+_agent_loop = _load_stack_module("verl.experimental.agent_loop.agent_loop")
+AgentLoopMetrics, AgentLoopOutput = _agent_loop.AgentLoopMetrics, _agent_loop.AgentLoopOutput
 
 TTS_BOS, TTS_EOS, CODEC_EOS = 700, 701, 6561
 

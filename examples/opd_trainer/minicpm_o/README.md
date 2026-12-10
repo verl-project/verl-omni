@@ -173,5 +173,7 @@ acoustic quality, not completeness — offline, 73 of 96 truncated talker
 clips still scored above 0.8 — so the stop-token condition is what
 separates complete from truncated speech. The scorer needs the `omni` extra
 (torchaudio); the 28 MB SQUIM bundle downloads into the torch cache on
-first use.
+first use. The Code2Wav stage resolves its flow through the top-level
+`cosyvoice2` package, which the pinned vLLM-Omni's `step-audio2` dependency
+provides — do not co-install the older nested-`stepaudio2` layout over it.
 
