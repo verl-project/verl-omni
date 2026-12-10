@@ -2,7 +2,8 @@
 # SD3 FlowGRPO v1 colocate_async smoke: generation, rule reward, actor updates,
 # weight sync, validation, checkpoint save.
 # Unset MODEL_PATH builds an offline tiny SD3 checkpoint. Set MODEL_PATH for a
-# pretrained SD3.5 run. Unset OUTPUT_DIR uses a fresh temporary work directory.
+# pretrained SD3.5 run. Unset OUTPUT_DIR uses a temporary work directory that is
+# removed on exit; set OUTPUT_DIR to keep checkpoints and images.
 # One GPU is sufficient.
 set -euo pipefail
 
@@ -11,6 +12,7 @@ cd "$repo_root"
 
 if [[ -z "${OUTPUT_DIR:-}" ]]; then
     OUTPUT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flowgrpo-sd35-colocate-async.XXXXXX")
+    trap 'rm -rf -- "${OUTPUT_DIR}"' EXIT
 fi
 if [[ -z "${MODEL_PATH:-}" ]]; then
     MODEL_PATH="${HOME}/models/tiny-random/sd3-colocate-async"
@@ -123,4 +125,4 @@ for step in range(1, expected_step + 1):
     "complete_groups_per_step": 2, "images_per_step": 4, "image_size": [384, 384],
 }, indent=2) + "\n")
 PY
-echo "SD3 colocate_async smoke passed; artifacts: ${OUTPUT_DIR}"
+echo "SD3 colocate_async smoke passed"
