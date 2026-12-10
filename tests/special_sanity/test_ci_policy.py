@@ -362,7 +362,7 @@ def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
 def test_gpu_workflows_use_live_verl_runner(workflow: str) -> None:
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
     assert 'IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130.dev5"' in text
-    assert 'DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"' in text
+    assert 'DYNAMIC_RUNNER_ENDPOINT: "https://sd7upeujs1b9g1a958pn0.apigateway-cn-beijing.volceapi.com/runner"' in text
     assert 'verl:uv.cu130"' not in text
 
 
