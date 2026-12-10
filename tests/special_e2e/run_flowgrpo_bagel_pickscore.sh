@@ -31,41 +31,51 @@ ENGINE=vllm_omni
 max_prompt_length=64
 
 # Smoke: prefer FA3 when available; fall back like the Qwen-Image e2e.
-ATTN_BACKEND=_flash_3_varlen_hub
-ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
-    ATTN_BACKEND=native
-    ROLLOUT_ATTN_BACKEND=TORCH_SDPA
+if [[ -z "${ATTN_BACKEND:-}" && -z "${ROLLOUT_ATTN_BACKEND:-}" ]]; then
+    if python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+        ATTN_BACKEND=_flash_3_varlen_hub
+        ROLLOUT_ATTN_BACKEND=FLASH_ATTN
+    else
+        ATTN_BACKEND=native
+        ROLLOUT_ATTN_BACKEND=TORCH_SDPA
+    fi
+elif [[ -z "${ROLLOUT_ATTN_BACKEND:-}" ]]; then
+    case "${ATTN_BACKEND}" in
+        native|_native_npu) ROLLOUT_ATTN_BACKEND=TORCH_SDPA ;;
+        flash_varlen_hub|_flash_3_varlen_hub) ROLLOUT_ATTN_BACKEND=FLASH_ATTN ;;
+        *) echo "Cannot infer rollout attention for ATTN_BACKEND=${ATTN_BACKEND}" >&2; exit 2 ;;
+    esac
+elif [[ -z "${ATTN_BACKEND:-}" ]]; then
+    case "${ROLLOUT_ATTN_BACKEND}" in
+        TORCH_SDPA) ATTN_BACKEND=native ;;
+        FLASH_ATTN|FLASH_ATTN_HUB|FLASH_ATTN_3_HUB) ATTN_BACKEND=_flash_3_varlen_hub ;;
+        *) echo "Cannot infer actor attention for ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND}" >&2; exit 2 ;;
+    esac
 fi
 
-_LEAK_FILE=$(mktemp)
-_LEAK_PID=""
-cleanup_leak_monitor() {
-    [[ -n "${_LEAK_PID}" ]] && kill "${_LEAK_PID}" 2>/dev/null || true
-    rm -f "${_LEAK_FILE}"
-}
-trap cleanup_leak_monitor EXIT
-
-start_leak_monitor() {
-    : > "${_LEAK_FILE}"
-    while true; do
-        if nvidia-smi -i 0 2>&1 | grep -q "vLLMOmniHttpServer"; then
-            echo "LEAK" >> "${_LEAK_FILE}"
-        fi
-        sleep 1
-    done &
-    _LEAK_PID=$!
-}
-
-check_leak_monitor() {
-    kill "${_LEAK_PID}" 2>/dev/null || true
-    _LEAK_PID=""
-    if grep -q "LEAK" "${_LEAK_FILE}" 2>/dev/null; then
-        echo ""
-        echo "FAIL: unexpected vLLMOmniHttpServer process(es) detected on GPU-0 —"
-        ray stop --force 2>/dev/null || true
-        exit 1
+monitor_dir=$(mktemp -d)
+monitor_pid=""
+cleanup_monitor() {
+    if [[ -n "${monitor_pid}" ]]; then
+        kill "${monitor_pid}" 2>/dev/null || true
+        wait "${monitor_pid}" 2>/dev/null || true
     fi
+    rm -f "${monitor_dir}/stop"
+    rmdir "${monitor_dir}"
+}
+trap cleanup_monitor EXIT
+
+monitor_gpu() {
+    local processes
+    while true; do
+        processes=$(nvidia-smi -i 0) || return 1
+        if [[ "${processes}" == *vLLMOmniHttpServer* ]]; then
+            echo "Unexpected vLLMOmniHttpServer process on GPU-0" >&2
+            return 1
+        fi
+        [[ ! -e "${monitor_dir}/stop" ]] || return 0
+        sleep 1
+    done
 }
 
 n_resp_per_prompt=2
@@ -86,17 +96,22 @@ python3 tests/special_e2e/create_dummy_bagel_pickscore_data.py \
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 export PICKSCORE_PATH
 
-start_leak_monitor
+if [[ "${DEVICE_NAME:-}" == npu ]]; then
+    python3 tests/special_e2e/monitor_bagel_npu.py "${monitor_dir}/stop" &
+else
+    monitor_gpu &
+fi
+monitor_pid=$!
 python3 -m verl_omni.trainer.main_diffusion \
-    data.train_files=${dummy_train_path} \
-    data.val_files=${dummy_test_path} \
+    data.train_files="${dummy_train_path}" \
+    data.val_files="${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
     data.max_prompt_length=${max_prompt_length} \
     data.trust_remote_code=True \
     algorithm.global_std=False \
     actor_rollout_ref.model.algorithm=flow_grpo \
-    actor_rollout_ref.model.path=${MODEL_PATH} \
-    actor_rollout_ref.model.tokenizer_path=${MODEL_PATH} \
+    actor_rollout_ref.model.path="${MODEL_PATH}" \
+    actor_rollout_ref.model.tokenizer_path="${MODEL_PATH}" \
     +actor_rollout_ref.model.architecture=OmniBagelForConditionalGeneration \
     actor_rollout_ref.model.trust_remote_code=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
@@ -150,6 +165,12 @@ python3 -m verl_omni.trainer.main_diffusion \
     trainer.resume_mode=disable \
     trainer.total_training_steps=${TOTAL_TRAIN_STEPS} \
     "$@"
-check_leak_monitor
+touch "${monitor_dir}/stop"
+monitor_rc=0
+wait "${monitor_pid}" || monitor_rc=$?
+monitor_pid=""
+if (( monitor_rc != 0 )); then
+    exit "${monitor_rc}"
+fi
 
 echo "FlowGRPO BAGEL PickScore LoRA e2e test passed (training completed successfully)."
