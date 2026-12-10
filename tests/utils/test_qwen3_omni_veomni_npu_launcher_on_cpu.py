@@ -88,6 +88,14 @@ def test_veomni_launcher_defaults_and_settings(tmp_path):
     assert veomni["actor_rollout_ref.rollout.agent.num_workers"] == 4
     assert veomni["actor_rollout_ref.rollout.n"] == 8
     assert veomni["actor_rollout_ref.actor.optim.lr"] == 1e-6
+    assert veomni["actor_rollout_ref.actor.use_dynamic_bsz"] is True
+    assert veomni["actor_rollout_ref.actor.ppo_max_token_len_per_gpu"] == 12288
+    assert veomni["actor_rollout_ref.rollout.log_prob_use_dynamic_bsz"] is True
+    assert veomni["actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu"] == 16384
+    assert veomni["actor_rollout_ref.ref.log_prob_use_dynamic_bsz"] is True
+    assert veomni["actor_rollout_ref.ref.log_prob_max_token_len_per_gpu"] == 16384
+    assert "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu" not in veomni
+    assert "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu" not in veomni
     assert veomni["actor_rollout_ref.actor.veomni.expert_parallel_size"] == 1
     assert veomni["actor_rollout_ref.actor.veomni.attn_implementation"] == "flash_attention_2"
     assert veomni["actor_rollout_ref.actor.veomni.moe_implementation"] == "fused_npu"
@@ -156,6 +164,10 @@ def test_veomni_launcher_composes_with_production_yaml(tmp_path, monkeypatch):
     assert env["VERL_USE_EXTERNAL_MODULES"] == "verl_omni"
     assert env["MULTI_STREAM_MEMORY_REUSE"] == "2"
     assert all(isinstance(value, str) for value in env.values())
+    assert config.actor_rollout_ref.actor.use_dynamic_bsz is True
+    assert config.actor_rollout_ref.actor.ppo_max_token_len_per_gpu == 12288
+    assert config.actor_rollout_ref.rollout.log_prob_use_dynamic_bsz is True
+    assert config.actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu == 16384
     assert config.actor_rollout_ref.actor.optim.lr == 1e-6
     assert config.actor_rollout_ref.actor.optim.weight_decay == 0.01
 
