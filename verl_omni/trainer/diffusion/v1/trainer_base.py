@@ -809,17 +809,13 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 data = data.union(old_log_prob)
             assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
 
-        metrics.update(
-            compute_rollout_corr_metrics_from_batch(
-                data,
-                bypass_mode=bypass_recomputing_logprobs,
-            )
+        data = self._apply_rollout_correction(
+            data,
+            metrics=metrics,
+            timing_raw=timing_raw,
+            rollout_corr_config=rollout_corr_config,
+            bypass_mode=bypass_recomputing_logprobs,
         )
-
-        if not bypass_recomputing_logprobs and rollout_correction_enabled(rollout_corr_config):
-            with marked_timer("rollout_corr", timing_raw, color="cyan"):
-                data, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(data, rollout_corr_config)
-                metrics.update(rollout_corr_metrics)
 
         if self.use_reference_policy:
             with marked_timer("ref", timing_raw, color="olive"):
@@ -1617,10 +1613,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         batch_multiple = math.lcm(dp_size, actor_global_mini_batch_size)
         if len(data) % batch_multiple != 0:
             # pad_dataproto_to_divisor pads by duplicating real rows, uid included,
-            # which would skew the group advantage statistics and carry real
-            # advantages into the unmasked FlowGRPO loss mean. Mark the duplicated
-            # tail so _compute_advantage leaves it out of the statistics and gives
-            # it zero advantages.
+            # which would skew rollout correction and group advantage statistics and
+            # carry real advantages into the unmasked FlowGRPO loss mean. Mark the
+            # duplicated tail so rollout correction and _compute_advantage leave it
+            # out of batch statistics and zero its outputs.
             data, pad_size = pad_dataproto_to_divisor(data, size_divisor=batch_multiple)
             is_pad = np.zeros(len(data), dtype=bool)
             is_pad[-pad_size:] = True
@@ -1680,6 +1676,49 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if prev_sample_mean is not None:
             ref_dict["ref_prev_sample_mean"] = prev_sample_mean.float()
         return DataProto.from_tensordict(tu.get_tensordict(ref_dict))
+
+    def _apply_rollout_correction(
+        self,
+        data: DataProto,
+        *,
+        metrics: dict,
+        timing_raw: dict,
+        rollout_corr_config,
+        bypass_mode: bool,
+    ) -> DataProto:
+        """Compute driver-side rollout-correction diagnostics and weights without duplicated pad rows."""
+        if bypass_mode:
+            return data
+
+        is_pad = data.non_tensor_batch.get("_balance_is_pad", None)
+        rc_data = data
+        if is_pad is not None and data.batch is not None:
+            rc_keys = [key for key in ("old_log_probs", "rollout_log_probs", "all_timesteps") if key in data.batch]
+            if rc_keys:
+                rc_data = data.select(batch_keys=rc_keys, non_tensor_batch_keys=[]).select_idxs(~is_pad)
+
+        metrics.update(
+            compute_rollout_corr_metrics_from_batch(
+                rc_data,
+                bypass_mode=False,
+            )
+        )
+
+        if rollout_correction_enabled(rollout_corr_config):
+            with marked_timer("rollout_corr", timing_raw, color="cyan"):
+                rc_data, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(
+                    rc_data, rollout_corr_config
+                )
+                metrics.update(rollout_corr_metrics)
+            if is_pad is None:
+                return rc_data
+            if "rollout_is_weights" in rc_data.batch:
+                real_weights = rc_data.batch["rollout_is_weights"]
+                weights = real_weights.new_zeros((len(data), *real_weights.shape[1:]))
+                weights[torch.from_numpy(~is_pad).to(weights.device)] = real_weights
+                data.batch["rollout_is_weights"] = weights
+
+        return data
 
     @SkipManager.annotate(role="advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
