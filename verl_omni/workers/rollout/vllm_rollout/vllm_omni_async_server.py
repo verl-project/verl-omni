@@ -18,6 +18,8 @@ import logging
 import os
 import uuid
 from dataclasses import asdict
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Any, Optional
 
 import ray
@@ -107,9 +109,12 @@ class _RolloutAsyncOmni(AsyncOmni):
 # TODO: Move LoRA request cache resolution/invalidation upstream to AsyncOmni.
 _LORA_REQUEST_CACHE_MISS = object()
 
-# Lazily-computed upstream argument defaults, used to forward only explicitly
-# set engine arguments (see ``_drop_defaulted_engine_args``).
-_ENGINE_ARGS_DEFAULTS: dict | None = None
+
+@lru_cache(maxsize=8)
+def _engine_args_defaults(model: str) -> MappingProxyType:
+    defaults = asdict(OmniEngineArgs(model=model))
+    defaults.update(asdict(OrchestratorArgs()))
+    return MappingProxyType(defaults)
 
 
 def _validate_collective_rpc_reply(method: str, result: Any) -> None:
@@ -158,13 +163,7 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
 
 def _drop_defaulted_engine_args(engine_args: dict) -> dict:
     """Keep only explicitly-set engine arguments, dropping upstream defaults."""
-    global _ENGINE_ARGS_DEFAULTS
-    if _ENGINE_ARGS_DEFAULTS is None:
-        model = engine_args.get("model", "")
-        defaults = asdict(OmniEngineArgs(model=model))
-        defaults.update(asdict(OrchestratorArgs()))
-        _ENGINE_ARGS_DEFAULTS = defaults
-    defaults = _ENGINE_ARGS_DEFAULTS
+    defaults = _engine_args_defaults(engine_args.get("model", ""))
     return {
         key: value
         for key, value in engine_args.items()

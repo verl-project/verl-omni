@@ -50,7 +50,6 @@ from .partition import validate_source_split_assignment, validate_split_provenan
 from .protocol import format_reflection_response, parse_reflection_response
 
 ECHO_DATASET_ID = "Yejy53/Echo-4o-Image"
-ECHO_DATASET_CONFIG = "Instruction-Following-Image"
 ECHO_IMAGE_PATH_PREFIX = "/Echo-4o-Image/Instruction-Following-Image/"
 MIDJOURNEY_DATASET_ID = "brivangl/midjourney-v6-llava"
 

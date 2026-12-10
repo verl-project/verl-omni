@@ -48,7 +48,6 @@ __all__ = [
     "VIDEO_ROW_WIDTH",
     "AUDIO_ROW_WIDTH",
     "LATENT_META_WIDTH",
-    "REF_BLOCK_META_WIDTH",
     "MAX_REF_BLOCKS",
     "VIDEO_TAG",
     "TEXT_TAG",
@@ -74,8 +73,6 @@ __all__ = [
     "messages_to_text",
     "MiniMaxH3RolloutWeightSyncMixin",
     "validate_lora_target_modules",
-    "_LORA_STACKED_PARAMS_MAPPING",
-    "_LORA_VLLM_TARGET_MODULES",
 ]
 
 

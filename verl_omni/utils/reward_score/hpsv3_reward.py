@@ -119,10 +119,6 @@ Please provide the overall ratings of this image: <|Reward|>
 END
 """
 
-_PROMPT_WITHOUT_SPECIAL_TOKEN = """
-Please provide the overall ratings of this image: 
-"""
-
 _BASE_MODEL = "Qwen/Qwen2-VL-7B-Instruct"
 
 _IMAGE_FACTOR = 28

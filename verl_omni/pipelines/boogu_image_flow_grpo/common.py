@@ -42,7 +42,8 @@ the latter then only supplies stochastic sampling and log probabilities.
 """
 
 import re
-from typing import Any, Iterable, Optional
+from functools import lru_cache
+from typing import Iterable, Optional
 
 import torch
 
@@ -96,16 +97,12 @@ def apply_boogu_text_cfg(
     return noise_pred + (guidance_scale - 1.0) * (noise_pred - negative_noise_pred)
 
 
-_FREQS_CIS_CACHE: dict[tuple, Any] = {}
-_FREQS_REAL_CACHE: dict[tuple, Any] = {}
-
-
-def get_boogu_freqs_cis(axes_dim_rope, axes_lens, theta: int = 10000):
-    """Build (and cache) the complex rotary tables the canonical Boogu transformer consumes."""
-    key = (tuple(axes_dim_rope), tuple(axes_lens), theta)
-    if key in _FREQS_CIS_CACHE:
-        return _FREQS_CIS_CACHE[key]
-
+@lru_cache(maxsize=64)
+def _cached_boogu_freqs_cis(
+    axes_dim_rope: tuple[int, ...],
+    axes_lens: tuple[int, ...],
+    theta: int,
+):
     try:
         from boogu.models.transformers.rope import BooguImageRotaryPosEmbed as _Rope
     except ImportError:
@@ -113,24 +110,30 @@ def get_boogu_freqs_cis(axes_dim_rope, axes_lens, theta: int = 10000):
             BooguImageDoubleStreamRotaryPosEmbed as _Rope,
         )
 
-    freqs_cis = _Rope.get_freqs_cis(list(axes_dim_rope), list(axes_lens), theta=theta)
-    _FREQS_CIS_CACHE[key] = freqs_cis
-    return freqs_cis
+    return _Rope.get_freqs_cis(list(axes_dim_rope), list(axes_lens), theta=theta)
 
 
-def get_boogu_freqs_real(axes_dim_rope, axes_lens, theta: int = 10000):
-    """Build (and cache) the real rotary tables the vllm-omni Boogu transformer consumes."""
-    key = (tuple(axes_dim_rope), tuple(axes_lens), theta)
-    if key in _FREQS_REAL_CACHE:
-        return _FREQS_REAL_CACHE[key]
+def get_boogu_freqs_cis(axes_dim_rope, axes_lens, theta: int = 10000):
+    """Build (and cache) the complex rotary tables the canonical Boogu transformer consumes."""
+    return _cached_boogu_freqs_cis(tuple(axes_dim_rope), tuple(axes_lens), theta)
 
+
+@lru_cache(maxsize=64)
+def _cached_boogu_freqs_real(
+    axes_dim_rope: tuple[int, ...],
+    axes_lens: tuple[int, ...],
+    theta: int,
+):
     from vllm_omni.diffusion.models.boogu_image.boogu_image_transformer import (
         BooguImageDoubleStreamRotaryPosEmbed,
     )
 
-    freqs_real = BooguImageDoubleStreamRotaryPosEmbed.get_freqs_real(list(axes_dim_rope), list(axes_lens), theta=theta)
-    _FREQS_REAL_CACHE[key] = freqs_real
-    return freqs_real
+    return BooguImageDoubleStreamRotaryPosEmbed.get_freqs_real(list(axes_dim_rope), list(axes_lens), theta=theta)
+
+
+def get_boogu_freqs_real(axes_dim_rope, axes_lens, theta: int = 10000):
+    """Build (and cache) the real rotary tables the vllm-omni Boogu transformer consumes."""
+    return _cached_boogu_freqs_real(tuple(axes_dim_rope), tuple(axes_lens), theta)
 
 
 def resolve_text_guidance_scale(guidance_scale: Optional[float]) -> float:

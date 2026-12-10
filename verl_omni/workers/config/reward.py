@@ -45,7 +45,6 @@ DEPRECATED_VISUAL_MANAGER_MESSAGE = (
 
 __all__ = [
     "DEPRECATED_AUDIO_MANAGER_MESSAGE",
-    "DEPRECATED_USE_ACCELERATOR_MESSAGE",
     "DEPRECATED_VISUAL_MANAGER_MESSAGE",
     "REWARD_TERM_METADATA_KEYS",
     "EngineRewardModelConfig",
@@ -76,8 +75,6 @@ __all__ = [
     "warn_deprecated_reward_config",
 ]
 
-_ENGINE_BACKENDS = {"engine"}
-_NATIVE_BACKENDS = {"native"}
 REWARD_TERM_METADATA_KEYS = frozenset(
     {
         "path",
@@ -547,7 +544,7 @@ def has_reward_models(config) -> bool:
 
 def is_engine_backend(backend: str | None) -> bool:
     """Return whether a backend name selects the managed engine path."""
-    return backend in _ENGINE_BACKENDS
+    return backend == "engine"
 
 
 def has_engine_reward_models(config) -> bool:
@@ -557,7 +554,7 @@ def has_engine_reward_models(config) -> bool:
 
 def has_native_reward_models(config) -> bool:
     """Return whether any configured named model uses the native backend."""
-    return any(model.get("backend") in _NATIVE_BACKENDS for model in get_reward_model_entries(config).values())
+    return any(model.get("backend") == "native" for model in get_reward_model_entries(config).values())
 
 
 def has_fsdp_reward_models(config) -> bool:

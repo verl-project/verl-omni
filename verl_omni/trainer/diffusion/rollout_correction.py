@@ -22,6 +22,7 @@ Diffusion-specific notes:
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -40,7 +41,15 @@ __all__ = [
 ]
 
 _logger = logging.getLogger(__name__)
-_warned_experimental = False
+
+
+@lru_cache(maxsize=1)
+def _warn_experimental_once() -> None:
+    _logger.warning(
+        "[verl-omni] Rollout Correction for diffusion is an EXPERIMENTAL feature. "
+        "See docs/algo/rollout_correction.md for usage and caveats."
+    )
+
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -67,13 +76,7 @@ def apply_bypass_mode_to_diffusion_batch(batch: DataProto) -> None:
     Bypass-mode IS/RS is computed per SDE step inside ``diffusion_loss``,
     which reads ``config.rollout_correction`` from ``DiffusionActorConfig``.
     """
-    global _warned_experimental
-    if not _warned_experimental:
-        _warned_experimental = True
-        _logger.warning(
-            "[verl-omni] Rollout Correction for diffusion is an EXPERIMENTAL feature. "
-            "See docs/algo/rollout_correction.md for usage and caveats."
-        )
+    _warn_experimental_once()
     if batch.batch is None or "rollout_log_probs" not in batch.batch:
         raise ValueError(
             "rollout_correction.bypass_mode=True requires `rollout_log_probs` in the batch. "
@@ -97,13 +100,7 @@ def apply_rollout_correction_to_diffusion_batch(
     RS keep-mask, then folds both into a single ``rollout_is_weights`` tensor.
     Called once per global batch; in bypass mode this is skipped (old == rollout).
     """
-    global _warned_experimental
-    if not _warned_experimental:
-        _warned_experimental = True
-        _logger.warning(
-            "[verl-omni] Rollout Correction for diffusion is an EXPERIMENTAL feature. "
-            "See docs/algo/rollout_correction.md for usage and caveats."
-        )
+    _warn_experimental_once()
 
     if "old_log_probs" not in batch.batch or "rollout_log_probs" not in batch.batch:
         raise ValueError(
