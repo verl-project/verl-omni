@@ -479,10 +479,16 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     assert injected == {"x_0_0": 0, "x_1_0": 1, "y_0_0": 2, "y_1_0": 3}
 
 
-def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager):
+@pytest.mark.parametrize(
+    ("trainer_type", "train_ar"),
+    [("policy_gradient", False), ("direct_preference", True)],
+)
+def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, trainer_type, train_ar):
     """A cache hit bypasses the V0 trainer's agent loop."""
     skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
-    config = make_config(tmp_path, skip=skip)
+    config = make_config(tmp_path, trainer_type=trainer_type, skip=skip)
+    config.trainer.use_v1 = False
+    config.trainer.train_ar = train_ar
     init_skip_manager(config)
     SkipManager.set_step(3)
     rollout = SkipManager.skip_instances["rollout"]
