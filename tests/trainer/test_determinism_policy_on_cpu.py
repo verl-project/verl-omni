@@ -109,6 +109,10 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
 
     class Runner:
         @classmethod
+        def options(cls, **kwargs):
+            return cls
+
+        @classmethod
         def remote(cls):
             events.append("runner")
             return cls()
@@ -209,6 +213,10 @@ def _run_v1_for_ray_init(monkeypatch, config):
     events = []
 
     class Runner:
+        @classmethod
+        def options(cls, **kwargs):
+            return cls
+
         @classmethod
         def remote(cls):
             events.append("runner")
