@@ -111,8 +111,8 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.actor.use_torch_compile=false \
     actor_rollout_ref.actor.ppo_epochs=1 \
     actor_rollout_ref.actor.ppo_mini_batch_size=16 \
-    actor_rollout_ref.actor.use_dynamic_bsz=false \
-    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.actor.use_dynamic_bsz=true \
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=12288 \
     actor_rollout_ref.actor.optim.lr="${LEARNING_RATE}" \
     actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.05 \
     actor_rollout_ref.actor.optim.lr_scheduler_type=constant \
@@ -143,6 +143,8 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.ref.veomni.ulysses_parallel_size=1 \
     actor_rollout_ref.ref.veomni.param_offload=true \
     actor_rollout_ref.ref.veomni.use_torch_compile=false \
+    actor_rollout_ref.ref.log_prob_use_dynamic_bsz=true \
+    actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=16384 \
     'actor_rollout_ref.ref.veomni.attn_implementation=${actor_rollout_ref.actor.veomni.attn_implementation}' \
     'actor_rollout_ref.ref.veomni.moe_implementation=${actor_rollout_ref.actor.veomni.moe_implementation}' \
     'actor_rollout_ref.ref.veomni.cross_entropy_loss_implementation=${actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation}' \
@@ -172,8 +174,8 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.rollout.top_k=-1 \
     actor_rollout_ref.rollout.calculate_log_probs=true \
     actor_rollout_ref.rollout.logprobs_mode=raw_logprobs \
-    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=false \
-    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true \
+    actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=16384 \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
     actor_rollout_ref.rollout.val_kwargs.do_sample=true \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \

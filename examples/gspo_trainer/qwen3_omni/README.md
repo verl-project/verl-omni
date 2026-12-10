@@ -47,8 +47,9 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nex
 ```
 
 Defaults are 16 NPUs, rollout TP=4, actor EP=1, prompt batch 32, eight samples
-per prompt, micro-batch 1, LR `1e-6`, and 500 training steps. Prompt/response
-limits are 8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
+per prompt, dynamic micro-batching (12288 actor tokens / 16384 log-prob tokens
+per NPU), LR `1e-6`, and 500 training steps. Prompt/response limits are
+8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
 `ROLLOUT_TP` and `ACTOR_EP`; trailing Hydra arguments take precedence.
 
 The launcher selects packed FlashAttention (`flash_attention_2`), fused NPU MoE
@@ -64,7 +65,8 @@ compute precision, hardware, data, and training settings (VeOmni's default
 mixed precision stores FP32 parameters with BF16 compute), and use separate
 output directories rather than resuming across backends. On 16 NPUs through
 step 120 (`val-core/nextqa/reward/mean@1`, performance averaged over steps
-5–120):
+5–120 with fixed micro-batch 1 on both backends for an apples-to-apples
+comparison):
 
 | Metric | FSDP2 FP32 | VeOmni |
 | --- | ---: | ---: |
