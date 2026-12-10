@@ -61,6 +61,17 @@ def _abort_ack_timeout_s() -> float:
     return float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120"))
 
 
+def _states_by_external_id(engine, *, excluded: set[str] | None = None) -> dict[str, list[Any]]:
+    """One external request can own several stage states; abort must unblock all of them."""
+    skipped = excluded or set()
+    grouped: dict[str, list[Any]] = {}
+    for state in engine.request_states.values():
+        external_id = state.external_request_id
+        if external_id and external_id not in skipped:
+            grouped.setdefault(external_id, []).append(state)
+    return grouped
+
+
 class _RolloutAsyncOmni(AsyncOmni):
     """Bound scheduler RPCs without duplicating upstream pause/resume logic."""
 
@@ -727,10 +738,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 raise
 
         # AsyncOmni aborts external IDs, while terminal outputs use internal IDs.
-        in_flight: dict[str, Any] = {}
-        for state in engine.request_states.values():
-            if state.external_request_id:
-                in_flight.setdefault(state.external_request_id, state)
+        in_flight = _states_by_external_id(engine)
 
         await self._abort_omni_requests(in_flight)
         request_ids = list(in_flight)
@@ -741,11 +749,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         # Hold admission even if there were no active requests to abort.
         await engine.pause_generation(mode="abort", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
 
-        stragglers = {
-            state.external_request_id: state
-            for state in engine.request_states.values()
-            if state.external_request_id and state.external_request_id not in in_flight
-        }
+        stragglers = _states_by_external_id(engine, excluded=set(in_flight))
         if stragglers:
             await self._abort_omni_requests(stragglers)
             request_ids.extend(stragglers)
@@ -753,13 +757,14 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         logger.info("Aborted %d request(s): %s", len(request_ids), request_ids)
         return {"aborted_count": len(request_ids), "request_ids": request_ids}
 
-    async def _abort_omni_requests(self, requests: dict[str, Any]) -> None:
+    async def _abort_omni_requests(self, requests: dict[str, list[Any]]) -> None:
         try:
             await asyncio.wait_for(self.engine.abort(list(requests)), timeout=_abort_ack_timeout_s())
         except BaseException:
             # If the RPC fails, unblock generators waiting for terminal output.
-            for state in requests.values():
-                self._enqueue_abort_output(state.request_id, state)
+            for states in requests.values():
+                for state in states:
+                    self._enqueue_abort_output(state.request_id, state)
             raise
 
     def _enqueue_abort_output(self, internal_id: str, req_state: Any) -> None:
@@ -805,17 +810,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         if getattr(engine, "output_processor", None) is not None:
             return await super().abort_request(request_id, reset_prefix_cache)
 
-        in_flight_state = None
-        for state in engine.request_states.values():
-            if state.external_request_id == request_id:
-                in_flight_state = state
-                break
+        in_flight_states = _states_by_external_id(engine).get(request_id, [])
 
         try:
             await asyncio.wait_for(engine.abort(request_id), timeout=_abort_ack_timeout_s())
         except Exception:
-            if in_flight_state is not None:
-                self._enqueue_abort_output(in_flight_state.request_id, in_flight_state)
+            for state in in_flight_states:
+                self._enqueue_abort_output(state.request_id, state)
             raise
 
         logger.info("Aborted request: %s", request_id)

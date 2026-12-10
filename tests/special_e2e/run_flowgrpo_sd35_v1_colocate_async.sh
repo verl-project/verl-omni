@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Real SD3.5 Medium FlowGRPO smoke: generation, rule reward, actor updates,
+# SD3 FlowGRPO v1 colocate_async smoke: generation, rule reward, actor updates,
 # weight sync, validation, checkpoint save. Re-run with resume_mode=auto to resume.
-# Set CUDA_VISIBLE_DEVICES and MODEL_PATH before running; one GPU is sufficient.
+# Unset MODEL_PATH builds an offline tiny SD3 checkpoint. Set MODEL_PATH for a
+# pretrained SD3.5 run. One GPU is sufficient.
 set -euo pipefail
 
-MODEL_PATH=${MODEL_PATH:-stabilityai/stable-diffusion-3.5-medium}
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$repo_root"
+
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    MODEL_PATH="${HOME}/models/tiny-random/sd3-colocate-async"
+    python3 tests/special_e2e/build_sd3_tiny_random.py \
+        --output-dir "${MODEL_PATH}" --hidden-size 64 --dtype bfloat16
+fi
 DATA_DIR=${DATA_DIR:-/tmp/flowgrpo_sd35_colocate_async_data}
 OUTPUT_DIR=${OUTPUT_DIR:-/tmp/flowgrpo_sd35_colocate_async}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-3}

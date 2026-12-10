@@ -184,6 +184,29 @@ def test_routing_stays_closed_from_abort_through_weight_commit(monkeypatch):
     assert events == []
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_colocate_warmup_skips_submission_during_rollout_replay(monkeypatch, replay):
+    trainer = PolicyGradientDiffusionTrainerV1ColocateAsync(
+        compose_cfg(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                "trainer.v1.colocate_async.num_warmup_batches=1",
+            ]
+        )
+    )
+    if replay:
+        trainer.config.skip = {"rollout_tq": {"enable": True}}
+    feeds = []
+    trainer._add_prompts_to_generate = lambda count: feeds.append(count)
+    monkeypatch.setattr(module.tq, "kv_list", lambda partition: {"train": {}})
+
+    trainer.on_train_begin()
+
+    assert feeds == ([] if replay else [4])
+
+
 @pytest.mark.parametrize(
     ("scenario", "free_cache"),
     [("dedicated", True), ("colocated", True), ("colocated", False), ("drain_timeout", True)],

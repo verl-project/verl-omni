@@ -270,9 +270,10 @@ bash tests/special_e2e/run_flowgrpo_sd35_v1_colocate_async.sh trainer.resume_mod
 
 This smoke checks execution and state updates; it does not measure OCR
 convergence or establish a throughput advantage over sync.
-The diffusion GPU CI group also runs this script with the existing offline
-SD3 checkpoint builder (`run_gpu_smoke_diffusion_e2e.sh`, test 16), so its
-generation, actor updates and checkpoint checks need no model download.
+The diffusion GPU CI group runs this script with `MODEL_PATH` unset
+(`run_gpu_smoke_diffusion_e2e.sh`, test 16). The script builds the offline tiny
+SD3 checkpoint, so generation, actor updates and checkpoint checks need no
+model download.
 Named latent and preview outputs follow the {doc}`../advanced/diffusion_media_artifacts`
 contract through whole-sample retries and checkpoint recovery.
 
