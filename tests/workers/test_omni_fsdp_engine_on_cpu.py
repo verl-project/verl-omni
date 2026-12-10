@@ -850,6 +850,7 @@ class TestDeltaShardExportGate:
         engine = object.__new__(omni_impl.OmniFSDPEngine)
         engine._uses_fsdp2_cpu_offload_policy = False
         engine._is_offload_param = False
+        engine._is_lora = False
         engine.module = torch.nn.Linear(3, 2, bias=False)
         engine.engine_config = types.SimpleNamespace(mixed_precision=None)
 
