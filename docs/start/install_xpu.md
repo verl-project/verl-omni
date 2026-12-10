@@ -1,6 +1,6 @@
 # Installation (Intel GPU)
 
-Last updated: 11/26/2026
+Last updated: 12/06/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -50,6 +50,17 @@ export UV_CONSTRAINT=/tmp/xpu-constraints.txt VLLM_OMNI_TARGET_DEVICE=xpu
 uv pip install --no-deps "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
 uv pip install -e ".[xpu]"
 ```
+
+Then set the oneCCL variables the image sets, before starting Ray or a training run:
+
+```bash
+export CCL_SYCL_ALLGATHERV_TMP_BUF=1 CCL_SYCL_ALLREDUCE_TMP_BUF=1 \
+       CCL_SYCL_REDUCE_SCATTER_TMP_BUF=1 CCL_SYCL_BROADCAST_TMP_BUF=1
+```
+
+They stop oneCCL from caching IPC handles of freed buffers, which leaks host
+memory on multi-GPU runs. If `libccl.so.1` fails to import, add the environment's
+`lib` directory (for example `/opt/venv/lib`) to `LD_LIBRARY_PATH`.
 
 ## Dependencies
 
