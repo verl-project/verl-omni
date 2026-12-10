@@ -523,7 +523,7 @@ def test_ar_strategy_prepares_sampling_params_for_nonzero_policy_stage():
 
 
 def test_ar_empty_abort_returns_aborted_without_reading_logprobs():
-    strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
+    strategy = ARStrategy(SimpleNamespace(global_steps=3, model_config=SimpleNamespace(true_on_policy=False)))
     params = SimpleNamespace(logprobs=0, prompt_logprobs=0)
     aborted = []
     for request_id in ("ext-1-stage0", "ext-1-stage1"):
