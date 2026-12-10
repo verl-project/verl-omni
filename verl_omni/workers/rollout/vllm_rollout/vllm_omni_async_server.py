@@ -814,7 +814,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
         try:
             await asyncio.wait_for(engine.abort(request_id), timeout=_abort_ack_timeout_s())
-        except Exception:
+        except BaseException:
             for state in in_flight_states:
                 self._enqueue_abort_output(state.request_id, state)
             raise
