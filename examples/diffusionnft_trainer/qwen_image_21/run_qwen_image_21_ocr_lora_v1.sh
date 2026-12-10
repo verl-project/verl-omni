@@ -30,12 +30,20 @@ else
     : "${QWEN21_REWARD_MODEL_PATH:?Set the local Qwen3-VL-8B-Instruct checkpoint path}"
     task_args=(
         actor_rollout_ref.rollout.max_prompt_embed_length=2048
-        reward.reward_model.enable=true
-        "reward.reward_model.model_path=$QWEN21_REWARD_MODEL_PATH"
-        reward.reward_model.rollout.name=vllm
-        reward.reward_model.rollout.tensor_model_parallel_size=4
-        reward.custom_reward_function.path=verl_omni/utils/reward_score/genrm_ocr.py
-        reward.custom_reward_function.name=compute_score_ocr
+        reward.reward_model.enable=false
+        reward.reward_manager.name=MultiVisualRewardManager
+        +reward.models.ocr.backend=engine
+        +reward.models.ocr.offload=true
+        "+reward.models.ocr.model_path=$QWEN21_REWARD_MODEL_PATH"
+        '+reward.models.ocr.n_gpus_per_node=${trainer.n_gpus_per_node}'
+        '+reward.models.ocr.nnodes=${trainer.nnodes}'
+        +reward.models.ocr.rollout.name=vllm
+        +reward.models.ocr.rollout.tensor_model_parallel_size=4
+        +reward.reward_functions.ocr.path=pkg://verl_omni.utils.reward_score.vlm_as_a_judge
+        +reward.reward_functions.ocr.name=compute_score_ocr
+        +reward.reward_functions.ocr.weight=1.0
+        +reward.reward_functions.ocr.required=true
+        +reward.reward_functions.ocr.use_rollout_sampling_params=true
         trainer.experiment_name=ocr_lora_v1
     )
 fi
