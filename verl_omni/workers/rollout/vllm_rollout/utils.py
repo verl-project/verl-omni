@@ -349,23 +349,16 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 if _is_moe_engine(model):
                     patch_vllm_moe_model_weight_loader(model)
 
-                # On Ascend, process_weights_after_loading transposes w13/w2 for
-                # fused-MoE compute; revert it so load_weights sees checkpoint-shape
-                # params. The post-load process_weights_after_loading re-transposes.
-                from verl_omni.workers.rollout.vllm_rollout.npu_utils import (
-                    _is_npu_platform,
-                    restore_moe_param_layout,
-                )
-
-                is_npu = _is_npu_platform()
-                # Use checkpoint-layout restoration for packed MoE weights.
-                # Dense omni loaders may copy auxiliary encoder buffers and
-                # derive runtime tensors inside load_weights; turning those
-                # tensors into meta placeholders breaks their loading contract.
-                has_moe = not is_npu and _model_has_fused_moe(model)
-                if is_npu or not has_moe:
-                    if is_npu:
-                        restore_moe_param_layout(model, model_config.hf_text_config.hidden_size)
+                # Fused-MoE rollouts reload through vLLM's layerwise mechanism on
+                # every platform: it restores the checkpoint layouts recorded at
+                # model construction (Ascend's post-load w13/w2 transpose included),
+                # re-runs processing per layer and copies back into the original
+                # kernel storage. Dense omni loaders may copy auxiliary encoder
+                # buffers and derive runtime tensors inside load_weights; turning
+                # those tensors into meta placeholders breaks their loading
+                # contract, so dense models keep the direct load on every platform.
+                has_moe = _model_has_fused_moe(model)
+                if not has_moe:
 
                     def dense_on_bucket(weights):
                         model.load_weights(weights)
