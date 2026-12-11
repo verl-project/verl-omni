@@ -38,7 +38,7 @@ from verl_omni.pipelines.rollout_media import (
     select_artifact,
 )
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest, _alias_values_match
-from verl_omni.utils.config import coerce_expert_parallel_size, resolve_lora_config
+from verl_omni.utils.config import coerce_expert_parallel_size
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
@@ -393,13 +393,12 @@ class DiffusionStrategy(OmniStrategyBase):
         return VllmOmniDiffusersPipelineBase if load_format == "diffusers" else VllmOmniPipelineBase
 
     def _validate_diffusers_backend(self, registry: type[VllmOmniPipelineBase], pipeline_path: Optional[str]) -> None:
-        """Refuse a diffusers-backend rollout that would serve no trajectories or drop LoRA syncs.
+        """Refuse a diffusers-backend rollout that would serve no trajectories.
 
         Does nothing for the native pipeline registry.
 
         Raises:
             NotImplementedError: If no diffusers-backend pipeline is registered for the model.
-            ValueError: If LoRA adapters would be synced unmerged.
         """
         if registry is not VllmOmniDiffusersPipelineBase:
             return
@@ -410,13 +409,6 @@ class DiffusionStrategy(OmniStrategyBase):
                 f"({model_config.architecture!r}, {model_config.algorithm!r}). Registered: "
                 f"{sorted(VllmOmniDiffusersPipelineBase._registry)}. Remove "
                 "engine_kwargs.vllm_omni.diffusion_load_format to use the native pipeline."
-            )
-        lora = resolve_lora_config(model_config)
-        if lora.enabled and not lora.merge:
-            # vLLM-Omni's LoRA manager only wraps its own linear layers, not diffusers' nn.Linear.
-            raise ValueError(
-                "vLLM-Omni's diffusers backend takes LoRA only as merged weights. "
-                "Set actor_rollout_ref.model.lora.merge=True."
             )
 
     def preprocess_input(
