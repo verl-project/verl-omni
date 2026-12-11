@@ -328,11 +328,29 @@ def test_runtime_env_rejects_policy_key_override(monkeypatch):
         validate_determinism_runtime_env(config, runtime_env)
 
 
+def test_runtime_env_rejects_missing_policy_key(monkeypatch):
+    config = _config(seed=314)
+    monkeypatch.setenv("VERL_FULL_DETERMINISM", "1")
+    monkeypatch.setenv("PYTHONHASHSEED", "314")
+    runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+
+    with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM is missing"):
+        validate_determinism_runtime_env(config, runtime_env)
+
+
 def test_runtime_env_check_preserves_user_keys_without_writing(monkeypatch):
     config = _config(seed=314)
     monkeypatch.setenv("VERL_FULL_DETERMINISM", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+    runtime_env = OmegaConf.create(
+        {
+            "env_vars": {
+                "OMP_NUM_THREADS": "2",
+                "VERL_FULL_DETERMINISM": "1",
+                "VLLM_BATCH_INVARIANT": "1",
+            }
+        }
+    )
     before = OmegaConf.to_container(runtime_env)
 
     validate_determinism_runtime_env(config, runtime_env)

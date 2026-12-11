@@ -193,13 +193,20 @@ def prepare_determinism(config: Any) -> bool:
 
 
 def validate_determinism_runtime_env(config: Any, runtime_env: Any) -> None:
-    """Reject runtime_env values that override the env exported by the determinism chain."""
+    """Reject runtime_env values that drop or override the exported determinism env."""
     if _policy(config) is None:
         return
     current = runtime_env.get("env_vars", {}) or {}
     for key in _POLICY_ENV_KEYS:
         expected = os.environ.get(key)
-        if expected is not None and key in current and str(current[key]) != expected:
+        if expected is None:
+            continue
+        if key not in current:
+            raise ValueError(
+                f"ray_init.runtime_env.env_vars.{key} is missing, but "
+                f"trainer.determinism.enable=true exported {expected!r}. Remove the override."
+            )
+        if str(current[key]) != expected:
             raise ValueError(
                 f"ray_init.runtime_env.env_vars.{key}={current[key]!r} conflicts with "
                 f"trainer.determinism.enable=true (expected {expected!r}). Remove the override."
