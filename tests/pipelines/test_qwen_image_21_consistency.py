@@ -31,6 +31,7 @@ import pytest
 import torch
 from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import get_qwen_image_21_pre_process_func
 
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
@@ -41,7 +42,7 @@ from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter i
 def reference_images():
     return [
         Image.new("RGB", (96 + 32 * index, 80 + 16 * index), color)
-        for index, color in enumerate(((220, 30, 30), (30, 180, 50), (30, 70, 220), (210, 180, 30)))
+        for index, color in enumerate(((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)))
     ]
 
 
@@ -68,6 +69,7 @@ def encoder_pipeline():
     # The encoder comparison only needs the prompt encoder and its processor.
     pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = OmniDiffusionConfig(model=str(root))
     pipeline.device = torch.device("cuda")
     pipeline.text_encoder = encoder
     pipeline.processor = processor
@@ -97,7 +99,7 @@ def encoder_pipeline():
 @torch.no_grad()
 def test_upstream_encoder_preserves_reference_slots(encoder_pipeline, reference_images, order):
     pipeline = encoder_pipeline
-    preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=os.environ["QWEN21_MODEL_PATH"]))
+    preprocess = get_qwen_image_21_pre_process_func(pipeline.od_config)
     source = [reference_images[i].convert("RGBA") for i in order]
     for image in source:
         image.putalpha(128)
@@ -205,7 +207,6 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
         AttentionConfig,
         AttentionSpec,
         DiffusionParallelConfig,
-        OmniDiffusionConfig,
         TransformerConfig,
     )
     from vllm_omni.diffusion.forward_context import set_forward_context
