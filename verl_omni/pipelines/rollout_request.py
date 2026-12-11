@@ -121,10 +121,12 @@ class OmniRolloutRequest:
     Attributes:
         prompt: The prompt token ids and their negatives / per-encoder variants.
         media: Condition media streams in declaration order.
+        prompt_extra: Per-request additions to the diffusion prompt's extra_args.
     """
 
     prompt: PromptBundle
     media: tuple[MediaInput, ...] = ()
+    prompt_extra: Mapping[str, Any] | None = None
 
     @classmethod
     def from_generate_kwargs(
@@ -139,6 +141,7 @@ class OmniRolloutRequest:
         image_data: Optional[list[Any]] = None,
         video_data: Optional[list[Any]] = None,
         audio_data: Optional[list[Any]] = None,
+        prompt_extra: Mapping[str, Any] | None = None,
     ) -> OmniRolloutRequest:
         """Build a request from the server ``generate`` keyword arguments.
 
@@ -163,6 +166,7 @@ class OmniRolloutRequest:
                 mm_processor_kwargs=mm_processor_kwargs,
             ),
             media=tuple(media),
+            prompt_extra=prompt_extra,
         )
 
     def to_diffusion_prompt(self) -> DiffusionEnginePrompt:
@@ -172,7 +176,7 @@ class OmniRolloutRequest:
             result["prompt_mask"] = self.prompt.mask
         if self.prompt.negative_token_ids is not None:
             result["negative_prompt_ids"] = self.prompt.negative_token_ids
-        extra_args = {}
+        extra_args = dict(self.prompt_extra or {})
         if self.prompt.extra_token_ids is not None:
             extra_args["extra_prompt_ids"] = self.prompt.extra_token_ids
         if self.prompt.negative_extra_token_ids is not None:

@@ -1,6 +1,6 @@
 # Qwen-Image 2.1 DiffusionNFT LoRA
 
-Last updated: 12/07/2026
+Last updated: 12/11/2026
 
 Train LoRA adapters for text-to-image OCR or image editing with one to four ordered reference images.
 Only the DiT adapters receive updates. The base DiT, Qwen3-VL encoder, VAE, and reward model stay frozen.
@@ -26,7 +26,8 @@ export QWEN21_MODEL_PATH=/models/Qwen-Image-2.1
 For OCR, pass training and validation Parquet files. Each row needs a `prompt` with one text user message
 and a text answer in `reward_model.ground_truth`. The converter keeps an existing `data_source` or uses
 `ocr` by default. It keeps a text user message in `negative_prompt` or supplies a blank one. For Flow-GRPO
-OCR files, it removes the legacy system message from both prompts.
+OCR files, it removes the legacy system message from both prompts. The converter drops cached prompt token IDs
+so Qwen-Image 2.1 tokenizes the converted text. It preserves reward labels and sample metadata.
 
 ```bash
 python "$recipe/prepare_ocr_data.py" --train /data/ocr/train.parquet \
@@ -60,6 +61,36 @@ bash "$recipe/run_qwen_image_21_edit_lora_v1.sh"
 Both launchers default to four GPUs, FSDP2 with BF16 and CPU offload, 512 × 512 images, 40 sampling steps, and
 20 updates. LoRA uses rank 64 and alpha 128 on the query, key, value, and output projections. Set
 `QWEN21_RESOLUTION` or `QWEN21_UPDATES` to override the defaults. Append Hydra overrides to the launcher command.
+
+The launchers use raw-text rollout. vLLM-Omni prepares the reference images and encodes the prompts.
+
+## Experiment settings
+
+Use the prepared inputs above and set the checkpoint paths for the experiment. The following overrides select
+the 200-step OCR run on eight GPUs. The training input contains 19,653 records, of which the launcher selects
+7,200 with seed 42. The validation input contains 1,018 records.
+
+```bash
+QWEN21_UPDATES=200 QWEN21_SEED=42 QWEN21_RESOLUTION=512 \
+    bash "$recipe/run_qwen_image_21_ocr_lora_v1.sh" \
+    data.train_max_samples=7200 data.seed=42 data.train_batch_size=24 \
+    actor_rollout_ref.actor.optim.lr=3e-4 \
+    actor_rollout_ref.actor.fsdp_config.fsdp_size=8 \
+    actor_rollout_ref.actor.fsdp_config.offload_policy=false \
+    actor_rollout_ref.actor.fsdp_config.param_offload=true \
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=true \
+    actor_rollout_ref.actor.ppo_mini_batch_size=12 \
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=24 \
+    actor_rollout_ref.rollout.n=16 actor_rollout_ref.rollout.agent.num_workers=8 \
+    actor_rollout_ref.rollout.pipeline.num_inference_steps=10 \
+    actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=40 \
+    reward.num_workers=2 +reward.models.ocr.rollout.response_length=4096 \
+    trainer.n_gpus_per_node=8 trainer.save_freq=60 trainer.test_freq=20
+```
+
+The 200-step single-reference editing run used 19,000 training and 1,000 validation records, eight GPUs,
+eight prompts with eight candidates each, learning rate `3e-4`, and 10 denoising steps for training.
+It evaluated before the first update and every 50 steps with 40 denoising steps.
 
 ## Smoke test
 

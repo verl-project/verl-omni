@@ -39,29 +39,6 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
-def _pack_rollout_fields(extra_fields: dict[str, Any], max_prompt_embed_length: int) -> dict[str, Any]:
-    """Pack rollout tensors and preserve valid reference lengths in one queue row."""
-    fields: dict[str, Any] = {}
-    for key, value in extra_fields.items():
-        if isinstance(value, torch.Tensor):
-            fields[key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
-        elif key == "audio_sample_rate":
-            fields[key] = value
-
-    for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
-        if key not in fields:
-            continue
-        count_key = key.replace("_rows", "_row_count")
-        count = fields.get(count_key)
-        if not isinstance(count, torch.Tensor):
-            raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
-        padded, masks = _pad_reference_rows(key, [fields[key].unsqueeze(0)], [count], max_prompt_embed_length)
-        fields[key] = padded[0].squeeze(0)
-        fields[f"{key}_mask"] = masks[0].squeeze(0)
-
-    return fields
-
-
 @ray.remote
 class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
     """TransferQueue-backed diffusion agent loop worker."""
@@ -273,6 +250,28 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         metadata["max_global_steps"] = max_step
         return metadata
 
+    def _pack_rollout_fields(self, extra_fields: dict[str, Any]) -> dict[str, Any]:
+        """Pack rollout tensors and preserve valid reference lengths in one queue row."""
+        fields: dict[str, Any] = {}
+        for key, value in extra_fields.items():
+            if isinstance(value, torch.Tensor):
+                fields[key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
+            elif key == "audio_sample_rate":
+                fields[key] = value
+
+        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
+            if key not in fields:
+                continue
+            count_key = key.replace("_rows", "_row_count")
+            count = fields.get(count_key)
+            if not isinstance(count, torch.Tensor):
+                raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
+            padded, masks = _pad_reference_rows(key, [fields[key].unsqueeze(0)], [count], self.max_prompt_embed_length)
+            fields[key] = padded[0].squeeze(0)
+            fields[f"{key}_mask"] = masks[0].squeeze(0)
+
+        return fields
+
     async def _write_trajectories_to_tq(
         self,
         outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
@@ -313,7 +312,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             sample_step = extra.get("global_steps", step)
             min_step = extra.get("min_global_steps", sample_step)
             max_step = extra.get("max_global_steps", sample_step)
-            field.update(_pack_rollout_fields(extra, self.max_prompt_embed_length))
+            field.update(self._pack_rollout_fields(extra))
 
             # Non-tensor dataset fields forwarded as-is.
             for non_tensor_key in ["reward_model", "data_source", "extra_info", "raw_prompt"]:

@@ -30,6 +30,7 @@ __all__ = [
     "maybe_validation_seeds",
     "per_rollout_seeds_or_entropy",
     "messages_to_text",
+    "raw_condition_media",
 ]
 
 
@@ -54,6 +55,24 @@ def messages_to_text(messages: Any) -> str:
             elif isinstance(item, dict) and item.get("type") == "text":
                 parts.append(item.get("text", ""))
     return "\n".join(part for part in parts if part).strip()
+
+
+def raw_condition_media(messages: list[dict] | dict | str) -> dict[str, list[Any]]:
+    """Collect structured condition media without decoding or resizing it."""
+    if isinstance(messages, str):
+        return {}
+    if isinstance(messages, dict):
+        messages = [messages]
+
+    media: dict[str, list[Any]] = {}
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and (kind := item.get("type")) in ("image", "video", "audio"):
+                media.setdefault(f"{kind}s", []).append(item[kind])
+    return media
 
 
 def derive_rollout_seed(base_seed: int, rollout_index: int) -> int:

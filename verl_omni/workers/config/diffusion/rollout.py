@@ -143,6 +143,9 @@ class DiffusionRolloutConfig(BaseConfig):
 
     prompt_length: int = 512
 
+    # Raw text delegates prompt encoding to the rollout pipeline.
+    prompt_input_mode: str = "token_ids"
+
     # Final prompt-embedding sequence length after combining all text encoders.
     # Falls back to pipeline.max_sequence_length for single-encoder models.
     max_prompt_embed_length: Optional[int] = None
@@ -254,6 +257,12 @@ class DiffusionRolloutConfig(BaseConfig):
 
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        valid_prompt_input_modes = {"token_ids", "raw_text"}
+        if self.prompt_input_mode not in valid_prompt_input_modes:
+            raise ValueError(
+                f"Invalid prompt_input_mode={self.prompt_input_mode!r}. "
+                f"Expected one of {sorted(valid_prompt_input_modes)}."
+            )
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":

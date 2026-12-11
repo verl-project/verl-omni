@@ -129,6 +129,13 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
+    <td><a href="examples/diffusionnft_trainer/qwen_image_21/README.md">Qwen-Image 2.1</a></td>
+    <td>Diffusion generator</td>
+    <td>Text → Image, Text + Image → Image</td>
+    <td>DiffusionNFT (LoRA)</td>
+    <td>✅</td>
+  </tr>
+  <tr>
     <td>Wan2.2</td>
     <td>Diffusion generator</td>
     <td>Text → Video</td>

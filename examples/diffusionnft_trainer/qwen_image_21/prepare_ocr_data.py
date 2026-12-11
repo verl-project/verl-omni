@@ -55,10 +55,13 @@ def convert_record(row: dict) -> dict:
 
 
 def main(args):
-    """Write separate training and validation Parquet files."""
     args.output_dir.mkdir(parents=True, exist_ok=False)
     for split, source in (("train", args.train), ("val", args.val)):
-        dataset = Dataset.from_parquet(str(source)).map(convert_record)
+        dataset = Dataset.from_parquet(str(source))
+        cached_columns = [
+            name for name in ("prompt_token_ids", "negative_prompt_token_ids") if name in dataset.column_names
+        ]
+        dataset = dataset.map(convert_record, remove_columns=cached_columns)
         dataset.to_parquet(str(args.output_dir / f"{split}.parquet"))
 
 

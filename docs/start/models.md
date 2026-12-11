@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 11/28/2026.
+Last updated: 12/11/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -84,6 +84,17 @@ For dataset layout, launch overrides, and sequence-parallel constraints, see
 **Reward model:** PickScore (`yuvalkirstain/PickScore_v1`) — CLIP preference
 scorer, async workers (default 4). PickScore measures instruction/image
 alignment and does not directly enforce source-image preservation.
+
+### Qwen-Image 2.1
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) |
+| **Modality** | Text → Image and Text + Image → Image |
+| **Trainer** | DiffusionNFT LoRA (V1 sync, FSDP2) |
+| **Condition images** | Zero for text-to-image or one to four ordered references for editing |
+| **Reward** | Qwen3-VL OCR judge for text rendering, PickScore for editing |
+| **Example** | [Qwen-Image 2.1 DiffusionNFT training](../examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md) |
 
 ### Stable Diffusion 3.5 Medium
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -193,6 +194,7 @@ class OmniStrategyBase(ABC):
         extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         negative_extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         priority: int = 0,
+        prompt_extra: Mapping[str, Any] | None = None,
     ) -> DiffusionOutput | TokenOutput:
         """Shared generation template used by both modes.
 
@@ -215,6 +217,7 @@ class OmniStrategyBase(ABC):
             image_data=image_data,
             video_data=video_data,
             audio_data=audio_data,
+            prompt_extra=prompt_extra,
         )
         lora_request = await self.server._resolve_lora_request()
         prompt, params = self.preprocess_input(request, sampling_params, lora_request)

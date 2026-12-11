@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Any, Optional
 
@@ -608,6 +609,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         negative_extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         priority: int = 0,
         session_id: Optional[str] = None,
+        prompt_extra: Mapping[str, Any] | None = None,
     ) -> DiffusionOutput | TokenOutput:
         # session_id (cross-request server affinity in the vLLM path) has no
         # AsyncOmni counterpart; routing stickiness is owned by the load balancer.
@@ -635,6 +637,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 extra_prompt_ids=extra_prompt_ids,
                 negative_extra_prompt_ids=negative_extra_prompt_ids,
                 priority=priority,
+                **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
             )
         finally:
             self._active_generations -= 1

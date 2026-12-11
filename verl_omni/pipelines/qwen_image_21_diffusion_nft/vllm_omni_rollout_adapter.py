@@ -11,12 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Roll out tokenized Qwen-Image 2.1 prompts and return NFT training inputs."""
+"""Roll out Qwen-Image 2.1 prompts and return NFT training inputs."""
 
 import torch
-from PIL import Image
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.utils.rnn import pad_sequence
 from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.utils.size_utils import normalize_min_aligned_size
@@ -31,14 +29,13 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageLoRAMixin
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
-from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 
 install_rollout_postprocessor(pipeline_qwen_image_21, "get_qwen_image_21_post_process_func")
 
 
 @VllmOmniPipelineBase.register("QwenImage21Pipeline", algorithm="diffusion_nft")
 class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
-    """Generate NFT trajectories from agent-tokenized prompts with the upstream pipeline."""
+    """Generate NFT trajectories with the upstream pipeline's text and image preprocessing."""
 
     supports_request_batch = True
     supports_step_execution = False
@@ -48,96 +45,6 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             "image_latent": MediaSpec("image", "latent", "LC"),
         }
     )
-
-    def encode_prompt(
-        self,
-        prompt,
-        images_per_prompt=None,
-        num_images_per_prompt=1,
-        max_sequence_length=None,
-        prompt_name="prompt",
-    ):
-        """Encode agent token IDs and reference images with the frozen Qwen3-VL encoder."""
-        if not all(isinstance(item, dict) for item in prompt):
-            # Upstream warm-up uses plain text before the agent starts.
-            return super().encode_prompt(
-                prompt, images_per_prompt, num_images_per_prompt, max_sequence_length, prompt_name
-            )
-        ids = []
-        for item in prompt:
-            tokens = torch.as_tensor(item["ids"], dtype=torch.long, device=self.device)
-            if tokens.ndim != 1:
-                raise ValueError("Each tokenized request must contain a one-dimensional token sequence.")
-            mask = item.get("mask")
-            if mask is not None:
-                mask = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
-                if mask.shape != tokens.shape:
-                    raise ValueError("Prompt token mask must match token IDs.")
-                tokens = tokens[mask]
-            if len(tokens) <= self._drop_idx:
-                raise ValueError("Tokenized prompt is missing its system/user template.")
-            ids.append(tokens)
-        input_ids = pad_sequence(
-            ids, batch_first=True, padding_value=self.processor.tokenizer.pad_token_id, padding_side="left"
-        )
-        attention_mask = pad_sequence([torch.ones_like(item) for item in ids], batch_first=True, padding_side="left")
-        image_mask = input_ids == self._img_token_id
-        kwargs = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "mm_token_type_ids": image_mask.long(),
-            "output_hidden_states": True,
-        }
-        images_per_prompt = images_per_prompt or [[] for _ in ids]
-        if len(images_per_prompt) != len(ids):
-            raise ValueError("Condition images must align with tokenized requests.")
-        flat_images = []
-        for images in images_per_prompt:
-            for image in images or []:
-                if image.mode == "RGBA":
-                    white = Image.new("RGB", image.size, (255, 255, 255))
-                    white.paste(image, mask=image.getchannel("A"))
-                    image = white
-                flat_images.append(image)
-        if flat_images:
-            image_inputs = self.processor.image_processor(images=flat_images, return_tensors="pt")
-            tokens_per_image = image_inputs["image_grid_thw"].prod(-1) // self.processor.image_processor.merge_size**2
-            tokens_per_request = torch.stack(
-                [counts.sum() for counts in tokens_per_image.split([len(images or []) for images in images_per_prompt])]
-            ).to(image_mask.device)
-            # The encoder checks batch totals, but each request needs its own matching image slots.
-            if not torch.equal(image_mask.sum(-1), tokens_per_request):
-                raise ValueError("Image slots must match the processor grid for each request.")
-            kwargs["pixel_values"] = image_inputs["pixel_values"].to(self.device, self.text_encoder.dtype)
-            kwargs["image_grid_thw"] = image_inputs["image_grid_thw"].to(self.device)
-        elif image_mask.any():
-            raise ValueError("Prompt contains image slots but no condition images were supplied.")
-
-        text_model = getattr(self.text_encoder.model, "language_model", self.text_encoder.model)
-        handle = text_model.norm.register_forward_hook(lambda module, args, output: args[0])
-        try:
-            hidden = self.text_encoder(**kwargs).hidden_states[-1]
-        finally:
-            handle.remove()
-        hidden = [item[self._drop_idx :] for item in self._extract_masked_hidden(hidden, attention_mask)]
-        tags = [item[self._drop_idx :] == self._img_token_id for item in ids]
-        expected = [
-            [
-                (image.height // self.vae_scale_factor) * (image.width // self.vae_scale_factor) // 4
-                for image in images or []
-            ]
-            for images in images_per_prompt
-        ]
-        sizes = [[image.size for image in images or []] for images in images_per_prompt]
-        hidden, tags = self._downsample_image_pad_tokens(hidden, tags, expected, sizes)
-        embeds = pad_sequence(hidden, batch_first=True).to(self.text_encoder.dtype)
-        masks = pad_sequence(
-            [torch.ones(item.shape[0], device=item.device, dtype=torch.long) for item in hidden], batch_first=True
-        )
-        tags = pad_sequence(tags, batch_first=True)
-        if num_images_per_prompt == 1:
-            return embeds, masks, tags
-        return tuple(item.repeat_interleave(num_images_per_prompt, dim=0) for item in (embeds, masks, tags))
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch):
@@ -149,15 +56,21 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
         sampling = req.sampling_params_list[0]
         scale = sampling.true_cfg_scale if sampling.true_cfg_scale is not None else 1.0
         for item in req.prompts:
-            ids = prompt_ids_from_payload(item) if isinstance(item, dict) else None
-            if ids is None:
-                raise ValueError("NFT rollout requires agent-tokenized prompt_ids.")
-            prompts.append({"ids": ids, "mask": item.get("prompt_mask")})
+            if not isinstance(item, dict):
+                raise ValueError("Qwen-Image 2.1 NFT rollout requires a structured prompt.")
+            media = item.get("multi_modal_data") or {}
+            if media.get("video") or media.get("audio"):
+                raise ValueError("Qwen-Image 2.1 accepts text and up to four reference images.")
+            extra = item.get("extra_args") or {}
+            prompt = extra.get("prompt_text")
+            if not isinstance(prompt, str):
+                raise ValueError("Qwen-Image 2.1 NFT rollout requires raw prompt_text.")
+            prompts.append(prompt)
             if scale > 1:
-                negative = item.get("negative_prompt_ids")
-                if negative is None:
-                    raise ValueError("CFG requires agent-tokenized negative_prompt_ids.")
-                negatives.append({"ids": negative, "mask": item.get("negative_prompt_mask")})
+                negative = extra.get("negative_prompt_text")
+                if not isinstance(negative, str):
+                    raise ValueError("Qwen-Image 2.1 CFG requires raw negative_prompt_text.")
+                negatives.append(negative)
 
         height, width = normalize_min_aligned_size(
             sampling.height or 1024, sampling.width or 1024, self.vae_scale_factor * 2

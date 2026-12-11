@@ -23,11 +23,8 @@ import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
+from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import (
-    QwenImage21DiffusionSingleTurnAgentLoop,
-    _prepare_reference_media,
-)
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
@@ -194,9 +191,6 @@ def processor_checkpoint(tmp_path, monkeypatch):
     tokenizer.encode.return_value = [198]
     tokenizer.convert_tokens_to_ids.return_value = 151645
     processor = Mock(spec=["tokenizer"], tokenizer=tokenizer)
-    processor.return_value = SimpleNamespace(
-        input_ids=torch.tensor([[1, 2, 3]]), attention_mask=torch.ones(1, 3, dtype=torch.long)
-    )
 
     def load_processor(path, **kwargs):
         assert json.loads((Path(path) / "config.json").read_text())["model_type"] == "qwen3_vl"
@@ -210,9 +204,8 @@ def processor_checkpoint(tmp_path, monkeypatch):
     return tmp_path, tokenizer, processor, loader
 
 
-@pytest.mark.parametrize("nrefs", range(5))
-def test_model_config_processor_reaches_agent_tokenization(processor_checkpoint, nrefs):
-    root, tokenizer, processor, loader = processor_checkpoint
+def test_model_config_loads_qwen21_processor(processor_checkpoint):
+    root, _, processor, loader = processor_checkpoint
     QwenImage21DiffusionNFT.prepare_processor_files(str(root))
     config = DiffusionModelConfig(
         path=str(root),
@@ -224,28 +217,6 @@ def test_model_config_processor_reaches_agent_tokenization(processor_checkpoint,
     loader.assert_called_once_with(str(root / "processor"), trust_remote_code=False)
     assert (root / "processor/config.json").read_bytes() == (root / "text_encoder/config.json").read_bytes()
     assert DiffusionModelBase.get_class(config) is QwenImage21DiffusionNFT
-
-    async def tokenize():
-        rollout = SimpleNamespace(prompt_length=32768)
-        trainer = SimpleNamespace(config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout)))
-        agent = QwenImage21DiffusionSingleTurnAgentLoop(
-            trainer,
-            server_manager=object(),
-            tokenizer=tokenizer,
-            processor=config.processor,
-            dataset_cls=None,
-            data_config=SimpleNamespace(config={}),
-        )
-        images = [Image.new("RGB", (64, 64), (40 * index, 80, 120)) for index in range(nrefs)]
-        media = _prepare_reference_media({"images": images})
-        ids = await agent.ct_build_initial_tokens([{"role": "user", "content": "draw a sign"}], images=media["images"])
-        return ids, media
-
-    ids, media = asyncio.run(tokenize())
-    assert ids == [1, 2, 3]
-    assert len(media["images"]) == nrefs
-    processor.assert_called_once()
-    assert processor.call_args.kwargs["text"][0].count("<|image_pad|>") == nrefs
 
 
 def test_v1_driver_uses_existing_processor_preparation(processor_checkpoint):
@@ -291,48 +262,46 @@ def test_processor_preparation_rejects_wrong_encoder(processor_checkpoint):
 
 
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
-def test_qwen21_agent_reuses_base_run_with_same_condition_images(monkeypatch, nrefs):
-    from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
-
+@pytest.mark.parametrize("negative", [None, "blurry text", " "])
+def test_raw_text_agent_transports_original_prompt_and_images(nrefs, negative):
     async def run():
-        source = [Image.new("RGBA", (96, 64), (10, 20, 30, 80)) for _ in range(nrefs)]
-        monkeypatch.setattr(
-            DiffusionSingleTurnAgentLoop, "process_multi_modal_info", AsyncMock(return_value={"images": source})
-        )
-        agent = object.__new__(QwenImage21DiffusionSingleTurnAgentLoop)
-        agent.loop = asyncio.get_running_loop()
+        references = [Image.new("RGBA", (96 + i, 64), (10, 20, 30, 80)) for i in range(nrefs)]
+        content = [{"type": "image", "image": image} for image in references]
+        content.append({"type": "text", "text": "edit this image"})
+        agent = object.__new__(DiffusionSingleTurnAgentLoop)
         agent.rollout_config = SimpleNamespace(
-            prompt_length=32768, enable_prompt_embed_cache=False, enable_prompt_embed_cache_routing_affinity=False
+            prompt_input_mode="raw_text",
+            prompt_length=32768,
+            enable_prompt_embed_cache=False,
+            enable_prompt_embed_cache_routing_affinity=False,
         )
-        agent.processor = Mock(
-            return_value=SimpleNamespace(
-                input_ids=torch.tensor([[1, 2, 3]]), attention_mask=torch.ones(1, 3, dtype=torch.long)
-            )
-        )
-        agent.extra_tokenizer_map = {}
-        agent._assert_mm_supported = Mock()
+        agent.tokenizer = Mock()
+        agent.tokenizer.encode.return_value = [1, 2, 3]
+        agent.processor = Mock()
+        agent.process_multi_modal_info = AsyncMock()
+        agent.ct_build_initial_tokens = AsyncMock()
         agent._get_mm_processor_kwargs = Mock(return_value={})
         output = SimpleNamespace(
             num_preempted=0, diffusion_output=torch.zeros(3, 8, 8), log_probs=None, extra_fields={}
         )
         agent.server_manager = SimpleNamespace(generate=AsyncMock(return_value=output))
-        assert QwenImage21DiffusionSingleTurnAgentLoop.run is DiffusionSingleTurnAgentLoop.run
         result = await agent.run(
-            {},
-            raw_prompt=[{"role": "user", "content": "edit"}],
-            raw_negative_prompt=[{"role": "user", "content": " "}],
+            {"seed": 42},
+            raw_prompt=[{"role": "user", "content": content}],
+            raw_negative_prompt=[{"role": "user", "content": negative}] if negative is not None else None,
+            prompt_token_ids=[900, 901],
         )
         sent = agent.server_manager.generate.call_args.kwargs
-        assert result.prompt_ids == sent["prompt_ids"] == sent["negative_prompt_ids"] == [1, 2, 3]
-        assert agent.processor.call_count == 2
-        assert len(sent["image_data"]) == nrefs
-        for call in agent.processor.call_args_list:
-            assert call.kwargs["text"][0].count("<|image_pad|>") == nrefs
-            assert [image.size for image in call.kwargs.get("images", [])] == [
-                image.size for image in sent["image_data"]
-            ]
-        assert all(image.mode == "RGBA" for image in sent["image_data"])
-        assert all(image.size == (96, 64) for image in source)
+        assert result.prompt_ids == sent["prompt_ids"] == [1, 2, 3]
+        assert sent["image_data"] == (references or None)
+        assert sent["sampling_params"] == {"seed": 42}
+        extras = {"prompt_text": "edit this image"}
+        if negative is not None:
+            extras["negative_prompt_text"] = negative.strip()
+        assert sent["prompt_extra"] == extras
+        agent.processor.assert_not_called()
+        agent.process_multi_modal_info.assert_not_awaited()
+        agent.ct_build_initial_tokens.assert_not_awaited()
 
     asyncio.run(run())
 

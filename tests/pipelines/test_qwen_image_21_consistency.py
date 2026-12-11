@@ -31,9 +31,8 @@ import pytest
 import torch
 from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
-from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
+from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import get_qwen_image_21_pre_process_func
 
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.agent_loop import _prepare_reference_media, _tokenize_prompt
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import QwenImage21DiffusionNFTPipeline
 
@@ -96,48 +95,49 @@ def encoder_pipeline():
 
 @pytest.mark.parametrize("order", [[], [0], [0, 1], [0, 1, 2], [0, 1, 2, 3], [3, 2, 1, 0]])
 @torch.no_grad()
-def test_token_id_encoder_matches_upstream_text(encoder_pipeline, reference_images, order):
-    """Check that both prompt paths produce identical encoder inputs and outputs."""
+def test_upstream_encoder_preserves_reference_slots(encoder_pipeline, reference_images, order):
     pipeline = encoder_pipeline
-    processor = pipeline.processor
-    texts = ["Arrange the objects on a wooden table.", "Create a balanced composition in soft daylight."]
-    requests, conditioned = [], []
-    agent_processor = Mock(wraps=processor)
-    for text in texts:
-        media = _prepare_reference_media({"images": [reference_images[i] for i in order]})
-        ids = _tokenize_prompt([{"role": "user", "content": text}], media, agent_processor)
-        requests.append({"ids": ids})
-        conditioned.append(media.get("images", []))
-    assert agent_processor.call_count == len(texts)
-    encoder_inputs = []
-    handle = pipeline.text_encoder.register_forward_pre_hook(
-        lambda module, positional, kwargs: encoder_inputs.append(
-            {name: value.detach().cpu().clone() for name, value in kwargs.items() if isinstance(value, torch.Tensor)}
-        ),
-        with_kwargs=True,
+    preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=os.environ["QWEN21_MODEL_PATH"]))
+    source = [reference_images[i].convert("RGBA") for i in order]
+    for image in source:
+        image.putalpha(128)
+    request = SimpleNamespace(
+        prompt={"multi_modal_data": {"image": source}},
+        sampling_params=SimpleNamespace(true_cfg_scale=1.0, sigmas=None, extra_args={}, height=512, width=512),
     )
+    request = preprocess(request)
+    [media] = pipeline._extract_request_images([request.prompt])
+    references = media["prompt_images"] or []
+    assert len(references) == len(source)
+    assert [image.getpixel((0, 0))[:3] for image in references] == [image.getpixel((0, 0))[:3] for image in source]
+    processor = pipeline.processor
+    pipeline.processor = Mock(wraps=processor)
+    pipeline.processor.tokenizer = processor.tokenizer
     try:
-        baseline = QwenImage21Pipeline.encode_prompt(
-            pipeline, texts, conditioned, num_images_per_prompt=2, max_sequence_length=2048
+        embeds, mask, tags = pipeline.encode_prompt(
+            ["Arrange the objects on a wooden table."],
+            [references] if references else None,
+            num_images_per_prompt=2,
+            max_sequence_length=2048,
         )
-        pipeline.processor = Mock(wraps=processor)
-        pipeline.processor.tokenizer = processor.tokenizer
-        actual = pipeline.encode_prompt(requests, conditioned, num_images_per_prompt=2, max_sequence_length=2048)
-        assert pipeline.processor.call_count == 0
-        assert pipeline.processor.image_processor.call_count == (1 if order else 0)
+        pipeline.processor.assert_called_once()
+        if references:
+            expected = [
+                Image.alpha_composite(Image.new("RGBA", image.size, "white"), image).convert("RGB")
+                for image in references
+            ]
+            encoded_images = pipeline.processor.call_args.kwargs["images"]
+            assert all(image.mode == "RGB" for image in encoded_images)
+            assert [image.getpixel((0, 0)) for image in encoded_images] == [
+                image.getpixel((0, 0)) for image in expected
+            ]
     finally:
         pipeline.processor = processor
-        handle.remove()
-    assert len(encoder_inputs) == 2
-    first, second = encoder_inputs
-    for name in ("input_ids", "attention_mask", "mm_token_type_ids"):
-        torch.testing.assert_close(first[name], second[name], atol=0, rtol=0)
-    if order:
-        torch.testing.assert_close(first["image_grid_thw"], second["image_grid_thw"], atol=0, rtol=0)
-        torch.testing.assert_close(first["pixel_values"].to(torch.bfloat16), second["pixel_values"], atol=0, rtol=0)
-    for expected, result in zip(baseline, actual, strict=True):
-        torch.testing.assert_close(result, expected, atol=0, rtol=0)
-        assert torch.isfinite(result).all()
+    expected_slots = sum((image.height // 16) * (image.width // 16) // 4 for image in references)
+    assert tags.sum(dim=-1).tolist() == [expected_slots, expected_slots]
+    assert torch.isfinite(embeds).all() and mask.all()
+    for tensor in (embeds, mask, tags):
+        torch.testing.assert_close(tensor[0], tensor[1], atol=0, rtol=0)
 
 
 def _dit_inputs(model, config, references, target_hw):

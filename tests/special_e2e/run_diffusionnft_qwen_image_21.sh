@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # NUM_REFERENCE_IMAGES selects text-to-image (0) or editing (1 to 4).
-# The smoke test uses random weights, synthetic data, and a mean-pixel reward.
+# The smoke test uses random weights, synthetic data, and a deterministic reward.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -35,7 +35,7 @@ from tests.special_e2e.create_dummy_image_edit_data import _create_dummy_image
 
 root, batch, steps, refs = Path(sys.argv[1]), *map(int, sys.argv[2:])
 for split, size in (("train", batch * steps), ("test", batch)):
-    rows = build_rows(split, size, ["jpeg_compressibility"])
+    rows = build_rows(split, size, ["qwen_image_21_smoke"])
     for index, row in enumerate(rows):
         row["prompt"] = row["prompt"][-1:]
         row["prompt"][0]["content"] = "<image>" * refs + row["prompt"][0]["content"]
@@ -71,7 +71,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.diffusion_loss.mix_beta=0.1 \
     actor_rollout_ref.actor.diffusion_loss.ref_kl_coef=0.0001 \
     actor_rollout_ref.rollout.name=vllm_omni \
-    actor_rollout_ref.rollout.agent.default_agent_loop=qwen_image_21_diffusion_single_turn_agent \
+    actor_rollout_ref.rollout.prompt_input_mode=raw_text \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.n=2 actor_rollout_ref.rollout.agent.num_workers=1 \
     actor_rollout_ref.rollout.max_num_seqs=1 \
@@ -91,8 +91,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     algorithm.old_policy_decay_schedule=delayed_linear_to_0_999 \
     algorithm.old_policy_update_interval=1 \
     reward.num_workers=1 reward.reward_model.enable=false \
-    reward.custom_reward_function.path=tests/special_e2e/wan22_dummy_reward.py \
-    reward.custom_reward_function.name=compute_score \
+    reward.custom_reward_function.path=tests/special_e2e/minimax_h3_dummy_reward.py \
     trainer.logger=console trainer.project_name=verl-test \
     "trainer.experiment_name=qwen-image-21-nft-lora-${NUM_REFERENCE_IMAGES}refs" \
     "trainer.default_local_dir=$work_dir/checkpoints" \

@@ -38,7 +38,8 @@ def test_ocr_conversion_preserves_records_and_splits(tmp_path):
     }
     train = tmp_path / "original-train.parquet"
     val = tmp_path / "original-test.parquet"
-    Dataset.from_list([row]).to_parquet(str(train))
+    train_row = {**row, "prompt_token_ids": [123, 456], "negative_prompt_token_ids": [789]}
+    Dataset.from_list([train_row]).to_parquet(str(train))
     val_row = {
         **row,
         "data_source": "custom/signs",
@@ -60,6 +61,8 @@ def test_ocr_conversion_preserves_records_and_splits(tmp_path):
         ("val", [val_row, unlabeled_val_row], [val_row["negative_prompt"], blank]),
     ):
         converted_rows = Dataset.from_parquet(str(output / f"{split}.parquet"))
+        assert "prompt_token_ids" not in converted_rows.column_names
+        assert "negative_prompt_token_ids" not in converted_rows.column_names
         for converted, original, expected_negative in zip(converted_rows, originals, expected_negatives, strict=True):
             assert converted["prompt"] == row["prompt"][1:]
             assert converted["negative_prompt"] == expected_negative

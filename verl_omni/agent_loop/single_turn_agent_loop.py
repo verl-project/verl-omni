@@ -24,6 +24,7 @@ from verl.utils.tokenizer.chat_template import apply_chat_template as _apply_cha
 
 from verl_omni.agent_loop.composite_agent_loop import ARAgentLoopOutput
 from verl_omni.agent_loop.diffusion_agent_loop import DiffusionAgentLoopOutput
+from verl_omni.agent_loop.utils import messages_to_text, raw_condition_media
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 
 logger = logging.getLogger(__file__)
@@ -131,31 +132,11 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
 
         return await self.loop.run_in_executor(None, _tokenize)
 
-    async def run(self, sampling_params: dict[str, Any], **kwargs) -> DiffusionAgentLoopOutput:
-        """Run one diffusion generation turn and package agent-loop output.
-
-        Args:
-            sampling_params: Generation parameters forwarded to the server manager.
-            **kwargs: Per-sample fields from the dataset, including ``raw_prompt``
-                and optional ``raw_negative_prompt``.
-
-        Returns:
-            DiffusionAgentLoopOutput: Prompt ids, generated diffusion output,
-            optional logprobs, runtime metrics, and extra fields.
-        """
-        raw_prompt = kwargs["raw_prompt"]
-        raw_negative_prompt = kwargs.get("raw_negative_prompt")
-
-        # 1. extract images and videos from messages
-        multi_modal_data = await self.process_multi_modal_info(raw_prompt)
-        images = multi_modal_data.get("images")
-        videos = multi_modal_data.get("videos")
-        audios = multi_modal_data.get("audios")
-
-        # 2. build the initial prompt with Continuous Token
-        self._assert_mm_supported(bool(multi_modal_data))
-        if kwargs.get("prompt_token_ids") is not None:
-            prompt_ids = list(kwargs["prompt_token_ids"])
+    async def _prepare_tokenized_prompt(
+        self, sampling_params, raw_prompt, raw_negative_prompt, cached_prompt_ids, images, videos, audios
+    ):
+        if cached_prompt_ids is not None:
+            prompt_ids = list(cached_prompt_ids)
             sampling_params = {**sampling_params, "native_prompt_tokens": True}
             if len(prompt_ids) > self.rollout_config.prompt_length:
                 raise ValueError("Pre-tokenized prompt exceeds rollout.prompt_length; do not truncate its framing.")
@@ -177,7 +158,6 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
         else:
             negative_prompt_ids = None
 
-        # 3. tokenize once per extra text-encoder tokenizer (multi-encoder models)
         extra_prompt_ids = None
         negative_extra_prompt_ids = None
         if self.extra_tokenizer_map:
@@ -185,20 +165,64 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
             if raw_negative_prompt is not None:
                 negative_extra_prompt_ids = await self._tokenize_per_encoder(raw_negative_prompt)
 
-        # 4. generate sequences
+        return sampling_params, {
+            "prompt_ids": prompt_ids,
+            "negative_prompt_ids": negative_prompt_ids,
+            "extra_prompt_ids": extra_prompt_ids,
+            "negative_extra_prompt_ids": negative_extra_prompt_ids,
+        }
+
+    async def run(self, sampling_params: dict[str, Any], **kwargs) -> DiffusionAgentLoopOutput:
+        """Run one diffusion generation turn and package agent-loop output.
+
+        Args:
+            sampling_params: Generation parameters forwarded to the server manager.
+            **kwargs: Per-sample fields from the dataset, including ``raw_prompt``
+                and optional ``raw_negative_prompt``.
+
+        Returns:
+            DiffusionAgentLoopOutput: Prompt ids, generated diffusion output,
+            optional logprobs, runtime metrics, and extra fields.
+        """
+        raw_prompt = kwargs["raw_prompt"]
+        raw_negative_prompt = kwargs.get("raw_negative_prompt")
+
+        use_raw_text = getattr(self.rollout_config, "prompt_input_mode", "token_ids") == "raw_text"
+        multi_modal_data = (
+            raw_condition_media(raw_prompt) if use_raw_text else await self.process_multi_modal_info(raw_prompt)
+        )
+        images = multi_modal_data.get("images")
+        videos = multi_modal_data.get("videos")
+        audios = multi_modal_data.get("audios")
+
+        if use_raw_text:
+            prompt_text = messages_to_text(raw_prompt)
+            prompt_extra = {"prompt_text": prompt_text}
+            if raw_negative_prompt is not None:
+                prompt_extra["negative_prompt_text"] = messages_to_text(raw_negative_prompt)
+            # These IDs are for trainer logging. The pipeline encodes the original text and media.
+            prompt_inputs = {
+                "prompt_ids": self.tokenizer.encode(
+                    prompt_text, add_special_tokens=False, truncation=True, max_length=self.rollout_config.prompt_length
+                ),
+                "prompt_extra": prompt_extra,
+            }
+        else:
+            self._assert_mm_supported(bool(multi_modal_data))
+            sampling_params, prompt_inputs = await self._prepare_tokenized_prompt(
+                sampling_params, raw_prompt, raw_negative_prompt, kwargs.get("prompt_token_ids"), images, videos, audios
+            )
+
         metrics = {}
         with simple_timer("generate_sequences", metrics):
             output = await self.server_manager.generate(
                 request_id=self._get_routing_request_id(kwargs.get("uid")),
-                prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
                 image_data=images,
                 video_data=videos,
                 audio_data=audios,
                 mm_processor_kwargs=self._get_mm_processor_kwargs(audios),
-                negative_prompt_ids=negative_prompt_ids,
-                extra_prompt_ids=extra_prompt_ids,
-                negative_extra_prompt_ids=negative_extra_prompt_ids,
+                **prompt_inputs,
             )
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
@@ -214,7 +238,7 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
             output.extra_fields.update(fields)
 
         output = DiffusionAgentLoopOutput(
-            prompt_ids=prompt_ids,
+            prompt_ids=prompt_inputs["prompt_ids"],
             response_diffusion_output=output.diffusion_output,
             response_logprobs=output.log_probs,
             num_turns=2,
