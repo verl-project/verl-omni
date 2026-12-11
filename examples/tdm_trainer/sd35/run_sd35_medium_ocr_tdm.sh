@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SD3.5-Medium TDM (paper objective) LoRA training on the OCR prompts.
+# SD3.5-Medium TDM (demo objective) LoRA training on the OCR prompts.
 #
 # The student rollout is unguided and deterministic; its K+1 boundary states are
 # captured for the TDM engine. The frozen base checkpoint acts as the teacher

@@ -272,6 +272,25 @@ class TestTrainerRouting:
             TDMDiffusionTrainerV1Sync(config)
 
 
+class TestTDMSeedsAndRewards:
+    def test_step_seed_stride_keeps_adjacent_microbatches_disjoint(self):
+        from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
+
+        seeds = {
+            TDMDiffusionTrainerV1Sync._tdm_step_seed(42, step) + index for step in (1, 2, 3, 4) for index in range(8)
+        }
+        assert len(seeds) == 32
+
+    def test_reward_scoring_configured_detects_model_free_scorers(self):
+        from verl_omni.workers.config.reward import reward_scoring_configured
+
+        assert reward_scoring_configured(compose_cfg(["reward.reward_model.enable=false"])) is False
+        assert reward_scoring_configured(compose_cfg(["reward.reward_model.enable=true"])) is True
+        assert (
+            reward_scoring_configured(compose_cfg(["reward.custom_reward_function.path=/tmp/reward_score.py"])) is True
+        )
+
+
 class TestTDMEngineWiring:
     def test_engine_is_registered_for_tdm_model(self):
         from verl.workers.engine.base import EngineRegistry

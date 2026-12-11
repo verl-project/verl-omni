@@ -32,7 +32,6 @@ def test_rollout_adapter_is_registered():
 
 def test_rollout_always_encodes_teacher_negatives():
     assert StableDiffusion3PipelineTDM.always_encode_negative_prompt is True
-    assert StableDiffusion3PipelineTDM.emit_clean_latents is True
 
 
 def test_rollout_disables_request_batching_for_mixed_negatives():

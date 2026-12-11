@@ -27,7 +27,7 @@ MEDIA_ARTIFACT_METADATA_FIELDS = frozenset(
 )
 
 
-def to_diffusion_worker_tensordict(batch: DataProto):
+def _to_diffusion_worker_tensordict(batch: DataProto):
     """Project a driver batch for actor/ref workers without copying tensor storage.
 
     Named media artifacts and their per-sample declarations are reward/dump-only
@@ -166,7 +166,7 @@ def validate_distillation_config(config) -> None:
     # TDM keeps the student rollout unguided and forces negative prompt encoding in
     # its rollout adapter so the engine can run the teacher CFG; the rollout guidance
     # check below is a distill_kl requirement.
-    if enabled and not is_tdm:
+    if enabled:
         student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
         inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
         for name, teacher in config.distillation.teacher_models.items():
@@ -185,7 +185,7 @@ def validate_distillation_config(config) -> None:
             f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
             f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
         )
-    if enabled and trainer_type not in {"policy_gradient", "distillation"}:
+    if enabled and trainer_type != "policy_gradient":
         raise NotImplementedError(
             "Diffusion distillation requires algorithm.trainer_type=policy_gradient (distill_kl) or "
             "'distillation' (TDM)."

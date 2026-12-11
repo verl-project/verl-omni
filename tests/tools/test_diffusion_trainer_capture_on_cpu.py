@@ -419,13 +419,13 @@ def test_native_dataproto_to_tensordict_metadata_transport():
     from verl import DataProto
     from verl.utils import tensordict_utils as tu
 
-    from verl_omni.trainer.diffusion.diffusion_trainer_utils import to_diffusion_worker_tensordict
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
 
     data = DataProto.from_dict(tensors={"all_timesteps": torch.tensor([[900.0]])})
     key = "_diffusion_consistency_capture"
     context = {"run_id": "run", "batch_id": "batch", "global_step": 1}
     data.meta_info[key] = context
-    worker_batch = to_diffusion_worker_tensordict(data)
+    worker_batch = _to_diffusion_worker_tensordict(data)
     assert tu.get_non_tensor_data(worker_batch, key, default=None) == context
     assert data.meta_info[key] == context
 

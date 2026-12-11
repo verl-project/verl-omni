@@ -78,9 +78,6 @@ from verl_omni.workers.engine.lora_export import export_lora_for_sync
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-# Supported device backends for diffusion FSDP engines.
-DIFFUSION_ENGINE_DEVICES = ("cuda", "npu", "xpu", "mlu")
-
 device_name = get_device_name()
 
 

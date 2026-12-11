@@ -28,7 +28,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_M
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    to_diffusion_worker_tensordict,
+    _to_diffusion_worker_tensordict,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
@@ -131,7 +131,7 @@ def test_worker_projection_preserves_driver_batch_and_shared_tensor_storage(incl
     driver_batch = _make_batch(include_responses=include_responses)
     responses = driver_batch.batch.get("responses")
 
-    worker_batch = to_diffusion_worker_tensordict(driver_batch)
+    worker_batch = _to_diffusion_worker_tensordict(driver_batch)
 
     assert "responses" not in worker_batch
     assert ("responses" in driver_batch.batch) is include_responses

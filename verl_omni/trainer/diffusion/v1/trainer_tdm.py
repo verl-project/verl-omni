@@ -28,12 +28,15 @@ from verl.utils.metric import reduce_metrics
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.workers.config import DiffusionTDMConfig
-from verl_omni.workers.config.reward import reward_is_enabled
+from verl_omni.workers.config.reward import reward_scoring_configured
 
 
 @register_diffusion_trainer("tdm")
 class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
     """TDM v1 trainer; the three-role update is delegated to the TDM engine."""
+
+    # Keeps consecutive training steps from reusing each other's microbatch seeds.
+    STEP_SEED_STRIDE = 10_000_019
 
     def __init__(self, config):
         # Instantiate the dataclass so __post_init__ validates the composed config.
@@ -70,14 +73,18 @@ class TDMDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1Sync):
 
     def get_reward_handles(self):
         """Keep configured reward workers for validation; reward-free runs get none."""
-        if not reward_is_enabled(self.config):
+        if not reward_scoring_configured(self.config):
             return None
         return super().get_reward_handles()
+
+    @classmethod
+    def _tdm_step_seed(cls, base_seed: int, global_steps: int) -> int:
+        return int(base_seed) + int(global_steps) * cls.STEP_SEED_STRIDE
 
     def _assign_actor_update_metadata(self, batch_td) -> None:
         """Forward the TDM knobs that the engine reads from the training batch."""
         tdm = self.tdm_config
-        seed = int(self.config.actor_rollout_ref.actor.data_loader_seed) + int(self.global_steps)
+        seed = self._tdm_step_seed(self.config.actor_rollout_ref.actor.data_loader_seed, self.global_steps)
         for key, value in (
             ("tdm_fake_score_lr", float(tdm.fake_score_lr)),
             ("tdm_fake_score_betas", tuple(tdm.fake_score_betas)),

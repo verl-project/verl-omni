@@ -15,10 +15,10 @@
 
 The engine owns the three-role update: a frozen teacher (all LoRA adapters
 disabled), a trainable student adapter, and a trainable fake-score adapter.
-One micro-batch performs a student anchor forward, a fake-score update, the
-CFG teacher and fake-score scoring, and one student surrogate update. Only the
-student forward is differentiable for the surrogate; teacher and fake-score
-targets are detached.
+Each update accumulates a fake-score phase over all micro-batches, steps the
+fake optimizer, then accumulates a student phase against the updated fake score
+and steps the student optimizer. Only the student boundary forward is
+differentiable; teacher and fake-score targets are detached.
 """
 
 import math
@@ -47,10 +47,10 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
 )
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
 
-from .diffusers_impl import DIFFUSION_ENGINE_DEVICES, PPODiffusersFSDPEngine
+from .diffusers_impl import PPODiffusersFSDPEngine
 
 
-@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=list(DIFFUSION_ENGINE_DEVICES))
+@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu", "mlu"])
 class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
     """Diffusers FSDP engine with independent student and fake-score updates."""
 

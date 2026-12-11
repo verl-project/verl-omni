@@ -76,9 +76,9 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     NoOpCheckpointManager,
+    _to_diffusion_worker_tensordict,
     old_policy_decay,
     skip_old_log_prob,
-    to_diffusion_worker_tensordict,
     track_nonfinite_grad_streak,
     validate_distillation_config,
 )
@@ -1233,7 +1233,7 @@ class BaseRayDiffusionTrainer(ABC):
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
         # update actor
-        batch_td = to_diffusion_worker_tensordict(batch)
+        batch_td = _to_diffusion_worker_tensordict(batch)
         # step 2: convert from padding to no-padding
         batch_td = embeds_padding_2_no_padding(batch_td)
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
@@ -1318,7 +1318,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 
     @SkipManager.annotate(role="ref_log_prob")
     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
-        batch_td = to_diffusion_worker_tensordict(batch)
+        batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
         metadata = {
             "compute_loss": False,
@@ -1343,7 +1343,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 
     @SkipManager.annotate(role="old_log_prob")
     def _compute_old_log_prob(self, batch: DataProto) -> tuple[DataProto, Optional[float]]:
-        batch_td = to_diffusion_worker_tensordict(batch)
+        batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
         tu.assign_non_tensor(
             batch_td,
@@ -1697,7 +1697,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
-        batch_td = to_diffusion_worker_tensordict(batch)
+        batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         paired = self.config.algorithm.get("paired_preference", False)
@@ -1740,7 +1740,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     @SkipManager.annotate(role="ref_log_prob")
     def _compute_ref_noise_pred(self, batch: DataProto) -> Optional[DataProto]:
         """Reference transformer output and shared flow tensors."""
-        batch_td = to_diffusion_worker_tensordict(batch)
+        batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
         metadata = {
             "compute_loss": False,

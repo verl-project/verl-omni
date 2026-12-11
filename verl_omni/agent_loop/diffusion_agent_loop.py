@@ -34,7 +34,7 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
-from verl_omni.workers.config.reward import reward_is_enabled
+from verl_omni.workers.config.reward import reward_scoring_configured
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -351,7 +351,7 @@ class DiffusionAgentLoopWorker:
         if (
             output.reward_score is None
             and self.reward_loop_worker_handles is None
-            and not reward_is_enabled(self.config)
+            and not reward_scoring_configured(self.config)
         ):
             # Explicitly reward-free runs (e.g. TDM) still need the driver-side rm_scores key.
             output.reward_score = 0.0
