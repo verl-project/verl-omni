@@ -530,10 +530,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
-            if "self_distill_mask" in data.keys() and "response_mask" in data.keys():
-                from verl_omni.trainer.distillation.losses import attach_self_distillation_batch_stats
-
-                attach_self_distillation_batch_stats(data, self.engine.get_data_parallel_group(), self.device_name)
+            _prepare_loss_batch(self.loss_fn, data, self.engine.get_data_parallel_group(), self.device_name)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -601,10 +598,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
             with adapter_ctx:
-                if compute_loss and "self_distill_mask" in data.keys() and "response_mask" in data.keys():
-                    from verl_omni.trainer.distillation.losses import attach_self_distillation_batch_stats
-
-                    attach_self_distillation_batch_stats(data, self.engine.get_data_parallel_group(), self.device_name)
+                _prepare_loss_batch(loss_function, data, self.engine.get_data_parallel_group(), self.device_name)
                 output = self.engine.infer_batch(data, loss_function=loss_function)
         delta_time = timer.last
 
@@ -1500,6 +1494,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _prepare_loss_batch(
+    loss_fn: Callable | None,
+    data: TensorDict,
+    dp_group: torch.distributed.ProcessGroup | None,
+    device: str,
+) -> None:
+    if loss_fn is None:
+        return
+    target = loss_fn
+    while isinstance(target, partial):
+        target = target.func
+    prepare_batch = getattr(target, "prepare_batch", None)
+    if prepare_batch is not None:
+        prepare_batch(data, dp_group, device)
 
 
 def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:

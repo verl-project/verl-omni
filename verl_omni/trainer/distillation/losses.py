@@ -190,6 +190,8 @@ def attach_self_distillation_batch_stats(
     data: TensorDictBase, dp_group: torch.distributed.ProcessGroup | None, device: str
 ) -> None:
     """Recompute global distilled token and sequence counts for the current batch."""
+    if "self_distill_mask" not in data.keys() or "response_mask" not in data.keys():
+        return
     tokens, seqs = count_self_distillation_targets(data["response_mask"], data["self_distill_mask"])
     if dp_group is not None and torch.distributed.is_initialized() and torch.distributed.get_world_size(dp_group) > 1:
         counts = torch.tensor([tokens, seqs], dtype=torch.long, device=device)
@@ -326,3 +328,6 @@ def omni_distillation_ppo_loss(
         data_format,
         **kwargs,
     )
+
+
+omni_distillation_ppo_loss.prepare_batch = attach_self_distillation_batch_stats
