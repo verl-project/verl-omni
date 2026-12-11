@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 11/25/2026.
+Last updated: 12/11/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -516,6 +516,15 @@ selected per model with `data.custom_cls.name`:
 forwards `[]` as a present-but-empty media stream, which mis-routes the
 sample; the MiniCPM loader normalizes with `images or None` for exactly this
 reason (#858). Placeholder-token expansion and chat-template pitfalls: see §9.
+
+Instructional prompt text belongs in that dataset's parquet preparation
+script (`examples/**/data_process/`). The script writes system messages,
+format instructions, and self-distillation teacher wrappers onto each row.
+Self-distillation reads `extra_info["self_distillation"]`:
+`reprompt_template` contains `{context}`, and `demonstration_template`,
+`feedback_template`, and `reference_template` contain `{text}`. A sample
+that selects teacher context without those templates raises. MMK12 stamps
+them in `examples/gspo_trainer/data_process/mmk12.py`.
 
 ## 9. Common pitfalls
 

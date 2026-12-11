@@ -39,6 +39,7 @@ from verl_omni.workers.config.omni.distillation import SelfDistillationConfig
 __all__ = [
     "MEDIA_BLOCK_SPECS",
     "MEDIA_BLOCK_TYPES",
+    "SELF_DISTILLATION_PROMPT_FIELD",
     "RepromptedTeacherSample",
     "TeacherContextDecision",
     "align_teacher_sequence_outputs",
@@ -61,6 +62,9 @@ MEDIA_BLOCK_SPECS: dict[str, tuple[str, str, str]] = {
 }
 MEDIA_BLOCK_TYPES: frozenset[str] = frozenset(MEDIA_BLOCK_SPECS)
 
+# Dataset parquet scripts stamp teacher-prompt wording under this extra_info key.
+SELF_DISTILLATION_PROMPT_FIELD = "self_distillation"
+
 
 @dataclass(frozen=True)
 class TeacherContextDecision:
@@ -74,6 +78,7 @@ class TeacherContextDecision:
     sibling_index: Optional[int] = None
     sibling_reward: Optional[float] = None
     privileged_text: str = ""
+    reprompt_template: str = ""
 
 
 @dataclass
@@ -134,26 +139,96 @@ def extract_sequence_rewards(rm_scores: torch.Tensor) -> list[float]:
     return [float(row.sum().item()) for row in rm_scores.unbind()]
 
 
+def _prompt_block(extra_info: Any) -> Optional[Mapping[str, Any]]:
+    """Return the dataset-stamped self-distillation prompt block, if present."""
+    row = _unwrap_scalar(extra_info)
+    if not isinstance(row, Mapping):
+        return None
+    block = row.get(SELF_DISTILLATION_PROMPT_FIELD)
+    if not isinstance(block, Mapping):
+        return None
+    return block
+
+
+def _require_prompt_template(template: Any, *, key: str, placeholder: str, index: int) -> str:
+    """Return a dataset prompt template, or raise when the parquet row did not stamp one."""
+    if not isinstance(template, str) or placeholder not in template:
+        raise ValueError(
+            f"Sample {index} is missing extra_info[{SELF_DISTILLATION_PROMPT_FIELD!r}][{key!r}] "
+            f"containing {placeholder!r}. Stamp self-distillation prompt templates in the dataset's "
+            "parquet preparation script."
+        )
+    return template
+
+
+def _apply_text_template(template: Any, text: str, *, key: str, index: int) -> str:
+    """Fill a ``{text}`` section template from the dataset parquet row."""
+    resolved = _require_prompt_template(template, key=key, placeholder="{text}", index=index)
+    return resolved.format(text=text)
+
+
 def format_privileged_context(
     *,
     demonstration: Optional[str] = None,
     feedback: Optional[str] = None,
     reference_solution: Optional[str] = None,
+    demonstration_template: Optional[str] = None,
+    feedback_template: Optional[str] = None,
+    reference_template: Optional[str] = None,
     max_demonstration_chars: int = 4096,
     max_feedback_chars: int = 2048,
+    sample_index: int = 0,
 ) -> str:
-    """Format privileged sibling/feedback/reference text for teacher reprompting."""
+    """Apply dataset section templates to privileged sibling, feedback, or reference text."""
     sections: list[str] = []
     if demonstration:
         clipped = _truncate_text(demonstration.strip(), max_demonstration_chars)
-        sections.append(f"Correct example solution:\n{clipped}")
+        sections.append(
+            _apply_text_template(demonstration_template, clipped, key="demonstration_template", index=sample_index)
+        )
     if reference_solution:
         clipped = _truncate_text(reference_solution.strip(), max_demonstration_chars)
-        sections.append(f"Reference solution:\n{clipped}")
+        sections.append(_apply_text_template(reference_template, clipped, key="reference_template", index=sample_index))
     if feedback:
         clipped = _truncate_text(feedback.strip(), max_feedback_chars)
-        sections.append(f"Verifier feedback:\n{clipped}")
+        sections.append(_apply_text_template(feedback_template, clipped, key="feedback_template", index=sample_index))
     return "\n\n".join(sections)
+
+
+def _compose_privileged_prompt(
+    *,
+    index: int,
+    extra_infos: Optional[Sequence[Any]],
+    demonstration: Optional[str],
+    feedback: Optional[str],
+    reference_solution: Optional[str],
+    max_demonstration_chars: int,
+    max_feedback_chars: int,
+) -> tuple[str, str]:
+    """Format privileged text with the row's parquet prompt templates."""
+    if not demonstration and not feedback and not reference_solution:
+        return "", ""
+    prompt_block = _prompt_block(extra_infos[index]) if extra_infos is not None and index < len(extra_infos) else None
+    privileged = format_privileged_context(
+        demonstration=demonstration,
+        feedback=feedback,
+        reference_solution=reference_solution,
+        demonstration_template=None if prompt_block is None else prompt_block.get("demonstration_template"),
+        feedback_template=None if prompt_block is None else prompt_block.get("feedback_template"),
+        reference_template=None if prompt_block is None else prompt_block.get("reference_template"),
+        max_demonstration_chars=max_demonstration_chars,
+        max_feedback_chars=max_feedback_chars,
+        sample_index=index,
+    )
+    if not privileged:
+        return "", ""
+    reprompt_template = _require_prompt_template(
+        None if prompt_block is None else prompt_block.get("reprompt_template"),
+        key="reprompt_template",
+        placeholder="{context}",
+        index=index,
+    )
+    return privileged, reprompt_template
 
 
 def _lookup_row_field(
@@ -247,7 +322,8 @@ def select_teacher_contexts(
         response_texts: Decoded student responses, one per sample.
         rewards: Sequence-level scalar rewards, one per sample.
         config: ``SelfDistillationConfig`` controlling mode and thresholds.
-        extra_infos: Optional per-sample ``extra_info`` dicts.
+        extra_infos: Optional per-sample ``extra_info`` dicts. Teacher-prompt wording is read
+            from ``extra_info["self_distillation"]`` when a sample has privileged context.
         reward_extra_infos: Optional per-sample ``reward_extra_info`` dicts.
         reward_models: Optional per-sample ``reward_model`` dicts (containing e.g.
             ``ground_truth``).
@@ -299,7 +375,9 @@ def select_teacher_contexts(
         use_demo, use_fb, use_ref = _resolve_mode_privileged_inputs(
             config.mode, sibling_demo, feedback_text, reference_text
         )
-        privileged = format_privileged_context(
+        privileged, reprompt_template = _compose_privileged_prompt(
+            index=idx,
+            extra_infos=extra_infos,
             demonstration=use_demo,
             feedback=use_fb,
             reference_solution=use_ref,
@@ -325,6 +403,7 @@ def select_teacher_contexts(
                 sibling_index=sibling_idx if use_demo is not None else None,
                 sibling_reward=sibling_reward if use_demo is not None else None,
                 privileged_text=privileged,
+                reprompt_template=reprompt_template,
             )
         )
 
@@ -501,6 +580,7 @@ def build_multimodal_teacher_prompt(
     mm_processor_kwargs: Optional[Mapping[str, Any]] = None,
     config: Optional[SelfDistillationConfig] = None,
     max_prompt_tokens: Optional[int] = None,
+    reprompt_template: str = "{context}",
 ) -> RepromptedTeacherSample:
     """Build a tokenized multimodal teacher prompt while preserving media blocks and payloads.
 
@@ -513,6 +593,8 @@ def build_multimodal_teacher_prompt(
     cfg = config or SelfDistillationConfig(enabled=True)
     mm_data = dict(multi_modal_data or {})
     proc_kwargs = dict(mm_processor_kwargs or {})
+    if privileged_text and "{context}" not in reprompt_template:
+        raise ValueError("reprompt_template must contain a '{context}' placeholder.")
 
     budget_candidates = [b for b in (cfg.max_reprompt_tokens, max_prompt_tokens) if b is not None]
     effective_budget: Optional[int] = min(budget_candidates) if budget_candidates else None
@@ -520,7 +602,7 @@ def build_multimodal_teacher_prompt(
 
     fitted_text, trimmed, context_retained = _fit_privileged_text_to_budget(
         privileged_text,
-        reprompt_template=cfg.reprompt_template,
+        reprompt_template=reprompt_template,
         tokenizer=tokenizer,
         allowed_added_tokens=allowed_added_tokens,
     )
@@ -538,7 +620,7 @@ def build_multimodal_teacher_prompt(
     teacher_messages = reprompt_multimodal_messages(
         raw_prompt,
         fitted_text,
-        reprompt_template=cfg.reprompt_template,
+        reprompt_template=reprompt_template,
     )
     teacher_prompt_ids = _tokenize_teacher_prompt(
         teacher_messages,
@@ -553,7 +635,7 @@ def build_multimodal_teacher_prompt(
         tighter_added = (allowed_added_tokens if allowed_added_tokens is not None else 0) - overshoot
         fitted_text, _, context_retained = _fit_privileged_text_to_budget(
             privileged_text,
-            reprompt_template=cfg.reprompt_template,
+            reprompt_template=reprompt_template,
             tokenizer=tokenizer,
             allowed_added_tokens=tighter_added,
         )
@@ -562,7 +644,7 @@ def build_multimodal_teacher_prompt(
             teacher_messages = reprompt_multimodal_messages(
                 raw_prompt,
                 fitted_text,
-                reprompt_template=cfg.reprompt_template,
+                reprompt_template=reprompt_template,
             )
             teacher_prompt_ids = _tokenize_teacher_prompt(
                 teacher_messages,

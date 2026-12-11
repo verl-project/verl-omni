@@ -152,6 +152,23 @@ class _DummyOmniProcessor:
         return {"input_ids": torch.tensor([ids], dtype=torch.long)}
 
 
+def _prompt_extra(*rows: dict | None) -> list[dict]:
+    """Stamp identity self-distillation templates onto extra_info rows."""
+    block = {
+        "reprompt_template": "{context}",
+        "demonstration_template": "{text}",
+        "feedback_template": "{text}",
+        "reference_template": "{text}",
+    }
+    extras: list[dict] = []
+    for row in rows:
+        extra = {"self_distillation": dict(block)}
+        if row:
+            extra.update(row)
+        extras.append(extra)
+    return extras
+
+
 class TestPrivilegedContextSelection:
     def test_sdpo_selects_winning_sibling_and_respects_self_exclusion(self):
         cfg = SelfDistillationConfig(
@@ -165,6 +182,7 @@ class TestPrivilegedContextSelection:
             rewards=[0.0, 1.0, 0.2, 0.0, 0.0],
             response_texts=["wrong_a", "right_b", "wrong_c", "fail_d", "fail_e"],
             config=cfg,
+            extra_infos=_prompt_extra(None, None, None, None, None),
         )
         # g1: sample 0 and 2 use winner sample 1; sample 1 excludes itself -> fallback.
         assert decisions[0].has_context is True
@@ -194,6 +212,7 @@ class TestPrivilegedContextSelection:
             rewards=[0.6, 0.95, 0.0],
             response_texts=["ok_sol", "best_sol", "bad_sol"],
             config=cfg,
+            extra_infos=_prompt_extra(None, None, None),
         )
         assert [d.sibling_index for d in decisions] == [1, 1, 1]
         assert all(d.demonstration == "best_sol" for d in decisions)
@@ -206,6 +225,7 @@ class TestPrivilegedContextSelection:
             response_texts=["ans_1", "ans_2"],
             config=cfg,
             reward_extra_infos=[{"feedback": "Unit mismatch: expected meters."}, {}],
+            extra_infos=_prompt_extra(None, None),
         )
         assert decisions[0].has_context is True
         assert decisions[0].source == "feedback"
@@ -220,7 +240,7 @@ class TestPrivilegedContextSelection:
             response_texts=["guess_1", "guess_2"],
             config=cfg,
             reward_models=[{"ground_truth": "42"}, {}],
-            extra_infos=[{}, {"ground_truth": "audio shows siren"}],
+            extra_infos=_prompt_extra({}, {"ground_truth": "audio shows siren"}),
         )
         assert decisions[0].has_context is True
         assert decisions[0].source == "reference"
@@ -236,6 +256,7 @@ class TestPrivilegedContextSelection:
             response_texts=["wrong", "winner", "only_wrong"],
             config=cfg,
             reward_models=[{"ground_truth": "ref_1"}, {"ground_truth": "ref_1"}, {"ground_truth": "ref_2"}],
+            extra_infos=_prompt_extra(None, None, None),
         )
         assert decisions[0].source == "sibling"
         assert decisions[0].demonstration == "winner"
@@ -244,6 +265,38 @@ class TestPrivilegedContextSelection:
         assert decisions[1].reference_solution == "ref_1"
         assert decisions[2].source == "reference"
         assert decisions[2].reference_solution == "ref_2"
+
+    def test_selected_context_requires_parquet_prompt_templates(self):
+        cfg = SelfDistillationConfig(enabled=True, mode="sdpo", dont_reprompt_on_self_success=False)
+        with pytest.raises(ValueError, match="parquet preparation script"):
+            select_teacher_contexts(
+                uids=["g1", "g1"],
+                rewards=[1.0, 0.0],
+                response_texts=["right", "wrong"],
+                config=cfg,
+            )
+
+    def test_prompt_templates_come_from_extra_info(self):
+        cfg = SelfDistillationConfig(enabled=True, mode="opsd")
+        decisions = select_teacher_contexts(
+            uids=["u1"],
+            rewards=[0.0],
+            response_texts=["guess"],
+            config=cfg,
+            reward_models=[{"ground_truth": "42"}],
+            extra_infos=[
+                {
+                    "self_distillation": {
+                        "reprompt_template": "HINT {context}",
+                        "reference_template": "Answer: {text}",
+                        "demonstration_template": "{text}",
+                        "feedback_template": "{text}",
+                    }
+                }
+            ],
+        )
+        assert decisions[0].privileged_text == "Answer: 42"
+        assert decisions[0].reprompt_template == "HINT {context}"
 
     def test_extract_sequence_rewards_jagged_nested(self):
         nested_rm = torch.nested.as_nested_tensor([torch.tensor([0.0, 1.0]), torch.tensor([0.5])], layout=torch.jagged)
@@ -355,8 +408,7 @@ class TestMultimodalReprompting:
         assert res.trimmed_context is True
 
     def test_reprompt_string_prompt_fallback(self):
-        cfg = SelfDistillationConfig(enabled=True, mode="opsd")
-        out = reprompt_multimodal_messages("Solve 2+2.", "Reference: 4", reprompt_template=cfg.reprompt_template)
+        out = reprompt_multimodal_messages("Solve 2+2.", "Reference: 4", reprompt_template="{context}")
         assert isinstance(out, str)
         assert out.startswith("Solve 2+2.")
         assert "Reference: 4" in out
@@ -669,6 +721,7 @@ class TestSelfDistillationTrainerWiring:
                     layout=torch.jagged,
                 ),
                 "uid": NonTensorStack("g1", "g1", "g2"),
+                "extra_info": NonTensorStack(*_prompt_extra(None, None, None)),
                 "raw_prompt": NonTensorStack(raw_mm_prompt, raw_mm_prompt, raw_text_prompt),
                 "multi_modal_data": NonTensorStack(
                     {"images": ["pil_img_0"], "audios": ["wav_aud_0"]},
@@ -787,6 +840,7 @@ class TestSelfDistillationTrainerWiring:
                 "response_mask": torch.nested.as_nested_tensor([torch.ones_like(r0)], layout=torch.jagged),
                 "rm_scores": torch.nested.as_nested_tensor([torch.tensor([0.0])], layout=torch.jagged),
                 "uid": NonTensorStack("u1"),
+                "extra_info": NonTensorStack(*_prompt_extra(None)),
                 "raw_prompt": NonTensorStack([{"role": "user", "content": "q1"}]),
                 "reward_model": NonTensorStack({"ground_truth": "42"}),
             },
@@ -1002,6 +1056,7 @@ class TestSelfDistillationTrainerWiring:
                 "response_mask": torch.nested.as_nested_tensor([torch.ones_like(r0)], layout=torch.jagged),
                 "rm_scores": torch.nested.as_nested_tensor([torch.tensor([0.0])], layout=torch.jagged),
                 "uid": NonTensorStack("u1"),
+                "extra_info": NonTensorStack(*_prompt_extra(None)),
                 "raw_prompt": NonTensorStack([{"role": "user", "content": "q1"}]),
                 "reward_model": NonTensorStack({"ground_truth": "42"}),
             },
@@ -1242,6 +1297,7 @@ class TestSelfDistillationTrainerWiring:
                     [torch.tensor([0.0]), torch.tensor([0.0])], layout=torch.jagged
                 ),
                 "uid": NonTensorStack("u0", "u1"),
+                "extra_info": NonTensorStack(*_prompt_extra(None, None)),
                 "raw_prompt": NonTensorStack(
                     [{"role": "user", "content": "q0"}],
                     [{"role": "user", "content": "q1"}],
@@ -1407,7 +1463,7 @@ class TestSelfDistillationTrainerWiring:
                 return self.encode(text) if tokenize else text
 
         tok = _OvershootTokenizer()
-        cfg = SelfDistillationConfig(enabled=True, mode="opsd", reprompt_template=" CTX: {context}")
+        cfg = SelfDistillationConfig(enabled=True, mode="opsd")
         student_ids = tok.encode("<user> q <assistant>")
         raw_prompt = [{"role": "user", "content": "q"}]
         # Allow enough budget that the 1-pass shrink still fits within max_prompt_tokens.
@@ -1419,6 +1475,7 @@ class TestSelfDistillationTrainerWiring:
             tokenizer=tok,
             config=cfg,
             max_prompt_tokens=max_tokens,
+            reprompt_template=" CTX: {context}",
         )
         assert res.context_retained is True
         assert res.trimmed_context is True
@@ -1432,13 +1489,12 @@ class TestSelfDistillationTrainerWiring:
             tokenizer=tok,
             config=cfg,
             max_prompt_tokens=len(student_ids) + 3,
+            reprompt_template=" CTX: {context}",
         )
         assert tight.context_retained is False
         assert tight.teacher_prompt_ids == student_ids
 
-    def test_update_actor_reads_rollout_correction_score_centering_and_template_unified(self):
-        from pathlib import Path
-
+    def test_update_actor_reads_rollout_correction_score_centering(self):
         trainer = OmniPPOTrainerSync.__new__(OmniPPOTrainerSync)
         trainer.config = OmegaConf.create(
             {
@@ -1469,9 +1525,3 @@ class TestSelfDistillationTrainerWiring:
         batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
         trainer._update_actor(batch, {})
         assert batch.extra_info["score_centering"] is True
-
-        # Verify SelfDistillationConfig default template matches YAML defaults.
-        repo_root = Path(__file__).resolve().parents[3]
-        for yaml_name in ("omni_trainer.yaml", "omni_megatron_trainer.yaml"):
-            cfg = OmegaConf.load(repo_root / "verl_omni" / "trainer" / "config" / yaml_name)
-            assert cfg.distillation.self_teacher.reprompt_template == SelfDistillationConfig().reprompt_template

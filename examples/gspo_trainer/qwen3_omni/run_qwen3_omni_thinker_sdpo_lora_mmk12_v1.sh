@@ -4,7 +4,8 @@
 # (distillation.nnodes=0, distillation.n_gpus_per_node=0) rather than launching a
 # separate teacher pool.
 #
-# Data preparation (run once):
+# Data preparation (run once). mmk12.py stamps the teacher prompt templates into
+# extra_info; regenerate an existing parquet before training.
 #   pip install math-verify
 #   python examples/gspo_trainer/data_process/mmk12.py \
 #       --local_dataset_path <path_to_raw_mmk12> \
