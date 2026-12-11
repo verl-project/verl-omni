@@ -270,6 +270,7 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
                 negative_prompt_ids=negative_prompt_ids,
                 extra_prompt_ids=extra_prompt_ids,
                 negative_extra_prompt_ids=negative_extra_prompt_ids,
+                **({"prompt_extra": prepared.prompt_extra} if prepared.prompt_extra is not None else {}),
             )
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1

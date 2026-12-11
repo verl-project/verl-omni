@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +66,7 @@ class DiffusionPreparedPrompt:
     videos: Any
     audios: Any
     sampling_params: dict[str, Any]
+    prompt_extra: Mapping[str, Any] | None = None
 
 
 def resolve_diffusion_architecture(model: Any) -> str | None:

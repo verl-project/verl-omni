@@ -60,6 +60,19 @@ class TestOmniRolloutRequest:
         assert request.media == (MediaInput("image", ["img"]), MediaInput("audio", ["aud"]))
         assert request.multi_modal_data() == {"image": ["img"], "audio": ["aud"]}
 
+    def test_raw_text_is_per_request_and_preserves_other_prompt_fields(self):
+        extra = {"prompt_text": "edit", "negative_prompt_text": ""}
+        request = OmniRolloutRequest.from_generate_kwargs(
+            prompt_ids=[1], extra_prompt_ids={"clip": [2]}, image_data=["image"], prompt_extra=extra
+        )
+        assert request.to_diffusion_prompt() == {
+            "prompt_ids": [1],
+            "multi_modal_data": {"image": ["image"]},
+            "extra_args": {**extra, "extra_prompt_ids": {"clip": [2]}},
+        }
+        assert extra == {"prompt_text": "edit", "negative_prompt_text": ""}
+        assert OmniRolloutRequest.from_generate_kwargs(prompt_ids=[1]).to_diffusion_prompt() == {"prompt_ids": [1]}
+
     def test_empty_list_is_a_present_stream(self):
         # An empty list is a present-but-empty stream (matches legacy behavior),
         # while None means the stream is absent.

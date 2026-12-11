@@ -670,7 +670,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         nested tensor's jagged dim-0, so restore them to dense padded tensors and
         validate the declared row counts against the validity mask.
         """
-        for key in ("condition_video_rows", "condition_audio_rows"):
+        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
                 continue

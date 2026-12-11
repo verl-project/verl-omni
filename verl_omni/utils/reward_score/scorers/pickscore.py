@@ -51,6 +51,7 @@ class PickScoreScorer(RewardScorer):
         processor_path: CLIP processor for prompt/image preprocessing
             (default ``laion/CLIP-ViT-H-14-laion2B-s32B-b79K``).
         dtype: weights dtype at load (default ``torch.float32``).
+        composite_alpha_on_white: Flatten RGBA previews over white before scoring.
     """
 
     max_batch_size = _frozen._MAX_BATCH_SIZE
@@ -61,10 +62,12 @@ class PickScoreScorer(RewardScorer):
         model_path: str = _frozen._MODEL_PATH,
         processor_path: str = _frozen._PROCESSOR_PATH,
         dtype: torch.dtype = torch.float32,
+        composite_alpha_on_white: bool = False,
     ):
         self.model_path = model_path
         self.processor_path = processor_path
         self.dtype = dtype
+        self._alpha_background = (255, 255, 255) if composite_alpha_on_white else None
         self._inferencer: _frozen._PickScoreInferencer | None = None
 
     def load(self, device: Any) -> None:
@@ -103,11 +106,13 @@ class PickScoreScorer(RewardScorer):
             results[index] = {"score": raw_score, "pickscore_raw": raw_score}
         return results
 
-    @staticmethod
-    def _prepare_request(request: dict[str, Any]) -> tuple[str, float, Image.Image]:
+    def _prepare_request(self, request: dict[str, Any]) -> tuple[str, float, Image.Image]:
         """Decode one request into a ``(prompt, score_divisor, image)`` triple."""
         image = _frozen.decoded_reward_image(
-            request.get("solution_image"), request.get("extra_info"), scorer="PickScore"
+            request.get("solution_image"),
+            request.get("extra_info"),
+            scorer="PickScore",
+            alpha_background=self._alpha_background,
         )
         score_divisor = request.get("score_divisor", 26.0)
         if isinstance(score_divisor, bool) or not isinstance(score_divisor, int | float):
