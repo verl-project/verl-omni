@@ -202,11 +202,13 @@ Lint setup and the commands to run it are in [CONTRIBUTING.md](https://github.co
 
 If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Do not edit workflow YAML.
 
-| Workflow | When to use |
+| Workflow / job | When to use |
 |---|---|
 | `cpu_unit_tests.yml` | New tests that run without a GPU (file name must end with `_on_cpu.py`) |
 | `gpu_smoke.yml` | GPU-requiring tests for trainer, worker, rollout, or agent-loop changes |
 | `sanity.yml` | Static / import-level checks under `tests/special_sanity/` |
+| `l3_nightly.yml` | Tiny-random numerical / perf nightly (see {doc}`contributing/ci_cd`) |
+| `l4_convergence.yml` | Real-weight recipe precision job (`workflow_dispatch` on 8-GPU; PR label `L4-npu-ci` on 8-NPU) |
 
 For GPU smoke tests, see {doc}`contributing/gpu_smoke_tests` for how to register
 tests in the right group and run them locally.
