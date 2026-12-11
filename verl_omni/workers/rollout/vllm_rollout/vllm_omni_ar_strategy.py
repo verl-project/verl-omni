@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import yaml
 from verl.utils.device import get_visible_devices_keyword
+from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
 from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs, get_vllm_max_lora_rank
@@ -112,11 +113,41 @@ class ARStrategy(OmniStrategyBase):
             config.expert_parallel_size = 1
         reject_engine_side_expert_parallel(self._omni_engine_kwargs())
         pipeline_name, pipeline_mode = self._pipeline_selection()
+        self._validate_routing_replay()
         self._expert_parallel_stage_ids = self._resolve_expert_parallel_stage_ids(pipeline_name, pipeline_mode)
 
     def _omni_engine_kwargs(self) -> Any:
         """Return the configured ``engine_kwargs.vllm_omni`` mapping."""
         return (self.server.config.engine_kwargs or {}).get("vllm_omni", {}) or {}
+
+    def _routing_replay_enabled(self) -> bool:
+        """Whether R3 rollout routing replay is requested."""
+        return bool(getattr(self.server.config, "enable_rollout_routing_replay", False))
+
+    def _validate_routing_replay(self) -> None:
+        """Reject configuration that cannot produce replayable rollout routes.
+
+        vLLM keys routed-expert rows by prefix-cache block hash, so R3 requires
+        prefix caching and PP=1.
+        """
+        if not self._routing_replay_enabled():
+            return
+        config = self.server.config
+        enable_prefix_caching = self._omni_engine_kwargs().get("enable_prefix_caching")
+        if enable_prefix_caching is None:
+            enable_prefix_caching = getattr(config, "enable_prefix_caching", True)
+        if not enable_prefix_caching:
+            raise ValueError(
+                "actor_rollout_ref.rollout.enable_rollout_routing_replay requires "
+                "effective enable_prefix_caching=True: vLLM binds routed-expert rows to prefix-cache block hashes. "
+                "Check both actor_rollout_ref.rollout.enable_prefix_caching and "
+                "actor_rollout_ref.rollout.engine_kwargs.vllm_omni.enable_prefix_caching."
+            )
+        if int(getattr(config, "pipeline_model_parallel_size", 1) or 1) != 1:
+            raise ValueError(
+                "actor_rollout_ref.rollout.enable_rollout_routing_replay requires "
+                "pipeline_model_parallel_size=1: vLLM rejects routed-experts capture with PP > 1."
+            )
 
     def _pipeline_selection(self) -> tuple[Any, str]:
         """Return the configured ``(pipeline_name, pipeline_mode)``."""
@@ -210,6 +241,13 @@ class ARStrategy(OmniStrategyBase):
                 hf_overrides.update(adapter_overrides)
                 engine_kwargs["hf_overrides"] = hf_overrides
 
+        if self._routing_replay_enabled() and self._rollout_adapter is None:
+            raise NotImplementedError(
+                "actor_rollout_ref.rollout.enable_rollout_routing_replay requires a registered "
+                "vLLM-Omni rollout pipeline (engine_kwargs.vllm_omni.pipeline_name): the generated "
+                "per-stage deploy config is what selects Model Runner V2 for routed-experts capture."
+            )
+
         stage_init_timeout = engine_kwargs.get("stage_init_timeout") or engine_kwargs.get("stage-init-timeout")
         init_timeout = engine_kwargs.get("init_timeout") or engine_kwargs.get("init-timeout")
         if stage_init_timeout is not None and init_timeout is None:
@@ -247,6 +285,25 @@ class ARStrategy(OmniStrategyBase):
         self._policy_stage_index = stage_ids.index(policy_stage_id)
         self._num_stages = len(stages)
         self._policy_sampling_constraints = dict(stages[self._policy_stage_index].sampling_constraints)
+
+        routing_replay = self._routing_replay_enabled()
+        if routing_replay:
+            # R3 routes are captured by the policy stage's engine and must line
+            # up with the policy token sequence the trainer replays.
+            if len(stages) != 1:
+                raise NotImplementedError(
+                    "actor_rollout_ref.rollout.enable_rollout_routing_replay currently supports "
+                    f"single-stage AR pipelines only; pipeline_mode={pipeline_mode!r} has "
+                    f"{len(stages)} stages."
+                )
+            policy_stage = stages[self._policy_stage_index]
+            if not policy_stage.final_output or policy_stage.execution_type != StageExecutionType.LLM_AR:
+                raise NotImplementedError(
+                    "actor_rollout_ref.rollout.enable_rollout_routing_replay requires the policy stage "
+                    "to be the pipeline's final autoregressive output stage; "
+                    f"pipeline_mode={pipeline_mode!r} sets final_output={policy_stage.final_output} and "
+                    f"execution_type={policy_stage.execution_type}."
+                )
 
         weight_sync_stage_ids = adapter_cls.weight_sync_stage_ids(pipeline_mode=pipeline_mode)
         if weight_sync_stage_ids is not None:
@@ -322,6 +379,10 @@ class ARStrategy(OmniStrategyBase):
                     # the ranks the stage already spans; the size itself is not a
                     # world dimension, so only opted-in stages get the flag.
                     **({"enable_expert_parallel": True} if stage.stage_id in expert_parallel_stage_ids else {}),
+                    # Routed-experts capture (R3) lives on the vLLM Model Runner V2
+                    # aux-output connector; routing replay is single-stage, so the
+                    # only stage is the policy stage.
+                    **({"model_runner": "v2"} if routing_replay else {}),
                     "engine_extras": stage_extras[stage.stage_id],
                 }
                 for stage in stages
@@ -372,6 +433,11 @@ class ARStrategy(OmniStrategyBase):
         for key, value in omni_kwargs.items():
             if key in engine_args and value is not None:
                 engine_args[key] = value
+
+        if self._routing_replay_enabled():
+            # Routed-experts capture is requested by the rollout config and must
+            # survive the engine_kwargs overrides above.
+            engine_args["enable_return_routed_experts"] = True
 
         if isinstance(engine_args.get("compilation_config"), dict):
             engine_args["compilation_config"] = _drop_none_mapping_values(engine_args["compilation_config"])
@@ -426,6 +492,12 @@ class ARStrategy(OmniStrategyBase):
             effective_prompt_ids = prompt["prompt_token_ids"]
         else:
             effective_prompt_ids = prompt_ids
+        if self._routing_replay_enabled():
+            prompt_ids_match = normalize_token_ids(effective_prompt_ids) == normalize_token_ids(prompt_ids)
+            if not prompt_ids_match:
+                raise NotImplementedError(
+                    "R3 routing replay requires prepare_engine_prompt() to preserve prompt_token_ids exactly."
+                )
         max_possible_tokens = self.server.config.max_model_len - len(effective_prompt_ids)
         if max_possible_tokens <= 0:
             raise ValueError(
@@ -455,6 +527,14 @@ class ARStrategy(OmniStrategyBase):
         if getattr(self.server.config, "full_determinism", False) and sampling_params.get("seed") is None:
             sampling_params["seed"] = getattr(self.server.config, "seed", 42)
         return_hidden = bool(sampling_params.pop("return_hidden_states", False))
+        if self._routing_replay_enabled():
+            routed_experts_prompt_start = sampling_params.get("routed_experts_prompt_start", 0)
+            if routed_experts_prompt_start != 0:
+                raise ValueError(
+                    "R3 routing replay requires routed_experts_prompt_start=0 to capture routes for the full sequence, "
+                    f"got {routed_experts_prompt_start!r}."
+                )
+            sampling_params["routed_experts_prompt_start"] = 0
         policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         if self._rollout_output_modalities is not None or self._num_stages > 1:
             # A multi-stage engine requires one sampling-params entry per stage,
@@ -530,6 +610,14 @@ class ARStrategy(OmniStrategyBase):
                 )
         return final_res
 
+    @staticmethod
+    def _extract_routed_experts(req_output: Any) -> Any:
+        """Return the terminal ``routed_experts`` array, if the engine sent one."""
+        outputs = getattr(req_output, "outputs", None)
+        if not outputs:
+            return None
+        return getattr(outputs[0], "routed_experts", None)
+
     def process_output(
         self,
         final_res: Any,
@@ -578,9 +666,22 @@ class ARStrategy(OmniStrategyBase):
         stop_reason = self._map_stop_reason(finish_reason)
         num_preempted = self._extract_num_preempted(req_output)
 
+        routed_experts = None
+        if self._routing_replay_enabled():
+            routed_experts = self._extract_routed_experts(req_output)
+            if routed_experts is None and stop_reason != "aborted":
+                # R3 must not silently degrade: the trainer would otherwise
+                # replay another micro-batch's routes or run without replay.
+                raise RuntimeError(
+                    "rollout.enable_rollout_routing_replay=True but the vLLM-Omni engine returned "
+                    "no 'routed_experts' on the completion output; routed-experts capture requires "
+                    "Model Runner V2 with the aux-output connector."
+                )
+
         return TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
+            routed_experts=routed_experts,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,
