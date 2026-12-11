@@ -17,6 +17,7 @@ import time
 
 import ray
 import transfer_queue as tq
+from omegaconf import OmegaConf
 from verl.utils.debug import marked_timer
 
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
@@ -46,7 +47,9 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
         )
 
     def on_train_begin(self):
-        """Top up warmup without duplicating restored prompt groups."""
+        """Top up warmup without duplicating restored or replayed prompt groups."""
+        if OmegaConf.select(self.config, "skip.rollout_tq.enable", default=False):
+            return
         # Restored terminal groups count toward warmup as well as in-flight groups.
         items = (tq.kv_list("train") or {}).get("train", {})
         queued = sum(tag.get("is_prompt", False) for tag in items.values())
