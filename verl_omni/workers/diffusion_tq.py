@@ -17,6 +17,7 @@ import torch
 import transfer_queue as tq
 from tensordict import TensorDict
 
+from verl_omni.tools.tq_trace import trace_consumer
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS, DiffusionTrajectoryFieldsConfig
 from verl_omni.workers.utils.padding import diffusion_sequence_fields, embeds_padding_2_no_padding
 
@@ -58,16 +59,22 @@ def materialize_diffusion_trajectory(data: TensorDict, fields: DiffusionTrajecto
         return data
 
     keys = data.get(DIFFUSION_TQ_KEYS).tolist()
-    unique_keys = list(dict.fromkeys(keys))
-    fetched = tq.kv_batch_get(keys=unique_keys, partition_id="train", select_fields=fields.required + fields.optional)
-    if missing := set(fields.required).difference(fetched.keys()):
-        raise ValueError(f"Missing required diffusion trajectory fields: {sorted(missing)}")
-    # TQ drops missing keys when other requested rows still exist.
-    if len(fetched) != len(unique_keys):
-        raise ValueError(f"Diffusion trajectory row count mismatch: expected {len(unique_keys)}, got {len(fetched)}")
-    trajectory = _dense_trajectory_fields(fetched.exclude(*data.keys()))
-    # TQ returns rows in request order. Only padded shards with duplicate keys need a gather.
-    if len(keys) != len(unique_keys):
-        positions = {key: index for index, key in enumerate(unique_keys)}
-        trajectory = trajectory[[positions[key] for key in keys]]
-    return embeds_padding_2_no_padding(data.exclude(DIFFUSION_TQ_KEYS).update(trajectory))
+    with trace_consumer("worker.trajectory", keys):
+        unique_keys = list(dict.fromkeys(keys))
+        if not fields.required:
+            raise ValueError("Deferred diffusion rows require at least one required trajectory field")
+        selected = fields.required + [name for name in fields.optional if name not in data.keys()]
+        fetched = tq.kv_batch_get(keys=unique_keys, partition_id="train", select_fields=selected)
+        if missing := set(fields.required).difference(fetched.keys()):
+            raise ValueError(f"Missing required diffusion trajectory fields: {sorted(missing)}")
+        # TQ drops missing keys when other requested rows still exist.
+        if len(fetched) != len(unique_keys):
+            raise ValueError(
+                f"Diffusion trajectory row count mismatch: expected {len(unique_keys)}, got {len(fetched)}"
+            )
+        trajectory = _dense_trajectory_fields(fetched.exclude(*data.keys()))
+        # TQ returns rows in request order. Only padded shards with duplicate keys need a gather.
+        if len(keys) != len(unique_keys):
+            positions = {key: index for index, key in enumerate(unique_keys)}
+            trajectory = trajectory[[positions[key] for key in keys]]
+        return embeds_padding_2_no_padding(data.exclude(DIFFUSION_TQ_KEYS).update(trajectory))

@@ -579,6 +579,9 @@ Omni models get the same support through verl's `TaskRunnerV1`
 (`python -m verl_omni.trainer.main_omni`); omni inherits verl's TransferQueue
 setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
 
+To measure per-consumer fields, tensor storage and serialized message sizes, see
+[Trace V1 media traffic through TransferQueue](../perf/tq_trace.md).
+
 ## Important settings
 
 - `trainer.use_v1` (default `true` since v0.3.0) selects the V1 trainer; setting
