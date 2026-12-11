@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 11/25/2026.
+Last updated: 12/11/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -469,14 +469,14 @@ The omni config defaults to verl's `single_turn_agent`; pick per run:
 | `omni_single_turn_agent` | an autoregressive Talker stage whose rollout adapter must map model-native output to the Talker policy sequence (see §5) |
 | `image_gen_tool_agent` | multi-turn tool/image-gen agents — [`docs/advanced/multi_turn_image_agents.md`](../advanced/multi_turn_image_agents.md). It must be the configured **default**, not a per-sample override: the tool and Hermes-format binding happens at worker init only when `default_agent_loop == image_gen_tool_agent` (`verl_omni/agent_loop/omni_agent_loop.py`) |
 
-**Extend before you register.** Model-specific rollout behavior belongs in the
-rollout adapter hooks (`postprocess_agent_loop_output`, §3), not in a copied
-loop — the loops in `verl_omni/agent_loop/` are shared, model-agnostic core.
-Registering a new loop is a last resort: the `@register("name")` subclass
-lives in the model's pipeline package and must be imported by
-`verl_omni/agent_loop/__init__.py` so the decorator fires (do not re-export it
-from the package `__init__` — import cycle). Precedents: `ltx2_flow_grpo`,
-`minimax_h3_diffusion_nft`.
+**Extend the shared loop.** Model-specific rollout behavior belongs in a
+pipeline hook. An omni Talker stage overrides `postprocess_agent_loop_output`
+(§3). A diffusion model whose prompt contract differs from Continuous Token
+registers a prompt preparer for its architecture — see "Architecture prompt
+preparer" in
+[`integrating_a_diffusion_model.md`](integrating_a_diffusion_model.md). The
+loops in `verl_omni/agent_loop/` stay shared. Do not register a per-model
+agent loop.
 
 ## 7. Wire rewards
 
@@ -516,6 +516,11 @@ selected per model with `data.custom_cls.name`:
 forwards `[]` as a present-but-empty media stream, which mis-routes the
 sample; the MiniCPM loader normalizes with `images or None` for exactly this
 reason (#858). Placeholder-token expansion and chat-template pitfalls: see §9.
+
+Instructional prompt text belongs in that dataset's parquet preparation
+script (`examples/**/data_process/`). The script writes system messages,
+format instructions, and task-specific wrappers onto each row. Training
+and rollout read those fields from the parquet.
 
 ## 9. Common pitfalls
 

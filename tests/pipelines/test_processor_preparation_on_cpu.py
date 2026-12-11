@@ -263,22 +263,28 @@ def test_processor_preparation_rejects_wrong_encoder(processor_checkpoint):
 
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
 @pytest.mark.parametrize("negative", [None, "blurry text", " "])
-def test_raw_text_agent_transports_original_prompt_and_images(nrefs, negative):
+def test_qwen21_prompt_hook_transports_original_prompt_and_images(nrefs, negative):
     async def run():
         references = [Image.new("RGBA", (96 + i, 64), (10, 20, 30, 80)) for i in range(nrefs)]
         content = [{"type": "image", "image": image} for image in references]
         content.append({"type": "text", "text": "edit this image"})
         agent = object.__new__(DiffusionSingleTurnAgentLoop)
         agent.rollout_config = SimpleNamespace(
-            prompt_input_mode="raw_text",
             prompt_length=32768,
             enable_prompt_embed_cache=False,
             enable_prompt_embed_cache_routing_affinity=False,
         )
+        agent.loop = asyncio.get_running_loop()
+        agent.dataset_cls = None
+        agent.data_config = {}
+        agent.extra_tokenizer_map = {}
+        agent._diffusion_prompt_preparer = agent._lookup_prompt_preparer("QwenImage21Pipeline", "diffusion_nft")
+        assert agent._diffusion_prompt_preparer is not None
         agent.tokenizer = Mock()
         agent.tokenizer.encode.return_value = [1, 2, 3]
         agent.processor = Mock()
         agent.process_multi_modal_info = AsyncMock()
+        agent._assert_mm_supported = Mock()
         agent.ct_build_initial_tokens = AsyncMock()
         agent._get_mm_processor_kwargs = Mock(return_value={})
         output = SimpleNamespace(
@@ -301,6 +307,7 @@ def test_raw_text_agent_transports_original_prompt_and_images(nrefs, negative):
         assert sent["prompt_extra"] == extras
         agent.processor.assert_not_called()
         agent.process_multi_modal_info.assert_not_awaited()
+        agent._assert_mm_supported.assert_not_called()
         agent.ct_build_initial_tokens.assert_not_awaited()
 
     asyncio.run(run())

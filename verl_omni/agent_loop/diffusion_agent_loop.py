@@ -285,6 +285,8 @@ class DiffusionAgentLoopWorker:
             data_config=DictConfigWrap(self.config.data),
             hf_model_type=self.hf_model_type,
             extra_tokenizer_map=self.model_config.extra_tokenizer_map,
+            model_architecture=self.model_config.architecture,
+            model_algorithm=self.model_config.algorithm,
         )
         output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
         return await self._agent_loop_postprocess(output, validate=validate, **kwargs)

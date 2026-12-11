@@ -525,6 +525,34 @@ def test_ar_strategy_prepares_sampling_params_for_nonzero_policy_stage():
     assert strategy._rollout_fields_by_request_id == {}
 
 
+def test_ar_empty_abort_returns_aborted_without_reading_logprobs():
+    strategy = ARStrategy(SimpleNamespace(global_steps=3, model_config=SimpleNamespace(true_on_policy=False)))
+    params = SimpleNamespace(logprobs=0, prompt_logprobs=0)
+    aborted = []
+    for request_id in ("ext-1-stage0", "ext-1-stage1"):
+        empty = SimpleNamespace(token_ids=[], logprobs=None, finish_reason="abort", num_preempted=0)
+        final = SimpleNamespace(
+            request_id=request_id,
+            request_output=SimpleNamespace(outputs=[empty], prompt_logprobs=None),
+        )
+        aborted.append(strategy.process_output(final, params, {}))
+    assert [item.stop_reason for item in aborted] == ["aborted", "aborted"]
+    assert [item.log_probs for item in aborted] == [[], []]
+    kept = SimpleNamespace(
+        token_ids=[7],
+        logprobs=[{7: SimpleNamespace(logprob=-0.25)}],
+        finish_reason="stop",
+        num_preempted=0,
+    )
+    normal = strategy.process_output(
+        SimpleNamespace(request_id="ok", request_output=SimpleNamespace(outputs=[kept], prompt_logprobs=None)),
+        SimpleNamespace(logprobs=0, prompt_logprobs=None),
+        {},
+    )
+    assert normal.log_probs == [-0.25]
+    assert normal.stop_reason == "completed"
+
+
 @pytest.mark.parametrize(
     ("adapter_prompt", "message"),
     [

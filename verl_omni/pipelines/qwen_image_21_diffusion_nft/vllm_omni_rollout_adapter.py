@@ -13,6 +13,8 @@
 # limitations under the License.
 """Roll out Qwen-Image 2.1 prompts and return NFT training inputs."""
 
+from typing import Any
+
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
@@ -20,6 +22,8 @@ from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import Qwen
 from vllm_omni.diffusion.utils.size_utils import normalize_min_aligned_size
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 
+from verl_omni.agent_loop.diffusion_prompt import DiffusionPreparedPrompt, DiffusionPromptRequest
+from verl_omni.agent_loop.utils import messages_to_text
 from verl_omni.pipelines.diffusion_rollout_output import (
     install_rollout_postprocessor,
     wants_decoded_preview,
@@ -31,6 +35,24 @@ from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageLoRAMixin
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 
 install_rollout_postprocessor(pipeline_qwen_image_21, "get_qwen_image_21_post_process_func")
+
+
+def _raw_condition_media(messages: list[dict] | dict | str) -> dict[str, list[Any]]:
+    """Collect structured condition media without decoding or resizing it."""
+    if isinstance(messages, str):
+        return {}
+    if isinstance(messages, dict):
+        messages = [messages]
+
+    media: dict[str, list[Any]] = {}
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and (kind := item.get("type")) in ("image", "video", "audio"):
+                media.setdefault(f"{kind}s", []).append(item[kind])
+    return media
 
 
 @VllmOmniPipelineBase.register("QwenImage21Pipeline", algorithm="diffusion_nft")
@@ -45,6 +67,30 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             "image_latent": MediaSpec("image", "latent", "LC"),
         }
     )
+
+    @staticmethod
+    async def prepare_diffusion_prompt(request: DiffusionPromptRequest) -> DiffusionPreparedPrompt:
+        """Pass the original text and reference media to the upstream pipeline."""
+        prompt_text = messages_to_text(request.raw_prompt)
+        prompt_extra = {"prompt_text": prompt_text}
+        if request.raw_negative_prompt is not None:
+            prompt_extra["negative_prompt_text"] = messages_to_text(request.raw_negative_prompt)
+        media = _raw_condition_media(request.raw_prompt)
+
+        def encode_for_logging() -> list[int]:
+            return request.tokenizer.encode(
+                prompt_text, add_special_tokens=False, truncation=True, max_length=request.rollout_config.prompt_length
+            )
+
+        return DiffusionPreparedPrompt(
+            prompt_ids=await request.loop.run_in_executor(None, encode_for_logging),
+            negative_prompt_ids=None,
+            images=media.get("images"),
+            videos=media.get("videos"),
+            audios=media.get("audios"),
+            sampling_params=request.sampling_params,
+            prompt_extra=prompt_extra,
+        )
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch):

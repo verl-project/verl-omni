@@ -126,7 +126,11 @@ async def test_single_turn_agent_forwards_all_multimodal_inputs():
         enable_prompt_embed_cache_routing_affinity=False,
     )
     agent_loop.extra_tokenizer_map = {}
-    agent_loop.model_adapter = None
+    agent_loop._diffusion_prompt_preparer = None
+    agent_loop.tokenizer = None
+    agent_loop.dataset_cls = None
+    agent_loop.data_config = {}
+    agent_loop.loop = None
     agent_loop.mm_processor_kwargs = {"fps": 24}
     agent_loop.processor = None
     agent_loop.process_multi_modal_info = AsyncMock(
@@ -158,12 +162,16 @@ async def test_single_turn_agent_forwards_all_multimodal_inputs():
 @pytest.mark.asyncio
 async def test_single_turn_agent_accepts_numpy_negative_prompt():
     agent_loop = object.__new__(DiffusionSingleTurnAgentLoop)
-    agent_loop.model_adapter = None
     agent_loop.rollout_config = SimpleNamespace(
         enable_prompt_embed_cache=False,
         enable_prompt_embed_cache_routing_affinity=False,
     )
     agent_loop.extra_tokenizer_map = {"text_encoder": object()}
+    agent_loop._diffusion_prompt_preparer = None
+    agent_loop.tokenizer = None
+    agent_loop.dataset_cls = None
+    agent_loop.data_config = {}
+    agent_loop.loop = None
     agent_loop.mm_processor_kwargs = {}
     agent_loop.processor = None
     agent_loop.process_multi_modal_info = AsyncMock(return_value={})

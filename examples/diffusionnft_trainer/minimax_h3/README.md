@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA DiffusionNFT
 
-Last updated: 09/23/2026
+Last updated: 12/11/2026
 
 These recipes train rank-64 MiniMax H3 LoRA adapters with online DiffusionNFT
 for text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -251,9 +251,9 @@ MiniMax H3 t2va requires an explicit named `aspect_ratio` (one of
 `21:9/16:9/4:3/1:1/3:4/9:16`); the launch script sets `16:9` and explicit
 `height`/`width` control the actual canvas (must be multiples of 32).
 
-The H3-specific agent loop (`minimax_h3_diffusion_single_turn_agent`) is
-required: it tokenizes raw text once and sends those token IDs directly to
-the H3 text encoder.
+MiniMax H3 stays on `diffusion_single_turn_agent`. Its prompt preparer
+tokenizes raw text once and sends those token IDs directly to the H3 text
+encoder.
 
 Training rollouts sample with `INFER_STEPS=10` diffusion steps for
 throughput; validation always uses 40. Raise `INFER_STEPS` (e.g. 50) for
@@ -382,9 +382,9 @@ python tests/special_e2e/minimax_h3_checkpoint_parity.py \
   --diffusers-transformer "$MODEL_PATH/transformer"
 ```
 
-The H3-specific agent loop is required: it tokenizes raw text once and lets
-vLLM-Omni prepend the `<Picture N>` vision presentation. Replacing it with the
-generic diffusion agent loop changes the prompt contract.
+The H3 prompt preparer tokenizes raw text once and lets vLLM-Omni prepend the
+`<Picture N>` vision presentation. A different prompt path changes the prompt
+contract.
 
 CPU offload is enabled and the default rollout TP is 4: with TP=2, the
 colocated dummy-load phase places a full text encoder beside one DiT shard

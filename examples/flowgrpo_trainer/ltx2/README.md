@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 11/26/2026
+Last updated: 12/11/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -66,7 +66,8 @@ python3 examples/flowgrpo_trainer/ltx2/prepare_ti2va_data.py \
 ```
 
 The converter embeds exactly one image in each parquet row. The shared
-`RLHFDataset` and LTX agent loop transport the image separately without a HF
+`RLHFDataset` and the LTX prompt preparer (`LTX2Pipeline` on
+`diffusion_single_turn_agent`) transport the image separately without a HF
 processor, keeping it out of the Gemma-3 text-token stream. The rollout keeps its
 first latent frame fixed, stores only generated video rows plus audio in each
 trajectory state, and transports the fixed frame once for Actor replay.

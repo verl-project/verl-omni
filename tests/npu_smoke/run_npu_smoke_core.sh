@@ -40,6 +40,9 @@ run_test 14 "diffusers Ulysses sequence-parallel equivalence" \
 run_test 15 "trainable FSDP2 snapshot restore (two-rank)" \
     env REQUIRE_TRAINABLE_SNAPSHOT_GPU=1 \
     python3 -m pytest -s tests/workers/test_trainable_snapshot_gpu.py
+run_test 16 "Qwen3-Omni Ascend grouped-MM experts" \
+    env ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES}" NUM_NPUS="${NUM_NPUS}" \
+    python3 -m pytest -s tests/pipelines/test_qwen3_omni_ascend_experts.py
 run_test 17 "OmniAgentLoopWorker image_gen tool agent loop" \
     python3 -m pytest -s tests/agent_loop/test_omni_agent_loop_worker_npu.py
 # The pinned FSDP1 adapter cases remain outside this migration.

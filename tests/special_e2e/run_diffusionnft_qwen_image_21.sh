@@ -71,7 +71,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.diffusion_loss.mix_beta=0.1 \
     actor_rollout_ref.actor.diffusion_loss.ref_kl_coef=0.0001 \
     actor_rollout_ref.rollout.name=vllm_omni \
-    actor_rollout_ref.rollout.prompt_input_mode=raw_text \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.n=2 actor_rollout_ref.rollout.agent.num_workers=1 \
     actor_rollout_ref.rollout.max_num_seqs=1 \

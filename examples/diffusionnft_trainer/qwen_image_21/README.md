@@ -62,7 +62,7 @@ Both launchers default to four GPUs, FSDP2 with BF16 and CPU offload, 512 × 512
 20 updates. LoRA uses rank 64 and alpha 128 on the query, key, value, and output projections. Set
 `QWEN21_RESOLUTION` or `QWEN21_UPDATES` to override the defaults. Append Hydra overrides to the launcher command.
 
-The launchers use raw-text rollout. vLLM-Omni prepares the reference images and encodes the prompts.
+The shared diffusion loop uses the Qwen-Image 2.1 prompt hook. vLLM-Omni prepares reference images and encodes prompts.
 
 ## Experiment settings
 

@@ -21,6 +21,8 @@ hybrid replicas join the balancer only after the naive sync has resumed them.
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from omegaconf import OmegaConf
@@ -258,13 +260,29 @@ def test_diffusion_trainer_yaml_declares_upstream_hybrid_rollout_defaults():
         assert getattr(switch_config, field) == getattr(defaults, field), field
 
 
-def test_setup_leaves_hybrid_in_rollout_mode_and_registered(monkeypatch):
+@pytest.mark.parametrize(
+    ("rollout_options", "separate_async_options", "expected_pause_mode"),
+    [
+        ({}, {}, "keep"),
+        ({"step_execution": True}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"step_execution": True}}}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"step-execution": True}}}, {}, "abort"),
+        ({"step_execution": False, "engine_kwargs": {"vllm_omni": {"streaming_output": True}}}, {}, "abort"),
+        ({}, {"sync_compatible": True}, "abort"),
+    ],
+)
+def test_setup_leaves_hybrid_in_rollout_mode_and_registered(
+    monkeypatch: pytest.MonkeyPatch,
+    rollout_options: dict[str, Any],
+    separate_async_options: dict[str, bool],
+    expected_pause_mode: str,
+) -> None:
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     events: list[str] = []
     trainer.config = OmegaConf.create(
         {
-            "actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": "nccl"}}},
-            "trainer": {"v1": {"separate_async": {"sync_compatible": False}}},
+            "actor_rollout_ref": {"rollout": {"checkpoint_engine": {"backend": "nccl"}, **rollout_options}},
+            "trainer": {"v1": {"separate_async": separate_async_options}},
         }
     )
     trainer.llm_server_manager = SimpleNamespace(rollout_replicas=[object()])
@@ -276,11 +294,8 @@ def test_setup_leaves_hybrid_in_rollout_mode_and_registered(monkeypatch):
         "create",
         staticmethod(lambda **kwargs: SimpleNamespace(start_rank=kwargs["start_rank"], get_replicas=lambda: [])),
     )
-    monkeypatch.setattr(
-        trainer_module,
-        "OmniCheckpointEngineManager",
-        lambda **kwargs: SimpleNamespace(backend=kwargs["config"].backend),
-    )
+    checkpoint_manager = Mock()
+    monkeypatch.setattr(trainer_module, "OmniCheckpointEngineManager", checkpoint_manager)
     trainer.add_replicas_to_balancer = lambda: events.append("add")
 
     trainer._setup()
@@ -289,6 +304,7 @@ def test_setup_leaves_hybrid_in_rollout_mode_and_registered(monkeypatch):
     assert trainer.current_mode == HybridEngineMode.ROLLOUT
     assert trainer.standalone_server_manager.start_rank == 1
     assert not hasattr(trainer, "_colocated_slept")
+    assert checkpoint_manager.call_args.kwargs["pause_mode"] == expected_pause_mode
 
 
 def test_setup_applies_standalone_memory_budget_to_a_config_copy(monkeypatch):

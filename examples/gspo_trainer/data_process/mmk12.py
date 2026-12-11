@@ -23,10 +23,15 @@ Output verl RL schema (one row per problem):
     images       = [{"bytes": <png bytes>}]   # carried inline, byte-identical to the source
     ability      = "math_vl"
     reward_model = {"style": "rule", "ground_truth": <answer>}
-    extra_info   = {split, index, id, dataset, subject, raw_question, raw_answer, options}
+    extra_info   = {split, index, id, dataset, subject, raw_question, raw_answer, options,
+                    self_distillation}
 
 Format instruction follows MM-Eureka (Table 1, instruct-model variant),
 adapted for Qwen3-Omni thinker mode with \\boxed{} wrapping.
+
+Self-distillation teacher wrappers are stored on each row under
+``extra_info["self_distillation"]``. The trainer fills ``{context}`` and
+``{text}`` at scoring time.
 
 Pure helpers (is_valid_image, normalize_image, can_open_image, classify_answer,
 parse_options) are importable without torch/verl so they can be unit-tested on CPU.
@@ -60,6 +65,16 @@ INSTRUCTION = (
 )
 
 USER_PROMPT_TEMPLATE = "<image>\n{instruction}\n\n{question}"
+
+SELF_DISTILLATION_PROMPTS = {
+    "reprompt_template": (
+        "\n\nUse the following additional information to guide your reasoning and produce a correct response:\n"
+        "{context}\n\nProvide a clear, accurate response directly without mentioning the hint."
+    ),
+    "demonstration_template": "Correct example solution:\n{text}",
+    "feedback_template": "Verifier feedback:\n{text}",
+    "reference_template": "Reference solution:\n{text}",
+}
 
 _OPTION_LINE_RE = re.compile(r"^\s*([A-E])[.)、]\s*(.+?)\s*$", re.MULTILINE)
 
@@ -160,6 +175,7 @@ def make_map_fn(split: str):
                 "raw_question": question,
                 "raw_answer": answer,
                 "options": json.dumps(options, ensure_ascii=False),  # JSON string; parsed in reward
+                "self_distillation": dict(SELF_DISTILLATION_PROMPTS),
             },
         }
 
