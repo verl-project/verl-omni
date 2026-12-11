@@ -55,7 +55,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     validate_h3_parallel_config,
     validate_ref2va_reference_image_short_edge,
 )
-from verl_omni.pipelines.minimax_h3_diffusion_nft.prompt import MiniMaxH3PromptMixin
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler

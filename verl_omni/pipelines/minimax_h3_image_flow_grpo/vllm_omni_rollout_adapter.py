@@ -32,7 +32,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     MiniMaxH3RolloutWeightSyncMixin,
     _PromptTokenOverride,
 )
-from verl_omni.pipelines.minimax_h3_diffusion_nft.prompt import MiniMaxH3PromptMixin
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import configure_flow_scheduler, sample_h3_transition
 from verl_omni.pipelines.minimax_h3_image_flow_grpo.common import (
     image_latent_meta,

@@ -25,7 +25,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     MINIMAX_H3_TOKEN_ID_NATIVE_KEY,
     messages_to_text,
 )
-from verl_omni.pipelines.minimax_h3_diffusion_nft.prompt import (
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import (
     MiniMaxH3PromptMixin,
     prepare_minimax_h3_prompt,
     reference_media,

@@ -48,7 +48,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 
-from .prompt import MiniMaxH3PromptMixin
+from .rollout_prompt import MiniMaxH3PromptMixin
 
 __all__ = ["MiniMaxH3DiffusionNFTPipeline"]
 

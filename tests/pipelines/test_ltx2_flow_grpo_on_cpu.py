@@ -45,7 +45,7 @@ from verl_omni.pipelines.ltx2_flow_grpo.common import (
     set_ltx23_timesteps,
 )
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
-from verl_omni.pipelines.ltx2_flow_grpo.prompt import prepare_ltx2_prompt
+from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import prepare_ltx2_prompt
 from verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter import LTX23PipelineWithLogProb
 from verl_omni.pipelines.model_base import DiffusionI2IModelBase, DiffusionModelBase, VllmOmniPipelineBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -1152,7 +1152,7 @@ def test_ltx2_prompt_preparer_is_registered_for_the_pipeline_architecture() -> N
     from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 
     import verl_omni.pipelines  # noqa: F401
-    from verl_omni.pipelines.ltx2_flow_grpo.prompt import LTX2PromptMixin
+    from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import LTX2PromptMixin
     from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
     hook = LTX2PromptMixin.prepare_diffusion_prompt

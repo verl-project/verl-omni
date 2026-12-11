@@ -34,7 +34,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     _PromptTokenOverride,
     serialize_ref_blocks,
 )
-from verl_omni.pipelines.minimax_h3_diffusion_nft.prompt import MiniMaxH3PromptMixin
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import (
     IMAGE_ROW_WIDTH,
     debug_dump,

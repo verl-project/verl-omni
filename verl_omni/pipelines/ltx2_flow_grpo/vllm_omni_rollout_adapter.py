@@ -44,7 +44,7 @@ from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
 from .common import normalize_ltx_output_type
-from .prompt import LTX2PromptMixin
+from .rollout_prompt import LTX2PromptMixin
 
 __all__ = ["LTX23PipelineWithLogProb"]
 
