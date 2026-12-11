@@ -608,17 +608,6 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             self._invalidate_lora_request_cache()
         await super().set_global_steps(global_steps)
 
-    def _log_admission_state(self, where: str) -> None:
-        engine = self.engine
-        admitting = getattr(engine, "_admitting", None)
-        states = getattr(engine, "request_states", None)
-        logger.info(
-            "%s: admission_slots_held=%s in_flight_requests=%s",
-            where,
-            admitting if admitting is not None else "?",
-            len(states) if states is not None else "?",
-        )
-
     async def sleep(self):
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
@@ -626,7 +615,6 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             logger.info("skip sleep in standalone mode")
             return
         with RLInsightLogger.trace_state("vllm_sleep", state_lane_id=f"replica_{self.replica_rank}"):
-            self._log_admission_state("sleep requested")
             acks = await self.engine.sleep(level=self._resolve_sleep_level())
             self._validate_acks("sleep", acks)
             self._invalidate_lora_request_cache()
