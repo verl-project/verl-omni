@@ -700,6 +700,7 @@ class OmniModelBase(ABC):
 
     _registry: dict[tuple[str, str], type["OmniModelBase"]] = {}
     auto_model_class: Any = None
+    supports_proximal_anchor_reuse: bool = False
 
     @classmethod
     def register(cls, architecture: str, stage: str = "thinker"):

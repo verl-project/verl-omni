@@ -11,8 +11,10 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.device import get_device_id
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.utils.losses import ppo_loss
 
 from verl_omni.pipelines.model_base import OmniModelBase
+from verl_omni.workers.utils.losses import ppo_loss_with_proximal_anchor
 
 
 @EngineRegistry.register(model_type="omni_model", backend="megatron")
@@ -29,6 +31,14 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
     def supports_training_model_output(self):
         """Use the inherited detached, row-ordered Megatron training outputs."""
         return not self.engine_config.dynamic_context_parallel
+
+    def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
+        """Supply the proximal anchor to the existing loss for eligible training batches."""
+        if tu.get_non_tensor_data(data, key="reuse_proximal_anchor", default=False):
+            if forward_only or not isinstance(loss_function, partial) or loss_function.func is not ppo_loss:
+                raise ValueError("Proximal anchor reuse requires the native PPO training loss.")
+            loss_function = partial(ppo_loss_with_proximal_anchor, loss_function)
+        return super().postprocess_micro_batch_func(output, data, forward_only, loss_function, local_cp_size)
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         """Use verl's non-fused LM flow, selecting Omni's direct BSHD model call."""
