@@ -254,6 +254,9 @@ async def test_update_weights_keeps_requests_paused_through_coupled_sync(monkeyp
             self.workers = workers
             self.world_size = len(workers)
 
+        def fetch_rollout_layout(self) -> None:
+            calls.extend(("fetch_rollout_layout", worker) for worker in self.workers)
+
         def update_weights(self, *, global_steps: int, mode: str | None = None) -> list[Coroutine[Any, Any, None]]:
             assert global_steps == 7
             assert mode == ("test_coupled" if self.workers == actor_names else None)
@@ -297,6 +300,7 @@ async def test_update_weights_keeps_requests_paused_through_coupled_sync(monkeyp
         for operation, workers in [
             ("pause_generation(keep)", replica_names),
             ("release_kv_cache", replica_names),
+            ("fetch_rollout_layout", replica_names),
             ("weight_sync", actor_names + replica_names),
             ("finalize", actor_names + replica_names),
             ("resume_kv_cache", replica_names),
