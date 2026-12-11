@@ -30,7 +30,7 @@ export CPATH=/usr/include${CPATH:+:$CPATH}
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
 
-capability=$(python3 -c "import torch; print(torch.cuda.get_device_capability())")
+capability=$(python3 -c "import torch; print(torch.cuda.get_device_capability() if torch.cuda.is_available() else None)")
 if [ "${capability}" != "(9, 0)" ]; then
     echo "The true on-policy gate needs Hopper GPUs; skipping."
     exit 5
