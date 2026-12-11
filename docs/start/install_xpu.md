@@ -1,6 +1,6 @@
 # Installation (Intel GPU)
 
-Last updated: 11/26/2026
+Last updated: 12/09/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -194,9 +194,16 @@ Omni-modality training (`main_omni`) on Arc Pro B70, with
 Qwen3-Omni thinker GSPO smoke tests (colocated and separate async), the
 MiniCPM-o thinker GSPO smoke test and the Qwen3-Omni offline DPO smoke test.
 
+The VeOmni diffusion engine on Arc Pro B60, with `veomni>=0.1.15`: the Qwen-Image
+VeOmni LoRA smoke test (`tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh`)
+and the Qwen-Image OCR LoRA recipe on 4 cards, which
+`run_qwen_image_ocr_lora_veomni_xpu.sh` runs with the overrides that fit it on
+24 GB cards. FlashAttention-3 from the Kernel Hub has no Intel GPU build, so the
+VeOmni actor uses eager attention.
+
 Not yet supported on Intel GPU:
 
-* The VeOmni engine backend.
+* The VeOmni Qwen3-Omni engine, which defaults to `flash_attention_2`.
 * Qwen3-TTS GRPO with the default eager attention.
 
 ## Build Your Own Docker Image
