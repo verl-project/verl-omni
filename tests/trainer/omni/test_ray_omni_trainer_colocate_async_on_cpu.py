@@ -32,6 +32,7 @@ from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import (
     OmniPPOTrainerColocateAsync,
 )
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
+from verl_omni.utils.config import validate_config
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -39,9 +40,6 @@ _CONFIG_DIR = str((Path(__file__).parents[3] / "verl_omni" / "trainer" / "config
 
 _BASE_OVERRIDES = [
     "trainer.v1.trainer_mode=omni_colocate_async",
-    "actor_rollout_ref.rollout.nnodes=1",
-    "actor_rollout_ref.rollout.n_gpus_per_node=2",
-    "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl",
     "actor_rollout_ref.model.path=/dummy/model",
 ]
 
@@ -140,6 +138,21 @@ class TestOmniColocateAsyncConfig:
         assert trainer.config.trainer.v1.trainer_mode == "omni_colocate_async"
         assert trainer.config.trainer.v1.colocate_async.num_warmup_batches == 1
         assert "omni_colocate_async" not in trainer.config.trainer.v1
+        rollout = trainer.config.actor_rollout_ref.rollout
+        assert rollout.nnodes == 0
+        assert rollout.checkpoint_engine.backend == "naive"
+        validate_config(trainer.config)
+
+    @pytest.mark.parametrize(
+        ("override", "message"),
+        [
+            ("actor_rollout_ref.rollout.nnodes=1", "nnodes=0"),
+            ("actor_rollout_ref.rollout.checkpoint_engine.backend=nccl", "backend=naive"),
+        ],
+    )
+    def test_non_colocated_rollout_is_rejected(self, override, message):
+        with pytest.raises(ValueError, match=message):
+            validate_config(_compose_config([override]))
 
     def test_setup_keeps_omni_port_ranges_and_actor_worker(self):
         assert OmniPPOTrainerColocateAsync._setup is OmniPPOTrainer._setup
