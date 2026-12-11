@@ -67,7 +67,8 @@ def test_matches_hf_rotary_bitwise(dtype, positions_dim):
     x = torch.randn(1, SEQ, HIDDEN, dtype=dtype)
     positions = _positions(positions_dim)
 
-    cos_hf, sin_hf = hf(x, positions)
+    hf_positions = positions.unsqueeze(0).expand(3, -1, -1) if positions_dim == 2 else positions
+    cos_hf, sin_hf = hf(x, hf_positions)
     cos, sin = exact(x, positions)
 
     assert cos.dtype == sin.dtype == dtype
