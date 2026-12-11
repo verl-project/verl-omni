@@ -68,6 +68,18 @@ actor_rollout_ref:
 # Trainer configuration.
 trainer:
 
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
+
   # Port range for torch distributed rendezvous, sliced per worker group. Leave null for ephemeral
   # ports; set it only to isolate concurrent training jobs on one machine.
   ray_master_port_range: null

@@ -21,11 +21,20 @@ import hydra
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
-from verl.trainer.constants_ppo import available_physical_cores, get_ppo_ray_runtime_env
+from verl.trainer.constants_ppo import (
+    available_physical_cores,
+    batch_invariant_requested,
+    export_batch_invariant_env,
+    get_ppo_ray_runtime_env,
+)
 from verl.utils.device import auto_set_device, is_cuda_available
 from verl.utils.import_utils import load_class_from_fqn
 
 from verl_omni.utils.config import export_full_determinism_env, validate_config
+from verl_omni.utils.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
+)
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -51,6 +60,8 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         task_runner_class: For recipe to change TaskRunner.
     """
     config = normalize_reward_config(config)
+    OmegaConf.resolve(config)
+    prepare_determinism(config)
     warn_deprecated_reward_config(config)
     # Reject unsupported profiling combinations before starting Ray or workers.
     if OmegaConf.select(config, "global_profiler.steps"):
@@ -80,6 +91,9 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     enable_rl_insight(config)
 
     export_full_determinism_env(config)
+    if OmegaConf.select(config, "critic", default=None) is not None and batch_invariant_requested(config):
+        export_batch_invariant_env()
+
     ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
     # Merge into a fresh config: user-provided env_vars may be in struct mode.
     runtime_env = OmegaConf.merge(
@@ -88,6 +102,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     )
     if config.transfer_queue.enable:
         runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
+    validate_determinism_runtime_env(config, runtime_env)
     if not ray.is_initialized():
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")

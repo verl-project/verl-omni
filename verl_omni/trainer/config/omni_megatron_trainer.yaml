@@ -61,6 +61,21 @@ rollout:
   # Total number of rollout samples.
   total_rollout_steps: 100
 
+# Trainer configuration.
+trainer:
+
+  # Unified determinism policy; Megatron engines are rejected when enabled.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; supported for FSDP and VeOmni engines only.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
+
 # Data configuration.
 data:
 

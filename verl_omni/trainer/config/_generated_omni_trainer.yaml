@@ -1059,6 +1059,10 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   ray_master_port_range: null
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig

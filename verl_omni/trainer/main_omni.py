@@ -52,6 +52,10 @@ from verl_omni.utils.config import (
 from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
+from verl_omni.utils.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
+)
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
@@ -333,6 +337,7 @@ def launch_ray_task_runner(
     enable_transfer_queue_env: bool = False,
 ) -> None:
     """Initialize Ray (if needed) and run ``task_runner_class.run(config)`` remotely."""
+    prepare_determinism(config)
     maybe_set_determinism_env(config)
 
     # Mirror verl's main_ppo: export before ray.init() so get_ppo_ray_runtime_env()
@@ -352,6 +357,7 @@ def launch_ray_task_runner(
 
         platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
         runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
+        validate_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -388,6 +394,7 @@ def uses_v1_trainer(config) -> bool:
 def run_omni(config, task_runner_class=None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
+    OmegaConf.resolve(config)
     warn_deprecated_reward_config(config)
     enable_rl_insight(config)
 
