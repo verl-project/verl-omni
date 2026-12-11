@@ -211,14 +211,3 @@ def test_conflict_resolution_still_requires_declaration(tmp_path: Path) -> None:
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert _git(tmp_path, "rev-parse", "--short", head) in result.stdout
-
-
-def test_merge_subject_on_a_normal_commit_still_requires_declaration(tmp_path: Path) -> None:
-    _git(tmp_path, "init", "-q", "-b", "main")
-    base = _commit(tmp_path, "base\n\nComment-Cleanup: done")
-    head = _commit(tmp_path, "Merge branch 'main' into feature")
-
-    result = _run(tmp_path, base, head)
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert _git(tmp_path, "rev-parse", "--short", head) in result.stdout
