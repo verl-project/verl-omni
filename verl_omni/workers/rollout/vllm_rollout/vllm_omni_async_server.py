@@ -54,7 +54,7 @@ from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
