@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -34,6 +35,33 @@ def _select(config: Any, path: str, default: Any = None) -> Any:
         else:
             value = getattr(value, part, default)
     return default if value is None else value
+
+
+def is_diffusion_step_execution_enabled(rollout_config: Any) -> bool:
+    """Detect rollout or engine options that select diffusion step execution."""
+    if _select(rollout_config, "step_execution", False):
+        return True
+
+    omni_kwargs = _select(rollout_config, "engine_kwargs.vllm_omni")
+    if not hasattr(omni_kwargs, "items"):
+        return False
+
+    mode_keys = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+    for key, value in omni_kwargs.items():
+        if not isinstance(key, str):
+            continue
+        key = key.replace("-", "_")
+        if re.sub(r"^stage_[0-9]+_", "", key) in mode_keys and value:
+            return True
+        if key == "stage_overrides" and isinstance(value, Mapping):
+            if any(
+                isinstance(stage_key, str) and stage_key.replace("-", "_") in mode_keys and enabled
+                for stage in value.values()
+                if isinstance(stage, Mapping)
+                for stage_key, enabled in stage.items()
+            ):
+                return True
+    return False
 
 
 def _validate_delta_sharded(config: Any) -> None:

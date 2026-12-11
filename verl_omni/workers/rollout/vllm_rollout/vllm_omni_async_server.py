@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, Optional
 
@@ -44,6 +45,7 @@ from vllm_omni.entrypoints.openai.api_server import omni_init_app_state
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
+from verl_omni.utils.config import is_diffusion_step_execution_enabled
 from verl_omni.utils.net_utils import get_non_ephemeral_free_port
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig, OmniModelConfig
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
@@ -54,6 +56,8 @@ from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import 
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+_DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
 
 
 def _abort_ack_timeout_s() -> float:
@@ -121,6 +125,54 @@ _LORA_REQUEST_CACHE_MISS = object()
 # Lazily-computed upstream argument defaults, used to forward only explicitly
 # set engine arguments (see ``_drop_defaulted_engine_args``).
 _ENGINE_ARGS_DEFAULTS: dict | None = None
+
+
+def _engine_step_execution_mode(engine: Any) -> bool | None:
+    inner_engine = getattr(engine, "engine", None)
+    stage_configs = getattr(inner_engine, "stage_configs", None)
+    get_od_config = getattr(engine, "get_diffusion_od_config", None)
+    if callable(get_od_config) and (inner_engine is None or stage_configs is not None):
+        od_config = get_od_config()
+        step_execution = getattr(od_config, "step_execution", None)
+        if step_execution is True or getattr(od_config, "streaming_output", False) is True:
+            return True
+        if isinstance(step_execution, bool):
+            return False
+
+    if isinstance(stage_configs, Sequence) and not isinstance(stage_configs, str | bytes):
+        diffusion_stages = [stage for stage in stage_configs if getattr(stage, "stage_type", None) == "diffusion"]
+        diffusion_configs = [getattr(stage, "diffusion_config", None) for stage in diffusion_stages]
+        if any(
+            getattr(config, "step_execution", False) is True or getattr(config, "streaming_output", False) is True
+            for config in diffusion_configs
+        ):
+            return True
+        for stage in diffusion_stages:
+            engine_args = (getattr(stage, "yaml_engine_args", None), getattr(stage, "engine_args", None))
+            args_sources = (
+                *engine_args,
+                getattr(stage, "engine_extras", None),
+                *(args.get("engine_extras") for args in engine_args if isinstance(args, Mapping)),
+            )
+            if any(
+                value is True and isinstance(key, str) and key.replace("-", "_") in _DIFFUSION_STEP_EXECUTION_KEYS
+                for args in args_sources
+                if isinstance(args, Mapping)
+                for key, value in args.items()
+            ):
+                return True
+    return None
+
+
+async def _gather_shielded(*awaitables: Awaitable[Any]) -> list[Any]:
+    """Settle rollback work before the caller re-raises the original pause failure."""
+    pending = asyncio.gather(*awaitables, return_exceptions=True)
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+    return pending.result()
 
 
 def _validate_collective_rpc_reply(method: str, result: Any) -> None:
@@ -349,7 +401,8 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     # Server lifecycle
     # -----------------------------------------------------------------------
 
-    async def run_server(self, args: argparse.Namespace):
+    async def run_server(self, args: argparse.Namespace) -> None:
+        """Launch the HTTP server with the resolved rollout engine arguments."""
         engine_args = OmniEngineArgs.from_cli_args(args)
         engine_args = asdict(engine_args)
 
@@ -402,6 +455,12 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             )
 
         engine_client = _RolloutAsyncOmni(**engine_args)
+        engine_step_mode = _engine_step_execution_mode(engine_client)
+        self._step_execution_enabled = (
+            engine_step_mode
+            if engine_step_mode is not None
+            else any(engine_args.get(key) for key in _DIFFUSION_STEP_EXECUTION_KEYS)
+        )
         app = build_app(args)
         await omni_init_app_state(engine_client, app.state, args)
 
@@ -592,6 +651,32 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             await self.resume_generation()
             self._invalidate_lora_request_cache()
 
+    def _is_step_execution_enabled(self) -> bool:
+        engine_step_mode = _engine_step_execution_mode(getattr(self, "engine", None))
+        if engine_step_mode is not None:
+            return engine_step_mode
+        return bool(getattr(self, "_step_execution_enabled", False)) or is_diffusion_step_execution_enabled(
+            getattr(self, "config", None)
+        )
+
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> dict[str, Any]:
+        """Preserve in-flight requests in keep mode on non-step AsyncOmni engines."""
+        if mode not in {"abort", "keep"}:
+            raise ValueError(f"Unsupported pause mode {mode!r}. Expected 'abort' or 'keep'.")
+        if self.node_rank != 0:
+            return {"paused_mode": mode, "aborted_count": 0, "request_ids": []}
+
+        engine = self.engine
+        if mode != "keep" or getattr(engine, "output_processor", None) is not None or self._is_step_execution_enabled():
+            return await self.abort_all_requests(reset_prefix_cache=reset_prefix_cache)
+
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        await engine.pause_generation(mode="keep", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+        logger.info("Paused generation in keep mode")
+        return {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
     def _validate_acks(self, method: str, acks: Any) -> None:
         """Fail closed on any non-success sleep/wake handshake."""
         for ack in acks or []:
@@ -729,7 +814,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             self._rejecting = reject_request
             self._resume_event.clear()
 
-        if not self.config.free_cache_engine and not getattr(self.config, "step_execution", False) and not abort_only:
+        if not self.config.free_cache_engine and not self._is_step_execution_enabled() and not abort_only:
             try:
                 await engine.pause_generation(mode="keep", clear_cache=reset_prefix_cache)
             except BaseException:
@@ -899,3 +984,43 @@ class vLLMOmniReplica(vLLMReplica):
 
     def _get_server_name_prefix(self) -> str:
         return "vllm_omni_"
+
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> None:
+        """Pause generation in keep mode across all server actors in the replica."""
+        if mode != "keep":
+            raise ValueError(
+                f"vLLMOmniReplica.pause_generation only supports mode='keep', got {mode!r}; "
+                "use abort_all_requests() instead."
+            )
+        servers = tuple(self.servers)
+        if not servers:
+            return
+
+        async def _pause_server(server: Any) -> Any:
+            return await server.pause_generation.remote(mode=mode, reset_prefix_cache=reset_prefix_cache)
+
+        tasks = [asyncio.create_task(_pause_server(server)) for server in servers]
+        pending_pauses = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            results = await asyncio.shield(pending_pauses)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await _gather_shielded(pending_pauses)
+            await self._resume_servers_after_failed_keep_pause(servers)
+            raise
+
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            await self._resume_servers_after_failed_keep_pause(servers)
+            raise failures[0]
+
+    async def _resume_servers_after_failed_keep_pause(self, servers: tuple[Any, ...]) -> None:
+        async def _resume_server(server: Any) -> Any:
+            return await server.resume_generation.remote()
+
+        resume_results = await _gather_shielded(*(_resume_server(server) for server in servers))
+        for idx, result in enumerate(resume_results):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to resume server %d after keep-pause failure: %r", idx, result)

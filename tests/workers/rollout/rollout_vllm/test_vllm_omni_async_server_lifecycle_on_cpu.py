@@ -18,9 +18,15 @@ takes EXTERNAL ids in one batched acked call; ``pause_generation`` never
 delivers tokens; diffusion sleep/wake ACKs are not engine-checked.
 """
 
+from __future__ import annotations
+
 import asyncio
+import logging
 import queue
+from argparse import Namespace
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -30,6 +36,9 @@ from verl.workers.rollout.replica import RolloutMode  # noqa: E402
 
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer  # noqa: E402
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase  # noqa: E402
+
+if TYPE_CHECKING:
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
 
 _SUCCESS_ACK = SimpleNamespace(status="SUCCESS")
 
@@ -118,7 +127,468 @@ def _make_server(engine, rollout_mode=RolloutMode.HYBRID, node_rank=0, free_cach
     server._submission_paused = server._rejecting = False
     server._resume_event = asyncio.Event()
     server._resume_event.set()
+    server._active_generations = 0
     return server
+
+
+@pytest.mark.parametrize("reset_prefix_cache", [True, False])
+async def test_keep_pause_preserves_in_flight_requests(reset_prefix_cache: bool) -> None:
+    state = _FakeRequestState("ext-1-abc", "ext-1")
+    engine = _FakeAsyncOmni(states={state.request_id: state})
+    server = _make_server(engine)
+    server._rejecting = True
+    generate = AsyncMock(return_value=_terminal("late", token_ids=[1]))
+    server._generate_strategy = SimpleNamespace(generate=generate)
+
+    result = await server.pause_generation(reset_prefix_cache=reset_prefix_cache)
+
+    assert engine.calls == ["pause"]
+    assert engine.pause_calls == [
+        {"mode": "keep", "wait_for_inflight_requests": False, "clear_cache": reset_prefix_cache}
+    ]
+    assert engine.request_states == {state.request_id: state}
+    assert state.queue.empty()
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+    assert server._submission_paused is True
+    assert server._rejecting is False
+    assert not server._resume_event.is_set()
+
+    late = asyncio.create_task(server.generate(prompt_ids=[1], sampling_params={}, request_id="late"))
+    try:
+        await server.wake_up()
+        await asyncio.sleep(0)
+        assert engine.calls == ["pause", "wake_up"]
+        assert engine.resumed == 0
+        assert not late.done()
+        generate.assert_not_awaited()
+
+        await server.resume_generation()
+
+        assert engine.resumed == 1
+        assert server._submission_paused is False
+        assert server._resume_event.is_set()
+        assert await asyncio.wait_for(late, timeout=1) is generate.return_value
+    finally:
+        late.cancel()
+        await asyncio.gather(late, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("mode", "step_execution"), [("abort", False), ("keep", True)])
+async def test_pause_aborts_for_abort_mode_or_step_execution(mode: str, step_execution: bool) -> None:
+    state = _FakeRequestState("ext-1-abc", "ext-1")
+    engine = _FakeAsyncOmni(states={state.request_id: state})
+    server = _make_server(engine)
+    server.config.step_execution = step_execution
+
+    result = await server.pause_generation(mode=mode, reset_prefix_cache=False)
+
+    assert engine.abort_calls == [["ext-1"]]
+    assert engine.calls == ["abort", "pause"]
+    assert engine.pause_calls == [{"mode": "abort", "wait_for_inflight_requests": False, "clear_cache": False}]
+    assert result == {"aborted_count": 1, "request_ids": ["ext-1"]}
+
+
+@pytest.fixture
+def request_level_server() -> vLLMOmniHttpServer:
+    state = _FakeRequestState("ext-1-abc", "ext-1")
+    server = _make_server(_FakeAsyncOmni(states={state.request_id: state}))
+    server.config.step_execution = False
+    return server
+
+
+async def _assert_keep_pause_aborts(server: vLLMOmniHttpServer) -> None:
+    result = await server.pause_generation(mode="keep", reset_prefix_cache=False)
+
+    assert server.engine.abort_calls == [["ext-1"]]
+    assert server.engine.calls == ["abort", "pause"]
+    assert server.engine.pause_calls == [{"mode": "abort", "wait_for_inflight_requests": False, "clear_cache": False}]
+    assert result == {"aborted_count": 1, "request_ids": ["ext-1"]}
+
+
+async def _assert_keep_pause_preserves_requests(server: vLLMOmniHttpServer) -> None:
+    result = await server.pause_generation(mode="keep", reset_prefix_cache=False)
+
+    assert server.engine.calls == ["pause"]
+    assert server.engine.pause_calls == [{"mode": "keep", "wait_for_inflight_requests": False, "clear_cache": False}]
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
+
+def _set_typed_diffusion_stage_config(
+    server: vLLMOmniHttpServer, *, step_execution: bool = False, streaming_output: bool = False
+) -> SimpleNamespace:
+    stage = SimpleNamespace(
+        stage_type="diffusion",
+        diffusion_config=SimpleNamespace(step_execution=step_execution, streaming_output=streaming_output),
+    )
+    server.engine.engine = SimpleNamespace(stage_configs=[stage])
+    return stage
+
+
+@pytest.mark.parametrize(
+    "engine_kwargs",
+    [
+        pytest.param({"step_execution": True}, id="step_execution"),
+        pytest.param({"step-execution": True}, id="step-execution"),
+        pytest.param({"streaming_output": True}, id="streaming_output"),
+        pytest.param({"diffusion_streaming_output": True}, id="diffusion_streaming_output"),
+        pytest.param({"stage_overrides": {"0": {"step_execution": True}}}, id="stage_overrides"),
+        pytest.param({"stage-0-step-execution": True}, id="stage-prefix"),
+    ],
+)
+async def test_keep_pause_aborts_for_engine_kwargs(
+    request_level_server: vLLMOmniHttpServer, engine_kwargs: dict[str, Any]
+) -> None:
+    request_level_server.config.engine_kwargs = {"vllm_omni": engine_kwargs}
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+@pytest.mark.parametrize(("step_execution", "streaming_output"), [(True, False), (False, True)])
+async def test_keep_pause_aborts_for_resolved_diffusion_config(
+    request_level_server: vLLMOmniHttpServer, step_execution: bool, streaming_output: bool
+) -> None:
+    _set_typed_diffusion_stage_config(request_level_server)
+    request_level_server.engine.get_diffusion_od_config = MagicMock(
+        return_value=SimpleNamespace(step_execution=step_execution, streaming_output=streaming_output)
+    )
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+@pytest.mark.parametrize(
+    ("args_field", "args"),
+    [
+        ("yaml_engine_args", {"step-execution": True}),
+        ("engine_args", {"streaming_output": True}),
+        ("engine_extras", {"diffusion-streaming-output": True}),
+        ("yaml_engine_args", {"engine_extras": {"step_execution": True}}),
+        ("engine_args", {"engine_extras": {"streaming-output": True}}),
+    ],
+)
+async def test_keep_pause_aborts_for_runtime_diffusion_stage_args(
+    request_level_server: vLLMOmniHttpServer, args_field: str, args: dict[str, Any]
+) -> None:
+    stage = _set_typed_diffusion_stage_config(request_level_server)
+    setattr(stage, args_field, args)
+    request_level_server.engine.get_diffusion_od_config = MagicMock(
+        return_value=SimpleNamespace(model_class_name="QwenImagePipeline")
+    )
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+@pytest.mark.parametrize(("step_execution", "streaming_output"), [(True, False), (False, True)])
+async def test_keep_pause_aborts_for_typed_diffusion_stage_config(
+    request_level_server: vLLMOmniHttpServer, step_execution: bool, streaming_output: bool
+) -> None:
+    _set_typed_diffusion_stage_config(
+        request_level_server, step_execution=step_execution, streaming_output=streaming_output
+    )
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+async def test_keep_pause_prefers_od_config_to_stage_args(request_level_server: vLLMOmniHttpServer) -> None:
+    stage = _set_typed_diffusion_stage_config(request_level_server)
+    stage.yaml_engine_args = {"step-execution": True}
+    request_level_server.engine.get_diffusion_od_config = MagicMock(
+        return_value=SimpleNamespace(step_execution=False, streaming_output=False)
+    )
+
+    await _assert_keep_pause_preserves_requests(request_level_server)
+
+
+async def test_keep_pause_prefers_runtime_flags_to_rollout_config(request_level_server: vLLMOmniHttpServer) -> None:
+    request_level_server.config.step_execution = True
+    _set_typed_diffusion_stage_config(request_level_server)
+    request_level_server.engine.get_diffusion_od_config = MagicMock(
+        return_value=SimpleNamespace(step_execution=False, streaming_output=False)
+    )
+
+    await _assert_keep_pause_preserves_requests(request_level_server)
+
+
+async def test_keep_pause_uses_rollout_config_with_out_of_process_view(
+    request_level_server: vLLMOmniHttpServer,
+) -> None:
+    request_level_server.config.step_execution = True
+    _set_typed_diffusion_stage_config(request_level_server)
+    request_level_server.engine.get_diffusion_od_config = MagicMock(
+        return_value=SimpleNamespace(model_class_name="QwenImagePipeline")
+    )
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+async def test_keep_pause_ignores_non_diffusion_stage_args(request_level_server: vLLMOmniHttpServer) -> None:
+    stage = SimpleNamespace(stage_type="llm", engine_args={"step_execution": True})
+    request_level_server.engine.engine = SimpleNamespace(stage_configs=[stage])
+
+    result = await request_level_server.pause_generation()
+
+    assert request_level_server.engine.calls == ["pause"]
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
+
+async def test_keep_pause_requires_an_explicit_runtime_mode_flag(request_level_server: vLLMOmniHttpServer) -> None:
+    request_level_server.engine.get_diffusion_od_config = MagicMock(return_value=MagicMock())
+
+    result = await request_level_server.pause_generation()
+
+    assert request_level_server.engine.calls == ["pause"]
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
+
+async def test_keep_pause_aborts_for_recorded_step_execution(request_level_server: vLLMOmniHttpServer) -> None:
+    request_level_server._step_execution_enabled = True
+
+    await _assert_keep_pause_aborts(request_level_server)
+
+
+@pytest.mark.parametrize(
+    ("resolved_step_execution", "expected_step_execution"),
+    [pytest.param(None, True, id="cli-fallback"), pytest.param(False, False, id="resolved-request-mode")],
+)
+async def test_run_server_records_effective_step_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    request_level_server: vLLMOmniHttpServer,
+    resolved_step_execution: bool | None,
+    expected_step_execution: bool,
+) -> None:
+    server = request_level_server
+    server.config.disable_log_stats = True
+    server._generate_strategy = MagicMock()
+    server._server_address = ("127.0.0.1", 0)
+    if resolved_step_execution is not None:
+        _set_typed_diffusion_stage_config(server)
+        server.engine.get_diffusion_od_config = MagicMock(
+            return_value=SimpleNamespace(step_execution=resolved_step_execution, streaming_output=False)
+        )
+    engine_args = server_module.OmniEngineArgs(model="m", step_execution=True)
+    from_cli_args = MagicMock(return_value=engine_args)
+    engine_factory = MagicMock(return_value=server.engine)
+    monkeypatch.setattr(server_module.OmniEngineArgs, "from_cli_args", from_cli_args)
+    monkeypatch.setattr(server_module, "get_non_ephemeral_free_port", MagicMock(return_value=12345))
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "12345")
+    monkeypatch.setattr(server_module, "_RolloutAsyncOmni", engine_factory)
+    monkeypatch.setattr(server_module, "build_app", MagicMock())
+    monkeypatch.setattr(server_module, "omni_init_app_state", AsyncMock())
+    monkeypatch.setattr(server_module, "run_uvicorn", AsyncMock(return_value=(0, None)))
+
+    await server.run_server(Namespace())
+
+    assert engine_factory.call_args.kwargs["step_execution"] is True
+    assert server._step_execution_enabled is expected_step_execution
+    if expected_step_execution:
+        await _assert_keep_pause_aborts(server)
+    else:
+        await _assert_keep_pause_preserves_requests(server)
+
+
+async def test_keep_pause_uses_abort_with_an_output_processor() -> None:
+    engine = SimpleNamespace(output_processor=object(), pause_generation=AsyncMock())
+    server = _make_server(engine)
+    abort_result = {"aborted_count": 1, "request_ids": ["ext-1"]}
+    abort_all_requests = AsyncMock(return_value=abort_result)
+    server.abort_all_requests = abort_all_requests
+
+    result = await server.pause_generation(reset_prefix_cache=False)
+
+    abort_all_requests.assert_awaited_once_with(reset_prefix_cache=False)
+    engine.pause_generation.assert_not_called()
+    assert result == abort_result
+
+
+@pytest.mark.parametrize("mode", ["abort", "keep"])
+async def test_pause_generation_on_non_driver_does_not_need_an_engine(mode: str) -> None:
+    server = object.__new__(vLLMOmniHttpServer)
+    server.node_rank = 1
+
+    result = await server.pause_generation(mode=mode)
+
+    assert result == {"paused_mode": mode, "aborted_count": 0, "request_ids": []}
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+async def test_pause_generation_rejects_unsupported_modes(node_rank: int) -> None:
+    server = _make_server(_FakeAsyncOmni(), node_rank=node_rank)
+
+    with pytest.raises(ValueError, match="Unsupported pause mode 'wait'"):
+        await server.pause_generation(mode="wait")
+
+
+async def test_replica_pauses_all_server_actors() -> None:
+    pauses = [AsyncMock(), AsyncMock()]
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [SimpleNamespace(pause_generation=SimpleNamespace(remote=pause)) for pause in pauses]
+
+    await replica.pause_generation(mode="keep", reset_prefix_cache=False)
+
+    for pause in pauses:
+        pause.assert_awaited_once_with(mode="keep", reset_prefix_cache=False)
+
+
+async def test_replica_pause_generation_rejects_abort_mode() -> None:
+    pause = AsyncMock()
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [SimpleNamespace(pause_generation=SimpleNamespace(remote=pause))]
+
+    with pytest.raises(ValueError, match="use abort_all_requests"):
+        await replica.pause_generation(mode="abort")
+
+    pause.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel_during_resume", [False, True])
+async def test_replica_keep_pause_rolls_back_after_all_server_pauses_settle(cancel_during_resume: bool) -> None:
+    second_pause_failed = asyncio.Event()
+    allow_first_pause_to_finish = asyncio.Event()
+    resume_started = asyncio.Event()
+    allow_resume_to_finish = asyncio.Event()
+    pause_error = TimeoutError("second pause timed out")
+    transitions: list[str] = []
+
+    async def _pause_first(*, mode: str, reset_prefix_cache: bool) -> None:
+        await allow_first_pause_to_finish.wait()
+        transitions.append("first paused")
+
+    def _mark_second_pause_done(task: asyncio.Task[None]) -> None:
+        second_pause_failed.set()
+
+    async def _pause_second(*, mode: str, reset_prefix_cache: bool) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(_mark_second_pause_done)
+        transitions.append("second pause timed out")
+        raise pause_error
+
+    async def _resume() -> None:
+        resume_started.set()
+        await allow_resume_to_finish.wait()
+        transitions.append("resume")
+
+    resumes = [AsyncMock(side_effect=_resume), AsyncMock(side_effect=_resume)]
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [
+        SimpleNamespace(
+            pause_generation=SimpleNamespace(remote=pause),
+            resume_generation=SimpleNamespace(remote=resume),
+        )
+        for pause, resume in zip((_pause_first, _pause_second), resumes, strict=True)
+    ]
+
+    pause_task = asyncio.create_task(replica.pause_generation(mode="keep", reset_prefix_cache=False))
+    try:
+        await asyncio.wait_for(second_pause_failed.wait(), timeout=1)
+        allow_first_pause_to_finish.set()
+        await asyncio.wait_for(resume_started.wait(), timeout=1)
+        if cancel_during_resume:
+            for _ in range(2):
+                assert pause_task.cancel()
+                await asyncio.sleep(0)
+                assert not pause_task.done()
+    finally:
+        allow_first_pause_to_finish.set()
+        allow_resume_to_finish.set()
+    with pytest.raises(TimeoutError, match="second pause timed out") as error:
+        await asyncio.wait_for(pause_task, timeout=1)
+
+    assert error.value is pause_error
+    assert transitions == ["second pause timed out", "first paused", "resume", "resume"]
+    for resume in resumes:
+        resume.assert_awaited_once_with()
+
+
+async def test_replica_keep_pause_rolls_back_after_sync_resume_failure(caplog: pytest.LogCaptureFixture) -> None:
+    pause_error = TimeoutError("second pause timed out")
+    resume_error = RuntimeError("sync submit boom")
+    first_resume = MagicMock(side_effect=resume_error)
+    engine = _FakeAsyncOmni()
+    engine.pause_generation = AsyncMock(side_effect=pause_error)
+    server = _make_server(engine)
+    second_resume = AsyncMock(wraps=server.resume_generation)
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [
+        SimpleNamespace(
+            pause_generation=SimpleNamespace(remote=pause),
+            resume_generation=SimpleNamespace(remote=resume),
+        )
+        for pause, resume in ((AsyncMock(), first_resume), (server.pause_generation, second_resume))
+    ]
+
+    with pytest.raises(TimeoutError, match="second pause timed out") as error:
+        await replica.pause_generation()
+
+    assert error.value is pause_error
+    first_resume.assert_called_once_with()
+    second_resume.assert_awaited_once_with()
+    assert engine.resumed == 1
+    assert server._submission_paused is False
+    assert server._resume_event.is_set()
+    assert (
+        server_module.logger.name,
+        logging.WARNING,
+        f"Failed to resume server 0 after keep-pause failure: {resume_error!r}",
+    ) in caplog.record_tuples
+
+
+async def test_replica_keep_pause_cancellation_rolls_back_snapshotted_servers() -> None:
+    first_paused = asyncio.Event()
+    second_pause_started = asyncio.Event()
+    second_pause_settling = asyncio.Event()
+    second_pause_settled = asyncio.Event()
+    allow_second_pause_to_settle = asyncio.Event()
+    pending_pause: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    resumed_after_pauses_settled: list[bool] = []
+
+    async def _pause_first(*, mode: str, reset_prefix_cache: bool) -> None:
+        first_paused.set()
+
+    async def _pause_second(*, mode: str, reset_prefix_cache: bool) -> None:
+        second_pause_started.set()
+        try:
+            await pending_pause
+        finally:
+            second_pause_settling.set()
+            await allow_second_pause_to_settle.wait()
+            second_pause_settled.set()
+
+    async def _resume() -> None:
+        resumed_after_pauses_settled.append(
+            first_paused.is_set() and pending_pause.cancelled() and second_pause_settled.is_set()
+        )
+
+    first_pause = AsyncMock(side_effect=_pause_first)
+    second_pause = MagicMock(side_effect=_pause_second)
+    resumes = [AsyncMock(side_effect=_resume), AsyncMock(side_effect=_resume)]
+    replica = object.__new__(server_module.vLLMOmniReplica)
+    replica.servers = [
+        SimpleNamespace(
+            pause_generation=SimpleNamespace(remote=pause),
+            resume_generation=SimpleNamespace(remote=resume),
+        )
+        for pause, resume in zip((first_pause, second_pause), resumes, strict=True)
+    ]
+
+    pause_task = asyncio.create_task(replica.pause_generation(mode="keep"))
+    try:
+        await asyncio.wait_for(asyncio.gather(first_paused.wait(), second_pause_started.wait()), timeout=1)
+        replica.servers.pop()
+        assert pause_task.cancel("initial pause cancellation")
+        await asyncio.wait_for(second_pause_settling.wait(), timeout=1)
+        assert pause_task.cancel("re-delivered pause cancellation")
+    finally:
+        allow_second_pause_to_settle.set()
+
+    with pytest.raises(asyncio.CancelledError, match="initial pause cancellation"):
+        await asyncio.wait_for(pause_task, timeout=1)
+
+    assert resumed_after_pauses_settled == [True, True]
+    first_pause.assert_awaited_once_with(mode="keep", reset_prefix_cache=True)
+    second_pause.assert_called_once_with(mode="keep", reset_prefix_cache=True)
+    for resume in resumes:
+        resume.assert_awaited_once_with()
 
 
 # ---------------------------------------------------------------------------
@@ -207,12 +677,23 @@ async def test_resident_rollout_pauses_until_explicit_resume_without_sleeping():
     assert engine.resumed == 1
 
 
-@pytest.mark.parametrize("step_execution", [False, True])
-async def test_resident_standalone_pause_uses_supported_engine_mode(step_execution):
+@pytest.mark.parametrize(
+    ("step_execution", "nested_step_execution", "use_keep_pause"),
+    [
+        pytest.param(False, False, False, id="request-batch"),
+        pytest.param(True, False, False, id="step-batch"),
+        pytest.param(False, True, False, id="nested-step-abort"),
+        pytest.param(False, True, True, id="nested-step-keep-fallback"),
+    ],
+)
+async def test_resident_standalone_pause_uses_supported_engine_mode(
+    step_execution, nested_step_execution, use_keep_pause
+):
     from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
     from vllm_omni.entrypoints import AsyncOmni
 
-    execution_mode = DiffusionExecutionMode.STEP_BATCH if step_execution else DiffusionExecutionMode.REQUEST_BATCH
+    step_batch = step_execution or nested_step_execution
+    execution_mode = DiffusionExecutionMode.STEP_BATCH if step_batch else DiffusionExecutionMode.REQUEST_BATCH
 
     async def engine_rpc(method, *, stage_ids, kwargs):
         DiffusionEngine._check_pause_request(SimpleNamespace(execution_mode=execution_mode), kwargs)
@@ -234,8 +715,13 @@ async def test_resident_standalone_pause_uses_supported_engine_mode(step_executi
     engine.pause_generation = pause
     server = _make_server(engine, rollout_mode=RolloutMode.STANDALONE, free_cache_engine=False)
     server.config.step_execution = step_execution
-    await server.abort_all_requests()
-    assert [call["mode"] for call in engine.pause_calls] == (["abort"] if step_execution else ["keep", "abort"])
+    if nested_step_execution:
+        server.config.engine_kwargs = {"vllm_omni": {"step_execution": True}}
+    if use_keep_pause:
+        await server.pause_generation(mode="keep")
+    else:
+        await server.abort_all_requests()
+    assert [call["mode"] for call in engine.pause_calls] == (["abort"] if step_batch else ["keep", "abort"])
     assert frontend._paused and server._submission_paused
 
 
@@ -738,7 +1224,7 @@ async def test_checkpoint_manager_gather_propagates_server_abort_raise():
 # ---------------------------------------------------------------------------
 
 
-def _build_async_omni(stage_type: str):
+def _build_async_omni(stage_type: str) -> AsyncOmni:
     """Drive the real AsyncOmni state machine; only RPC plumbing is stubbed.
 
     ``stage_type`` selects a pure-diffusion ("diffusion") or pure-AR ("llm")
@@ -746,44 +1232,90 @@ def _build_async_omni(stage_type: str):
     """
     from vllm_omni.entrypoints.async_omni import AsyncOmni
 
-    ack = SimpleNamespace(status="SUCCESS")
-    engine_rpc: list[str] = []
-
-    async def _engine_core_rpc(method, stage_ids=None, args=(), kwargs=None):
-        engine_rpc.append(method)
-        return []
-
-    async def _acks(*args, **kwargs):
-        return [ack]
-
     omni = object.__new__(AsyncOmni)
     omni.engine = SimpleNamespace(
-        stage_clients=[SimpleNamespace(stage_type=stage_type)],
+        stage_clients=[SimpleNamespace(stage_type=stage_type, od_config=SimpleNamespace())],
         stage_configs=[SimpleNamespace(stage_type=stage_type)],
     )
     omni.input_processor = None
     omni._paused_stage_ids = set()
     omni._pause_cond = asyncio.Condition()
     omni._admitting = 0
+    omni._pending_submits = {}
     omni._paused = False
     omni._hold_admission_until_resume = False
     omni._level2_sleeping = False
-    omni._sleeping_tags = {"weights"}
+    omni._sleeping_tags = set()
     omni._stage_sleeping_tags = {}
     # RPC plumbing stubs — not the contract under test.
-    omni.reset_mm_cache = _acks
     omni._final_output_handler = lambda: None
-    omni._sleep_diffusion = _acks
-    omni._wake_diffusion = _acks
-    omni._record_stage_sleep = lambda stage_ids, tags: None
-    omni._sleeping_tags_for_stages = lambda stage_ids: {"weights"}
-    omni._clear_stage_sleep = lambda stage_ids, tags: None
-    omni._engine_core_rpc = _engine_core_rpc
-    omni._engine_rpc_log = engine_rpc
+    omni._sleep_diffusion = AsyncMock(return_value=[_SUCCESS_ACK])
+    omni._wake_diffusion = AsyncMock(return_value=[_SUCCESS_ACK])
+    omni._engine_core_rpc = AsyncMock(return_value=[])
     return omni
 
 
-async def test_diffusion_only_sleep_wake_needs_no_resume_generation():
+@pytest.mark.parametrize("free_cache_engine", [True, False])
+async def test_standalone_keep_pause_through_weight_sync(free_cache_engine: bool) -> None:
+    omni = _build_async_omni("diffusion")
+    server = _make_server(omni, rollout_mode=RolloutMode.STANDALONE, free_cache_engine=free_cache_engine)
+
+    result = await server.pause_generation(mode="keep")
+
+    assert result == {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+    pause_rpc = call("pause_scheduler", stage_ids=[0], kwargs={"mode": "keep"})
+    assert omni._engine_core_rpc.await_args_list == [pause_rpc]
+    assert await omni.is_paused()
+    assert omni._hold_admission_until_resume is True
+    assert omni._paused_stage_ids == {0}
+
+    async def _sync_weights() -> None:
+        await asyncio.sleep(0)
+        assert await omni.is_paused()
+        assert omni._hold_admission_until_resume is True
+        assert omni._paused_stage_ids == {0}
+        assert omni._engine_core_rpc.await_args_list == [pause_rpc]
+
+    await server.release_kv_cache()
+
+    if free_cache_engine:
+        omni._sleep_diffusion.assert_awaited_once_with([0], 1)
+        omni._wake_diffusion.assert_awaited_once_with([0], ["weights"])
+        assert omni._sleeping_tags == {"kv_cache"}
+    else:
+        omni._sleep_diffusion.assert_not_awaited()
+        omni._wake_diffusion.assert_not_awaited()
+        assert not omni._sleeping_tags
+
+    await _sync_weights()
+    await server.resume_kv_cache()
+
+    resumed_rpcs = [pause_rpc, call("resume_scheduler", stage_ids=[0])]
+    if free_cache_engine:
+        assert omni._wake_diffusion.await_args_list == [call([0], ["weights"]), call([0], ["kv_cache"])]
+        assert omni._engine_core_rpc.await_args_list == resumed_rpcs
+        assert not await omni.is_paused()
+        assert omni._hold_admission_until_resume is False
+        assert not omni._paused_stage_ids
+        assert not omni._sleeping_tags
+    else:
+        omni._wake_diffusion.assert_not_awaited()
+        assert await omni.is_paused()
+        assert omni._hold_admission_until_resume is True
+        assert omni._paused_stage_ids == {0}
+        assert omni._engine_core_rpc.await_args_list == [pause_rpc]
+
+    await server.resume_generation()
+
+    assert omni._engine_core_rpc.await_args_list == resumed_rpcs
+    assert not await omni.is_paused()
+    assert omni._hold_admission_until_resume is False
+    assert not omni._paused_stage_ids
+    assert not omni._stage_sleeping_tags
+    assert not omni._sleeping_tags
+
+
+async def test_diffusion_only_sleep_wake_needs_no_resume_generation() -> None:
     """Pure-diffusion sleep must not set the admission hold.
 
     Diffusion v1 sync has no resume bridge; if the engine ever holds
@@ -796,14 +1328,14 @@ async def test_diffusion_only_sleep_wake_needs_no_resume_generation():
 
     assert omni._paused is True, "race guard set during sleep"
     assert omni._hold_admission_until_resume is False, "no AR stages — the hold must NOT be set"
-    assert omni._engine_rpc_log == [], "diffusion sleep must not touch EngineCore RPCs"
+    omni._engine_core_rpc.assert_not_awaited()
 
     await omni.wake_up()
 
     assert omni._paused is False, "diffusion-only wake must restore admission by itself"
 
 
-async def test_ar_sleep_wake_requires_resume_generation_contrast():
+async def test_ar_sleep_wake_requires_resume_generation_contrast() -> None:
     """The AR-side contrast that makes the omni_sync bridge load-bearing."""
     omni = _build_async_omni("llm")
 
@@ -812,7 +1344,7 @@ async def test_ar_sleep_wake_requires_resume_generation_contrast():
 
     await omni.wake_up()
     assert omni._paused is True, "wake must keep the hold for AR stages"
-    assert "sleep" in omni._engine_rpc_log and "wake_up" in omni._engine_rpc_log
+    assert [rpc.args[0] for rpc in omni._engine_core_rpc.await_args_list] == ["sleep", "wake_up"]
 
     await omni.resume_generation()
     assert omni._paused is False
