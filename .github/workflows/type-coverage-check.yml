@@ -8,6 +8,7 @@ on:
     types: [labeled]
     paths:
       - "**/*.py"
+      - pyproject.toml
       - .github/triton_cpu_pin.txt
       - .github/verl_pin.txt
       - .github/vllm_omni_pin.txt
@@ -39,12 +40,13 @@ jobs:
           cache: pip
           cache-dependency-path: |
             pyproject.toml
+            .github/install_vllm_cpu.py
             .github/triton_cpu_pin.txt
             .github/vllm_omni_pin.txt
             .github/verl_pin.txt
       - name: Install dependencies
         run: |
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl"
+          python .github/install_vllm_cpu.py
           pip install uv
           uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e .
           pip install --no-deps --ignore-requires-python veomni==0.1.12

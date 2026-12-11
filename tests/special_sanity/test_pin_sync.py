@@ -18,15 +18,17 @@ The core dependencies carry vllm-omni and verl as
 direct-URL git pins, while CI workflows and the ROCm/NPU Dockerfiles install
 the same packages from .github/vllm_omni_pin.txt and .github/verl_pin.txt.
 A drift between the two sources silently splits the stack; this check makes
-it a failure. Also enforces that vllm cpu wheel URLs in CI/RTD carry the
-pin file's vllm version, and that the nightly env pin and the NPU/ROCm
+it a failure. Also checks that CI and RTD install the CPU build of the
+project's vllm pin, and that the nightly env pin and the NPU/ROCm
 Dockerfile re-statements of pyproject pins stay inside pyproject's own
 bounds.
 """
 
 import re
+import runpy
 import tomllib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -64,34 +66,23 @@ def test_git_pins_match_pin_files() -> None:
         )
 
 
-CPU_WHEEL_PIN_FILE = ".github/vllm_cpu_pin.txt"
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0"])
+def test_vllm_cpu_install_uses_project_pin(version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(f'[project]\ndependencies = ["vllm=={version}"]\n')
+    with patch("subprocess.run") as install:
+        runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
+    (args,) = install.call_args.args
+    assert f"vllm=={version}+cpu" in args
+    assert args[args.index("--find-links") + 1] == f"https://wheels.vllm.ai/{version}/cpu/vllm/"
 
 
-def test_vllm_cpu_wheel_urls_match_pin() -> None:
-    """The vllm cpu wheel URLs in CI/RTD must carry the pinned cpu-wheel version.
-
-    The version lives in ``.github/vllm_cpu_pin.txt`` so a coordinated vllm
-    pump can land as two separate PRs — the dependency pin in the
-    implementation PR, the wheel URLs plus this pin file in a
-    check-maintenance PR — without a red sanity window in between. Repos
-    that do not pin the CPU wheel version skip this check.
-    """
-    pin_file = REPO_ROOT / CPU_WHEEL_PIN_FILE
-    if not pin_file.exists():
-        pytest.skip(f"no {CPU_WHEEL_PIN_FILE}; the cpu wheel version is not pinned")
-    expected = pin_file.read_text().strip()
-
-    targets = sorted(REPO_ROOT.glob(".github/workflows/*.yml")) + [
-        REPO_ROOT / ".readthedocs.yaml",
-    ]
-    checked = 0
-    for path in targets:
-        for ver in re.findall(r"vllm-(\d+\.\d+\.\d+)\+cpu", path.read_text()):
-            checked += 1
-            assert ver == expected, (
-                f"{path.relative_to(REPO_ROOT)} pins vllm-{ver}+cpu but {CPU_WHEEL_PIN_FILE} pins {expected}"
-            )
-    assert checked > 0, "no vllm cpu wheel URLs found to check"
+def test_ci_and_rtd_use_vllm_cpu_installer() -> None:
+    workflows = REPO_ROOT / ".github/workflows"
+    targets = [workflows / f"{name}.yml" for name in ("cpu_unit_tests", "doc", "sanity", "type-coverage-check")]
+    for path in [*targets, REPO_ROOT / ".readthedocs.yaml"]:
+        commands = [line.strip().removeprefix("- ") for line in path.read_text().splitlines()]
+        assert "python .github/install_vllm_cpu.py" in commands, path
 
 
 def _version(v: str) -> tuple[int, ...]:
