@@ -17,7 +17,6 @@
 Patches dropped from the adapter:
 - ``_apply_tie_embeddings_fix``   → v5 config defaults ``tie_word_embeddings=False``
 - ``_install_moe_unfuse_hook``    → PEFT >= 0.19.0 handles MoE natively
-- ``module._no_split_modules``    → thinker class already correct
 """
 
 import importlib.metadata
@@ -88,7 +87,9 @@ def test_ascend_expert_dispatch_is_local_to_the_selected_thinker(monkeypatch):
 
 
 @pytest.mark.parametrize("option,enabled", [(None, False), ("grouped_mm", False), ("ascend_grouped_mm", True)])
-def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch, option, enabled):
+def test_configure_thinker_for_fsdp(monkeypatch, option, enabled):
+    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextDecoderLayer
+
     from verl_omni.models.transformers import qwen3_omni
 
     text_model = object()
@@ -110,6 +111,7 @@ def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch,
     assert result is module
     assert result.forward is thinker.forward
     assert not hasattr(result, "talker")
+    assert result._no_split_modules == [Qwen3OmniMoeThinkerTextDecoderLayer.__name__]
     assert enable_experts.call_args_list == ([call(text_model)] if enabled else [])
     assert enable_text_fusions.call_args_list == ([call()] if enabled else [])
 
@@ -426,30 +428,6 @@ def test_tie_word_embeddings_is_false_by_default():
     # is what FSDP uses after adapter strips non-thinker modules.
     assert cfg.thinker_config.tie_word_embeddings is False, (
         "thinker_config.tie_word_embeddings should default to False in transformers >= 5.0"
-    )
-
-
-def test_thinker_class_no_split_modules_is_correct():
-    """Thinker subclass already uses the right FSDP layer class name."""
-    pytest.importorskip("transformers")
-    _require_version("transformers", "5.0.0")
-    from transformers.models.qwen3_omni_moe import (
-        Qwen3OmniMoeThinkerForConditionalGeneration,
-    )
-
-    required = {
-        "Qwen3OmniMoeAudioEncoder",
-        "Qwen3OmniMoeVisionEncoder",
-    }
-    optional = {"Qwen3OmniMoeThinkerTextDecoderLayer"}
-    actual = Qwen3OmniMoeThinkerForConditionalGeneration._no_split_modules
-    actual_set = set(actual)
-    assert required.issubset(actual_set), (
-        f"_no_split_modules should include {sorted(required)} in transformers >= 5.0, got {actual}"
-    )
-    unexpected = actual_set - required - optional
-    assert not unexpected, (
-        f"_no_split_modules has unexpected entries {sorted(unexpected)} in transformers >= 5.0, got {actual}"
     )
 
 

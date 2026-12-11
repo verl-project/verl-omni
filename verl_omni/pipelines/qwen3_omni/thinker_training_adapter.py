@@ -25,10 +25,16 @@ import os
 from typing import Any
 
 import numpy as np
+from torch import nn
 
 from verl_omni.pipelines.model_base import OmniModelBase
 
 logger = logging.getLogger(__name__)
+
+
+def get_thinker_text_model(thinker: nn.Module) -> nn.Module:
+    """Return the text backbone from either Transformers Thinker layout."""
+    return getattr(thinker.model, "language_model", thinker.model)
 
 
 @OmniModelBase.register("Qwen3OmniMoeForConditionalGeneration", stage="thinker")
@@ -109,7 +115,7 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
         if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
             from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
 
-            enable_ascend_grouped_mm(module.thinker.model)
+            enable_ascend_grouped_mm(get_thinker_text_model(module.thinker))
             enable_ascend_rmsnorm_rope()
         module.forward = module.thinker.forward
         module.get_input_embeddings = module.thinker.get_input_embeddings
@@ -118,7 +124,8 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
         if model_config.true_on_policy:
             from verl_omni.models.transformers.qwen3_omni import ExactMRotaryEmbedding
 
-            module.thinker.model.rotary_emb = ExactMRotaryEmbedding.from_hf(module.thinker.model.rotary_emb)
+            text_model = get_thinker_text_model(module.thinker)
+            text_model.rotary_emb = ExactMRotaryEmbedding.from_hf(text_model.rotary_emb)
         return module
 
     @classmethod

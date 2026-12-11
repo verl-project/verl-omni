@@ -15,7 +15,7 @@ ARG MOONCAKE_INDEX_URL="https://mirrors.aliyun.com/pypi/web/simple"
 ARG MOONCAKE_TAG="0.3.11.post1"
 
 ARG VLLM_REPO="https://github.com/vllm-project/vllm.git"
-ARG VLLM_REF="v0.33.0"
+ARG VLLM_REF="v0.34.0"
 
 ARG VLLM_ASCEND_REPO="https://github.com/vllm-project/vllm-ascend.git"
 ARG VLLM_ASCEND_REF=""
@@ -134,7 +134,8 @@ RUN VLLM_ASCEND_REF="${VLLM_ASCEND_REF:-$(tr -d '[:space:]' < /workspace/pins/vl
         ${VLLM_ASCEND_REPO} \
         /workspace/src/vllm-ascend && \
     cd /workspace/src/vllm-ascend && \
-    git checkout ${VLLM_ASCEND_REF} && \
+    git fetch origin "${VLLM_ASCEND_REF}" && \
+    git checkout --detach FETCH_HEAD && \
     git submodule update --init --recursive && \
     export PIP_EXTRA_INDEX_URL="${ASCEND_PIP_INDEX_URL}" && \
     export VLLM_BATCH_INVARIANT=1 && \
@@ -185,7 +186,7 @@ RUN git clone \
     python3 -m pip install --no-deps -e . \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL} \
-    && python3 -m pip install diffusers==0.41.0 Levenshtein
+    && python3 -m pip install diffusers==0.43.0 Levenshtein
 
 # --no-deps skips verl-omni's own pins; install the repo's transformers
 # window and TransferQueue explicitly (verl's extras are not installed).

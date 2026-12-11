@@ -8,6 +8,8 @@ from PIL import Image
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
 from tests.special_e2e.build_qwen3_omni_multimodal_tiny_random import build
+from verl_omni.pipelines.qwen3_omni.thinker_training_adapter import get_thinker_text_model
+from verl_omni.pipelines.qwen3_omni.veomni import freeze_modality_towers, get_modality_tower
 
 
 def test_image_conditioning_and_language_model_backward(tmp_path):
@@ -16,8 +18,7 @@ def test_image_conditioning_and_language_model_backward(tmp_path):
     build(model_path, dtype=torch.float32)
     processor = AutoProcessor.from_pretrained(model_path)
     model = AutoModelForMultimodalLM.from_pretrained(model_path, attn_implementation="sdpa").thinker.eval()
-    for tower in (model.visual, model.audio_tower):
-        tower.requires_grad_(False)
+    freeze_modality_towers(model)
     text = processor.apply_chat_template(
         [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe the diagram."}]}],
         tokenize=False,
@@ -35,9 +36,9 @@ def test_image_conditioning_and_language_model_backward(tmp_path):
         changed_output = model(**changed).logits
     assert not torch.allclose(output[:, -1], changed_output[:, -1], atol=1e-6, rtol=1e-6)
     output[:, -1].float().square().mean().backward()
-    assert all(p.grad is None for p in model.visual.parameters())
-    assert all(p.grad is None for p in model.audio_tower.parameters())
-    grads = [p.grad for p in model.model.parameters() if p.grad is not None]
+    for name in ("visual", "audio_tower"):
+        assert all(p.grad is None for p in get_modality_tower(model, name).parameters())
+    grads = [p.grad for p in get_thinker_text_model(model).parameters() if p.grad is not None]
     assert grads and all(torch.isfinite(g).all() for g in grads)
     assert any(g.abs().sum() > 0 for g in grads)
 
@@ -60,8 +61,9 @@ def test_megatron_image_boundary_matches_real_thinker_logits_and_gradients(tmp_p
     build(path, dtype=torch.float32)
     processor = AutoProcessor.from_pretrained(path)
     thinker = AutoModelForMultimodalLM.from_pretrained(path, attn_implementation="sdpa").thinker.eval()
-    thinker.visual.requires_grad_(False)
-    thinker.audio_tower.requires_grad_(False)
+    visual = get_modality_tower(thinker, "visual")
+    visual.requires_grad_(False)
+    get_modality_tower(thinker, "audio_tower").requires_grad_(False)
     image = Image.fromarray(np.random.default_rng(43).integers(0, 256, (64, 64, 3), dtype=np.uint8))
     prompt = processor.apply_chat_template(
         [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe the diagram."}]}],
@@ -101,4 +103,4 @@ def test_megatron_image_boundary_matches_real_thinker_logits_and_gradients(tmp_p
     expected[-1].square().mean().backward()
     torch.testing.assert_close(thinker.lm_head.weight.grad, actual_grad)
     assert actual_grad.abs().sum() > 0
-    assert all(p.grad is None for p in thinker.visual.parameters())
+    assert all(p.grad is None for p in visual.parameters())
