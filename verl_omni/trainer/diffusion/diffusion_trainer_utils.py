@@ -133,6 +133,13 @@ def _validate_tdm_config(config, enabled: bool) -> None:
         )
     noise_level = rollout.algo.get("noise_level")
     guidance = rollout.pipeline.get("guidance_scale")
+    model_steps = config.actor_rollout_ref.model.pipeline.get("num_inference_steps")
+    if model_steps is None or int(model_steps) != int(num_steps):
+        raise ValueError(
+            "TDM matches the actor scheduler to the rollout trajectory; set "
+            f"actor_rollout_ref.model.pipeline.num_inference_steps={num_steps} to match the rollout, "
+            f"got {model_steps}."
+        )
     if noise_level is None or float(noise_level) != 0.0:
         raise ValueError("TDM requires a deterministic student rollout: set rollout.algo.noise_level=0.0.")
     if guidance is not None and float(guidance) > 1.0:

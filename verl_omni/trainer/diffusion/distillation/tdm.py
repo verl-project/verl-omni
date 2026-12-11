@@ -31,6 +31,7 @@ from .utils import expand_loss_mask, velocity_to_x0
 __all__ = [
     "build_flow_timestep_grid",
     "sample_interval",
+    "tdm_microbatch_seed",
     "flow_score",
     "flow_renoise",
     "flow_next_boundary",
@@ -112,6 +113,17 @@ def sample_interval(
     fraction = torch.rand(batch_size, generator=generator, device=grid.device)
     tau = low + torch.floor(fraction * span).long()
     return index, tau, low, high
+
+
+def tdm_microbatch_seed(base_seed: int, rank: int, update_index: int, micro_index: int) -> int:
+    """Return a distinct 63-bit generator seed for one (update, rank, microbatch)."""
+    value = (
+        (int(base_seed) + 1) * 0x9E3779B1
+        + (int(rank) + 1) * 0x85EBCA77
+        + (int(update_index) + 1) * 0xC2B2AE3D
+        + int(micro_index)
+    )
+    return value & ((1 << 63) - 1)
 
 
 def flow_score(

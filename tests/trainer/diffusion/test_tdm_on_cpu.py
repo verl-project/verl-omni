@@ -36,6 +36,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     flow_score_difference,
     sample_interval,
     tdm_fake_score_loss,
+    tdm_microbatch_seed,
     tdm_surrogate_loss,
 )
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig, DiffusionTDMConfig
@@ -200,6 +201,17 @@ class TestFlowMath:
     @pytest.mark.parametrize("dim", [4, 16, 64])
     def test_effective_huber_c_matches_paper(self, dim):
         torch.testing.assert_close(effective_huber_c(dim), torch.tensor(0.00054 * math.sqrt(dim)))
+
+
+class TestSeeds:
+    def test_microbatch_seed_is_distinct_across_updates_and_ranks(self):
+        seeds = {
+            tdm_microbatch_seed(42, rank, update, micro)
+            for rank in range(2)
+            for update in range(4)
+            for micro in range(4)
+        }
+        assert len(seeds) == 32
 
 
 class TestReferenceBridge:

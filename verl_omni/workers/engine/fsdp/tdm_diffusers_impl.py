@@ -43,6 +43,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     flow_bridge_state,
     flow_next_boundary,
     sample_interval,
+    tdm_microbatch_seed,
     velocity_to_x0,
 )
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
@@ -73,6 +74,7 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         self.fake_optimizer = None
         self.fake_lr_scheduler = None
         self._pending_fake_optimizer_state: dict | None = None
+        self._tdm_update_counter = 0
         if "ema" in tuple(self.model_config.get("policy_state_adapters", ())):
             # Without an initial copy the EMA adapter lerps from its own random
             # initialization instead of tracking the student.
@@ -365,8 +367,10 @@ class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
         # optimizer steps does not depend on the micro-batch partition.
         self.optimizer.zero_grad()
         self.fake_optimizer.zero_grad()
+        update_index = self._tdm_update_counter
+        self._tdm_update_counter += 1
         prepared = [
-            self._prepare_microbatch(micro_batch, seed_base + rank * 1_000_003 + index)
+            self._prepare_microbatch(micro_batch, tdm_microbatch_seed(seed_base, rank, update_index, index))
             for index, micro_batch in enumerate(micro_batches)
         ]
         for micro_batch, state in zip(micro_batches, prepared, strict=True):

@@ -34,6 +34,7 @@ TDM = [
     "algorithm.trainer_type=distillation",
     "algorithm.distillation_method=tdm",
     "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm",
+    "actor_rollout_ref.model.pipeline.num_inference_steps=4",
     "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
     "actor_rollout_ref.rollout.algo.sde_window_size=4",
     "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
@@ -163,6 +164,10 @@ class TestValidateDistillationConfig:
         with pytest.raises(ValueError, match="sde_window_size"):
             validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
 
+    def test_tdm_rejects_a_scheduler_mismatched_with_the_rollout(self):
+        with pytest.raises(ValueError, match="model.pipeline.num_inference_steps"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.model.pipeline.num_inference_steps=50"]))
+
     def test_tdm_rejects_stochastic_student_rollout(self):
         with pytest.raises(ValueError, match="noise_level=0.0"):
             validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.noise_level=0.5"]))
@@ -280,6 +285,12 @@ class TestTDMSeedsAndRewards:
             TDMDiffusionTrainerV1Sync._tdm_step_seed(42, step) + index for step in (1, 2, 3, 4) for index in range(8)
         }
         assert len(seeds) == 32
+
+    def test_reward_scoring_configured_detects_multi_scorers(self):
+        from verl_omni.workers.config.reward import reward_scoring_configured
+
+        assert reward_scoring_configured(compose_cfg(["reward.reward_functions={jpeg: {path: /tmp/jpeg.py}}"])) is True
+        assert reward_scoring_configured(compose_cfg(["reward.scorers=[jpeg]"])) is True
 
     def test_reward_scoring_configured_detects_model_free_scorers(self):
         from verl_omni.workers.config.reward import reward_scoring_configured

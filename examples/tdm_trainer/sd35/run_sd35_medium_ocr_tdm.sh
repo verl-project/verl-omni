@@ -45,6 +45,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.attn_backend=$ATTN_BACKEND \
     actor_rollout_ref.model.pipeline.height=$IMAGE_RESOLUTION \
     actor_rollout_ref.model.pipeline.width=$IMAGE_RESOLUTION \
+    actor_rollout_ref.model.pipeline.num_inference_steps=4 \
     actor_rollout_ref.model.lora_rank=32 \
     actor_rollout_ref.model.lora_alpha=64 \
     actor_rollout_ref.model.lora_dtype=float32 \

@@ -633,7 +633,11 @@ def reward_scoring_configured(config) -> bool:
     if reward_is_enabled(config):
         return True
     custom_reward = config.reward.get("custom_reward_function", {}) or {}
-    return bool(custom_reward.get("path"))
+    if custom_reward.get("path"):
+        return True
+    if config.reward.get("reward_functions", None):
+        return True
+    return bool(config.reward.get("scorers", None))
 
 
 def reward_role_required(config) -> bool:
