@@ -16,8 +16,8 @@
 
 ``run_omni`` routes to one of two backends:
 
-* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): delegates to verl's
-  ``run_ppo`` with ``TaskRunnerV1`` and ``trainer.use_v1=True``.
+* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): launches verl's
+  ``TaskRunnerV1`` with ``trainer.use_v1=True`` via ``launch_ray_task_runner``.
 * **Direct preference** (``sample_source=offline``): uses ``RayTrainerTaskRunner``.
 """
 
@@ -32,9 +32,12 @@ from typing import Any
 import hydra
 import ray
 from omegaconf import OmegaConf, open_dict
+from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import batch_invariant_requested, export_batch_invariant_env, get_ppo_ray_runtime_env
+from verl.trainer.main_ppo import TaskRunnerV1
 from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
+from verl.utils.import_utils import load_class_from_fqn
 
 import verl_omni.trainer.omni  # noqa: F401  — registers @register_trainer("omni_sync")
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
@@ -51,6 +54,7 @@ from verl_omni.utils.config import (
 )
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
     normalize_reward_config,
     reward_pool_is_separate,
@@ -59,6 +63,7 @@ from verl_omni.workers.config.reward import (
 )
 
 __all__ = [
+    "OmniTaskRunnerV1",
     "RayTrainerTaskRunner",
     "get_ray_trainer_cls",
     "launch_ray_task_runner",
@@ -86,6 +91,39 @@ def get_ray_trainer_cls(config):
         f"Unsupported trainer_type {trainer_type!r}. Expected one of: "
         "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
+
+
+_TaskRunnerV1Base = getattr(getattr(TaskRunnerV1, "__ray_metadata__", None), "modified_class", TaskRunnerV1)
+
+
+@ray.remote(num_cpus=1)
+class OmniTaskRunnerV1(_TaskRunnerV1Base):
+    """``TaskRunnerV1`` subclass that keeps agent loops teacher-free during self-distillation."""
+
+    def init_agent_loop_manager(self):
+        """Initialize the agent loop manager without wiring external teacher lookups for self-distillation."""
+        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+
+        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
+        if manager_class_fqn:
+            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
+        else:
+            agent_loop_manager_cls = AgentLoopManagerTQ
+
+        agent_config = self.config
+        if is_self_distillation_enabled(self.config.get("distillation")):
+            # DIFF vs upstream: verl AgentLoop gates external teacher lookup on
+            # distillation.enabled alone; pass a copy with distillation.enabled=False.
+            agent_config = OmegaConf.create(OmegaConf.to_container(self.config, resolve=False))
+            with open_dict(agent_config):
+                agent_config.distillation.enabled = False
+
+        self.agent_loop_manager = agent_loop_manager_cls.create(
+            config=agent_config,
+            llm_client=self.trainer.get_llm_client(),
+            teacher_client=self.trainer.get_teacher_client(),
+            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+        )
 
 
 class RayTrainerTaskRunner:
@@ -272,14 +310,11 @@ class RayTrainerTaskRunner:
         trainer.fit()
 
 
-def maybe_set_determinism_env(config) -> None:
+def maybe_set_determinism_env(config: Any) -> None:
     """Propagate determinism env vars before ``ray.init()`` when configured."""
-    rollout_cfg = config.actor_rollout_ref.rollout
-    rm_rollout_cfg = config.reward.reward_model.rollout
-    if rollout_cfg.full_determinism or (config.reward.reward_model.enable and rm_rollout_cfg.full_determinism):
-        os.environ["VERL_FULL_DETERMINISM"] = "1"
-        os.environ["VLLM_BATCH_INVARIANT"] = "1"
-        os.environ["PYTHONHASHSEED"] = str(rollout_cfg.seed)
+    from verl_omni.utils.config import export_full_determinism_env
+
+    export_full_determinism_env(config)
 
 
 def _resolve_ppo_runtime_env(config) -> dict[str, Any]:
@@ -294,11 +329,9 @@ def launch_ray_task_runner(
     task_runner_class,
     *,
     enable_transfer_queue_env: bool = False,
-    propagate_determinism: bool = False,
 ) -> None:
     """Initialize Ray (if needed) and run ``task_runner_class.run(config)`` remotely."""
-    if propagate_determinism:
-        maybe_set_determinism_env(config)
+    maybe_set_determinism_env(config)
 
     # Mirror verl's main_ppo: export before ray.init() so get_ppo_ray_runtime_env()
     # forwards the batch-invariant env pair to every actor worker.
@@ -311,11 +344,12 @@ def launch_ray_task_runner(
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         if enable_transfer_queue_env and OmegaConf.select(config, "transfer_queue.enable", default=False):
-            runtime_env_vars = runtime_env_kwargs.get("env_vars", {})
-            runtime_env_vars["TRANSFER_QUEUE_ENABLE"] = "1"
-            runtime_env_kwargs["env_vars"] = runtime_env_vars
+            # Set on defaults rather than ray_init.runtime_env: the latter can be a
+            # struct DictConfig where inserting a new env_vars key raises ConfigKeyError.
+            default_runtime_env.setdefault("env_vars", {})["TRANSFER_QUEUE_ENABLE"] = "1"
 
-        runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
+        runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -358,12 +392,16 @@ def run_omni(config, task_runner_class=None) -> None:
     validate_composite_policy_gradient_config(config)
 
     if uses_v1_trainer(config):
-        from verl.trainer.main_ppo import TaskRunnerV1, run_ppo
-
         config.trainer.use_v1 = True
         if task_runner_class is None:
-            task_runner_class = TaskRunnerV1
-        run_ppo(config, task_runner_class=task_runner_class)
+            task_runner_class = (
+                OmniTaskRunnerV1 if is_self_distillation_enabled(config.get("distillation")) else TaskRunnerV1
+            )
+        launch_ray_task_runner(
+            config,
+            task_runner_class,
+            enable_transfer_queue_env=True,
+        )
         return
 
     if task_runner_class is None:

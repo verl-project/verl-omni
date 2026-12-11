@@ -55,7 +55,7 @@ async def _run_server_capture(monkeypatch, engine_args):
     async def _stub_run_uvicorn(*args, **kwargs):
         return (0, None)
 
-    monkeypatch.setattr(server_module, "AsyncOmni", _capture_async_omni)
+    monkeypatch.setattr(server_module, "_RolloutAsyncOmni", _capture_async_omni)
     monkeypatch.setattr(server_module, "build_app", lambda args: MagicMock())
     monkeypatch.setattr(server_module, "omni_init_app_state", _noop_init_app_state)
     monkeypatch.setattr(server_module, "run_uvicorn", _stub_run_uvicorn)

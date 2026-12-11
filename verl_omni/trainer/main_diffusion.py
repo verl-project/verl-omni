@@ -33,7 +33,12 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     validate_composite_policy_gradient_config,
     validate_separate_config,
 )
-from verl_omni.utils.config import resolve_lora_config, validate_config
+from verl_omni.utils.config import (
+    determinism_requested,
+    export_full_determinism_env,
+    resolve_lora_config,
+    validate_config,
+)
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
@@ -80,16 +85,13 @@ def main(config):
 
 
 def _determinism_requested(config) -> bool:
-    """Whether reward inference determinism is requested."""
-    rm_rollout = config.reward.reward_model.rollout
-    return bool(config.reward.reward_model.get("enable", False) and rm_rollout.get("full_determinism", False))
+    """Whether actor rollout or reward inference determinism is requested."""
+    return determinism_requested(config)
 
 
 def _export_full_determinism_env(config) -> None:
     """Set determinism switch env vars before ray.init() so actors inherit them."""
-    os.environ["VERL_FULL_DETERMINISM"] = "1"
-    os.environ["VLLM_BATCH_INVARIANT"] = "1"
-    os.environ["PYTHONHASHSEED"] = str(config.reward.reward_model.rollout.get("seed", 42))
+    export_full_determinism_env(config)
 
 
 def _validate_grm_reward_function(config) -> None:

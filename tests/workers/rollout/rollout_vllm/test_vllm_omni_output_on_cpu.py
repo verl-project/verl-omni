@@ -29,6 +29,7 @@ from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import 
 @pytest.fixture
 def diffusion_strategy():
     server = object.__new__(vLLMOmniHttpServer)
+    server.config = SimpleNamespace(full_determinism=False)
     server.global_steps = 0
     server.model_config = None
     return DiffusionStrategy(server)

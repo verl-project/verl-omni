@@ -63,7 +63,7 @@ from verl_omni.pipelines.rollout_media import (
 )
 from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import (
-    DiffusionAdvantageEstimator,
+    compute_flow_grpo_outcome_advantage,
     get_diffusion_adv_estimator_fn,
     get_diffusion_loss_fn,
 )
@@ -232,7 +232,7 @@ def compute_advantage(
         adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
 
     adv_estimator_fn = get_diffusion_adv_estimator_fn(adv_estimator)
-    if adv_estimator == DiffusionAdvantageEstimator.FLOW_GRPO:
+    if adv_estimator_fn is compute_flow_grpo_outcome_advantage:
         adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         adv_kwargs["global_std"] = global_std
     advantages, returns = adv_estimator_fn(**adv_kwargs)
