@@ -130,9 +130,16 @@ jobs:
         shell: bash
         run: |
           pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          # The image predates the pin bump and still ships TransferQueue 0.1.9;
-          # verl requires >=0.1.11, and --no-deps above skips it.
-          pip install "TransferQueue==0.1.11"
+          # The base image ships an older TransferQueue and the verl install skips dependencies.
+          transferqueue_requirement="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          dependencies = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+          print(next(requirement for requirement in dependencies if requirement.startswith("TransferQueue==")))
+          PY
+          )"
+          pip install "${transferqueue_requirement}"
       - name: Check NPU and CANN info
         shell: bash
         run: |
