@@ -568,6 +568,67 @@ async def test_abort_failure_propagates_without_pausing():
         assert terminal.engine_outputs.outputs[0].finish_reason == "abort"
 
 
+async def test_abort_failure_unblocks_every_stage_of_one_external_request():
+    states = {
+        "ext-1-stage0": _FakeRequestState("ext-1-stage0", "ext-1"),
+        "ext-1-stage1": _FakeRequestState("ext-1-stage1", "ext-1"),
+    }
+    engine = _FakeAsyncOmni(states=states, fail_abort=True)
+    server = _make_server(engine)
+
+    with pytest.raises(RuntimeError, match="abort rpc failed"):
+        await server.abort_all_requests()
+
+    assert engine.abort_calls == [["ext-1"]]
+    for state in states.values():
+        terminal = state.queue.get_nowait()
+        assert terminal.request_id == state.request_id
+        assert terminal.finished is True
+
+
+async def test_abort_request_cancellation_unblocks_every_stage_of_that_request():
+    states = {
+        "ext-1-stage0": _FakeRequestState("ext-1-stage0", "ext-1"),
+        "ext-1-stage1": _FakeRequestState("ext-1-stage1", "ext-1"),
+    }
+    engine = _FakeAsyncOmni(states=states)
+    started = asyncio.Event()
+
+    async def hang(request_ids):
+        started.set()
+        await asyncio.Event().wait()
+
+    engine.abort = hang
+    server = _make_server(engine)
+    task = asyncio.create_task(server.abort_request("ext-1"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    for state in states.values():
+        terminal = state.queue.get_nowait()
+        assert terminal.finished is True
+        assert terminal.engine_outputs.outputs[0].finish_reason == "abort"
+
+
+async def test_abort_request_failure_unblocks_every_stage_of_that_request():
+    states = {
+        "ext-1-stage0": _FakeRequestState("ext-1-stage0", "ext-1"),
+        "ext-1-stage1": _FakeRequestState("ext-1-stage1", "ext-1"),
+        "ext-2-stage0": _FakeRequestState("ext-2-stage0", "ext-2"),
+    }
+    engine = _FakeAsyncOmni(states=states, fail_abort=True)
+    server = _make_server(engine)
+
+    with pytest.raises(RuntimeError, match="abort rpc failed"):
+        await server.abort_request("ext-1")
+
+    for state in (states["ext-1-stage0"], states["ext-1-stage1"]):
+        terminal = state.queue.get_nowait()
+        assert terminal.request_id == state.request_id
+    assert states["ext-2-stage0"].queue.empty()
+
+
 async def test_pause_failure_after_successful_abort_does_not_double_enqueue():
     states = {"ext-1-abc": _FakeRequestState("ext-1-abc", "ext-1")}
     engine = _FakeAsyncOmni(states=states)

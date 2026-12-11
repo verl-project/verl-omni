@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
-# Real SD3.5 Medium FlowGRPO smoke: generation, rule reward, actor updates,
-# weight sync, validation, checkpoint save. Re-run with resume_mode=auto to resume.
-# Set CUDA_VISIBLE_DEVICES and MODEL_PATH before running; one GPU is sufficient.
+# SD3 FlowGRPO v1 colocate_async smoke: generation, rule reward, actor updates,
+# weight sync, validation, checkpoint save.
+# Unset MODEL_PATH builds an offline tiny SD3 checkpoint. Set MODEL_PATH for a
+# pretrained SD3.5 run. Unset OUTPUT_DIR uses a temporary work directory that is
+# removed on exit; set OUTPUT_DIR to keep checkpoints and images.
+# One GPU is sufficient.
 set -euo pipefail
 
-MODEL_PATH=${MODEL_PATH:-stabilityai/stable-diffusion-3.5-medium}
-DATA_DIR=${DATA_DIR:-/tmp/flowgrpo_sd35_colocate_async_data}
-OUTPUT_DIR=${OUTPUT_DIR:-/tmp/flowgrpo_sd35_colocate_async}
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$repo_root"
+
+if [[ -z "${OUTPUT_DIR:-}" ]]; then
+    OUTPUT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flowgrpo-sd35-colocate-async.XXXXXX")
+    trap 'rm -rf -- "${OUTPUT_DIR}"' EXIT
+fi
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    MODEL_PATH="${HOME}/models/tiny-random/sd3-colocate-async"
+    python3 tests/special_e2e/build_sd3_tiny_random.py \
+        --output-dir "${MODEL_PATH}" --hidden-size 64 --dtype bfloat16
+fi
+DATA_DIR=${DATA_DIR:-${OUTPUT_DIR}/data}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-3}
 
 python3 tests/special_e2e/create_dummy_diffusion_data.py \
@@ -112,3 +125,4 @@ for step in range(1, expected_step + 1):
     "complete_groups_per_step": 2, "images_per_step": 4, "image_size": [384, 384],
 }, indent=2) + "\n")
 PY
+echo "SD3 colocate_async smoke passed"
