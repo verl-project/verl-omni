@@ -50,7 +50,7 @@ from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
 from .diffusers_impl import PPODiffusersFSDPEngine
 
 
-@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu", "mlu"])
+@EngineRegistry.register(model_type="tdm_model", backend=["fsdp", "fsdp2"])
 class TMDiffusersFSDPEngine(PPODiffusersFSDPEngine):
     """Diffusers FSDP engine with independent student and fake-score updates."""
 
