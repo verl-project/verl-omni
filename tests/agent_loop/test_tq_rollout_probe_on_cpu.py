@@ -1,0 +1,221 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import importlib.util
+import json
+from itertools import count
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from verl_omni.agent_loop import diffusion_agent_loop_tq, tq_rollout_probe
+
+EXPECTED_ROWS = [[3, 5, 0, 0], [3, 5, 1, 0]]
+
+_COMPARATOR = Path(__file__).resolve().parents[2] / "tools/consistency_checking/compare_tq_rollout.py"
+
+
+@pytest.fixture(scope="module")
+def compare_captures():
+    spec = importlib.util.spec_from_file_location("compare_tq_rollout", _COMPARATOR)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.compare_captures
+
+
+def _output(value: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        prompt_ids=torch.tensor([[1, 2]]),
+        response_diffusion_output=torch.zeros(1, 3, 2, 2),
+        response_logprobs=torch.tensor([[value]], dtype=torch.float32),
+        reward_score=None,
+        num_turns=1,
+        extra_fields={
+            "all_latents": torch.tensor([[[value, 0.5]]], dtype=torch.bfloat16),
+            "all_timesteps": torch.tensor([[10, 9]], dtype=torch.int64),
+        },
+    )
+
+
+async def _write(worker):
+    await worker._write_trajectories_to_tq(
+        [(0, _output(0.0)), (1, _output(-0.0))],
+        uid="fresh_run_uid",
+        trajectory={"step": 8},
+        validate=False,
+        index=5,
+        gen_batch_seq=3,
+    )
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    monkeypatch.setattr(tq_rollout_probe, "_PUT_SEQUENCE", count())
+    cls = diffusion_agent_loop_tq.DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    return object.__new__(cls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_writer_observes_stacked_payload_after_success(worker, tmp_path, monkeypatch, enabled):
+    receipts = []
+    monkeypatch.delenv(tq_rollout_probe.CAPTURE_DIR_ENV, raising=False)
+    if enabled:
+        monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
+
+    async def put(*, keys, fields, tags, partition_id):
+        assert not list(tmp_path.iterdir())
+        assert keys == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
+        assert partition_id == "train"
+        assert len(tags) == 2
+        assert fields.batch_size == (2,)
+        assert fields["all_latents"].dtype == torch.bfloat16
+        receipts.append(fields)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    await _write(worker)
+    paths = list(tmp_path.glob("*.jsonl"))
+    assert len(receipts) == 1
+    assert len(paths) == int(enabled)
+    if enabled:
+        rows = json.loads(paths[0].read_text())["rows"]
+        assert [row["row"] for row in rows] == EXPECTED_ROWS
+        assert rows[0]["tensors"]["rollout_log_probs"]["sha256"] != rows[1]["tensors"]["rollout_log_probs"]["sha256"]
+        latents = receipts[0]["all_latents"][1]
+        expected_digest = hashlib.sha256(latents.reshape(-1).view(torch.uint8).numpy()).hexdigest()
+        assert rows[1]["tensors"]["all_latents"] == {
+            "dtype": "torch.bfloat16",
+            "shape": list(latents.shape),
+            "sha256": expected_digest,
+            "finite": True,
+        }
+
+
+@pytest.mark.asyncio
+async def test_writer_failed_put_does_not_publish_receipt(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
+
+    async def put(**kwargs):
+        raise RuntimeError("write rejected")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    with pytest.raises(RuntimeError, match="write rejected"):
+        await _write(worker)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("change", "values_equal", "order_equal"),
+    [("none", True, True), ("order", True, False), ("value", False, True), ("nonfinite", False, True)],
+)
+def test_value_and_order_are_independent(tmp_path, compare_captures, change, values_equal, order_equal):
+    def row(identity):
+        return {
+            "row": identity,
+            "step": 8,
+            "tensors": {
+                name: {"dtype": "torch.float32", "shape": [2], "sha256": "a" * 64, "finite": True}
+                for name in tq_rollout_probe.TENSOR_FIELDS
+            },
+        }
+
+    def save(name, rows):
+        path = tmp_path / name
+        # ACK lines can be reversed. put_index preserves submission order.
+        puts = [
+            {"schema_version": 1, "run_id": name, "put_index": index, "rows": [entry]}
+            for index, entry in enumerate(rows)
+        ]
+        path.write_text("".join(json.dumps(put) + "\n" for put in reversed(puts)))
+        return path
+
+    a = save("a", [row(identity) for identity in EXPECTED_ROWS])
+    rows = [row(identity) for identity in EXPECTED_ROWS]
+    if change == "order":
+        rows.reverse()
+    if change == "value":
+        rows[1]["tensors"]["rollout_log_probs"]["sha256"] = "b" * 64
+    if change == "nonfinite":
+        rows[1]["tensors"]["rollout_log_probs"].update(sha256="b" * 64, finite=False)
+    b = save("b", rows)
+    result = compare_captures(a, b, EXPECTED_ROWS)
+    assert result["tensor_values_equal"] is values_equal
+    assert result["raw_row_order_equal"] is order_equal
+    assert result["nonfinite_rows"]["b"] == ([tuple(EXPECTED_ROWS[1])] if change == "nonfinite" else [])
+
+
+def test_missing_tensor_fields_cannot_pass(tmp_path, compare_captures):
+    for name in ("a", "b"):
+        rows = [{"row": row, "step": 8, "tensors": {}} for row in EXPECTED_ROWS]
+        (tmp_path / name).write_text(json.dumps({"schema_version": 1, "run_id": name, "put_index": 0, "rows": rows}))
+    with pytest.raises(ValueError, match="required tensor field"):
+        compare_captures(tmp_path / "a", tmp_path / "b", EXPECTED_ROWS)
+
+
+@pytest.mark.asyncio
+async def test_receipt_io_failure_preserves_accepted_put(worker, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path / "missing"))
+    accepted = []
+
+    async def put(**kwargs):
+        accepted.extend(kwargs["keys"])
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    await _write(worker)
+    assert accepted == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
+    assert "Failed to record accepted rollout put" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_writer_records_nonfinite_bytes_without_changing_tq(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
+
+    async def put(*, fields, **kwargs):
+        assert torch.isneginf(fields["rollout_log_probs"]).all()
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    await worker._write_trajectories_to_tq(
+        [(0, _output(float("-inf")))],
+        uid="sample",
+        trajectory={"step": 8},
+        validate=False,
+        index=5,
+        gen_batch_seq=3,
+    )
+    receipt = json.loads(next(tmp_path.glob("*.jsonl")).read_text())
+    assert receipt["rows"][0]["tensors"]["rollout_log_probs"]["finite"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["snapshot_rollout_put", "append_rollout_put"])
+async def test_diagnostic_exception_preserves_accepted_put(worker, tmp_path, monkeypatch, caplog, method):
+    monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
+    accepted = []
+
+    async def put(**kwargs):
+        accepted.extend(kwargs["keys"])
+
+    def fail(*args):
+        raise TypeError("invalid receipt")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    monkeypatch.setattr(tq_rollout_probe, method, fail)
+    await _write(worker)
+    assert accepted == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
+    assert "invalid receipt" in caplog.text
+    assert not list(tmp_path.iterdir())
