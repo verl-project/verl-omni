@@ -606,10 +606,20 @@ class ARStrategy(OmniStrategyBase):
         hidden = extract_hidden_states(req_output)
         if hidden is not None:
             extra_fields["teacher_hidden_states"] = hidden
-        token_ids = req_output.outputs[0].token_ids
+        completion = req_output.outputs[0]
+        token_ids = completion.token_ids
         log_probs = None
         policy_params = params[self._policy_stage_index] if isinstance(params, list) else params
         num_prompt_logprobs = getattr(policy_params, "prompt_logprobs", None)
+        finish_reason = completion.finish_reason
+        if finish_reason == "abort" and policy_params.logprobs is not None and not completion.logprobs:
+            return TokenOutput(
+                token_ids=token_ids,
+                log_probs=[],
+                stop_reason="aborted",
+                num_preempted=self._extract_num_preempted(req_output),
+                extra_fields=extra_fields,
+            )
         if num_prompt_logprobs is not None:
             if getattr(req_output, "prompt_logprobs", None) is None:
                 raise RuntimeError("The omni teacher did not return requested prompt log probabilities.")
@@ -617,11 +627,8 @@ class ARStrategy(OmniStrategyBase):
             if not all(math.isfinite(logprob) for row in extra_fields["prompt_logprobs"] for logprob in row):
                 raise RuntimeError("The omni teacher returned non-finite prompt log probabilities.")
         if policy_params.logprobs is not None:
-            log_probs = [
-                logprobs[token_ids[index]].logprob for index, logprobs in enumerate(req_output.outputs[0].logprobs)
-            ]
+            log_probs = [logprobs[token_ids[index]].logprob for index, logprobs in enumerate(completion.logprobs)]
 
-        finish_reason = req_output.outputs[0].finish_reason
         stop_reason = self._map_stop_reason(finish_reason)
         num_preempted = self._extract_num_preempted(req_output)
 

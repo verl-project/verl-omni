@@ -15,6 +15,7 @@
 
 import logging
 import warnings
+from copy import deepcopy
 
 import torch
 from accelerate import init_empty_weights
@@ -39,17 +40,26 @@ from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 from verl.workers.engine.fsdp.utils import get_sharding_strategy
 
+from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import OmniModelConfig
-from verl_omni.workers.engine.lora_adapter_mixin import apply_lora_dtype, cast_adapter_params_to_base
+from verl_omni.workers.engine.lora_adapter_mixin import (
+    LoRAAdapterMixin,
+    apply_lora_dtype,
+    cast_adapter_params_to_base,
+)
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
 logger = logging.getLogger(__name__)
 
 
 @EngineRegistry.register(model_type="omni_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu", "mlu"])
-class OmniFSDPEngine(FSDPEngineWithLMHead):
+class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
     """FSDP engine for omni models"""
+
+    def disable_adapter(self):
+        """Delegate to ``PeftModel.disable_adapter()`` rather than ``LoRAAdapterMixin``'s diffusers hook."""
+        return FSDPEngineWithLMHead.disable_adapter(self)
 
     def prepare_model_inputs(self, micro_batch):
         """Prepare standard LM inputs, then add model-native replay fields."""
@@ -210,9 +220,19 @@ class OmniFSDPEngine(FSDPEngineWithLMHead):
         return module
 
     def _build_lora_module(self, module):
-        module = super()._build_lora_module(module)
+        module = FSDPEngineWithLMHead._build_lora_module(self, module)
+        lora_settings = resolve_lora_config(self.model_config)
+        extra_adapters = tuple(adapter for adapter in lora_settings.adapters if adapter not in ("default", "reference"))
+        if extra_adapters:
+            peft_config = getattr(module, "peft_config", {}).get("default")
+            for adapter_name in extra_adapters:
+                if peft_config is not None and adapter_name not in getattr(module, "peft_config", {}):
+                    module.add_adapter(adapter_name, deepcopy(peft_config))
         # Adapters beyond the first skip peft's base-dtype cast; align them before sharding.
         cast_adapter_params_to_base(module)
+
+        if extra_adapters and hasattr(module, "set_adapter"):
+            module.set_adapter("default")
 
         lora_dtype = getattr(self.model_config, "lora_dtype", None)
         if lora_dtype is not None:
