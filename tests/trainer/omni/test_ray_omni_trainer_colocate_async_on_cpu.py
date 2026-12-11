@@ -144,15 +144,19 @@ class TestOmniColocateAsyncConfig:
         validate_config(trainer.config)
 
     @pytest.mark.parametrize(
-        ("override", "message"),
+        ("overrides", "message"),
         [
-            ("actor_rollout_ref.rollout.nnodes=1", "nnodes=0"),
-            ("actor_rollout_ref.rollout.checkpoint_engine.backend=nccl", "backend=naive"),
+            (["actor_rollout_ref.rollout.nnodes=1"], "nnodes=0"),
+            (["actor_rollout_ref.rollout.checkpoint_engine.backend=nccl"], "backend=naive"),
+            (
+                ["trainer.use_v1=false", "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl"],
+                "backend=naive",
+            ),
         ],
     )
-    def test_non_colocated_rollout_is_rejected(self, override, message):
+    def test_non_colocated_rollout_is_rejected(self, overrides, message):
         with pytest.raises(ValueError, match=message):
-            validate_config(_compose_config([override]))
+            validate_config(_compose_config(overrides))
 
     def test_setup_keeps_omni_port_ranges_and_actor_worker(self):
         assert OmniPPOTrainerColocateAsync._setup is OmniPPOTrainer._setup

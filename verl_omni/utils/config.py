@@ -312,10 +312,8 @@ def _validate_true_on_policy(config: Any) -> None:
 
 
 def _validate_omni_colocate_async(config: Any) -> None:
-    if (
-        not _select(config, "trainer.use_v1", True)
-        or _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async"
-    ):
+    # main_omni sets trainer.use_v1 after this check, so the mode name is the gate.
+    if _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async":
         return
     rollout = _select(config, "actor_rollout_ref.rollout")
     if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
