@@ -802,3 +802,33 @@ def test_the_trainers_adapter_init_does_not_rewrite_the_rollout_base(paths):
     assert trainer.keys() <= rollout.keys()
     for name, tensor in trainer.items():
         torch.testing.assert_close(rollout[name], tensor, rtol=0.0, atol=0.0)
+
+
+def test_a_failed_first_lora_sync_leaves_no_adapter(paths):
+    path = paths["sd3"]
+    pipe = _fresh_pipe("sd3", path)
+    before = {name: tensor.clone() for name, tensor in pipe.transformer.state_dict().items()}
+    peft_config, adapter = _synced(_trainer_lora_module("sd3", path))
+    first = next(iter(adapter))
+    with pytest.raises(ValueError, match="unset"):
+        pipe.load_lora_tensors(peft_config, {name: tensor for name, tensor in adapter.items() if name != first})
+    assert pipe._lora_parameters() == {}
+    assert not any(".lora_" in name for name, _ in pipe.transformer.named_parameters())
+    state = {name.replace(".base_layer.", "."): tensor for name, tensor in pipe.transformer.state_dict().items()}
+    assert state.keys() == before.keys()
+    for name, tensor in before.items():
+        torch.testing.assert_close(state[name], tensor, rtol=0.0, atol=0.0)
+    pipe.load_lora_tensors(peft_config, adapter)
+    for name, tensor in adapter.items():
+        torch.testing.assert_close(
+            pipe._lora_parameters()[name.removeprefix("transformer.")], tensor, rtol=0.0, atol=0.0
+        )
+
+
+def test_a_dora_adapter_is_refused_before_anything_is_added(paths):
+    pipe = _fresh_pipe("sd3", paths["sd3"])
+    peft_config, adapter = _synced(_trainer_lora_module("sd3", paths["sd3"]))
+    with pytest.raises(NotImplementedError, match="lora.merge=True"):
+        pipe.load_lora_tensors({**peft_config, "use_dora": True}, adapter)
+    assert pipe._lora_parameters() == {}
+    assert not any(".lora_" in name for name, _ in pipe.transformer.named_parameters())

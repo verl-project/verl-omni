@@ -188,10 +188,11 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
 
         vLLM-Omni's LoRA manager wraps only its own linear layers, so the weight sync hands the adapter
         here instead of to ``add_lora``. The first call adds a PEFT adapter built from ``peft_config``
-        through ``add_adapter`` and casts it to the base layers' dtype, as the trainer's LoRA setup does
-        (peft keeps a bf16 model's adapter in fp32). The adapter is added without its initializer: every
-        tensor is overwritten, and an init such as PiSSA would rewrite the synced base weights. Every call
-        copies the synced tensors in place, all checked before any is copied.
+        through ``add_adapter`` and moves it to the base layers' device and dtype, as the trainer's LoRA
+        setup does (peft keeps a bf16 model's adapter in fp32). The adapter is added without its
+        initializer: every tensor is overwritten, and an init such as PiSSA would rewrite the synced base
+        weights. Every call copies the synced tensors in place, all checked before any is copied; a first
+        sync that fails the check removes the adapter again.
 
         Args:
             peft_config: The actor adapter's ``LoraConfig`` as a dict.
@@ -199,11 +200,18 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
                 ``transformer.<module>.lora_B.weight`` (a ``base_model.model.`` after the prefix is accepted).
 
         Raises:
+            NotImplementedError: If the adapter is DoRA.
             ValueError: If ``peft_config`` differs from the adapter already added, a tensor is missing,
                 or a shape does not match.
             KeyError: If a name is not a LoRA tensor of the transformer.
         """
-        if self._lora_peft_config is None:
+        first_sync = self._lora_peft_config is None
+        if first_sync:
+            if peft_config.get("use_dora"):
+                raise NotImplementedError(
+                    "The diffusers-backend rollout holds plain LoRA adapters only, not DoRA. "
+                    "Set actor_rollout_ref.model.lora.merge=True to sync merged weights instead."
+                )
             config_fields = {field.name for field in dataclasses.fields(LoraConfig) if field.init}
             config = {key: value for key, value in peft_config.items() if key in config_fields}
             self.transformer.add_adapter(
@@ -214,7 +222,7 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
                 if base is not None:
                     for name, param in module.named_parameters():
                         if not name.startswith("base_layer."):
-                            param.data = param.data.to(base.dtype)
+                            param.data = param.data.to(device=base.device, dtype=base.dtype)
             self._lora_peft_config = dict(peft_config)
         elif peft_config != self._lora_peft_config:
             raise ValueError("The synced LoRA peft_config differs from the adapter loaded on the rollout transformer.")
@@ -223,10 +231,17 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
             (_strip_transformer_prefix(name, inner="base_model.model."), name, tensor)
             for name, tensor in weights.items()
         ]
-        missing = sorted(targets.keys() - {key for key, _, _ in received})
-        if missing:
-            raise ValueError(f"LoRA sync left {len(missing)} adapter tensors unset, e.g. {missing[:3]}.")
-        _copy_checked(received, targets)
+        try:
+            missing = sorted(targets.keys() - {key for key, _, _ in received})
+            if missing:
+                raise ValueError(f"LoRA sync left {len(missing)} adapter tensors unset, e.g. {missing[:3]}.")
+            _copy_checked(received, targets)
+        except (KeyError, ValueError):
+            if first_sync:
+                # The adapter was added uninitialized for this sync; leave the base model as it was.
+                self.transformer.delete_adapters(_LORA_ADAPTER)
+                self._lora_peft_config = None
+            raise
 
     def _lora_parameters(self) -> dict[str, nn.Parameter]:
         """The adapter's parameters, keyed by their name in a PEFT checkpoint (adapter name dropped)."""
