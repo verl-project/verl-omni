@@ -201,11 +201,27 @@ def test_conflict_resolution_still_requires_declaration(tmp_path: Path) -> None:
     _git(tmp_path, "add", "shared.txt")
     base = _commit(tmp_path, "advance main\n\nComment-Cleanup: done")
     _git(tmp_path, "checkout", "-q", "feature")
-    conflict = subprocess.run(["git", "-C", str(tmp_path), "merge", "--no-ff", "main"], capture_output=True, text=True)
+    conflict = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=CI Test",
+            "-c",
+            "user.email=ci@example.invalid",
+            "merge",
+            "--no-ff",
+            "main",
+        ],
+        capture_output=True,
+        text=True,
+    )
     assert conflict.returncode != 0, conflict.stdout + conflict.stderr
     shared.write_text("resolved\n")
     _git(tmp_path, "add", "shared.txt")
     head = _commit(tmp_path, "Merge branch 'main' into feature")
+    assert len(_git(tmp_path, "rev-parse", f"{head}^@").split()) == 2
 
     result = _run(tmp_path, base, head)
 
