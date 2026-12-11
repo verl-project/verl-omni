@@ -685,11 +685,11 @@ def _trainer_lora_module(model, path, dtype=torch.float32, seed=0, init=True):
     return module
 
 
-def _synced(module, merge=False):
-    """``(peft_config, tensors)`` as the trainer's weight sync exports them: the adapter, or merged weights."""
+def _synced(module):
+    """``(peft_config, adapter tensors)`` as the trainer's weight sync exports them."""
     stream, peft_config = export_lora_for_sync(
         module,
-        model_config=SimpleNamespace(lora={"merge": merge}, fsdp_layer_prefixes=None),
+        model_config=SimpleNamespace(lora={"merge": False}, fsdp_layer_prefixes=None),
         base_sync_done=True,
         is_diffusers=True,
         key_prefix="transformer.",
@@ -723,15 +723,19 @@ def test_unmerged_lora_rollout_matches_the_trainers_adapter(paths, model, cfg):
     assert without > TOL
 
 
-def test_unmerged_lora_forward_equals_the_trainers_in_bf16_and_a_merged_sync_does_not(paths, monkeypatch):
-    monkeypatch.setattr(lora_export, "get_device_id", lambda: torch.device("cpu"))
+def test_unmerged_lora_forward_equals_the_trainers_in_bf16_and_a_merged_sync_does_not(paths):
     path = paths["sd3"]
     module = _trainer_lora_module("sd3", path, torch.bfloat16)
     pipe = _fresh_pipe("sd3", path, torch.bfloat16)
     pipe.load_lora_tensors(*_synced(module))
     assert {param.dtype for param in pipe._lora_parameters().values()} == {torch.bfloat16}
+    # The weights a model.lora.merge=True sync streams from an FSDP2 actor, computed by the same export code.
     merged_pipe = _fresh_pipe("sd3", path, torch.bfloat16)
-    merged_pipe.load_weights(_synced(module, merge=True)[1].items())
+    merged_pipe.load_weights(
+        lora_export._merged_lora_stream_per_tensor(
+            module, lora_export._vanilla_lora_linears(module), key_prefix="transformer."
+        )
+    )
     config = module.config
     generator = torch.Generator().manual_seed(1)
     inputs = {
