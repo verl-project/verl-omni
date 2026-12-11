@@ -298,6 +298,11 @@ class ARStrategy(OmniStrategyBase):
         tp_size = self.server.config.tensor_model_parallel_size
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
+        edges = [
+            {"from": source, "to": stage.stage_id} for stage in stages for source in getattr(stage, "input_sources", ())
+        ]
+        if edges:
+            deploy_dict["edges"] = edges
         # Default to serial execution: the orchestrator's async-chunk prewarm
         # submits unconditioned placeholder requests that crash downstream
         # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).

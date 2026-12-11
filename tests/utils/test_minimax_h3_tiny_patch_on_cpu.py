@@ -22,12 +22,28 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
+from safetensors import safe_open
 
 _PATCH_DIR = Path(__file__).parents[1] / "special_e2e" / "minimax_h3_tiny_patch"
 _TARGETS = {
     "vllm_omni.diffusion.models.minimax_h3.encoder": "MINIMAX_H3_QWEN3VL_HIDDEN_DIM",
     "vllm_omni.model_executor.models.minimax_h3.conditioning": "MINIMAX_H3_TEXT_HIDDEN_SIZE",
 }
+
+
+def test_tiny_checkpoint_stores_rotary_frequencies_for_both_rollout_partitions(tmp_path):
+    from tests.special_e2e.build_minimax_h3_tiny_random import ensure_tiny_minimax_h3_checkpoint
+
+    root = tmp_path / "h3"
+    with torch.random.fork_rng(devices=[]):
+        ensure_tiny_minimax_h3_checkpoint(str(root), offline=True)
+    filename = "diffusion_pytorch_model.safetensors"
+    for partition in ("FL2VA", "Ref2VA"):
+        with safe_open(root / partition / "transformer" / filename, framework="pt") as weights:
+            torch.testing.assert_close(weights.get_tensor("rope.inv_freq"), torch.tensor([1.0, 0.1, 0.01, 0.001]))
+    with safe_open(root / "transformer" / filename, framework="pt") as weights:
+        assert "rope.inv_freq" not in weights.keys()
 
 
 @pytest.fixture
