@@ -754,6 +754,7 @@ class OmniPPOTrainer(PPOTrainer):
                 mm_processor_kwargs=sample_mm_kwargs,
                 config=self_cfg,
                 max_prompt_tokens=per_sample_max_prompt,
+                reprompt_template=decision.reprompt_template,
             )
             if not reprompted.context_retained:
                 return _neutral_row(student_prompt_len, response_len)

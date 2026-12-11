@@ -985,16 +985,6 @@ distillation:
     max_demonstration_chars: 4096
     max_feedback_chars: 2048
     max_reprompt_tokens: null
-    reprompt_template: '
-
-
-      Use the following additional information to guide your reasoning and produce
-      a correct response:
-
-      {context}
-
-
-      Provide a clear, accurate response directly without mentioning the hint.'
 transfer_queue:
   enable: false
   backend:
