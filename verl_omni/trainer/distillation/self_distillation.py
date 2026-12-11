@@ -27,6 +27,7 @@ Provides:
 
 from __future__ import annotations
 
+import string
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -150,13 +151,33 @@ def _prompt_block(extra_info: Any) -> Optional[Mapping[str, Any]]:
     return block
 
 
+def _replacement_field(placeholder: str) -> str:
+    """Return the ``str.format`` field name inside ``{placeholder}``."""
+    if len(placeholder) >= 3 and placeholder.startswith("{") and placeholder.endswith("}"):
+        return placeholder[1:-1]
+    return placeholder
+
+
+def _has_replacement_field(template: str, field: str) -> bool:
+    """True when ``template`` has an active ``str.format`` field named ``field``.
+
+    Doubled braces such as ``{{text}}`` are literal text, not a replacement field.
+    """
+    try:
+        parsed = string.Formatter().parse(template)
+    except ValueError:
+        return False
+    return any(name == field for _, name, _, _ in parsed)
+
+
 def _require_prompt_template(template: Any, *, key: str, placeholder: str, index: int) -> str:
     """Return a dataset prompt template, or raise when the parquet row did not stamp one."""
-    if not isinstance(template, str) or placeholder not in template:
+    field = _replacement_field(placeholder)
+    if not isinstance(template, str) or not _has_replacement_field(template, field):
         raise ValueError(
             f"Sample {index} is missing extra_info[{SELF_DISTILLATION_PROMPT_FIELD!r}][{key!r}] "
-            f"containing {placeholder!r}. Stamp self-distillation prompt templates in the dataset's "
-            "parquet preparation script."
+            f"with an active {placeholder!r} replacement field. Stamp self-distillation prompt templates "
+            "in the dataset's parquet preparation script."
         )
     return template
 
@@ -593,8 +614,8 @@ def build_multimodal_teacher_prompt(
     cfg = config or SelfDistillationConfig(enabled=True)
     mm_data = dict(multi_modal_data or {})
     proc_kwargs = dict(mm_processor_kwargs or {})
-    if privileged_text and "{context}" not in reprompt_template:
-        raise ValueError("reprompt_template must contain a '{context}' placeholder.")
+    if privileged_text and not _has_replacement_field(reprompt_template, "context"):
+        raise ValueError("reprompt_template must contain an active '{context}' replacement field.")
 
     budget_candidates = [b for b in (cfg.max_reprompt_tokens, max_prompt_tokens) if b is not None]
     effective_budget: Optional[int] = min(budget_candidates) if budget_candidates else None

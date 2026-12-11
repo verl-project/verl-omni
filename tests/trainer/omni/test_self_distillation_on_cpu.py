@@ -298,6 +298,40 @@ class TestPrivilegedContextSelection:
         assert decisions[0].privileged_text == "Answer: 42"
         assert decisions[0].reprompt_template == "HINT {context}"
 
+    def test_escaped_braces_are_not_replacement_fields(self):
+        cfg = SelfDistillationConfig(enabled=True, mode="opsd")
+        base = {
+            "reprompt_template": "HINT {context}",
+            "reference_template": "Answer: {text}",
+            "demonstration_template": "{text}",
+            "feedback_template": "{text}",
+        }
+
+        def _select(prompts: dict[str, str]):
+            return select_teacher_contexts(
+                uids=["u1"],
+                rewards=[0.0],
+                response_texts=["guess"],
+                config=cfg,
+                reward_models=[{"ground_truth": "42"}],
+                extra_infos=[{"self_distillation": prompts}],
+            )
+
+        escaped_reference = dict(base)
+        escaped_reference["reference_template"] = "Answer: {{text}}"
+        with pytest.raises(ValueError, match="reference_template"):
+            _select(escaped_reference)
+
+        escaped_reprompt = dict(base)
+        escaped_reprompt["reprompt_template"] = "HINT {{context}}"
+        with pytest.raises(ValueError, match="reprompt_template"):
+            _select(escaped_reprompt)
+
+        converted = dict(base)
+        converted["reference_template"] = "Answer: {text!s}"
+        decisions = _select(converted)
+        assert decisions[0].privileged_text == "Answer: 42"
+
     def test_extract_sequence_rewards_jagged_nested(self):
         nested_rm = torch.nested.as_nested_tensor([torch.tensor([0.0, 1.0]), torch.tensor([0.5])], layout=torch.jagged)
         assert extract_sequence_rewards(nested_rm) == pytest.approx([1.0, 0.5])
