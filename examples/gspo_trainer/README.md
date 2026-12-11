@@ -154,16 +154,18 @@ length-weighted `agg_loss` lets the longest suppressed samples dominate
 the gradient.
 
 - **`rollout.n=1`** — each `uid` group holds a single sample, so GRPO
-  advantages degenerate to the raw score (uncentered; for
-  positive-outcome rewards such as 0/1 accuracy or length-shaped scores,
-  every sample's advantage is positive). Every sampled sequence is
-  reinforced and per-token entropy climbs; on the measured arm the run
-  still learns — validation reward 0.29 → 0.52, response length
+  advantages degenerate to the raw score (uncentered; the sign follows the
+  reward — a positive-outcome reward gives every sample a positive
+  advantage, a zero or negative one does not). Every positively-scored
+  sequence is reinforced and per-token entropy climbs; on the measured arm
+  the run still learns — validation reward 0.29 → 0.52, response length
   116 → 68.
 - **`rollout.n>1` + `token-mean`** — advantages are correctly group-centered,
-  but the loss is weighted by token count, so the longest *suppressed*
-  samples dominate the gradient and training can drift away from the reward
-  optimum.
+  but the loss is weighted by token count regardless of advantage sign. On
+  the measured arm the longest *suppressed* samples dominated the gradient
+  and training drifted away from the reward optimum — the length weighting
+  amplifies whatever the longest samples carry, and there their negative
+  advantages outweighed the shorter winners.
 - **`rollout.n>1` + `seq-mean-token-mean`** — each sequence's loss is
   normalized by its own length (the aggregation the
   [GSPO paper](https://arxiv.org/abs/2507.18071) recommends, and which
