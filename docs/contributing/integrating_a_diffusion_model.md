@@ -115,6 +115,39 @@ optional attention mask) and runs the text encoder directly — see
 
 No `extra_tokenizers` config is needed.
 
+### Architecture prompt preparer
+
+`diffusion_single_turn_agent` is the diffusion rollout loop. It dispatches
+prompt construction with `VllmOmniPipelineBase.resolve_diffusion_prompt_preparer`,
+the same lookup as `resolve_ar_position_ids`: the rollout class registered for
+`(architecture, algorithm)`. Override `prepare_diffusion_prompt` on that class
+when Continuous Token ids are the wrong prompt contract. The base path stays
+in the shared loop when the class does not define the method.
+`default_agent_loop` stays `diffusion_single_turn_agent`.
+
+The diffusion agent-loop worker passes `architecture` and `algorithm` from the
+resolved `DiffusionModelConfig`. That config fills `architecture` from
+`model_index.json` after the checkpoint is localized, including a Hub id, and
+`algorithm` selects the registered class.
+The hook returns prompt ids, negative-prompt ids, media, and any extra sampling
+flags.
+
+```python
+class MyModelPipelineWithLogProb(MyModelPipeline):
+    @staticmethod
+    async def prepare_diffusion_prompt(request: DiffusionPromptRequest) -> DiffusionPreparedPrompt:
+        ...
+```
+
+Share one mixin across the algorithms that use the same prompt contract, and
+inherit it from each registered rollout class. MiniMax H3
+(`MiniMaxH3Pipeline`, `MiniMaxH3ImagePipeline`) tokenizes raw text with
+`add_special_tokens=False`, keeps reference media as paths, and sets
+`minimax_h3_token_id_native`. LTX-2.3 (`LTX2Pipeline`) tokenizes raw text with
+`add_special_tokens=True`, accepts one image and no reference video or audio,
+and loads that image when the text encoder has no HF processor. Do not register
+a new agent loop for a new prompt contract.
+
 ### Multiple text encoders (SD3.5 and similar)
 
 Some pipelines combine several text encoders with **more than one tokenizer
@@ -484,9 +517,10 @@ or a teacher. The end-to-end smoke is
 Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
 
 Models that are not composite stay on the default `diffusion_single_turn_agent`
-loop. Put model-specific rollout behavior in adapter hooks first — registering
-a new loop is a last resort (see "Select the rollout loop" in
-[`integrating_an_omni_model.md`](integrating_an_omni_model.md)).
+loop. Model-specific prompt construction overrides `prepare_diffusion_prompt`
+on the registered rollout class (see [Architecture prompt preparer](#architecture-prompt-preparer)).
+Do not register a per-model agent loop. Omni loop selection is in
+[`integrating_an_omni_model.md`](integrating_an_omni_model.md).
 
 ---
 
