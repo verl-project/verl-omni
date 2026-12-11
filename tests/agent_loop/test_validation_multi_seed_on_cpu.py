@@ -101,7 +101,7 @@ async def test_tq_worker_derives_distinct_validation_seeds_per_repeat(monkeypatc
         return SimpleNamespace()
 
     async def fake_write_trajectories(self, outputs, **kwargs):
-        del self, outputs, kwargs
+        return kwargs["global_steps"]
 
     monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
@@ -153,7 +153,7 @@ async def test_tq_worker_unseeded_multi_repeat_validation_uses_entropy_seeds(mon
         return SimpleNamespace()
 
     async def fake_write_trajectories(self, outputs, **kwargs):
-        del self, outputs, kwargs
+        return kwargs["global_steps"]
 
     monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)

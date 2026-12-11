@@ -23,6 +23,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
     register_diffusion_trainer,
     resolve_diffusion_trainer_cls,
 )
+from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     PolicyGradientDiffusionTrainerV1SeparateAsync,
 )
@@ -32,6 +33,7 @@ from verl_omni.trainer.diffusion.v1.trainer_tdm import TDMDiffusionTrainerV1Sync
 __all__ = [
     "DIFFUSION_TRAINER_REGISTRY",
     "PolicyGradientDiffusionTrainerV1",
+    "PolicyGradientDiffusionTrainerV1ColocateAsync",
     "PolicyGradientDiffusionTrainerV1SeparateAsync",
     "PolicyGradientDiffusionTrainerV1Sync",
     "TDMDiffusionTrainerV1Sync",

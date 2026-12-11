@@ -20,14 +20,19 @@ from unittest.mock import Mock, call
 import pytest
 from omegaconf import OmegaConf
 
-from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_separate_async, trainer_sync
+from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_colocate_async, trainer_separate_async, trainer_sync
+from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
 def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False):
     events = []
-    cls = PolicyGradientDiffusionTrainerV1Sync if mode == "sync" else PolicyGradientDiffusionTrainerV1SeparateAsync
+    cls = {
+        "sync": PolicyGradientDiffusionTrainerV1Sync,
+        "separate_async": PolicyGradientDiffusionTrainerV1SeparateAsync,
+        "colocate_async": PolicyGradientDiffusionTrainerV1ColocateAsync,
+    }[mode]
     trainer = object.__new__(cls)
     trainer.config = OmegaConf.create(
         {
@@ -93,7 +98,7 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         events.append(("feed", trainer.global_steps))
         if trainer.global_steps == fail_at:
             raise RuntimeError("compute failed")
-        if mode == "sync":
+        if mode != "separate_async":
             trainer.on_sample_end()
         return SimpleNamespace(keys=[], partition_id="train")
 
@@ -107,6 +112,19 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     monkeypatch.setattr(trainer_base, "marked_timer", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(trainer_sync, "marked_timer", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(trainer_separate_async, "marked_timer", lambda *args, **kwargs: nullcontext())
+    if mode == "colocate_async":
+        manager = trainer.llm_server_manager
+        manager.server_addresses = ["rollout"]
+        manager.server_handles = [Mock()]
+        manager.global_load_balancer = SimpleNamespace(
+            remove_servers=SimpleNamespace(remote=lambda _: events.append(("route_close", trainer.global_steps))),
+            add_servers=SimpleNamespace(remote=lambda _: events.append(("route_open", trainer.global_steps))),
+        )
+        trainer.checkpoint_manager.abort_replicas = lambda: events.append(("abort", trainer.global_steps))
+        trainer.checkpoint_manager.update_weights = lambda step: events.append(("sync_weights", step))
+        trainer.checkpoint_manager.resume_generation_replicas = lambda: events.append(("resume", trainer.global_steps))
+        monkeypatch.setattr(trainer_colocate_async, "marked_timer", lambda *args, **kwargs: nullcontext())
+        monkeypatch.setattr(trainer_colocate_async.ray, "get", lambda value: value)
     return trainer, events
 
 
@@ -126,6 +144,25 @@ def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
         False,
         False,
         True,
+    ]
+
+
+def test_colocate_profile_covers_weight_sync_and_routing_reopen(monkeypatch):
+    trainer, events = make_trainer(monkeypatch, mode="colocate_async")
+    trainer.config.global_profiler.steps = [2]
+    trainer.fit(Mock())
+
+    start = events.index(("actor", "start", {"role": "train", "profile_step": 2}))
+    assert events[start + 1 : events.index(("actor", "stop"))] == [
+        ("rollout", "start", {}),
+        ("feed", 2),
+        ("route_close", 2),
+        ("abort", 2),
+        ("sleep", 2),
+        ("rollout", "stop"),
+        ("sync_weights", 2),
+        ("resume", 2),
+        ("route_open", 2),
     ]
 
 

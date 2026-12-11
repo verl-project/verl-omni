@@ -820,6 +820,8 @@ global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null
   steps: null
+  perf_profiler_trigger:
+    enabled: false
   profile_continuous_steps: false
   save_path: outputs/profile
   relocate_results: false
