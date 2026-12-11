@@ -70,22 +70,17 @@ __all__ = ["BooguImagePipelineWithLogProb"]
 
 logger = logging.getLogger(__name__)
 
-#: The engine pins `VLLM_LOGGING_LEVEL=WARN`, so the INFO line vllm-omni prints for
-#: each loaded adapter is invisible in a training log. Report the binding outcome
-#: once per engine process at WARNING level instead: for a full run this is the only
-#: positive evidence that the actor's deltas reached the rollout, as opposed to being
-#: silently dropped by a name mismatch.
-_BIND_REPORT_EMITTED = False
-
 install_rollout_postprocessor(pipeline_boogu_image, "get_boogu_image_post_process_func")
 
 
-def _report_first_bind(module_count: int, target_count: int) -> None:
-    """Log the LoRA binding outcome once per engine process (see ``_BIND_REPORT_EMITTED``)."""
-    global _BIND_REPORT_EMITTED
-    if _BIND_REPORT_EMITTED:
+def _report_first_bind(pipeline: Any, module_count: int, target_count: int) -> None:
+    """Log the LoRA binding outcome once per pipeline instance."""
+    # The engine pins `VLLM_LOGGING_LEVEL=WARN`, so the INFO line vllm-omni
+    # prints for each adapter is invisible in training logs; emit once per
+    # pipeline instance as positive evidence that LoRA deltas bound cleanly.
+    if getattr(pipeline, "_bind_report_emitted", False):
         return
-    _BIND_REPORT_EMITTED = True
+    pipeline._bind_report_emitted = True
     logger.warning(
         "Boogu-Image LoRA sync: bound %d actor delta modules to vllm-omni, 0 dropped "
         "(%d wrapped target modules). Every pushed delta resolved to a live, wrapped module.",
@@ -216,7 +211,7 @@ class BooguImagePipelineWithLogProb(QwenImageTokenIdPromptMixin, BooguImagePipel
                 "and to `BOOGU_LORA_TARGETS`."
             )
 
-        _report_first_bind(module_count=len(mapped_modules), target_count=len(mapped_config["target_modules"]))
+        _report_first_bind(self, module_count=len(mapped_modules), target_count=len(mapped_config["target_modules"]))
         return mapped, mapped_config
 
     # ------------------------------------------------------------------

@@ -1631,6 +1631,44 @@ def test_drop_defaulted_engine_args_keeps_only_explicit_overrides():
     assert filtered["reasoning_parser_plugin"] == "openai"
 
 
+def test_drop_defaulted_engine_args_caches_defaults_per_model(monkeypatch):
+    """Cached defaults must be keyed by model so sequential engines do not leak defaults."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeOmniEngineArgs:
+        model: str = ""
+        dtype: str = "bfloat16"
+
+        def __post_init__(self):
+            if self.model == "model-b":
+                self.dtype = "float16"
+
+    @dataclass
+    class _FakeOrchestratorArgs:
+        custom_orch: str = "default"
+
+    init_models: list[str] = []
+
+    def _build_engine_args(model: str = "") -> _FakeOmniEngineArgs:
+        init_models.append(model)
+        return _FakeOmniEngineArgs(model=model)
+
+    monkeypatch.setattr(server_module, "OmniEngineArgs", _build_engine_args)
+    monkeypatch.setattr(server_module, "OrchestratorArgs", _FakeOrchestratorArgs)
+    server_module._engine_args_defaults.cache_clear()
+    try:
+        out_a = server_module._drop_defaulted_engine_args({"model": "model-a", "dtype": "bfloat16"})
+        out_b1 = server_module._drop_defaulted_engine_args({"model": "model-b", "dtype": "bfloat16"})
+        out_b2 = server_module._drop_defaulted_engine_args({"model": "model-b", "dtype": "float16"})
+        assert "dtype" not in out_a
+        assert out_b1["dtype"] == "bfloat16"
+        assert "dtype" not in out_b2
+        assert init_models == ["model-a", "model-b"]
+    finally:
+        server_module._engine_args_defaults.cache_clear()
+
+
 def test_ar_deploy_config_omits_text_encoder_tp_size_on_ar_stages(tmp_path, monkeypatch):
     """text_encoder_tp_size is diffusion-only; upstream rejects it on AR stages."""
     import yaml
