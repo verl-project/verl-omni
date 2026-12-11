@@ -37,7 +37,6 @@ from diffusers import (
     SD3Transformer2DModel,
 )
 from peft import LoraConfig
-from peft.tuners.tuners_utils import BaseTunerLayer
 from tensordict import TensorDict
 from transformers import CLIPTextConfig, CLIPTextModel, T5Config, T5EncoderModel
 from verl.utils import tensordict_utils as tu
@@ -74,6 +73,7 @@ from verl_omni.pipelines.qwen_image_flow_grpo.diffusers_training_adapter import 
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler  # noqa: E402
 from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO  # noqa: E402
 from verl_omni.utils.fsdp_utils import _collect_base_weights_from_state_dict  # noqa: E402
+from verl_omni.workers.engine import lora_export  # noqa: E402
 from verl_omni.workers.engine.lora_adapter_mixin import cast_adapter_params_to_base  # noqa: E402
 from verl_omni.workers.engine.lora_export import export_lora_for_sync  # noqa: E402
 
@@ -669,12 +669,12 @@ def _fresh_pipe(model, path, dtype=torch.float32):
         return PIPELINE_CLASSES[_kind(model)](od_config=_od_config(path, dtype))
 
 
-def _trainer_lora_module(model, path, dtype=torch.float32, seed=0):
+def _trainer_lora_module(model, path, dtype=torch.float32, seed=0, init=True):
     """The trainer's module after its LoRA setup, with nonzero adapter weights."""
     module = _trainer_module(model, path, dtype)
     module.set_attention_backend("native")  # the recipes' actor attn_backend
     module.add_adapter(
-        LoraConfig(r=4, lora_alpha=8, target_modules=LORA_TARGETS, init_lora_weights=True), adapter_name="default"
+        LoraConfig(r=4, lora_alpha=8, target_modules=LORA_TARGETS, init_lora_weights=init), adapter_name="default"
     )
     cast_adapter_params_to_base(module)
     generator = torch.Generator().manual_seed(seed)
@@ -685,16 +685,24 @@ def _trainer_lora_module(model, path, dtype=torch.float32, seed=0):
     return module
 
 
-def _synced(module):
-    """``(peft_config, adapter tensors)`` as the trainer's weight sync exports them."""
+def _synced(module, merge=False):
+    """``(peft_config, tensors)`` as the trainer's weight sync exports them: the adapter, or merged weights."""
     stream, peft_config = export_lora_for_sync(
         module,
-        model_config=SimpleNamespace(lora={"merge": False}, fsdp_layer_prefixes=None),
+        model_config=SimpleNamespace(lora={"merge": merge}, fsdp_layer_prefixes=None),
         base_sync_done=True,
         is_diffusers=True,
         key_prefix="transformer.",
     )
     return peft_config, {name: tensor.clone() for name, tensor in stream}
+
+
+def _base_export(module):
+    """Base weights named as the FSDP2 actor's base-weight export names them."""
+    return {
+        f"transformer.{name}": tensor
+        for name, tensor in _collect_base_weights_from_state_dict(module.state_dict()).items()
+    }
 
 
 @pytest.mark.parametrize("model,cfg", [("sd3", 4.5), ("qwen", 4.0), ("flux", 3.5)])
@@ -715,12 +723,15 @@ def test_unmerged_lora_rollout_matches_the_trainers_adapter(paths, model, cfg):
     assert without > TOL
 
 
-def test_unmerged_lora_forward_equals_the_trainers_in_bf16_and_a_merged_sync_does_not(paths):
+def test_unmerged_lora_forward_equals_the_trainers_in_bf16_and_a_merged_sync_does_not(paths, monkeypatch):
+    monkeypatch.setattr(lora_export, "get_device_id", lambda: torch.device("cpu"))
     path = paths["sd3"]
     module = _trainer_lora_module("sd3", path, torch.bfloat16)
     pipe = _fresh_pipe("sd3", path, torch.bfloat16)
     pipe.load_lora_tensors(*_synced(module))
     assert {param.dtype for param in pipe._lora_parameters().values()} == {torch.bfloat16}
+    merged_pipe = _fresh_pipe("sd3", path, torch.bfloat16)
+    merged_pipe.load_weights(_synced(module, merge=True)[1].items())
     config = module.config
     generator = torch.Generator().manual_seed(1)
     inputs = {
@@ -733,10 +744,7 @@ def test_unmerged_lora_forward_equals_the_trainers_in_bf16_and_a_merged_sync_doe
     with torch.no_grad():
         trainer = module(**inputs)[0]
         rollout = pipe.transformer(**inputs)[0]
-        for layer in module.modules():
-            if isinstance(layer, BaseTunerLayer):
-                layer.merge()  # what model.lora.merge=True ships: bf16 W + scale * B @ A
-        merged = module(**inputs)[0]
+        merged = merged_pipe.transformer(**inputs)[0]
     torch.testing.assert_close(rollout, trainer, rtol=0.0, atol=0.0)
     assert not torch.equal(merged, trainer)
 
@@ -747,11 +755,7 @@ def test_base_weights_keep_their_plain_names_once_the_adapter_is_loaded(paths):
     module = _trainer_lora_module("sd3", path)
     peft_config, adapter = _synced(module)
     pipe.load_lora_tensors(peft_config, adapter)
-    # Names as the FSDP2 actor's base-weight export gives them.
-    base = {
-        f"transformer.{name}": tensor
-        for name, tensor in _collect_base_weights_from_state_dict(module.state_dict()).items()
-    }
+    base = _base_export(module)
     assert "transformer.transformer_blocks.0.attn.to_q.weight" in base
     pipe.load_weights((name, tensor + 0.01) for name, tensor in base.items())
     to_q = pipe.transformer.transformer_blocks[0].attn.to_q
@@ -780,3 +784,17 @@ def test_lora_sync_rejects_a_bad_bucket_or_another_config(paths):
         pipe.load_lora_tensors({**peft_config, "r": 8}, moved)
     for name, param in pipe._lora_parameters().items():
         torch.testing.assert_close(param, before[name], rtol=0.0, atol=0.0)
+
+
+def test_the_trainers_adapter_init_does_not_rewrite_the_rollout_base(paths):
+    path = paths["sd3"]
+    module = _trainer_lora_module("sd3", path, init="pissa")  # PiSSA moves the top singular part out of the base
+    peft_config, adapter = _synced(module)
+    assert peft_config["init_lora_weights"] == "pissa"
+    pipe = _fresh_pipe("sd3", path)
+    pipe.load_weights(_base_export(module).items())  # a first sync sends the base, then the adapter
+    pipe.load_lora_tensors(peft_config, adapter)
+    trainer, rollout = module.state_dict(), pipe.transformer.state_dict()
+    assert trainer.keys() <= rollout.keys()
+    for name, tensor in trainer.items():
+        torch.testing.assert_close(rollout[name], tensor, rtol=0.0, atol=0.0)

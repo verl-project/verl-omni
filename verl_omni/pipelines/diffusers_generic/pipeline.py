@@ -189,8 +189,9 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         vLLM-Omni's LoRA manager wraps only its own linear layers, so the weight sync hands the adapter
         here instead of to ``add_lora``. The first call adds a PEFT adapter built from ``peft_config``
         through ``add_adapter`` and casts it to the base layers' dtype, as the trainer's LoRA setup does
-        (peft keeps a bf16 model's adapter in fp32). Every call copies the synced tensors in place, all
-        checked before any is copied.
+        (peft keeps a bf16 model's adapter in fp32). The adapter is added without its initializer: every
+        tensor is overwritten, and an init such as PiSSA would rewrite the synced base weights. Every call
+        copies the synced tensors in place, all checked before any is copied.
 
         Args:
             peft_config: The actor adapter's ``LoraConfig`` as a dict.
@@ -204,15 +205,16 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         """
         if self._lora_peft_config is None:
             config_fields = {field.name for field in dataclasses.fields(LoraConfig) if field.init}
+            config = {key: value for key, value in peft_config.items() if key in config_fields}
             self.transformer.add_adapter(
-                LoraConfig(**{key: value for key, value in peft_config.items() if key in config_fields}),
-                adapter_name=_LORA_ADAPTER,
+                LoraConfig(**{**config, "init_lora_weights": False}), adapter_name=_LORA_ADAPTER
             )
             for module in self.transformer.modules():
-                if isinstance(module, BaseTunerLayer):
-                    base_dtype = module.get_base_layer().weight.dtype
-                    module.lora_A[_LORA_ADAPTER].to(dtype=base_dtype)
-                    module.lora_B[_LORA_ADAPTER].to(dtype=base_dtype)
+                base = next(module.get_base_layer().parameters(), None) if isinstance(module, BaseTunerLayer) else None
+                if base is not None:
+                    for name, param in module.named_parameters():
+                        if not name.startswith("base_layer."):
+                            param.data = param.data.to(base.dtype)
             self._lora_peft_config = dict(peft_config)
         elif peft_config != self._lora_peft_config:
             raise ValueError("The synced LoRA peft_config differs from the adapter loaded on the rollout transformer.")
@@ -230,11 +232,13 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         """The adapter's parameters, keyed by their name in a PEFT checkpoint (adapter name dropped)."""
         if self._lora_peft_config is None:
             return {}
-        return {
-            name.replace(f".{_LORA_ADAPTER}.", "."): param
-            for name, param in self.transformer.named_parameters()
-            if f".{_LORA_ADAPTER}." in name
-        }
+        params = {}
+        for name, param in self.transformer.named_parameters():
+            parts = name.split(".")
+            if _LORA_ADAPTER in parts:
+                parts.remove(_LORA_ADAPTER)
+                params[".".join(parts)] = param
+        return params
 
     def _rollout(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
         sampling = batch.sampling_params_list[0]

@@ -90,3 +90,6 @@ def test_diffusers_backend_takes_lora_merged_or_not(monkeypatch, lora):
     strategy = _strategy({"diffusion_load_format": "diffusers"}, lora_rank=8, lora=lora)
     engine_args = _prepare(monkeypatch, strategy)
     assert engine_args["custom_pipeline_args"]["pipeline_class"] == _path(StableDiffusion3DiffusersPipelineWithLogProb)
+    # The native pipeline keeps its LoRA layers.
+    native = _prepare(monkeypatch, _strategy({}, lora_rank=8, lora=lora))
+    assert native["custom_pipeline_args"]["pipeline_class"] == _path(StableDiffusion3PipelineWithLogProb)
