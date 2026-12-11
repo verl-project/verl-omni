@@ -69,6 +69,7 @@ from verl_omni.pipelines.rollout_media import (
     validate_previews,
     validate_visual_media_batch_rank,
 )
+from verl_omni.tools.tq_trace import trace_consumer
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
@@ -738,22 +739,26 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def _read_training_batch(self, batch_meta: KVBatchMeta) -> DataProto:
         """Read training data; projected batches carry row keys, not KVBatchMeta, to workers."""
-        pad_token_id = self.tokenizer.pad_token_id or 0
-        if not self.worker_side_trajectory:
-            return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id)
+        with trace_consumer("driver.training_read", batch_meta):
+            pad_token_id = self.tokenizer.pad_token_id or 0
+            if not self.worker_side_trajectory:
+                return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id)
 
-        batch = diffusion_tq_batch_to_dataproto(
-            batch_meta, pad_token_id=pad_token_id, select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS)
-        )
-        available = set(batch.batch.keys())
-        if "uid" in batch.non_tensor_batch:
-            available.add("uid")
-        if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
-            raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
-        # The converter uses the same order; the keys then follow DataProto slicing and padding.
-        order = sort_diffusion_tq_meta_keys(batch_meta)
-        batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
-        return batch
+            batch = diffusion_tq_batch_to_dataproto(
+                batch_meta,
+                pad_token_id=pad_token_id,
+                select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS),
+                required_fields=DIFFUSION_TQ_DRIVER_REQUIRED,
+            )
+            available = set(batch.batch.keys())
+            if "uid" in batch.non_tensor_batch:
+                available.add("uid")
+            if missing := DIFFUSION_TQ_DRIVER_REQUIRED - available:
+                raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
+            # The converter uses the same order; the keys then follow DataProto slicing and padding.
+            order = sort_diffusion_tq_meta_keys(batch_meta)
+            batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
+            return batch
 
     def _convert_and_dispatch(self, batch_meta: KVBatchMeta):
         """Convert a sampled batch and start teacher scoring without waiting on it."""
