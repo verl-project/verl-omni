@@ -35,7 +35,9 @@ from vllm_omni.diffusion.models.ltx2.ltx2_recipes import LTXPhaseRecipe
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-from verl_omni.pipelines.ltx2_flow_grpo.agent_loop import LTX2DiffusionSingleTurnAgentLoop, _messages_to_text
+from verl_omni.agent_loop.diffusion_prompt import DiffusionPromptRequest
+from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
+from verl_omni.agent_loop.utils import messages_to_text
 from verl_omni.pipelines.ltx2_flow_grpo.common import (
     LTX2_LORA_TARGET_MODULES,
     apply_x0_cfg,
@@ -43,6 +45,7 @@ from verl_omni.pipelines.ltx2_flow_grpo.common import (
     set_ltx23_timesteps,
 )
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
+from verl_omni.pipelines.ltx2_flow_grpo.prompt import prepare_ltx2_prompt
 from verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter import LTX23PipelineWithLogProb
 from verl_omni.pipelines.model_base import DiffusionI2IModelBase, DiffusionModelBase, VllmOmniPipelineBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -110,9 +113,20 @@ def test_ltx2_ti2va_default_dataset_forwards_image_without_hf_processor(tmp_path
     )
 
     async def run():
-        rollout = SimpleNamespace(prompt_length=128, enable_prompt_embed_cache=False)
-        agent = LTX2DiffusionSingleTurnAgentLoop(
-            SimpleNamespace(config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout))),
+        rollout = SimpleNamespace(
+            prompt_length=128,
+            enable_prompt_embed_cache=False,
+            enable_prompt_embed_cache_routing_affinity=False,
+        )
+        agent = DiffusionSingleTurnAgentLoop(
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    actor_rollout_ref=SimpleNamespace(
+                        rollout=rollout,
+                        model=SimpleNamespace(architecture="LTX2Pipeline", algorithm="flow_grpo"),
+                    )
+                )
+            ),
             server_manager=server,
             tokenizer=tokenizer,
             processor=None,
@@ -144,8 +158,65 @@ def test_ltx2_x0_cfg_and_resolution_dependent_shift() -> None:
     assert calculate_shift(6144, 1024, 4096, 0.95, 2.05) > 2.05
 
 
+def _ltx_request(loop, **overrides) -> DiffusionPromptRequest:
+    def reject_multimodal_assert(_has_multi_modal: bool) -> None:
+        raise AssertionError("LTX prompt preparation must not require a Continuous Token processor")
+
+    values = {
+        "sampling_params": {},
+        "raw_prompt": [{"role": "user", "content": "A fox in snow."}],
+        "raw_negative_prompt": None,
+        "prompt_token_ids": None,
+        "tokenizer": MagicMock(return_value={"input_ids": [1, 2, 3]}),
+        "processor": None,
+        "dataset_cls": None,
+        "data_config": {},
+        "rollout_config": SimpleNamespace(prompt_length=128),
+        "loop": loop,
+        "ensure_multimodal_supported": reject_multimodal_assert,
+        "extract_multimodal": AsyncMock(return_value={}),
+    }
+    values.update(overrides)
+    return DiffusionPromptRequest(**values)
+
+
 def test_ltx2_agent_loop_extracts_images_without_hf_processor() -> None:
     image = object()
+    seen = {}
+
+    class Dataset:
+        @classmethod
+        async def process_multi_modal_info(cls, messages, image_patch_size, config):
+            del cls, messages, config
+            seen["image_patch_size"] = image_patch_size
+            return [image], None, None
+
+    async def run():
+        prepared = await prepare_ltx2_prompt(
+            _ltx_request(
+                asyncio.get_running_loop(),
+                dataset_cls=Dataset,
+                raw_prompt=[{"role": "user", "content": []}],
+            )
+        )
+        return prepared
+
+    prepared = asyncio.run(run())
+
+    assert seen["image_patch_size"] == 14
+    assert prepared.images == [image]
+    assert prepared.videos is None
+    assert prepared.audios is None
+
+
+def test_ltx2_agent_loop_keeps_image_out_of_text_tokens() -> None:
+    calls = []
+    image = object()
+
+    class Tokenizer:
+        def __call__(self, text, **kwargs):
+            calls.append((text, kwargs))
+            return {"input_ids": [1, 2, 3]}
 
     class Dataset:
         @classmethod
@@ -153,68 +224,71 @@ def test_ltx2_agent_loop_extracts_images_without_hf_processor() -> None:
             del cls, messages, image_patch_size, config
             return [image], None, None
 
-    rollout = SimpleNamespace(prompt_length=128)
-    agent = LTX2DiffusionSingleTurnAgentLoop(
-        SimpleNamespace(config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout))),
-        server_manager=object(),
-        tokenizer=MagicMock(),
-        processor=None,
-        dataset_cls=Dataset,
-        data_config=SimpleNamespace(config={}),
-    )
-
-    media = asyncio.run(agent.process_multi_modal_info([{"role": "user", "content": []}]))
-
-    assert agent.processor is None
-    assert media == {"images": [image]}
-
-
-def test_ltx2_agent_loop_keeps_image_out_of_text_tokens() -> None:
-    calls = []
-
-    class Tokenizer:
-        def __call__(self, text, **kwargs):
-            calls.append((text, kwargs))
-            return {"input_ids": [1, 2, 3]}
-
     async def run():
-        agent = object.__new__(LTX2DiffusionSingleTurnAgentLoop)
-        agent.tokenizer = Tokenizer()
-        agent.rollout_config = SimpleNamespace(prompt_length=128)
-        agent.loop = asyncio.get_running_loop()
-        return await agent.ct_build_initial_tokens(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": object()},
-                        {"type": "text", "text": "Animate this frame."},
-                    ],
-                }
-            ],
-            images=[object()],
+        return await prepare_ltx2_prompt(
+            _ltx_request(
+                asyncio.get_running_loop(),
+                tokenizer=Tokenizer(),
+                dataset_cls=Dataset,
+                raw_prompt=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": object()},
+                            {"type": "text", "text": "Animate this frame."},
+                        ],
+                    }
+                ],
+            )
         )
 
-    assert asyncio.run(run()) == [1, 2, 3]
+    prepared = asyncio.run(run())
+    assert prepared.prompt_ids == [1, 2, 3]
     assert calls[0][0] == "Animate this frame."
+    assert calls[0][1]["add_special_tokens"] is True
 
 
 @pytest.mark.parametrize("images", [None, []])
 def test_ltx2_t2av_agent_accepts_missing_or_empty_images(images) -> None:
+    class Dataset:
+        @classmethod
+        async def process_multi_modal_info(cls, messages, image_patch_size, config):
+            del cls, messages, image_patch_size, config
+            return images, None, None
+
     async def run():
-        agent = object.__new__(LTX2DiffusionSingleTurnAgentLoop)
-        agent.tokenizer = MagicMock(return_value={"input_ids": [1, 2, 3]})
-        agent.rollout_config = SimpleNamespace(prompt_length=128)
-        agent.loop = asyncio.get_running_loop()
-        return await agent.ct_build_initial_tokens([{"role": "user", "content": "A fox in snow."}], images=images)
+        prepared = await prepare_ltx2_prompt(_ltx_request(asyncio.get_running_loop(), dataset_cls=Dataset))
+        return prepared.prompt_ids
 
     assert asyncio.run(run()) == [1, 2, 3]
 
 
+def test_ltx2_agent_rejects_reference_video() -> None:
+    class Dataset:
+        @classmethod
+        async def process_multi_modal_info(cls, messages, image_patch_size, config):
+            del cls, messages, image_patch_size, config
+            return None, ["/tmp/reference.mp4"], None
+
+    async def run():
+        await prepare_ltx2_prompt(_ltx_request(asyncio.get_running_loop(), dataset_cls=Dataset, raw_prompt=[]))
+
+    with pytest.raises(ValueError, match="no reference video or audio"):
+        asyncio.run(run())
+
+
 def test_ltx2_agent_rejects_multiple_images() -> None:
-    agent = object.__new__(LTX2DiffusionSingleTurnAgentLoop)
+    class Dataset:
+        @classmethod
+        async def process_multi_modal_info(cls, messages, image_patch_size, config):
+            del cls, messages, image_patch_size, config
+            return [object(), object()], None, None
+
+    async def run():
+        await prepare_ltx2_prompt(_ltx_request(asyncio.get_running_loop(), dataset_cls=Dataset, raw_prompt=[]))
+
     with pytest.raises(ValueError, match="exactly one image"):
-        asyncio.run(agent.ct_build_initial_tokens([], images=[object(), object()]))
+        asyncio.run(run())
 
 
 def test_ltx2_ti2va_launcher_preserves_validation_task(tmp_path) -> None:
@@ -260,7 +334,7 @@ def test_ltx23_actor_schedule_matches_current_vllm_omni() -> None:
 
 def test_ltx2_raw_prompt_normalization() -> None:
     messages = [{"role": "user", "content": [{"type": "text", "text": "  jungle ambience  "}]}]
-    assert _messages_to_text(messages) == "jungle ambience"
+    assert messages_to_text(messages) == "jungle ambience"
 
 
 def test_ltx2_training_adapter_splits_joint_latents() -> None:
@@ -1074,13 +1148,16 @@ def unittest_mock_super_forward(target, return_value):
     return patch.object(LTX23PipelineWithLogProb.__bases__[0], "forward", side_effect=forward)
 
 
-def test_ltx2_agent_loop_registered_in_agent_loop_package() -> None:
+def test_ltx2_prompt_preparer_is_registered_for_the_pipeline_architecture() -> None:
     from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 
-    from verl_omni.agent_loop import LTX2DiffusionSingleTurnAgentLoop
+    import verl_omni.pipelines  # noqa: F401
+    from verl_omni.pipelines.ltx2_flow_grpo.prompt import LTX2PromptMixin
+    from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
-    assert LTX2DiffusionSingleTurnAgentLoop is not None
-    assert "ltx2_diffusion_single_turn_agent" in _agent_loop_registry
-    assert _agent_loop_registry["ltx2_diffusion_single_turn_agent"]["_target_"] == (
-        f"{LTX2DiffusionSingleTurnAgentLoop.__module__}.{LTX2DiffusionSingleTurnAgentLoop.__qualname__}"
-    )
+    hook = LTX2PromptMixin.prepare_diffusion_prompt
+    assert hook is prepare_ltx2_prompt
+    assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "flow_grpo").prepare_diffusion_prompt is hook
+    assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "omni_nft").prepare_diffusion_prompt is hook
+    assert "ltx2_diffusion_single_turn_agent" not in _agent_loop_registry
+    assert "diffusion_single_turn_agent" in _agent_loop_registry

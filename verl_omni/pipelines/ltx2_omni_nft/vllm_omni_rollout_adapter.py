@@ -33,6 +33,7 @@ from verl_omni.pipelines.diffusion_rollout_output import (
     with_batched_media_artifacts,
     with_rollout_data,
 )
+from verl_omni.pipelines.ltx2_flow_grpo.prompt import LTX2PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 
@@ -40,7 +41,7 @@ __all__ = ["LTX23OmniNFTPipeline"]
 
 
 @VllmOmniPipelineBase.register("LTX2Pipeline", algorithm="omni_nft")
-class LTX23OmniNFTPipeline(LTX2Pipeline):
+class LTX23OmniNFTPipeline(LTX2Pipeline, LTX2PromptMixin):
     """Sample one text-to-AV request and retain clean OmniNFT training tensors."""
 
     supports_request_batch = False

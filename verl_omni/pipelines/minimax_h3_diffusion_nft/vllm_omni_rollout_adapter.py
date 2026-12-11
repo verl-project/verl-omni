@@ -48,13 +48,15 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 
+from .prompt import MiniMaxH3PromptMixin
+
 __all__ = ["MiniMaxH3DiffusionNFTPipeline"]
 
 _VIDEO_PATCH_SIZE = (1, 2, 2)
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3Pipeline", algorithm="diffusion_nft")
-class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline):
+class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline, MiniMaxH3PromptMixin):
     """Rollout pipeline for MiniMax H3 used by DiffusionNFT."""
 
     #: Declares the joint video/audio rollout streams so the diffusion strategy

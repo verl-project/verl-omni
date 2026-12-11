@@ -636,6 +636,28 @@ class VllmOmniPipelineBase:
             return cls.build_ar_position_ids(attention_mask)
         return builder(attention_mask)
 
+    @classmethod
+    def resolve_diffusion_prompt_preparer(cls, architecture: str | None, algorithm: str | None) -> Callable | None:
+        """Return ``prepare_diffusion_prompt`` for ``(architecture, algorithm)``, or None.
+
+        None keeps Continuous Token prompt construction in ``diffusion_single_turn_agent``.
+        A rollout class overrides the hook as a staticmethod, the same dispatch as
+        :meth:`resolve_ar_position_ids`.
+
+        Args:
+            architecture: ``DiffusionModelConfig.architecture``.
+            algorithm: ``DiffusionModelConfig.algorithm``.
+
+        Returns:
+            The override, or None when this pair keeps the default prompt path.
+        """
+        if not architecture or not algorithm:
+            return None
+        pipeline_cls = cls.get_class(architecture, algorithm)
+        if pipeline_cls is None:
+            return None
+        return getattr(pipeline_cls, "prepare_diffusion_prompt", None)
+
 
 class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):
     """Registry of rollout pipelines for vLLM-Omni's diffusers backend.

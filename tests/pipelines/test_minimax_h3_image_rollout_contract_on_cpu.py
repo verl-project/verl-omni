@@ -247,7 +247,7 @@ class TestPromptEncoding:
             prompts=[{"prompt": "ab", "prompt_token_ids": [1, 2]}],
             sampling_params=SimpleNamespace(extra_args={MINIMAX_H3_TOKEN_ID_NATIVE_KEY: False}),
         )
-        with pytest.raises(ValueError, match="minimax_h3_diffusion_single_turn_agent"):
+        with pytest.raises(ValueError, match="minimax_h3_token_id_native=True"):
             pipeline._ensure_prompt_text(request)
 
     def test_prompt_embed_cache_distinguishes_token_ids_under_pretokenized_placeholder(self, monkeypatch):

@@ -34,6 +34,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     _PromptTokenOverride,
     serialize_ref_blocks,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import (
     IMAGE_ROW_WIDTH,
     debug_dump,
@@ -50,7 +51,7 @@ install_rollout_postprocessor(pipeline_minimax_h3_image, "get_minimax_h3_image_p
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3ImagePipeline", algorithm="diffusion_nft")
-class MiniMaxH3ImageDiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline):
+class MiniMaxH3ImageDiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline, MiniMaxH3PromptMixin):
     """Rollout pipeline for MiniMax H3 image used by DiffusionNFT.
 
     The official 6-step PDD sampler runs unchanged; ``encode_prompt`` and ``diffuse`` wrap its

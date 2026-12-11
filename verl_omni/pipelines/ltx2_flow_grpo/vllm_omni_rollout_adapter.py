@@ -44,6 +44,7 @@ from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
 from .common import normalize_ltx_output_type
+from .prompt import LTX2PromptMixin
 
 __all__ = ["LTX23PipelineWithLogProb"]
 
@@ -51,7 +52,7 @@ install_rollout_postprocessor(pipeline_ltx2, "get_ltx2_post_process_func")
 
 
 @VllmOmniPipelineBase.register("LTX2Pipeline", algorithm="flow_grpo")
-class LTX23PipelineWithLogProb(LTX2Pipeline):
+class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
     """Sample LTX-2.3 with CPS/SDE transitions and return joint log-probs."""
 
     supports_request_batch = False

@@ -216,7 +216,6 @@ def _hydra_overrides(
         f"actor_rollout_ref.rollout.n={n_resp_per_prompt}",
         "actor_rollout_ref.rollout.seed=42",
         f"actor_rollout_ref.rollout.agent.num_workers={max(1, num_gpus // rollout_tp)}",
-        "actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent",
         "actor_rollout_ref.rollout.load_format=safetensors",
         "actor_rollout_ref.rollout.layered_summon=True",
         "actor_rollout_ref.rollout.calculate_log_probs=True",
