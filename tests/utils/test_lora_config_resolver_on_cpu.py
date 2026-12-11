@@ -121,6 +121,7 @@ def test_megatron_pinned_keys_are_tolerated():
 def test_policy_state_adapters_default_forced_first():
     assert resolve_lora_config(_model_config(policy_state_adapters=["old", "default"])).adapters == ("default", "old")
     assert resolve_lora_config(_model_config(policy_state_adapters=["old"])).adapters == ("default", "old")
+    assert resolve_lora_config(_model_config(policy_state_adapters=["ema"])).adapters == ("default", "ema")
     assert resolve_lora_config(_model_config(policy_state_adapters=["old", "old", "reference"])).adapters == (
         "default",
         "old",

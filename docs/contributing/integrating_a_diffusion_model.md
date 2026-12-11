@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 11/27/2026.
+Last updated: 12/11/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -680,6 +680,19 @@ error. Use
 and
 [`examples/flowgrpo_trainer/data_process/qwenimage_ocr.py`](../../examples/flowgrpo_trainer/data_process/qwenimage_ocr.py)
 as templates.
+
+Dataset prompt messages belong in that dataset's data preprocessor
+(`examples/**/data_process/`). The script writes the chat fields the
+pipeline reads from the row: `prompt`, and `negative_prompt` when the
+pipeline uses a negative prompt. Training and rollout read those fields
+from the parquet.
+
+A rollout adapter can wrap text that rollout produced. DualGRPO applies
+`SYSTEM_PROMPT` in
+[`vllm_omni_rollout_adapter.py`](../../verl_omni/pipelines/qwen_image_dual_grpo/vllm_omni_rollout_adapter.py)
+to the rewritten prompt before the diffusion stage. That wrapper stays
+in the adapter. The preprocessor still owns the row's `prompt` for the
+encoder stage.
 
 The data preprocessor's tokenisation **must match the upstream
 `_encode_prompt` exactly** — same chat template, same special tokens,

@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/01/2026.
+Last updated: 12/11/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -515,6 +515,11 @@ selected per model with `data.custom_cls.name`:
 forwards `[]` as a present-but-empty media stream, which mis-routes the
 sample; the MiniCPM loader normalizes with `images or None` for exactly this
 reason (#858). Placeholder-token expansion and chat-template pitfalls: see §9.
+
+Instructional prompt text belongs in that dataset's parquet preparation
+script (`examples/**/data_process/`). The script writes system messages,
+format instructions, and task-specific wrappers onto each row. Training
+and rollout read those fields from the parquet.
 
 ## 9. Common pitfalls
 

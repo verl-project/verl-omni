@@ -682,6 +682,86 @@ def test_build_lora_module_skips_when_lora_dtype_none():
         assert engine._build_lora_module(fake_module) is fake_module
 
 
+def test_omni_fsdp_engine_registers_named_ema_adapter_and_supports_ema_update():
+    """``OmniFSDPEngine`` mixes in ``LoRAAdapterMixin`` for multi-adapter EMA self-distillation."""
+    pytest.importorskip("peft")
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
+
+    omni_impl = _get_omni_impl_module()
+    assert issubclass(omni_impl.OmniFSDPEngine, LoRAAdapterMixin)
+    assert issubclass(omni_impl.OmniFSDPEngine, omni_impl.FSDPEngineWithLMHead)
+
+    cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base = Qwen2ForCausalLM(cfg).to(torch.bfloat16)
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "v_proj"],
+            bias="none",
+        ),
+    )
+
+    model_config = _make_mock_model_config(
+        lora_rank=4,
+        lora_alpha=8,
+        lora_adapter_path=None,
+        lora_dtype="float32",
+        policy_state_adapters=("default", "ema"),
+        lora={"merge": False},
+    )
+    engine = object.__new__(omni_impl.OmniFSDPEngine)
+    engine.model_config = model_config
+    engine._is_offload_param = False
+
+    with patch.object(omni_impl.FSDPEngineWithLMHead, "_build_lora_module", return_value=peft_model):
+        built = engine._build_lora_module(base)
+
+    engine.module = built
+    assert set(built.peft_config.keys()) == {"default", "ema"}
+    trainable = {name for name, param in built.named_parameters() if param.requires_grad}
+    assert trainable and all(".default." in name for name in trainable)
+    assert all(param.dtype == torch.float32 for name, param in built.named_parameters() if ".lora_" in name)
+
+    with torch.no_grad():
+        for name, param in built.named_parameters():
+            if ".lora_A.default." in name or ".lora_B.default." in name:
+                param.fill_(2.0)
+            elif ".lora_A.ema." in name or ".lora_B.ema." in name:
+                param.fill_(0.0)
+
+    engine.ema_update_adapter("default", "ema", decay=0.5)
+    for name, param in built.named_parameters():
+        if ".lora_A.ema." in name or ".lora_B.ema." in name:
+            torch.testing.assert_close(param, torch.full_like(param, 1.0))
+            assert not param.requires_grad
+        elif ".lora_A.default." in name or ".lora_B.default." in name:
+            assert param.requires_grad
+
+    engine.copy_adapter("default", "ema")
+    for name, param in built.named_parameters():
+        if ".lora_A.ema." in name or ".lora_B.ema." in name:
+            torch.testing.assert_close(param, torch.full_like(param, 2.0))
+
+    # disable_adapter() must still work on PeftModel for ref_in_actor and use_adapter("reference").
+    with engine.disable_adapter():
+        pass
+    with engine.use_adapter("reference"):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Direct preference forward lifecycle
 # ---------------------------------------------------------------------------
@@ -942,9 +1022,7 @@ def test_build_fsdp_module_injects_ignored_params_on_root_only(monkeypatch):
     # No adapter-declared subtrees: the override still runs the fsdp2 build rather
     # than delegating, with an empty ignored set.
     delegated = []
-    monkeypatch.setattr(
-        omni_impl.OmniFSDPEngine.__bases__[0], "_build_fsdp_module", lambda self, m: delegated.append(m)
-    )
+    monkeypatch.setattr(omni_impl.FSDPEngineWithLMHead, "_build_fsdp_module", lambda self, m: delegated.append(m))
     engine = _fsdp2_engine(omni_impl, module, None)
     engine._build_fsdp_module(module)
     assert delegated == []

@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/03/2026.
+Last updated: 12/11/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -18,8 +18,11 @@ The `code-quality commit check` job runs on PR open, reopen, and updates to the 
 branch regardless of labels. Review the changes going into each commit with
 the [code-quality skill](../../.agents/skills/code-quality/SKILL.md) and add the
 `Comment-Cleanup: done` trailer to its commit message after review. The job
-verifies the trailer in every commit unique to the PR branch. The trailer is a
-self-reported declaration.
+verifies the trailer in every commit unique to the PR branch. A two-parent
+merge is exempt when its second parent is the PR base or an ancestor of that
+base, its first parent is not, and the commit tree matches a conflict-free
+merge of those parents. That commit only joins upstream history. The trailer
+is a self-reported declaration.
 
 ## Running Locally
 
