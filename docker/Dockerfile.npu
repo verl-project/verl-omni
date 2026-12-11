@@ -8,6 +8,7 @@ ENV SOC_VERSION=${SOC_VERSION}
 
 ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 ARG ASCEND_PIP_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+ARG CANN_PIP_INDEX_URL="https://ascend.devcloud.huaweicloud.com/cann/pypi/simple"
 ARG PYTORCH_CPU_INDEX_URL="https://download.pytorch.org/whl/cpu/"
 ARG MOONCAKE_INDEX_URL="https://mirrors.aliyun.com/pypi/web/simple"
 
@@ -160,6 +161,7 @@ RUN VLLM_OMNI_REF="${VLLM_OMNI_REF:-$(tr -d '[:space:]' < /workspace/pins/vllm_o
     git checkout ${VLLM_OMNI_REF} && \
     VLLM_OMNI_TARGET_DEVICE=npu \
         python3 -m pip install -e . \
+        --extra-index-url ${CANN_PIP_INDEX_URL} \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL}
 
