@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +35,33 @@ def _select(config: Any, path: str, default: Any = None) -> Any:
         else:
             value = getattr(value, part, default)
     return default if value is None else value
+
+
+def is_diffusion_step_execution_enabled(rollout_config: Any) -> bool:
+    """Detect rollout or engine options that select diffusion step execution."""
+    if _select(rollout_config, "step_execution", False):
+        return True
+
+    omni_kwargs = _select(rollout_config, "engine_kwargs.vllm_omni")
+    if not hasattr(omni_kwargs, "items"):
+        return False
+
+    mode_keys = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+    for key, value in omni_kwargs.items():
+        if not isinstance(key, str):
+            continue
+        key = key.replace("-", "_")
+        if re.sub(r"^stage_[0-9]+_", "", key) in mode_keys and value:
+            return True
+        if key == "stage_overrides" and isinstance(value, Mapping):
+            if any(
+                isinstance(stage_key, str) and stage_key.replace("-", "_") in mode_keys and enabled
+                for stage in value.values()
+                if isinstance(stage, Mapping)
+                for stage_key, enabled in stage.items()
+            ):
+                return True
+    return False
 
 
 def _validate_delta_sharded(config: Any) -> None:
@@ -251,6 +281,71 @@ def _validate_expert_parallel(config: Any) -> None:
         )
 
 
+# Settings under which rollout and actor log-probs are bitwise equal.
+_TRUE_ON_POLICY_CONTRACT = {
+    "actor_rollout_ref.rollout.temperature": 1.0,
+    "actor_rollout_ref.rollout.top_p": 1.0,
+    "actor_rollout_ref.rollout.top_k": -1,
+    "actor_rollout_ref.rollout.tensor_model_parallel_size": 1,
+    "actor_rollout_ref.rollout.calculate_log_probs": True,
+    "actor_rollout_ref.rollout.enable_prefix_caching": False,
+    "actor_rollout_ref.model.lora_rank": 0,
+    "actor_rollout_ref.model.lora_adapter_path": None,
+    "actor_rollout_ref.model.use_remove_padding": True,
+    "actor_rollout_ref.actor.fsdp_config.batch_invariant": True,
+    "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size": 1,
+    "trainer.v1.trainer_mode": "omni_sync",
+}
+
+
+def _validate_true_on_policy(config: Any) -> None:
+    violations = [
+        f"{path}={_select(config, path)!r} (requires {expected!r})"
+        for path, expected in _TRUE_ON_POLICY_CONTRACT.items()
+        if _select(config, path) != expected
+    ]
+    strategy = _select(config, "actor_rollout_ref.actor.strategy")
+    if strategy not in ("fsdp", "fsdp2"):
+        violations.append(f"actor_rollout_ref.actor.strategy={strategy!r} (requires 'fsdp' or 'fsdp2')")
+    if violations:
+        raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
+
+
+def _validate_diffusion_colocate_async(config: Any) -> None:
+    if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
+        return
+
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError("colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive")
+    if not _select(rollout, "free_cache_engine") and _select(rollout, "step_execution"):
+        raise ValueError("resident colocate_async requires request-level execution (step_execution=false)")
+    colocate = _select(config, "trainer.v1.colocate_async", {})
+    sync_step = (
+        colocate.get("parameter_sync_step", 1)
+        if isinstance(colocate, Mapping)
+        else getattr(colocate, "parameter_sync_step", 1)
+    )
+    if sync_step != 1:
+        raise ValueError("colocate_async supports one parameter sync per step (parameter_sync_step=1)")
+    warmup = _select(colocate, "num_warmup_batches")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError("colocate_async.num_warmup_batches must be a nonnegative integer")
+    if (
+        _select(config, "algorithm.trainer_type") != "policy_gradient"
+        or _select(config, "actor_rollout_ref.model.algorithm") != "flow_grpo"
+    ):
+        raise ValueError("colocate_async currently supports FlowGRPO policy-gradient training")
+    train_batch_size = _select(config, "data.train_batch_size")
+    mini_batch_size = _select(config, "actor_rollout_ref.actor.ppo_mini_batch_size")
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size <= 0 for size in (train_batch_size, mini_batch_size)
+    ):
+        raise ValueError("colocate_async requires positive integer train_batch_size and ppo_mini_batch_size")
+    if train_batch_size % mini_batch_size:
+        raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
@@ -262,6 +357,8 @@ def validate_config(config: Any) -> None:
 
     _validate_delta_sharded(config)
 
+    _validate_diffusion_colocate_async(config)
+
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):
         strategy = _select(config, "actor_rollout_ref.actor.strategy")
         if strategy not in ("fsdp", "fsdp2"):
@@ -269,6 +366,9 @@ def validate_config(config: Any) -> None:
                 "actor.use_no_sync_for_gradient_accumulation=true requires actor.strategy "
                 f"fsdp or fsdp2, got {strategy!r}."
             )
+
+    if _select(config, "actor_rollout_ref.model.true_on_policy", False):
+        _validate_true_on_policy(config)
 
     resume_mode = _select(config, "trainer.resume_mode")
     valid_resume_modes = ("disable", "auto", "resume_path")
@@ -341,7 +441,7 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
     }
 )
 
-KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference")
+KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference", "ema")
 
 
 @dataclass(frozen=True)
@@ -444,3 +544,82 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
         if adapter not in adapters:
             adapters.append(adapter)
     return ("default", *(adapter for adapter in adapters if adapter != "default"))
+
+
+def _effective_engine_reward_rollout(base_rollout: Any, model_rollout: Any) -> dict[str, Any]:
+    """Resolve effective determinism fields for a named engine reward model.
+
+    Mirrors ``_prepare_engine_config`` inheritance from ``reward.reward_model.rollout``:
+    per-model overrides win (including explicit ``full_determinism=False`` opt-out and
+    explicit ``seed=None`` / ``seed=0``), while omitted keys inherit from ``base_rollout``.
+    Reading through the attached nodes preserves Hydra interpolations without touching
+    unrelated missing keys such as ``name: ???``.
+    """
+    effective: dict[str, Any] = {}
+    for key in ("full_determinism", "seed"):
+        if (
+            model_rollout is not None
+            and key in model_rollout
+            and not (OmegaConf.is_config(model_rollout) and OmegaConf.is_missing(model_rollout, key))
+        ):
+            effective[key] = model_rollout.get(key)
+        elif (
+            base_rollout is not None
+            and key in base_rollout
+            and not (OmegaConf.is_config(base_rollout) and OmegaConf.is_missing(base_rollout, key))
+        ):
+            effective[key] = base_rollout.get(key)
+    return effective
+
+
+def iter_deterministic_rollouts(config: Any) -> Iterator[Any]:
+    """Yield rollout configs with ``full_determinism=True`` across actor and reward models."""
+    actor_rollout = OmegaConf.select(config, "actor_rollout_ref.rollout", default=None)
+    if actor_rollout is not None and actor_rollout.get("full_determinism", False):
+        yield actor_rollout
+
+    rm_cfg = OmegaConf.select(config, "reward.reward_model", default=None)
+    base_rm_rollout = rm_cfg.get("rollout", None) if rm_cfg is not None else None
+    if rm_cfg is not None and rm_cfg.get("enable", False):
+        if base_rm_rollout is not None and base_rm_rollout.get("full_determinism", False):
+            yield base_rm_rollout
+
+    models = OmegaConf.select(config, "reward.models", default=None) or {}
+    for model_cfg in models.values():
+        if model_cfg is None or model_cfg.get("backend") != "engine":
+            continue
+        effective_rollout = _effective_engine_reward_rollout(base_rm_rollout, model_cfg.get("rollout", None))
+        if effective_rollout.get("full_determinism", False):
+            yield effective_rollout
+
+
+def determinism_requested(config: Any) -> bool:
+    """Whether actor rollout or reward inference determinism is requested."""
+    return any(iter_deterministic_rollouts(config))
+
+
+def export_full_determinism_env(config: Any) -> bool:
+    """Set job-wide determinism routing switch env vars before ``ray.init()`` when requested.
+
+    Exports ``VERL_FULL_DETERMINISM=1`` (for deterministic router tie-breaking) and
+    ``PYTHONHASHSEED`` only. ``VLLM_BATCH_INVARIANT`` is intentionally left to each
+    opted-in rollout server (``vLLMOmniHttpServer._post_init`` /
+    ``vLLMHttpServer.__init__``) before its engine starts, so enabling
+    ``full_determinism`` on one component (for example, a diffusion actor) does not
+    force batch-invariant kernels or disable TF32 on a co-running non-deterministic
+    vLLM server (for example, an OCR reward worker with ``full_determinism=false``).
+
+    Returns ``True`` if determinism env vars were exported, ``False`` otherwise.
+    """
+    deterministic_rollouts = list(iter_deterministic_rollouts(config))
+    if not deterministic_rollouts:
+        return False
+    seed = 42
+    for rollout_cfg in deterministic_rollouts:
+        configured_seed = rollout_cfg.get("seed", None)
+        if configured_seed is not None:
+            seed = int(configured_seed)
+            break
+    os.environ["VERL_FULL_DETERMINISM"] = "1"
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    return True

@@ -64,6 +64,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
+from verl_omni.utils.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
 from verl_omni.workers.config.reward import reward_role_required, streaming_reward_enabled
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
@@ -266,7 +267,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             replicas=self.llm_server_manager.get_replicas(),
         )
 
-    def _setup(self):
+    def _setup(self) -> None:
         super()._setup()
 
         # start_rank skips the colocated replica ranks to avoid Ray named-actor collisions.
@@ -283,13 +284,15 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
         standalone_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+        step_execution = is_diffusion_step_execution_enabled(standalone_rollout_config)
+        self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self.standalone_checkpoint_manager = OmniCheckpointEngineManager(
             config=standalone_ckpt_config,
             actor_wg=self.actor_rollout_wg,
             replicas=self.standalone_server_manager.get_replicas(),
+            pause_mode="keep" if not self.sync_compatible and not step_execution else "abort",
         )
 
-        self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self._standalone_paused = False
         if self.sync_compatible:
             logger.warning(
@@ -447,8 +450,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
     def on_step_end(self):
-        # _stop_profiling() already moved this step's flag to prev_step_profile.
-        if self.prev_step_profile:
+        if self.curr_step_profile:
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config

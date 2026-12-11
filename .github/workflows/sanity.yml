@@ -47,6 +47,7 @@ jobs:
           cache: pip
           cache-dependency-path: |
             pyproject.toml
+            .github/install_vllm_cpu.py
             .github/triton_cpu_pin.txt
             .github/vllm_omni_pin.txt
             .github/verl_pin.txt
@@ -61,9 +62,9 @@ jobs:
           test "$(git -C "${tmp_dir}" rev-parse FETCH_HEAD)" = "${pin}"
       - name: Install the current repository
         run: |
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu "https://github.com/vllm-project/vllm/releases/download/v0.33.0rc3/vllm-0.33.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl"
+          python .github/install_vllm_cpu.py
           pip install uv
-          uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e ".[dev]"
+          uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e ".[dev]" "ruff==0.12.2"
       - name: Run sanity test
         run: |
           pytest -s -x tests/special_sanity

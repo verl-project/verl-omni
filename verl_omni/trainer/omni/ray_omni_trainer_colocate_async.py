@@ -11,22 +11,33 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Omni colocate-async trainer — a thin ``PPOTrainerColocateAsync`` subclass (RFC #320)."""
+"""Omni colocate-async trainer: a thin ``PPOTrainerColocateAsync`` subclass."""
 
+import ray
+from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.utils.config import omega_conf_to_dataclass
 
+from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 from verl_omni.workers.config import OmniModelConfig
 
 
 @register_trainer("omni_colocate_async")
-class OmniPPOTrainerColocateAsync(PPOTrainerColocateAsync):
+class OmniPPOTrainerColocateAsync(OmniPPOTrainer, PPOTrainerColocateAsync):
     """``PPOTrainerColocateAsync`` subclass that wires tokenizer/processor
-    from ``OmniModelConfig``. Warmup and all async lifecycle hooks are
-    inherited from verl and read the generic ``trainer.v1.colocate_async``
-    config key (#320 §3.6).
+    from ``OmniModelConfig`` and the omni actor worker. Warmup and the
+    async lifecycle hooks are inherited and read ``trainer.v1.colocate_async``.
     """
+
+    def _init_resource_pool_mgr(self):
+        super()._init_resource_pool_mgr()
+        # Upstream's actor worker has no omni model path.
+        from verl_omni.workers.engine_workers import ActorRolloutRefWorker
+
+        for role in (Role.ActorRolloutRef, Role.ActorRollout):
+            if role in self.role_worker_mapping:
+                self.role_worker_mapping[role] = ray.remote(ActorRolloutRefWorker)
 
     def _init_tokenizer(self):
         # Skip super(): OmniModelConfig loads tokenizer/processor via the registered adapter.

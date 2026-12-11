@@ -10,10 +10,10 @@
 #   pip install math-verify    # required by mmk12_reward.py
 #   pip install qwen-vl-utils  # required for multimodal data processing
 
-set -x
+set -xeuo pipefail
 
 # Make verl_omni available to Ray workers
-export VERL_USE_EXTERNAL_MODULES=verl_omni
+export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
 
 MODEL_PATH=${MODEL_PATH:-"$HOME/models/Qwen/Qwen3-Omni-30B-A3B-Instruct"}
 TRAIN_FILE=${TRAIN_FILE:-"$HOME/data/mmk12/train.parquet"}

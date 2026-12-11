@@ -2,10 +2,10 @@
 # Qwen3-Omni Thinker GSPO + LoRA colocate-async V1 smoke test (minimal runtime).
 #
 # Exercises trainer_mode=omni_colocate_async: the FSDP2 trainer and the TP=2
-# vllm-omni engine share the same 2 GPUs, and each training step runs the async
-# lifecycle — abort in-flight generation, sleep the replica (discard weights and
-# KV/mm caches), update weights, resume generation. One warmup batch pre-fills
-# the prefetch window so generation overlaps training from step 1. Mirrors
+# vllm-omni engine share the same 2 GPUs. Each step aborts in-flight generation,
+# sleeps the replica at level 1 (offload weights), updates the actor, reloads
+# weights, and resumes. One warmup batch prefetches prompts before the first
+# update. Mirrors
 # run_gspo_qwen3_omni_thinker_lora_v1_smoke.sh with colocate-async overrides.
 #
 # Requires: verl, verl-omni, vllm-omni installed; 2 GPUs.
@@ -19,7 +19,7 @@ export CPATH=/usr/include${CPATH:+:$CPATH}
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 
 # V1 path: verl_omni only — pipeline registration is automatic.
-export VERL_USE_EXTERNAL_MODULES=verl_omni
+export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
 
 NUM_GPUS=${NUM_GPUS:-2}
 # Tiny model: always built locally (no external Hub dependency).

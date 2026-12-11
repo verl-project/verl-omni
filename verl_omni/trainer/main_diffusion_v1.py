@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import os
 from pprint import pprint
@@ -24,9 +25,17 @@ from verl.trainer.constants_ppo import available_physical_cores, get_ppo_ray_run
 from verl.utils.device import auto_set_device, is_cuda_available
 from verl.utils.import_utils import load_class_from_fqn
 
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.config import export_full_determinism_env, validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.workers.config.reward import (
+    get_reward_model_entries,
+    has_fsdp_reward_models,
+    normalize_reward_config,
+    parse_reward_model_config,
+    validate_reward_model_terms,
+    warn_deprecated_reward_config,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -41,6 +50,8 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
                 settings, model paths, and training hyperparameters.
         task_runner_class: For recipe to change TaskRunner.
     """
+    config = normalize_reward_config(config)
+    warn_deprecated_reward_config(config)
     # Reject unsupported profiling combinations before starting Ray or workers.
     if OmegaConf.select(config, "global_profiler.steps"):
         if (
@@ -68,22 +79,23 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     config.transfer_queue.enable = True
     enable_rl_insight(config)
 
+    export_full_determinism_env(config)
+    ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+    # Merge into a fresh config: user-provided env_vars may be in struct mode.
+    runtime_env = OmegaConf.merge(
+        get_ppo_ray_runtime_env(),
+        ray_init_kwargs.get("runtime_env", {}),
+    )
+    if config.transfer_queue.enable:
+        runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
     if not ray.is_initialized():
-        default_runtime_env = get_ppo_ray_runtime_env()
-        ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
-        runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
-
-        # Merge into a fresh config: user-provided `env_vars` arrive in struct mode and
-        # reject new keys, so writing into them would crash any override such as OMP_NUM_THREADS.
-        runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
-        if config.transfer_queue.enable:
-            runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
 
-    if task_runner_class is None:
-        task_runner_class = DiffusionTaskRunnerV1.options(num_cpus=1)
+    task_runner_class = task_runner_class or DiffusionTaskRunnerV1
+    # An existing Ray job cannot inherit later changes to the driver's environment.
+    runner_runtime_env = {"env_vars": OmegaConf.to_container(runtime_env.env_vars)}
 
     if (
         is_cuda_available
@@ -97,9 +109,8 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         from verl_omni.trainer.main_diffusion import _resolve_controller_nsight_options
 
         nsight_options = _resolve_controller_nsight_options(config)
-        runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
-    else:
-        runner = task_runner_class.remote()
+        runner_runtime_env["nsight"] = nsight_options
+    runner = task_runner_class.options(runtime_env=runner_runtime_env).remote()
     ray.get(runner.run.remote(config))
 
     timeline_json_file = config.ray_kwargs.get("timeline_json_file", None)
@@ -107,7 +118,32 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         ray.timeline(filename=timeline_json_file)
 
 
-@ray.remote
+def finish_training_resources(trainer, config, close_queue, primary_error=None, close_agent_loops=None):
+    """Close the opted-in FSDP deployment and queue on every fit/init exit."""
+    errors = [] if primary_error is None else [primary_error]
+    if close_agent_loops is not None:
+        try:
+            close_agent_loops()
+        except BaseException as exc:
+            errors.append(exc)
+    if has_fsdp_reward_models(config) and trainer is not None:
+        manager = getattr(trainer, "reward_loop_manager", None)
+        if manager is not None:
+            try:
+                asyncio.run(manager.multi_reward_model_manager.close_native_models())
+            except BaseException as exc:
+                errors.append(exc)
+    try:
+        close_queue()
+    except BaseException as exc:
+        errors.append(exc)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise BaseExceptionGroup("Training and resource cleanup failed", errors)
+
+
+@ray.remote(num_cpus=1)  # keep the controller off the head node, as the v0 entrypoint does
 class DiffusionTaskRunnerV1:
     def __init__(self):
         self.config = None
@@ -139,6 +175,13 @@ class DiffusionTaskRunnerV1:
                 reward_loop_worker_handles=self.trainer.get_reward_handles(),
             )
 
+    def _close_agent_loops(self):
+        if self.agent_loop_manager is None or self.config.actor_rollout_ref.rollout.agent.get(
+            "agent_loop_manager_class"
+        ):
+            return
+        ray.get([worker.close.remote() for worker in self.agent_loop_manager.agent_loop_workers], timeout=30)
+
     def run(self, config: DictConfig):
         """Run the v1 diffusion training process."""
         import transfer_queue as tq
@@ -153,14 +196,17 @@ class DiffusionTaskRunnerV1:
 
         # initialize transfer queue inside the Ray task runner
         tq.init(config.transfer_queue)
+        primary_error = None
         try:
             trainer_cls = get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
             self.trainer = trainer_cls(config=config)
             self.trainer.init()
             self.init_agent_loop_manager()
             self.trainer.fit(self.agent_loop_manager)
+        except BaseException as exc:
+            primary_error = exc
         finally:
-            tq.close()
+            finish_training_resources(self.trainer, config, tq.close, primary_error, self._close_agent_loops)
 
 
 @hydra.main(config_path="./config", config_name="diffusion_trainer", version_base=None)
@@ -173,8 +219,21 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
+
+    if has_fsdp_reward_models(config):
+        from verl_omni.reward_loop.native_fsdp import validate_executor_config
+
+        validate_reward_model_terms(config)
+        if not is_cuda_available:
+            raise ValueError("Native FSDP requires a supported GPU runtime")
+        for name, entry in get_reward_model_entries(config).items():
+            model = parse_reward_model_config(name, entry)
+            validate_executor_config(model.executor)
+            if max(model.placement.bundle_indices) >= config.reward.reward_model.n_gpus_per_node:
+                raise ValueError("Native FSDP bundle index exceeds the dedicated reward pool")
 
     if config.trainer.get("use_v1", False):
         run_diffusion_v1(config)

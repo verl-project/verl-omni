@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 11/10/2026.
+Last updated: 12/11/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -81,6 +81,13 @@ adapt each implementation to your model's architecture:
   the base implementation is a no-op. Set the adapter's `auto_model_class` when
   the default `AutoModelForMultimodalLM` loader does not own the architecture;
   the FSDP engine still owns `from_pretrained`.
+
+- **`register_true_on_policy_implementations()`** (optional): Register the
+  Transformers attention and experts functions used under
+  `model.true_on_policy` and return their `attn_implementation` /
+  `experts_implementation` names. The model config builds the HF config with
+  them; the base implementation raises, so the flag is refused for adapters
+  that do not override it. See [True On-Policy](../algo/true_on_policy.md).
 
 - **`prepare_model_inputs(model_inputs, micro_batch, model_config)`**
   (optional): Validate model-native trajectory or conditioning data retained by
@@ -180,8 +187,11 @@ and implement:
 
 Optional overrides fall into four groups:
 
-- Pipeline setup: `ensure_pipeline_registered`, `get_engine_hf_overrides`, and
-  `get_stage_engine_extras`.
+- Pipeline setup: `ensure_pipeline_registered`, `get_engine_hf_overrides`,
+  and `get_stage_engine_extras`. The last one receives the model config, so an
+  adapter that supports `model.true_on_policy` adds the engine options the mode
+  needs to its policy stage there. See
+  [True On-Policy](../algo/true_on_policy.md).
 - Policy and resource behavior: `policy_stage_id` identifies the stage whose
   sampling parameters and logprobs define the trained policy;
   `weight_sync_stage_ids` identifies the stages that receive actor weights.
@@ -245,6 +255,10 @@ no recipe-specific YAML files or `--config-path/--config-name`. The Megatron
 recipe instead selects the shared config described in §2.1.
 
 ```bash
+# On a platform registered by a hardware plugin, replace the export below with
+# the plugin module listed first, so the plugin registers the platform before
+# verl_omni is imported:
+# export VERL_USE_EXTERNAL_MODULES=verl_hardware_plugin,verl_omni
 export VERL_USE_EXTERNAL_MODULES=verl_omni
 
 python3 -m verl_omni.trainer.main_omni \
@@ -502,6 +516,11 @@ selected per model with `data.custom_cls.name`:
 forwards `[]` as a present-but-empty media stream, which mis-routes the
 sample; the MiniCPM loader normalizes with `images or None` for exactly this
 reason (#858). Placeholder-token expansion and chat-template pitfalls: see §9.
+
+Instructional prompt text belongs in that dataset's parquet preparation
+script (`examples/**/data_process/`). The script writes system messages,
+format instructions, and task-specific wrappers onto each row. Training
+and rollout read those fields from the parquet.
 
 ## 9. Common pitfalls
 

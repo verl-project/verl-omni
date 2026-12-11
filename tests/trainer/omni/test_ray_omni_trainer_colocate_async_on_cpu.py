@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for ``OmniPPOTrainerColocateAsync`` (RFC #320 §7): registration,
+"""CPU tests for ``OmniPPOTrainerColocateAsync``: registration,
 ``_init_tokenizer`` wiring, and warmup flowing from the generic
 ``trainer.v1.colocate_async`` key.
 """
@@ -24,13 +24,16 @@ from unittest.mock import patch
 import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import get_trainer_cls
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 
 from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import (
     OmniPPOTrainerColocateAsync,
 )
+from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 from verl_omni.workers.config import OmniModelConfig
+from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
 _CONFIG_DIR = str((Path(__file__).parents[3] / "verl_omni" / "trainer" / "config").resolve())
 
@@ -81,8 +84,7 @@ class TestOmniColocateAsyncInitTokenizer:
 class TestOmniColocateAsyncOnTrainBegin:
     @staticmethod
     def _config(num_warmup_batches, skip_warmup=False):
-        # on_train_begin is inherited from PPOTrainerColocateAsync and must read
-        # the generic trainer.v1.colocate_async key, not an omni_* stub (#320 §3.6).
+        # on_train_begin is inherited and reads trainer.v1.colocate_async.
         # Warmup counting follows verl's _add_async_warmup_batches: prompts, not batches.
         return OmegaConf.create(
             {
@@ -133,10 +135,21 @@ class TestOmniColocateAsyncOnTrainBegin:
 
 class TestOmniColocateAsyncConfig:
     def test_composed_config_resolves_end_to_end_with_only_generic_stubs(self):
-        # RFC #320 §7.7: trainer_mode=omni_colocate_async must resolve end-to-end
-        # with only the generic v1.colocate_async stubs — no omni_* keys required.
         trainer = OmniPPOTrainerColocateAsync(_compose_config())
 
         assert trainer.config.trainer.v1.trainer_mode == "omni_colocate_async"
         assert trainer.config.trainer.v1.colocate_async.num_warmup_batches == 1
         assert "omni_colocate_async" not in trainer.config.trainer.v1
+
+    def test_setup_keeps_omni_port_ranges_and_actor_worker(self):
+        assert OmniPPOTrainerColocateAsync._setup is OmniPPOTrainer._setup
+        trainer = OmniPPOTrainerColocateAsync(_compose_config())
+        trainer._init_resource_pool_mgr()
+
+        mapped = [
+            trainer.role_worker_mapping[role]
+            for role in (Role.ActorRollout, Role.ActorRolloutRef)
+            if role in trainer.role_worker_mapping
+        ]
+        assert mapped
+        assert all(worker_cls.__ray_actor_class__ is ActorRolloutRefWorker for worker_cls in mapped)

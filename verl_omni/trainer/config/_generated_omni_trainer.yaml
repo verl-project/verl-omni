@@ -481,6 +481,7 @@ actor_rollout_ref:
     architecture: null
     model_stage: thinker
     hf_config_name: null
+    true_on_policy: false
     lora_dtype: null
     lora_init_weights: gaussian
     target_parameters: null
@@ -866,6 +867,7 @@ reward:
   accelerator_workers:
     enabled: false
   reward_functions: {}
+  scorers: null
   multi_reward_concurrency: 1
   models: {}
   aggregation: weighted_sum
@@ -918,7 +920,7 @@ algorithm:
   paired_preference: false
   global_std: true
 distillation:
-  _target_: verl.workers.config.DistillationConfig
+  _target_: verl_omni.workers.config.omni.distillation.OmniDistillationConfig
   enabled: false
   distillation_loss:
     _target_: verl_omni.workers.config.omni.distillation.OmniDistillationLossConfig
@@ -968,6 +970,21 @@ distillation:
         response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
         temperature: ${oc.select:actor_rollout_ref.rollout.temperature}
   teacher_key: data_source
+  self_teacher:
+    _target_: verl_omni.workers.config.omni.distillation.SelfDistillationConfig
+    enabled: false
+    mode: sdpo
+    teacher_source: policy
+    ema_decay: 0.99
+    fallback_to_pg: true
+    reward_threshold: 0.5
+    include_environment_feedback: true
+    environment_feedback_key: feedback
+    reference_solution_key: ground_truth
+    dont_reprompt_on_self_success: true
+    max_demonstration_chars: 4096
+    max_feedback_chars: 2048
+    max_reprompt_tokens: null
 transfer_queue:
   enable: false
   backend:

@@ -170,6 +170,11 @@ class DiffusionModelBase(ABC):
         return None
 
     @classmethod
+    def diffusers_model_class(cls, model_config: DiffusionModelConfig):
+        """Optionally select a concrete Diffusers class for the standard FSDP loader."""
+        return None
+
+    @classmethod
     def configure_train_mode(cls, module: torch.nn.Module) -> None:
         """Hook called after ``module.train()`` for architecture-specific overrides."""
         return
@@ -632,6 +637,18 @@ class VllmOmniPipelineBase:
         return builder(attention_mask)
 
 
+class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):
+    """Registry of rollout pipelines for vLLM-Omni's diffusers backend.
+
+    The rollout uses this registry instead of :class:`VllmOmniPipelineBase` when
+    ``engine_kwargs.vllm_omni.diffusion_load_format`` is ``diffusers``. Its
+    pipelines subclass vLLM-Omni's ``DiffusersAdapterPipeline``, so the denoiser
+    is the diffusers module the trainer optimizes.
+    """
+
+    _registry: dict[tuple[str, str], type] = {}
+
+
 class OmniModelBase(ABC):
     """Abstract base class for omni model training adapters.
 
@@ -763,6 +780,16 @@ class OmniModelBase(ABC):
     def register_auto_classes(cls) -> None:
         """Register optional model-package classes with Transformers auto APIs."""
         return
+
+    @classmethod
+    def register_true_on_policy_implementations(cls) -> dict[str, str]:
+        """Register the Transformers kernels used under ``true_on_policy``.
+
+        Returns:
+            The ``*_implementation`` names to build the HF config with, e.g.
+            ``{"attn_implementation": ..., "experts_implementation": ...}``.
+        """
+        raise NotImplementedError(f"{cls.__name__} does not support true_on_policy.")
 
     @classmethod
     @abstractmethod
@@ -1080,12 +1107,13 @@ class OmniRolloutPipelineBase:
         return {}
 
     @classmethod
-    def get_stage_engine_extras(cls, stage_id: int, pipeline_mode: str = "thinker_only") -> dict:
+    def get_stage_engine_extras(cls, stage_id: int, pipeline_mode: str = "thinker_only", *, model_config) -> dict:
         """Return per-stage ``engine_extras`` to inject into the deploy config.
 
         Args:
             stage_id: The pipeline stage ID.
             pipeline_mode: The mode used to build the stages.
+            model_config: The ``OmniModelConfig``.
 
         Returns:
             dict: Extra key-value pairs merged into the stage's engine args.

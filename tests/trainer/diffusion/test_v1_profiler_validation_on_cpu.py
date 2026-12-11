@@ -13,6 +13,7 @@
 # limitations under the License.
 """Reject unsupported V1 profiling combinations before distributed startup."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -107,3 +108,68 @@ def test_inactive_profiling_does_not_reject_unused_options(startup, steps):
     with pytest.raises(StartupReached):
         entrypoint.run_diffusion_v1(cfg)
     startup.assert_called_once()
+
+
+class _OptionedRunner:
+    """Mimics ray's ActorOptionWrapper: ``.remote()`` only, no further ``.options()``."""
+
+    def __init__(self, record, **kwargs):
+        self._record = record
+        self._kwargs = kwargs
+
+    def remote(self):
+        self._record.append(self._kwargs)
+        return SimpleNamespace(run=SimpleNamespace(remote=lambda cfg: cfg))
+
+
+class _ActorClass:
+    """Mimics a ``@ray.remote`` class: ``.remote()`` directly or through one ``.options()``."""
+
+    def __init__(self):
+        self.calls = []
+
+    def options(self, **kwargs):
+        return _OptionedRunner(self.calls, **kwargs)
+
+    def remote(self):
+        self.calls.append(None)
+        return SimpleNamespace(run=SimpleNamespace(remote=lambda cfg: cfg))
+
+
+@pytest.fixture
+def launch(monkeypatch):
+    actor = _ActorClass()
+    monkeypatch.setattr(entrypoint, "enable_rl_insight", Mock())
+    monkeypatch.setattr(entrypoint.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(entrypoint.ray, "get", lambda ref: ref)
+    monkeypatch.setattr(entrypoint, "is_cuda_available", True)
+    monkeypatch.setattr(entrypoint, "DiffusionTaskRunnerV1", actor)
+    monkeypatch.setattr("verl.utils.import_utils.is_nvtx_available", lambda: True)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion._resolve_controller_nsight_options", lambda cfg: {"trace": "nvtx"}
+    )
+    return actor
+
+
+def _launch_config(tool):
+    cfg = config(tool=tool, rollout=False)
+    cfg.ray_kwargs = {"ray_init": {}}
+    return cfg
+
+
+def test_default_runner_reserves_one_cpu_on_the_class():
+    assert entrypoint.DiffusionTaskRunnerV1.__ray_metadata__.num_cpus == 1
+
+
+@pytest.mark.parametrize("tool", ["torch", "nsys"])
+@pytest.mark.parametrize("custom_runner", [False, True])
+def test_runner_gets_transfer_queue_env_and_optional_nsight(launch, tool, custom_runner):
+    custom = _ActorClass() if custom_runner else None
+    entrypoint.run_diffusion_v1(_launch_config(tool), task_runner_class=custom)
+    actor = custom if custom_runner else launch
+    (options,) = actor.calls
+    runtime_env = options["runtime_env"]
+    assert runtime_env["env_vars"]["TRANSFER_QUEUE_ENABLE"] == "1"
+    assert runtime_env.get("nsight") == ({"trace": "nvtx"} if tool == "nsys" else None)
+    if custom_runner:
+        assert launch.calls == []

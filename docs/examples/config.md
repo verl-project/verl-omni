@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 10/25/2026
+Last updated: 11/29/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -434,6 +434,7 @@ actor_rollout_ref:
 ```
 
 - `actor_rollout_ref.rollout.val_kwargs.n`: Generations per prompt during validation.
+- `actor_rollout_ref.rollout.val_kwargs.seed`: Base validation seed (default `42`). Repeat `k` in `0 .. val_kwargs.n - 1` uses `seed + k`, keeping `val_kwargs.n=1` unchanged while avoiding duplicate generations when `val_kwargs.n > 1`.
 - `actor_rollout_ref.rollout.val_kwargs.pipeline.*`: Validation pipeline overrides (often more steps / ODE).
 - `actor_rollout_ref.rollout.val_kwargs.algo.*`: Validation SDE settings (`noise_level: 0.0` by default).
 
@@ -451,6 +452,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.rollout_adapter`: Named adapter for generation: `default` or `old`.
 - `actor_rollout_ref.rollout.agent.default_agent_loop`: Default `diffusion_single_turn_agent`.
 - `actor_rollout_ref.rollout.engine_kwargs.vllm_omni`: Extra vLLM-Omni engine kwargs (dict).
+- `actor_rollout_ref.rollout.engine_kwargs.vllm_omni.diffusion_load_format`: Set to `diffusers` to roll out on vLLM-Omni's diffusers backend. The diffusers pipeline's own `__call__` runs with an SDE scheduler that records the trajectory, so the rollout denoises with the same diffusers transformer the trainer updates. Supported (architecture, algorithm) pairs: `StableDiffusion3Pipeline` / `flow_grpo`, `QwenImagePipeline` / `flow_grpo` and `FluxPipeline` / `dance_grpo`; other pairs are refused at startup. LoRA is synced as merged weights only (`model.lora.merge=True`). Qwen-Image calls attention with a text mask, which the flash-attention hub kernels reject, so set `rollout.rollout_attn_backend=TORCH_SDPA` for it. The backend rejects `enforce_eager=True`, `rollout.step_execution=True`, tensor, CFG and sequence parallelism, cache backends, `diffusion_offload_config`, quantization methods with no diffusers mapping, and `diffusers_load_kwargs.dduf_file` combined with vLLM-Omni quantization.
 
 ### `trainer` — diffusion-only dump / video knobs
 
@@ -464,6 +466,9 @@ These sit on the diffusion trainer YAML (in addition to shared verl trainer fiel
   v0 diffusion trainer for every model. Wan2.2 DanceGRPO on CUDA defaults to V1
   via `run_wan22_5b_t2v_hpsv3_v1.sh`; the v0 auto-detect launcher is deprecated
   for CUDA.
+- `trainer.train_ar`: Jointly train an AR text encoder with the DiT.
+  Defaults to `false`; `true` selects `CompositePolicyGradientRayTrainer` on the
+  v0 `main_diffusion` path.
 - `trainer.v1.*`: V1 mode / sampler / async placeholders (`trainer_mode`, `max_off_policy_threshold`, …). See {doc}`../start/diffusion_v1`.
 
 ### `reward` — visual reward manager
@@ -538,11 +543,38 @@ actor_rollout_ref:
 - `actor_rollout_ref.model.model_stage`: Which stage to train: `thinker`, `talker`, or `all`.
 - `actor_rollout_ref.model.hf_config_name`: Sub-config key for the trainable component (e.g. `thinker_config`, `talker_config`).
 - `actor_rollout_ref.model.override_config`: Dict merged into HF config load (e.g. `attn_implementation`).
+- Qwen3-Omni Thinker on Ascend can select verl's grouped expert matrix multiplication for BF16
+  FSDP/FSDP2 training with `+actor_rollout_ref.model.override_config.experts_implementation=ascend_grouped_mm`.
+  The same override enables the Thinker RMSNorm and RoPE fusions. It requires SiLU experts, applies to
+  training and the Thinker policy's log-probability forward, and is unsupported by the Megatron engine.
 - `actor_rollout_ref.model.enable_activation_offload` / `use_remove_padding`: Memory / packing flags for the FSDP actor.
 - `actor_rollout_ref.model.lora_*` / `target_modules` / `policy_state_adapters` / `fsdp_layer_prefixes`: Same LoRA roles as diffusion (defaults differ slightly, e.g. `lora_alpha: 16`).
 - `actor_rollout_ref.model.use_liger` / `use_fused_kernels`: Unsupported by omni FSDP/FSDP2 and must remain `false`; enabling either fails before model loading. The adjacent `fused_kernel_options` / `tiled_mlp` fields are backend-specific.
 - `actor_rollout_ref.model.max_image_tokens` / `max_audio_tokens` / `max_video_tokens`: Multimodal token budgets (`null` = unset).
 - `actor_rollout_ref.model.lora` / `mtp`: Megatron-style LoRA block and multi-token prediction (speculative decoding) configs; see the YAML comments in `omni/model/omni_model.yaml`.
+
+### AVQA performance defaults on Ascend 950DT
+
+The Qwen3-Omni AVQA recipe selects FlashAttention 2 for training by default.
+On an eight-device Ascend 950DT host, the recipe also defaults to eight devices,
+`ascend_grouped_mm` for training, and `FULL_AND_PIECEWISE` for rollout.
+The generated Thinker-only deployment uses the V1 model runner.
+The 950DT launcher sets `VLLM_USE_V2_MODEL_RUNNER=0` so vLLM-Ascend reads the V1
+capture context when registering attention tasks for FULL decode.
+The recipe uses capture sizes `[1,16,128,1536]`, a batched-token limit of `1536`,
+and rollout memory utilization of `0.45`. Actor parameter offload is enabled and optimizer
+offload is disabled. The eight-device configuration was benchmarked with CANN 9.3.0.
+GPU and other Ascend setups default to `PIECEWISE` rollout.
+
+Export `ASCEND_HOME_PATH`, `MODEL_PATH`, `TRAIN_FILE`, and `VAL_FILE` for your setup,
+then run the recipe from the repository root.
+
+```bash
+bash -o pipefail examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh
+```
+
+Use `VLLM_OMNI_CUDAGRAPH_MODE=PIECEWISE` to select PIECEWISE rollout.
+Hydra arguments passed to the script can override the recipe defaults.
 
 ### `actor_rollout_ref.actor` — `OmniActorConfig` / `omni_loss`
 

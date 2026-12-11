@@ -24,7 +24,7 @@ import yaml
 from verl.utils.device import get_visible_devices_keyword
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
-from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs
+from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs, get_vllm_max_lora_rank
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
 from vllm import SamplingParams
 from vllm_omni.config.stage_config import StageExecutionType
@@ -45,6 +45,30 @@ logger.setLevel(logging.INFO)
 
 _WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension"
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
+
+
+def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
+    """Per-stage vLLM LoRA engine args for the policy stage of an AR pipeline.
+
+    Mirrors verl's rollout LoRA predicate (``vllm_async_server.py``): rank from
+    ``lora["rank"]`` with the ``lora_rank`` fallback; ``lora.merge`` configs
+    keep the rollout engine LoRA-free. Returns ``{}`` without trainable LoRA.
+    """
+    lora_rank = model_config.lora.get("rank", 0)
+    if lora_rank <= 0:
+        lora_rank = model_config.lora_rank
+    if model_config.lora.get("merge", False):
+        lora_rank = 0
+    if lora_rank <= 0:
+        return {}
+    extras: dict[str, Any] = {
+        "enable_lora": True,
+        "max_loras": 1,
+        "max_lora_rank": get_vllm_max_lora_rank(lora_rank),
+    }
+    if model_config.lora.get("fully_sharded_loras", False):
+        extras["fully_sharded_loras"] = True
+    return extras
 
 
 def _drop_none_mapping_values(value: Any) -> Any:
@@ -75,6 +99,9 @@ class ARStrategy(OmniStrategyBase):
         self._policy_stage_index = 0
         self._policy_sampling_constraints: dict[str, Any] = {}
         self._expert_parallel_stage_ids: frozenset[int] = frozenset()
+        # Default for strategies whose engine kwargs are never preprocessed
+        # (e.g. tests constructing the strategy directly).
+        self._num_stages = 1
 
     def validate_configs(self) -> None:
         config = self.server.config
@@ -151,12 +178,18 @@ class ARStrategy(OmniStrategyBase):
 
     def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
         super().preprocess_engine_kwargs(engine_kwargs)
+
         engine_kwargs.pop("custom_pipeline", None)
         # TODO (mike): drop this later. It should be inferred from the model config.
         pipeline_name = engine_kwargs.pop("pipeline_name", None)
         pipeline_mode = engine_kwargs.pop("pipeline_mode", "thinker_only")
 
         adapter_cls = OmniRolloutPipelineBase.get_class(pipeline_name)
+        if adapter_cls is None and self.server.model_config.true_on_policy:
+            raise ValueError(
+                "actor_rollout_ref.model.true_on_policy=true requires a registered rollout pipeline, got "
+                f"actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name={pipeline_name!r}."
+            )
         if adapter_cls is not None:
             async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk", True))
             if not isinstance(async_chunk, bool):
@@ -212,6 +245,7 @@ class ARStrategy(OmniStrategyBase):
                 f"available stages are {stage_ids}."
             )
         self._policy_stage_index = stage_ids.index(policy_stage_id)
+        self._num_stages = len(stages)
         self._policy_sampling_constraints = dict(stages[self._policy_stage_index].sampling_constraints)
 
         weight_sync_stage_ids = adapter_cls.weight_sync_stage_ids(pipeline_mode=pipeline_mode)
@@ -238,9 +272,18 @@ class ARStrategy(OmniStrategyBase):
             else None
         )
         stage_extras = {
-            stage.stage_id: dict(adapter_cls.get_stage_engine_extras(stage.stage_id, pipeline_mode=pipeline_mode))
+            stage.stage_id: dict(
+                adapter_cls.get_stage_engine_extras(
+                    stage.stage_id, pipeline_mode=pipeline_mode, model_config=self.server.model_config
+                )
+            )
             for stage in stages
         }
+        # vLLM LoRA is per LLM stage: the policy stage owns the rollout's LoRA
+        # engine args, and adapter-delta syncs follow it (collective_rpc routing).
+        lora_extras = lora_engine_extras(self.server.model_config)
+        stage_extras[policy_stage_id].update(lora_extras)
+        self.lora_stage_ids = [policy_stage_id] if lora_extras else None
         capacity_fields = ("max_model_len", "max_num_batched_tokens")
         if any(field in extras for extras in stage_extras.values() for field in capacity_fields):
             for extras in stage_extras.values():
@@ -254,9 +297,11 @@ class ARStrategy(OmniStrategyBase):
         tp_size = self.server.config.tensor_model_parallel_size
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
+        # Default to serial execution: the orchestrator's async-chunk prewarm
+        # submits unconditioned placeholder requests that crash downstream
+        # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).
         async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk"))
-        if async_chunk is not None:
-            deploy_dict["async_chunk"] = async_chunk
+        deploy_dict["async_chunk"] = bool(async_chunk) if async_chunk is not None else False
 
         if visible_devices:
             device_count = len([device for device in visible_devices.split(",") if device.strip()])
@@ -302,16 +347,18 @@ class ARStrategy(OmniStrategyBase):
     def prepare_engine_args(self, engine_args: dict[str, Any], args: Namespace) -> None:
         """Apply mode-specific engine arguments before the engine is created.
 
-        Expert parallelism is owned by the generated per-stage deploy config, so
-        the global ``enable_expert_parallel`` engine arg is dropped here: applied
-        globally it would reach every stage that owns the field, including
-        non-MoE stages that cannot shard experts.
+        ``enable_expert_parallel`` is dropped: the generated deploy config owns
+        expert parallelism, and the global would reach non-MoE stages that
+        cannot shard experts. The global LoRA flags are dropped only once that
+        config re-routed them to the policy stage; without one the globals are
+        the only carrier, and upstream accepts them on single-stage pipelines.
         """
         engine_args.pop("enable_expert_parallel", None)
-        if engine_args.get("enable_lora"):
-            from verl_omni.utils.vllm_omni.patch import patch_vllm_omni_lora_config
-
-            patch_vllm_omni_lora_config()
+        if self.lora_stage_ids is not None:
+            # vLLM LoRA is per LLM stage; upstream rejects these as global
+            # engine args on multi-stage pipelines.
+            for lora_key in ("enable_lora", "max_loras", "max_lora_rank", "fully_sharded_loras"):
+                engine_args.pop(lora_key, None)
         if self._rollout_output_modalities is not None:
             # The generated per-stage deploy config owns model_stage for
             # multi-output pipelines.
@@ -405,11 +452,14 @@ class ARStrategy(OmniStrategyBase):
         else:
             sampling_params["logprobs"] = None
         sampling_params.setdefault("repetition_penalty", getattr(self.server.config, "repetition_penalty", 1.0))
-        if getattr(self.server.config, "full_determinism", False):
-            sampling_params.setdefault("seed", getattr(self.server.config, "seed", 42))
+        if getattr(self.server.config, "full_determinism", False) and sampling_params.get("seed") is None:
+            sampling_params["seed"] = getattr(self.server.config, "seed", 42)
         return_hidden = bool(sampling_params.pop("return_hidden_states", False))
         policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
-        if self._rollout_output_modalities is not None:
+        if self._rollout_output_modalities is not None or self._num_stages > 1:
+            # A multi-stage engine requires one sampling-params entry per stage,
+            # even when only the last stage is final (e.g. the MiniCPM-o
+            # thinker->talker bridge): the engine errors on a single object.
             default_stage_sampling_params = self.server.engine.default_sampling_params_list
             if len(default_stage_sampling_params) <= 1 or self._policy_stage_index >= len(
                 default_stage_sampling_params
@@ -509,10 +559,20 @@ class ARStrategy(OmniStrategyBase):
         hidden = extract_hidden_states(req_output)
         if hidden is not None:
             extra_fields["teacher_hidden_states"] = hidden
-        token_ids = req_output.outputs[0].token_ids
+        completion = req_output.outputs[0]
+        token_ids = completion.token_ids
         log_probs = None
         policy_params = params[self._policy_stage_index] if isinstance(params, list) else params
         num_prompt_logprobs = getattr(policy_params, "prompt_logprobs", None)
+        finish_reason = completion.finish_reason
+        if finish_reason == "abort" and policy_params.logprobs is not None and not completion.logprobs:
+            return TokenOutput(
+                token_ids=token_ids,
+                log_probs=[],
+                stop_reason="aborted",
+                num_preempted=self._extract_num_preempted(req_output),
+                extra_fields=extra_fields,
+            )
         if num_prompt_logprobs is not None:
             if getattr(req_output, "prompt_logprobs", None) is None:
                 raise RuntimeError("The omni teacher did not return requested prompt log probabilities.")
@@ -520,11 +580,8 @@ class ARStrategy(OmniStrategyBase):
             if not all(math.isfinite(logprob) for row in extra_fields["prompt_logprobs"] for logprob in row):
                 raise RuntimeError("The omni teacher returned non-finite prompt log probabilities.")
         if policy_params.logprobs is not None:
-            log_probs = [
-                logprobs[token_ids[index]].logprob for index, logprobs in enumerate(req_output.outputs[0].logprobs)
-            ]
+            log_probs = [logprobs[token_ids[index]].logprob for index, logprobs in enumerate(completion.logprobs)]
 
-        finish_reason = req_output.outputs[0].finish_reason
         stop_reason = self._map_stop_reason(finish_reason)
         num_preempted = self._extract_num_preempted(req_output)
 

@@ -19,9 +19,13 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
+from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
+from verl_omni.utils.config import validate_config
 
 
 def compose_diffusion_config(overrides=None):
@@ -87,10 +91,70 @@ def test_offline_dpo_v0_launch_stays_silent():
     assert config.trainer.use_v1 is False
 
 
+def test_registered_trainer_uses_async_groups_and_exact_refill():
+    trainer = get_diffusion_trainer_cls("colocate_async")(
+        compose_diffusion_config(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                "+data.gen_batch_size=4",
+            ]
+        )
+    )
+    assert isinstance(trainer, PolicyGradientDiffusionTrainerV1ColocateAsync)
+    assert isinstance(trainer.replay_buffer, ReplayBufferAsync)
+    assert trainer.parameter_sync_step == 1
+    assert trainer._generation_batch_size() == 1
+
+
+def test_resident_step_batch_rejected_only_by_colocate_mode():
+    overrides = ["actor_rollout_ref.rollout.free_cache_engine=false", "actor_rollout_ref.rollout.step_execution=true"]
+    with pytest.raises(ValueError, match="resident colocate_async requires request-level execution"):
+        validate_config(compose_diffusion_config([*overrides, "trainer.v1.trainer_mode=colocate_async"]))
+    validate_config(compose_diffusion_config(overrides))
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("actor_rollout_ref.rollout.nnodes=1", "colocated rollout"),
+        ("actor_rollout_ref.rollout.checkpoint_engine.backend=nccl", "backend=naive"),
+        ("trainer.v1.colocate_async.num_warmup_batches=-1", "nonnegative integer"),
+        ("+trainer.v1.colocate_async.parameter_sync_step=2", "one parameter sync"),
+        ("actor_rollout_ref.model.algorithm=diffusion_nft", "FlowGRPO"),
+        ("data.train_batch_size=0", "positive integer"),
+        ("data.train_batch_size=3", "divisible by ppo_mini_batch_size"),
+    ],
+)
+def test_invalid_config_fails_before_workers_start(override, message):
+    with pytest.raises(ValueError, match=message):
+        validate_config(
+            compose_diffusion_config(
+                [
+                    "trainer.v1.trainer_mode=colocate_async",
+                    "data.train_batch_size=4",
+                    "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                    override,
+                ]
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "overrides",
-    [[], ["+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS='8'"]],
-    ids=["default", "user_env_vars"],
+    [
+        [],
+        ["+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS='8'"],
+        [
+            "+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS='8'",
+            "+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook="
+            "verl_omni.tools.consistency_capture.install_trainer_capture",
+            "+ray_kwargs.ray_init.runtime_env.env_vars.DIFFUSION_CAPTURE_DIR=/tmp/trainer-capture",
+            "+ray_kwargs.ray_init.runtime_env.env_vars.DIFFUSION_CAPTURE_STEPS='1'",
+        ],
+    ],
+    ids=["default", "user_env_vars", "capture_hook"],
 )
 def test_run_diffusion_v1_force_enables_transfer_queue_before_ray_init(monkeypatch, overrides):
     import verl_omni.trainer.main_diffusion_v1 as main_v1
@@ -129,3 +193,26 @@ def test_run_diffusion_v1_force_enables_transfer_queue_before_ray_init(monkeypat
     assert env_vars.get("TRANSFER_QUEUE_ENABLE") == "1"
     if overrides:
         assert env_vars.get("OMP_NUM_THREADS") == "8"
+
+    if any("worker_process_setup_hook=" in value for value in overrides):
+        assert captured["runtime_env"]["worker_process_setup_hook"] == (
+            "verl_omni.tools.consistency_capture.install_trainer_capture"
+        )
+        assert env_vars["DIFFUSION_CAPTURE_DIR"] == "/tmp/trainer-capture"
+        assert env_vars["DIFFUSION_CAPTURE_STEPS"] == "1"
+    else:
+        assert "worker_process_setup_hook" not in captured["runtime_env"]
+        assert "DIFFUSION_CAPTURE_DIR" not in env_vars
+
+
+def test_capture_hook_addition_rejects_an_existing_callback():
+    from hydra.errors import ConfigCompositionException
+
+    with pytest.raises(ConfigCompositionException, match="already|append"):
+        compose_diffusion_config(
+            [
+                "+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=existing_project.setup",
+                "+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook="
+                "verl_omni.tools.consistency_capture.install_trainer_capture",
+            ]
+        )
