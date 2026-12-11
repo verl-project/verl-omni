@@ -129,11 +129,17 @@ def _per_token_rollout_temperature(data, teacher_hidden_states: torch.Tensor) ->
             raise ValueError("rollout temperature must be a scalar or have one value per sequence")
         if not (torch.isfinite(temperature) & (temperature > 0)).all():
             raise ValueError("rollout temperature must be finite and positive")
-        temperature = temperature.to(device=teacher_hidden_states.device, dtype=torch.float64).clamp(min=1e-8)
-        return _expand_per_seq_values(temperature.to(dtype=torch.float32), teacher_hidden_states)
+        temperature = (
+            temperature.to(device=teacher_hidden_states.device, dtype=torch.float64)
+            .clamp(min=1e-8)
+            .to(dtype=torch.float32)
+        )
+        if not (torch.isfinite(temperature) & (temperature > 0)).all():
+            raise ValueError("rollout temperature must be finite and positive")
+        return _expand_per_seq_values(temperature, teacher_hidden_states)
 
     temperature = float(temperature)
-    if not (math.isfinite(temperature) and temperature > 0.0):
+    if not (math.isfinite(temperature) and temperature > 0.0 and temperature <= torch.finfo(torch.float32).max):
         raise ValueError("rollout temperature must be finite and positive")
     return temperature
 

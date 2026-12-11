@@ -446,15 +446,35 @@ class TestRolloutTemperature:
             _processor_kl(data, s, loss_mode, 1.0)
 
 
-@pytest.mark.parametrize("temperature", [float("inf"), float("-inf"), float("nan"), 0.0, -0.7])
+@pytest.mark.parametrize("temperature", [float("inf"), float("-inf"), float("nan"), 0.0, -0.7, 1e40])
 @pytest.mark.parametrize("layout", ["scalar", "scalar_tensor", "per_sequence"])
 def test_invalid_rollout_temperature(temperature, layout):
     if layout == "scalar_tensor":
-        temperature = torch.tensor(temperature)
+        temperature = torch.tensor(temperature, dtype=torch.float64)
     elif layout == "per_sequence":
-        temperature = torch.tensor([0.7, temperature])
+        temperature = torch.tensor([0.7, temperature], dtype=torch.float64)
 
     with pytest.raises(ValueError, match="rollout temperature must be finite and positive"):
         _per_token_rollout_temperature({"temperature": temperature}, torch.ones(2, 1, 1))
     with pytest.raises(ValueError, match="student_logit_scale must be finite and positive"):
         _inverse_temperatures(1.0, temperature, torch.empty(2, 2))
+
+
+@pytest.mark.parametrize("dtype,scale", [(torch.bfloat16, 1e40), (torch.float16, 1e5), (torch.float16, 1e-8)])
+@pytest.mark.parametrize("per_seq", [False, True])
+def test_converted_scale_overflow_and_underflow_rejected(dtype, scale, per_seq):
+    z, w, s = _make_inputs()
+    s = s.to(dtype=dtype)
+    student_scale = torch.tensor([1.0, scale, 1.0, 1.0], dtype=torch.float64) if per_seq else scale
+    config = SimpleNamespace(distillation_loss=SimpleNamespace(kd_temperature=1.0, log_prob_min_clamp=None))
+
+    with pytest.raises(ValueError, match="rollout temperature"):
+        compute_nitrobrew_multi_kl(
+            student_logits=s[None],
+            teacher_hidden_states=z[None],
+            teacher_key_ids=torch.zeros(s.shape[0], dtype=torch.long),
+            teacher_unembeds={0: w},
+            config=config,
+            data_format="bshd",
+            student_logit_scale=student_scale,
+        )

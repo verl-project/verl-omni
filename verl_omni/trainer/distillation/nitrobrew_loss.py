@@ -41,7 +41,7 @@ def _inverse_temperatures(
     inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
     if isinstance(student_logit_scale, torch.Tensor):
         if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive")
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
         effective_scale: float | torch.Tensor = (
             student_logit_scale.to(device=student_logits.device, dtype=torch.float64)
             .clamp(min=1e-8)
@@ -49,15 +49,25 @@ def _inverse_temperatures(
             .float()
             .unsqueeze(-1)
         )
+        if not (torch.isfinite(effective_scale) & (effective_scale > 0)).all():
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
     elif not (math.isfinite(student_logit_scale) and student_logit_scale > 0.0):
-        raise ValueError("student_logit_scale must be finite and positive")
+        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
     elif student_logit_scale == 1.0:
         effective_scale = 1.0
     else:
         effective_scale = float(
             torch.tensor(max(float(student_logit_scale), 1e-8), dtype=student_logits.dtype).float().item()
         )
-    return inv_T_teacher, effective_scale * inv_T_teacher
+        if not (math.isfinite(effective_scale) and effective_scale > 0.0):
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    inv_T_student = effective_scale * inv_T_teacher
+    if isinstance(inv_T_student, torch.Tensor):
+        if not (torch.isfinite(inv_T_student) & (inv_T_student > 0)).all():
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    elif not (math.isfinite(inv_T_student) and inv_T_student > 0.0):
+        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    return inv_T_teacher, inv_T_student
 
 
 def _student_logsumexp(student_logits: torch.Tensor, inv_T_student: float | torch.Tensor, chunk_V: int) -> torch.Tensor:
@@ -463,12 +473,18 @@ def _grouped_nitrobrew_kl(
     if isinstance(student_logit_scale, torch.Tensor):
         assert student_logit_scale.shape == key_ids.shape, "student_logit_scale must match packed teacher_key_ids"
         if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive")
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
         student_logit_scale = (
             student_logit_scale.to(device=device, dtype=torch.float64).clamp(min=1e-8).to(dtype=torch.float32)
         )
-    elif not (math.isfinite(student_logit_scale) and student_logit_scale > 0.0):
-        raise ValueError("student_logit_scale must be finite and positive")
+        if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    elif not (
+        math.isfinite(student_logit_scale)
+        and student_logit_scale > 0.0
+        and student_logit_scale <= torch.finfo(torch.float32).max
+    ):
+        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
     else:
         student_logit_scale = max(float(student_logit_scale), 1e-8)
     sp_size = get_ulysses_sequence_parallel_world_size()
