@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 11/27/2026.
+Last updated: 12/11/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -680,6 +680,11 @@ error. Use
 and
 [`examples/flowgrpo_trainer/data_process/qwenimage_ocr.py`](../../examples/flowgrpo_trainer/data_process/qwenimage_ocr.py)
 as templates.
+
+Instructional prompt text belongs in that dataset's data preprocessor
+(`examples/**/data_process/`). The script writes system messages, format
+instructions, and task-specific wrappers onto each row. Training and
+rollout read those fields from the parquet.
 
 The data preprocessor's tokenisation **must match the upstream
 `_encode_prompt` exactly** — same chat template, same special tokens,
