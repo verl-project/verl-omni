@@ -248,6 +248,13 @@ def test_v1_entrypoint_rejects_policy_runtime_env_override(monkeypatch):
         _run_v1_for_ray_init(monkeypatch, config)
 
 
+def test_v1_entrypoint_rejects_null_runtime_env(monkeypatch):
+    config = _v1_runtime_env_config(None)
+
+    with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM is missing"):
+        _run_v1_for_ray_init(monkeypatch, config)
+
+
 @pytest.mark.parametrize("entrypoint", ["v1", "v0"])
 def test_diffusion_entrypoints_reject_initialized_ray_when_policy_is_enabled(monkeypatch, entrypoint):
     filenames = {"v1": "main_diffusion_v1.py", "v0": "main_diffusion.py"}
