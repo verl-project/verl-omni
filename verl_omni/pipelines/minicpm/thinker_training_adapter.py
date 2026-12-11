@@ -26,8 +26,10 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.distributed.tensor import DTensor
 
 from verl_omni.pipelines.model_base import OmniModelBase
+from verl_omni.workers.engine.fsdp.chunked_lm_head import ChunkedLMHeadRequest, chunked_lm_head_forward
 
 # Keys routed into MiniCPMO's ``data`` dict instead of ``self.llm(**kwargs)``.
 _MINICPM_DATA_KEYS = (
@@ -103,6 +105,7 @@ class MiniCPMThinkerAdapter(OmniModelBase):
     """
 
     auto_model_class = MiniCPMO
+    supports_chunked_lm_head = True
 
     @classmethod
     def get_strip_modules(cls, model_config) -> list[str]:
@@ -134,6 +137,10 @@ class MiniCPMThinkerAdapter(OmniModelBase):
         module.prepare_inputs_for_generation = module.llm.prepare_inputs_for_generation
         # Wrap the inner decoder layers, so each becomes its own FSDP unit.
         module._no_split_modules = ["Qwen3DecoderLayer", "MiniCPMODecoderLayer"]
+        if not getattr(model_config, "true_on_policy", False) and hasattr(module, "llm"):
+            from verl_omni.models.transformers.qwen3_exact_fusions import apply_exact_forward_qwen3_fusions
+
+            apply_exact_forward_qwen3_fusions(module.llm)
         return module
 
     @classmethod
@@ -273,6 +280,45 @@ def _wrap_forward_for_verl(module) -> None:
     def _forward(self, data=None, **kwargs):
         payload = kwargs if data is None else {"data": data, **kwargs}
         packed_data, llm_kwargs = split_minicpm_forward_kwargs(payload)
+        chunked_request = llm_kwargs.pop("_chunked_lm_head_request", None)
+        if (
+            isinstance(chunked_request, ChunkedLMHeadRequest)
+            and hasattr(self, "llm")
+            and hasattr(self.llm, "model")
+            and hasattr(self.llm, "lm_head")
+            and getattr(self.llm.lm_head, "bias", None) is None
+            and not (isinstance(self.llm.lm_head.weight, DTensor) and self.llm.lm_head.weight.requires_grad)
+            and packed_data["input_ids"].ndim == 2
+            and packed_data["input_ids"].shape[0] == 1
+            and packed_data["input_ids"].shape[1] == chunked_request.labels.shape[0]
+        ):
+            vllm_embedding, _ = self.get_vllm_embedding(packed_data)
+            vllm_embedding = self.get_omni_embedding(
+                packed_data,
+                input_embeddings=vllm_embedding,
+                chunk_length=self.config.audio_chunk_length,
+            )
+            if (
+                vllm_embedding.ndim == 3
+                and vllm_embedding.shape[0] == 1
+                and vllm_embedding.shape[1] == chunked_request.labels.shape[0]
+            ):
+                position_ids = packed_data["position_ids"]
+                if position_ids.dtype != torch.int64:
+                    position_ids = position_ids.long()
+                backbone_out = self.llm.model(
+                    input_ids=None,
+                    position_ids=position_ids,
+                    inputs_embeds=vllm_embedding,
+                    **llm_kwargs,
+                )
+                hidden_states = backbone_out.last_hidden_state.squeeze(0)
+                return chunked_lm_head_forward(
+                    hidden_states,
+                    self.llm.lm_head.weight,
+                    chunked_request,
+                    lm_head_module=self.llm.lm_head,
+                )
         return original_forward(self, packed_data, **llm_kwargs)
 
     module.forward = types.MethodType(_forward, module)

@@ -41,6 +41,10 @@ from verl.workers.engine.fsdp.utils import get_sharding_strategy
 
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import OmniModelConfig
+from verl_omni.workers.engine.fsdp.chunked_lm_head import (
+    ChunkedLMHeadOutput,
+    resolve_chunked_lm_head_request,
+)
 from verl_omni.workers.engine.lora_adapter_mixin import apply_lora_dtype, cast_adapter_params_to_base
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -61,7 +65,35 @@ class OmniFSDPEngine(FSDPEngineWithLMHead):
             raise TypeError(
                 f"OmniModelBase.prepare_model_inputs must return a dict, got {type(model_inputs).__name__}."
             )
+        if getattr(self.model_adapter_cls, "supports_chunked_lm_head", False) and not getattr(
+            self.model_config, "true_on_policy", False
+        ):
+            chunked_request = resolve_chunked_lm_head_request(
+                micro_batch,
+                output_args,
+                use_ulysses_sp=self.use_ulysses_sp,
+                compute_entropy_fn=self.compute_entropy_from_logits,
+            )
+            if chunked_request is not None:
+                model_inputs["_chunked_lm_head_request"] = chunked_request
+                output_args["_used_chunked_lm_head"] = True
         return model_inputs, output_args
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        """Unpack chunked LM head outputs or delegate dense logits to the base engine."""
+        if output_args.get("_used_chunked_lm_head") and isinstance(output, ChunkedLMHeadOutput):
+            from verl.utils import tensordict_utils as tu
+
+            calculate_entropy = bool(tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False))
+            pad_size = output_args["pad_size"]
+            cu_seqlens = micro_batch["input_ids"].offsets()
+            log_probs = self._gather_and_unpad_packed(output.log_probs, pad_size)
+            model_output = {"log_probs": torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)}
+            if calculate_entropy and output.entropy is not None:
+                entropy_rmpad = self._gather_and_unpad_packed(output.entropy, pad_size)
+                model_output["entropy"] = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+            return model_output
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         from verl.utils.torch_dtypes import PrecisionType
