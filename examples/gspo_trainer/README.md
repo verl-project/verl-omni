@@ -143,6 +143,53 @@ Healthy signals (gsm8k, 4×H800, LoRA r=32):
   (`actor/perf/max_memory_allocated_gb` < 45).
 - `val-core/openai/gsm8k/acc/mean@1` rising with steps.
 
+## GSPO loss aggregation and group sampling
+
+`actor_rollout_ref.actor.loss_agg_mode` interacts strongly with
+`actor_rollout_ref.rollout.n` — the actor-config default
+`loss_agg_mode=token-mean`, when combined with `rollout.n>1` and not
+overridden, crashed the measured MiniCPM-o 4.5 talker run: response
+lengths there follow a heavy-tailed speech-codec distribution, and the
+length-weighted `agg_loss` lets the longest suppressed samples dominate
+the gradient.
+
+- **`rollout.n=1`** — each `uid` group holds a single sample, so GRPO
+  advantages degenerate to the raw score (uncentered; the sign follows the
+  reward — a positive-outcome reward gives every sample a positive
+  advantage, a zero or negative one does not). Every positively-scored
+  sequence is reinforced and per-token entropy climbs; on the measured arm
+  the run still learns — validation reward 0.29 → 0.52, response length
+  116 → 68.
+- **`rollout.n>1` + `token-mean`** — advantages are correctly group-centered,
+  but the loss is weighted by token count regardless of advantage sign. On
+  the measured arm the longest *suppressed* samples dominated the gradient
+  and training drifted away from the reward optimum — the length weighting
+  amplifies whatever the longest samples carry, and there their negative
+  advantages outweighed the shorter winners.
+- **`rollout.n>1` + `seq-mean-token-mean`** — each sequence's loss is
+  normalized by its own length (the aggregation the
+  [GSPO paper](https://arxiv.org/abs/2507.18071) recommends, and which
+  `compute_policy_loss_gspo` documents as differing from the default). The
+  heavy tail stops dominating.
+
+Measured on a MiniCPM-o 4.5 talker length-control run (8×H100, LoRA + GSPO
+with KL-to-reference, 32 steps per arm):
+
+| Config | Response length | Validation reward | Entropy |
+|---|---|---|---|
+| `n=1` | 116 → 68 (learns) | 0.29 → 0.52 | 4.1 → 6.7 climbing |
+| `n=4`, `token-mean` | 124 → **282 (drifts)** | 0.29 → **0.03 (crashes)** | 4.2 → 2.8 collapsing |
+| `n=4`, `seq-mean-token-mean` | 115 → 129 (stable) | **0.20 → 0.43 (rises)** | 3.9 → 4.9 flat |
+
+These measurements establish the contrast over 32 steps on one workload;
+neither aggregation mode can rescue a degenerate group of more than one
+sample (samples sharing one reward have zero centered advantages either
+way — a singleton with a positive reward keeps its raw-score advantage).
+
+**Guidance:** when raising `rollout.n` on a heavy-tailed workload, set
+`actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean` in the same
+change. The two settings travel together.
+
 ## Training with `math_dapo`
 
 Pure-text math data with the built-in `math_dapo` reward, `+1` correct / `-1`
