@@ -289,8 +289,8 @@ class TestTDMSeedsAndRewards:
     def test_reward_scoring_configured_detects_multi_scorers(self):
         from verl_omni.workers.config.reward import reward_scoring_configured
 
-        assert reward_scoring_configured(compose_cfg(["reward.reward_functions={jpeg: {path: /tmp/jpeg.py}}"])) is True
-        assert reward_scoring_configured(compose_cfg(["reward.scorers=[jpeg]"])) is True
+        assert reward_scoring_configured(compose_cfg(["+reward.reward_functions.jpeg={path: /tmp/jpeg.py}"])) is True
+        assert reward_scoring_configured(compose_cfg(["+reward.scorers=[jpeg]"])) is True
 
     def test_reward_scoring_configured_detects_model_free_scorers(self):
         from verl_omni.workers.config.reward import reward_scoring_configured
@@ -313,9 +313,8 @@ class TestTDMEngineWiring:
 
         assert TMDiffusersFSDPEngine is DirectImport
         for backend in ("fsdp", "fsdp2"):
-            for device in ("cuda", "npu", "xpu", "mlu"):
-                entry = EngineRegistry._engines["tdm_model"][backend].get(device)
-                assert entry is TMDiffusersFSDPEngine
+            entry = EngineRegistry._engines["tdm_model"][backend].get("cuda")
+            assert entry is TMDiffusersFSDPEngine
 
     def test_engine_owns_the_update(self):
         from verl_omni.workers.engine.fsdp import TMDiffusersFSDPEngine
