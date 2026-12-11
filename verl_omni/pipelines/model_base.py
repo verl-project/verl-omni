@@ -656,7 +656,10 @@ class VllmOmniPipelineBase:
         pipeline_cls = cls.get_class(architecture, algorithm)
         if pipeline_cls is None:
             return None
-        return getattr(pipeline_cls, "prepare_diffusion_prompt", None)
+        try:
+            return pipeline_cls.prepare_diffusion_prompt
+        except AttributeError:
+            return None
 
 
 class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):

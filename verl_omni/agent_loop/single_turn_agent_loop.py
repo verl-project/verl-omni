@@ -35,8 +35,6 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-_UNRESOLVED = object()
-
 
 @register("omni_single_turn_agent")
 class OmniSingleTurnAgentLoop(SingleTurnAgentLoop):
@@ -109,37 +107,29 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
     ):
         super().__init__(*args, **kwargs)
         self.extra_tokenizer_map = extra_tokenizer_map or {}
-        self._resolved_architecture = model_architecture
-        self._resolved_algorithm = model_algorithm
-        self._cached_diffusion_prompt_preparer = _UNRESOLVED
+        self._diffusion_prompt_preparer = self._lookup_prompt_preparer(model_architecture, model_algorithm)
 
-    def _diffusion_prompt_preparer(self):
-        """Return the architecture's prompt preparer, or None for Continuous Token prompts."""
-        cached = getattr(self, "_cached_diffusion_prompt_preparer", _UNRESOLVED)
-        if cached is not _UNRESOLVED:
-            return cached
-        architecture = getattr(self, "_resolved_architecture", None)
-        algorithm = getattr(self, "_resolved_algorithm", None)
-        if not (architecture and algorithm):
-            config = getattr(self, "config", None)
-            actor = getattr(config, "actor_rollout_ref", None)
-            model = getattr(actor, "model", None) if actor is not None else None
+    def _lookup_prompt_preparer(self, model_architecture: str | None, model_algorithm: str | None):
+        """Return the rollout prompt hook, or None for Continuous Token prompts."""
+        if model_architecture and model_algorithm:
+            architecture: str | None = model_architecture
+            algorithm: str | None = model_algorithm
+        else:
+            model = self.config.actor_rollout_ref.model
             architecture = resolve_diffusion_architecture(model)
-            algorithm = getattr(model, "algorithm", None) if model is not None else None
-        preparer = None
-        if architecture:
-            if not algorithm:
-                raise ValueError(
-                    "Diffusion prompt dispatch requires actor_rollout_ref.model.algorithm "
-                    f"when the model architecture is {architecture!r}."
-                )
-            import verl_omni.pipelines as registered_pipelines
-
-            preparer = registered_pipelines.model_base.VllmOmniPipelineBase.resolve_diffusion_prompt_preparer(
-                str(architecture), str(algorithm)
+            algorithm = model.algorithm
+        if not architecture:
+            return None
+        if not algorithm:
+            raise ValueError(
+                "Diffusion prompt dispatch requires actor_rollout_ref.model.algorithm "
+                f"when the model architecture is {architecture!r}."
             )
-        self._cached_diffusion_prompt_preparer = preparer
-        return preparer
+        import verl_omni.pipelines as registered_pipelines
+
+        return registered_pipelines.model_base.VllmOmniPipelineBase.resolve_diffusion_prompt_preparer(
+            architecture, algorithm
+        )
 
     def _prompt_request(self, sampling_params: dict[str, Any], kwargs: dict[str, Any]) -> DiffusionPromptRequest:
         return DiffusionPromptRequest(
@@ -147,12 +137,12 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
             raw_prompt=kwargs["raw_prompt"],
             raw_negative_prompt=kwargs.get("raw_negative_prompt"),
             prompt_token_ids=kwargs.get("prompt_token_ids"),
-            tokenizer=getattr(self, "tokenizer", None),
-            processor=getattr(self, "processor", None),
-            dataset_cls=getattr(self, "dataset_cls", None),
-            data_config=getattr(self, "data_config", None),
+            tokenizer=self.tokenizer,
+            processor=self.processor,
+            dataset_cls=self.dataset_cls,
+            data_config=self.data_config,
             rollout_config=self.rollout_config,
-            loop=getattr(self, "loop", None),
+            loop=self.loop,
             ensure_multimodal_supported=self._assert_mm_supported,
             extract_multimodal=self.process_multi_modal_info,
         )
@@ -197,7 +187,7 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
 
     async def _prepare_prompt(self, sampling_params: dict[str, Any], **kwargs) -> DiffusionPreparedPrompt:
         request = self._prompt_request(sampling_params, kwargs)
-        preparer = self._diffusion_prompt_preparer()
+        preparer = self._diffusion_prompt_preparer
         if preparer is None:
             return await self._prepare_default_prompt(request)
         return await preparer(request)

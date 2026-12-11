@@ -87,10 +87,9 @@ def resolve_diffusion_architecture(model: Any) -> str | None:
     """
     if model is None:
         return None
-    architecture = getattr(model, "architecture", None)
-    if architecture:
-        return str(architecture)
-    path = getattr(model, "path", None)
+    if model.architecture:
+        return str(model.architecture)
+    path = model.path
     if not isinstance(path, str) or not path:
         return None
     local_path = os.path.expanduser(path)
