@@ -14,6 +14,7 @@
 import gc
 import os
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -190,15 +191,20 @@ def run_diffusion_single_turn(init_config):
     print("Test passed!")
 
 
-def test_single_turn(init_config):
+def test_single_turn(init_config, tmp_path):
+    repo_root = Path(__file__).resolve().parents[2]
     ray.init(
+        address="local",
         runtime_env={
+            "worker_process_setup_hook": "tests.smoke_rendezvous.configure_gloo_file_store",
             "env_vars": {
+                "VERL_SMOKE_FILESTORE_DIR": str(tmp_path),
+                "PYTHONPATH": os.pathsep.join(filter(None, (str(repo_root), os.getenv("PYTHONPATH")))),
                 "TOKENIZERS_PARALLELISM": "true",
                 "NCCL_DEBUG": "WARN",
                 "VLLM_LOGGING_LEVEL": "INFO",
-            }
-        }
+            },
+        },
     )
     try:
         run_diffusion_single_turn(init_config)
