@@ -25,6 +25,8 @@ dependencies = [
     "datasets>=2.20.0",
     "diffusers>=0.43.0",
     "dill",
+    "torchaudio>=2.11.0",
+    "torchvision>=0.29.0",
     "hydra-core",
     "imageio[ffmpeg]>=2.37.2",
     "pandas",
@@ -37,7 +39,7 @@ dependencies = [
     "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
     "torchdata",
     # Mirrors vllm-omni's requirements/common.txt bound at the pinned commit.
-    "transformers>=5.16.1,<5.20.0",
+    "transformers>=5.16.1,<5.23.0",
     "wandb",
     "swanlab>=0.10.3",
     "soundfile>=0.12.1",
@@ -49,8 +51,8 @@ dependencies = [
     "mathruler",
     "tensorboard",
     "TransferQueue==0.1.11",
-    "vllm==0.33.0",
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@6039984e397d3b4b28afd4538fa0207594e3ecba",
+    "vllm==0.34.0",
+    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@631f273e7b424a2a6344db69bda678127d30999f",
     "verl @ git+https://github.com/verl-project/verl.git@2b4ed6826a39205838d0ca004bdd942334dbe4b6",
 ]
 
@@ -65,7 +67,6 @@ omni = [
     "onnxruntime>=1.20.0",
     "soundfile>=0.12.1",
     "sox>=1.5.0",
-    "torchaudio>=2.11.0",
     "av",
     "qwen-vl-utils>=0.0.14",
 ]
@@ -205,9 +206,27 @@ verl_omni = [
 # tool.uv - Package resolution overrides
 # -------------------------------
 [tool.uv]
+# Keep the pump's transformers range in sync with the dependency line above;
+# overrides beat other packages' pins, so a stale range here silently
+# downgrades the stack in every uv-resolved environment.
 override-dependencies = [
     "accelerate>=1.14.0",
     "diffusers>=0.43.0",
     "kernels==0.16.1",
-    "transformers>=5.16.1,<5.20.0",
+    "transformers>=5.16.1,<5.23.0",
 ]
+
+# The torch stack resolved under uv must come from the CPU index: PyPI's
+# generic torchaudio/torchvision wheels are CUDA-linked and fail to import on
+# the CPU-only stack the vllm cpu wheel installs (uv-only config; pip installs
+# keep the plain PyPI resolution).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+torchcodec = { index = "pytorch-cpu" }

@@ -161,6 +161,7 @@ def test_custom_scorer_package_and_file_orders_execute_once(scorer_package, file
     assert importlib.import_module(package.name + ".state").loads == 1
     other = package.folder / "different.py"
     other.write_text(package.source.read_text())
+    importlib.invalidate_caches()
     with pytest.raises(ValueError, match="already been registered"):
         import_from_spec(f"{other}:CustomScorer")
 
@@ -269,6 +270,7 @@ def test_explicit_file_does_not_initialize_an_unrelated_shadow_package(scorer_pa
 def test_failed_plugin_registration_is_not_published_and_can_retry(
     tmp_path, monkeypatch, package_import, alias_registration
 ):
+    import importlib
     import sys
     from uuid import uuid4
 
@@ -308,6 +310,7 @@ def test_failed_plugin_registration_is_not_published_and_can_retry(
         with pytest.raises(ValueError, match="Unknown reward scorer"):
             registry.get_scorer_cls(name)
         (tmp_path / (missing + ".py")).write_text("ready = True\n")
+        importlib.invalidate_caches()
         cls = registry.import_from_spec(ref)
         assert registry.get_scorer_cls(name) is cls
         assert registry.get_scorer_cls(good) is successful
@@ -469,6 +472,7 @@ def test_concurrent_same_class_claims_survive_one_import_failure(tmp_path, monke
         "assert state.release_failure.wait(5)\nraise RuntimeError('first plugin failed')\n"
     )
     second.write_text(registration + "state.second_entered.set()\nassert state.release_success.wait(5)\n")
+    importlib.invalidate_caches()
     first_ref = f"{name}.first:Shared" if package_import else f"{first}:Shared"
     second_ref = f"{name}.second:Shared" if package_import else f"{second}:Shared"
     try:

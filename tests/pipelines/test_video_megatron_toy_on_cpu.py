@@ -17,6 +17,7 @@ def test_megatron_video_audio_boundary_matches_real_thinker_logits_and_gradients
 
     util = pytest.importorskip("verl.models.mcore.util")
     from verl_omni.pipelines.qwen3_omni.megatron_inputs import qwen3_omni_forward_model_engine
+    from verl_omni.pipelines.qwen3_omni.veomni import get_modality_tower
 
     monkeypatch.setattr(util.mpu, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(util.mpu, "get_context_parallel_rank", lambda: 0)
@@ -27,8 +28,10 @@ def test_megatron_video_audio_boundary_matches_real_thinker_logits_and_gradients
     build(path, dtype=torch.float32)
     processor = AutoProcessor.from_pretrained(path)
     thinker = AutoModelForMultimodalLM.from_pretrained(path, attn_implementation="sdpa").thinker.eval()
-    thinker.visual.requires_grad_(False)
-    thinker.audio_tower.requires_grad_(False)
+    visual = get_modality_tower(thinker, "visual")
+    audio = get_modality_tower(thinker, "audio_tower")
+    visual.requires_grad_(False)
+    audio.requires_grad_(False)
     frames = np.random.default_rng(43).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
     waveform = np.sin(np.arange(8160, dtype=np.float32) / 10)
     prompt = processor.apply_chat_template(
@@ -98,6 +101,6 @@ def test_megatron_video_audio_boundary_matches_real_thinker_logits_and_gradients
     expected[-1].square().mean().backward()
     torch.testing.assert_close(thinker.lm_head.weight.grad, actual_grad)
     assert actual_grad.abs().sum() > 0
-    assert all(p.grad is None for p in thinker.visual.parameters())
+    assert all(p.grad is None for p in visual.parameters())
 
-    assert all(p.grad is None for p in thinker.audio_tower.parameters())
+    assert all(p.grad is None for p in audio.parameters())

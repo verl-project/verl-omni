@@ -172,6 +172,15 @@ def validate_thinker_only(module: torch.nn.Module, excluded_modules: Iterable[st
         )
 
 
+def get_modality_tower(thinker: torch.nn.Module, name: str) -> torch.nn.Module:
+    """Resolve a vision or audio tower on the Thinker or its nested model."""
+    owner = thinker if hasattr(thinker, name) else getattr(thinker, "model", thinker)
+    tower = getattr(owner, name, None)
+    if tower is None:
+        raise AttributeError(f"Qwen3-Omni Thinker is missing expected {name!r} module")
+    return tower
+
+
 def freeze_modality_towers(module: torch.nn.Module) -> tuple[str, ...]:
     """Freeze the encoder towers, while training the full text backbone.
 
@@ -183,10 +192,7 @@ def freeze_modality_towers(module: torch.nn.Module) -> tuple[str, ...]:
     thinker = getattr(module, "thinker", module)
     frozen: list[str] = []
     for tower_name in ("visual", "audio_tower"):
-        tower = getattr(thinker, tower_name, None)
-        if tower is None:
-            raise AttributeError(f"Qwen3-Omni Thinker is missing expected {tower_name!r} module")
-        tower.requires_grad_(False)
+        get_modality_tower(thinker, tower_name).requires_grad_(False)
         frozen.append(tower_name)
     return tuple(frozen)
 

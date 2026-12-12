@@ -145,14 +145,13 @@ def runtime_manager(monkeypatch, request):
         yield manager, params, config
 
 
-@pytest.mark.parametrize("case", ["unmapped", "full", "zero_init", "output_only"])
+@pytest.mark.parametrize("case", ["native_alias", "unknown_projection", "full", "zero_init", "output_only"])
 def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
 
     manager, params, config = runtime_manager
-    if case == "unmapped":
-        params = {name.replace("transformer.base_model.model.", "transformer.", 1): t for name, t in params.items()}
-        monkeypatch.setattr(manager.pipeline, "map_lora_update_to_engine", lambda tensors, config: (tensors, config))
+    if case == "unknown_projection":
+        params = {name.replace(".to_out.0.", ".unknown_out."): tensor for name, tensor in params.items()}
     elif case == "zero_init":
         params = {name: torch.zeros_like(tensor) if ".lora_B." in name else tensor for name, tensor in params.items()}
     elif case == "output_only":
@@ -162,11 +161,14 @@ def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     mapped, _ = manager.pipeline.map_lora_update_to_engine(
         {name: tensor.clone() for name, tensor in params.items()}, config
     )
+    if case == "native_alias":
+        params = {name.replace("transformer.base_model.model.", "transformer.", 1): t for name, t in params.items()}
+        monkeypatch.setattr(manager.pipeline, "map_lora_update_to_engine", lambda tensors, config: (tensors, config))
     request = OmniTensorLoRARequest(
         lora_name="actor", lora_int_id=1, lora_path="in-memory", lora_tensors=params, peft_config=config
     )
-    if case == "unmapped":
-        with pytest.raises(ValueError, match=r"binding is incomplete.*to_out\.0"):
+    if case == "unknown_projection":
+        with pytest.raises(ValueError, match="binding is incomplete.*unknown_out"):
             manager.set_active_adapter(request)
         return
 

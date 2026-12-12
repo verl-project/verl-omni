@@ -41,6 +41,7 @@ FLA_NPU_PIN="flash-linear-attention-npu-a2==26.9.1"
 
 PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}"
 ASCEND_PIP_INDEX_URL="${ASCEND_PIP_INDEX_URL:-https://mirrors.huaweicloud.com/ascend/repos/pypi}"
+CANN_PIP_INDEX_URL="${CANN_PIP_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/cann/pypi/simple}"
 PYTORCH_CPU_INDEX_URL="${PYTORCH_CPU_INDEX_URL:-https://download.pytorch.org/whl/cpu/}"
 
 log() { echo "[sync_npu_stack] $*"; }
@@ -173,7 +174,7 @@ git -C "${SRC_ROOT}/vllm-omni" checkout --detach "${VLLM_OMNI_PIN}"
 log "installing vllm-omni ${VLLM_OMNI_PIN} (npu target)"
 (
     cd "${SRC_ROOT}/vllm-omni"
-    VLLM_OMNI_TARGET_DEVICE=npu pip_install -e .
+    VLLM_OMNI_TARGET_DEVICE=npu pip_install -e . --extra-index-url "${CANN_PIP_INDEX_URL}"
 )
 
 # 5. verl at the pin (the base image usually already carries it).
@@ -193,7 +194,7 @@ fi
 #    workspace (see docs/contributing/npu_smoke_tests.md).
 log "installing verl-omni checkout (no-deps)"
 pip_install --no-deps -e "${REPO_ROOT}"
-pip_install diffusers==0.41.0 Levenshtein
+pip_install diffusers==0.43.0 Levenshtein
 
 # 7. Transformers range + TransferQueue, mirroring the Dockerfile tail.
 pip_install 'transformers>=5.16.1,<5.20.0' 'TransferQueue==0.1.11'
