@@ -454,7 +454,8 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
     }
 )
 
-KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference", "ema")
+# "fake" is TDM's trainable fake-score adapter; "ema" covers EMA snapshots.
+KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference", "ema", "fake")
 
 
 @dataclass(frozen=True)

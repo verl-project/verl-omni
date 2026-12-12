@@ -196,6 +196,7 @@ def test_v1_diffusion_worker_hops_exclude_responses(method_name, worker_attr, re
         ref_in_actor=False,
         actor_rollout_wg=actor,
         ref_policy_wg=ref,
+        _assign_actor_update_metadata=lambda batch_td: None,
     )
     driver_batch = _make_batch()
 

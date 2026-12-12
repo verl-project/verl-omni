@@ -92,11 +92,74 @@ def skip_old_log_prob(config) -> bool:
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
 
 
+def _validate_tdm_route(trainer_type: str, loss_mode: str) -> None:
+    """Validate the TDM trainer/loss pairing.
+
+    TDM is a teacher-driven distillation algorithm, not a policy-gradient loss, so it
+    activates the teacher runtime without setting ``actor.use_distill_loss``.
+    """
+    is_tdm = trainer_type == "distillation"
+    if is_tdm and loss_mode != "tdm":
+        raise ValueError(
+            "algorithm.trainer_type=distillation requires actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm, "
+            f"got {loss_mode!r}."
+        )
+    if loss_mode == "tdm" and not is_tdm:
+        raise ValueError(
+            "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm requires algorithm.trainer_type=distillation "
+            "(with algorithm.distillation_method=tdm)."
+        )
+
+
+def _validate_tdm_config(config, enabled: bool) -> None:
+    """Validate the TDM runtime, which owns its teacher and needs the full rollout window."""
+    if enabled:
+        raise ValueError("TDM uses the frozen base checkpoint as its teacher; set distillation.enabled=false.")
+    rollout = config.actor_rollout_ref.rollout
+    num_steps = rollout.pipeline.get("num_inference_steps")
+    size = rollout.algo.get("sde_window_size")
+    window = rollout.algo.get("sde_window_range")
+    if num_steps is None or size is None or window is None:
+        raise ValueError(
+            "TDM captures every boundary state only with "
+            "actor_rollout_ref.rollout.pipeline.num_inference_steps, "
+            "rollout.algo.sde_window_size=num_inference_steps, and "
+            "rollout.algo.sde_window_range=[0, num_inference_steps]."
+        )
+    if int(size) != int(num_steps) or tuple(int(step) for step in window) != (0, int(num_steps)):
+        raise ValueError(
+            f"TDM requires actor_rollout_ref.rollout.algo.sde_window_size={num_steps} and "
+            f"sde_window_range=[0, {num_steps}]; got size={size} and range={window}."
+        )
+    noise_level = rollout.algo.get("noise_level")
+    guidance = rollout.pipeline.get("guidance_scale")
+    model_steps = config.actor_rollout_ref.model.pipeline.get("num_inference_steps")
+    if model_steps is None or int(model_steps) != int(num_steps):
+        raise ValueError(
+            "TDM matches the actor scheduler to the rollout trajectory; set "
+            f"actor_rollout_ref.model.pipeline.num_inference_steps={num_steps} to match the rollout, "
+            f"got {model_steps}."
+        )
+    if noise_level is None or float(noise_level) != 0.0:
+        raise ValueError("TDM requires a deterministic student rollout: set rollout.algo.noise_level=0.0.")
+    if guidance is not None and float(guidance) > 1.0:
+        raise ValueError("TDM requires an unguided student rollout: set rollout.pipeline.guidance_scale<=1.0.")
+
+
 def validate_distillation_config(config) -> None:
     """Cross-check the distillation switch against the losses that consume teacher outputs."""
     actor = config.actor_rollout_ref.actor
-    distill_active = actor.diffusion_loss.get("loss_mode", "flow_grpo") == "distill_kl" or actor.use_distill_loss
+    trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
+    loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
+    is_tdm = trainer_type == "distillation"
+    _validate_tdm_route(trainer_type, loss_mode)
     enabled = is_distillation_enabled(config.get("distillation"))
+    if is_tdm:
+        _validate_tdm_config(config, enabled)
+        # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
+        # so it needs no separate teacher runtime or distillation.teacher_models entry.
+        return
+    distill_active = loss_mode == "distill_kl" or actor.use_distill_loss
     if enabled and not distill_active:
         raise ValueError(
             "distillation.enabled=true but no distillation loss is active; set "
@@ -107,6 +170,9 @@ def validate_distillation_config(config) -> None:
             "A distillation loss is active but no teacher is configured; set distillation.enabled=true "
             "and distillation.teacher_models.teacher_model.model_path."
         )
+    # TDM keeps the student rollout unguided and forces negative prompt encoding in
+    # its rollout adapter so the engine can run the teacher CFG; the rollout guidance
+    # check below is a distill_kl requirement.
     if enabled:
         student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
         inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
@@ -126,8 +192,11 @@ def validate_distillation_config(config) -> None:
             f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
             f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
         )
-    if enabled and config.algorithm.trainer_type != "policy_gradient":
-        raise NotImplementedError("Diffusion distillation requires algorithm.trainer_type=policy_gradient.")
+    if enabled and trainer_type != "policy_gradient":
+        raise NotImplementedError(
+            "Diffusion distillation requires algorithm.trainer_type=policy_gradient (distill_kl) or "
+            "'distillation' (TDM)."
+        )
     if enabled and config.distillation.get("scheduler", "inline") == "one_step_off":
         v1 = config.trainer.get("use_v1", False) and config.trainer.v1.trainer_mode == "separate_async"
         if not v1 or config.distillation.nnodes <= 0:

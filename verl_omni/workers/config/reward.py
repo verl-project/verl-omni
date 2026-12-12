@@ -628,6 +628,18 @@ def reward_is_enabled(config) -> bool:
     return bool(reward_model.get("enable", False) or has_reward_models(config))
 
 
+def reward_scoring_configured(config) -> bool:
+    """Return whether any reward scorer, model-based or model-free, is configured."""
+    if reward_is_enabled(config):
+        return True
+    custom_reward = config.reward.get("custom_reward_function", {}) or {}
+    if custom_reward.get("path"):
+        return True
+    if config.reward.get("reward_functions", None):
+        return True
+    return bool(config.reward.get("scorers", None))
+
+
 def reward_role_required(config) -> bool:
     """Whether the reward loop needs the trainer-selected parent resource pool."""
     if config.reward.reward_model.get("enable", False) or has_engine_reward_models(config):

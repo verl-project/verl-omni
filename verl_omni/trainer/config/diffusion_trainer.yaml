@@ -35,6 +35,9 @@ defaults:
   # DMD2 distribution matching, separate from OPD.
   - diffusion/dmd@dmd: diffusion_dmd
 
+  # TDM trajectory distribution matching.
+  - diffusion/tdm@tdm: diffusion_tdm
+
   # load the reference default config, then apply the fields in the current yaml
   # self config override anything above
   - _self_
@@ -63,8 +66,11 @@ algorithm:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
 
-  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …) or direct_preference (DPO, DiffusionNFT, AWM)
+  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
+
+  # Distillation method used when trainer_type is distillation; only tdm is implemented
+  distillation_method: tdm
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
   sample_source: online

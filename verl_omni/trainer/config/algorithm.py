@@ -30,6 +30,8 @@ class DiffusionAlgoConfig(BaseConfig):
     """Diffusion-specific algorithm config."""
 
     trainer_type: str = "policy_gradient"
+    # Distillation method when trainer_type="distillation"; only "tdm" is implemented.
+    distillation_method: str = "tdm"
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
     norm_adv_by_std_in_grpo: bool = True
@@ -48,6 +50,15 @@ class DiffusionAlgoConfig(BaseConfig):
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
     def __post_init__(self):
+        valid_trainer_types = {"policy_gradient", "direct_preference", "distillation"}
+        if self.trainer_type not in valid_trainer_types:
+            raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
+        valid_distillation_methods = {"tdm"}
+        if self.distillation_method not in valid_distillation_methods:
+            raise ValueError(
+                f"Invalid distillation_method: {self.distillation_method}. "
+                f"Must be one of {sorted(valid_distillation_methods)}"
+            )
         valid_adv_modes = {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         if self.adv_mode not in valid_adv_modes:
             raise ValueError(f"Invalid adv_mode: {self.adv_mode}. Must be one of {sorted(valid_adv_modes)}")

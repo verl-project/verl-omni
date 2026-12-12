@@ -169,6 +169,26 @@ def get_diffusion_trainer_cls(name: str):
         raise ValueError(f"Unknown diffusion trainer '{name}'. Available: {available}.") from None
 
 
+def resolve_diffusion_trainer_cls(config):
+    """Return the v1 trainer class for a composed diffusion config.
+
+    ``algorithm.trainer_type=distillation`` selects the trainer from
+    ``algorithm.distillation_method`` (only ``"tdm"`` today): TDM keeps the
+    synchronous rollout/weight-sync loop and replaces only the actor update, so
+    it requires ``trainer.v1.trainer_mode=sync`` instead of being a mode itself.
+    Every other trainer keeps the ``trainer_mode`` mapping (``"sync"`` or
+    ``"separate_async"``).
+    """
+    if config.algorithm.get("trainer_type", "policy_gradient") == "distillation":
+        trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
+        if trainer_mode != "sync":
+            raise NotImplementedError(
+                f"TDM reuses the v1 sync trainer; got trainer.v1.trainer_mode={trainer_mode!r}, expected 'sync'."
+            )
+        return get_diffusion_trainer_cls(config.algorithm.get("distillation_method", "tdm"))
+    return get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
+
+
 def _copy_media_to_cpu(value):
     """Return an independent CPU snapshot safe for background media export."""
     if isinstance(value, torch.Tensor):
@@ -1759,6 +1779,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.batch[key] = values
         return data
 
+    def _assign_actor_update_metadata(self, batch_td) -> None:
+        """Hook for algorithm-specific actor-update metadata."""
+        return
+
     @SkipManager.annotate(role="actor_update")
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
@@ -1798,6 +1822,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             width=self.config.actor_rollout_ref.model.pipeline.width,
             vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
         )
+        self._assign_actor_update_metadata(batch_td)
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         actor_output = rename_dict(actor_output, "actor/")
