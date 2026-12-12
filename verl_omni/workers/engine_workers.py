@@ -470,15 +470,20 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_group = self.engine.get_data_parallel_group()
+                dp_size = (
+                    torch.distributed.get_world_size(dp_group)
+                    if dp_group is not None and torch.distributed.is_initialized()
+                    else self.engine.get_data_parallel_size()
+                )
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if val and isinstance(val[0], Metric):
+                                output[key] = _aggregate_dp_metrics(val, dp_size=dp_size)
+                            elif val and isinstance(val[0], list):
+                                output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 if return_model_output:
@@ -525,6 +530,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            _prepare_loss_batch(self.loss_fn, data, self.engine.get_data_parallel_group(), self.device_name)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -592,6 +598,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
             with adapter_ctx:
+                _prepare_loss_batch(loss_function, data, self.engine.get_data_parallel_group(), self.device_name)
                 output = self.engine.infer_batch(data, loss_function=loss_function)
         delta_time = timer.last
 
@@ -1487,3 +1494,44 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _prepare_loss_batch(
+    loss_fn: Callable | None,
+    data: TensorDict,
+    dp_group: torch.distributed.ProcessGroup | None,
+    device: str,
+) -> None:
+    if loss_fn is None:
+        return
+    target = loss_fn
+    while isinstance(target, partial):
+        target = target.func
+    prepare_batch = getattr(target, "prepare_batch", None)
+    if prepare_batch is not None:
+        prepare_batch(data, dp_group, device)
+
+
+def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
+    import numpy as np
+    from verl.utils.metric import AggregationType
+
+    if not metric_lists:
+        raise ValueError("At least one Metric is required for DP aggregation.")
+    if dp_size < 1:
+        raise ValueError("DP size must be positive.")
+    aggregation = metric_lists[0].aggregation
+    if any(metric.aggregation != aggregation for metric in metric_lists):
+        raise ValueError("All Metrics must have the same aggregation.")
+    all_values = [v for metric in metric_lists for v in metric.values]
+    if not all_values:
+        raise ValueError("At least one metric value is required for DP aggregation.")
+    if aggregation == AggregationType.SUM:
+        return float(np.sum(all_values) / dp_size)
+    if aggregation == AggregationType.MEAN:
+        return float(np.mean(all_values))
+    if aggregation == AggregationType.MIN:
+        return float(np.min(all_values))
+    if aggregation == AggregationType.MAX:
+        return float(np.max(all_values))
+    raise ValueError(f"Unsupported metric aggregation: {aggregation}")
