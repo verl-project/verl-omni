@@ -21,17 +21,45 @@ Conflict checks here fail the run early for skip configurations that would be
 silently inert or unsafe.
 """
 
-from omegaconf import DictConfig, OmegaConf
+from collections.abc import Callable
+from functools import wraps
+
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.skip import SkipManager
 from verl.utils.skip.base_skip import SKIP_REGISTRY
+from verl.utils.skip.config import RolloutTqSkipConfig
 
 from verl_omni.utils.skip.config import OmniSkipConfig
 from verl_omni.utils.skip.stage_skip import STAGE_SKIP_ROLES
 from verl_omni.workers.config.reward import streaming_reward_enabled
 
-__all__ = ["init_skip_manager"]
+__all__ = ["annotate_stage", "init_skip_manager"]
+
+
+def annotate_stage(role: str) -> Callable:
+    """Record or replay a driver-side diffusion stage on configured training steps."""
+
+    def decorate(func: Callable) -> Callable:
+        @wraps(func)
+        def wrapped(self, *args, **kwargs):
+            instance = SkipManager.skip_instances.get(role)
+            step = SkipManager.step
+            if instance is None or not instance.is_enabled() or step not in instance.steps:
+                return func(self, *args, **kwargs)
+            batch = args[0] if args else next(iter(kwargs.values()))
+            if batch.meta_info.get("validate", False):
+                return func(self, *args, **kwargs)
+            if instance.meet_precondition(step, func, self, *args, **kwargs):
+                return instance.warp_function(step, func, self, *args, **kwargs)
+            result = func(self, *args, **kwargs)
+            instance.prepare_data(step, result, self, *args, **kwargs)
+            return result
+
+        return wrapped
+
+    return decorate
 
 
 def init_skip_manager(config: DictConfig) -> None:
@@ -43,7 +71,24 @@ def init_skip_manager(config: DictConfig) -> None:
     Raises:
         ValueError: If an enabled role is invalid, conflicting, or could never fire with this config.
     """
-    SkipManager.init(config)
+    # verl's manager owns rollout_tq. The diffusion driver also accepts the old
+    # rollout blocks, which no longer belong to the upstream structured schema.
+    if OmegaConf.select(config, "skip.async_rollout.enable", default=False):
+        raise ValueError(
+            "skip.async_rollout belongs to the removed verl fully-async trainer. Use skip.rollout_tq for V1."
+        )
+    upstream_config = OmegaConf.create(config)
+    for role in ("rollout", "async_rollout"):
+        if role in upstream_config.skip:
+            with open_dict(upstream_config.skip):
+                del upstream_config.skip[role]
+    rollout_config = OmegaConf.select(config, "skip.rollout")
+    rollout = None
+    if rollout_config is not None:
+        rollout = omega_conf_to_dataclass(rollout_config, dataclass_type=RolloutTqSkipConfig)
+    SkipManager.init(upstream_config)
+    if rollout is not None and rollout.enable:
+        SkipManager.skip_instances["rollout"] = SKIP_REGISTRY["rollout"](rollout, config)
     if OmegaConf.select(config, "omni_skip") is None:
         return
     stage_configs = omega_conf_to_dataclass(config.omni_skip, dataclass_type=OmniSkipConfig)

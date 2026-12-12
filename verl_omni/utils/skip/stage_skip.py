@@ -26,17 +26,21 @@ step (always 0 unless the v1 trainer splits the step, ``parameter_sync_step >
 1``), mirroring upstream verl's ``rollout_tq`` cache layout.
 """
 
+import json
 import logging
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 import torch
 from omegaconf import DictConfig, OmegaConf
 from verl.protocol import DataProto
 from verl.utils.skip import SkipManager
-from verl.utils.skip.base_skip import BaseSkip, SkipAction, register_skip
-from verl.utils.skip.rollout_skip import RolloutSkip, RolloutTqSkip
+from verl.utils.skip.base_skip import BaseSkip, register_skip
+from verl.utils.skip.rollout_skip import RolloutTqSkip
+
+from verl_omni.utils.skip.config import StageAction
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -78,11 +82,17 @@ class StageSkip(BaseSkip):
     slots are all dumped (complete cache).
     """
 
-    support_actions = [SkipAction.CACHE, SkipAction.REPEAT]
+    support_actions = [StageAction.CACHE, StageAction.REPEAT]
     role = ""
 
     def __init__(self, local_config: DictConfig, global_config: DictConfig) -> None:
-        super().__init__(local_config, global_config)
+        if local_config.action not in self.support_actions:
+            supported = [action.value for action in self.support_actions]
+            raise ValueError(f"Unsupported action: {local_config.action}. Supported actions are: {supported}")
+        self.action = StageAction(local_config.action)
+        self.enable = local_config.enable
+        self.dump_dir = local_config.dump_dir
+        self.steps = local_config.steps
         self.exp_name = global_config.trainer.get("experiment_name", "default_experiment_name")
         self.project_name = global_config.trainer.get("project_name", "default_project_name")
         trainer_mode = OmegaConf.select(global_config, "trainer.v1.trainer_mode", default="sync")
@@ -100,10 +110,10 @@ class StageSkip(BaseSkip):
         self._call_idx = 0
 
     def meet_precondition(self, step: int, func: Callable, *args, **kwargs) -> bool:
-        if self.action == SkipAction.EMPTY:
+        if self.action == StageAction.EMPTY:
             return True
         self._advance_call_idx(step)
-        if self.action == SkipAction.CACHE:
+        if self.action == StageAction.CACHE:
             hit = self._payload_path(step, self._call_idx).is_file()
         else:
             hit = self._find_latest_step(step) != -1
@@ -120,11 +130,11 @@ class StageSkip(BaseSkip):
     def warp_function(self, step: int, func: Callable, *args, **kwargs) -> Any:
         self.skipped_calls += 1
         self.skipped_steps.add(step)
-        if self.action == SkipAction.EMPTY:
+        if self.action == StageAction.EMPTY:
             logger.info("Skipping stage '%s' (empty action) at step %s", self.role, step)
             return self.empty_result(*args, **kwargs)
 
-        load_step = step if self.action == SkipAction.CACHE else self._find_latest_step(step)
+        load_step = step if self.action == StageAction.CACHE else self._find_latest_step(step)
         payload_path = self._payload_path(load_step, self._call_idx)
         logger.info("Replaying %s output at step %s from %s", self.role, step, payload_path)
         return torch.load(payload_path, map_location="cpu", weights_only=False)
@@ -212,18 +222,16 @@ class ActorUpdateSkip(StageSkip):
     """
 
     role = "actor_update"
-    support_actions = [SkipAction.CACHE, SkipAction.REPEAT, SkipAction.EMPTY]
+    support_actions = [StageAction.CACHE, StageAction.REPEAT, StageAction.EMPTY]
 
     def empty_result(self, *args, **kwargs) -> DataProto:
         return DataProto.from_single_dict(data={}, meta_info={"metrics": {}})
 
 
 @register_skip("rollout")
-class DiffusionRolloutSkip(RolloutSkip):
+class DiffusionRolloutSkip(StageSkip):
     """Driver-side rollout replay for the v0 diffusion trainer.
 
-    Intentionally replaces verl's process-wide ``rollout`` registration so
-    its existing agent-loop annotation uses diffusion metadata handling.
     The diffusion agent loop echoes the prompt batch's ``non_tensor_batch``
     (uid, dataset metadata) into its output and the trainer unions output with
     the fresh batch, so a cached generation is re-stamped with the current
@@ -234,11 +242,69 @@ class DiffusionRolloutSkip(RolloutSkip):
         ValueError: If the cached and current batches have different row counts.
     """
 
-    print_mark = "[DiffusionRolloutSkip()] "
+    def __init__(self, local_config: DictConfig, global_config: DictConfig) -> None:
+        super().__init__(local_config, global_config)
+        size = OmegaConf.select(global_config, "data.gen_batch_size")
+        if size is None:
+            size = OmegaConf.select(global_config, "data.train_batch_size", default=0)
+        n = OmegaConf.select(global_config, "actor_rollout_ref.rollout.n", default=0)
+        prompt = OmegaConf.select(global_config, "data.max_prompt_length", default=0)
+        response = OmegaConf.select(global_config, "data.max_response_length", default=0)
+        self.role = f"GBS{size}_N{n}_in{prompt}_out{response}"
+        trainer_type = OmegaConf.select(global_config, "algorithm.trainer_type", default="policy_gradient")
+        self.composite = trainer_type == "policy_gradient" and bool(
+            OmegaConf.select(global_config, "trainer.train_ar", default=False)
+        )
+        self.repeats = n
+        if self.composite:
+            m = OmegaConf.select(global_config, "actor_rollout_ref.rollout.m", default=1)
+            self.role += f"_AR{m}"
+        self.filename = "generations.pt" if self.composite else "gen_batch.dp"
 
-    def warp_function(self, step: int, func: Callable, *args, **kwargs) -> DataProto:
-        result = super().warp_function(step, func, *args, **kwargs)
+    def _step_cache_complete(self, step: int) -> bool:
+        directory = self._role_dir() / str(step)
+        return (directory / self.filename).is_file() and (directory / "meta.json").is_file()
+
+    def meet_precondition(self, step: int, func: Callable, *args, **kwargs) -> bool:
+        if self.action == StageAction.CACHE:
+            return self._step_cache_complete(step)
+        return self._find_latest_step(step) != -1
+
+    def prepare_data(self, step: int, result: DataProto | tuple[DataProto, DataProto], *args, **kwargs) -> None:
+        directory = self._role_dir() / str(step)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=directory) as tmp:
+                staging = Path(tmp)
+                if self.composite:
+                    torch.save(result, staging / self.filename)
+                else:
+                    result.save_to_disk(staging / self.filename)
+                (staging / "meta.json").write_text(json.dumps({"global_steps": step}))
+                # When repairing an incomplete cache, publish its missing file last.
+                names = (self.filename, "meta.json")
+                if (directory / "meta.json").is_file():
+                    names = ("meta.json", self.filename)
+                for name in names:
+                    (staging / name).replace(directory / name)
+        except Exception as exc:
+            logger.warning(
+                "Could not cache V0 rollout at step %s in %s: %s: %s", step, directory, type(exc).__name__, exc
+            )
+
+    def warp_function(self, step: int, func: Callable, *args, **kwargs) -> DataProto | tuple[DataProto, DataProto]:
+        load_step = step if self.action == StageAction.CACHE else self._find_latest_step(step)
+        path = self._role_dir() / str(load_step) / self.filename
         gen_batch = kwargs["prompts"] if "prompts" in kwargs else args[1]
+        if self.composite:
+            ar_batch, diffusion_batch = torch.load(path, map_location="cpu", weights_only=False)
+            return self._restamp(ar_batch, gen_batch), self._restamp(
+                diffusion_batch, gen_batch.repeat(self.repeats, interleave=True)
+            )
+        return self._restamp(DataProto.load_from_disk(path), gen_batch)
+
+    @staticmethod
+    def _restamp(result: DataProto, gen_batch: DataProto) -> DataProto:
         if not isinstance(result, DataProto):
             raise TypeError(f"Diffusion rollout replay requires a DataProto cache, got {type(result).__name__}.")
         if len(result) != len(gen_batch):

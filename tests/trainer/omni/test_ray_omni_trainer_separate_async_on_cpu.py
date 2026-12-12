@@ -79,15 +79,6 @@ def test_omni_separate_async_inherits_verl_tq_checkpoint_and_hybrid_switch():
     assert trainer.hybrid_rollout_config.enable_switch is False
 
 
-def test_pin_ships_dynamic_resource_controller():
-    # verl#6556 is in the pin; v1 trainers do not construct it (see RFC #52).
-    from verl.experimental.fully_async_policy.dynamic_schedule import DynamicResourceController, build_policy
-
-    policy = build_policy("default", deactivate_ratio=0.3, only_hybrid=False)
-    assert DynamicResourceController is not None
-    assert policy is not None
-
-
 def test_init_tokenizer_wires_omni_model_config():
     from types import SimpleNamespace
 

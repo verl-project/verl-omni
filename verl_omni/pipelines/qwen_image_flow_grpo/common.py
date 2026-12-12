@@ -40,6 +40,17 @@ def apply_true_cfg(
     return comb_pred * (cond_norm / noise_norm)
 
 
+class QwenImageVeOmniMixin:
+    """Adapt native LoRA projections for the VeOmni Qwen-Image kernel."""
+
+    @staticmethod
+    def configure_veomni_lora(transformer: torch.nn.Module) -> None:
+        """Expose the base query weight used for attention dtype selection."""
+        from .veomni import configure_lora_queries
+
+        configure_lora_queries(transformer)
+
+
 class QwenImageLoRAMixin:
     """Map Qwen-Image live LoRA names to the rollout layout."""
 
