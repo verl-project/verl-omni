@@ -18,7 +18,8 @@ AR (LLM/MLLM) + DiT composite architecture, as well as for agentic RL.
 
 - CompositeAgentLoopWorker extends DiffusionAgentLoopWorker with:
   - extra returns from AR generation, e.g., token-level log-probs and AR rewards derived from
-    ``MultiVisualRewardManager`` diffusion rollout scores (``reward/ar``).
+    ``MultiVisualRewardManager`` diffusion rollout scores (``reward/ar``, or ``reward/combined``
+    when no separate AR term is configured).
 
 """
 
@@ -28,7 +29,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from verl.base_config import BaseConfig
@@ -55,6 +56,7 @@ from verl_omni.agent_loop.utils import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
 AR_REWARD_KEY = "reward/ar"
+COMBINED_REWARD_KEY = "reward/combined"
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -136,9 +138,17 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
 
         if self.reward_loop_worker_handles is not None:
-            # Assert set ar.weight to 0
-            ar_weight = self.config.reward.get("reward_functions", {}).get("ar", {}).get("weight", 1.0)
-            assert ar_weight == 0, "AR weight must be 0 for AR reward"
+            # When DiT is trained, DiT applies reward/combined as reward outcome.
+            # When DiT is trained, and AR applies reward/ar as reward outcome, AR weight must be 0.
+            # If AR does not apply reward/ar as reward outcome, AR applies reward/combined as reward outcome.
+            ar_cfg = self.config.reward.get("reward_functions", {}).get("ar", None)
+            freeze_diffusion = bool(
+                OmegaConf.select(self.config, "actor_rollout_ref.model.freeze_diffusion", default=False)
+            )
+            if ar_cfg is not None and not freeze_diffusion:
+                assert ar_cfg.get("weight", 1.0) == 0, (
+                    "AR weight must be 0 when DiT is trained so reward/ar is not folded into reward/combined"
+                )
 
     async def generate_sequences(self, batch: DataProto) -> tuple[DataProto, DataProto]:
         """Generate sequences from agent loop.
@@ -416,30 +426,39 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         ar_internal: _InternalARAgentLoopOutput,
         diffusion_internals: list[_InternalDiffusionAgentLoopOutput],
     ) -> None:
-        """Populate AR ``rm_scores`` from per-image ``reward/ar`` in diffusion reward extras.
+        """Populate AR ``rm_scores`` from diffusion reward extras.
 
-        Mirrors ``CompositePolicyGradientRayTrainer._extract_ar_reward_tensor`` for a single AR row
-        and ``len(diffusion_internals)`` diffusion samples.
+        A dedicated ``reward/ar`` term is averaged and removed from the diffusion metrics.
+        Mirrors ``CompositePolicyGradientRayTrainer._extract_ar_reward_tensor`` for one AR row.
+
+        Without ``reward/ar``, the AR score is the mean of ``reward/combined`` and the per-sample
+        diffusion metrics stay in place.
         """
         if output.ar_reward_score is not None or self.reward_loop_worker_handles is None or not diffusion_internals:
             return
 
         reward_extra_infos = [item.extra_fields.get("reward_extra_info", {}) for item in diffusion_internals]
-        if not all(AR_REWARD_KEY in info for info in reward_extra_infos):
+        detach_from_diffusion = all(AR_REWARD_KEY in info for info in reward_extra_infos)
+        reward_key = AR_REWARD_KEY if detach_from_diffusion else COMBINED_REWARD_KEY
+        if not all(reward_key in info for info in reward_extra_infos):
             raise AssertionError(
-                "`ar` must be used as reward function name for ar reward computation when using "
-                "MultiVisualRewardManager"
+                "`ar` must be used as reward function name for ar reward computation when joint training is enabled."
             )
 
         avg_size = len(diffusion_internals)
-        ar_per_image_scores = np.array([float(info[AR_REWARD_KEY]) for info in reward_extra_infos], dtype=np.float32)
-        ar_reward_score = float(ar_per_image_scores.mean())
+        per_image_scores = np.array([float(info[reward_key]) for info in reward_extra_infos], dtype=np.float32)
+        ar_reward_score = float(per_image_scores.mean())
         output.ar_reward_score = ar_reward_score
         ar_internal.ar_reward_score = ar_reward_score
 
         ar_reward_extra_info: dict[str, Any] = {AR_REWARD_KEY: ar_reward_score}
-        for key in reward_extra_infos[0].keys():
-            if key == AR_REWARD_KEY or AR_REWARD_KEY not in key:
+        sub_prefix = AR_REWARD_KEY if detach_from_diffusion else "reward/"
+
+        # extract shared keys from all reward_extra_infos,
+        # some images may have reward/<name>/errors while others don't.
+        shared_keys = [key for key in reward_extra_infos[0] if all(key in info for info in reward_extra_infos)]
+        for key in shared_keys:
+            if key == reward_key or not key.startswith(sub_prefix):
                 continue
             sub_scores = np.array([info[key] for info in reward_extra_infos], dtype=object)
             if sub_scores.ndim == 1:
@@ -457,6 +476,8 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
 
         ar_internal.extra_fields["reward_extra_info"] = dict(ar_reward_extra_info)
 
+        if not detach_from_diffusion:
+            return
         for diffusion_internal in diffusion_internals:
             reward_extra_info = diffusion_internal.extra_fields.get("reward_extra_info")
             if not reward_extra_info:

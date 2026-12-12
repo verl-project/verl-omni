@@ -1,0 +1,145 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU tests: freezing the DiT requires a non-dummy rollout load format."""
+
+import os
+
+import pytest
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from verl_omni.trainer import main_diffusion
+from verl_omni.trainer.diffusion import ray_diffusion_trainer
+
+_DUMMY_ROLLOUT_MATCH = "non-dummy format"
+
+
+def _compose_config(*overrides):
+    config_dir = os.path.abspath("verl_omni/trainer/config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        return compose(config_name="diffusion_trainer", overrides=list(overrides))
+
+
+def _frozen_diffusion_config(*overrides):
+    """Shipped diffusion config with AR-only training and no load_format override."""
+    return _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.freeze_diffusion=true",
+        *overrides,
+    )
+
+
+def test_default_config_dummy_load_format_is_what_the_guard_rejects():
+    config = _frozen_diffusion_config()
+    # Regression anchor: the shipped default is dummy, and the guard must see that
+    # value rather than a load_format the test invented.
+    assert config.actor_rollout_ref.rollout.load_format == "dummy"
+    with pytest.raises(ValueError, match="got 'dummy'"):
+        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
+def test_frozen_diffusion_rejects_default_dummy_before_ray(monkeypatch):
+    config = _frozen_diffusion_config()
+    assert config.actor_rollout_ref.rollout.load_format == "dummy"
+    monkeypatch.setattr(
+        main_diffusion.ray,
+        "is_initialized",
+        lambda: pytest.fail("Ray must not be inspected before frozen-DiT rollout validation"),
+    )
+
+    with pytest.raises(ValueError, match=_DUMMY_ROLLOUT_MATCH):
+        main_diffusion.run_diffusion(config)
+
+
+def _stop_before_ray_starts():
+    raise RuntimeError("stop before Ray starts")
+
+
+def test_composite_trainer_type_selects_composite_trainer():
+    config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.train_ar=true",
+    )
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
+
+
+def test_composite_trainer_type_requires_train_ar():
+    config = _compose_config("algorithm.trainer_type=composite_policy_gradient")
+    with pytest.raises(ValueError, match="algorithm.trainer_type='composite_policy_gradient' requires"):
+        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
+def test_train_ar_without_composite_trainer_type_stays_on_policy_gradient():
+    config = _compose_config("actor_rollout_ref.model.train_ar=true")
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
+
+
+def test_freeze_diffusion_without_composite_trainer_type_rejects_before_ray(monkeypatch):
+    """V0 defaults + train_ar + freeze_diffusion must not reach the ordinary DiT trainer."""
+    config = _compose_config(
+        "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.freeze_diffusion=true",
+    )
+    # Leave algorithm.trainer_type at its shipped default (policy_gradient).
+    assert OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient") == "policy_gradient"
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
+    monkeypatch.setattr(
+        main_diffusion.ray,
+        "is_initialized",
+        lambda: pytest.fail("Ray must not be inspected before freeze_diffusion trainer_type validation"),
+    )
+    with pytest.raises(ValueError, match="freeze_diffusion=true requires.*composite_policy_gradient"):
+        main_diffusion.run_diffusion(config)
+
+
+def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
+    config = _frozen_diffusion_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.rollout.load_format=safetensors",
+    )
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
+
+    monkeypatch.setattr(main_diffusion.ray, "is_initialized", _stop_before_ray_starts)
+    with pytest.raises(RuntimeError, match="stop before Ray starts"):
+        main_diffusion.run_diffusion(config)
+
+
+def test_joint_training_keeps_default_dummy_load_format():
+    config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.train_ar=true",
+    )
+    assert config.actor_rollout_ref.model.freeze_diffusion is False
+    assert config.actor_rollout_ref.rollout.load_format == "dummy"
+    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
+
+
+@pytest.mark.parametrize("load_format", ["dummy", "dummy_dtensor", "dummy_model_dt", None])
+def test_frozen_diffusion_rejects_dummy_load_formats(load_format):
+    config = _frozen_diffusion_config()
+    OmegaConf.update(config, "actor_rollout_ref.rollout.load_format", load_format)
+    with pytest.raises(ValueError, match=_DUMMY_ROLLOUT_MATCH):
+        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
+def test_freeze_diffusion_still_requires_train_ar():
+    config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.freeze_diffusion=true",
+        "actor_rollout_ref.rollout.load_format=safetensors",
+    )
+    with pytest.raises(ValueError, match="requires actor_rollout_ref.model.train_ar=true"):
+        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)

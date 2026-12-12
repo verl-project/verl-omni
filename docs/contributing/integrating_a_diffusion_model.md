@@ -510,8 +510,8 @@ Its contract, in brief:
 unpacks that tuple and runs a policy-gradient update on each batch:
 `rollout.m` AR traces per prompt and `rollout.n` images per trace. Launch it
 with `python -m verl_omni.trainer.main_diffusion`,
-`algorithm.trainer_type=policy_gradient`, and `trainer.train_ar=true`. [`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py)
-selects the class through `use_composite_policy_gradient`. This trainer rejects a reference model
+`algorithm.trainer_type=composite_policy_gradient`, and `actor_rollout_ref.model.train_ar=true`. [`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py)
+selects `CompositePolicyGradientRayTrainer` from that trainer type. This trainer rejects a reference model
 or a teacher. The end-to-end smoke is
 [`tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh`](../../tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh).
 Composite support in the V1 trainer (`main_diffusion_v1`) is future work.

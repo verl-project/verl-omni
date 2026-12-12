@@ -80,7 +80,11 @@ class DiffusionModelAROptimizerConfig(BaseConfig):
 
 @dataclass
 class DiffusionModelARConfig(BaseConfig):
-    # LoRA configs reuse diffusion model's
+    # LoRA configs reuse diffusion model's.
+    # Target modules default to the same list; set this when the text encoder's module names differ.
+
+    # LoRA modules on the text encoder. None reuses DiffusionModelConfig.target_modules.
+    target_modules: Optional[Any] = None
 
     override_config: dict[str, Any] = field(default_factory=dict)
 
@@ -214,6 +218,17 @@ class DiffusionModelConfig(BaseConfig):
 
     # Subfolder containing the diffusion transformer weights/config.
     transformer_subfolder: str = "transformer"
+
+    # Jointly train an AR text encoder with the DiT. Required when
+    # algorithm.trainer_type is composite_policy_gradient.
+    train_ar: bool = False
+
+    # AR-only training on the composite path only (requires train_ar and
+    # algorithm.trainer_type=composite_policy_gradient): skip DiT old_log_prob /
+    # policy-gradient update, skip building the DiT training engine, and keep
+    # the composite stage on AR. Weight sync then exports only text_encoder.*, so
+    # rollout.load_format must be non-dummy and the rollout must load pretrained DiT weights.
+    freeze_diffusion: bool = False
 
     # Trainable AR config
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
