@@ -23,6 +23,7 @@ map (:class:`DiffusersRolloutSpec`) and the trajectory layout its trainer adapte
 from __future__ import annotations
 
 import ast
+import dataclasses
 import functools
 from collections.abc import Iterable
 from typing import Any, ClassVar
@@ -30,6 +31,8 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
+from peft import LoraConfig
+from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import nn
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -72,11 +75,33 @@ __all__ = [
 
 _TRANSFORMER_PREFIX = "transformer."
 _MODULE_NAMES = ("transformer", "vae", "text_encoder", "text_encoder_2", "text_encoder_3")
+_LORA_ADAPTER = "default"
 
 
 def _extra(extra_args: dict, key: str, default: Any) -> Any:
     value = extra_args.get(key)
     return default if value is None else value
+
+
+def _strip_transformer_prefix(name: str, inner: str = "") -> str | None:
+    if not name.startswith(_TRANSFORMER_PREFIX):
+        return None
+    return name[len(_TRANSFORMER_PREFIX) :].removeprefix(inner)
+
+
+def _copy_checked(received: Iterable[tuple[str | None, str, torch.Tensor]], targets: dict[str, torch.Tensor]) -> None:
+    """Copy ``(key, synced name, tensor)`` into ``targets[key]`` after checking every name and shape."""
+    copies = []
+    for key, name, tensor in received:
+        target = targets.get(key) if key is not None else None
+        if target is None:
+            raise KeyError(f"Synced weight {name!r} has no matching transformer parameter.")
+        if target.shape != tensor.shape:
+            raise ValueError(f"Synced weight {name!r} has shape {tuple(tensor.shape)}, expected {tuple(target.shape)}.")
+        copies.append((target, tensor))
+    with torch.no_grad():
+        for target, tensor in copies:
+            target.copy_(tensor)
 
 
 class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
@@ -96,6 +121,7 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__(od_config=od_config)
         self.device = get_local_device()
+        self._lora_peft_config: dict[str, Any] | None = None
         DiffusersAdapterPipeline.load_weights(self)
         pipe = self._pipeline
         if not isinstance(pipe.scheduler, FlowMatchEulerDiscreteScheduler):
@@ -138,6 +164,8 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         """Copy synced transformer weights in place.
 
         Every pair is checked before any tensor is copied, so a bad bucket leaves the weights unchanged.
+        Once :meth:`load_lora_tensors` has added the adapter, a wrapped linear's base weight still takes
+        its plain name.
 
         Args:
             weights: ``(name, tensor)`` pairs named ``transformer.<diffusers parameter name>``,
@@ -147,21 +175,85 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
             KeyError: If a name is not a parameter or buffer of the transformer.
             ValueError: If a tensor's shape does not match its parameter.
         """
-        targets = dict(self.transformer.named_parameters())
-        targets.update(self.transformer.named_buffers())
-        copies = []
-        for name, tensor in weights:
-            target = targets.get(name[len(_TRANSFORMER_PREFIX) :]) if name.startswith(_TRANSFORMER_PREFIX) else None
-            if target is None:
-                raise KeyError(f"Synced weight {name!r} has no matching transformer parameter.")
-            if target.shape != tensor.shape:
-                raise ValueError(
-                    f"Synced weight {name!r} has shape {tuple(tensor.shape)}, expected {tuple(target.shape)}."
+        adapter = {id(param) for param in self._lora_parameters().values()}
+        targets = {
+            name.replace(".base_layer.", "."): tensor
+            for name, tensor in (*self.transformer.named_parameters(), *self.transformer.named_buffers())
+            if id(tensor) not in adapter
+        }
+        _copy_checked(((_strip_transformer_prefix(name), name, tensor) for name, tensor in weights), targets)
+
+    def load_lora_tensors(self, peft_config: dict[str, Any], weights: dict[str, torch.Tensor]) -> None:
+        """Hold the actor's LoRA adapter unmerged on the transformer, the way the trainer runs it.
+
+        vLLM-Omni's LoRA manager wraps only its own linear layers, so the weight sync hands the adapter
+        here instead of to ``add_lora``. The first call adds a PEFT adapter built from ``peft_config``
+        through ``add_adapter`` and moves it to the base layers' device and dtype, as the trainer's LoRA
+        setup does (peft keeps a bf16 model's adapter in fp32). The adapter is added without its
+        initializer: every tensor is overwritten, and an init such as PiSSA would rewrite the synced base
+        weights. Every call copies the synced tensors in place, all checked before any is copied; a first
+        sync that fails the check removes the adapter again.
+
+        Args:
+            peft_config: The actor adapter's ``LoraConfig`` as a dict.
+            weights: Every adapter tensor, named ``transformer.<module>.lora_A.weight`` or
+                ``transformer.<module>.lora_B.weight`` (a ``base_model.model.`` after the prefix is accepted).
+
+        Raises:
+            NotImplementedError: If the adapter is DoRA.
+            ValueError: If ``peft_config`` differs from the adapter already added, a tensor is missing,
+                or a shape does not match.
+            KeyError: If a name is not a LoRA tensor of the transformer.
+        """
+        first_sync = self._lora_peft_config is None
+        if first_sync:
+            if peft_config.get("use_dora"):
+                raise NotImplementedError(
+                    "The diffusers-backend rollout holds plain LoRA adapters only, not DoRA. "
+                    "Set actor_rollout_ref.model.lora.merge=True to sync merged weights instead."
                 )
-            copies.append((target, tensor))
-        with torch.no_grad():
-            for target, tensor in copies:
-                target.copy_(tensor)
+            config_fields = {field.name for field in dataclasses.fields(LoraConfig) if field.init}
+            config = {key: value for key, value in peft_config.items() if key in config_fields}
+            self.transformer.add_adapter(
+                LoraConfig(**{**config, "init_lora_weights": False}), adapter_name=_LORA_ADAPTER
+            )
+            for module in self.transformer.modules():
+                base = next(module.get_base_layer().parameters(), None) if isinstance(module, BaseTunerLayer) else None
+                if base is not None:
+                    for name, param in module.named_parameters():
+                        if not name.startswith("base_layer."):
+                            param.data = param.data.to(device=base.device, dtype=base.dtype)
+            self._lora_peft_config = dict(peft_config)
+        elif peft_config != self._lora_peft_config:
+            raise ValueError("The synced LoRA peft_config differs from the adapter loaded on the rollout transformer.")
+        targets = self._lora_parameters()
+        received = [
+            (_strip_transformer_prefix(name, inner="base_model.model."), name, tensor)
+            for name, tensor in weights.items()
+        ]
+        try:
+            missing = sorted(targets.keys() - {key for key, _, _ in received})
+            if missing:
+                raise ValueError(f"LoRA sync left {len(missing)} adapter tensors unset, e.g. {missing[:3]}.")
+            _copy_checked(received, targets)
+        except (KeyError, ValueError):
+            if first_sync:
+                # The adapter was added uninitialized for this sync; leave the base model as it was.
+                self.transformer.delete_adapters(_LORA_ADAPTER)
+                self._lora_peft_config = None
+            raise
+
+    def _lora_parameters(self) -> dict[str, nn.Parameter]:
+        """The adapter's parameters, keyed by their name in a PEFT checkpoint (adapter name dropped)."""
+        if self._lora_peft_config is None:
+            return {}
+        params = {}
+        for name, param in self.transformer.named_parameters():
+            parts = name.split(".")
+            if _LORA_ADAPTER in parts:
+                parts.remove(_LORA_ADAPTER)
+                params[".".join(parts)] = param
+        return params
 
     def _rollout(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
         sampling = batch.sampling_params_list[0]

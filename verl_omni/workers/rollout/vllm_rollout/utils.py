@@ -251,6 +251,15 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 lora_total_bytes / (1024 * 1024),
             )
 
+            # A pipeline that holds the adapter on its own modules (the diffusers
+            # backend) takes it directly; no LoRA is then registered with the engine,
+            # so requests carry no LoRARequest.
+            pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
+            load_lora_tensors = getattr(pipeline, "load_lora_tensors", None)
+            if load_lora_tensors is not None:
+                load_lora_tensors(peft_config, accumulated_weights)
+                return
+
             # AR (standard vLLM) workers go through verl's base VLLMHijack, which
             # dispatches on ``isinstance(req, TensorLoRARequest)``; diffusion workers
             # go through vllm-omni's DiffusionLoRAManager, which expects the

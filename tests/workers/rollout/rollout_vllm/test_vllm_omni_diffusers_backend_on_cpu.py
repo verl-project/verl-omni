@@ -85,11 +85,11 @@ def test_diffusers_backend_without_a_registered_pipeline_is_refused(monkeypatch)
         _prepare(monkeypatch, strategy)
 
 
-def test_diffusers_backend_refuses_unmerged_lora(monkeypatch):
-    with pytest.raises(ValueError, match="lora.merge=True"):
-        _prepare(monkeypatch, _strategy({"diffusion_load_format": "diffusers"}, lora_rank=8))
-    merged = _strategy({"diffusion_load_format": "diffusers"}, lora_rank=8, lora={"merge": True})
-    engine_args = _prepare(monkeypatch, merged)
+@pytest.mark.parametrize("lora", [{}, {"merge": True}])
+def test_diffusers_backend_takes_lora_merged_or_not(monkeypatch, lora):
+    strategy = _strategy({"diffusion_load_format": "diffusers"}, lora_rank=8, lora=lora)
+    engine_args = _prepare(monkeypatch, strategy)
     assert engine_args["custom_pipeline_args"]["pipeline_class"] == _path(StableDiffusion3DiffusersPipelineWithLogProb)
     # The native pipeline keeps its LoRA layers.
-    _prepare(monkeypatch, _strategy({}, lora_rank=8))
+    native = _prepare(monkeypatch, _strategy({}, lora_rank=8, lora=lora))
+    assert native["custom_pipeline_args"]["pipeline_class"] == _path(StableDiffusion3PipelineWithLogProb)

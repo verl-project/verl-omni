@@ -213,6 +213,43 @@ def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker
     torch.testing.assert_close(request.lora_tensors["lora_B.weight"], torch.full((2, 2), 5.0))
 
 
+def test_lora_sync_goes_to_a_pipeline_that_holds_the_adapter(monkeypatch):
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            buffer = torch.full((4,), 3.0)
+            on_bucket_received([("transformer.x.lora_A.weight", buffer.view(2, 2))], False)
+            buffer.fill_(5.0)
+            on_bucket_received([("transformer.x.lora_B.weight", buffer.view(2, 2))], True)
+            buffer.fill_(0.0)
+
+    monkeypatch.setattr(bucketed_weight_transfer, "BucketedWeightReceiver", Receiver)
+    loaded, added = [], []
+    pipeline = SimpleNamespace(load_lora_tensors=lambda peft_config, weights: loaded.append((peft_config, weights)))
+    worker = SimpleNamespace(
+        device=torch.device("cpu"),
+        _pending_lora_peft_config={"r": 2},
+        _get_zmq_handle=lambda: "test-pipeline-lora",
+        _get_standard_weight_model_and_config=lambda: None,
+        model_runner=SimpleNamespace(pipeline=pipeline),
+        remove_lora=lambda lora_id: None,
+        add_lora=added.append,
+    )
+
+    # The separate-async path: the peft_config comes from the stash.
+    vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker)
+
+    assert added == []
+    ((peft_config, weights),) = loaded
+    assert peft_config == {"r": 2}
+    torch.testing.assert_close(weights["transformer.x.lora_A.weight"], torch.full((2, 2), 3.0))
+    torch.testing.assert_close(weights["transformer.x.lora_B.weight"], torch.full((2, 2), 5.0))
+
+
 @pytest.mark.parametrize("mode", ["diffusion", "dense", "delta", "sniffed_delta"])
 def test_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypatch, mode):
     from verl.utils.vllm import patch as verl_patch
