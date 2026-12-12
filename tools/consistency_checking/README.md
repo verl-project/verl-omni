@@ -28,3 +28,28 @@ pairs/probes; it does not establish complete engine coverage, model-weight
 identity or an automatic cross-backend module mapping. For fused/split modules,
 retain paired MSProbe dumps and use the shared localization workflow rather than
 adding a second model-specific mapping registry here.
+
+### Compare independent V1 diffusion rollouts
+
+For single-worker diagnostics, set `VERL_OMNI_TQ_ROLLOUT_CAPTURE_DIR` in the
+Ray worker's environment. Use a fresh process and a different empty directory
+with a unique basename for each run. Generate one seeded step with
+`calculate_log_probs=true` and predefined generation-batch, prompt, session, and
+output identities. After the TransferQueue put call returns normally, the worker
+appends a JSONL receipt for the submitted payload and row sequence. It records
+the native dtype, shape, and byte digest of the latent, timestep, and rollout
+log-probability tensors. The receipt does not establish controller
+acknowledgement and omits prompt text and tensor bytes. The flag is unset by
+default.
+
+```bash
+python tools/consistency_checking/compare_tq_rollout.py \
+    run-a/tq-rollout-123.jsonl run-b/tq-rollout-456.jsonl \
+    --expected-rows expected-rows.json
+```
+
+Supply a JSON list of `[gen_batch_seq, prompt_index, session, output]` rows,
+declared before running the fixture. The tool reports exact tensor equality by
+identity and raw put submission order separately. It also reports nonfinite
+tensors and fails validation when any are present. The latter uses the order
+the worker submitted rows, before trainer reordering or storage retrieval.
