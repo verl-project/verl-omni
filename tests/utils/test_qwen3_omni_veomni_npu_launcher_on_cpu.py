@@ -31,6 +31,7 @@ _STRIPPED_ENV_VARS = (
     "ROLLOUT_TP",
     "ACTOR_EP",
     "TRAIN_BATCH_SIZE",
+    "VAL_BATCH_SIZE",
     "ROLLOUT_N",
     "TOTAL_TRAINING_STEPS",
     "LEARNING_RATE",
@@ -84,6 +85,9 @@ def test_veomni_launcher_defaults_and_settings(tmp_path):
     assert veomni["actor_rollout_ref.actor._target_"] == "verl_omni.workers.config.omni.OmniVeOmniActorConfig"
     assert veomni["data.custom_cls.name"] == "NextQARLHFDataset"
     assert veomni["data.train_batch_size"] == 32
+    assert veomni["data.val_batch_size"] == 128
+    assert veomni["data.filter_overlong_prompts_workers"] == 32
+    assert veomni["actor_rollout_ref.rollout.max_num_seqs"] == 4
     assert veomni["actor_rollout_ref.rollout.tensor_model_parallel_size"] == 4
     assert veomni["actor_rollout_ref.rollout.agent.num_workers"] == 4
     assert veomni["actor_rollout_ref.rollout.n"] == 8
@@ -164,6 +168,9 @@ def test_veomni_launcher_composes_with_production_yaml(tmp_path, monkeypatch):
     assert env["VERL_USE_EXTERNAL_MODULES"] == "verl_omni"
     assert env["MULTI_STREAM_MEMORY_REUSE"] == "2"
     assert all(isinstance(value, str) for value in env.values())
+    assert config.data.val_batch_size == 128
+    assert config.data.filter_overlong_prompts_workers == 32
+    assert config.actor_rollout_ref.rollout.max_num_seqs == 4
     assert config.actor_rollout_ref.actor.use_dynamic_bsz is True
     assert config.actor_rollout_ref.actor.ppo_max_token_len_per_gpu == 12288
     assert config.actor_rollout_ref.rollout.log_prob_use_dynamic_bsz is True

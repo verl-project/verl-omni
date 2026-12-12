@@ -46,10 +46,10 @@ VAL_FILE=/datasets/NextQA/validation.parquet \
 bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh
 ```
 
-Defaults are 16 NPUs, rollout TP=4, actor EP=1, prompt batch 32, eight samples
-per prompt, dynamic micro-batching (12288 actor tokens / 16384 log-prob tokens
-per NPU), LR `1e-6`, and 500 training steps. Prompt/response limits are
-8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
+Defaults are 16 NPUs, rollout TP=4, actor EP=1, prompt batch 32, validation
+batch 128, eight samples per prompt, dynamic micro-batching (12288 actor tokens
+/ 16384 log-prob tokens per NPU), LR `1e-6`, and 500 training steps.
+Prompt/response limits are 8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
 `ROLLOUT_TP` and `ACTOR_EP`; trailing Hydra arguments take precedence.
 
 The launcher selects packed FlashAttention (`flash_attention_2`), fused NPU MoE
