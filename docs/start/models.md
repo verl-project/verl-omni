@@ -446,7 +446,7 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |
 | Whisper large-v3-turbo | `openai/whisper-large-v3-turbo` | Audio (ASR CER) | Qwen3-TTS Hindi GRPO | External JSON audio scorer |
 | JPEG incompressibility | Rule-based | Image stats | Any diffusion model | No model process needed |
-| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
+| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`); MiniCPM-o 4.5 talker GRPO via `talker_squim_reward` (decoded, stop-token conditioned) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
 
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.
