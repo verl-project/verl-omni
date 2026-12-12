@@ -60,7 +60,7 @@ def snapshot_rollout_put(keys: list[str], fields: TensorDict, tags: list[dict[st
 
 
 def append_rollout_put(directory: str, receipt: dict[str, Any]) -> None:
-    """Write a receipt only after the corresponding put has succeeded."""
+    """Write a receipt only after the corresponding put call returns normally."""
     capture_dir = Path(directory)
     path = capture_dir / f"tq-rollout-{os.getpid()}.jsonl"
     receipt = {**receipt, "run_id": capture_dir.resolve().name}
@@ -78,7 +78,10 @@ async def put_with_rollout_probe(
     tags: list[dict[str, Any]],
     partition_id: str,
 ) -> None:
-    """Snapshot the native put payload and persist the receipt after acknowledgement."""
+    """Record the submitted payload and order after put_batch returns normally.
+
+    A normal return does not establish controller acknowledgement.
+    """
     receipt = None
     try:
         receipt = snapshot_rollout_put(keys, fields, tags)
@@ -90,4 +93,4 @@ async def put_with_rollout_probe(
         try:
             append_rollout_put(directory, receipt)
         except Exception:
-            logger.exception("Failed to record accepted rollout put in %s", directory)
+            logger.exception("Failed to record rollout put receipt in %s", directory)

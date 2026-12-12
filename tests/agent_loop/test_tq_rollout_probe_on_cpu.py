@@ -72,8 +72,8 @@ def worker(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
-async def test_writer_observes_stacked_payload_after_success(worker, tmp_path, monkeypatch, enabled):
-    receipts = []
+async def test_writer_observes_stacked_payload_after_put_returns(worker, tmp_path, monkeypatch, enabled):
+    submitted_fields = []
     monkeypatch.delenv(tq_rollout_probe.CAPTURE_DIR_ENV, raising=False)
     if enabled:
         monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
@@ -85,18 +85,19 @@ async def test_writer_observes_stacked_payload_after_success(worker, tmp_path, m
         assert len(tags) == 2
         assert fields.batch_size == (2,)
         assert fields["all_latents"].dtype == torch.bfloat16
-        receipts.append(fields)
+        submitted_fields.append(fields)
+        # Like a normal put return, this stub supplies no controller ACK.
 
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
     await _write(worker)
     paths = list(tmp_path.glob("*.jsonl"))
-    assert len(receipts) == 1
+    assert len(submitted_fields) == 1
     assert len(paths) == int(enabled)
     if enabled:
         rows = json.loads(paths[0].read_text())["rows"]
         assert [row["row"] for row in rows] == EXPECTED_ROWS
         assert rows[0]["tensors"]["rollout_log_probs"]["sha256"] != rows[1]["tensors"]["rollout_log_probs"]["sha256"]
-        latents = receipts[0]["all_latents"][1]
+        latents = submitted_fields[0]["all_latents"][1]
         expected_digest = hashlib.sha256(latents.reshape(-1).view(torch.uint8).numpy()).hexdigest()
         assert rows[1]["tensors"]["all_latents"] == {
             "dtype": "torch.bfloat16",
@@ -136,7 +137,7 @@ def test_value_and_order_are_independent(tmp_path, compare_captures, change, val
 
     def save(name, rows):
         path = tmp_path / name
-        # ACK lines can be reversed. put_index preserves submission order.
+        # Receipt lines can be reversed. put_index preserves submission order.
         puts = [
             {"schema_version": 1, "run_id": name, "put_index": index, "rows": [entry]}
             for index, entry in enumerate(rows)
@@ -168,7 +169,7 @@ def test_missing_tensor_fields_cannot_pass(tmp_path, compare_captures):
 
 
 @pytest.mark.asyncio
-async def test_receipt_io_failure_preserves_accepted_put(worker, tmp_path, monkeypatch, caplog):
+async def test_receipt_io_failure_preserves_put_result(worker, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path / "missing"))
     accepted = []
 
@@ -178,7 +179,7 @@ async def test_receipt_io_failure_preserves_accepted_put(worker, tmp_path, monke
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
     await _write(worker)
     assert accepted == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
-    assert "Failed to record accepted rollout put" in caplog.text
+    assert "Failed to record rollout put receipt" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -203,7 +204,7 @@ async def test_writer_records_nonfinite_bytes_without_changing_tq(worker, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["snapshot_rollout_put", "append_rollout_put"])
-async def test_diagnostic_exception_preserves_accepted_put(worker, tmp_path, monkeypatch, caplog, method):
+async def test_diagnostic_exception_preserves_put_result(worker, tmp_path, monkeypatch, caplog, method):
     monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
     accepted = []
 
