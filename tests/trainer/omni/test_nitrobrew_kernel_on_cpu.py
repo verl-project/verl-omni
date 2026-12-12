@@ -22,16 +22,21 @@ grouping case.
 """
 
 import os
+from datetime import timedelta
 from functools import partial
-from types import SimpleNamespace
+from pathlib import Path
+from time import monotonic
+from types import MethodType, SimpleNamespace
 
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from tensordict import NonTensorData, NonTensorStack, TensorDict
+from verl.utils.ulysses import set_ulysses_sequence_parallel_group
 
 from verl_omni.trainer.distillation.losses import _per_token_rollout_temperature, omni_distillation_ppo_loss
 from verl_omni.trainer.distillation.nitrobrew_loss import (
@@ -478,3 +483,118 @@ def test_converted_scale_overflow_and_underflow_rejected(dtype, scale, per_seq):
             data_format="bshd",
             student_logit_scale=student_scale,
         )
+
+
+def _assert_input_packer_distillation(loss_mode: str, ulysses_rank: int | None = None) -> None:
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    z, w0, perturbation = _make_inputs(seed=16, n=5, v=37)
+    z0, z1 = z.split((2, 3))
+    w1 = w0 * 1.2
+    teacher_logits = torch.cat((z0 @ w0.T, z1 @ w1.T))
+    pad_logits = torch.linspace(-2.0, 2.0, teacher_logits.shape[-1]).unsqueeze(0)
+    raw_table = torch.cat((pad_logits, teacher_logits + 0.02 * perturbation))
+
+    use_ulysses_sp = ulysses_rank is not None
+    data = TensorDict(
+        {
+            "input_ids": torch.nested.nested_tensor(
+                (torch.tensor([1, 2]), torch.tensor([3, 4, 5])), layout=torch.jagged
+            ),
+            "position_ids": torch.nested.nested_tensor(
+                (torch.tensor([0, 1]), torch.tensor([0, 1, 2])), layout=torch.jagged
+            ),
+            "teacher_hidden_states": torch.nested.nested_tensor((z0, z1), layout=torch.jagged),
+            "teacher_unembeds": NonTensorData({"a": w0, "b": w1}),
+            "teacher_key_to_id": NonTensorData({"a": 0, "b": 1}),
+            "teacher_key": NonTensorStack("a", "b"),
+            "temperature": torch.tensor([0.7, 1.3]),
+            "use_remove_padding": NonTensorData(use_ulysses_sp),
+            "pad_token_id": NonTensorData(0),
+            "distillation_use_topk": NonTensorData(True),
+            "distillation_only": NonTensorData(True),
+        },
+        batch_size=[2],
+    )
+    engine = SimpleNamespace(
+        pad_to_length=None,
+        use_ulysses_sp=use_ulysses_sp,
+        ulysses_sequence_parallel_size=2 if use_ulysses_sp else 1,
+        module=SimpleNamespace(config=SimpleNamespace()),
+        engine_config=SimpleNamespace(batch_invariant=False),
+        _get_packed_pad_size=lambda n: 0,
+    )
+    engine._gather_and_unpad_packed = MethodType(FSDPEngineWithLMHead._gather_and_unpad_packed, engine)
+
+    model_inputs, output_args = FSDPEngineWithLMHead.prepare_model_inputs(engine, data)
+    input_ids = model_inputs["input_ids"]
+    if ulysses_rank is None:
+        assert input_ids.shape == (2, 3)
+        assert input_ids[0, 2].item() == 0
+        expected_ids = torch.tensor([[1, 2, 0], [3, 4, 5]])
+    else:
+        assert output_args["pad_size"] == 1
+        expected_ids = torch.tensor([[1, 2, 3], [4, 5, 0]])[ulysses_rank].unsqueeze(0)
+        expected_temperature = torch.tensor([[0.7, 0.7, 1.3], [1.3, 1.3, 1.0]])[ulysses_rank]
+        torch.testing.assert_close(output_args["temperature_rmpad"], expected_temperature)
+    torch.testing.assert_close(input_ids, expected_ids)
+
+    kd_temperature = 2.0
+    config = SimpleNamespace(
+        distillation_loss=SimpleNamespace(loss_mode=loss_mode, kd_temperature=kd_temperature, log_prob_min_clamp=None)
+    )
+    raw_logits = raw_table[input_ids].clone().requires_grad_()
+    output = FSDPEngineWithLMHead.prepare_model_outputs(
+        engine, SimpleNamespace(logits=raw_logits), output_args, data, partial(omni_distillation_ppo_loss, None, config)
+    )
+    torch.testing.assert_close(output["distillation_losses"].offsets(), data["input_ids"].offsets())
+    actual = output["distillation_losses"].values()
+
+    reference_raw = raw_table[1:].clone().requires_grad_()
+    dense_kl = _naive_forward_kl if loss_mode == "nitrobrew" else _naive_reverse_kl
+    expected = torch.cat(
+        (dense_kl(z0, w0, reference_raw[:2], kd_temperature), dense_kl(z1, w1, reference_raw[2:], kd_temperature))
+    )
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-4)
+    grad = torch.linspace(0.5, 1.5, 5)
+    actual.backward(grad)
+    reference_grad = torch.autograd.grad(expected, reference_raw, grad)[0]
+    real_tokens = expected_ids != 0
+    expected_grad = engine.ulysses_sequence_parallel_size * reference_grad[expected_ids[real_tokens] - 1]
+    torch.testing.assert_close(raw_logits.grad[real_tokens], expected_grad, atol=2e-7, rtol=1e-4)
+    assert torch.count_nonzero(raw_logits.grad[~real_tokens]).item() == 0
+
+
+@pytest.mark.parametrize("loss_mode", ["nitrobrew", "nitrobrew_reverse_kl"])
+def test_padded_input_packer_distillation(loss_mode: str) -> None:
+    _assert_input_packer_distillation(loss_mode)
+
+
+def _check_ulysses_input_packer(rank: int, init_method: str) -> None:
+    torch.set_num_threads(1)
+    try:
+        dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+        set_ulysses_sequence_parallel_group(dist.group.WORLD)
+        for loss_mode in ("nitrobrew", "nitrobrew_reverse_kl"):
+            _assert_input_packer_distillation(loss_mode, ulysses_rank=rank)
+    finally:
+        set_ulysses_sequence_parallel_group(None)
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the CPU Gloo backend")
+def test_ulysses_input_packer_distillation(tmp_path: Path) -> None:
+    context = torch.multiprocessing.spawn(
+        _check_ulysses_input_packer, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2, join=False
+    )
+    try:
+        deadline = monotonic() + 120
+        while not context.join(timeout=max(0, deadline - monotonic())):
+            if monotonic() >= deadline:
+                pytest.fail("Timed out waiting for Ulysses workers")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
+            process.join()
