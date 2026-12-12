@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 11/15/2026
+Last updated: 12/11/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -13,6 +13,7 @@ defaults and accept CLI overrides.
 | GSM8K full-parameter, true on-policy log-probs | FSDP2 / GPU | [Thinker true on-policy](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh) |
 | MMK12 LoRA | FSDP2 / GPU | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh) |
 | MMK12 LoRA, separate-async | FSDP2 / GPU | [MMK12 separate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_separate_async_v1.sh) |
+| MMK12 LoRA, colocate-async | FSDP2 / GPU | [MMK12 colocate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh) |
 | MMK12 LoRA | FSDP2 / NPU | [MMK12 NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_npu.sh) |
 | MMK12 LoRA with on-policy distillation | FSDP2 / NPU | [MMK12 OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_opd_npu.sh) |
 | AVQA LoRA | FSDP2 / GPU | [AVQA LoRA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh) |
@@ -357,6 +358,32 @@ They do not establish a real-video optimizer update or quality gain. Before GPU
 acceptance, compare actor/rollout prompt IDs, sampled video clock, gradients,
 weight synchronization and official reward on real clips. Image/audio training
 results are not video acceptance evidence.
+
+## MMK12 colocate-async (FSDP2)
+
+[This launcher](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh)
+keeps the MMK12 GSPO+LoRA recipe of the sync reference but selects
+`trainer.v1.trainer_mode=omni_colocate_async` on a single colocated pool.
+Unfinished generations stay in the rollout backlog across steps. At each
+step boundary the engine aborts in-flight requests and sleeps at level 1,
+which offloads weights. The actor update then runs on those GPUs. After the
+update the engine reloads weights, wakes, and resumes. Aborted generations
+continue from the tokens already produced.
+Use it when long-tail completions leave GPUs idle in `omni_sync` but a separate
+rollout pool is not available.
+
+`trainer.v1.colocate_async.num_warmup_batches` is the number of prompt batches
+submitted before the first update. This launcher sets it to 2, so training
+starts with that prefetch window already in flight.
+
+Two rollout overrides are deliberate for this mode:
+
+- `engine_kwargs.vllm_omni.mm_processor_cache_gb=0` — the frontend
+  multimodal-processor cache is cleared at every abort/sleep boundary, so a
+  non-zero cache mostly reserves memory (4 GB by default) for hits that the
+  per-step clear makes rare in colocate-async.
+- `enable_prefix_caching=False` — set explicitly because the AR engine's
+  default is silently on; the sleep/wake cycle discards KV anyway.
 
 ## Geo3K image-conditioned Megatron separate-async
 

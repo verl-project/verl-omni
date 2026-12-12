@@ -42,6 +42,7 @@ from verl_omni.trainer.distillation.self_distillation import (
 )
 from verl_omni.trainer.main_omni import OmniTaskRunnerV1
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
+from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import OmniPPOTrainerColocateAsync
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
 from verl_omni.workers.config.omni.distillation import (
     OmniDistillationConfig,
@@ -1000,6 +1001,26 @@ class TestSelfDistillationTrainerWiring:
         trainer.config = _make_cfg()
         trainer._init_teacher_loop_manager()
         assert trainer.distillation_config.self_teacher.teacher_source == "ema"
+
+    @pytest.mark.parametrize("teacher_source", ["policy", "ema"])
+    def test_colocate_async_rejects_self_teacher(self, teacher_source):
+        trainer = OmniPPOTrainerColocateAsync.__new__(OmniPPOTrainerColocateAsync)
+        trainer.config = OmegaConf.create(
+            {
+                "data": {"mm_processor_kwargs": {}},
+                "trainer": {"v1": {"trainer_mode": "omni_colocate_async"}},
+                "actor_rollout_ref": {"rollout": {"name": "vllm_omni", "engine_kwargs": {}}},
+                "distillation": {
+                    "_target_": "verl_omni.workers.config.omni.distillation.OmniDistillationConfig",
+                    "enabled": True,
+                    "nnodes": 0,
+                    "n_gpus_per_node": 0,
+                    "self_teacher": {"enabled": True, "mode": "sdpo", "teacher_source": teacher_source},
+                },
+            }
+        )
+        with pytest.raises(NotImplementedError, match="omni_colocate_async"):
+            trainer._init_teacher_loop_manager()
 
     def test_separate_async_supports_policy_and_rejects_ema_teacher_source(self):
         tok = _DummyTokenizer()

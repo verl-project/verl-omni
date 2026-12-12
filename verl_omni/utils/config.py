@@ -311,6 +311,17 @@ def _validate_true_on_policy(config: Any) -> None:
         raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
 
 
+def _validate_omni_colocate_async(config: Any) -> None:
+    # main_omni sets trainer.use_v1 after this check, so the mode name is the gate.
+    if _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async":
+        return
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError(
+            "omni_colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive"
+        )
+
+
 def _validate_diffusion_colocate_async(config: Any) -> None:
     if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
         return
@@ -356,6 +367,8 @@ def validate_config(config: Any) -> None:
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)
+
+    _validate_omni_colocate_async(config)
 
     _validate_diffusion_colocate_async(config)
 
