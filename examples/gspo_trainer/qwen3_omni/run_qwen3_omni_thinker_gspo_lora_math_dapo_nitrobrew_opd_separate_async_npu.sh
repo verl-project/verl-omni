@@ -19,9 +19,8 @@
 # use_policy_gradient=false: the whole-vocab signal is backpropagated directly
 # instead of being turned into a reward.
 #
-# The separate-async trainer reaches the shared full-vocabulary distillation
-# update already present in OmniPPOTrainer (see #967); this recipe only selects
-# the separate pools, LoRA, and Nitrobrew loss settings.
+# The separate-async trainer uses OmniPPOTrainer's shared full-vocabulary
+# distillation update. This recipe configures separate pools, LoRA, and Nitrobrew.
 #
 # Prerequisites on every Ray node:
 #   - Ascend NPU environment with torch_npu; source the CANN `set_env.sh` before
@@ -32,6 +31,7 @@
 # Data preparation: same math_dapo parquet as the other math examples, one row
 # per problem with data_source="math_dapo" and reward_model.ground_truth.
 
+set -euo pipefail
 set -x
 
 export VERL_USE_EXTERNAL_MODULES=verl_omni
@@ -66,6 +66,14 @@ TEACHER_MAX_MODEL_LEN=$((TEACHER_PROMPT_LENGTH + MAX_RESPONSE_LENGTH + 64))
 if (( TRAINER_DIES + ROLLOUT_DIES + TEACHER_DIES != 16 )); then
     echo "TRAINER_DIES + ROLLOUT_DIES + TEACHER_DIES must be 16," \
          "got ${TRAINER_DIES} + ${ROLLOUT_DIES} + ${TEACHER_DIES}" >&2
+    exit 1
+fi
+if [[ ! ${ROLLOUT_TP} =~ ^[1-9][0-9]*$ ]]; then
+    echo "ROLLOUT_TP must be a positive integer, got ${ROLLOUT_TP}" >&2
+    exit 1
+fi
+if [[ ! ${TEACHER_TP} =~ ^[1-9][0-9]*$ ]]; then
+    echo "TEACHER_TP must be a positive integer, got ${TEACHER_TP}" >&2
     exit 1
 fi
 if (( ROLLOUT_DIES % ROLLOUT_TP != 0 )); then
