@@ -200,23 +200,25 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
                 ``transformer.<module>.lora_B.weight`` (a ``base_model.model.`` after the prefix is accepted).
 
         Raises:
-            NotImplementedError: If the adapter is DoRA.
+            NotImplementedError: If the adapter is DoRA or trains base-layer biases.
             ValueError: If ``peft_config`` differs from the adapter already added, a tensor is missing,
                 or a shape does not match.
             KeyError: If a name is not a LoRA tensor of the transformer.
         """
         first_sync = self._lora_peft_config is None
         if first_sync:
-            if peft_config.get("use_dora"):
+            if peft_config.get("use_dora") or peft_config.get("bias", "none") != "none":
                 raise NotImplementedError(
-                    "The diffusers-backend rollout holds plain LoRA adapters only, not DoRA. "
-                    "Set actor_rollout_ref.model.lora.merge=True to sync merged weights instead."
+                    "The diffusers-backend rollout holds plain LoRA adapters only, not DoRA or trained base-layer "
+                    "biases. Set actor_rollout_ref.model.lora.merge=True to sync merged weights instead."
                 )
             config_fields = {field.name for field in dataclasses.fields(LoraConfig) if field.init}
             config = {key: value for key, value in peft_config.items() if key in config_fields}
             self.transformer.add_adapter(
                 LoraConfig(**{**config, "init_lora_weights": False}), adapter_name=_LORA_ADAPTER
             )
+            # add_adapter builds its modules in training mode, which would leave a nonzero lora_dropout active.
+            self.transformer.eval()
             for module in self.transformer.modules():
                 base = next(module.get_base_layer().parameters(), None) if isinstance(module, BaseTunerLayer) else None
                 if base is not None:

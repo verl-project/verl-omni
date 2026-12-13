@@ -825,10 +825,19 @@ def test_a_failed_first_lora_sync_leaves_no_adapter(paths):
         )
 
 
-def test_a_dora_adapter_is_refused_before_anything_is_added(paths):
+@pytest.mark.parametrize("override", [{"use_dora": True}, {"bias": "all"}, {"bias": "lora_only"}])
+def test_a_dora_or_bias_adapter_is_refused_before_anything_is_added(paths, override):
     pipe = _fresh_pipe("sd3", paths["sd3"])
     peft_config, adapter = _synced(_trainer_lora_module("sd3", paths["sd3"]))
     with pytest.raises(NotImplementedError, match="lora.merge=True"):
-        pipe.load_lora_tensors({**peft_config, "use_dora": True}, adapter)
+        pipe.load_lora_tensors({**peft_config, **override}, adapter)
     assert pipe._lora_parameters() == {}
     assert not any(".lora_" in name for name, _ in pipe.transformer.named_parameters())
+
+
+def test_the_rollout_adapter_runs_without_dropout(paths):
+    pipe = _fresh_pipe("sd3", paths["sd3"])
+    peft_config, adapter = _synced(_trainer_lora_module("sd3", paths["sd3"]))
+    pipe.load_lora_tensors({**peft_config, "lora_dropout": 0.5}, adapter)
+    assert any(isinstance(module, torch.nn.Dropout) for module in pipe.transformer.modules())
+    assert not any(module.training for module in pipe.transformer.modules())

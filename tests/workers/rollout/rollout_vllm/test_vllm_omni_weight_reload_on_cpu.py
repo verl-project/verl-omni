@@ -18,10 +18,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from verl.utils.vllm.utils import TensorLoRARequest
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 
+from verl_omni.utils.vllm_omni import OmniTensorLoRARequest
 from verl_omni.workers.rollout.vllm_rollout.utils import vLLMOmniColocateWorkerExtension
 
 
@@ -209,6 +211,7 @@ def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker
     vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker, peft_config={"r": 2}, base_sync_done=True)
 
     (request,) = added
+    assert type(request) is (TensorLoRARequest if ar_worker else OmniTensorLoRARequest)
     torch.testing.assert_close(request.lora_tensors["lora_A.weight"], torch.full((2, 2), 3.0))
     torch.testing.assert_close(request.lora_tensors["lora_B.weight"], torch.full((2, 2), 5.0))
 

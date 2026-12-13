@@ -19,6 +19,7 @@ import traceback
 import torch
 from verl.utils.device import get_visible_devices_keyword
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
+from verl.utils.vllm.utils import TensorLoRARequest
 from verl.workers.rollout.vllm_rollout.utils import VLLM_LORA_INT_ID, VLLM_LORA_NAME, VLLM_LORA_PATH, set_death_signal
 from vllm_omni.diffusion.worker.diffusion_worker import CustomPipelineWorkerExtension
 
@@ -264,24 +265,15 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
             # dispatches on ``isinstance(req, TensorLoRARequest)``; diffusion workers
             # go through vllm-omni's DiffusionLoRAManager, which expects the
             # OmniLoRARequest-derived ``OmniTensorLoRARequest``. Pick by worker type.
-            if self._get_standard_weight_model_and_config() is not None:
-                from verl.utils.vllm.utils import TensorLoRARequest
-
-                lora_request = TensorLoRARequest(
-                    lora_name=VLLM_LORA_NAME,
-                    lora_int_id=VLLM_LORA_INT_ID,
-                    lora_path=VLLM_LORA_PATH,
-                    peft_config=peft_config,
-                    lora_tensors=accumulated_weights,
-                )
-            else:
-                lora_request = OmniTensorLoRARequest(
-                    lora_name=VLLM_LORA_NAME,
-                    lora_int_id=VLLM_LORA_INT_ID,
-                    lora_path=VLLM_LORA_PATH,
-                    peft_config=peft_config,
-                    lora_tensors=accumulated_weights,
-                )
+            ar_worker = self._get_standard_weight_model_and_config() is not None
+            request_cls = TensorLoRARequest if ar_worker else OmniTensorLoRARequest
+            lora_request = request_cls(
+                lora_name=VLLM_LORA_NAME,
+                lora_int_id=VLLM_LORA_INT_ID,
+                lora_path=VLLM_LORA_PATH,
+                peft_config=peft_config,
+                lora_tensors=accumulated_weights,
+            )
             t2 = time.perf_counter()
             self.add_lora(lora_request)
             t3 = time.perf_counter()
