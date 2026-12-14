@@ -214,10 +214,15 @@ class OmniPPOTrainer(PPOTrainer):
 
     def _validate_self_teacher_trainer_config(self) -> None:
         """Cross-section validation for self-distillation at trainer init (read-only)."""
+        trainer_mode = OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None)
+        if trainer_mode == "omni_colocate_async":
+            raise NotImplementedError(
+                "distillation.self_teacher is not supported with trainer.v1.trainer_mode='omni_colocate_async'. "
+                "Use omni_sync."
+            )
         self_cfg = self.distillation_config.self_teacher
         is_separate_async = (
-            OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None) == "omni_separate_async"
-            or getattr(self, "standalone_server_manager", None) is not None
+            trainer_mode == "omni_separate_async" or getattr(self, "standalone_server_manager", None) is not None
         )
         if self_cfg.teacher_source == "ema":
             if is_separate_async:
@@ -754,6 +759,7 @@ class OmniPPOTrainer(PPOTrainer):
                 mm_processor_kwargs=sample_mm_kwargs,
                 config=self_cfg,
                 max_prompt_tokens=per_sample_max_prompt,
+                reprompt_template=decision.reprompt_template,
             )
             if not reprompted.context_retained:
                 return _neutral_row(student_prompt_len, response_len)

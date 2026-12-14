@@ -30,7 +30,6 @@ from verl.trainer.distillation.losses import DistillationLossSettings
 from verl.workers.config import DistillationConfig, DistillationLossConfig, DistillationTeacherModelConfig
 
 __all__ = [
-    "DEFAULT_SELF_DISTILLATION_TEMPLATE",
     "HIDDEN_STATE_LOSS_MODES",
     "SELF_DISTILLATION_MODES",
     "SELF_TEACHER_SOURCES",
@@ -51,11 +50,6 @@ SELF_DISTILLATION_MODES = ("sdpo", "opsd", "auto")
 # Supported self-teacher parameter sources.
 SELF_TEACHER_SOURCES = ("policy", "ema")
 
-DEFAULT_SELF_DISTILLATION_TEMPLATE = (
-    "\n\nUse the following additional information to guide your reasoning and produce a correct response:\n"
-    "{context}\n\nProvide a clear, accurate response directly without mentioning the hint."
-)
-
 
 @dataclass
 class SelfDistillationConfig(BaseConfig):
@@ -74,7 +68,6 @@ class SelfDistillationConfig(BaseConfig):
     max_demonstration_chars: int = 4096
     max_feedback_chars: int = 2048
     max_reprompt_tokens: Optional[int] = None
-    reprompt_template: str = DEFAULT_SELF_DISTILLATION_TEMPLATE
 
     def __post_init__(self) -> None:
         if self.mode not in SELF_DISTILLATION_MODES:
@@ -95,8 +88,6 @@ class SelfDistillationConfig(BaseConfig):
             raise ValueError(
                 f"self_teacher.max_reprompt_tokens must be positive when set, got {self.max_reprompt_tokens!r}."
             )
-        if "{context}" not in self.reprompt_template:
-            raise ValueError("self_teacher.reprompt_template must contain a '{context}' placeholder.")
 
 
 def is_self_distillation_enabled(distillation_config: Any) -> bool:
