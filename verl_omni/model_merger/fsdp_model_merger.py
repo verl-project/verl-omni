@@ -734,6 +734,11 @@ class FSDPModelMerger(BaseModelMerger):
             raw_weights = self.iter_h3_native_weights(
                 source_shapes, source_config, native_mapping, native_shapes, lora_metadata
             )
+            fp32_keys = {
+                target
+                for target, (_, names) in _h3_conversion_plan(source_shapes).items()
+                if any(part in name.split(".") for name in names for part in keep_fp32)
+            }
             trained_weight_files = set(native_mapping.values())
             native_weight_name = "model.safetensors"
         else:
@@ -742,6 +747,7 @@ class FSDPModelMerger(BaseModelMerger):
             source_shapes, keep_fp32 = _transformer_schema(model_root, source_config_path, architecture)
             base_mapping = weight_files(model_root)
             raw_weights = self.iter_merged_weights(source_shapes, lora_metadata, base_mapping)
+            fp32_keys = {key for key in source_shapes if any(part in key.split(".") for part in keep_fp32)}
             trained_weight_files = set(base_mapping.values())
 
         for suffix in ("diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"):
@@ -753,7 +759,7 @@ class FSDPModelMerger(BaseModelMerger):
         def weights():
             for key, value in raw_weights:
                 if dtype is not None and value.is_floating_point() and key != "rope.inv_freq":
-                    effective_dtype = torch.float32 if any(part in key.split(".") for part in keep_fp32) else dtype
+                    effective_dtype = torch.float32 if key in fp32_keys else dtype
                     value = value.to(effective_dtype)
                     if not torch.isfinite(value).all():
                         raise ValueError(f"Requested cast produced non-finite weights: {key}")
