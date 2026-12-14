@@ -14,25 +14,106 @@
 """Omni distillation configs.
 
 Subclass verl's distillation configs to teach the on-policy distillation
-path about (a) the ``vllm_omni`` rollout engine and (b) the hidden-state
+path about (a) the ``vllm_omni`` rollout engine, (b) the hidden-state
 (nitrobrew) loss modes, which consume teacher hidden states instead of
-top-k logprobs and add ``kd_temperature``.
+top-k logprobs and add ``kd_temperature``, and (c) multimodal on-policy
+self-distillation (SDPO / OPSD), where the policy acts as its own teacher
+without provisioning a separate teacher cluster.
 """
 
-from dataclasses import dataclass
-from typing import Optional
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
+from verl.base_config import BaseConfig
 from verl.trainer.distillation.losses import DistillationLossSettings
-from verl.workers.config import DistillationLossConfig, DistillationTeacherModelConfig
+from verl.workers.config import DistillationConfig, DistillationLossConfig, DistillationTeacherModelConfig
 
 __all__ = [
-    "OmniDistillationTeacherModelConfig",
+    "HIDDEN_STATE_LOSS_MODES",
+    "SELF_DISTILLATION_MODES",
+    "SELF_TEACHER_SOURCES",
+    "OmniDistillationConfig",
     "OmniDistillationLossConfig",
     "OmniDistillationLossSettings",
+    "OmniDistillationTeacherModelConfig",
+    "SelfDistillationConfig",
+    "is_self_distillation_enabled",
 ]
 
 # Loss modes that consume per-position teacher hidden states.
 HIDDEN_STATE_LOSS_MODES = ("nitrobrew", "nitrobrew_reverse_kl")
+
+# Supported privileged-context selection modes for on-policy self-distillation.
+SELF_DISTILLATION_MODES = ("sdpo", "opsd", "auto")
+
+# Supported self-teacher parameter sources.
+SELF_TEACHER_SOURCES = ("policy", "ema")
+
+
+@dataclass
+class SelfDistillationConfig(BaseConfig):
+    """Configuration for multimodal on-policy self-distillation (SDPO / OPSD)."""
+
+    enabled: bool = False
+    mode: str = "sdpo"
+    teacher_source: str = "policy"
+    ema_decay: float = 0.99
+    fallback_to_pg: bool = True
+    reward_threshold: float = 0.5
+    include_environment_feedback: bool = True
+    environment_feedback_key: str = "feedback"
+    reference_solution_key: str = "ground_truth"
+    dont_reprompt_on_self_success: bool = True
+    max_demonstration_chars: int = 4096
+    max_feedback_chars: int = 2048
+    max_reprompt_tokens: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in SELF_DISTILLATION_MODES:
+            raise ValueError(f"self_teacher.mode must be one of {SELF_DISTILLATION_MODES}, got {self.mode!r}.")
+        if self.teacher_source not in SELF_TEACHER_SOURCES:
+            raise ValueError(
+                f"self_teacher.teacher_source must be one of {SELF_TEACHER_SOURCES}, got {self.teacher_source!r}."
+            )
+        if not (0.0 < float(self.ema_decay) < 1.0):
+            raise ValueError(f"self_teacher.ema_decay must be in (0, 1), got {self.ema_decay!r}.")
+        if self.max_demonstration_chars <= 0:
+            raise ValueError(
+                f"self_teacher.max_demonstration_chars must be positive, got {self.max_demonstration_chars!r}."
+            )
+        if self.max_feedback_chars <= 0:
+            raise ValueError(f"self_teacher.max_feedback_chars must be positive, got {self.max_feedback_chars!r}.")
+        if self.max_reprompt_tokens is not None and self.max_reprompt_tokens <= 0:
+            raise ValueError(
+                f"self_teacher.max_reprompt_tokens must be positive when set, got {self.max_reprompt_tokens!r}."
+            )
+
+
+def is_self_distillation_enabled(distillation_config: Any) -> bool:
+    """Return True when both distillation and self-teacher mode are enabled."""
+    if distillation_config is None:
+        return False
+    enabled = (
+        distillation_config.get("enabled", False)
+        if isinstance(distillation_config, Mapping)
+        else getattr(distillation_config, "enabled", False)
+    )
+    if not enabled:
+        return False
+    self_teacher = (
+        distillation_config.get("self_teacher", None)
+        if isinstance(distillation_config, Mapping)
+        else getattr(distillation_config, "self_teacher", None)
+    )
+    if self_teacher is None:
+        return False
+    st_enabled = (
+        self_teacher.get("enabled", False)
+        if isinstance(self_teacher, Mapping)
+        else getattr(self_teacher, "enabled", False)
+    )
+    return bool(st_enabled)
 
 
 @dataclass
@@ -116,4 +197,47 @@ class OmniDistillationLossConfig(DistillationLossConfig):
             return
 
         # Non-hidden modes delegate to verl's registry + validations.
+        super().__post_init__()
+
+
+@dataclass
+class OmniDistillationConfig(DistillationConfig):
+    """Omni distillation config adding self-teacher (SDPO / OPSD) support.
+
+    When ``self_teacher.enabled`` is False, validation delegates unchanged to
+    verl's ``DistillationConfig``. When ``self_teacher.enabled`` is True, no
+    dedicated teacher GPU pool (``nnodes`` / ``n_gpus_per_node``) or external
+    ``teacher_models`` deployment is provisioned.
+    """
+
+    self_teacher: SelfDistillationConfig = field(default_factory=SelfDistillationConfig)
+
+    def _resolve_teacher_models(self):
+        if self.self_teacher.enabled:
+            return {}
+        return super()._resolve_teacher_models()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.self_teacher, Mapping):
+            st_kwargs = {k: v for k, v in self.self_teacher.items() if k != "_target_"}
+            object.__setattr__(self, "self_teacher", SelfDistillationConfig(**st_kwargs))
+        if not self.enabled and self.self_teacher.enabled:
+            raise ValueError("distillation.enabled must be True when distillation.self_teacher.enabled is True.")
+        if self.enabled and self.self_teacher.enabled:
+            if self.nnodes != 0 or self.n_gpus_per_node != 0:
+                raise ValueError(
+                    "Self-distillation reuses the policy pool and does not allocate a separate teacher pool; "
+                    f"set distillation.nnodes=0 and distillation.n_gpus_per_node=0 "
+                    f"(got nnodes={self.nnodes}, n_gpus_per_node={self.n_gpus_per_node})."
+                )
+            if self.distillation_loss.loss_mode in HIDDEN_STATE_LOSS_MODES:
+                raise ValueError(
+                    f"Self-distillation does not support hidden-state loss mode "
+                    f"{self.distillation_loss.loss_mode!r}; use a logprob or top-k loss mode such as "
+                    "'kl', 'low_var_kl', or 'forward_kl_topk'."
+                )
+            if self.distillation_loss.loss_settings.use_topk:
+                topk = self.distillation_loss.topk
+                if topk is None or topk <= 0:
+                    raise ValueError("distillation.distillation_loss.topk must be positive when use_topk is True.")
         super().__post_init__()

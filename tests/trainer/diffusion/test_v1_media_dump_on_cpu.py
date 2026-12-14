@@ -23,9 +23,11 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 from verl import DataProto
 
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
+import verl_omni.trainer.diffusion.v1.tq_utils as tq_utils
 import verl_omni.trainer.diffusion.v1.trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
@@ -355,33 +357,56 @@ def test_v1_rollout_dump_sorts_and_forwards_media_metadata(monkeypatch, media_ki
     trainer.config = OmegaConf.create({"trainer": {"rollout_data_max_samples": 1, "video_fps": 12}})
     trainer.tokenizer = SimpleNamespace(
         pad_token_id=0,
-        batch_decode=lambda prompts, skip_special_tokens: ["second", "first"],
+        batch_decode=lambda prompts, skip_special_tokens: ["first" if p.item() == 1 else "second" for p in prompts],
     )
     captured = {}
     trainer._dump_generations = lambda **kwargs: captured.update(kwargs)
 
     audio = torch.stack((torch.full((1, 4), 2.0), torch.full((1, 4), 1.0)))
-    data = _FakeData(
-        batch={
-            "prompts": torch.tensor([[2], [1]]),
-            "responses": torch.stack(
-                (
-                    torch.full((2, 3, 4, 4), 2, dtype=torch.uint8),
-                    torch.full((2, 3, 4, 4), 1, dtype=torch.uint8),
-                )
-            ),
-            "sample_level_scores": torch.tensor([[2.0], [1.0]]),
-            "audio": audio,
-        },
-        non_tensor_batch={
-            "media_kind": np.array(media_kinds, dtype=object),
-            "audio_sample_rate": np.array([48_000, 48_000], dtype=object),
-        },
+    responses = torch.stack(
+        (
+            torch.full((2, 3, 4, 4), 2, dtype=torch.uint8),
+            torch.full((2, 3, 4, 4), 1, dtype=torch.uint8),
+        )
     )
-    monkeypatch.setattr(trainer_base_module, "diffusion_tq_batch_to_dataproto", lambda *args, **kwargs: data)
+    rows = {
+        "second_0_0": {
+            "prompts": torch.tensor([2]),
+            "responses": responses[0],
+            "sample_level_scores": torch.tensor([2.0]),
+            "audio": audio[0],
+            "media_kind": media_kinds[0],
+            "audio_sample_rate": 48_000,
+        },
+        "first_0_0": {
+            "prompts": torch.tensor([1]),
+            "responses": responses[1],
+            "sample_level_scores": torch.tensor([1.0]),
+            "audio": audio[1],
+            "media_kind": media_kinds[1],
+            "audio_sample_rate": 48_000,
+        },
+    }
+
+    def fake_kv_batch_get(*, keys, partition_id, select_fields=None):
+        assert partition_id == "train"
+        return {
+            "prompts": torch.stack([rows[k]["prompts"] for k in keys]),
+            "responses": torch.stack([rows[k]["responses"] for k in keys]),
+            "sample_level_scores": torch.stack([rows[k]["sample_level_scores"] for k in keys]),
+            "audio": torch.stack([rows[k]["audio"] for k in keys]),
+            "media_kind": [rows[k]["media_kind"] for k in keys],
+            "audio_sample_rate": [rows[k]["audio_sample_rate"] for k in keys],
+        }
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", fake_kv_batch_get)
     monkeypatch.setattr(trainer_base_module, "diffusion_dump_tq_fields", lambda batch_meta: [])
 
-    batch_meta = SimpleNamespace(keys=["second_0_0", "first_0_0"], partition_id="train")
+    batch_meta = KVBatchMeta(
+        keys=["second_0_0", "first_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
+        partition_id="train",
+    )
     if media_kinds != ["video", "video"]:
         with pytest.raises(ValueError, match="media kind"):
             trainer._log_rollout_data(batch_meta, {}, "/tmp/unused")
@@ -391,7 +416,8 @@ def test_v1_rollout_dump_sorts_and_forwards_media_metadata(monkeypatch, media_ki
 
     assert captured["inputs"] == ["first", "second"]
     assert captured["scores"] == [1.0, 2.0]
-    torch.testing.assert_close(captured["outputs"][0], data.batch["responses"][1])
+    assert captured["reward_extra_infos_dict"]["uid"] == ["first_0_0", "second_0_0"]
+    torch.testing.assert_close(captured["outputs"][0], responses[1])
     torch.testing.assert_close(captured["audios"][0], audio[1])
     assert captured["audio_sample_rates"] == [48_000, 48_000]
     assert captured["media_kind"] == "video"

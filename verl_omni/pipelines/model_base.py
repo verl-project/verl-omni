@@ -636,6 +636,43 @@ class VllmOmniPipelineBase:
             return cls.build_ar_position_ids(attention_mask)
         return builder(attention_mask)
 
+    @classmethod
+    def resolve_diffusion_prompt_preparer(cls, architecture: str | None, algorithm: str | None) -> Callable | None:
+        """Return ``prepare_diffusion_prompt`` for ``(architecture, algorithm)``, or None.
+
+        None keeps Continuous Token prompt construction in ``diffusion_single_turn_agent``.
+        A rollout class overrides the hook as a staticmethod, the same dispatch as
+        :meth:`resolve_ar_position_ids`.
+
+        Args:
+            architecture: ``DiffusionModelConfig.architecture``.
+            algorithm: ``DiffusionModelConfig.algorithm``.
+
+        Returns:
+            The override, or None when this pair keeps the default prompt path.
+        """
+        if not architecture or not algorithm:
+            return None
+        pipeline_cls = cls.get_class(architecture, algorithm)
+        if pipeline_cls is None:
+            return None
+        try:
+            return pipeline_cls.prepare_diffusion_prompt
+        except AttributeError:
+            return None
+
+
+class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):
+    """Registry of rollout pipelines for vLLM-Omni's diffusers backend.
+
+    The rollout uses this registry instead of :class:`VllmOmniPipelineBase` when
+    ``engine_kwargs.vllm_omni.diffusion_load_format`` is ``diffusers``. Its
+    pipelines subclass vLLM-Omni's ``DiffusersAdapterPipeline``, so the denoiser
+    is the diffusers module the trainer optimizes.
+    """
+
+    _registry: dict[tuple[str, str], type] = {}
+
 
 class OmniModelBase(ABC):
     """Abstract base class for omni model training adapters.

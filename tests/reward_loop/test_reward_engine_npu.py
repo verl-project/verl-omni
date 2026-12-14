@@ -75,6 +75,16 @@ def npu_reward_checkpoint(monkeypatch, npu_reward_inspection_cache):
     return requested, model_path
 
 
+def _tiny_reward_engine_kwargs():
+    # One 512-token BF16 sequence needs 1 MiB at TP=1. A fixed budget leaves
+    # block headroom without sampling free memory during concurrent CI startup.
+    return {
+        "kv_cache_memory_bytes": 64 * 1024**2,
+        "limit_mm_per_prompt": {"image": 1, "video": 0},
+        "mm_processor_kwargs": {"min_pixels": 56 * 56, "max_pixels": 112 * 112},
+    }
+
+
 @pytest.fixture
 def standalone_rendezvous_dir():
     with TemporaryDirectory(prefix="verl-gloo-", dir="/tmp") as directory:
@@ -134,10 +144,7 @@ def test_standalone_reward_engine_npu(npu_reward_checkpoint, standalone_rendezvo
     rollout.response_length = 8
     rollout.enable_prefix_caching = False
     with open_dict(rollout.engine_kwargs):
-        rollout.engine_kwargs.vllm = {
-            "limit_mm_per_prompt": {"image": 1, "video": 0},
-            "mm_processor_kwargs": {"min_pixels": 56 * 56, "max_pixels": 112 * 112},
-        }
+        rollout.engine_kwargs.vllm = _tiny_reward_engine_kwargs()
 
     env_vars = {
         key: os.environ[key]
@@ -273,10 +280,7 @@ def _deterministic_reward_config(model_path: Path, *, num_replicas: int, seed: i
     rollout.full_determinism = True
     rollout.seed = seed
     with open_dict(rollout.engine_kwargs):
-        rollout.engine_kwargs.vllm = {
-            "limit_mm_per_prompt": {"image": 1, "video": 0},
-            "mm_processor_kwargs": {"min_pixels": 56 * 56, "max_pixels": 112 * 112},
-        }
+        rollout.engine_kwargs.vllm = _tiny_reward_engine_kwargs()
     return config
 
 

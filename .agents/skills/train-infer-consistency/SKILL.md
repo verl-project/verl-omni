@@ -1,6 +1,6 @@
 ---
 name: train-infer-consistency
-description: Route verl-omni training/inference consistency checks through MindStudio's MSProbe collection and root-cause analysis skills. Use when collecting paired rollout/actor dumps or investigating numerical differences in diffusion or omni models.
+description: Route verl-omni training/inference consistency checks through MindStudio's MSProbe collection and root-cause analysis skills. Use when collecting paired rollout/actor dumps, investigating numerical differences in diffusion or omni models, or screening stale unmerged LoRA weights on a V1 diffusion rollout.
 ---
 
 # Training/Inference Consistency
@@ -12,6 +12,20 @@ this skill connects their inputs and outputs without repeating their procedures.
 | --- | --- |
 | Collect dumps | [verl-omni-msprobe-dump](https://github.com/Ascend/msagent/tree/master/skills/accuracy/verl-omni-msprobe-dump) |
 | Analyze differences | [rl-consistency-analysis](https://github.com/Ascend/msagent/tree/master/skills/accuracy/rl-consistency-analysis) |
+
+## Screen stale diffusion LoRA weights
+
+For a V1 diffusion rollout that syncs an unmerged PEFT adapter, start with the
+[V1 stale-LoRA procedure](../../../docs/start/diffusion_v1.md#troubleshooting) before capturing
+full MSProbe dumps. Compare the same LoRA A tensor from the actor, each
+sender, and the receiver on one rank, for a fresh request tied to the same
+update and transfer. The guide covers request-level and step execution, the
+colocated sender and a checkpoint-engine hop, and when the active A slot
+matches the post-map tensor or that rank's slice. Report the first
+mismatch between adjacent readings. Mark the screen inconclusive when a
+reading is missing or cannot be tied to that transfer. If the readings agree
+and a numerical difference persists, continue with paired MSProbe collection
+below.
 
 ## Prerequisite — MSProbe
 

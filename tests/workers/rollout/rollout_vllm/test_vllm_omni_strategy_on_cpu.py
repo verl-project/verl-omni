@@ -72,6 +72,9 @@ def test_server_selects_one_generation_strategy(monkeypatch, output_mode, expect
 @pytest.mark.asyncio
 async def test_server_generate_delegates_without_changing_rpc_arguments():
     server = object.__new__(server_module.vLLMOmniHttpServer)
+    server._resume_event = asyncio.Event()
+    server._resume_event.set()
+    server._submission_paused = server._rejecting = False
     server._generate_strategy = SimpleNamespace(generate=AsyncMock(return_value="result"))
     prompt_mask = torch.tensor([True, True])
 
@@ -517,6 +520,34 @@ def test_ar_strategy_prepares_sampling_params_for_nonzero_policy_stage():
     strategy._rollout_fields_by_request_id["request-0"] = {}
     assert strategy.process_output(final_res, params, {}).log_probs == [-0.25]
     assert strategy._rollout_fields_by_request_id == {}
+
+
+def test_ar_empty_abort_returns_aborted_without_reading_logprobs():
+    strategy = ARStrategy(SimpleNamespace(global_steps=3, model_config=SimpleNamespace(true_on_policy=False)))
+    params = SimpleNamespace(logprobs=0, prompt_logprobs=0)
+    aborted = []
+    for request_id in ("ext-1-stage0", "ext-1-stage1"):
+        empty = SimpleNamespace(token_ids=[], logprobs=None, finish_reason="abort", num_preempted=0)
+        final = SimpleNamespace(
+            request_id=request_id,
+            request_output=SimpleNamespace(outputs=[empty], prompt_logprobs=None),
+        )
+        aborted.append(strategy.process_output(final, params, {}))
+    assert [item.stop_reason for item in aborted] == ["aborted", "aborted"]
+    assert [item.log_probs for item in aborted] == [[], []]
+    kept = SimpleNamespace(
+        token_ids=[7],
+        logprobs=[{7: SimpleNamespace(logprob=-0.25)}],
+        finish_reason="stop",
+        num_preempted=0,
+    )
+    normal = strategy.process_output(
+        SimpleNamespace(request_id="ok", request_output=SimpleNamespace(outputs=[kept], prompt_logprobs=None)),
+        SimpleNamespace(logprobs=0, prompt_logprobs=None),
+        {},
+    )
+    assert normal.log_probs == [-0.25]
+    assert normal.stop_reason == "completed"
 
 
 @pytest.mark.parametrize(
@@ -1271,10 +1302,11 @@ def test_diffusion_strategy_preserves_engine_argument_preparation(monkeypatch):
 def test_diffusion_strategy_emits_canonical_prompt(num_stages, first_stage_type):
     defaults = [object() for _ in range(num_stages)]
     server = SimpleNamespace(
+        config=SimpleNamespace(full_determinism=False),
         engine=SimpleNamespace(
             default_sampling_params_list=defaults,
             engine=SimpleNamespace(get_stage_metadata=lambda stage_id: SimpleNamespace(stage_type=first_stage_type)),
-        )
+        ),
     )
     strategy = DiffusionStrategy(server)
     prompt_mask = torch.tensor([True, False])

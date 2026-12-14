@@ -41,6 +41,16 @@ PY
 ENV UV_CONSTRAINT=/opt/xpu-constraints.txt \
     VLLM_OMNI_TARGET_DEVICE=xpu
 
+# oneCCL is the collective library behind torch's XCCL backend on Intel GPU.
+# Without these settings it keeps IPC handles to the buffers of finished
+# allgather/allreduce/reduce-scatter/broadcast calls after they are freed, so
+# that memory is never released and host memory grows until multi-GPU runs
+# fail. Same settings as verl's Intel GPU image.
+ENV CCL_SYCL_ALLGATHERV_TMP_BUF=1 \
+    CCL_SYCL_ALLREDUCE_TMP_BUF=1 \
+    CCL_SYCL_REDUCE_SCATTER_TMP_BUF=1 \
+    CCL_SYCL_BROADCAST_TMP_BUF=1
+
 WORKDIR /workspace/verl-omni
 
 COPY pyproject.toml setup.py README.md ./

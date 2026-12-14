@@ -38,12 +38,20 @@ def preparation_runtime(tmp_path):
         '[project.optional-dependencies]\naudio = ["audioread"]\n'
         'omni = ["librosa>=0.10.2", "onnxruntime>=1.20.0", "sox>=1.5.0"]\n'
     )
+    for line in (scripts / "requirements_tts_smoke.txt").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==")
+        dist = root / f"{name.replace('-', '_')}-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
     bins = tmp_path / "bin"
     bins.mkdir()
     stub = bins / "python3"
     stub.write_text(
         f"#!{sys.executable}\n"
         "import json,os,pathlib,sys,types\n"
+        "sys.path.insert(0, os.getcwd())\n"
         "if sys.argv[1:] != ['-']: raise SystemExit(91)\n"
         "for name in ('librosa','onnxruntime','soundfile','sox','qwen_tts',"
         "'qwen_tts.core','qwen_tts.core.models','qwen_tts.core.models.modeling_qwen3_tts'):\n"
@@ -106,4 +114,20 @@ def test_preparation_requires_exact_ci_pins(preparation_runtime):
     )
     assert result.returncode != 0
     assert "Expected an exact audio smoke pin" in result.stderr
+    assert not Path(env["CACHE_CAPTURE"]).exists()
+
+
+def test_check_only_rejects_stale_installed_package(preparation_runtime):
+    root, scripts, env = preparation_runtime
+    metadata = next(root.glob("soundfile-*.dist-info/METADATA"))
+    metadata.write_text("Name: soundfile\nVersion: 0.11.0\n")
+    result = subprocess.run(
+        ["bash", str(scripts / "prepare_tts_smoke.sh"), "--check-only"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert "Expected soundfile==" in result.stderr
     assert not Path(env["CACHE_CAPTURE"]).exists()

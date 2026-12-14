@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transfer_queue import KVBatchMeta
 
 from verl_omni.agent_loop.diffusion_agent_loop import DiffusionAgentLoopWorker
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
@@ -62,16 +63,21 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
         worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
         stored = {}
 
-        async def put(*, keys, fields, **kwargs):
-            stored.update(fields=fields)
+        async def put(*, keys, fields, tags, partition_id):
+            stored.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
 
         monkeypatch.setattr(tq_utils.tq, "async_kv_batch_put", put)
         await worker._write_trajectories_to_tq(
-            list(enumerate(internals)), uid="sample", trajectory={"step": 1}, validate=False
+            list(enumerate(internals)),
+            uid="sample",
+            trajectory={"step": 1},
+            validate=False,
+            index=0,
+            gen_batch_seq=0,
         )
         monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda **kwargs: stored["fields"])
         data = tq_utils.diffusion_tq_batch_to_dataproto(
-            SimpleNamespace(keys=[f"sample_{i}_0" for i in range(batch_size)], partition_id="train")
+            KVBatchMeta(keys=stored["keys"], tags=stored["tags"], partition_id=stored["partition_id"])
         )
 
     assert data.batch["media_artifact__video_latent"].dtype == torch.float16

@@ -33,16 +33,16 @@
 /verl_omni/workers/ @cr-gao @zhtmike
 
 # Rollout and agent loop (overrides workers/rollout)
-/verl_omni/agent_loop/ @knlnguyen1802 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
-/verl_omni/workers/rollout/ @knlnguyen1802 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
-/verl_omni/utils/vllm_omni/ @knlnguyen1802 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
+/verl_omni/agent_loop/ @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
+/verl_omni/workers/rollout/ @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
+/verl_omni/utils/vllm_omni/ @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
 
 # Reward system
 /verl_omni/reward_loop/ @ruihanglix @chenyingshu @Sky-Trigger @ZihaoW123 @WEIXILIN0307
 /verl_omni/utils/reward_score/ @ruihanglix @chenyingshu @Sky-Trigger @ZihaoW123 @WEIXILIN0307
 
 # Pipeline and model adaptation
-/verl_omni/pipelines/ @chenyingshu @NancyFyong @ZihaoW123 @knlnguyen1802
+/verl_omni/pipelines/ @chenyingshu @NancyFyong @ZihaoW123 @knlnguyen1901
 
 # Ascend NPU adaptation (overrides docker/, .github/, tests/, and docs/)
 /docker/*.npu @mengchengTang

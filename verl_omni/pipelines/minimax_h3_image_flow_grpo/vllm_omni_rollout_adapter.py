@@ -32,6 +32,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     MiniMaxH3RolloutWeightSyncMixin,
     _PromptTokenOverride,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import configure_flow_scheduler, sample_h3_transition
 from verl_omni.pipelines.minimax_h3_image_flow_grpo.common import (
     image_latent_meta,
@@ -47,7 +48,7 @@ install_rollout_postprocessor(pipeline_minimax_h3_image, "get_minimax_h3_image_p
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3ImagePipeline", algorithm="flow_grpo")
-class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline):
+class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline, MiniMaxH3PromptMixin):
     """Six-step text-to-image rollout with stochastic transitions in the training window."""
 
     diffusion_io_spec = DiffusionIOSpec(
@@ -123,7 +124,9 @@ class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3I
             raise ValueError("H3 Image training windows must exclude the terminal transition to sigma zero.")
         if not option("sde_contiguous", True):
             raise ValueError("H3 Image supports contiguous SDE windows.")
-        window_seed = option("sde_window_seed", 42) + max(int(option("global_steps", 1)) - 1, 0)
+        window_seed = option("sde_window_seed", 42)
+        window_seed = 42 if window_seed is None else int(window_seed)
+        window_seed = window_seed + max(int(option("global_steps", 1)) - 1, 0)
         [(start, end)] = sample_per_sample_sde_windows(
             sde_window_size=size,
             sde_window_range=bounds,

@@ -162,10 +162,6 @@ class TestV1TrainerSkipBranch:
             "verl_omni.trainer.diffusion.v1.trainer_base.extract_reward",
             lambda batch: (batch.batch["rm_scores"], {}),
         )
-        monkeypatch.setattr(
-            "verl_omni.trainer.diffusion.v1.trainer_base.put_dataproto_fields_to_tq",
-            lambda batch_meta, batch, fields: None,
-        )
         captured = {}
 
         def capture_update(batch):
@@ -177,7 +173,12 @@ class TestV1TrainerSkipBranch:
         batch_meta = KVBatchMeta(
             partition_id="train",
             keys=["p0_0_0", "p0_1_0", "p1_0_0", "p1_1_0"],
-            tags=[{"is_padding": False}] * 4,
+            tags=[
+                {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 0},
+                {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 0},
+                {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 1},
+                {"is_padding": False, "gen_batch_seq": 0, "prompt_index": 1},
+            ],
         )
         metrics = {}
         assert trainer._train_sampled_batch(metrics, {}, batch_meta) is batch_meta
@@ -186,4 +187,8 @@ class TestV1TrainerSkipBranch:
         assert "old_log_probs" not in updated
         assert "teacher_prev_sample_mean" in updated
         assert updated["advantages"].shape == (4, 2)
+        step_metrics_data = trainer._step_sidecar.build_metrics_dataproto(batch_meta)
+        assert step_metrics_data is not None
+        assert "old_log_probs" not in step_metrics_data.batch
+        torch.testing.assert_close(step_metrics_data.batch["advantages"], updated["advantages"])
         assert metrics["actor/distill_kl_loss"] == 0.1

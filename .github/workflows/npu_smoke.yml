@@ -19,6 +19,7 @@ on:
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
   pull_request:
     branches:
       - main
@@ -38,6 +39,7 @@ on:
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
 
 # Declare permissions just read content and PR file metadata.
 permissions:
@@ -93,17 +95,24 @@ jobs:
               output.write(f"jobs={json.dumps(jobs)}\n")
           PY
 
-  npu_smoke:
+  pr_lint:
     needs: resolve_groups
-    if: needs.resolve_groups.result == 'success'
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/pr-lint.yml
+    with:
+      bypass_label_gate: true
+
+  npu_smoke:
+    needs: [resolve_groups, pr_lint]
+    if: >-
+      !cancelled() && needs.resolve_groups.result == 'success' &&
+      (github.event_name == 'push' || needs.pr_lint.result == 'success')
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: >-
-      ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 888 &&
-          'linux-aarch64-a2b4-omni-karc-fed-8' || 'linux-aarch64-a2b4-omni-fed-8' }}
+    runs-on: linux-aarch64-a2b4-omni-karc-fed-8
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -149,21 +158,24 @@ jobs:
           MODEL_PATH="${HOME}/.cache/modelscope/hub/models/tiny-random/Qwen-Image"
           python tests/special_e2e/build_qwen_image_tiny_random.py \
             --output-dir "${MODEL_PATH}"
-      - name: Install NPU TTS dependencies
-        if: matrix.group != 'core'
+      # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
+      - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
+        if: matrix.group == 'e2e' || matrix.group == 'shard-1'
         shell: bash
         run: |
-          python3 -m pip install --no-deps -r tests/npu_smoke/requirements_tts_smoke.txt
-          python3 -m pip install --no-deps --force-reinstall \
-            "qwen-tts @ https://github.com/QwenLM/Qwen3-TTS/archive/$(cat .github/qwen_tts_pin.txt).tar.gz"
+          requirements=tests/npu_smoke/requirements_tts_smoke.txt
+          sdk="qwen-tts @ https://github.com/QwenLM/Qwen3-TTS/archive/$(cat .github/qwen_tts_pin.txt).tar.gz"
+          if ! python3 -m pip install --dry-run --no-index --no-deps -r "$requirements" >/dev/null 2>&1; then
+            python3 -m pip install --no-deps -r "$requirements"
+          fi
+          if ! python3 -m pip freeze | cut -d '#' -f 1 | grep -Fx "$sdk" >/dev/null; then
+            python3 -m pip install --no-deps --force-reinstall "$sdk"
+          fi
           if ! command -v sox >/dev/null; then
             apt-get update
             apt-get install -y --no-install-recommends sox
           fi
-      - name: Prepare tiny Qwen3-TTS source
-        if: matrix.group != 'core'
-        shell: bash
-        run: bash tests/npu_smoke/prepare_tts_smoke.sh
+          bash tests/npu_smoke/prepare_tts_smoke.sh
       - name: Run NPU smoke ${{ matrix.group }} tests
         shell: bash
         env:

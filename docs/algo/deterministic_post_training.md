@@ -1,10 +1,10 @@
 # Deterministic Post-Training
 
-Last updated: 08/15/2026.
+Last updated: 12/03/2026.
 
-By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
+By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
-**Supported: reward inference determinism** (VLM reward-model / GRM scoring). The remaining aspects are tracked as future work — see [Scope](#scope).
+**Supported: reward inference determinism** (VLM reward-model / GRM scoring), **actor-rollout generation determinism** (vLLM-Omni server + worker subprocess determinism and pre-`ray.init()` env propagation; serial `max_num_seqs=1` for diffusion), and **seeded diffusion-sampling determinism** for the V1 `sync` trainer (SD3.5-Medium LoRA fixture; boundary below). The remaining aspects are tracked as future work — see [Scope](#scope).
 
 ## Scope
 
@@ -14,8 +14,8 @@ By default, verl-omni RL training is **not bitwise reproducible**: identical con
 | GRM inference — batch invariance (`VLLM_BATCH_INVARIANT`) | ✅ Supported |
 | GRM inference — deterministic multi-replica routing (`NaiveRouter` crc32) | ✅ Supported |
 | GRM inference — per-request sampling seed | ✅ Supported |
-| Actor-rollout generation determinism | 🚧 Future |
-| Diffusion sampling determinism | 🚧 Future |
+| Actor-rollout generation determinism (worker subprocess + env propagation; serial `max_num_seqs=1` for diffusion) | ✅ Supported |
+| Diffusion sampling determinism — V1 `sync`, seeded SDE windows | ✅ Supported |
 | End-to-end bitwise-aligned reward curves | 🚧 Future |
 
 For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer backend), see verl's [`docs/advance/determinism.md`](https://github.com/verl-project/verl/blob/main/docs/advance/determinism.md). verl-omni will adopt those layers incrementally, and a single top-level determinism switch (covering both rollout and reward) will replace the current per-component `full_determinism` flags.
@@ -29,6 +29,8 @@ For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer
 Leave determinism off for production training — deterministic kernels are slower, cuDNN benchmarking is disabled, and batch invariance can serialize.
 
 ## Enable
+
+### Reward inference determinism
 
 Set `reward.reward_model.rollout.full_determinism=true` and a `seed` under the `reward_model.rollout` block:
 
@@ -45,10 +47,24 @@ reward:
 Or via Hydra overrides:
 
 ```bash
-python -m verl_omni.trainer.main_diffusion \
+python -m verl_omni.trainer.main_diffusion_v1 \
   reward.reward_model.enable=true \
   reward.reward_model.rollout.full_determinism=true \
   reward.reward_model.rollout.seed=42 \
+  [other config overrides...]
+```
+
+### Actor-rollout generation determinism
+
+Set `actor_rollout_ref.rollout.full_determinism=true` and a fixed `actor_rollout_ref.rollout.seed`. For diffusion rollouts, also serialize per-replica execution (`max_num_seqs=1`, `step_execution=false`) until vLLM-Omni supports batch-invariant packed diffusion execution:
+
+```bash
+python -m verl_omni.trainer.main_diffusion_v1 \
+  actor_rollout_ref.rollout.name=vllm_omni \
+  actor_rollout_ref.rollout.full_determinism=true \
+  actor_rollout_ref.rollout.seed=42 \
+  actor_rollout_ref.rollout.max_num_seqs=1 \
+  actor_rollout_ref.rollout.step_execution=false \
   [other config overrides...]
 ```
 
@@ -58,6 +74,8 @@ Sampling params (`temperature`, `top_k`, `top_p`) remain user-configured under `
 
 | Parameter | Default | Description |
 |---|---|---|
+| `actor_rollout_ref.rollout.full_determinism` | `false` | Enables actor-rollout determinism in `vLLMOmniHttpServer` and spawned worker subprocesses |
+| `actor_rollout_ref.rollout.seed` | `42` | Base seed for actor-rollout floating-point determinism, worker RNGs, and fallback request seeding |
 | `reward_model.rollout.full_determinism` | `false` | Enables reward inference determinism (all layers below) |
 | `reward_model.rollout.seed` | `42` | Floating-point + per-request sampling seed |
 | `reward_model.rollout.name` | — | Use `vllm_omni` (the server with the `_post_init` determinism hook) |
@@ -67,27 +85,29 @@ Sampling params (`temperature`, `top_k`, `top_p`) remain user-configured under `
 
 ## How it works
 
-verl-omni's GRM scores images via `/v1/chat/completions` (a VLM such as Qwen3-VL transcribes the image). Reproducibility is enforced at three layers.
+Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=vllm_omni`). Reproducibility is enforced across the driver, server actor, and spawned worker subprocesses.
 
 ### Env export before `ray.init()`
 
-When determinism is requested (currently `reward.reward_model.rollout.full_determinism=true`; a single top-level switch covering rollout + reward is future work — see [Scope](#scope)), `main_diffusion.run_diffusion` calls `_export_full_determinism_env` in the main process **before** `ray.init()` to set the determinism **switch** env vars:
+When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
 
-- `VERL_FULL_DETERMINISM=1`, `VLLM_BATCH_INVARIANT=1`, `PYTHONHASHSEED=<seed>`
+- `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`
 
-These are forwarded to every Ray actor via verl's `get_ppo_ray_runtime_env` (the runtime_env forward-list). They must be set before `ray.init()` so actors inherit them — too late if only set inside `_post_init`. The `NaiveRouter` subprocess (a `multiprocessing.Process` forked from an actor) reads `VERL_FULL_DETERMINISM` to activate crc32 routing, and the vLLM server reads `VLLM_BATCH_INVARIANT` to activate batch invariance.
+These are forwarded to every Ray actor via verl's `get_ppo_ray_runtime_env` (the runtime_env forward-list). They must be set before `ray.init()` so actors inherit them — too late if only set inside `_post_init`. The `NaiveRouter` subprocess (a `multiprocessing.Process` forked from an actor) reads `VERL_FULL_DETERMINISM` to activate crc32 routing.
 
-Only switch flags are exported here (mirroring verl's `main_ppo`); the floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `FLASH_ATTENTION_DETERMINISTIC`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are set inside each actor's `enable_full_determinism()`, so they do not pollute the normal training flow's environment.
+`VLLM_BATCH_INVARIANT=1` is **not** exported job-wide by `export_full_determinism_env`. Instead, each opted-in rollout server (`vLLMOmniHttpServer._post_init` and verl's `vLLMHttpServer.__init__`) sets `VLLM_BATCH_INVARIANT=1` per server before starting its engine, while `get_ppo_ray_runtime_env` defaults it to `"0"` for non-opted-in actors. Keeping the job-wide routing switch separate ensures that enabling `full_determinism=true` on one component (for example, a diffusion actor) does not force batch-invariant kernels or disable TF32 on a co-running non-deterministic vLLM server (for example, an OCR reward worker with `full_determinism=false`). (`actor_rollout_ref.actor.fsdp_config.batch_invariant=true` for true on-policy training remains separate and exports `BATCH_INVARIANT_ENV` job-wide via `export_batch_invariant_env()`.)
+
+The floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `FLASH_ATTENTION_DETERMINISTIC`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are likewise set inside each opted-in actor's `enable_full_determinism()`, so they do not pollute non-deterministic workers.
 
 ### 1. Batch invariance
 
-`VLLM_BATCH_INVARIANT=1` makes a request's output independent of which other requests are co-batched with it. This applies to the generative `/v1/chat/completions` path the GRM uses (unlike vLLM's `/classify` pooling endpoint, which is not covered by batch invariance — that path would require serializing with `max_num_seqs=1`; verl-omni's GRM does not use it).
+Each deterministic server sets `VLLM_BATCH_INVARIANT=1` before launching its engine, making a request's output independent of which other requests are co-batched with it. This applies to the generative `/v1/chat/completions` path the GRM uses (unlike vLLM's `/classify` pooling endpoint, which is not covered by batch invariance — that path would require serializing with `max_num_seqs=1`; verl-omni's GRM does not use it).
 
 Coverage is model- and hardware-dependent — see the [vLLM batch invariance docs](https://docs.vllm.ai/en/latest/features/batch_invariance/) (and [tested models](https://docs.vllm.ai/en/latest/features/batch_invariance/#tested-models)). If not covered, set `max_num_seqs=1` to serialize.
 
 ### 2. Floating-point determinism
 
-The RM server (`vLLMOmniHttpServer`, reached via `rollout.name=vllm_omni`) applies `enable_full_determinism(seed)` in `_post_init`, before model load:
+Each deterministic server (`vLLMOmniHttpServer`, reached via `rollout.name=vllm_omni`) applies `enable_full_determinism(seed)` in `_post_init`, before spawning `AsyncOmni`, and exports `VERL_FULL_DETERMINISM=1`, `VERL_SEED=<seed>`, and `VLLM_BATCH_INVARIANT=1` for its child worker processes. Inside each spawned GPU/NPU worker subprocess, `vLLMOmniColocateWorkerExtension.__new__` (and its NPU subclass `vLLMOmniNPUColocateWorkerExtension`) reads `VERL_FULL_DETERMINISM` and `VERL_SEED` and applies `enable_full_determinism(seed)` per worker before model load:
 
 | Setting | Effect |
 |---|---|
@@ -95,15 +115,16 @@ The RM server (`vLLMOmniHttpServer`, reached via `rollout.name=vllm_omni`) appli
 | `CUBLAS_WORKSPACE_CONFIG=:16:8` | deterministic cuBLAS |
 | `FLASH_ATTENTION_DETERMINISTIC=1` | deterministic flash-attn |
 | `NCCL_DETERMINISTIC=1` / `NCCL_ALGO=Ring` / `NCCL_PROTO=Simple` | deterministic NCCL |
+| `HCCL_DETERMINISTIC=true` / `CLOSE_MATMUL_K_SHIFT=1` | deterministic Ascend NPU collectives and matmul reduction |
 | `VERL_DISABLE_FLASH_ATTN_CE=1` | bypass the non-deterministic flash-attn Triton cross-entropy kernel in `logprobs_from_logits` (pure-PyTorch `log_softmax+gather`); not covered by `FLASH_ATTENTION_DETERMINISTIC` (attention backward only) or `torch.use_deterministic_algorithms` (Triton custom ops skip `warn_only`) |
-| `VERL_SEED` | read by rollout worker subprocesses (verl `vllm_rollout/utils.py`) to apply `enable_full_determinism` per worker |
+| `VERL_SEED` | read by `vLLMOmniColocateWorkerExtension.__new__` in spawned rollout worker subprocesses to apply `enable_full_determinism` per worker |
 | seeded `random` / `numpy` / `torch` / `cuda` RNGs | fixed RNG state |
 | `torch.use_deterministic_algorithms(True, warn_only=True)` | deterministic ops |
-| `cudnn.deterministic=True, benchmark=False` | deterministic cuDNN |
+| `cudnn.deterministic=True, benchmark=False, enabled=False` | deterministic cuDNN |
 
-`full_determinism`/`seed` live on the `reward_model` block (a non-structured config node), so the trainer propagates them onto `reward_model.rollout` via `OmegaConf.open_dict` — the server process's `self.config` is the rollout config and can read them.
+Because both `VERL_SEED` and `VLLM_BATCH_INVARIANT=1` are set only by a server whose own `full_determinism` is `true` (and are not forced job-wide by `export_full_determinism_env`), enabling determinism on only one component (for example, diffusion actor only or GRM only) does not force deterministic or batch-invariant kernels onto co-running non-deterministic servers.
 
-Each RM replica uses the same `seed` (not `replica_rank + seed`), so every replica starts from identical state.
+Each replica uses the same `seed` (not `replica_rank + seed`), so every replica starts from identical state. When `full_determinism=true`, both `ARStrategy` and `DiffusionStrategy` fall back to `rollout.seed` (default `42`) if an incoming request omits `seed`.
 
 ### 3. Deterministic routing
 
@@ -115,9 +136,51 @@ The reward router (verl's `NaiveRouter`) is least-loaded; under `VERL_FULL_DETER
 
 `do_sample` is **not** a valid vLLM `SamplingParams` key (silently ignored), so it is not passed. `max_tokens` is always supplied (default `4096`) so generation length is stable.
 
+### 5. Canonical TransferQueue row order (V1 diffusion)
+
+Each V1 diffusion prompt gets a fresh random `uuid4` `uid` per run. Every TransferQueue consumer (`canonicalize_diffusion_tq_meta`, `diffusion_tq_batch_to_dataproto`, `put_dataproto_fields_to_tq`, `DiffusionStepSidecar`, `_read_training_batch`, `_log_rollout_data`) orders multi-row batches by `(gen_batch_seq, prompt_index, session, output)` instead of `uid`, preventing cross-run row permutations that otherwise shift fp32 reduction order and minibatch composition.
+
 ### VLM scoring path
 
 Enabling the RM requires an explicit `reward.custom_reward_function` — the trainer raises `ValueError` when `reward.reward_model.enable=true` without one. Use the OCR GRM scorer (`verl_omni/utils/reward_score/genrm_ocr.py::compute_score_ocr`) or provide your own scorer via `path`/`name`.
+
+## Diffusion sampling determinism (V1 sync)
+
+Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, and the sampling replay below reproduces latents and log-probs bitwise at the scheduler step. The end-to-end trainer replay compares generated images and rewards only; bitwise agreement of trainer-run trajectory latents and log-probs is not yet validated by a documented procedure. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
+
+### Window seeding
+
+Per-row rollout seeds derive from the launcher seed and the trainer's global row index, so request packing and worker chunking cannot remap them. The SDE window has one explicit source:
+
+- SD3.5 draws one window per training step from `sde_window_seed + (global_steps - 1)` on a CPU generator, and every rollout in the prompt group shares it. The V1 sync recipe sets the seed explicitly; unset or `null` keeps the per-request draws.
+- This path never reads `LOCAL_RANK` or hashes prompt ids to place a window.
+- Leaving `sde_window_seed` unset or `null` keeps the per-request-seed window draw; replay then depends on the per-request seeds alone.
+
+Other diffusion pipelines still seed windows from placement (`BAGEL` reads `LOCAL_RANK`) or from prompt ids (Flux / Wan2.2 Dance), so they remain outside this boundary.
+
+### Required settings
+
+| Setting | Value |
+|---|---|
+| `actor_rollout_ref.rollout.seed` | fixed integer, identical across runs |
+| `actor_rollout_ref.rollout.algo.sde_window_seed` | explicit fixed integer; unset or `null` keeps the per-request window draws |
+| `actor_rollout_ref.rollout.algo.sde_window_size` / `sde_window_range` | fixed |
+| `actor_rollout_ref.rollout.algo.noise_level` / `sde_type` | fixed |
+| scheduler and noise schedule | checkpoint defaults, no per-run overrides |
+| topology | same device count and placement for both runs |
+| `reward.models.ocr.rollout.full_determinism` / `seed` | `true` / fixed integer for named reward models; use the `reward_model.rollout` equivalents on the `reward.reward_model` path |
+
+### Replay check
+
+The seeding contract runs on CPU in CI:
+
+```bash
+pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
+```
+
+For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+
+Trainer-run trajectory latents and log-probs are not compared by a documented procedure yet; the CPU contract test above covers latents and log-probs bitwise at the scheduler step.
 
 ## Side Effects
 
@@ -130,11 +193,23 @@ Enabling the RM requires an explicit `reward.custom_reward_function` — the tra
 - **Nondeterministic fallbacks**: some GPU ops have no deterministic implementation. `warn_only=True` emits warnings; these are expected.
 - **Multi-replica routing not asserted**: every replica uses the same seed, so replica outputs are identical regardless of routing, and crc32 routing (gated on `VERL_FULL_DETERMINISM`) cannot be distinguished from least-loaded routing by the assertions. Routing correctness is guaranteed by code, not by the test suite.
 - **Hardware**: deterministic ops and batch invariance require specific hardware — see the [vLLM batch invariance docs](https://docs.vllm.ai/en/latest/features/batch_invariance/). On unsupported hardware, set `max_num_seqs=1`.
-- **Generative GRM only**: this covers the generative VLM reward path. Full E2E determinism (rollout + diffusion sampling) is future work.
+- **Packed diffusion batch invariance pending**: cross-request batch invariance under request packing (`max_num_seqs > 1` or `step_execution=true`) is not yet supported in vLLM-Omni diffusion stages; set `actor_rollout_ref.rollout.max_num_seqs=1` and `actor_rollout_ref.rollout.step_execution=false` for bitwise-aligned diffusion replay.
+- **Full E2E training**: diffusion sampling is covered within the V1 `sync` boundary above; unified per-pipeline SDE window seeding and full E2E bitwise-aligned training curves remain future work.
 
 ## Verify
 
 ```bash
+# CPU contract tests (worker subprocess hook, server/strategy defaults, V0/V1 entrypoint env export)
+pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_determinism_on_cpu.py \
+  tests/trainer/diffusion/test_diffusion_determinism_env_on_cpu.py -v
+
+# GPU actor-rollout two-run replay (2 GPUs)
+pytest tests/agent_loop/test_diffusion_rollout_seed_gpu.py -v -s -k full_determinism
+
+# Ascend NPU FlowGRPO V1 two-run E2E determinism smoke (4 or 8 NPUs)
+NUM_NPUS=4 bash tests/special_e2e/run_flowgrpo_qwen_image_v1_determinism_npu.sh
+
+# GPU GRM reward determinism
 pytest tests/reward_loop/test_visual_reward_manager.py -v -s -k deterministic_reward_reproducibility
 ```
 

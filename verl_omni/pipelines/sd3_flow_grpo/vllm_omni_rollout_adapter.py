@@ -34,7 +34,10 @@ from verl_omni.pipelines.diffusion_rollout_output import (
     with_visual_artifacts,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.request_batch import requested_outputs_for_batch
+from verl_omni.pipelines.request_batch import (
+    requested_outputs_for_batch,
+    sde_window_generator_for_step,
+)
 from verl_omni.pipelines.request_batch import (
     sample_per_sample_sde_windows as _sample_per_sample_sde_windows,
 )
@@ -96,7 +99,7 @@ def _to_token_list(value: Any) -> list[int] | None:
     return None
 
 
-def _extract_extra_prompt_ids(prompts: list, key: str = "extra_prompt_ids") -> dict[str, list[list[int]]] | None:
+def extract_extra_prompt_ids(prompts: list, key: str = "extra_prompt_ids") -> dict[str, list[list[int]]] | None:
     """Extract per-text-encoder token ids (agent-loop tokenized) from request prompts.
 
     Returns ``{encoder_name: [ids_per_prompt, ...]}`` or None when any request
@@ -359,9 +362,9 @@ class StableDiffusion3PipelineWithLogProb(SD3TokenIdPromptMixin, StableDiffusion
         request_batch = req if isinstance(req, DiffusionRequestBatch) else DiffusionRequestBatch(requests=[req])
         return_batch = isinstance(req, DiffusionRequestBatch)
         req_prompts = request_batch.prompts or []
-        extra_prompt_ids = _extract_extra_prompt_ids(req_prompts)
+        extra_prompt_ids = extract_extra_prompt_ids(req_prompts)
         negative_extra_prompt_ids = (
-            _extract_extra_prompt_ids(req_prompts, key="negative_extra_prompt_ids")
+            extract_extra_prompt_ids(req_prompts, key="negative_extra_prompt_ids")
             if extra_prompt_ids is not None
             else None
         )
@@ -482,13 +485,18 @@ class StableDiffusion3PipelineWithLogProb(SD3TokenIdPromptMixin, StableDiffusion
         )
         self._num_timesteps = len(timesteps)
 
+        window_generator, window_device = sde_window_generator_for_step(
+            sampling_params.extra_args,
+            fallback=generator,
+            fallback_device=self.device,
+        )
         sde_window = _sample_per_sample_sde_windows(
             sde_window_size=sde_window_size,
             sde_window_range=sde_window_range,
             num_timesteps=len(timesteps),
             batch_size=latents.shape[0],
-            generator=generator,
-            device=self.device,
+            generator=window_generator,
+            device=window_device,
         )
 
         if request_batch.requests[0].request_id == DUMMY_DIFFUSION_REQUEST_ID and sde_window[0][0] == sde_window[0][1]:

@@ -12,6 +12,7 @@ esac
 command -v sox >/dev/null
 python3 - <<'PY'
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -28,6 +29,9 @@ for line in Path("tests/npu_smoke/requirements_tts_smoke.txt").read_text().split
     specs = list(pinned.specifier)
     if len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
         raise SystemExit(f"Expected an exact audio smoke pin: {line}")
+    installed = version(pinned.name)
+    if installed not in pinned.specifier:
+        raise SystemExit(f"Expected {pinned}, found {installed}")
     for requirement in map(Requirement, declared):
         if canonicalize_name(requirement.name) != canonicalize_name(pinned.name):
             continue

@@ -99,6 +99,9 @@ class ARStrategy(OmniStrategyBase):
         self._policy_stage_index = 0
         self._policy_sampling_constraints: dict[str, Any] = {}
         self._expert_parallel_stage_ids: frozenset[int] = frozenset()
+        # Default for strategies whose engine kwargs are never preprocessed
+        # (e.g. tests constructing the strategy directly).
+        self._num_stages = 1
 
     def validate_configs(self) -> None:
         config = self.server.config
@@ -175,6 +178,7 @@ class ARStrategy(OmniStrategyBase):
 
     def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
         super().preprocess_engine_kwargs(engine_kwargs)
+
         engine_kwargs.pop("custom_pipeline", None)
         # TODO (mike): drop this later. It should be inferred from the model config.
         pipeline_name = engine_kwargs.pop("pipeline_name", None)
@@ -241,6 +245,7 @@ class ARStrategy(OmniStrategyBase):
                 f"available stages are {stage_ids}."
             )
         self._policy_stage_index = stage_ids.index(policy_stage_id)
+        self._num_stages = len(stages)
         self._policy_sampling_constraints = dict(stages[self._policy_stage_index].sampling_constraints)
 
         weight_sync_stage_ids = adapter_cls.weight_sync_stage_ids(pipeline_mode=pipeline_mode)
@@ -292,9 +297,11 @@ class ARStrategy(OmniStrategyBase):
         tp_size = self.server.config.tensor_model_parallel_size
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
+        # Default to serial execution: the orchestrator's async-chunk prewarm
+        # submits unconditioned placeholder requests that crash downstream
+        # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).
         async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk"))
-        if async_chunk is not None:
-            deploy_dict["async_chunk"] = async_chunk
+        deploy_dict["async_chunk"] = bool(async_chunk) if async_chunk is not None else False
 
         if visible_devices:
             device_count = len([device for device in visible_devices.split(",") if device.strip()])
@@ -445,11 +452,14 @@ class ARStrategy(OmniStrategyBase):
         else:
             sampling_params["logprobs"] = None
         sampling_params.setdefault("repetition_penalty", getattr(self.server.config, "repetition_penalty", 1.0))
-        if getattr(self.server.config, "full_determinism", False):
-            sampling_params.setdefault("seed", getattr(self.server.config, "seed", 42))
+        if getattr(self.server.config, "full_determinism", False) and sampling_params.get("seed") is None:
+            sampling_params["seed"] = getattr(self.server.config, "seed", 42)
         return_hidden = bool(sampling_params.pop("return_hidden_states", False))
         policy_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
-        if self._rollout_output_modalities is not None:
+        if self._rollout_output_modalities is not None or self._num_stages > 1:
+            # A multi-stage engine requires one sampling-params entry per stage,
+            # even when only the last stage is final (e.g. the MiniCPM-o
+            # thinker->talker bridge): the engine errors on a single object.
             default_stage_sampling_params = self.server.engine.default_sampling_params_list
             if len(default_stage_sampling_params) <= 1 or self._policy_stage_index >= len(
                 default_stage_sampling_params
@@ -549,10 +559,20 @@ class ARStrategy(OmniStrategyBase):
         hidden = extract_hidden_states(req_output)
         if hidden is not None:
             extra_fields["teacher_hidden_states"] = hidden
-        token_ids = req_output.outputs[0].token_ids
+        completion = req_output.outputs[0]
+        token_ids = completion.token_ids
         log_probs = None
         policy_params = params[self._policy_stage_index] if isinstance(params, list) else params
         num_prompt_logprobs = getattr(policy_params, "prompt_logprobs", None)
+        finish_reason = completion.finish_reason
+        if finish_reason == "abort" and policy_params.logprobs is not None and not completion.logprobs:
+            return TokenOutput(
+                token_ids=token_ids,
+                log_probs=[],
+                stop_reason="aborted",
+                num_preempted=self._extract_num_preempted(req_output),
+                extra_fields=extra_fields,
+            )
         if num_prompt_logprobs is not None:
             if getattr(req_output, "prompt_logprobs", None) is None:
                 raise RuntimeError("The omni teacher did not return requested prompt log probabilities.")
@@ -560,11 +580,8 @@ class ARStrategy(OmniStrategyBase):
             if not all(math.isfinite(logprob) for row in extra_fields["prompt_logprobs"] for logprob in row):
                 raise RuntimeError("The omni teacher returned non-finite prompt log probabilities.")
         if policy_params.logprobs is not None:
-            log_probs = [
-                logprobs[token_ids[index]].logprob for index, logprobs in enumerate(req_output.outputs[0].logprobs)
-            ]
+            log_probs = [logprobs[token_ids[index]].logprob for index, logprobs in enumerate(completion.logprobs)]
 
-        finish_reason = req_output.outputs[0].finish_reason
         stop_reason = self._map_stop_reason(finish_reason)
         num_preempted = self._extract_num_preempted(req_output)
 

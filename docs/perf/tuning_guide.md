@@ -1,7 +1,7 @@
 (tuning_guide)=
 # Performance Tuning Guide
 
-Last updated: 11/23/2026
+Last updated: 12/01/2026
 
 This page is the starting point for tuning a VeRL-Omni diffusion RL run. It
 does not repeat the detail already covered by the more specific pages —
@@ -197,8 +197,8 @@ tuning surfaces differ accordingly:
   [Async Reward](../algo/async_reward.md) and
   [HTTP Scorer](../start/http_scorer.md).
 - **Monitoring and profiling.** [RL-Insight](../start/rl_insight.md) works
-  for `main_omni` runs. For step-based profiling, omni PPO V1 is supported
-  while diffusion V1 is not — see the caveat in
+  for `main_omni` runs. For step-based profiling, diffusion V1 and omni PPO
+  V1 are both supported; the per-backend validation status is in
   [profiler.md](profiler.md).
 
 The only measured omni throughput reference points are in

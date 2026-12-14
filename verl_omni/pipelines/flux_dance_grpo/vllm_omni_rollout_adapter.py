@@ -66,7 +66,7 @@ def _to_token_list(value: Any) -> list[int] | None:
     return None
 
 
-def _extract_extra_prompt_ids(prompts: list[Any]) -> dict[str, list[list[int]]] | None:
+def extract_extra_prompt_ids(prompts: list[Any]) -> dict[str, list[list[int]]] | None:
     """Return CLIP/T5 token ids produced by the latest agent loop."""
     if not prompts:
         return None
@@ -362,7 +362,7 @@ class FluxDanceGRPOPipelineWithLogProb(FluxPipeline):
             outputs = [DiffusionOutput(output=None) for _ in range(request_batch.num_reqs)]
             return outputs if return_batch else outputs[0]
         prompts = request_batch.prompts or []
-        extra_prompt_ids = _extract_extra_prompt_ids(prompts)
+        extra_prompt_ids = extract_extra_prompt_ids(prompts)
         text_prompts = _extract_text_prompts(prompts)
 
         if extra_prompt_ids is None and text_prompts is None:

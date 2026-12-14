@@ -55,6 +55,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     validate_h3_parallel_config,
     validate_ref2va_reference_image_short_edge,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -81,7 +82,7 @@ def _pad_first_dim(value: torch.Tensor, target: int) -> torch.Tensor:
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3Pipeline", algorithm="flow_grpo")
-class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
+class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline, MiniMaxH3PromptMixin):
     """Adapt ``MiniMaxH3Pipeline`` for single-request T2VA, FL2VA, and Ref2VA FlowGRPO.
 
     Overrides:
@@ -131,7 +132,8 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
         self._flow_grpo_window_range = extra_args.get("sde_window_range")
         self._flow_grpo_sde_contiguous = bool(extra_args.get("sde_contiguous", True))
         global_step = int(extra_args.get("global_steps", 1))
-        self._flow_grpo_seed = int(extra_args.get("sde_window_seed", 42)) + max(global_step - 1, 0)
+        window_seed = extra_args.get("sde_window_seed")
+        self._flow_grpo_seed = (42 if window_seed is None else int(window_seed)) + max(global_step - 1, 0)
         self._h3_max_text_len = int(request.sampling_params.max_sequence_length or 1024)
         self._flow_grpo_trajectory = {}
 

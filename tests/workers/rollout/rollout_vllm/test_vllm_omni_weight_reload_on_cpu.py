@@ -13,6 +13,7 @@
 # limitations under the License.
 """Exercise full-weight and LoRA reload with changed layouts and reused IPC storage."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -210,3 +211,61 @@ def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker
     (request,) = added
     torch.testing.assert_close(request.lora_tensors["lora_A.weight"], torch.full((2, 2), 3.0))
     torch.testing.assert_close(request.lora_tensors["lora_B.weight"], torch.full((2, 2), 5.0))
+
+
+@pytest.mark.parametrize("mode", ["diffusion", "dense", "delta", "sniffed_delta"])
+def test_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypatch, mode):
+    from verl.utils.vllm import patch as verl_patch
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    from verl_omni.workers.rollout.vllm_rollout import npu_utils
+    from verl_omni.workers.rollout.vllm_rollout.delta_apply import SPEC_NAME
+
+    monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
+    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    names = [f"{SPEC_NAME}#0" if mode == "sniffed_delta" else "w0", "w1", "w2"]
+    delivered, loaded, buckets, alive_at_ack, finished = [], [], [], [], []
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            # The real receiver acks a bucket only after its callback returns; a callback
+            # that raises leaves the sender waiting on the remaining buckets.
+            for index, name in enumerate(names):
+                delivered.append(index)
+                bucket = torch.zeros(1)
+                buckets.append(weakref.ref(bucket))
+                on_bucket_received([(name, bucket)], index == 2)
+                del bucket
+            # The final ack comes after the IPC buffer is released; no bucket may outlive it.
+            alive_at_ack.extend(ref() is not None for ref in buckets)
+
+    class Model(torch.nn.Module):
+        def load_weights(self, weights):
+            ((name, _),) = weights
+            loaded.append(name)
+            if name == "w1":
+                raise KeyError(name)
+
+    monkeypatch.setattr(bucketed_weight_transfer, "BucketedWeightReceiver", Receiver)
+    model = Model()
+    worker = SimpleNamespace(
+        device=torch.device("cpu"),
+        _pending_lora_peft_config=None,
+        _get_zmq_handle=lambda: "test-load-error",
+        _get_standard_weight_model_and_config=lambda: None if mode == "diffusion" else (model, SimpleNamespace()),
+        model_runner=SimpleNamespace(pipeline=model),
+        # A delta apply that raises, like the NPU and fused-MoE gates or DeltaFlushReceiver.on_bucket.
+        _apply_delta_bucket=lambda weights, state, is_last=False: model.load_weights(weights),
+        _finish_delta_stream=finished.append,
+    )
+
+    with pytest.raises(KeyError, match="w1") as excinfo:
+        vLLMOmniColocateWorkerExtension.update_weights_from_ipc(worker, delta_flush=True if mode == "delta" else None)
+    assert delivered == [0, 1, 2]
+    assert loaded == names[:2]
+    assert alive_at_ack == [False, False, False]
+    assert not finished
+    assert "in load_weights" in "".join(excinfo.value.__notes__)

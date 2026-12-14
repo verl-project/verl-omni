@@ -81,17 +81,17 @@ def test_image_adapters_consume_canonical_ids(architecture, algorithm, method):
 
 
 def test_sd3_extra_encoders_and_negatives_round_trip():
-    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import _extract_extra_prompt_ids
+    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import extract_extra_prompt_ids
 
     prompt = OmniRolloutRequest.from_generate_kwargs(
         prompt_ids=[1],
         extra_prompt_ids={"clip": [2], "t5": [3, 4]},
         negative_extra_prompt_ids={"clip": [5], "t5": [6]},
     ).to_diffusion_prompt()
-    assert _extract_extra_prompt_ids([prompt]) == {"clip": [[2]], "t5": [[3, 4]]}
-    assert _extract_extra_prompt_ids([prompt], "negative_extra_prompt_ids") == {"clip": [[5]], "t5": [[6]]}
+    assert extract_extra_prompt_ids([prompt]) == {"clip": [[2]], "t5": [[3, 4]]}
+    assert extract_extra_prompt_ids([prompt], "negative_extra_prompt_ids") == {"clip": [[5]], "t5": [[6]]}
     with pytest.raises(ValueError, match="nested under extra_args"):
-        _extract_extra_prompt_ids([{"extra_prompt_ids": {"clip": [2], "t5": [3]}}])
+        extract_extra_prompt_ids([{"extra_prompt_ids": {"clip": [2], "t5": [3]}}])
 
 
 @pytest.mark.parametrize("algorithm", ["flow_grpo", "diffusion_nft"])

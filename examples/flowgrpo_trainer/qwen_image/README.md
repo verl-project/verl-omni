@@ -22,7 +22,8 @@ With VeOmni, actor and reference attention come from `veomni_config.attn_impleme
 `flash_attention_3_hub` for every model (the recipe uses `flash_attention_3_hub`, matching the rollout's
 `FLASH_ATTN_3_HUB`).
 
-The tiny LoRA smoke is a standalone script and is not part of the GPU smoke CI:
+The tiny LoRA smoke runs in `ci-e2e-diffusion` and can also be run locally.
+Set `MODEL_PATH` to reuse a tiny checkpoint. Otherwise, the script builds one offline.
 
 ```bash
 NUM_GPUS=2 BACKEND=veomni bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh

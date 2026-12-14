@@ -24,6 +24,12 @@ from verl.utils.tokenizer.chat_template import apply_chat_template as _apply_cha
 
 from verl_omni.agent_loop.composite_agent_loop import ARAgentLoopOutput
 from verl_omni.agent_loop.diffusion_agent_loop import DiffusionAgentLoopOutput
+from verl_omni.agent_loop.diffusion_prompt import (
+    DiffusionPreparedPrompt,
+    DiffusionPromptRequest,
+    pretokenized_prompt,
+    resolve_diffusion_architecture,
+)
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 
 logger = logging.getLogger(__file__)
@@ -91,9 +97,100 @@ class OmniSingleTurnAgentLoop(SingleTurnAgentLoop):
 class DiffusionSingleTurnAgentLoop(AgentLoopBase):
     """Agent loop for diffusion model serving."""
 
-    def __init__(self, *args, extra_tokenizer_map: dict[str, dict[str, Any]] | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        extra_tokenizer_map: dict[str, dict[str, Any]] | None = None,
+        model_architecture: str | None = None,
+        model_algorithm: str | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.extra_tokenizer_map = extra_tokenizer_map or {}
+        self._diffusion_prompt_preparer = self._lookup_prompt_preparer(model_architecture, model_algorithm)
+
+    def _lookup_prompt_preparer(self, model_architecture: str | None, model_algorithm: str | None):
+        """Return the rollout prompt hook, or None for Continuous Token prompts."""
+        if model_architecture and model_algorithm:
+            architecture: str | None = model_architecture
+            algorithm: str | None = model_algorithm
+        else:
+            model = self.config.actor_rollout_ref.model
+            architecture = resolve_diffusion_architecture(model)
+            algorithm = model.algorithm
+        if not architecture:
+            return None
+        if not algorithm:
+            raise ValueError(
+                "Diffusion prompt dispatch requires actor_rollout_ref.model.algorithm "
+                f"when the model architecture is {architecture!r}."
+            )
+        import verl_omni.pipelines as registered_pipelines
+
+        return registered_pipelines.model_base.VllmOmniPipelineBase.resolve_diffusion_prompt_preparer(
+            architecture, algorithm
+        )
+
+    def _prompt_request(self, sampling_params: dict[str, Any], kwargs: dict[str, Any]) -> DiffusionPromptRequest:
+        return DiffusionPromptRequest(
+            sampling_params=sampling_params,
+            raw_prompt=kwargs["raw_prompt"],
+            raw_negative_prompt=kwargs.get("raw_negative_prompt"),
+            prompt_token_ids=kwargs.get("prompt_token_ids"),
+            tokenizer=self.tokenizer,
+            processor=self.processor,
+            dataset_cls=self.dataset_cls,
+            data_config=self.data_config,
+            rollout_config=self.rollout_config,
+            loop=self.loop,
+            ensure_multimodal_supported=self._assert_mm_supported,
+            extract_multimodal=self.process_multi_modal_info,
+        )
+
+    async def _prepare_default_prompt(self, request: DiffusionPromptRequest) -> DiffusionPreparedPrompt:
+        """Build Continuous Token prompt ids and processor-backed media."""
+        raw_prompt = request.raw_prompt
+        raw_negative_prompt = request.raw_negative_prompt
+        multi_modal_data = await self.process_multi_modal_info(raw_prompt)
+        images = multi_modal_data.get("images")
+        videos = multi_modal_data.get("videos")
+        audios = multi_modal_data.get("audios")
+        self._assert_mm_supported(bool(multi_modal_data))
+        pretokenized = pretokenized_prompt(request)
+        if pretokenized is not None:
+            prompt_ids, sampling_params = pretokenized
+        else:
+            sampling_params = request.sampling_params
+            prompt_ids = await self.ct_build_initial_tokens(
+                raw_prompt,
+                images=images,
+                videos=videos,
+                audios=audios,
+            )
+        if raw_negative_prompt is not None:
+            negative_prompt_ids = await self.ct_build_initial_tokens(
+                raw_negative_prompt,
+                images=images,
+                videos=videos,
+                audios=audios,
+            )
+        else:
+            negative_prompt_ids = None
+        return DiffusionPreparedPrompt(
+            prompt_ids=prompt_ids,
+            negative_prompt_ids=negative_prompt_ids,
+            images=images,
+            videos=videos,
+            audios=audios,
+            sampling_params=sampling_params,
+        )
+
+    async def _prepare_prompt(self, sampling_params: dict[str, Any], **kwargs) -> DiffusionPreparedPrompt:
+        request = self._prompt_request(sampling_params, kwargs)
+        preparer = self._diffusion_prompt_preparer
+        if preparer is None:
+            return await self._prepare_default_prompt(request)
+        return await preparer(request)
 
     def _get_routing_request_id(self, sample_uid: Any | None) -> str:
         use_prompt_cache_affinity = bool(
@@ -145,39 +242,14 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
         """
         raw_prompt = kwargs["raw_prompt"]
         raw_negative_prompt = kwargs.get("raw_negative_prompt")
+        prepared = await self._prepare_prompt(sampling_params, **kwargs)
+        sampling_params = prepared.sampling_params
+        prompt_ids = prepared.prompt_ids
+        negative_prompt_ids = prepared.negative_prompt_ids
+        images = prepared.images
+        videos = prepared.videos
+        audios = prepared.audios
 
-        # 1. extract images and videos from messages
-        multi_modal_data = await self.process_multi_modal_info(raw_prompt)
-        images = multi_modal_data.get("images")
-        videos = multi_modal_data.get("videos")
-        audios = multi_modal_data.get("audios")
-
-        # 2. build the initial prompt with Continuous Token
-        self._assert_mm_supported(bool(multi_modal_data))
-        if kwargs.get("prompt_token_ids") is not None:
-            prompt_ids = list(kwargs["prompt_token_ids"])
-            sampling_params = {**sampling_params, "native_prompt_tokens": True}
-            if len(prompt_ids) > self.rollout_config.prompt_length:
-                raise ValueError("Pre-tokenized prompt exceeds rollout.prompt_length; do not truncate its framing.")
-        else:
-            prompt_ids = await self.ct_build_initial_tokens(
-                raw_prompt,
-                images=images,
-                videos=videos,
-                audios=audios,
-            )
-
-        if raw_negative_prompt is not None:
-            negative_prompt_ids = await self.ct_build_initial_tokens(
-                raw_negative_prompt,
-                images=images,
-                videos=videos,
-                audios=audios,
-            )
-        else:
-            negative_prompt_ids = None
-
-        # 3. tokenize once per extra text-encoder tokenizer (multi-encoder models)
         extra_prompt_ids = None
         negative_extra_prompt_ids = None
         if self.extra_tokenizer_map:
@@ -185,7 +257,6 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
             if raw_negative_prompt is not None:
                 negative_extra_prompt_ids = await self._tokenize_per_encoder(raw_negative_prompt)
 
-        # 4. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
             output = await self.server_manager.generate(

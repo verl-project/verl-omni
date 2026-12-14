@@ -65,6 +65,8 @@ Model Base
 .. autoclass:: verl_omni.pipelines.model_base.VllmOmniPipelineBase
    :members: register, get_class, get_pipeline_path
 
+.. autoclass:: verl_omni.pipelines.model_base.VllmOmniDiffusersPipelineBase
+
 Pipeline Helpers
 ~~~~~~~~~~~~~~~~~
 
@@ -87,6 +89,19 @@ Schedulers
 
 Built-in Pipelines
 ~~~~~~~~~~~~~~~~~~~
+
+Diffusers Backend Rollout
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Rollouts on vLLM-Omni's diffusers backend run the diffusers pipeline's own ``__call__``; one
+subclass per (architecture, algorithm) is registered on
+:class:`~verl_omni.pipelines.model_base.VllmOmniDiffusersPipelineBase`.
+
+.. autoclass:: verl_omni.pipelines.diffusers_generic.DiffusersRolloutPipeline
+   :members: forward, load_weights
+
+.. autoclass:: verl_omni.pipelines.diffusers_generic.TrajectoryScheduler
+   :members: begin_rollout, end_rollout, step
 
 Qwen-Image (FlowGRPO)
 ^^^^^^^^^^^^^^^^^^^^^^

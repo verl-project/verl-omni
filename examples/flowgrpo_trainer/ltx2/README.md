@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 11/20/2026
+Last updated: 12/11/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -66,7 +66,8 @@ python3 examples/flowgrpo_trainer/ltx2/prepare_ti2va_data.py \
 ```
 
 The converter embeds exactly one image in each parquet row. The shared
-`RLHFDataset` and LTX agent loop transport the image separately without a HF
+`RLHFDataset` and the LTX prompt preparer (`LTX2Pipeline` on
+`diffusion_single_turn_agent`) transport the image separately without a HF
 processor, keeping it out of the Gemma-3 text-token stream. The rollout keeps its
 first latent frame fixed, stores only generated video rows plus audio in each
 trajectory state, and transports the fixed frame once for Actor replay.
@@ -84,6 +85,23 @@ pip install 'git+https://github.com/facebookresearch/pytorchvideo.git'
 Review the ImageBind license before enabling this reward in your environment.
 
 ## Launch
+
+### V1 scorer configuration
+
+The V1 T2AV and TI2VA launchers configure CLAP and ImageBind under
+`reward.scorers`. They use the built-in `MultiVisualRewardManager`. Use
+`reward.scorers.clap.kwargs.model_name_or_path` and
+`reward.scorers.clap.kwargs.device` for CLAP scorer overrides, and
+`reward.scorers.imagebind.kwargs.mode` for the ImageBind scoring mode.
+The ImageBind deployment still uses `reward.models.imagebind`.
+
+Existing commands can continue to pass flat `reward.reward_functions` overrides.
+The launchers use the legacy reward defaults when a command passes a key in
+that section. For new commands, use `reward.scorers` overrides, such as
+`reward.scorers.clap.kwargs.model_name_or_path=/path/to/clap`. Use one form
+per command. See
+[Explicit scorer entries](../../../docs/algo/named_reward_models.md#explicit-scorer-entries)
+for the supported fields.
 
 ### T2AV GPU
 
