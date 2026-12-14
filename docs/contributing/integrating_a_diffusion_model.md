@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/11/2026.
+Last updated: 12/15/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -131,6 +131,11 @@ resolved `DiffusionModelConfig`. That config fills `architecture` from
 `algorithm` selects the registered class.
 The hook returns prompt ids, negative-prompt ids, media, and any extra sampling
 flags.
+
+Use `DiffusionPreparedPrompt.prompt_extra` to pass per-request fields to
+`prompt["extra_args"]`. The Qwen-Image 2.1 DiffusionNFT pipeline reads
+`prompt_text` from this mapping. It also requires `negative_prompt_text`
+when `true_cfg_scale > 1`.
 
 ```python
 class MyModelPipelineWithLogProb(MyModelPipeline):
