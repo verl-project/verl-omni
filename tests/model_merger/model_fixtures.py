@@ -17,6 +17,7 @@ import diffusers as d
 import torch
 import transformers as t
 
+from tests.special_e2e import build_qwen_image_21_tiny_random
 from verl_omni.model_merger.fsdp_model_merger import _transformer_class
 
 CONFIGS = {
@@ -115,6 +116,8 @@ CONFIGS["QwenImageEditPlusPipeline"] = CONFIGS["QwenImagePipeline"]
 
 def tiny_transformer(architecture):
     """Construct the actual trainable class with small geometry."""
+    if architecture == "QwenImage21Pipeline":
+        return build_qwen_image_21_tiny_random.build_transformer(seed=7)
     torch.manual_seed(7)
     return _transformer_class(architecture)(**CONFIGS[architecture])
 
@@ -127,6 +130,15 @@ def forward_inputs(architecture):
         return torch.randn(*shape, generator=g)
 
     common = dict(encoder_hidden_states=rand(1, 3, 16), timestep=torch.tensor([0.5]), return_dict=False)
+    if architecture == "QwenImage21Pipeline":
+        return dict(
+            common,
+            hidden_states=rand(1, 4, 64),
+            encoder_hidden_states=rand(1, 3, 32),
+            img_shapes=[[(1, 2, 2)]],
+            img_mask=torch.tensor([[False, False, False, True]]),
+            encoder_hidden_states_mask=torch.ones(1, 3, dtype=torch.bool),
+        )
     if architecture.startswith("QwenImage"):
         return dict(
             common,
@@ -193,6 +205,12 @@ def run_forward(model, architecture):
 
 def tiny_pipeline(architecture, transformer):
     """Build complete native pipeline objects with real tiny frozen components."""
+    if architecture == "QwenImage21Pipeline":
+        return d.QwenImage21Pipeline(
+            transformer=transformer,
+            sample_sigmas=[1.0, 0.5],
+            **build_qwen_image_21_tiny_random.build_frozen_components(),
+        )
     common = dict(transformer=transformer, scheduler=d.FlowMatchEulerDiscreteScheduler())
     if architecture.startswith("QwenImage"):
         vae = d.AutoencoderKLQwenImage(

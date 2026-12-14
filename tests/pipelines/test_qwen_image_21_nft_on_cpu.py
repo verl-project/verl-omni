@@ -224,7 +224,8 @@ def test_condition_rows_survive_padding_and_nested_transport(rows):
 
 @pytest.mark.parametrize("nrefs", [0, 1, 4])
 @pytest.mark.parametrize("cfg_scale", [1.0, 3.0])
-def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale):
+@pytest.mark.parametrize("preview_request", [None, "first", "second"])
+def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale, preview_request):
     """Keep each request's latents, embeddings, and conditions together across samples."""
     from vllm_omni.diffusion.data import DiffusionOutput
 
@@ -255,32 +256,46 @@ def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale):
     }
     pipeline._prepare_generation_context = Mock(return_value=context)
     pipeline.diffuse = Mock(return_value=latents)
-    pipeline._decode_latents = Mock(return_value=DiffusionOutput(output=latents))
-    sampling = SimpleNamespace(
-        true_cfg_scale=cfg_scale,
-        height=32,
-        width=32,
-        num_outputs_per_prompt=2,
-        num_inference_steps=1,
-        sigmas=None,
-        max_sequence_length=8,
-        output_type="latent",
-        extra_args={},
+    decoded = values.expand(4, 4, 32, 32).clone() / 3
+    pipeline._decode_latents = Mock(
+        side_effect=lambda _latents, _height, _width, output_type: DiffusionOutput(
+            output=decoded if output_type == "pil" else latents
+        )
     )
+    request_ids = ["first", "second"]
+    samples = [
+        SimpleNamespace(
+            true_cfg_scale=cfg_scale,
+            height=32,
+            width=32,
+            num_outputs_per_prompt=2,
+            num_inference_steps=1,
+            sigmas=None,
+            max_sequence_length=8,
+            output_type="latent",
+            extra_args={"requested_outputs": ["image_preview"]} if request_id == preview_request else {},
+        )
+        for request_id in request_ids
+    ]
     req = SimpleNamespace(
         prompts=[
             {"prompt_ids": [1], "extra_args": {"prompt_text": "first", "negative_prompt_text": "blur"}},
             {"prompt_ids": [2], "extra_args": {"prompt_text": "second", "negative_prompt_text": ""}},
         ],
-        sampling_params_list=[sampling, sampling],
+        requests=[
+            SimpleNamespace(request_id=request_id, sampling_params=sampling)
+            for request_id, sampling in zip(request_ids, samples, strict=True)
+        ],
+        sampling_params_list=samples,
         num_reqs=2,
-        request_ids=["first", "second"],
+        request_ids=request_ids,
         is_dummy_run=lambda: False,
         collate_request_generators=lambda *args: None,
         collate_request_tensors=lambda *args: None,
     )
     outputs = pipeline.forward(req)
     assert len(outputs) == 2
+    pipeline._decode_latents.assert_called_once_with(latents, 32, 32, "pil" if preview_request else "latent")
     prepared = pipeline._prepare_generation_context.call_args.kwargs
     assert prepared["prompt"] == ["first", "second"]
     assert prepared["negative_prompt"] == (["blur", ""] if cfg_scale > 1 else None)
@@ -293,3 +308,8 @@ def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale):
         assert metadata["rl"]["condition_image_rows"].shape == (2, nrefs * 4, 64)
         assert metadata["rl"]["condition_image_row_count"].tolist() == [[nrefs * 4], [nrefs * 4]]
         assert metadata["rl"]["condition_image_shapes"][:, :nrefs].tolist() == [[[1, 2, 2]] * nrefs] * 2
+        for sample_index, artifacts in enumerate(output.output["payload"]["image"]):
+            assert ("image_preview" in artifacts) == (preview_request is not None)
+            if preview_request is not None:
+                pixels = ((decoded[2 * index + sample_index] / 2 + 0.5) * 255).round().to(torch.uint8)
+                torch.testing.assert_close(artifacts["image_preview"], pixels, atol=0, rtol=0)

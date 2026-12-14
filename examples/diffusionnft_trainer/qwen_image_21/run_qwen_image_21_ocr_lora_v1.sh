@@ -39,6 +39,7 @@ else
         '+reward.models.ocr.nnodes=${trainer.nnodes}'
         +reward.models.ocr.rollout.name=vllm
         +reward.models.ocr.rollout.tensor_model_parallel_size=4
+        +reward.models.ocr.rollout.response_length=256
         +reward.reward_functions.ocr.path=pkg://verl_omni.utils.reward_score.vlm_as_a_judge
         +reward.reward_functions.ocr.name=compute_score_ocr
         +reward.reward_functions.ocr.weight=1.0

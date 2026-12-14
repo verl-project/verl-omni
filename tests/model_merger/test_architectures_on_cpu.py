@@ -492,17 +492,23 @@ def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture
         torch.testing.assert_close(values[key], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor"])
+@pytest.mark.parametrize(
+    "fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor", "bad_sample_sigmas"]
+)
 def test_pipeline_component_contract_is_not_just_an_architecture_allowlist(tmp_path, fault):
     arch = "QwenImageEditPlusPipeline" if fault == "missing_processor" else "WanPipeline"
     if fault == "wrong_tokenizer":
         arch = "FluxPipeline"
+    elif fault == "bad_sample_sigmas":
+        arch = "QwenImage21Pipeline"
     config, _ = _case(tmp_path, arch, pipeline=True)
     root = Path(config.base_model)
     path = root / "model_index.json"
     index = read_json(path)
     if fault == "option":
         index["expand_timesteps"] = "false"
+    elif fault == "bad_sample_sigmas":
+        index["sample_sigmas"] = ["diffusers", "FlowMatchEulerDiscreteScheduler"]
     elif fault == "missing_model":
         index["text_encoder"] = [None, None]
     elif fault == "wrong_model":

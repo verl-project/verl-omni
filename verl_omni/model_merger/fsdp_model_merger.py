@@ -14,6 +14,7 @@
 """Publish complete, audited Diffusers transformers with unchanged base components."""
 
 import inspect
+import math
 import os
 import shutil
 from collections.abc import Iterator, Mapping
@@ -353,6 +354,17 @@ def _h3_conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[st
     return plan
 
 
+def _pipeline_option_is_valid(value: object, expected: tuple) -> bool | None:
+    """Validate JSON constructor options, returning None for component parameters."""
+    if all(kind in (bool, int, float, str, type(None)) for kind in expected):
+        return type(value) in expected
+    if list[float] in expected and all(kind in (list[float], type(None)) for kind in expected):
+        if value is None:
+            return type(None) in expected
+        return isinstance(value, list) and all(type(item) in (int, float) and math.isfinite(item) for item in value)
+    return None
+
+
 def _check_pipeline(base: Path, architecture: str, component: str) -> None:
     import diffusers
     import transformers
@@ -378,8 +390,8 @@ def _check_pipeline(base: Path, architecture: str, component: str) -> None:
         value = config[key]
         expected = types[key]
         # Pipeline options (e.g. Wan boundary_ratio) are not component descriptors.
-        if all(kind in (bool, int, float, str, type(None)) for kind in expected):
-            if not any(type(value) is kind for kind in expected):
+        if (valid_option := _pipeline_option_is_valid(value, expected)) is not None:
+            if not valid_option:
                 raise ValueError(f"Invalid pipeline option: {key}")
             continue
         if value == [None, None] and key in optional and key != component:

@@ -49,9 +49,8 @@ def build_transformer(seed=12071):
         ).float()
 
 
-def build(output_dir: Path):
-    """Write independently loadable components to a new checkpoint directory."""
-    output_dir.mkdir(parents=True, exist_ok=False)
+def build_frozen_components():
+    """Build the processor, VAE, text encoder, and scheduler shared by smoke and merger tests."""
     tokenizer = _build_tiny_chatml_tokenizer()
     processor = Qwen3VLProcessor(
         image_processor=Qwen2VLImageProcessor(
@@ -67,8 +66,6 @@ def build(output_dir: Path):
         tokenizer=tokenizer,
         chat_template=tokenizer.chat_template,
     )
-    processor.save_pretrained(output_dir / "processor")
-    build_transformer().save_pretrained(output_dir / "transformer")
     torch.manual_seed(42)
     vae = AutoencoderKLQwenImage21(
         base_dim=16,
@@ -85,7 +82,6 @@ def build(output_dir: Path):
         latents_mean=[0.0] * 64,
         latents_std=[1.0] * 64,
     )
-    vae.save_pretrained(output_dir / "vae")
     config = Qwen3VLConfig(
         image_token_id=tokenizer.convert_tokens_to_ids("<|image_pad|>"),
         video_token_id=tokenizer.convert_tokens_to_ids("<|video_pad|>"),
@@ -123,9 +119,23 @@ def build(output_dir: Path):
             "num_position_embeddings": 256,
         },
     )
+    return {
+        "processor": processor,
+        "vae": vae,
+        "text_encoder": Qwen3VLForConditionalGeneration(config),
+        "scheduler": FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000),
+    }
+
+
+def build(output_dir: Path):
+    """Write independently loadable components to a new checkpoint directory."""
+    output_dir.mkdir(parents=True, exist_ok=False)
+    components = build_frozen_components()
+    components["transformer"] = build_transformer()
     # The encoder loads at checkpoint dtype. Its embeddings must match the BF16 rollout DiT.
-    Qwen3VLForConditionalGeneration(config).to(torch.bfloat16).save_pretrained(output_dir / "text_encoder")
-    FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000).save_pretrained(output_dir / "scheduler")
+    components["text_encoder"].to(torch.bfloat16)
+    for name, component in components.items():
+        component.save_pretrained(output_dir / name)
     (output_dir / "model_index.json").write_text(
         json.dumps(
             {
