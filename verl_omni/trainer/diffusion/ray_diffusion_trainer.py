@@ -1813,10 +1813,11 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
         self.global_steps = 0
 
-        # load checkpoint and update weights before doing anything
-        self._load_checkpoint()
+        # Initialize the old adapter first so that checkpoint restoration can replace it.
         if self._has_old_adapter:
             self.actor_rollout_wg.copy_adapter(source="default", target="old")
+        # load checkpoint and update weights before doing anything
+        self._load_checkpoint()
         self.checkpoint_manager.update_weights(self.global_steps)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
