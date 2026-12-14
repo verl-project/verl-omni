@@ -160,8 +160,3 @@ QWEN21_UPDATES=200 QWEN21_SEED=42 QWEN21_RESOLUTION=512 \
     trainer.n_gpus_per_node=8 trainer.resume_mode=disable trainer.val_before_train=true \
     trainer.save_freq=50 trainer.test_freq=50
 ```
-
-## Smoke test
-
-Run `bash tests/special_e2e/run_diffusionnft_qwen_image_21.sh` for two trainer steps with random weights and synthetic
-data. Set `NUM_REFERENCE_IMAGES=0` for text-to-image or `1` through `4` for editing.

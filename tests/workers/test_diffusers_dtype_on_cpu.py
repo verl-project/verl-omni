@@ -159,10 +159,10 @@ def test_bare_string_island_declaration_is_normalized():
 def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ranks(tmp_path):
     from accelerate import init_empty_weights
 
-    from tests.special_e2e.build_qwen_image_21_tiny_random import build_transformer
+    from tests.model_merger.model_fixtures import tiny_transformer
     from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
 
-    tiny = build_transformer()
+    tiny = tiny_transformer("QwenImage21Pipeline")
     expected = tiny.time_text_embed.time_proj.freqs.detach().clone()
     assert expected.dtype == torch.float32
     assert not torch.equal(expected, expected.bfloat16().float())

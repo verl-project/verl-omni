@@ -17,7 +17,6 @@ import diffusers as d
 import torch
 import transformers as t
 
-from tests.special_e2e import build_qwen_image_21_tiny_random
 from verl_omni.model_merger.fsdp_model_merger import _transformer_class
 
 CONFIGS = {
@@ -29,6 +28,15 @@ CONFIGS = {
         num_attention_heads=1,
         joint_attention_dim=16,
         axes_dims_rope=(4, 6, 6),
+    ),
+    "QwenImage21Pipeline": dict(
+        in_channels=64,
+        out_channels=64,
+        num_layers=2,
+        num_attention_heads=2,
+        attention_head_dim=128,
+        context_in_dim=32,
+        axes_dims_rope=(16, 56, 56),
     ),
     "StableDiffusion3Pipeline": dict(
         sample_size=4,
@@ -116,8 +124,6 @@ CONFIGS["QwenImageEditPlusPipeline"] = CONFIGS["QwenImagePipeline"]
 
 def tiny_transformer(architecture):
     """Construct the actual trainable class with small geometry."""
-    if architecture == "QwenImage21Pipeline":
-        return build_qwen_image_21_tiny_random.build_transformer(seed=7)
     torch.manual_seed(7)
     return _transformer_class(architecture)(**CONFIGS[architecture])
 
@@ -205,13 +211,60 @@ def run_forward(model, architecture):
 
 def tiny_pipeline(architecture, transformer):
     """Build complete native pipeline objects with real tiny frozen components."""
-    if architecture == "QwenImage21Pipeline":
-        return d.QwenImage21Pipeline(
-            transformer=transformer,
-            sample_sigmas=[1.0, 0.5],
-            **build_qwen_image_21_tiny_random.build_frozen_components(),
-        )
     common = dict(transformer=transformer, scheduler=d.FlowMatchEulerDiscreteScheduler())
+    if architecture == "QwenImage21Pipeline":
+        from tests.special_e2e.build_qwen_image_tiny_random import _build_tiny_chatml_tokenizer
+
+        tokenizer = _build_tiny_chatml_tokenizer()
+        processor = t.Qwen3VLProcessor(
+            image_processor=t.Qwen2VLImageProcessor(patch_size=16),
+            video_processor=t.Qwen3VLVideoProcessor(patch_size=16),
+            tokenizer=tokenizer,
+            chat_template=tokenizer.chat_template,
+        )
+        encoder = t.Qwen3VLForConditionalGeneration(
+            t.Qwen3VLConfig(
+                image_token_id=tokenizer.image_token_id,
+                video_token_id=tokenizer.video_token_id,
+                vision_start_token_id=tokenizer.vision_bos_token_id,
+                vision_end_token_id=tokenizer.vision_eos_token_id,
+                text_config=dict(
+                    vocab_size=len(tokenizer),
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=1,
+                    head_dim=16,
+                ),
+                vision_config=dict(
+                    depth=2,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_heads=2,
+                    out_hidden_size=32,
+                    deepstack_visual_indexes=[0, 1],
+                ),
+            )
+        )
+        vae = d.AutoencoderKLQwenImage21(
+            base_dim=16,
+            decoder_base_dim=16,
+            z_dim=64,
+            dim_mult=[1, 2, 4, 4, 4],
+            num_res_blocks=1,
+            in_channels=4,
+            out_channels=4,
+            is_residual=True,
+            temperal_downsample=[False, True, True, True],
+            scale_factor_spatial=16,
+            scale_factor_temporal=8,
+            latents_mean=[0.0] * 64,
+            latents_std=[1.0] * 64,
+        )
+        return d.QwenImage21Pipeline(
+            **common, vae=vae, text_encoder=encoder, processor=processor, sample_sigmas=[1.0, 0.5]
+        )
     if architecture.startswith("QwenImage"):
         vae = d.AutoencoderKLQwenImage(
             base_dim=8,
