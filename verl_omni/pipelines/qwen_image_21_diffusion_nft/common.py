@@ -62,14 +62,23 @@ def joint_image_mask(tags: torch.Tensor, text_mask: torch.Tensor, shapes: list, 
     return torch.cat([tags.bool(), tags.new_ones((tags.shape[0], target_tokens // 4), dtype=torch.bool)], dim=1)
 
 
-def condition_target_latents(target: torch.Tensor, conditions: torch.Tensor, shapes: list) -> torch.Tensor:
-    """Pack condition and target rows into a (B, condition_tokens + target_tokens, C) tensor."""
+def condition_target_latents(
+    target: torch.Tensor, conditions: torch.Tensor, shapes: list, row_counts: torch.Tensor
+) -> torch.Tensor:
+    """Trim padded reference rows and append the target tokens for each sample."""
     if target.ndim != 3 or conditions.ndim != 3:
         raise ValueError("Target and condition latents must have shape (B, tokens, channels).")
     if target.shape[0] != conditions.shape[0] or target.shape[2] != conditions.shape[2]:
         raise ValueError("Target and condition latents must share batch size and channels.")
-    if len(shapes) != target.shape[0]:
-        raise ValueError("Spatial metadata must contain one entry per sample.")
+    if not shapes or len(shapes) != target.shape[0] or row_counts.numel() != len(shapes):
+        raise ValueError("Expected one image layout and row count per sample.")
+    counts = row_counts.reshape(-1)
+    if not torch.all(counts == counts[0]):
+        raise ValueError("Qwen-Image 2.1 requires a shared condition_image_row_count per micro-batch.")
+    count = int(counts[0].item())
+    if not 0 <= count <= conditions.shape[1]:
+        raise ValueError("Condition latent length is outside the available reference rows.")
+    conditions = conditions[:, :count]
     for row in shapes:
         if sum(f * h * w for f, h, w in row[:-1]) != conditions.shape[1]:
             raise ValueError("Condition latent length does not match condition_image_shapes.")

@@ -22,7 +22,12 @@ from tensordict import TensorDict
 
 from verl_omni.pipelines import QwenImage21DiffusionNFT, QwenImage21DiffusionNFTPipeline
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
-from verl_omni.pipelines.qwen_image_21_diffusion_nft.common import align_prompt_tags, image_shapes, joint_image_mask
+from verl_omni.pipelines.qwen_image_21_diffusion_nft.common import (
+    align_prompt_tags,
+    condition_target_latents,
+    image_shapes,
+    joint_image_mask,
+)
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import (
     QwenImage21DiffusionNFT as Adapter,
 )
@@ -42,6 +47,7 @@ def batch(nrefs, condition_shape=(2, 2), target_shape=(2, 2)):
             "condition_image_shapes": conditions,
             "target_image_shape": torch.tensor([[1, *target_shape]]),
             "condition_image_rows": torch.full((1, nrefs * condition_tokens, 64), 17.0),
+            "condition_image_row_count": torch.tensor([[nrefs * condition_tokens]]),
             "prompt_token_tags": tags,
             "negative_prompt_token_tags": tags,
             "latents_clean": torch.full((1, target_tokens, 64), 2.0),
@@ -135,23 +141,38 @@ def test_cfg_requires_both_negative_inputs(missing):
         )
 
 
-@pytest.mark.parametrize("rows", [0, 3, 8])
-def test_condition_latents_must_match_spatial_metadata(rows):
-    data, embeds, mask = batch(1)
-    data["condition_image_rows"] = torch.zeros(1, rows, 64)
+@pytest.mark.parametrize("nrefs", [0, 1, 4])
+def test_training_strips_tq_padding_before_appending_target(nrefs):
+    from verl_omni.trainer.diffusion.v1.tq_utils import _stack_field
+
+    data, embeds, mask = batch(nrefs)
+    conditions = data["condition_image_rows"]
+    longer = torch.ones(conditions.shape[1] + 4, 64)
+    data["condition_image_rows"] = _stack_field([conditions[0], longer])[:1]
+    module = SimpleNamespace(config=SimpleNamespace(in_channels=64), img_in=torch.nn.Linear(64, 64))
+    cfg = SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=1.0))
+    target = data["latents_clean"]
+    positive, _ = Adapter.prepare_model_inputs(
+        module, cfg, target, data["train_timesteps"][:, 0], embeds, mask, None, None, data, 0
+    )
+    torch.testing.assert_close(positive["hidden_states"], torch.cat([conditions, target], dim=1))
+
+
+def test_training_rejects_mixed_reference_lengths_in_one_micro_batch():
+    data, _, _ = batch(1)
+    data = torch.cat([data, data])
+    data["condition_image_shapes"][1] = 0
+    shapes = image_shapes(data["condition_image_shapes"], data["target_image_shape"])
+    with pytest.raises(ValueError, match="shared condition_image_row_count"):
+        condition_target_latents(data["latents_clean"], data["condition_image_rows"], shapes, torch.tensor([[4], [0]]))
+
+
+@pytest.mark.parametrize("rows,count", [(0, 0), (3, 3), (8, 8), (3, 4), (4, 8), (5, -1)])
+def test_condition_latents_must_match_spatial_metadata(rows, count):
+    data, _, _ = batch(1)
+    shapes = image_shapes(data["condition_image_shapes"], data["target_image_shape"])
     with pytest.raises(ValueError, match="Condition latent length"):
-        Adapter.prepare_model_inputs(
-            Mock(config=SimpleNamespace(in_channels=64)),
-            SimpleNamespace(pipeline=SimpleNamespace(true_cfg_scale=1.0)),
-            data["latents_clean"],
-            data["train_timesteps"][:, 0],
-            embeds,
-            mask,
-            None,
-            None,
-            data,
-            0,
-        )
+        condition_target_latents(data["latents_clean"], torch.zeros(1, rows, 64), shapes, torch.tensor([[count]]))
 
 
 @pytest.mark.parametrize("strategy,sp", [("fsdp", 1), ("fsdp2", 2)])

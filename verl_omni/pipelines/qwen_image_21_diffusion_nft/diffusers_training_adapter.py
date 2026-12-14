@@ -83,8 +83,9 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
         step,
     ):
         shapes = image_shapes(micro_batch["condition_image_shapes"], micro_batch["target_image_shape"])
-        conditions = micro_batch["condition_image_rows"]
-        hidden_states = condition_target_latents(latents, conditions, shapes)
+        hidden_states = condition_target_latents(
+            latents, micro_batch["condition_image_rows"], shapes, micro_batch["condition_image_row_count"]
+        )
         if hidden_states.shape[-1] != module.config.in_channels:
             raise ValueError("Latent channel count does not match the transformer configuration.")
         common = {

@@ -170,6 +170,7 @@ def _dit_inputs(model, config, references, target_hw):
             "condition_image_shapes": shapes,
             "target_image_shape": torch.tensor([[1, target_hw, target_hw]]),
             "condition_image_rows": random_tensor(1, condition_tokens, 64),
+            "condition_image_row_count": torch.tensor([[condition_tokens]]),
             "prompt_token_tags": tags,
         },
         0,
