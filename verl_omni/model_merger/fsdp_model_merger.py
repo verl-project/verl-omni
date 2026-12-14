@@ -139,11 +139,6 @@ def _h3_native_name(name: str) -> str:
     return name
 
 
-def _in_fp32_module(name: str, keep_fp32: tuple[str, ...]) -> bool:
-    """Match a Diffusers parameter name against ``_keep_in_fp32_modules`` by path component."""
-    return any(part in name.split(".") for part in keep_fp32)
-
-
 def model_rank_files(root: Path) -> list[Path]:
     """Require exactly one model shard per declared rank, ignoring optimizer state."""
     metadata = read_json(root / "fsdp_config.json")
@@ -742,7 +737,7 @@ class FSDPModelMerger(BaseModelMerger):
             fp32_keys = {
                 target
                 for target, (_, names) in _h3_conversion_plan(source_shapes).items()
-                if any(_in_fp32_module(name, keep_fp32) for name in names)
+                if any(part in name.split(".") for name in names for part in keep_fp32)
             }
             trained_weight_files = set(native_mapping.values())
             native_weight_name = "model.safetensors"
@@ -752,7 +747,7 @@ class FSDPModelMerger(BaseModelMerger):
             source_shapes, keep_fp32 = _transformer_schema(model_root, source_config_path, architecture)
             base_mapping = weight_files(model_root)
             raw_weights = self.iter_merged_weights(source_shapes, lora_metadata, base_mapping)
-            fp32_keys = {key for key in source_shapes if _in_fp32_module(key, keep_fp32)}
+            fp32_keys = {key for key in source_shapes if any(part in key.split(".") for part in keep_fp32)}
             trained_weight_files = set(base_mapping.values())
 
         for suffix in ("diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"):
