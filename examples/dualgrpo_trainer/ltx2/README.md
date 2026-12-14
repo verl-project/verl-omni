@@ -7,7 +7,7 @@ text-to-audio-video (T2AV) or post-train text encoder as the prompt rewriter onl
 The Gemma text encoder rewrites each prompt, then
 the LTX transformer samples joint audio-video with CPS transitions under
 vLLM-Omni. The v0 trainer (`trainer.use_v1=false`) runs the shared composite path
-(`composite_single_turn_agent`). DualGRPO parquet rows prepend the
+(`composite_single_turn_agent`). LTX DualGRPO parquet rows prepend the
 think-then-rewrite `SYSTEM_PROMPT` as a system message for rewriting prompt. 
 That system message is AR-only: Gemma rewrites from
 system + user, then DiT conditions on the rewritten user prompt alone
