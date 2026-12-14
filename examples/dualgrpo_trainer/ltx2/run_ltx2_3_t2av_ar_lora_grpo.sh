@@ -99,7 +99,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_TP)) \
     +actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager \
-    actor_rollout_ref.rollout.agent.default_agent_loop=ltx2_composite_single_turn_agent \
+    actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.layered_summon=True \
     actor_rollout_ref.rollout.ar_calculate_log_probs=True \

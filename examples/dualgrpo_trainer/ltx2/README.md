@@ -1,13 +1,14 @@
 # LTX-2.3 audio-video DualGRPO and Rewriter-only Training
 
-Last updated: 12/02/2026
+Last updated: 12/14/2026
 
 These recipes post-train `dg845/LTX-2.3-Diffusers` with **DualGRPO** for
 text-to-audio-video (T2AV) or post-train text encoder as the prompt rewriter only. 
 The Gemma text encoder rewrites each prompt, then
 the LTX transformer samples joint audio-video with CPS transitions under
-vLLM-Omni. The v0 trainer (`trainer.use_v1=false`) runs the composite path
-through `ltx2_composite_single_turn_agent`.
+vLLM-Omni. The v0 trainer (`trainer.use_v1=false`) runs the shared composite path
+(`composite_single_turn_agent`). LTX prompt tokenization uses
+`prepare_diffusion_prompt` on the DualGRPO rollout.
 
 For the Qwen-Image DualGRPO overview, see
 [DualGRPO Trainer](../../../docs/examples/dualgrpo_trainer.md). For the shared FlowGRPO denoising loss used

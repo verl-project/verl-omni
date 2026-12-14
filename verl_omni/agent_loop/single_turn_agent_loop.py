@@ -295,15 +295,58 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
         return output
 
 
+def _media_parts(messages: Any) -> list[dict[str, Any]]:
+    """Return non-text content parts from chat messages."""
+    if isinstance(messages, dict):
+        messages = [messages]
+    if not isinstance(messages, list):
+        return []
+    parts: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        parts.extend(item for item in content if isinstance(item, dict) and item.get("type") != "text")
+    return parts
+
+
+def _prompt_keeping_original_media(original: Any, refined: Any) -> Any:
+    """Keep image, video, and audio parts when a rewrite replaces the prompt text."""
+    media = _media_parts(original)
+    if not media or _media_parts(refined) or not isinstance(refined, list):
+        return refined
+    messages = []
+    attached = False
+    for message in refined:
+        if attached or not isinstance(message, dict) or message.get("role") != "user":
+            messages.append(message)
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            text_parts = [{"type": "text", "text": content}] if content else []
+            content_parts = [*media, *text_parts]
+        elif isinstance(content, list):
+            content_parts = [*media, *content]
+        else:
+            messages.append(message)
+            continue
+        messages.append({**message, "content": content_parts})
+        attached = True
+    return messages if attached else refined
+
+
 @register("composite_single_turn_agent")
 class CompositeSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
     """Agent loop for AR+Diffusion composite model staged serving."""
 
     async def _run_ar(self, sampling_params: dict[str, Any], **kwargs) -> ARAgentLoopOutput:
-        # Stage 1: AR part
-        raw_prompt = kwargs["raw_prompt"]
-        # TODO: (susan) add support for vision inputs for vision editing
-        prompt_ids = await self.ct_build_initial_tokens(raw_prompt)
+        # Stage 1: AR part. A registered prompt hook owns non-Continuous-Token prompts.
+        if self._diffusion_prompt_preparer is None:
+            # TODO: (susan) add support for vision inputs for vision editing
+            prompt_ids = await self.ct_build_initial_tokens(kwargs["raw_prompt"])
+        else:
+            prepared = await self._prepare_prompt(sampling_params, **kwargs)
+            prompt_ids = prepared.prompt_ids
         metrics = {}
         with simple_timer("generate_sequences", metrics):
             output = await self.server_manager.generate(
@@ -339,7 +382,9 @@ class CompositeSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
     ) -> tuple[ARAgentLoopOutput, list[DiffusionAgentLoopOutput]]:
         """Run two-stage ar generation->diffusion generation and package agent-loop output.
         Stage 1: Input one raw prompt, generate one refined prompt (chat messages).
-        Stage 2: Generate ``diffusion_n`` images from that single refined prompt.
+        When the rollout class defines ``prepare_diffusion_prompt``, that hook tokenizes
+        the AR prompt. Stage 2 generates ``diffusion_n`` samples from the refined prompt
+        and, for that same hook, keeps non-text parts from the original prompt.
 
         Args:
             sampling_params: Generation parameters forwarded to the server manager.
@@ -357,6 +402,11 @@ class CompositeSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
         # Stage 2: images generation using the refined prompt from stage 1.
         sampling_params["stage"] = "diffusion"
         diffusion_kwargs = {**kwargs, "raw_prompt": ar_output.refined_prompt}
+        if self._diffusion_prompt_preparer is not None:
+            diffusion_kwargs["raw_prompt"] = _prompt_keeping_original_media(
+                kwargs.get("raw_prompt"), ar_output.refined_prompt
+            )
+            diffusion_kwargs.pop("prompt_token_ids", None)
         tasks = []
         diffusion_n = diffusion_kwargs.pop("diffusion_n")
         per_rollout_seeds = diffusion_kwargs.pop("per_rollout_seeds", None)

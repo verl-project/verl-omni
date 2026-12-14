@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/11/2026.
+Last updated: 12/14/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -522,7 +522,10 @@ Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
 Models that are not composite stay on the default `diffusion_single_turn_agent`
 loop. Model-specific prompt construction overrides `prepare_diffusion_prompt`
 on the registered rollout class (see [Architecture prompt preparer](#architecture-prompt-preparer)).
-Do not register a per-model agent loop. Omni loop selection is in
+`composite_single_turn_agent` uses that same hook for the AR prompt when the
+rollout class defines it, and keeps non-text parts from the original prompt on
+the rewritten diffusion prompt. Do not register a per-model agent loop. Omni
+loop selection is in
 [`integrating_an_omni_model.md`](integrating_an_omni_model.md).
 
 ---

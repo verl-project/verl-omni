@@ -19,25 +19,30 @@ import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 
-from verl_omni.agent_loop.single_turn_agent_loop import CompositeSingleTurnAgentLoop
-from verl_omni.pipelines.ltx2_dual_grpo.agent_loop import (
-    LTX2CompositeSingleTurnAgentLoop,
-    prefix_optimizer_prompt,
+from verl_omni.agent_loop.diffusion_prompt import DiffusionPromptRequest
+from verl_omni.agent_loop.single_turn_agent_loop import (
+    CompositeSingleTurnAgentLoop,
+    DiffusionSingleTurnAgentLoop,
+    _prompt_keeping_original_media,
 )
 from verl_omni.pipelines.ltx2_dual_grpo.ar_training_adapter import LTX23DualGRPOAR
 from verl_omni.pipelines.ltx2_dual_grpo.diffusers_training_adapter import LTX23DualGRPO
+from verl_omni.pipelines.ltx2_dual_grpo.rollout_prompt import (
+    prefix_optimizer_prompt,
+    prepare_ltx2_dual_grpo_prompt,
+)
 from verl_omni.pipelines.ltx2_dual_grpo.vllm_omni_rollout_adapter import (
     LTX23PipelineWithDualLogProb,
     extract_revised_prompt,
 )
-from verl_omni.pipelines.ltx2_flow_grpo.agent_loop import LTX2DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
+from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import prepare_ltx2_prompt
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase, VllmOmniPipelineBase
 
 
@@ -106,61 +111,195 @@ def test_optimizer_prefix_is_raw_text_and_keeps_the_user_prompt():
     assert "Revised Prompt:" in prefixed[0]["content"]
 
 
-def test_composite_loop_is_registered():
+def test_dual_grpo_uses_the_shared_loop_and_prompt_hook():
     from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 
-    assert "ltx2_composite_single_turn_agent" in _agent_loop_registry
-    assert LTX2CompositeSingleTurnAgentLoop.__bases__ == (CompositeSingleTurnAgentLoop,)
-    assert LTX2DiffusionSingleTurnAgentLoop not in LTX2CompositeSingleTurnAgentLoop.__mro__
+    hook = VllmOmniPipelineBase.get_class("LTX2Pipeline", "dual_grpo").prepare_diffusion_prompt
+    assert hook is prepare_ltx2_dual_grpo_prompt
+    assert hook is not prepare_ltx2_prompt
+    assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "flow_grpo").prepare_diffusion_prompt is prepare_ltx2_prompt
+    assert "ltx2_composite_single_turn_agent" not in _agent_loop_registry
+    assert "composite_single_turn_agent" in _agent_loop_registry
 
 
-def test_composite_loop_tokenizes_on_the_ltx_raw_text_path():
+def _dual_prompt_request(loop, **overrides) -> DiffusionPromptRequest:
+    def reject_multimodal_assert(_has_multi_modal: bool) -> None:
+        raise AssertionError("LTX prompt preparation must not require a Continuous Token processor")
+
+    values = {
+        "sampling_params": {},
+        "raw_prompt": [{"role": "user", "content": "A fox in snow."}],
+        "raw_negative_prompt": None,
+        "prompt_token_ids": [9, 9],
+        "tokenizer": MagicMock(return_value={"input_ids": [1, 2, 3]}),
+        "processor": None,
+        "dataset_cls": None,
+        "data_config": {},
+        "rollout_config": SimpleNamespace(prompt_length=128),
+        "loop": loop,
+        "ensure_multimodal_supported": reject_multimodal_assert,
+        "extract_multimodal": AsyncMock(return_value={}),
+    }
+    values.update(overrides)
+    return DiffusionPromptRequest(**values)
+
+
+def test_dual_grpo_hook_prefixes_ar_text_and_keeps_the_diffusion_image():
     calls = []
+    image = object()
 
     class Tokenizer:
         def __call__(self, text, **kwargs):
             calls.append((text, kwargs))
             return {"input_ids": [1, 2, 3]}
 
-    async def run():
-        agent = object.__new__(LTX2CompositeSingleTurnAgentLoop)
-        agent.tokenizer = Tokenizer()
-        agent.rollout_config = SimpleNamespace(prompt_length=128)
-        agent.loop = asyncio.get_running_loop()
-        return await agent.ct_build_initial_tokens([{"role": "user", "content": "A fox in snow."}])
-
-    assert asyncio.run(run()) == [1, 2, 3]
-    assert calls[0][0] == "A fox in snow."
-    assert calls[0][1]["add_special_tokens"] is True
-
-
-def test_composite_loop_allows_a_first_frame_without_a_processor():
-    agent = object.__new__(LTX2CompositeSingleTurnAgentLoop)
-    agent._assert_mm_supported(True)
-
-
-def test_diffusion_stage_reads_the_original_image_message():
-    image = object()
-    seen = {}
-
     class Dataset:
         @classmethod
         async def process_multi_modal_info(cls, messages, image_patch_size, config):
             del cls, image_patch_size, config
-            seen["messages"] = messages
-            return [image], None, None
+            content = messages[0]["content"]
+            if not isinstance(content, list):
+                return None, None, None
+            images = [item["image"] for item in content if item.get("type") == "image"]
+            return images or None, None, None
 
-    agent = object.__new__(LTX2CompositeSingleTurnAgentLoop)
-    agent.processor = None
-    agent.dataset_cls = Dataset
-    agent.data_config = SimpleNamespace()
-    original = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Animate."}]}]
-    agent._condition_messages = original
+    original = [
+        {
+            "role": "user",
+            "content": [{"type": "image", "image": image}, {"type": "text", "text": "A fox in snow."}],
+        }
+    ]
+    revised = [{"role": "user", "content": "A quiet fox."}]
 
-    media = asyncio.run(agent.process_multi_modal_info([{"role": "user", "content": "rewritten"}]))
+    async def run():
+        loop = asyncio.get_running_loop()
+        dataset = Dataset
+        ar = await prepare_ltx2_dual_grpo_prompt(
+            _dual_prompt_request(
+                loop,
+                tokenizer=Tokenizer(),
+                dataset_cls=dataset,
+                sampling_params={"stage": "ar"},
+                raw_prompt=original,
+            )
+        )
+        merged = _prompt_keeping_original_media(original, revised)
+        diffusion = await prepare_ltx2_dual_grpo_prompt(
+            _dual_prompt_request(
+                loop,
+                tokenizer=Tokenizer(),
+                dataset_cls=dataset,
+                sampling_params={"stage": "diffusion"},
+                raw_prompt=merged,
+                prompt_token_ids=None,
+            )
+        )
+        return ar, diffusion, merged
 
-    assert seen["messages"] is original
-    assert media == {"images": [image]}
+    ar, diffusion, merged = asyncio.run(run())
+    assert ar.prompt_ids == [1, 2, 3]
+    assert calls[0][0].startswith("You are a Prompt Optimizer")
+    assert calls[0][0].endswith("A fox in snow.")
+    assert calls[0][1]["add_special_tokens"] is True
+    assert ar.images is None
+    assert diffusion.prompt_ids == [1, 2, 3]
+    assert calls[1][0] == "A quiet fox."
+    assert diffusion.images == [image]
+    assert merged[0]["content"][0]["image"] is image
+
+
+def test_ar_stage_uses_the_prompt_hook_when_registered():
+    seen = {}
+
+    async def prepare(sampling_params, **kwargs):
+        seen["stage"] = sampling_params["stage"]
+        seen["raw_prompt"] = kwargs["raw_prompt"]
+        return SimpleNamespace(prompt_ids=[4, 5])
+
+    async def generate(**kwargs):
+        seen["prompt_ids"] = kwargs["prompt_ids"]
+        return SimpleNamespace(
+            num_preempted=None,
+            extra_fields={
+                "ar_response_ids": [6],
+                "ar_response_mask": [1],
+                "refined_prompt": [{"role": "user", "content": "revised"}],
+                "text_encoder_responses": ["trace"],
+            },
+        )
+
+    async def run():
+        agent = object.__new__(CompositeSingleTurnAgentLoop)
+        agent._diffusion_prompt_preparer = object()
+        agent._prepare_prompt = prepare
+        agent._get_routing_request_id = lambda uid: "rid"
+        agent.server_manager = SimpleNamespace(generate=generate)
+        return await agent._run_ar({"stage": "ar"}, raw_prompt=[{"role": "user", "content": "A fox"}])
+
+    output = asyncio.run(run())
+    assert seen["prompt_ids"] == [4, 5]
+    assert output.prompt_ids == [4, 5]
+    assert output.refined_prompt == [{"role": "user", "content": "revised"}]
+
+
+def test_ar_stage_keeps_continuous_token_prompts_without_a_hook():
+    async def tokenize(raw_prompt):
+        assert raw_prompt == [{"role": "user", "content": "A fox"}]
+        return [1, 2]
+
+    async def generate(**kwargs):
+        assert kwargs["prompt_ids"] == [1, 2]
+        return SimpleNamespace(
+            num_preempted=0,
+            extra_fields={
+                "ar_response_ids": [3],
+                "ar_response_mask": [1],
+                "refined_prompt": [{"role": "user", "content": "revised"}],
+                "text_encoder_responses": ["trace"],
+            },
+        )
+
+    async def run():
+        agent = object.__new__(CompositeSingleTurnAgentLoop)
+        agent._diffusion_prompt_preparer = None
+        agent.ct_build_initial_tokens = tokenize
+        agent._get_routing_request_id = lambda uid: "rid"
+        agent.server_manager = SimpleNamespace(generate=generate)
+        return await agent._run_ar({}, raw_prompt=[{"role": "user", "content": "A fox"}])
+
+    output = asyncio.run(run())
+    assert output.prompt_ids == [1, 2]
+
+
+def test_diffusion_stage_keeps_the_original_image_on_the_rewritten_prompt(monkeypatch):
+    image = {"type": "image", "image": object()}
+    original = [{"role": "user", "content": [image, {"type": "text", "text": "Animate."}]}]
+    seen = {}
+
+    async def run_ar(sampling_params, **kwargs):
+        del sampling_params, kwargs
+        return SimpleNamespace(refined_prompt=[{"role": "user", "content": "A fox walks."}])
+
+    async def diffusion_run(self, sampling_params, **kwargs):
+        del self, sampling_params
+        seen["raw_prompt"] = kwargs["raw_prompt"]
+        seen["prompt_token_ids"] = kwargs.get("prompt_token_ids", "missing")
+        return "diffusion"
+
+    monkeypatch.setattr(DiffusionSingleTurnAgentLoop, "run", diffusion_run)
+
+    async def run():
+        agent = object.__new__(CompositeSingleTurnAgentLoop)
+        agent._diffusion_prompt_preparer = object()
+        agent._run_ar = run_ar
+        return await agent.run({}, raw_prompt=original, prompt_token_ids=[8], diffusion_n=1)
+
+    ar_output, diffusion_outputs = asyncio.run(run())
+    assert diffusion_outputs == ["diffusion"]
+    assert ar_output.refined_prompt == [{"role": "user", "content": "A fox walks."}]
+    assert seen["prompt_token_ids"] == "missing"
+    assert seen["raw_prompt"][0]["content"][0] is image
+    assert seen["raw_prompt"][0]["content"][1] == {"type": "text", "text": "A fox walks."}
 
 
 def test_ar_stage_does_not_run_diffusion():
@@ -255,7 +394,7 @@ def test_ltx2_dual_launcher_uses_flowgrpo_combined_reward(tmp_path, script_name,
     assert overrides["trainer.use_v1"] == "false"
     assert overrides["algorithm.trainer_type"] == "composite_policy_gradient"
     assert overrides["actor_rollout_ref.model.algorithm"] == "dual_grpo"
-    assert overrides["actor_rollout_ref.rollout.agent.default_agent_loop"] == "ltx2_composite_single_turn_agent"
+    assert overrides["actor_rollout_ref.rollout.agent.default_agent_loop"] == "composite_single_turn_agent"
     assert overrides["reward.reward_functions.clap.name"] == "compute_score"
     assert overrides["reward.reward_functions.clap.weight"] == "1.0"
     assert overrides["reward.reward_functions.imagebind.name"] == "compute_score_native"
