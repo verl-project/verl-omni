@@ -25,8 +25,8 @@ from vllm_omni.diffusion.data import DiffusionOutput as VllmDiffusionOutput
 from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
+from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MINIMAX_H3_TOKEN_ID_NATIVE_KEY
-from verl_omni.pipelines.minimax_h3_flow_grpo.agent_loop import MiniMaxH3DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import (
     H3_AUDIO_WIDTH,
     H3_VIDEO_WIDTH,
@@ -113,11 +113,18 @@ def test_h3_agent_loop_uses_parent_init_and_raw_text_tokens() -> None:
 
     tokenizer = Tokenizer()
     rollout = SimpleNamespace(prompt_length=128)
-    trainer_config = SimpleNamespace(config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout)))
+    trainer_config = SimpleNamespace(
+        config=SimpleNamespace(
+            actor_rollout_ref=SimpleNamespace(
+                rollout=rollout,
+                model=SimpleNamespace(architecture="MiniMaxH3Pipeline", algorithm="flow_grpo"),
+            )
+        )
+    )
     processor = SimpleNamespace(image_processor=object())
 
-    async def initialize_and_build() -> tuple[MiniMaxH3DiffusionSingleTurnAgentLoop, list[int]]:
-        agent_loop = MiniMaxH3DiffusionSingleTurnAgentLoop(
+    async def initialize_and_build() -> tuple[DiffusionSingleTurnAgentLoop, list[int]]:
+        agent_loop = DiffusionSingleTurnAgentLoop(
             trainer_config,
             server_manager=object(),
             tokenizer=tokenizer,
@@ -126,8 +133,8 @@ def test_h3_agent_loop_uses_parent_init_and_raw_text_tokens() -> None:
             data_config=SimpleNamespace(config={}),
             hf_model_type="qwen3_vl",
         )
-        prompt_ids = await agent_loop.ct_build_initial_tokens([{"role": "user", "content": "Raw H3 prompt"}])
-        return agent_loop, prompt_ids
+        prepared = await agent_loop._prepare_prompt({}, raw_prompt=[{"role": "user", "content": "Raw H3 prompt"}])
+        return agent_loop, prepared.prompt_ids
 
     agent_loop, prompt_ids = asyncio.run(initialize_and_build())
     assert prompt_ids == [11, 12, 13]

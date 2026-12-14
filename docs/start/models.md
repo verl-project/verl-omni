@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 11/28/2026.
+Last updated: 12/11/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -172,7 +172,7 @@ reward workers). Prompts are user-supplied text files converted to parquet by
 | **Architecture** | Audio-free MiniMax H3 DiT with per-step fused PDD output heads |
 | **Modality** | Text → Image and Text + Reference Images → Image (`MiniMaxH3ImagePipeline`, up to 12 serialized reference blocks in DiffusionNFT) |
 | **Pipeline** | 6-step CFG-distilled PDD sampler (`minimax_h3_image_diffusion_nft`) |
-| **Agent loop** | `minimax_h3_diffusion_single_turn_agent` (tokenizes text once for the H3 Qwen3-VL text encoder) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 Qwen3-VL text encoder) |
 
 See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md) for data preparation, checkpoint conversion, and launch instructions.
 
@@ -261,7 +261,7 @@ ImageBind but does not put their scores in the loss — see
 | **Architecture** | MiniMax H3 transformer (CFG-distilled; no negative prompts) |
 | **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA); Text + multiple reference Images → Video + Audio (Ref2VA) |
 | **Pipeline** | Online DiffusionNFT with joint video and audio rollouts |
-| **Agent loop** | `minimax_h3_diffusion_single_turn_agent` (tokenizes text once for the H3 text encoder) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 text encoder) |
 
 FlowGRPO for MiniMax-H3 runs on the V1 sync trainer. For checkpoint layout,
 data prep, and Diffusers pin, see
