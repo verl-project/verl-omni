@@ -293,8 +293,8 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
         init_distributed_environment(
             world_size=1, rank=0, local_rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="nccl"
         )
-        initialize_model_parallel(tensor_model_parallel_size=1, backend="nccl")
         try:
+            initialize_model_parallel(tensor_model_parallel_size=1, backend="nccl")
             od_config = OmniDiffusionConfig(
                 model=str(root),
                 tf_model_config=TransformerConfig.from_dict(architecture),
