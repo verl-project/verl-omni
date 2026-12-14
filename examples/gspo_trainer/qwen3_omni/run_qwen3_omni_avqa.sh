@@ -14,12 +14,18 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 : "${MODEL_PATH:?Set MODEL_PATH to the Qwen3-Omni checkpoint}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to the decontaminated AVQA train parquet}"
 : "${VAL_FILE:?Set VAL_FILE to the original AVQA validation parquet}"
+[[ $TRAIN_FILE == /* ]] || TRAIN_FILE="$PWD/$TRAIN_FILE"
+[[ $VAL_FILE == /* ]] || VAL_FILE="$PWD/$VAL_FILE"
+if [[ $MODEL_PATH != /* && ( -e $MODEL_PATH || $MODEL_PATH == ./* || $MODEL_PATH == ../* ) ]]; then
+  MODEL_PATH="$PWD/$MODEL_PATH"
+fi
 if [[ ${AVQA_CONFIG_ONLY:-0} != 1 ]]; then
   [[ -f $TRAIN_FILE && -f $VAL_FILE ]] || { echo "AVQA parquet missing" >&2; exit 2; }
   [[ ! "$TRAIN_FILE" -ef "$VAL_FILE" ]] || { echo "Use distinct train and validation data" >&2; exit 2; }
 fi
 
 output=${OUTPUT_DIR:-${TMPDIR:-/tmp}/qwen3-omni-avqa}
+[[ $output == /* ]] || output="$PWD/$output"
 mkdir -p "$output"
 run_dir=$(mktemp -d "$output/run.XXXXXX")
 export TENSORBOARD_DIR="$run_dir/tensorboard"

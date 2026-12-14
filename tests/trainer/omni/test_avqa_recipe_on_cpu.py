@@ -11,14 +11,53 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize("backend,model", [("megatron", "Qwen/Qwen3-Omni"), ("fsdp2", "checkpoint")])
+def test_avqa_launcher_resolves_paths_from_caller(tmp_path, backend, model):
+    launcher = REPO_ROOT / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_avqa.sh"
+    (tmp_path / "checkpoint").mkdir()
+    (tmp_path / "train.parquet").touch()
+    (tmp_path / "val.parquet").touch()
+    subprocess.run(
+        ["bash", str(launcher), backend],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHON": sys.executable,
+            "AVQA_CONFIG_ONLY": "1",
+            "MODEL_PATH": model,
+            "TRAIN_FILE": "train.parquet",
+            "VAL_FILE": "val.parquet",
+            "OUTPUT_DIR": "results",
+        },
+        check=True,
+    )
+
+    (run_dir,) = (tmp_path / "results").glob("run.*")
+    assert (run_dir / "config-compose.log").stat().st_size > 0
+    config = OmegaConf.load(run_dir / "config.yaml")
+    assert config.data.train_files == str(tmp_path / "train.parquet")
+    assert config.data.val_files == str(tmp_path / "val.parquet")
+    assert config.actor_rollout_ref.model.path == (str(tmp_path / model) if model == "checkpoint" else model)
+    assert config.trainer.default_local_dir == str(run_dir / "checkpoints")
+    assert config.trainer.rollout_data_dir == str(run_dir / "samples/rollouts")
+    assert config.trainer.validation_data_dir == str(run_dir / "samples/validation")
+    assert config.ray_kwargs.ray_init.runtime_env.env_vars.TENSORBOARD_DIR == str(run_dir / "tensorboard")
+
 
 def test_avqa_recipe_uses_common_settings_with_native_backend_presets():
-    path = Path(__file__).resolve().parents[3] / "verl_omni" / "trainer" / "config"
+    path = REPO_ROOT / "verl_omni" / "trainer" / "config"
     with initialize_config_dir(version_base=None, config_dir=str(path)):
         megatron = compose(config_name="omni_megatron_trainer", overrides=["+recipe=qwen3_omni_avqa_megatron"])
         fsdp2 = compose(config_name="omni_trainer", overrides=["+recipe=qwen3_omni_avqa_fsdp2"])
