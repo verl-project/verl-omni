@@ -77,7 +77,7 @@ def _convert_split(input_dir: Path, split: str, max_samples: int) -> pd.DataFram
                 {
                     "data_source": "ltx2_ti2va",
                     "prompt": [
-                        {"role": "system", "content": SYSTEM_PROMPT}, # AR stage use only
+                        {"role": "system", "content": SYSTEM_PROMPT},  # AR stage use only
                         {"role": "user", "content": f"<image>{prompt}"},
                     ],
                     "negative_prompt": [{"role": "user", "content": ""}],
