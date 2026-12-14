@@ -135,6 +135,46 @@ def test_frozen_diffusion_rejects_dummy_load_formats(load_format):
         ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
 
 
+def _joint_reward_overrides(ar_weight: str | None) -> list[str]:
+    """Joint DiT config: quality and ar both present, ar weight optional."""
+    overrides = [
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.train_ar=true",
+        "+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
+        "+reward.reward_functions.quality.name=compute_score",
+        "+reward.reward_functions.quality.weight=0.5",
+        "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
+        "+reward.reward_functions.ar.name=compute_score",
+    ]
+    if ar_weight is not None:
+        overrides.append(f"+reward.reward_functions.ar.weight={ar_weight}")
+    return overrides
+
+
+@pytest.mark.parametrize("ar_weight", ["0.5", "1.0", None])
+def test_joint_training_rejects_nonzero_ar_weight_without_streaming_workers(ar_weight):
+    """A non-zero ar weight is rejected on the composed config, before any reward workers."""
+    config = _compose_config(*_joint_reward_overrides(ar_weight))
+    assert config.actor_rollout_ref.model.freeze_diffusion is False
+    with pytest.raises(ValueError, match="reward.reward_functions.ar.weight must be 0"):
+        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
+def test_joint_training_accepts_zero_ar_weight():
+    config = _compose_config(*_joint_reward_overrides("0"))
+    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
+def test_frozen_diffusion_accepts_nonzero_ar_weight():
+    config = _frozen_diffusion_config(
+        "actor_rollout_ref.rollout.load_format=safetensors",
+        "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
+        "+reward.reward_functions.ar.name=compute_score",
+        "+reward.reward_functions.ar.weight=1.0",
+    )
+    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+
+
 def test_freeze_diffusion_still_requires_train_ar():
     config = _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",

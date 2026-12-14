@@ -25,6 +25,7 @@ import pytest
 import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 
+from verl_omni.agent_loop.single_turn_agent_loop import CompositeSingleTurnAgentLoop
 from verl_omni.pipelines.ltx2_dual_grpo.agent_loop import (
     LTX2CompositeSingleTurnAgentLoop,
     prefix_optimizer_prompt,
@@ -35,6 +36,7 @@ from verl_omni.pipelines.ltx2_dual_grpo.vllm_omni_rollout_adapter import (
     LTX23PipelineWithDualLogProb,
     extract_revised_prompt,
 )
+from verl_omni.pipelines.ltx2_flow_grpo.agent_loop import LTX2DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase, VllmOmniPipelineBase
 
@@ -108,6 +110,33 @@ def test_composite_loop_is_registered():
     from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 
     assert "ltx2_composite_single_turn_agent" in _agent_loop_registry
+    assert LTX2CompositeSingleTurnAgentLoop.__bases__ == (CompositeSingleTurnAgentLoop,)
+    assert LTX2DiffusionSingleTurnAgentLoop not in LTX2CompositeSingleTurnAgentLoop.__mro__
+
+
+def test_composite_loop_tokenizes_on_the_ltx_raw_text_path():
+    calls = []
+
+    class Tokenizer:
+        def __call__(self, text, **kwargs):
+            calls.append((text, kwargs))
+            return {"input_ids": [1, 2, 3]}
+
+    async def run():
+        agent = object.__new__(LTX2CompositeSingleTurnAgentLoop)
+        agent.tokenizer = Tokenizer()
+        agent.rollout_config = SimpleNamespace(prompt_length=128)
+        agent.loop = asyncio.get_running_loop()
+        return await agent.ct_build_initial_tokens([{"role": "user", "content": "A fox in snow."}])
+
+    assert asyncio.run(run()) == [1, 2, 3]
+    assert calls[0][0] == "A fox in snow."
+    assert calls[0][1]["add_special_tokens"] is True
+
+
+def test_composite_loop_allows_a_first_frame_without_a_processor():
+    agent = object.__new__(LTX2CompositeSingleTurnAgentLoop)
+    agent._assert_mm_supported(True)
 
 
 def test_diffusion_stage_reads_the_original_image_message():

@@ -56,16 +56,40 @@ def prefix_optimizer_prompt(messages: Any) -> list[dict[str, str]]:
 
 
 @register("ltx2_composite_single_turn_agent")
-class LTX2CompositeSingleTurnAgentLoop(LTX2DiffusionSingleTurnAgentLoop, CompositeSingleTurnAgentLoop):
+class LTX2CompositeSingleTurnAgentLoop(CompositeSingleTurnAgentLoop):
     """Two-stage LTX loop that keeps Gemma tokenization on the raw-text path.
 
     The first stage samples one rewrite. Each diffusion sample is tokenized from
     that rewrite, while a first-frame image stays on the original user message.
+    ``ct_build_initial_tokens`` and ``process_multi_modal_info`` call the LTX flow
+    loop by name.
     """
 
     def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        LTX2DiffusionSingleTurnAgentLoop.__init__(self, *args, **kwargs)
         self._condition_messages = None
+
+    def _assert_mm_supported(self, has_multi_modal: bool) -> None:
+        """Allow a first-frame image without a multimodal processor."""
+        LTX2DiffusionSingleTurnAgentLoop._assert_mm_supported(self, has_multi_modal)
+
+    async def ct_build_initial_tokens(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        images: list[Any] | None = None,
+        videos: list[Any] | None = None,
+        audios: list[Any] | None = None,
+    ) -> list[int]:
+        """Encode prompts with the LTX raw-text tokenizer."""
+        return await LTX2DiffusionSingleTurnAgentLoop.ct_build_initial_tokens(
+            self,
+            messages,
+            tools=tools,
+            images=images,
+            videos=videos,
+            audios=audios,
+        )
 
     async def _run_ar(self, sampling_params: dict[str, Any], **kwargs) -> ARAgentLoopOutput:
         """Tokenize the optimizer instruction plus the raw user prompt."""

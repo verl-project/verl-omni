@@ -461,9 +461,12 @@ Its contract, in brief:
   `rollout.m × rollout.n` is the diffusion group size per raw prompt sample. 
   Validation repeats with `rollout.val_kwargs.m` and `rollout.val_kwargs.n`.
 - AR sampling lives under `actor_rollout_ref.rollout.ar.*`.
-- The reward config must define a function named `ar` with `weight: 0` — AR
-  reward is derived from the per-image `reward/ar` extras and the loop asserts
-  the zero weight (`verl_omni/agent_loop/composite_agent_loop.py`).
+- AR reward comes from the diffusion reward extras
+  (`verl_omni/agent_loop/composite_agent_loop.py`). Two configs are supported:
+  define a function named `ar` with `weight: 0` so AR uses the per-image
+  `reward/ar` extras (`validate_composite_policy_gradient_config` rejects any
+  other weight when the DiT is also trained), or omit that term and train AR
+  on the mean of `reward/combined` (the LTX DualGRPO recipes do this).
 - AR `position_ids` dispatch to the registered pipeline's
   `build_ar_position_ids` hook (`verl_omni/pipelines/model_base.py`).
 - The manager is `CompositeAgentLoopManager`

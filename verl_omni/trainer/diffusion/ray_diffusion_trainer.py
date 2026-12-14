@@ -127,6 +127,9 @@ def validate_composite_policy_gradient_config(config) -> None:
     also requires a non-dummy ``actor_rollout_ref.rollout.load_format``. Setting
     ``freeze_diffusion=true`` without ``composite_policy_gradient`` is rejected so the
     ordinary policy-gradient trainer cannot silently run a DiT actor update.
+
+    ``freeze_diffusion=false`` with a configured ``reward.reward_functions.ar`` term with non-zero weight is rejected.
+    Omitting ``reward.reward_functions.ar`` term is allowed to train AR on the mean of reward/combined.
     """
     trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
     train_ar = bool(OmegaConf.select(config, "actor_rollout_ref.model.train_ar", default=False))
@@ -143,6 +146,16 @@ def validate_composite_policy_gradient_config(config) -> None:
         raise ValueError(
             "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
         )
+    if not freeze_diffusion:
+        ar_cfg = OmegaConf.select(config, "reward.reward_functions.ar", default=None)
+        if ar_cfg is not None:
+            weight = float(ar_cfg.get("weight", 1.0))
+            if weight != 0:
+                raise ValueError(
+                    "reward.reward_functions.ar.weight must be 0 when actor_rollout_ref.model.freeze_diffusion "
+                    "is false, so the weighted AR score is not folded into the DiT reward/combined outcome; "
+                    f"got {weight!r}. Omit reward.reward_functions.ar to train AR on the mean of reward/combined."
+                )
     if freeze_diffusion:
         # Require pretrained DiT weights when weight sync cannot supply them.
         # ``str(None)`` is ``"None"`` and would slip past a substring check.

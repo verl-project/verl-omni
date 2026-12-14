@@ -16,7 +16,7 @@
 
 from typing import Any
 
-from verl.experimental.agent_loop.agent_loop import register
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase, register
 from verl.utils.ray_utils import get_event_loop
 from verl.utils.tokenizer import normalize_token_ids
 
@@ -60,7 +60,8 @@ class LTX2DiffusionSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
     async def process_multi_modal_info(self, messages: list[dict]) -> dict[str, Any]:
         """Extract VAE conditions independently of the text encoder's processor."""
         if self.processor is not None:
-            return await super().process_multi_modal_info(messages)
+            # Named call so a loop that is not a subclass can invoke this method.
+            return await AgentLoopBase.process_multi_modal_info(self, messages)
         media = await self.dataset_cls.process_multi_modal_info(messages, image_patch_size=14, config=self.data_config)
         return {
             key: value for key, value in zip(("images", "videos", "audios"), media, strict=True) if value is not None
