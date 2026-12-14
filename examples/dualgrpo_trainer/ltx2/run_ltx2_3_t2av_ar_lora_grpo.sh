@@ -16,14 +16,14 @@ NUM_GPUS=${NUM_GPUS:-4}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-100}
 
 if [[ "$LTX_TASK" == "ti2va" ]]; then
-    DATA_DIR=${DATA_DIR:-$WORKSPACE/data/ltx2_ti2va/verl_omni}
+    DATA_DIR=${DATA_DIR:-$WORKSPACE/data/ltx2_ti2va/verl_omni_dualgrpo}
     ROLLOUT_TP=${ROLLOUT_TP:-1}
     task_args=(
         actor_rollout_ref.rollout.pipeline.task=ti2va
         actor_rollout_ref.rollout.val_kwargs.pipeline.task=ti2va
     )
 elif [[ "$LTX_TASK" == "t2av" ]]; then
-    DATA_DIR=${DATA_DIR:-$WORKSPACE/data/vid_prompt/verl_omni}
+    DATA_DIR=${DATA_DIR:-$WORKSPACE/data/vid_prompt/verl_omni_dualgrpo}
     ROLLOUT_TP=${ROLLOUT_TP:-2}
     task_args=()
 else

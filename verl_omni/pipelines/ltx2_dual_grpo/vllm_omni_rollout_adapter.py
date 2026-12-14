@@ -29,8 +29,6 @@ from verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter import LTX23Pi
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 
-from .rollout_prompt import prepare_ltx2_dual_grpo_prompt
-
 __all__ = ["LTX23PipelineWithDualLogProb"]
 
 logger = logging.getLogger(__name__)
@@ -74,8 +72,6 @@ class LTX23PipelineWithDualLogProb(LTX23PipelineWithLogProb):
     media payload. ``stage=diffusion`` reuses the FlowGRPO forward on the
     rewritten prompt ids, including video and audio connector embeddings.
     """
-
-    prepare_diffusion_prompt = staticmethod(prepare_ltx2_dual_grpo_prompt)
 
     def _generate_text_response(
         self,

@@ -29,14 +29,10 @@ from verl_omni.agent_loop.diffusion_prompt import DiffusionPromptRequest
 from verl_omni.agent_loop.single_turn_agent_loop import (
     CompositeSingleTurnAgentLoop,
     DiffusionSingleTurnAgentLoop,
-    _prompt_keeping_original_media,
 )
+from verl_omni.agent_loop.utils import messages_to_text
 from verl_omni.pipelines.ltx2_dual_grpo.ar_training_adapter import LTX23DualGRPOAR
 from verl_omni.pipelines.ltx2_dual_grpo.diffusers_training_adapter import LTX23DualGRPO
-from verl_omni.pipelines.ltx2_dual_grpo.rollout_prompt import (
-    prefix_optimizer_prompt,
-    prepare_ltx2_dual_grpo_prompt,
-)
 from verl_omni.pipelines.ltx2_dual_grpo.vllm_omni_rollout_adapter import (
     LTX23PipelineWithDualLogProb,
     extract_revised_prompt,
@@ -44,6 +40,13 @@ from verl_omni.pipelines.ltx2_dual_grpo.vllm_omni_rollout_adapter import (
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import prepare_ltx2_prompt
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase, VllmOmniPipelineBase
+
+
+class _EmptyMediaDataset:
+    @classmethod
+    async def process_multi_modal_info(cls, messages, image_patch_size, config):
+        del cls, messages, image_patch_size, config
+        return None, None, None
 
 
 def _config(*, task=None):
@@ -105,24 +108,17 @@ def test_revised_prompt_falls_back_to_the_full_trace():
     assert extract_revised_prompt("no marker") == "no marker"
 
 
-def test_optimizer_prefix_is_raw_text_and_keeps_the_user_prompt():
-    prefixed = prefix_optimizer_prompt([{"role": "user", "content": "A fox in snow."}])
-    assert prefixed[0]["content"].endswith("A fox in snow.")
-    assert "Revised Prompt:" in prefixed[0]["content"]
-
-
-def test_dual_grpo_uses_the_shared_loop_and_prompt_hook():
+def test_dual_grpo_uses_the_shared_loop_and_ltx_prompt_hook():
     from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 
     hook = VllmOmniPipelineBase.get_class("LTX2Pipeline", "dual_grpo").prepare_diffusion_prompt
-    assert hook is prepare_ltx2_dual_grpo_prompt
-    assert hook is not prepare_ltx2_prompt
-    assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "flow_grpo").prepare_diffusion_prompt is prepare_ltx2_prompt
+    assert hook is prepare_ltx2_prompt
+    assert VllmOmniPipelineBase.get_class("LTX2Pipeline", "flow_grpo").prepare_diffusion_prompt is hook
     assert "ltx2_composite_single_turn_agent" not in _agent_loop_registry
     assert "composite_single_turn_agent" in _agent_loop_registry
 
 
-def _dual_prompt_request(loop, **overrides) -> DiffusionPromptRequest:
+def _ltx_prompt_request(loop, **overrides) -> DiffusionPromptRequest:
     def reject_multimodal_assert(_has_multi_modal: bool) -> None:
         raise AssertionError("LTX prompt preparation must not require a Continuous Token processor")
 
@@ -130,10 +126,10 @@ def _dual_prompt_request(loop, **overrides) -> DiffusionPromptRequest:
         "sampling_params": {},
         "raw_prompt": [{"role": "user", "content": "A fox in snow."}],
         "raw_negative_prompt": None,
-        "prompt_token_ids": [9, 9],
+        "prompt_token_ids": None,
         "tokenizer": MagicMock(return_value={"input_ids": [1, 2, 3]}),
         "processor": None,
-        "dataset_cls": None,
+        "dataset_cls": _EmptyMediaDataset,
         "data_config": {},
         "rollout_config": SimpleNamespace(prompt_length=128),
         "loop": loop,
@@ -144,68 +140,35 @@ def _dual_prompt_request(loop, **overrides) -> DiffusionPromptRequest:
     return DiffusionPromptRequest(**values)
 
 
-def test_dual_grpo_hook_prefixes_ar_text_and_keeps_the_diffusion_image():
+def test_ar_prompt_tokenizes_system_and_user_as_raw_text():
     calls = []
-    image = object()
+    system = "You are a Prompt Optimizer.\nPrompt:\n"
+    raw_prompt = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "A fox in snow."},
+    ]
 
     class Tokenizer:
         def __call__(self, text, **kwargs):
             calls.append((text, kwargs))
             return {"input_ids": [1, 2, 3]}
 
-    class Dataset:
-        @classmethod
-        async def process_multi_modal_info(cls, messages, image_patch_size, config):
-            del cls, image_patch_size, config
-            content = messages[0]["content"]
-            if not isinstance(content, list):
-                return None, None, None
-            images = [item["image"] for item in content if item.get("type") == "image"]
-            return images or None, None, None
-
-    original = [
-        {
-            "role": "user",
-            "content": [{"type": "image", "image": image}, {"type": "text", "text": "A fox in snow."}],
-        }
-    ]
-    revised = [{"role": "user", "content": "A quiet fox."}]
-
     async def run():
-        loop = asyncio.get_running_loop()
-        dataset = Dataset
-        ar = await prepare_ltx2_dual_grpo_prompt(
-            _dual_prompt_request(
-                loop,
+        return await prepare_ltx2_prompt(
+            _ltx_prompt_request(
+                asyncio.get_running_loop(),
                 tokenizer=Tokenizer(),
-                dataset_cls=dataset,
                 sampling_params={"stage": "ar"},
-                raw_prompt=original,
+                raw_prompt=raw_prompt,
             )
         )
-        merged = _prompt_keeping_original_media(original, revised)
-        diffusion = await prepare_ltx2_dual_grpo_prompt(
-            _dual_prompt_request(
-                loop,
-                tokenizer=Tokenizer(),
-                dataset_cls=dataset,
-                sampling_params={"stage": "diffusion"},
-                raw_prompt=merged,
-                prompt_token_ids=None,
-            )
-        )
-        return ar, diffusion, merged
 
-    ar, diffusion, merged = asyncio.run(run())
-    assert ar.prompt_ids == [1, 2, 3]
-    assert calls[0][0].startswith("You are a Prompt Optimizer")
+    prepared = asyncio.run(run())
+    assert prepared.prompt_ids == [1, 2, 3]
+    assert calls[0][0] == messages_to_text(raw_prompt)
+    assert calls[0][0].startswith(system)
     assert calls[0][0].endswith("A fox in snow.")
     assert calls[0][1]["add_special_tokens"] is True
-    assert ar.images is None
-    assert diffusion.prompt_ids == [1, 2, 3]
-    assert calls[1][0] == "A quiet fox."
-    assert diffusion.images == [image]
-    assert merged[0]["content"][0]["image"] is image
 
 
 def test_ar_stage_uses_the_prompt_hook_when_registered():
@@ -271,14 +234,38 @@ def test_ar_stage_keeps_continuous_token_prompts_without_a_hook():
     assert output.prompt_ids == [1, 2]
 
 
-def test_diffusion_stage_keeps_the_original_image_on_the_rewritten_prompt(monkeypatch):
-    image = {"type": "image", "image": object()}
-    original = [{"role": "user", "content": [image, {"type": "text", "text": "Animate."}]}]
+@pytest.mark.parametrize(
+    ("original", "expected_content"),
+    [
+        (
+            [
+                {"role": "system", "content": "You are a Prompt Optimizer.\nPrompt:\n"},
+                {"role": "user", "content": "Animate."},
+            ],
+            "A fox walks.",
+        ),
+        (
+            [
+                {"role": "system", "content": "You are a Prompt Optimizer.\nPrompt:\n"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": object()},
+                        {"type": "text", "text": "Animate."},
+                    ],
+                },
+            ],
+            None,
+        ),
+    ],
+)
+def test_diffusion_stage_uses_rewritten_user_prompt_without_system(monkeypatch, original, expected_content):
     seen = {}
+    refined = [{"role": "user", "content": "A fox walks."}]
 
     async def run_ar(sampling_params, **kwargs):
         del sampling_params, kwargs
-        return SimpleNamespace(refined_prompt=[{"role": "user", "content": "A fox walks."}])
+        return SimpleNamespace(refined_prompt=refined)
 
     async def diffusion_run(self, sampling_params, **kwargs):
         del self, sampling_params
@@ -296,10 +283,15 @@ def test_diffusion_stage_keeps_the_original_image_on_the_rewritten_prompt(monkey
 
     ar_output, diffusion_outputs = asyncio.run(run())
     assert diffusion_outputs == ["diffusion"]
-    assert ar_output.refined_prompt == [{"role": "user", "content": "A fox walks."}]
+    assert ar_output.refined_prompt == refined
     assert seen["prompt_token_ids"] == "missing"
-    assert seen["raw_prompt"][0]["content"][0] is image
-    assert seen["raw_prompt"][0]["content"][1] == {"type": "text", "text": "A fox walks."}
+    assert [message["role"] for message in seen["raw_prompt"]] == ["user"]
+    if expected_content is None:
+        image = original[1]["content"][0]
+        assert seen["raw_prompt"][0]["content"][0] is image
+        assert seen["raw_prompt"][0]["content"][1] == {"type": "text", "text": "A fox walks."}
+    else:
+        assert seen["raw_prompt"] == [{"role": "user", "content": expected_content}]
 
 
 def test_ar_stage_does_not_run_diffusion():

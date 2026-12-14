@@ -7,8 +7,12 @@ text-to-audio-video (T2AV) or post-train text encoder as the prompt rewriter onl
 The Gemma text encoder rewrites each prompt, then
 the LTX transformer samples joint audio-video with CPS transitions under
 vLLM-Omni. The v0 trainer (`trainer.use_v1=false`) runs the shared composite path
-(`composite_single_turn_agent`). LTX prompt tokenization uses
-`prepare_diffusion_prompt` on the DualGRPO rollout.
+(`composite_single_turn_agent`). DualGRPO parquet rows prepend the
+think-then-rewrite `SYSTEM_PROMPT` as a system message for rewriting prompt. 
+That system message is AR-only: Gemma rewrites from
+system + user, then DiT conditions on the rewritten user prompt alone
+(plus the original first-frame image for TI2VA). LTX raw-text tokenization
+uses the shared `prepare_diffusion_prompt` hook.
 
 For the Qwen-Image DualGRPO overview, see
 [DualGRPO Trainer](../../../docs/examples/dualgrpo_trainer.md). For the shared FlowGRPO denoising loss used
@@ -36,12 +40,27 @@ DiT LoRA targets match the LTX FlowGRPO list. Gemma LoRA uses
 
 ## Prepare data
 
-Use the same VidProM prompt split and parquet conversion as the LTX FlowGRPO
-recipe. Follow
-[Prepare data](../../../docs/examples/ltx2/flowgrpo_trainer_ltx2.md#prepare-data)
-in FlowGRPO recipe, then point `DATA_DIR` at
-`$WORKSPACE/data/vid_prompt/verl_omni` for T2AV task,
-or `$WORKSPACE/data/ltx2_ti2va/verl_omni` for TI2VA task.
+Download the same VidProM or TI2VA source splits as the LTX FlowGRPO recipe
+([Prepare data](../../../docs/examples/ltx2/flowgrpo_trainer_ltx2.md#prepare-data)),
+then convert with the DualGRPO scripts so each row carries the AR-only
+prompt-optimizer system prompt (`system` + `user`). The DiT stage uses only the
+rewritten user prompt, plus the original first-frame image for TI2VA. FlowGRPO
+parquet is not enough for these launchers.
+
+
+```bash
+# T2AV
+python3 examples/dualgrpo_trainer/ltx2/prepare_data.py \
+  --input_dir $WORKSPACE/data/vid_prompt \
+  --output_dir $WORKSPACE/data/vid_prompt/verl_omni_dualgrpo
+
+# TI2VA
+python3 examples/dualgrpo_trainer/ltx2/prepare_ti2va_data.py \
+  --input_dir $WORKSPACE/data/ltx2_ti2va \
+  --output_dir $WORKSPACE/data/ltx2_ti2va/verl_omni_dualgrpo
+```
+
+Point `DATA_DIR` at the DualGRPO output directory.
 
 ## Install reward dependencies
 
