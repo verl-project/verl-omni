@@ -70,7 +70,8 @@ def test_server_selects_one_generation_strategy(monkeypatch, output_mode, expect
 
 
 @pytest.mark.asyncio
-async def test_server_generate_delegates_without_changing_rpc_arguments():
+@pytest.mark.parametrize("prompt_extra", [None, {"prompt_text": "raw prompt"}])
+async def test_server_generate_delegates_without_changing_rpc_arguments(prompt_extra):
     server = object.__new__(server_module.vLLMOmniHttpServer)
     server._resume_event = asyncio.Event()
     server._resume_event.set()
@@ -91,6 +92,7 @@ async def test_server_generate_delegates_without_changing_rpc_arguments():
         extra_prompt_ids={"encoder": [5]},
         negative_extra_prompt_ids={"encoder": [6]},
         priority=2,
+        **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
     )
 
     assert result == "result"
@@ -107,6 +109,7 @@ async def test_server_generate_delegates_without_changing_rpc_arguments():
         extra_prompt_ids={"encoder": [5]},
         negative_extra_prompt_ids={"encoder": [6]},
         priority=2,
+        **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
     )
 
 

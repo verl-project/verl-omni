@@ -19,23 +19,25 @@ from pathlib import Path
 
 import pandas as pd
 
-_FRAME_MODES = {"first": ([0], 1), "last": ([-1], 1), "first_last": ([0, -1], 2)}
+_FRAME_MODES = {
+    "first": ([0], ("first_image",)),
+    "last": ([-1], ("last_image",)),
+    "first_last": ([0, -1], ("first_image", "last_image")),
+}
 
 
-def _image_names(example: dict, expected: int) -> list[str]:
+def _image_names(example: dict, keys: tuple[str, ...]) -> list[str]:
     names = example.get("images")
     if names is None:
-        names = [example["first_image"]]
-        if expected == 2:
-            names.append(example["last_image"])
+        names = [example[key] for key in keys]
     names = [str(name) for name in names]
-    if len(names) != expected:
-        raise ValueError(f"Expected {expected} condition image(s), got {names}.")
+    if len(names) != len(keys):
+        raise ValueError(f"Expected {len(keys)} condition image(s), got {names}.")
     return names
 
 
 def _convert_split(input_dir: Path, split: str, frame_mode: str, max_samples: int) -> pd.DataFrame:
-    frame_indices, expected_images = _FRAME_MODES[frame_mode]
+    frame_indices, image_keys = _FRAME_MODES[frame_mode]
     rows = []
     with (input_dir / f"{split}.jsonl").open(encoding="utf-8") as source:
         for index, line in enumerate(source):
@@ -45,14 +47,14 @@ def _convert_split(input_dir: Path, split: str, frame_mode: str, max_samples: in
             prompt = str(example["prompt"]).strip()
             if not prompt:
                 raise ValueError(f"Empty prompt at {split} row {index}.")
-            image_paths = [input_dir / name for name in _image_names(example, expected_images)]
+            image_paths = [input_dir / name for name in _image_names(example, image_keys)]
             missing = [str(path) for path in image_paths if not path.is_file()]
             if missing:
                 raise FileNotFoundError(f"Condition image(s) not found: {missing}")
             rows.append(
                 {
                     "data_source": "minimax_h3_fl2va",
-                    "prompt": [{"role": "user", "content": "<image>" * expected_images + prompt}],
+                    "prompt": [{"role": "user", "content": "<image>" * len(image_keys) + prompt}],
                     "ability": "frame_to_audio_video",
                     "images": [{"bytes": path.read_bytes()} for path in image_paths],
                     "reward_model": {"style": "model", "ground_truth": prompt},

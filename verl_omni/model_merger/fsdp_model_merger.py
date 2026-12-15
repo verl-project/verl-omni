@@ -14,6 +14,7 @@
 """Publish complete, audited Diffusers transformers with unchanged base components."""
 
 import inspect
+import math
 import os
 import shutil
 from collections.abc import Iterator, Mapping
@@ -353,6 +354,17 @@ def _h3_conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[st
     return plan
 
 
+def _pipeline_option_is_valid(value: object, expected: tuple) -> bool | None:
+    """Validate JSON constructor options, returning None for component parameters."""
+    if all(kind in (bool, int, float, str, type(None)) for kind in expected):
+        return type(value) in expected
+    if list[float] in expected and all(kind in (list[float], type(None)) for kind in expected):
+        if value is None:
+            return type(None) in expected
+        return isinstance(value, list) and all(type(item) in (int, float) and math.isfinite(item) for item in value)
+    return None
+
+
 def _check_pipeline(base: Path, architecture: str, component: str) -> None:
     import diffusers
     import transformers
@@ -378,8 +390,8 @@ def _check_pipeline(base: Path, architecture: str, component: str) -> None:
         value = config[key]
         expected = types[key]
         # Pipeline options (e.g. Wan boundary_ratio) are not component descriptors.
-        if all(kind in (bool, int, float, str, type(None)) for kind in expected):
-            if not any(type(value) is kind for kind in expected):
+        if (valid_option := _pipeline_option_is_valid(value, expected)) is not None:
+            if not valid_option:
                 raise ValueError(f"Invalid pipeline option: {key}")
             continue
         if value == [None, None] and key in optional and key != component:
@@ -734,6 +746,11 @@ class FSDPModelMerger(BaseModelMerger):
             raw_weights = self.iter_h3_native_weights(
                 source_shapes, source_config, native_mapping, native_shapes, lora_metadata
             )
+            fp32_keys = {
+                target
+                for target, (_, names) in _h3_conversion_plan(source_shapes).items()
+                if any(part in name.split(".") for name in names for part in keep_fp32)
+            }
             trained_weight_files = set(native_mapping.values())
             native_weight_name = "model.safetensors"
         else:
@@ -742,6 +759,7 @@ class FSDPModelMerger(BaseModelMerger):
             source_shapes, keep_fp32 = _transformer_schema(model_root, source_config_path, architecture)
             base_mapping = weight_files(model_root)
             raw_weights = self.iter_merged_weights(source_shapes, lora_metadata, base_mapping)
+            fp32_keys = {key for key in source_shapes if any(part in key.split(".") for part in keep_fp32)}
             trained_weight_files = set(base_mapping.values())
 
         for suffix in ("diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"):
@@ -753,7 +771,7 @@ class FSDPModelMerger(BaseModelMerger):
         def weights():
             for key, value in raw_weights:
                 if dtype is not None and value.is_floating_point() and key != "rope.inv_freq":
-                    effective_dtype = torch.float32 if any(part in key.split(".") for part in keep_fp32) else dtype
+                    effective_dtype = torch.float32 if key in fp32_keys else dtype
                     value = value.to(effective_dtype)
                     if not torch.isfinite(value).all():
                         raise ValueError(f"Requested cast produced non-finite weights: {key}")
