@@ -184,11 +184,12 @@ For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roo
 
 Use the [V1 rollout receipt comparator](../../tools/consistency_checking/README.md#compare-independent-v1-diffusion-rollouts)
 to compare latent, timestep, and rollout log-probability tensor receipts by row
-identity and check raw put submission order. The validated fixture runs two
-independent SD3.5 rollouts on one GPU with one worker and four fixed rows per
-rollout. It observes the payload at the TransferQueue write boundary when put
-returns normally. Trainer-side consumption and controller acknowledgement are
-outside this check.
+identity and check raw put submission order. The GPU comparison on base
+`0b4c8061` used two independent SD3.5 rollouts on one GPU with one worker and four
+fixed rows per rollout. Targeted CPU tests cover the later receipt wrapper and
+comparator changes. The probe observes the payload at the TransferQueue write
+boundary when `put` returns normally. Trainer-side consumption and controller
+acknowledgement are outside this check.
 
 ## Side Effects
 
