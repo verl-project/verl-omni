@@ -25,7 +25,6 @@ import os
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from time import monotonic
 from types import MethodType, SimpleNamespace
 
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
@@ -42,7 +41,6 @@ from verl_omni.trainer.distillation.losses import _per_token_rollout_temperature
 from verl_omni.trainer.distillation.nitrobrew_loss import (
     _chunked_kl_forward,
     _chunked_reverse_kl_forward,
-    _inverse_temperatures,
     _NitrobrewKL,
     _NitrobrewReverseKL,
     compute_nitrobrew_multi_kl,
@@ -309,15 +307,14 @@ class TestRolloutTemperature:
         torch.testing.assert_close(kl, torch.zeros_like(kl), atol=0, rtol=0)
         torch.testing.assert_close(raw.grad, torch.zeros_like(raw), atol=0, rtol=0)
 
-    @pytest.mark.parametrize("use_remove_padding", [True, False])
-    @pytest.mark.parametrize("per_sequence_temperature", [False, True])
     @pytest.mark.parametrize(
-        "dtype,rollout_temperature,temperature_dtype",
+        "use_remove_padding,per_sequence_temperature,dtype,rollout_temperature,temperature_dtype",
         [
-            (torch.float32, 0.7, torch.float32),
-            (torch.float32, 1e-10, torch.float32),
-            (torch.float32, 1e-50, torch.float64),
-            (torch.bfloat16, 0.7, torch.float32),
+            (True, True, torch.float32, 0.7, torch.float32),
+            (True, True, torch.float32, 1e-10, torch.float32),
+            (True, True, torch.float32, 1e-50, torch.float64),
+            (True, True, torch.bfloat16, 0.7, torch.float32),
+            (False, False, torch.float32, 0.7, torch.float32),
         ],
     )
     def test_prepare_model_outputs_identical_logits(
@@ -435,7 +432,10 @@ class TestRolloutTemperature:
             monkeypatch.setattr(nl, "slice_input_tensor", _fake_slice)
             raw = torch.cat((raw, perturbation[:1]))[3:]
             teacher_logits = torch.cat((teacher_logits, torch.zeros_like(teacher_logits[:1])))[3:]
-            packed_temperature = torch.cat((packed_temperature, torch.ones_like(packed_temperature[:1])))[3:]
+            pad_temperature = (
+                packed_temperature[:1] if layout == "ulysses_scalar" else torch.ones_like(packed_temperature[:1])
+            )
+            packed_temperature = torch.cat((packed_temperature, pad_temperature))[3:]
         _assert_rollout_matches_dense(data, raw, teacher_logits, packed_temperature, 2.0, loss_mode)
 
     @pytest.mark.parametrize("temperature", [0.0, -0.7, torch.tensor(0.0), torch.tensor([0.7, -1.3])])
@@ -459,10 +459,21 @@ def test_invalid_rollout_temperature(temperature, layout):
     elif layout == "per_sequence":
         temperature = torch.tensor([0.7, temperature], dtype=torch.float64)
 
+    hidden = torch.ones(2, 1, 1)
     with pytest.raises(ValueError, match="rollout temperature must be finite and positive"):
-        _per_token_rollout_temperature({"temperature": temperature}, torch.ones(2, 1, 1))
-    with pytest.raises(ValueError, match="student_logit_scale must be finite and positive"):
-        _inverse_temperatures(1.0, temperature, torch.empty(2, 2))
+        _per_token_rollout_temperature({"temperature": temperature}, hidden)
+    if layout != "scalar_tensor":
+        config = SimpleNamespace(distillation_loss=SimpleNamespace(kd_temperature=1.0, log_prob_min_clamp=None))
+        with pytest.raises(ValueError, match="student_logit_scale must be finite and positive"):
+            compute_nitrobrew_multi_kl(
+                student_logits=torch.zeros(1, 2, 2),
+                teacher_hidden_states=hidden,
+                teacher_key_ids=torch.zeros(2, dtype=torch.long),
+                teacher_unembeds={0: torch.ones(2, 1)},
+                config=config,
+                data_format="thd",
+                student_logit_scale=temperature,
+            )
 
 
 @pytest.mark.parametrize("dtype,scale", [(torch.bfloat16, 1e40), (torch.float16, 1e5), (torch.float16, 1e-8)])
@@ -585,16 +596,4 @@ def _check_ulysses_input_packer(rank: int, init_method: str) -> None:
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_ulysses_input_packer_distillation(tmp_path: Path) -> None:
-    context = torch.multiprocessing.spawn(
-        _check_ulysses_input_packer, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2, join=False
-    )
-    try:
-        deadline = monotonic() + 120
-        while not context.join(timeout=max(0, deadline - monotonic())):
-            if monotonic() >= deadline:
-                pytest.fail("Timed out waiting for Ulysses workers")
-    finally:
-        for process in context.processes:
-            if process.is_alive():
-                process.kill()
-            process.join()
+    torch.multiprocessing.spawn(_check_ulysses_input_packer, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2)

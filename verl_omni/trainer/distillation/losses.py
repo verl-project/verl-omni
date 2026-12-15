@@ -89,9 +89,6 @@ def _compute_nitrobrew_in_logits_processor(
 
     key_ids = _per_token_teacher_key_ids(data, teacher_hidden_states, key_to_id)
     rollout_temperature = _per_token_rollout_temperature(data, teacher_hidden_states)
-    kernel_kwargs = {}
-    if isinstance(rollout_temperature, torch.Tensor) or rollout_temperature != 1.0:
-        kernel_kwargs["student_logit_scale"] = rollout_temperature
 
     fn = compute_nitrobrew_multi_reverse_kl if reverse else compute_nitrobrew_multi_kl
     return fn(
@@ -101,7 +98,7 @@ def _compute_nitrobrew_in_logits_processor(
         teacher_unembeds=unembeds,
         config=distillation_config,
         data_format=data_format,
-        **kernel_kwargs,
+        student_logit_scale=rollout_temperature,
     )
 
 

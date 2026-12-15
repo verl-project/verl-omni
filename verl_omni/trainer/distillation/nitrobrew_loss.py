@@ -33,43 +33,6 @@ from verl.workers.config import DistillationConfig
 _CHUNK_V: int = 1024
 
 
-def _inverse_temperatures(
-    temperature: float,
-    student_logit_scale: float | torch.Tensor,
-    student_logits: torch.Tensor,
-) -> tuple[float, float | torch.Tensor]:
-    inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
-    if isinstance(student_logit_scale, torch.Tensor):
-        if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-        effective_scale: float | torch.Tensor = (
-            student_logit_scale.to(device=student_logits.device, dtype=torch.float64)
-            .clamp(min=1e-8)
-            .to(student_logits.dtype)
-            .float()
-            .unsqueeze(-1)
-        )
-        if not (torch.isfinite(effective_scale) & (effective_scale > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    elif not (math.isfinite(student_logit_scale) and student_logit_scale > 0.0):
-        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    elif student_logit_scale == 1.0:
-        effective_scale = 1.0
-    else:
-        effective_scale = float(
-            torch.tensor(max(float(student_logit_scale), 1e-8), dtype=student_logits.dtype).float().item()
-        )
-        if not (math.isfinite(effective_scale) and effective_scale > 0.0):
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    inv_T_student = effective_scale * inv_T_teacher
-    if isinstance(inv_T_student, torch.Tensor):
-        if not (torch.isfinite(inv_T_student) & (inv_T_student > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    elif not (math.isfinite(inv_T_student) and inv_T_student > 0.0):
-        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    return inv_T_teacher, inv_T_student
-
-
 def _student_logsumexp(student_logits: torch.Tensor, inv_T_student: float | torch.Tensor, chunk_V: int) -> torch.Tensor:
     """Stable online logsumexp of the temperature-scaled student logits."""
     N = student_logits.shape[0]
@@ -115,7 +78,7 @@ def _chunked_kl_forward(
     chunk_V: int = _CHUNK_V,
     temperature: float = 1.0,
     log_prob_min_clamp: float | None = None,
-    student_logit_scale: float | torch.Tensor = 1.0,
+    inv_T_student: float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-pass chunked forward.
 
@@ -130,7 +93,9 @@ def _chunked_kl_forward(
     z_f = z.float()
     # native dtype on device; the fp32 cast happens per chunk slice below
     W_dev = W.to(device=device)
-    inv_T_teacher, inv_T_student = _inverse_temperatures(temperature, student_logit_scale, student_logits)
+    inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
+    if inv_T_student is None:
+        inv_T_student = inv_T_teacher
     if inv_T_teacher != 1.0:
         z_f = z_f * inv_T_teacher
     scale_student = isinstance(inv_T_student, torch.Tensor) or inv_T_student != 1.0
@@ -200,7 +165,19 @@ class _NitrobrewKL(torch.autograd.Function):
     """KL(p_T || p_S) with chunked forward and backward over vocab axis."""
 
     @staticmethod
-    def forward(ctx, z, W, student_logits, chunk_V, temperature=1.0, log_prob_min_clamp=None, student_logit_scale=1.0):
+    def forward(
+        ctx,
+        z,
+        W,
+        student_logits,
+        chunk_V,
+        temperature=1.0,
+        log_prob_min_clamp=None,
+        inv_T_student: float | torch.Tensor | None = None,
+    ):
+        inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
+        if inv_T_student is None:
+            inv_T_student = inv_T_teacher
         kl, t_lse, s_lse, t_unc = _chunked_kl_forward(
             z,
             W,
@@ -208,22 +185,22 @@ class _NitrobrewKL(torch.autograd.Function):
             chunk_V,
             temperature,
             log_prob_min_clamp,
-            student_logit_scale,
+            inv_T_student,
         )
-        scale_tensor = student_logit_scale if isinstance(student_logit_scale, torch.Tensor) else None
-        ctx.save_for_backward(z, W, student_logits, t_lse, s_lse, t_unc, scale_tensor)
-        ctx.student_logit_scale = student_logit_scale if scale_tensor is None else None
+        inv_T_student_tensor = inv_T_student if isinstance(inv_T_student, torch.Tensor) else None
+        ctx.save_for_backward(z, W, student_logits, t_lse, s_lse, t_unc, inv_T_student_tensor)
+        ctx.inv_T_student = inv_T_student if inv_T_student_tensor is None else None
         ctx.chunk_V = chunk_V
-        ctx.temperature = temperature
+        ctx.inv_T_teacher = inv_T_teacher
         ctx.log_prob_min_clamp = log_prob_min_clamp
         return kl
 
     @staticmethod
     def backward(ctx, grad_output):
-        z, W, student_logits, t_lse, s_lse, t_unc, scale_tensor = ctx.saved_tensors
+        z, W, student_logits, t_lse, s_lse, t_unc, inv_T_student_tensor = ctx.saved_tensors
         chunk_V = ctx.chunk_V
-        temperature = ctx.temperature
-        student_logit_scale = ctx.student_logit_scale if scale_tensor is None else scale_tensor
+        inv_T_teacher = ctx.inv_T_teacher
+        inv_T_student = ctx.inv_T_student if inv_T_student_tensor is None else inv_T_student_tensor
         clamp = ctx.log_prob_min_clamp
         N, V = student_logits.shape
         device = z.device
@@ -231,7 +208,6 @@ class _NitrobrewKL(torch.autograd.Function):
         z_f = z.float()
         # native dtype on device; the fp32 cast happens per chunk slice below
         W_dev = W.to(device=device)
-        inv_T_teacher, inv_T_student = _inverse_temperatures(temperature, student_logit_scale, student_logits)
         if inv_T_teacher != 1.0:
             z_f = z_f * inv_T_teacher
         scale_student = isinstance(inv_T_student, torch.Tensor) or inv_T_student != 1.0
@@ -294,7 +270,7 @@ def _chunked_reverse_kl_forward(
     student_logits: torch.Tensor,  # (N, V)
     chunk_V: int = _CHUNK_V,
     temperature: float = 1.0,
-    student_logit_scale: float | torch.Tensor = 1.0,
+    inv_T_student: float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked reverse KL forward. Returns (kl, t_lse, s_lse) all (N,) float32."""
     N = z.shape[0]
@@ -304,7 +280,9 @@ def _chunked_reverse_kl_forward(
     z_f = z.float()
     # native dtype on device; the fp32 cast happens per chunk slice below
     W_dev = W.to(device=device)
-    inv_T_teacher, inv_T_student = _inverse_temperatures(temperature, student_logit_scale, student_logits)
+    inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
+    if inv_T_student is None:
+        inv_T_student = inv_T_teacher
     if inv_T_teacher != 1.0:
         z_f = z_f * inv_T_teacher
     scale_student = isinstance(inv_T_student, torch.Tensor) or inv_T_student != 1.0
@@ -358,27 +336,29 @@ class _NitrobrewReverseKL(torch.autograd.Function):
     """KL(p_S || p_T) with chunked forward and backward over vocab axis."""
 
     @staticmethod
-    def forward(ctx, z, W, student_logits, chunk_V, temperature=1.0, student_logit_scale=1.0):
-        kl, t_lse, s_lse = _chunked_reverse_kl_forward(z, W, student_logits, chunk_V, temperature, student_logit_scale)
-        scale_tensor = student_logit_scale if isinstance(student_logit_scale, torch.Tensor) else None
-        ctx.save_for_backward(z, W, student_logits, t_lse, s_lse, kl, scale_tensor)
-        ctx.student_logit_scale = student_logit_scale if scale_tensor is None else None
+    def forward(ctx, z, W, student_logits, chunk_V, temperature=1.0, inv_T_student: float | torch.Tensor | None = None):
+        inv_T_teacher = 1.0 / temperature if temperature != 0.0 else 1.0
+        if inv_T_student is None:
+            inv_T_student = inv_T_teacher
+        kl, t_lse, s_lse = _chunked_reverse_kl_forward(z, W, student_logits, chunk_V, temperature, inv_T_student)
+        inv_T_student_tensor = inv_T_student if isinstance(inv_T_student, torch.Tensor) else None
+        ctx.save_for_backward(z, W, student_logits, t_lse, s_lse, kl, inv_T_student_tensor)
+        ctx.inv_T_student = inv_T_student if inv_T_student_tensor is None else None
         ctx.chunk_V = chunk_V
-        ctx.temperature = temperature
+        ctx.inv_T_teacher = inv_T_teacher
         return kl
 
     @staticmethod
     def backward(ctx, grad_output):
-        z, W, student_logits, t_lse, s_lse, kl, scale_tensor = ctx.saved_tensors
+        z, W, student_logits, t_lse, s_lse, kl, inv_T_student_tensor = ctx.saved_tensors
         chunk_V = ctx.chunk_V
-        temperature = ctx.temperature
-        student_logit_scale = ctx.student_logit_scale if scale_tensor is None else scale_tensor
+        inv_T_teacher = ctx.inv_T_teacher
+        inv_T_student = ctx.inv_T_student if inv_T_student_tensor is None else inv_T_student_tensor
         N, V = student_logits.shape
 
         z_f = z.float()
         # native dtype on device; the fp32 cast happens per chunk slice below
         W_dev = W.to(device=z.device)
-        inv_T_teacher, inv_T_student = _inverse_temperatures(temperature, student_logit_scale, student_logits)
         if inv_T_teacher != 1.0:
             z_f = z_f * inv_T_teacher
         scale_student = isinstance(inv_T_student, torch.Tensor) or inv_T_student != 1.0
@@ -470,32 +450,39 @@ def _grouped_nitrobrew_kl(
     out = torch.full((T_sp,), float("nan"), dtype=torch.float32, device=device)
 
     key_ids = teacher_key_ids.to(device=device, dtype=torch.long)
+    inv_T_teacher = 1.0 / loss_config.kd_temperature if loss_config.kd_temperature != 0.0 else 1.0
+    inv_T_student: float | torch.Tensor
     if isinstance(student_logit_scale, torch.Tensor):
         assert student_logit_scale.shape == key_ids.shape, "student_logit_scale must match packed teacher_key_ids"
-        if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-        student_logit_scale = (
-            student_logit_scale.to(device=device, dtype=torch.float64).clamp(min=1e-8).to(dtype=torch.float32)
+        scale: float | torch.Tensor = (
+            student_logit_scale if student_logit_scale.is_floating_point() else student_logit_scale.float()
         )
-        if not (torch.isfinite(student_logit_scale) & (student_logit_scale > 0)).all():
+        effective_scale: float | torch.Tensor = (
+            torch.where(scale > 0, scale.clamp(min=1e-8), 0.0).to(device=device, dtype=s_flat.dtype).float()
+        )
+        inv_T_student = effective_scale * inv_T_teacher
+        if not (torch.isfinite(inv_T_student) & (inv_T_student > 0)).all():
             raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    elif not (
-        math.isfinite(student_logit_scale)
-        and student_logit_scale > 0.0
-        and student_logit_scale <= torch.finfo(torch.float32).max
-    ):
-        raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
     else:
-        student_logit_scale = max(float(student_logit_scale), 1e-8)
+        if student_logit_scale == 1.0:
+            inv_T_student = inv_T_teacher
+        else:
+            scale = float(student_logit_scale)
+            if not (math.isfinite(scale) and scale > 0.0):
+                raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+            effective_scale = float(torch.tensor(max(scale, 1e-8), dtype=s_flat.dtype).float().item())
+            inv_T_student = effective_scale * inv_T_teacher
+        if inv_T_student != 1.0:
+            inv_T_student = float(torch.tensor(inv_T_student, dtype=torch.float32).item())
+        if not (math.isfinite(inv_T_student) and inv_T_student > 0.0):
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
     sp_size = get_ulysses_sequence_parallel_world_size()
     if sp_size > 1:
-        pad_size = (-key_ids.numel()) % sp_size
-        if pad_size and not isinstance(student_logit_scale, torch.Tensor) and student_logit_scale != 1.0:
-            student_logit_scale = torch.full_like(key_ids, student_logit_scale, dtype=torch.float32)
-        if isinstance(student_logit_scale, torch.Tensor):
+        if isinstance(inv_T_student, torch.Tensor):
+            pad_size = (-key_ids.numel()) % sp_size
             if pad_size:
-                student_logit_scale = torch.cat((student_logit_scale, student_logit_scale.new_ones(pad_size)))
-            student_logit_scale = slice_input_tensor(student_logit_scale.unsqueeze(0), dim=1).squeeze(0)
+                inv_T_student = torch.cat((inv_T_student, inv_T_student.new_full((pad_size,), inv_T_teacher)))
+            inv_T_student = slice_input_tensor(inv_T_student.unsqueeze(0), dim=1).squeeze(0)
         # ``z`` was sharded to the local Ulysses slice in _unpack_hidden_states,
         # but the key ids were built over the full packed length — shard them
         # with the same boundaries before the row-count check.
@@ -513,8 +500,8 @@ def _grouped_nitrobrew_kl(
             z_g, s_g, out_mask = z_flat, s_flat, slice(None)
         else:
             z_g, s_g, out_mask = z_flat[mask], s_flat[mask], mask
-        scale_g = (
-            student_logit_scale[out_mask] if isinstance(student_logit_scale, torch.Tensor) else student_logit_scale
+        inv_T_student_g = (
+            inv_T_student[out_mask].unsqueeze(-1) if isinstance(inv_T_student, torch.Tensor) else inv_T_student
         )
         if reverse:
             kl = fn.apply(
@@ -523,7 +510,7 @@ def _grouped_nitrobrew_kl(
                 s_g,
                 _CHUNK_V,
                 loss_config.kd_temperature,
-                scale_g,
+                inv_T_student_g,
             )
         else:
             kl = fn.apply(
@@ -533,7 +520,7 @@ def _grouped_nitrobrew_kl(
                 _CHUNK_V,
                 loss_config.kd_temperature,
                 loss_config.log_prob_min_clamp,
-                scale_g,
+                inv_T_student_g,
             )
         out[out_mask] = kl
 

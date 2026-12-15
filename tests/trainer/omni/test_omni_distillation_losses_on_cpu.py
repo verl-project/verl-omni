@@ -46,6 +46,7 @@ class TestLogitsProcessorDispatch:
             teacher_unembeds=None,
             config=None,
             data_format=None,
+            student_logit_scale=1.0,
         ):
             called["called"] = True
             assert student_logits.shape == (1, 4, 32)
@@ -155,6 +156,7 @@ class TestMultiTeacherRouting:
             teacher_unembeds=None,
             config=None,
             data_format=None,
+            student_logit_scale=1.0,
         ):
             received["key_ids"] = teacher_key_ids
             received["unembeds"] = teacher_unembeds
