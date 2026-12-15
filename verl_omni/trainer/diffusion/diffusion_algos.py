@@ -2402,6 +2402,36 @@ class DiffusionARTLoss(DiffusionLossFn):
         actor_cfg = config.actor_rollout_ref.actor
         rollout_cfg = config.actor_rollout_ref.rollout
         problems = _old_adapter_config_problems(config, "diffusion_art", "DiffusionART", "DiffusionART has no KL term")
+        problems += DiffusionARTLoss._old_policy_problems(algorithm_cfg, actor_cfg)
+        problems += DiffusionARTLoss._rollout_problems(algorithm_cfg, rollout_cfg)
+        problems += DiffusionARTLoss._v1_trainer_problems(config)
+        problems += DiffusionARTLoss._modality_routing_problems(config)
+        if bool(algorithm_cfg.get("paired_preference", False)):
+            problems.append(
+                "algorithm.paired_preference must be False (the trainers double the mini batch for it, which the "
+                "per-rank micro-batching check below does not model; DiffusionART's pairwise variant is "
+                "algorithm.art_pairwise_reward)"
+            )
+        problems += DiffusionARTLoss._guidance_scale_problems(config)
+        problems += DiffusionARTLoss._batch_split_problems(config, algorithm_cfg, actor_cfg, rollout_cfg)
+        problems += DiffusionARTLoss._timestep_selection_problems(config, algorithm_cfg)
+        if problems:
+            raise ValueError("DiffusionART config is not supported: " + "; ".join(problems) + ".")
+
+        update_prompts = int(config.data.train_batch_size)
+        mini = int(actor_cfg.ppo_mini_batch_size)
+        if update_prompts != 2 * mini:
+            logger.warning(
+                "DiffusionART (paper Sec. 4.2) applies two disjoint updates per rollout batch, i.e. "
+                "ppo_mini_batch_size = prompts per update / 2; got ppo_mini_batch_size=%d for %d prompts.",
+                mini,
+                update_prompts,
+            )
+
+    @staticmethod
+    def _old_policy_problems(algorithm_cfg: Any, actor_cfg: Any) -> list[str]:
+        """Settings under which the rollout policy is not the exact old policy, used once per rollout."""
+        problems: list[str] = []
         if algorithm_cfg.get("old_policy_decay_schedule", "copy") != "copy":
             problems.append(
                 "algorithm.old_policy_decay_schedule must be copy (the rollout policy is the exact old policy)"
@@ -2414,6 +2444,12 @@ class DiffusionARTLoss(DiffusionLossFn):
             problems.append(
                 "actor_rollout_ref.actor.ppo_epochs must be 1 (each visited state is used once per rollout)"
             )
+        return problems
+
+    @staticmethod
+    def _rollout_problems(algorithm_cfg: Any, rollout_cfg: Any) -> list[str]:
+        """Rollout settings that do not give ``n >= 2`` deterministic ODE trajectories per prompt."""
+        problems: list[str] = []
         if int(rollout_cfg.n) < 2:
             problems.append("actor_rollout_ref.rollout.n must be >= 2 (the guidance is a per-prompt covariance)")
         elif bool(algorithm_cfg.get("art_pairwise_reward", False)) and int(rollout_cfg.n) % 2:
@@ -2435,6 +2471,12 @@ class DiffusionARTLoss(DiffusionLossFn):
                     f"actor_rollout_ref.rollout.algo.{key} must be null (the DiffusionART rollout records every "
                     "ODE transition, so an SDE window would be ignored)"
                 )
+        return problems
+
+    @staticmethod
+    def _v1_trainer_problems(config: Any) -> list[str]:
+        """v1-trainer modes that break complete groups or serve rollouts of an older policy."""
+        problems: list[str] = []
         if bool(OmegaConf.select(config, "trainer.use_v1", default=False)):
             if not OmegaConf.select(config, "trainer.v1.sampler.drop_incomplete_groups", default=False):
                 problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
@@ -2443,6 +2485,12 @@ class DiffusionARTLoss(DiffusionLossFn):
                     "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
                     "older policy than the old adapter that recomputes v_old)"
                 )
+        return problems
+
+    @staticmethod
+    def _modality_routing_problems(config: Any) -> list[str]:
+        """Audio-video reward routing that leaves one of the two latents without a reward."""
+        problems: list[str] = []
         # Audio-video routing (the only models it applies to): once any reward is routed, both latents need one,
         # which prepare_actor_batch otherwise discovers only after the first rollout.
         routing = DiffusionARTLoss._configured_routing(config, ("video", "audio"))
@@ -2452,12 +2500,12 @@ class DiffusionARTLoss(DiffusionLossFn):
                     f"no reward is routed to the {modality} latents; set algorithm.art_modality_reward_weights."
                     f"{modality} or reward.reward_functions.*.routing_weights.{modality}"
                 )
-        if bool(algorithm_cfg.get("paired_preference", False)):
-            problems.append(
-                "algorithm.paired_preference must be False (the trainers double the mini batch for it, which the "
-                "per-rank micro-batching check below does not model; DiffusionART's pairwise variant is "
-                "algorithm.art_pairwise_reward)"
-            )
+        return problems
+
+    @staticmethod
+    def _guidance_scale_problems(config: Any) -> list[str]:
+        """Training-side guidance scales that differ from the rollout's (``v_old`` is recomputed in training)."""
+        problems: list[str] = []
         for key in ("guidance_scale", "true_cfg_scale"):
             raw, effective = {}, {}
             for side in ("model", "rollout"):
@@ -2470,6 +2518,12 @@ class DiffusionARTLoss(DiffusionLossFn):
                     f"actor_rollout_ref.rollout.pipeline.{key}={raw['rollout']} (applied scales "
                     f"{effective['model']} vs {effective['rollout']}; v_old is recomputed by the training forward)"
                 )
+        return problems
+
+    @staticmethod
+    def _batch_split_problems(config: Any, algorithm_cfg: Any, actor_cfg: Any, rollout_cfg: Any) -> list[str]:
+        """Mini- and micro-batch sizes the engine or the per-prompt update split cannot divide."""
+        problems: list[str] = []
         # Micro-batching: each rank receives ppo_mini_batch_size * n / dp samples per mini batch and the engine
         # (verl prepare_micro_batches, force_group_size defaults to 1) asserts that this count is divisible by
         # ppo_micro_batch_size_per_gpu -- after the first rollout, so check it here. ART guidance is per sample, so
@@ -2489,7 +2543,7 @@ class DiffusionARTLoss(DiffusionLossFn):
                 f"{actor_cfg.ppo_mini_batch_size} x rollout.n {n} / dp {dp_size}), which must be divisible by "
                 f"ppo_micro_batch_size_per_gpu={micro}; set it to a divisor of {per_gpu} or raise ppo_mini_batch_size"
             )
-        # Only separate_async splits a rollout batch across parameter syncs, and it is rejected above.
+        # Only separate_async splits a rollout batch across parameter syncs, and _v1_trainer_problems rejects it.
         update_prompts = int(config.data.train_batch_size)
         mini = int(actor_cfg.ppo_mini_batch_size)
         num_updates = update_prompts // mini if update_prompts % mini == 0 else 1
@@ -2506,6 +2560,12 @@ class DiffusionARTLoss(DiffusionLossFn):
                     "actor_rollout_ref.actor.shuffle must be False when algorithm.art_split_groups_across_updates is "
                     "true (shuffling would undo the per-prompt update split)"
                 )
+        return problems
+
+    @staticmethod
+    def _timestep_selection_problems(config: Any, algorithm_cfg: Any) -> list[str]:
+        """``art_timestep_selection`` values, and Flash settings, that the batch preparation cannot honour."""
+        problems: list[str] = []
         selection = algorithm_cfg.get("art_timestep_selection", "configured")
         if selection not in ("configured", "high_noise"):
             problems.append(f"algorithm.art_timestep_selection must be configured or high_noise, got {selection!r}")
@@ -2523,16 +2583,7 @@ class DiffusionARTLoss(DiffusionLossFn):
                         f"art_timestep_selection=high_noise needs 4 eligible ODE positions; rollout.pipeline."
                         f"num_inference_steps={steps} leaves {eligible}"
                     )
-        if problems:
-            raise ValueError("DiffusionART config is not supported: " + "; ".join(problems) + ".")
-
-        if update_prompts != 2 * mini:
-            logger.warning(
-                "DiffusionART (paper Sec. 4.2) applies two disjoint updates per rollout batch, i.e. "
-                "ppo_mini_batch_size = prompts per update / 2; got ppo_mini_batch_size=%d for %d prompts.",
-                mini,
-                update_prompts,
-            )
+        return problems
 
     @staticmethod
     def _sample_records(
@@ -2746,6 +2797,62 @@ class DiffusionARTLoss(DiffusionLossFn):
             routed[modality] = components @ vector
         return routed, (components, names)
 
+    @staticmethod
+    def _check_rollout_batch(batch: DataProto, reward_tensor: torch.Tensor) -> None:
+        """Require the ``uid``, the full trajectory of a ``diffusion_art`` rollout and a ``(B,)`` reward."""
+        if "uid" not in batch.non_tensor_batch:
+            raise ValueError("DiffusionART actor batch requires `uid` in non_tensor_batch.")
+        for key in ("all_latents", "all_timesteps"):
+            if key not in batch.batch.keys():
+                raise ValueError(f"DiffusionART actor batch requires `{key}` from the diffusion_art rollout adapter.")
+        if reward_tensor.ndim != 1:
+            raise ValueError(f"DiffusionART expects a (B,) reward tensor, got {tuple(reward_tensor.shape)}.")
+
+    @classmethod
+    def _train_step_index(
+        cls, batch: DataProto, algorithm_cfg: Any, actor_cfg: Any, num_steps: int, batch_size: int, step_seed: int
+    ) -> torch.Tensor:
+        """Indices ``(B, S)`` of the ODE positions to train, drawn from the eligible pool."""
+        pool = num_steps - 1 if algorithm_cfg.get("art_exclude_final_step", True) and num_steps > 1 else num_steps
+        if algorithm_cfg.get("art_timestep_selection", "configured") == "high_noise":
+            # DiffusionART-Flash: two of the first four ODE positions, one pair per rollout for every row and rank.
+            if pool < 4:
+                raise ValueError(
+                    f"art_timestep_selection=high_noise needs 4 eligible ODE positions, the rollout has {pool}."
+                )
+            positions = art_high_noise_positions(int(actor_cfg.data_loader_seed), cls._rollout_attempt(batch))
+            return torch.tensor(positions, dtype=torch.long).repeat(batch_size, 1)
+        # Fresh random subset of ODE positions per rollout batch (paper Algorithm 1); DiffusionNFT reseeds the
+        # same helper with the fixed data_loader_seed every step, which would train the same positions each step.
+        return DiffusionNFTLoss._select_train_timesteps(
+            torch.arange(pool).expand(batch_size, -1),
+            timestep_fraction=algorithm_cfg.timestep_fraction,
+            seed=step_seed,
+        )
+
+    @staticmethod
+    def _attach_segment_timesteps(
+        batch: DataProto, all_timesteps: torch.Tensor, step_index: torch.Tensor, num_segments: int
+    ) -> None:
+        """Gather the per-segment flow times at the trained positions when the rollout published them."""
+        segment_timesteps = batch.batch.get("all_segment_timesteps", None)
+        if segment_timesteps is None:
+            return
+        # (B, T, K) per-segment flow times (modalities on different sigma grids); same gather as the shared timesteps.
+        if segment_timesteps.shape[:2] != all_timesteps.shape or segment_timesteps.ndim != 3:
+            raise ValueError(
+                "all_segment_timesteps must have shape (B, T, n_segments) matching all_timesteps, got "
+                f"{tuple(segment_timesteps.shape)} vs {tuple(all_timesteps.shape)}."
+            )
+        if segment_timesteps.shape[-1] != num_segments:
+            raise ValueError(
+                f"all_segment_timesteps has {segment_timesteps.shape[-1]} columns for {num_segments} segment(s)."
+            )
+        segment_next = torch.cat([segment_timesteps[:, 1:], torch.zeros_like(segment_timesteps[:, :1])], dim=1)
+        segment_index = step_index.unsqueeze(-1).expand(-1, -1, segment_timesteps.shape[-1])
+        batch.batch["train_segment_timesteps"] = segment_timesteps.gather(1, segment_index)
+        batch.batch["train_segment_timesteps_next"] = segment_next.gather(1, segment_index)
+
     @classmethod
     def prepare_actor_batch(
         cls,
@@ -2777,14 +2884,8 @@ class DiffusionARTLoss(DiffusionLossFn):
         """
         algorithm_cfg = config.algorithm
         actor_cfg = config.actor_rollout_ref.actor
-        if "uid" not in batch.non_tensor_batch:
-            raise ValueError("DiffusionART actor batch requires `uid` in non_tensor_batch.")
-        for key in ("all_latents", "all_timesteps"):
-            if key not in batch.batch.keys():
-                raise ValueError(f"DiffusionART actor batch requires `{key}` from the diffusion_art rollout adapter.")
+        cls._check_rollout_batch(batch, reward_tensor)
         batch_metrics: dict[str, Any] = {}
-        if reward_tensor.ndim != 1:
-            raise ValueError(f"DiffusionART expects a (B,) reward tensor, got {tuple(reward_tensor.shape)}.")
         components = cls._component_matrix(batch)
         if components is not None:
             batch_metrics.update(cls.reward_summaries(*components))
@@ -2857,23 +2958,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             except (OSError, TypeError, ValueError) as exc:  # diagnostics must never abort a training step
                 logger.warning("DiffusionART: could not write per-sample records to %s: %s", sample_log_dir, exc)
 
-        pool = num_steps - 1 if algorithm_cfg.get("art_exclude_final_step", True) and num_steps > 1 else num_steps
-        if algorithm_cfg.get("art_timestep_selection", "configured") == "high_noise":
-            # DiffusionART-Flash: two of the first four ODE positions, one pair per rollout for every row and rank.
-            if pool < 4:
-                raise ValueError(
-                    f"art_timestep_selection=high_noise needs 4 eligible ODE positions, the rollout has {pool}."
-                )
-            positions = art_high_noise_positions(int(actor_cfg.data_loader_seed), cls._rollout_attempt(batch))
-            step_index = torch.tensor(positions, dtype=torch.long).repeat(batch_size, 1)
-        else:
-            # Fresh random subset of ODE positions per rollout batch (paper Algorithm 1); DiffusionNFT reseeds the
-            # same helper with the fixed data_loader_seed every step, which would train the same positions each step.
-            step_index = DiffusionNFTLoss._select_train_timesteps(
-                torch.arange(pool).expand(batch_size, -1),
-                timestep_fraction=algorithm_cfg.timestep_fraction,
-                seed=step_seed,
-            )
+        step_index = cls._train_step_index(batch, algorithm_cfg, actor_cfg, num_steps, batch_size, step_seed)
         num_train = step_index.shape[1]
         next_timesteps = torch.cat([all_timesteps[:, 1:], torch.zeros_like(all_timesteps[:, :1])], dim=1)
         latent_index = step_index.view(batch_size, num_train, *([1] * (states.ndim - 2))).expand(
@@ -2891,22 +2976,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             batch.batch["train_latents_next"] = next_states.gather(1, latent_index)
         batch.batch["train_timesteps"] = all_timesteps.gather(1, step_index)
         batch.batch["train_timesteps_next"] = next_timesteps.gather(1, step_index)
-        segment_timesteps = batch.batch.get("all_segment_timesteps", None)
-        if segment_timesteps is not None:
-            # (B, T, K) per-segment flow times (modalities on different sigma grids); same gather as above.
-            if segment_timesteps.shape[:2] != all_timesteps.shape or segment_timesteps.ndim != 3:
-                raise ValueError(
-                    "all_segment_timesteps must have shape (B, T, n_segments) matching all_timesteps, got "
-                    f"{tuple(segment_timesteps.shape)} vs {tuple(all_timesteps.shape)}."
-                )
-            if segment_timesteps.shape[-1] != len(segments):
-                raise ValueError(
-                    f"all_segment_timesteps has {segment_timesteps.shape[-1]} columns for {len(segments)} segment(s)."
-                )
-            segment_next = torch.cat([segment_timesteps[:, 1:], torch.zeros_like(segment_timesteps[:, :1])], dim=1)
-            segment_index = step_index.unsqueeze(-1).expand(-1, -1, segment_timesteps.shape[-1])
-            batch.batch["train_segment_timesteps"] = segment_timesteps.gather(1, segment_index)
-            batch.batch["train_segment_timesteps_next"] = segment_next.gather(1, segment_index)
+        cls._attach_segment_timesteps(batch, all_timesteps, step_index, len(segments))
         batch.batch["art_guidance"] = guidance
         if pairwise or restore_zero_signal:
             batch.batch["art_anchor"] = anchors[0] if len(anchors) == 1 else torch.stack(anchors, dim=1)

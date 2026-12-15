@@ -112,6 +112,9 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        self._validate_art()
+
+    def _validate_art(self) -> None:
         from verl_omni.trainer.diffusion.diffusion_art import ART_LOSS_SPACES, ART_MASK_METRICS
 
         if self.art_guidance_gain <= 0:
