@@ -292,6 +292,7 @@ def _recompute_sd3(module, path, out, cfg):
     model_config = SimpleNamespace(
         pipeline=_Cfg(guidance_scale=cfg, height=SIZE, width=SIZE, num_inference_steps=STEPS),
         algo=SimpleNamespace(noise_level=NOISE_LEVEL, sde_type="sde"),
+        condition_row_fields=[],
     )
     scheduler = FlowMatchSDEDiscreteScheduler.from_pretrained(path, subfolder="scheduler")
     StableDiffusion3FlowGRPO.set_timesteps(scheduler, model_config, "cpu")
@@ -329,6 +330,7 @@ def _recompute_qwen(module, path, out, cfg):
     model_config = SimpleNamespace(
         pipeline=SimpleNamespace(guidance_scale=1.0, true_cfg_scale=cfg or 1.0),
         algo=SimpleNamespace(noise_level=NOISE_LEVEL, sde_type="sde"),
+        condition_row_fields=[],
     )
     scheduler = _build_qwen_image_scheduler(path)
     _configure_qwen_image_scheduler(scheduler, height=SIZE, width=SIZE, num_inference_steps=STEPS, device="cpu")
@@ -368,6 +370,7 @@ def _recompute_flux(module, path, out, cfg):
         local_path=path,
         pipeline=_Cfg(num_inference_steps=STEPS, shift=3.0, guidance_scale=cfg),
         algo=SimpleNamespace(noise_level=NOISE_LEVEL, sde_type="dance_sde"),
+        condition_row_fields=[],
     )
     scheduler = FluxDanceGRPO.build_scheduler(model_config)
     next_latents = out.output["metadata"]["rl"]["all_next_latents"]

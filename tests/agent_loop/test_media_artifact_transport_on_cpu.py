@@ -58,6 +58,7 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
     internals = [_internal() for _ in range(batch_size)]
     if transport == "ordinary":
         worker = object.__new__(DiffusionAgentLoopWorker)
+        worker.model_config = SimpleNamespace(condition_row_fields=[])
         data = worker._postprocess(internals)
     else:
         worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)

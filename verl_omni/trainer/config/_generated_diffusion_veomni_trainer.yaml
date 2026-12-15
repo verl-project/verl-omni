@@ -461,6 +461,10 @@ actor_rollout_ref:
       _target_: verl_omni.workers.config.diffusion.DiffusionTrajectoryFieldsConfig
       required: []
       optional: []
+    condition_row_fields:
+    - condition_video_rows
+    - condition_audio_rows
+    - condition_image_rows
     pipeline:
       _target_: verl_omni.workers.config.diffusion.DiffusionPipelineConfig
       height: ${oc.select:actor_rollout_ref.rollout.pipeline.height,512}

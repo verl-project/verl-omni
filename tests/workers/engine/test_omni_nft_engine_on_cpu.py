@@ -65,7 +65,9 @@ def test_default_adapter_keeps_nft_forward_and_loss_inputs(monkeypatch, algorith
     monkeypatch.setitem(DiffusionModelBase._registry, ("_NFTTest", algorithm), Adapter)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
     monkeypatch.setattr(diffusers_impl.DiffusersFSDPEngine, "_init_device_mesh", lambda self: None)
-    model_config = SimpleNamespace(architecture="_NFTTest", algorithm=algorithm, external_lib=None, lora_rank=0)
+    model_config = SimpleNamespace(
+        architecture="_NFTTest", algorithm=algorithm, external_lib=None, lora_rank=0, condition_row_fields=[]
+    )
     engine_config = SimpleNamespace(
         strategy="fsdp2", full_determinism=False, param_offload=False, optimizer_offload=False, forward_only=False
     )

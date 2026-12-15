@@ -106,6 +106,18 @@ class DiffusionTrajectoryFieldsConfig(BaseConfig):
             raise ValueError(f"Trajectory fields cannot include driver-owned fields: {sorted(overlap)}")
 
 
+def _validate_condition_row_fields(names: list[str]) -> None:
+    """Reject names whose ``<x>_row_count`` and ``<x>_rows_mask`` partners cannot be derived."""
+    well_formed = isinstance(names, list) and all(
+        isinstance(name, str) and name.endswith("_rows") and name.count("_rows") == 1 for name in names
+    )
+    if not well_formed or len(set(names)) != len(names):
+        raise ValueError(
+            f"Invalid condition_row_fields: {names}. "
+            "Entries must be distinct field names that end with '_rows' and contain it nowhere else."
+        )
+
+
 @dataclass
 class DiffusionModelConfig(BaseConfig):
     _mutable_fields = {
@@ -201,6 +213,12 @@ class DiffusionModelConfig(BaseConfig):
     # Worker-side V1 replay fields; set by the training recipe.
     trajectory_fields: DiffusionTrajectoryFieldsConfig = field(default_factory=DiffusionTrajectoryFieldsConfig)
 
+    # Rollout fields holding ragged condition rows. Each "<x>_rows" pairs with an "<x>_row_count" per sample
+    # and is padded to a shared length under an "<x>_rows_mask".
+    condition_row_fields: list[str] = field(
+        default_factory=lambda: ["condition_video_rows", "condition_audio_rows", "condition_image_rows"]
+    )
+
     algo: Optional[DiffusionRolloutAlgoConfig] = field(default_factory=DiffusionRolloutAlgoConfig)
 
     fsdp_layer_prefixes: list[str] = field(default_factory=lambda: ["transformer_blocks."])
@@ -220,6 +238,7 @@ class DiffusionModelConfig(BaseConfig):
 
     def __post_init__(self):
         import_external_libs(self.external_lib)
+        _validate_condition_row_fields(self.condition_row_fields)
 
         valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
         if self.attn_backend not in valid_backends:

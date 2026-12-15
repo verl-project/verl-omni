@@ -38,6 +38,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 )
 from verl_omni.pipelines.minimax_h3_diffusion_nft.diffusers_training_adapter import MiniMaxH3DiffusionNFT
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
+from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -61,6 +62,15 @@ _TEXT_LEN = 7
 _TEXT_DIM = 16
 
 
+def _engine_with_condition_rows(engine_cls, *fields: str):
+    """Bypass engine and config ``__init__``: only the declared condition-row fields are under test."""
+    model_config = object.__new__(DiffusionModelConfig)
+    object.__setattr__(model_config, "condition_row_fields", list(fields))
+    engine = engine_cls.__new__(engine_cls)
+    engine.model_config = model_config
+    return engine
+
+
 def test_reference_rows_are_minimally_padded_per_minibatch():
     video_rows = torch.randn(2, 8, VIDEO_ROW_WIDTH)
     video_mask = torch.tensor([[True, True, False, False, False, False, False, False], [True] * 5 + [False] * 3])
@@ -78,7 +88,7 @@ def test_reference_rows_are_minimally_padded_per_minibatch():
         batch_size=2,
     )
     embeds_padding_2_no_padding(micro_batch)
-    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(NFTDiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
 
     engine._unpad_condition_rows(micro_batch)
 
@@ -100,7 +110,7 @@ def test_reference_row_minibatch_padding_rejects_count_mismatch():
         batch_size=1,
     )
     embeds_padding_2_no_padding(micro_batch)
-    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(NFTDiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
 
     with pytest.raises(ValueError, match="valid rows \\[2\\] do not match condition_video_row_count \\[3\\]"):
         engine._unpad_condition_rows(micro_batch)
