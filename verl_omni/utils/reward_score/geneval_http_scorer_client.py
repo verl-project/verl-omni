@@ -27,6 +27,7 @@ import math
 import pickle
 
 import aiohttp
+import torch
 
 from verl_omni.utils.reward_score.image_preference_utils import decoded_reward_image
 
@@ -126,3 +127,37 @@ def _read_geneval_reply(body: bytes) -> tuple[float, float]:
         values.append(value)
     score, strict = values
     return score, strict
+
+
+async def compute_score_geneval(
+    data_source: str,
+    solution_image: torch.Tensor,
+    ground_truth: str,
+    extra_info: dict,
+    server_url: str,
+    timeout: float = 120.0,
+    max_retries: int = 2,
+    retry_backoff: float = 0.5,
+    **kwargs,
+) -> dict:
+    """Score one decoded image with Flow-GRPO's GenEval server.
+
+    ``ground_truth`` holds the row's Flow-GRPO metadata JSON and ``server_url`` comes from the
+    scorer's kwargs. Returns the partial score Flow-GRPO trains on as ``score`` and the strict
+    0/1 result as ``geneval_strict``.
+    """
+    del data_source, kwargs
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout}")
+    if max_retries < 0:
+        raise ValueError(f"max_retries must be non-negative, got {max_retries}")
+    if retry_backoff < 0:
+        raise ValueError(f"retry_backoff must be non-negative, got {retry_backoff}")
+    metadata = _parse_geneval_metadata(ground_truth)
+    # JPEG encoding is synchronous CPU work; keep it off the reward worker's event loop.
+    jpeg = await asyncio.to_thread(_image_to_jpeg, solution_image, extra_info)
+    # only_strict skips the server's official GenEval check, which training does not read.
+    payload = pickle.dumps({"images": [jpeg], "meta_datas": [metadata], "only_strict": True})
+    body = await _post_with_retries(server_url, payload, timeout, max_retries, retry_backoff)
+    score, strict = _read_geneval_reply(body)
+    return {"score": score, "geneval_strict": strict}
