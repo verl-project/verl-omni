@@ -23,6 +23,11 @@ from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
 
 class TestProcessorPreparationHook:
+    @pytest.fixture(autouse=True)
+    def _isolate_adapter_registry(self):
+        with patch.dict(DiffusionModelBase._registry):
+            yield
+
     def test_external_library_can_override_registered_adapter(self):
         @DiffusionModelBase.register("_ExternalOverridePipeline", algorithm="flow_grpo")
         class _BuiltinModel(DiffusionModelBase):
