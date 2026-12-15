@@ -142,7 +142,7 @@ async def test_visual_reward_preserves_original_caption_and_pixels(recipe):
     request = _visual_request(pixels, {"data_source": source, "reward_model": {"ground_truth": caption}})
     manager = resolve_reward_manager_cls(recipe)(recipe, tokenizer=None, compute_score=None)
     inputs = await manager._build_reward_kwargs(request[0])
-    prompt, _, image = PickScoreScorer._prepare_request(inputs)
+    prompt, _, image = PickScoreScorer()._prepare_request(inputs)
     assert prompt == caption
     with Image.open(path) as original:
         assert image.size == original.size

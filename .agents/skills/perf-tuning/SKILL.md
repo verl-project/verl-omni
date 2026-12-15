@@ -22,6 +22,7 @@ live elsewhere — link to them, do not copy them:
 | The request | Route |
 | --- | --- |
 | "make training faster", bottleneck unknown | [profile](../profile/SKILL.md) first — record the **measured** dominant phase; never guess it from code shape (a slow-looking rollout is often reward-bound) |
+| tune configuration using RL-Insight metrics and timelines | [rl-insight-tune](../rl-insight-tune/SKILL.md) |
 | faster via knobs only (batching, offload, pools, poll cadence) | [tuning guide](../../../docs/perf/tuning_guide.md); no code change, no microbenchmark needed |
 | change Python/PyTorch on a hot path (trainer, worker, agent loop, reward, rollout adapter, TransferQueue data path) | this skill |
 

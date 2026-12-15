@@ -794,9 +794,18 @@ All engine allocations are carved out first in configuration order. Each
 native model then receives an independent subpool at the parent-pool bundle
 indices listed in `placement.devices`. These are global indices within the
 trainer-selected parent resource pool, not physical CUDA/NPU IDs and not
-tensor-parallel ranks. Indices may be non-contiguous, but cannot overlap another
-native model or the engine allocation. Each index creates one complete native
-replica in this PR; it does not identify a rank in a sharded model group.
+tensor-parallel ranks. Indices may be non-contiguous. Each index creates a
+complete native replica, and native models cannot overlap an engine allocation.
+
+Class-based native scorers can share a bundle by selecting the same single
+index, for example `placement.devices: [0]` on both models. One worker owns
+separate executors and queues for those scorers. It serializes `score_batch`
+with device-side load, wake, offload, close and cache cleanup. Each reward term
+keeps its weight, error handling, and metrics.
+Co-located scorers must use the same `offload` setting and static dispatch
+(omit `dispatch_batch_size`). The bundle must fit all active scorers together.
+Legacy `infer()` adapters, multi-device deployments, and FSDP groups require
+their own bundles.
 
 An engine model's world size is
 `replicas * TP * DP * PP`. If `n_gpus_per_node` and `nnodes` are set on that

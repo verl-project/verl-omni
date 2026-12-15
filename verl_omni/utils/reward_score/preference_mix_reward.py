@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Batched HPSv2.1 + PickScore + CLIPScore reward for image preference RL.
+"""Batched HPSv2.1 + PickScore + CLIPScore reward (frozen legacy module — bug fixes only).
 
 The native model keeps all three encoders on one managed reward GPU and returns
 their inference outputs. ``compute_score_preference_mix`` owns the score
@@ -43,7 +43,10 @@ def _resolve_dtype(dtype: str | torch.dtype) -> torch.dtype:
 
 
 class PreferenceMixNativeModel:
-    """One managed native deployment containing all three preference models."""
+    """Legacy native deployment superseded by the individual scorers in `scorers/`.
+
+    The legacy recipe and this adapter will be removed together after the migration window.
+    """
 
     def __init__(
         self,

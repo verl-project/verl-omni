@@ -915,8 +915,7 @@ class MiniMaxH3RolloutWeightSyncMixin(MiniMaxH3WeightSyncBase):
         if extra_args.get(MINIMAX_H3_TOKEN_ID_NATIVE_KEY) is not True:
             raise ValueError(
                 "MiniMax H3 token-ID-native rollout requires "
-                "actor_rollout_ref.rollout.agent.default_agent_loop="
-                "minimax_h3_diffusion_single_turn_agent."
+                f"{MINIMAX_H3_TOKEN_ID_NATIVE_KEY}=True in sampling extra_args."
             )
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.detach().cpu().tolist()

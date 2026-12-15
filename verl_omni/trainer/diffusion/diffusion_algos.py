@@ -255,7 +255,7 @@ def compute_flow_grpo_outcome_advantage(
 
     with torch.no_grad():
         if global_std:
-            batch_std = torch.std(scores)
+            batch_std = scores.std(unbiased=scores.numel() > 1)
         else:
             batch_std = None
 
