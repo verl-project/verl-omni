@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import torch
 from omegaconf import OmegaConf
+from PIL import Image
 
+from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.model_base import DiffusionModelBase
+from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import QwenImage21DiffusionNFT
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
 
@@ -168,3 +176,161 @@ class TestProcessorPreparationHook:
             ("hook", str(model_dir)),
             ("processor", str(alternate_processor)),
         ]
+
+
+@pytest.fixture
+def processor_checkpoint(tmp_path, monkeypatch):
+    """Stub model loading while exercising the registry and agent setup."""
+    processor_dir = tmp_path / "processor"
+    processor_dir.mkdir()
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "QwenImage21Pipeline"}))
+    encoder_dir = tmp_path / "text_encoder"
+    encoder_dir.mkdir()
+    (encoder_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl", "text_config": {}}))
+    tokenizer = Mock()
+    tokenizer.encode.return_value = [198]
+    tokenizer.convert_tokens_to_ids.return_value = 151645
+    processor = Mock(spec=["tokenizer"], tokenizer=tokenizer)
+
+    def load_processor(path, **kwargs):
+        assert json.loads((Path(path) / "config.json").read_text())["model_type"] == "qwen3_vl"
+        return processor
+
+    loader = Mock(side_effect=load_processor)
+    monkeypatch.setattr("verl_omni.workers.config.diffusion.model.hf_processor", loader)
+    monkeypatch.setattr("verl.utils.hf_processor", loader)
+    monkeypatch.setattr("verl_omni.workers.config.diffusion.model.hf_tokenizer", Mock(return_value=tokenizer))
+    monkeypatch.setattr("verl.utils.hf_tokenizer", Mock(return_value=tokenizer))
+    return tmp_path, tokenizer, processor, loader
+
+
+def test_model_config_loads_qwen21_processor(processor_checkpoint):
+    root, _, processor, loader = processor_checkpoint
+    QwenImage21DiffusionNFT.prepare_processor_files(str(root))
+    config = DiffusionModelConfig(
+        path=str(root),
+        tokenizer_path=str(root / "processor"),
+        algorithm="diffusion_nft",
+        attn_backend="native",
+    )
+    assert config.processor is processor
+    loader.assert_called_once_with(str(root / "processor"), trust_remote_code=False)
+    assert (root / "processor/config.json").read_bytes() == (root / "text_encoder/config.json").read_bytes()
+    assert DiffusionModelBase.get_class(config) is QwenImage21DiffusionNFT
+
+
+def test_v1_driver_uses_existing_processor_preparation(processor_checkpoint):
+    root, _, processor, loader = processor_checkpoint
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {
+                    "path": str(root),
+                    "tokenizer_path": str(root / "processor"),
+                    "algorithm": "diffusion_nft",
+                }
+            },
+            "data": {"trust_remote_code": False},
+        }
+    )
+    trainer = SimpleNamespace(config=config)
+    PolicyGradientDiffusionTrainerV1._init_tokenizer(trainer)
+    assert trainer.processor is processor
+    loader.assert_called_once_with(
+        str(root / "processor"),
+        trust_remote_code=False,
+        use_fast=True,
+    )
+    assert (root / "processor/config.json").read_bytes() == (root / "text_encoder/config.json").read_bytes()
+
+
+def test_processor_preparation_preserves_existing_config(processor_checkpoint):
+    root, *_ = processor_checkpoint
+    config = root / "processor/config.json"
+    content = '{"model_type": "qwen3_vl", "checkpoint_metadata": true}'
+    config.write_text(content)
+    assert QwenImage21DiffusionNFT.prepare_processor_files(str(root)) == str(config.parent)
+    assert config.read_text() == content
+
+
+def test_processor_preparation_rejects_wrong_encoder(processor_checkpoint):
+    root, *_ = processor_checkpoint
+    (root / "text_encoder/config.json").write_text('{"model_type": "qwen2_vl"}')
+    with pytest.raises(ValueError, match="Qwen3-VL"):
+        QwenImage21DiffusionNFT.prepare_processor_files(str(root))
+    assert not (root / "processor/config.json").exists()
+
+
+@pytest.mark.parametrize("nrefs", [0, 1, 4])
+@pytest.mark.parametrize("negative", [None, "blurry text", " "])
+def test_qwen21_prompt_hook_transports_original_prompt_and_images(nrefs, negative):
+    async def run():
+        references = [Image.new("RGBA", (96 + i, 64), (10, 20, 30, 80)) for i in range(nrefs)]
+        content = [{"type": "image", "image": image} for image in references]
+        content.append({"type": "text", "text": "edit this image"})
+        agent = object.__new__(DiffusionSingleTurnAgentLoop)
+        agent.rollout_config = SimpleNamespace(
+            prompt_length=32768,
+            enable_prompt_embed_cache=False,
+            enable_prompt_embed_cache_routing_affinity=False,
+        )
+        agent.loop = asyncio.get_running_loop()
+        agent.dataset_cls = None
+        agent.data_config = {}
+        agent.extra_tokenizer_map = {}
+        agent._diffusion_prompt_preparer = agent._lookup_prompt_preparer("QwenImage21Pipeline", "diffusion_nft")
+        assert agent._diffusion_prompt_preparer is not None
+        agent.tokenizer = Mock()
+        agent.tokenizer.encode.return_value = [1, 2, 3]
+        agent.processor = Mock()
+        agent.process_multi_modal_info = AsyncMock()
+        agent._assert_mm_supported = Mock()
+        agent.ct_build_initial_tokens = AsyncMock()
+        agent._get_mm_processor_kwargs = Mock(return_value={})
+        output = SimpleNamespace(
+            num_preempted=0, diffusion_output=torch.zeros(3, 8, 8), log_probs=None, extra_fields={}
+        )
+        agent.server_manager = SimpleNamespace(generate=AsyncMock(return_value=output))
+        result = await agent.run(
+            {"seed": 42},
+            raw_prompt=[{"role": "user", "content": content}],
+            raw_negative_prompt=[{"role": "user", "content": negative}] if negative is not None else None,
+            prompt_token_ids=[900, 901],
+        )
+        sent = agent.server_manager.generate.call_args.kwargs
+        assert result.prompt_ids == sent["prompt_ids"] == [1, 2, 3]
+        assert sent["image_data"] == (references or None)
+        assert sent["sampling_params"] == {"seed": 42}
+        extras = {"prompt_text": "edit this image"}
+        if negative is not None:
+            extras["negative_prompt_text"] = negative.strip()
+        assert sent["prompt_extra"] == extras
+        agent.processor.assert_not_called()
+        agent.process_multi_modal_info.assert_not_awaited()
+        agent._assert_mm_supported.assert_not_called()
+        agent.ct_build_initial_tokens.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_qwen21_processor_uses_standard_hf_loader(tmp_path):
+    from transformers import Qwen2VLImageProcessor, Qwen3VLConfig, Qwen3VLProcessor, Qwen3VLVideoProcessor
+    from verl.utils import hf_processor
+
+    from tests.special_e2e.build_qwen_image_tiny_random import _build_tiny_chatml_tokenizer
+
+    tokenizer = _build_tiny_chatml_tokenizer()
+    processor = Qwen3VLProcessor(
+        image_processor=Qwen2VLImageProcessor(patch_size=16, merge_size=2),
+        video_processor=Qwen3VLVideoProcessor(patch_size=16, merge_size=2),
+        tokenizer=tokenizer,
+        chat_template=tokenizer.chat_template,
+    )
+    processor.save_pretrained(tmp_path / "processor")
+    Qwen3VLConfig().save_pretrained(tmp_path / "text_encoder")
+    path = QwenImage21DiffusionNFT.prepare_processor_files(str(tmp_path))
+    loaded = hf_processor(path, local_files_only=True)
+    assert isinstance(loaded, Qwen3VLProcessor)
+    assert loaded.config.model_type == "qwen3_vl"
+    assert callable(loaded.get_rope_index)
+    assert loaded.tokenizer.encode("draw a sign") == tokenizer.encode("draw a sign")
