@@ -20,7 +20,10 @@ its Flow-GRPO metadata as a JSON string in ``reward_model.ground_truth``; see
 ``examples/flowgrpo_trainer/data_process/sd3_geneval.py``.
 """
 
+import io
 import json
+
+from verl_omni.utils.reward_score.image_preference_utils import decoded_reward_image
 
 
 def _parse_geneval_metadata(ground_truth: str) -> dict:
@@ -44,3 +47,11 @@ def _parse_geneval_metadata(ground_truth: str) -> dict:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError(f"GenEval include item needs a positive int 'count': {item!r}")
     return metadata
+
+
+def _image_to_jpeg(solution_image, extra_info: dict | None) -> bytes:
+    """Encode the rollout's one decoded image as JPEG, the only format the GenEval server opens."""
+    image = decoded_reward_image(solution_image, extra_info, scorer="GenEval")  # an RGB PIL image
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")  # PIL's default quality (75), same as Flow-GRPO's client
+    return buffer.getvalue()
