@@ -20,8 +20,11 @@ its Flow-GRPO metadata as a JSON string in ``reward_model.ground_truth``; see
 ``examples/flowgrpo_trainer/data_process/sd3_geneval.py``.
 """
 
+import asyncio
 import io
 import json
+
+import aiohttp
 
 from verl_omni.utils.reward_score.image_preference_utils import decoded_reward_image
 
@@ -55,3 +58,45 @@ def _image_to_jpeg(solution_image, extra_info: dict | None) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG")  # PIL's default quality (75), same as Flow-GRPO's client
     return buffer.getvalue()
+
+
+_SESSION: aiohttp.ClientSession | None = None
+_SESSION_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+async def _session() -> aiohttp.ClientSession:
+    """Reuse one HTTP session per event loop, like the other HTTP scorer clients."""
+    global _SESSION, _SESSION_LOOP
+    loop = asyncio.get_running_loop()
+    if _SESSION is None or _SESSION.closed or _SESSION_LOOP is not loop:
+        if _SESSION is not None and not _SESSION.closed:
+            await _SESSION.close()
+        _SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+        _SESSION_LOOP = loop
+    return _SESSION
+
+
+async def _post_with_retries(
+    server_url: str, payload: bytes, timeout: float, max_retries: int, retry_backoff: float
+) -> bytes:
+    """POST the pickled request and return the raw response body, retrying failures that may pass next time."""
+    last_error = None
+    for attempt in range(max_retries + 1):
+        try:
+            session = await _session()
+            request_timeout = aiohttp.ClientTimeout(total=timeout)
+            async with session.post(server_url, data=payload, timeout=request_timeout) as response:
+                body = await response.read()
+            if response.status == 200:
+                return body
+            # The server turns any exception into HTTP 500 with the traceback as text; its tail names the error.
+            detail = body.decode(errors="replace")[-300:]
+            error = RuntimeError(f"GenEval server returned HTTP {response.status}: {detail}")
+            if response.status < 500:
+                raise error  # a wrong URL or method fails the same way every time
+            last_error = error
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            last_error = exc
+        if attempt < max_retries:
+            await asyncio.sleep(retry_backoff * 2**attempt)
+    raise RuntimeError(f"GenEval scoring failed after {max_retries + 1} attempts: {last_error}") from last_error
