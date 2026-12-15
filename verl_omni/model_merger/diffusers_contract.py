@@ -28,11 +28,13 @@ from .utils import read_json, weight_files
 __all__ = [
     "canonical_config_value",
     "check_pipeline",
+    "keeps_fp32",
     "pipeline_class",
     "portable_config",
     "resolve_architecture",
     "transformer_class",
     "transformer_schema",
+    "weight_files_with_index",
 ]
 
 _BOOGU_MODULE_ALIASES = {
@@ -62,6 +64,20 @@ def pipeline_class(architecture: str) -> type:
     import diffusers
 
     return getattr(diffusers, architecture)
+
+
+def keeps_fp32(name: str, keep_fp32: tuple[str, ...]) -> bool:
+    """Report whether one tensor keeps FP32 when an output cast is requested."""
+    return any(part in name.split(".") for part in keep_fp32)
+
+
+def weight_files_with_index(model_root: Path, weights: Mapping[str, Path]) -> set[Path]:
+    """Return the base weight files plus the shard index files that reference them."""
+    files = set(weights.values())
+    for suffix in ("diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"):
+        if (model_root / suffix).is_file():
+            files.add(model_root / suffix)
+    return files
 
 
 def resolve_architecture(index: dict | None, config: dict) -> str:
@@ -200,7 +216,7 @@ def check_pipeline(base: Path, architecture: str, component: str) -> None:
     """Validate the base pipeline package and the component selected for training."""
     from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-    if architecture not in _PIPELINES or architecture == "MiniMaxH3Pipeline":
+    if architecture not in _PIPELINES or architecture in NATIVE_TRANSFORMERS:
         raise ValueError(f"Unsupported standard Diffusers pipeline: {architecture}")
     config = read_json(base / "model_index.json")
     cls = pipeline_class(architecture)

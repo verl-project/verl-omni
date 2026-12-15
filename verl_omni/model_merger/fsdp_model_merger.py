@@ -15,7 +15,7 @@
 
 import os
 import shutil
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,8 +24,15 @@ from safetensors.torch import load_file
 
 from verl_omni.utils.fsdp_utils import export_fsdp_lora_adapter
 
-from .base_model_merger import BaseModelMerger, MergeResult
-from .diffusers_contract import check_pipeline, portable_config, resolve_architecture, transformer_schema
+from .base_model_merger import BaseModelMerger, ExportPlan, MergeResult
+from .diffusers_contract import (
+    check_pipeline,
+    keeps_fp32,
+    portable_config,
+    resolve_architecture,
+    transformer_schema,
+    weight_files_with_index,
+)
 from .fsdp_checkpoint import local_tensor, model_rank_files, read_weight, reconstruct_tensor
 from .lora import LORA_METADATA_NAME, LoRAPlan, fuse_lora, plan_lora_fusion
 from .models import minimax_h3
@@ -45,9 +52,13 @@ from .utils import (
     write_weights,
 )
 
+# Architectures published in a native layout, keyed by pipeline class name.
+_NativeExportPlanner = Callable[["FSDPModelMerger", Path, Path, Path, Mapping | None], ExportPlan]
+_NATIVE_EXPORTS: dict[str, _NativeExportPlanner] = {"MiniMaxH3Pipeline": minimax_h3.plan_native_export}
+
 
 class FSDPModelMerger(BaseModelMerger):
-    """Recover FSDP checkpoints and publish canonical Diffusers or native H3 artifacts."""
+    """Recover FSDP checkpoints and publish Diffusers or native-layout artifacts."""
 
     # Manifest record of the most recent LoRA fusion, set while rank files are open.
     lora_fusion: dict | None = None
@@ -120,6 +131,17 @@ class FSDPModelMerger(BaseModelMerger):
         lora_a, lora_b = (self._merged_tensor(states, name, plan.shapes[name]) for name in plan.updates[key])
         return fuse_lora(value, lora_a, lora_b, plan.scaling)
 
+    @contextmanager
+    def schema_tensors(
+        self,
+        expected_shapes: Mapping[str, tuple[int, ...]],
+        lora_metadata: Mapping | None = None,
+        base_mapping: Mapping[str, Path] | None = None,
+    ) -> Iterator[tuple[Callable[[str], torch.Tensor], LoRAPlan | None]]:
+        """Yield ``(tensor_for, lora_plan)`` while the rank files stay mmapped."""
+        with self._rank_states(expected_shapes, lora_metadata) as (states, plan):
+            yield (lambda name: self._schema_tensor(states, plan, name, expected_shapes[name], base_mapping)), plan
+
     def iter_merged_weights(
         self,
         expected_shapes: Mapping[str, tuple[int, ...]],
@@ -127,28 +149,32 @@ class FSDPModelMerger(BaseModelMerger):
         base_mapping: Mapping[str, Path] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Mmap rank files and yield complete schema-checked weights without initializing distributed."""
-        with self._rank_states(expected_shapes, lora_metadata) as (states, plan):
-            for key, shape in sorted(expected_shapes.items()):
-                yield key, self._schema_tensor(states, plan, key, shape, base_mapping)
+        with self.schema_tensors(expected_shapes, lora_metadata, base_mapping) as (tensor_for, _):
+            for key in sorted(expected_shapes):
+                yield key, tensor_for(key)
 
-    def iter_h3_native_weights(
+    def _plan_diffusers_export(
         self,
-        source_shapes: Mapping[str, tuple[int, ...]],
-        source_config: Mapping,
-        native_mapping: Mapping[str, Path],
-        native_shapes: Mapping[str, tuple[int, ...]],
-        lora_metadata: Mapping | None = None,
-    ) -> Iterator[tuple[str, torch.Tensor]]:
-        with self._rank_states(source_shapes, lora_metadata) as (states, lora_plan):
-            if lora_plan is not None and not lora_plan.sources:
-                raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
-            yield from minimax_h3.iter_native_weights(
-                native_shapes,
-                source_shapes,
-                source_config,
-                native_mapping,
-                lambda name: self._schema_tensor(states, lora_plan, name, source_shapes[name], None),
-            )
+        base: Path,
+        model_root: Path,
+        source_config_path: Path,
+        architecture: str,
+        component: str,
+        pipeline_output: bool,
+        lora_metadata: Mapping | None,
+    ) -> ExportPlan:
+        """Plan a standard Diffusers transformer or pipeline publication."""
+        if pipeline_output:
+            check_pipeline(base, architecture, component)
+        source_shapes, keep_fp32 = transformer_schema(model_root, source_config_path, architecture)
+        base_mapping = weight_files(model_root)
+        return ExportPlan(
+            artifact_type="diffusers_pipeline" if pipeline_output else "diffusers_transformer",
+            weights_name=None,
+            trained_weight_files=weight_files_with_index(model_root, base_mapping),
+            fp32_keys=frozenset(key for key in source_shapes if keeps_fp32(key, keep_fp32)),
+            weights=self.iter_merged_weights(source_shapes, lora_metadata, base_mapping),
+        )
 
     def save_lora_adapter(self, target: Path) -> None:
         """Export the selected adapter using checkpoint LoRA metadata."""
@@ -185,26 +211,33 @@ class FSDPModelMerger(BaseModelMerger):
         write_json(target / MANIFEST_NAME, manifest)
         validate_artifact(target)
 
-    def merge_and_save(self) -> MergeResult | dict:
-        if self.config.operation == "test":
-            if not self.config.test_hf_dir:
-                raise ValueError("test operation requires test_hf_dir")
-            return validate_artifact(self.config.test_hf_dir)
+    def _validated_test_artifact(self) -> dict:
+        if not self.config.test_hf_dir:
+            raise ValueError("test operation requires test_hf_dir")
+        return validate_artifact(self.config.test_hf_dir)
+
+    def _require_merge_inputs(self) -> None:
         if not self.config.local_dir or not self.config.base_model or not self.config.target_dir:
             raise ValueError("merge operation requires local_dir, base_model and target_dir")
         if not self.config.hf_model_config_path:
             raise ValueError("merge operation requires hf_model_config_path")
+
+    def _checked_checkpoint(self) -> tuple[Path, list[Path], bool, bool]:
         source = Path(self.config.local_dir).resolve(strict=True)
         rank_paths = model_rank_files(source)
         has_lora, lora_only = detect_lora_checkpoint(rank_paths[0])
         if self.config.fuse_lora and not has_lora:
             raise ValueError("--fuse-lora requires a LoRA checkpoint")
-        if lora_only and not self.config.fuse_lora:
-            target = Path(self.config.target_dir).resolve()
-            with publication_directory(target) as staging:
-                self.save_lora_adapter(staging / "lora_adapter")
-            self.upload_to_huggingface(target)
-            return MergeResult(target / "lora_adapter", target / "lora_adapter" / MANIFEST_NAME)
+        return source, rank_paths, has_lora, lora_only
+
+    def _publish_lora_only(self) -> MergeResult:
+        target = Path(self.config.target_dir).resolve()
+        with publication_directory(target) as staging:
+            self.save_lora_adapter(staging / "lora_adapter")
+        self.upload_to_huggingface(target)
+        return MergeResult(target / "lora_adapter", target / "lora_adapter" / MANIFEST_NAME)
+
+    def _resolve_export_roots(self, source: Path) -> tuple[Path, Path, Path]:
         base = Path(self.config.base_model).resolve(strict=True)
         source_config_path = Path(self.config.hf_model_config_path).resolve(strict=True) / "config.json"
         if not source_config_path.is_file():
@@ -227,11 +260,11 @@ class FSDPModelMerger(BaseModelMerger):
             raise ValueError("Actor config and target directories must not overlap")
         if (source / "merge_source.json").exists():
             raise ValueError("Save-time merge_source schemas are not supported by this initial exporter")
-        lora_metadata_path = source / LORA_METADATA_NAME
-        lora_metadata = read_json(lora_metadata_path) if self.config.fuse_lora else None
-        source_files = rank_paths + [source / "fsdp_config.json"]
-        if has_lora:
-            source_files.append(lora_metadata_path)
+        return base, source_config_path, target
+
+    def _resolve_publish_target(
+        self, base: Path
+    ) -> tuple[str, Path, dict | None, bool, Path, dict, str, _NativeExportPlanner | None]:
         index_path = base / "model_index.json"
         index = read_json(index_path) if index_path.is_file() else None
         pipeline_output = self.config.output_format == "pipeline"
@@ -243,12 +276,25 @@ class FSDPModelMerger(BaseModelMerger):
             raise ValueError("Component directory symlinks are unsupported")
         component_config = read_json(model_root / "config.json")
         architecture = resolve_architecture(index, component_config)
-        native_h3 = pipeline_output and architecture == "MiniMaxH3Pipeline"
-        if not pipeline_output and architecture == "MiniMaxH3Pipeline" and index is not None:
+        native_plan = _NATIVE_EXPORTS.get(architecture)
+        if native_plan is not None and index is not None and not pipeline_output:
             raise ValueError(
-                "Standalone MiniMax H3 export requires a canonical Diffusers transformer base, not a native pipeline"
+                f"Standalone {architecture} export requires a canonical Diffusers transformer "
+                "base, not a native pipeline"
             )
+        return component, index_path, index, pipeline_output, model_root, component_config, architecture, native_plan
 
+    def _collect_inventories(
+        self,
+        base: Path,
+        model_root: Path,
+        source: Path,
+        source_files: list[Path],
+        source_config_path: Path,
+        index: dict | None,
+        index_path: Path,
+        pipeline_output: bool,
+    ) -> tuple[list[Path], dict, dict, dict]:
         if pipeline_output:
             base_files = tree_files(base)
             if any(path.suffix == ".py" for path in base_files) and not self.config.trust_remote_code:
@@ -262,135 +308,214 @@ class FSDPModelMerger(BaseModelMerger):
         source_inventory = inventory(source, source_files)
         source_config_inventory = inventory(source_config_path.parent, [source_config_path])
         base_inventory = inventory(base, base_files)
+        return base_files, source_inventory, source_config_inventory, base_inventory
 
-        native_weight_name = None
-        if native_h3:
-            minimax_h3.check_native_pipeline(base)
-            source_shapes, keep_fp32, source_config, native_mapping, native_shapes = minimax_h3.source_schema(
-                source_config_path, model_root
-            )
-            raw_weights = self.iter_h3_native_weights(
-                source_shapes, source_config, native_mapping, native_shapes, lora_metadata
-            )
-            fp32_keys = {
-                target
-                for target, (_, names) in minimax_h3.conversion_plan(source_shapes).items()
-                if any(part in name.split(".") for name in names for part in keep_fp32)
-            }
-            trained_weight_files = set(native_mapping.values())
-            native_weight_name = "model.safetensors"
-        else:
-            if pipeline_output:
-                check_pipeline(base, architecture, component)
-            source_shapes, keep_fp32 = transformer_schema(
-                model_root, source_config_path, architecture
-            )
-            base_mapping = weight_files(model_root)
-            raw_weights = self.iter_merged_weights(source_shapes, lora_metadata, base_mapping)
-            fp32_keys = {key for key in source_shapes if any(part in key.split(".") for part in keep_fp32)}
-            trained_weight_files = set(base_mapping.values())
-
-        for suffix in ("diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"):
-            path = model_root / suffix
-            if path.is_file():
-                trained_weight_files.add(path)
+    def _casting_weights(self, plan: ExportPlan) -> Callable[[], Iterator[tuple[str, torch.Tensor]]]:
         dtype = None if self.config.dtype == "preserve" else getattr(torch, self.config.dtype)
 
         def weights():
-            for key, value in raw_weights:
+            for key, value in plan.weights:
                 if dtype is not None and value.is_floating_point() and key != "rope.inv_freq":
-                    effective_dtype = torch.float32 if key in fp32_keys else dtype
+                    effective_dtype = torch.float32 if key in plan.fp32_keys else dtype
                     value = value.to(effective_dtype)
                     if not torch.isfinite(value).all():
                         raise ValueError(f"Requested cast produced non-finite weights: {key}")
                 yield key, value
 
+        return weights
+
+    def _copy_base_assets(
+        self,
+        staging: Path,
+        plan: ExportPlan,
+        base: Path,
+        base_files: list[Path],
+        pipeline_output: bool,
+        model_root: Path,
+        base_inventory: dict,
+    ) -> tuple[list[str], dict]:
+        rewritten = []
+        copy_files = base_files if pipeline_output else [model_root / "config.json"]
+        copied = {}
+        for path in copy_files:
+            relative = path.relative_to(base) if pipeline_output else Path("config.json")
+            if pipeline_output and path in plan.trained_weight_files:
+                continue
+            copied[relative.as_posix()] = base_inventory[path.relative_to(base).as_posix()]
+            destination = staging / relative
+            if destination.exists():
+                raise ValueError(f"Output path collision: {relative}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix == ".json" and ("config" in path.name or path.name == "model_index.json"):
+                original = read_json(path)
+                portable = portable_config(original)
+                if portable != original:
+                    write_json(destination, portable)
+                    rewritten.append(relative.as_posix())
+                    continue
+            shutil.copyfile(path, destination)
+        return rewritten, copied
+
+    def _verify_copied_assets(self, staging: Path, copied: dict, rewritten: list[str]) -> dict:
+        output_inventory = inventory(staging, tree_files(staging))
+        for name, digest in copied.items():
+            if name not in rewritten and output_inventory.get(name) != digest:
+                raise ValueError(f"Copied base asset verification failed: {name}")
+        return output_inventory
+
+    def _verify_inputs_unchanged(
+        self,
+        *,
+        source: Path,
+        source_files: list[Path],
+        source_inventory: dict,
+        source_config_path: Path,
+        source_config_inventory: dict,
+        base: Path,
+        base_inventory: dict,
+        base_files: list[Path],
+        pipeline_output: bool,
+        model_root: Path,
+        component_config: dict,
+        index: dict | None,
+        index_path: Path,
+        rank_paths: list[Path],
+    ) -> None:
+        if (
+            inventory(source, source_files) != source_inventory
+            or inventory(source_config_path.parent, [source_config_path]) != source_config_inventory
+            or inventory(base, tree_files(base) if pipeline_output else base_files) != base_inventory
+            or read_json(model_root / "config.json") != component_config
+            or (index is not None and read_json(index_path) != index)
+        ):
+            raise ValueError("Source/base inputs changed during export")
+        if model_rank_files(source) != rank_paths:
+            raise ValueError("Model rank inventory changed during export")
+
+    def _write_manifest(
+        self,
+        *,
+        staging: Path,
+        plan: ExportPlan,
+        architecture: str,
+        component: str,
+        tensor_directory: str,
+        specs: dict,
+        source_inventory: dict,
+        source_config_inventory: dict,
+        base_inventory: dict,
+        rewritten: list[str],
+        output_inventory: dict,
+    ) -> None:
+        import diffusers
+
+        artifact_type = plan.artifact_type
+        manifest = {
+            "schema_version": 1,
+            "artifact_type": artifact_type,
+            "architecture": architecture,
+            "backend": "fsdp",
+            "trained_components": [component],
+            "tensor_directory": tensor_directory,
+            "dtype": self.config.dtype,
+            "max_shard_size_bytes": self.config.max_shard_size,
+            "source_fingerprint": fingerprint(
+                source_inventory | {"huggingface/config.json": next(iter(source_config_inventory.values()))}
+            ),
+            "base_fingerprint": fingerprint(base_inventory),
+            "source_files": source_inventory,
+            "source_model_config": {
+                "sha256": next(iter(source_config_inventory.values())),
+                "logical_path": "huggingface/config.json",
+            },
+            "base_files": base_inventory,
+            "files": output_inventory,
+            "tensors": specs,
+            "config_transform": {"id": "remove_location_metadata_v1", "files": rewritten},
+            "producer": {"torch": torch.__version__, "diffusers": diffusers.__version__, "training": "unknown"},
+            "verification": {
+                "structure": "passed",
+                "source_round_trip": "passed",
+                "artifact_round_trip": "passed",
+                "integrity": "passed",
+                "runtime": "not_run",
+            },
+        }
+        if self.lora_fusion is not None:
+            manifest["lora_fusion"] = self.lora_fusion
+        write_json(staging / MANIFEST_NAME, manifest)
+        validate_artifact(staging)
+
+    def merge_and_save(self) -> MergeResult | dict:
+        if self.config.operation == "test":
+            return self._validated_test_artifact()
+        self._require_merge_inputs()
+        source, rank_paths, has_lora, lora_only = self._checked_checkpoint()
+        if lora_only and not self.config.fuse_lora:
+            return self._publish_lora_only()
+        base, source_config_path, target = self._resolve_export_roots(source)
+        lora_metadata_path = source / LORA_METADATA_NAME
+        lora_metadata = read_json(lora_metadata_path) if self.config.fuse_lora else None
+        source_files = rank_paths + [source / "fsdp_config.json"]
+        if has_lora:
+            source_files.append(lora_metadata_path)
+        component, index_path, index, pipeline_output, model_root, component_config, architecture, native_plan = (
+            self._resolve_publish_target(base)
+        )
+        base_files, source_inventory, source_config_inventory, base_inventory = self._collect_inventories(
+            base, model_root, source, source_files, source_config_path, index, index_path, pipeline_output
+        )
+        plan = (
+            native_plan(self, base, model_root, source_config_path, lora_metadata)
+            if native_plan is not None and pipeline_output
+            else self._plan_diffusers_export(
+                base, model_root, source_config_path, architecture, component, pipeline_output, lora_metadata
+            )
+        )
+        weights = self._casting_weights(plan)
         with publication_directory(target) as staging:
             tensor_directory = component if pipeline_output else "."
             specs = write_weights(
                 staging / tensor_directory,
                 weights(),
                 self.config.max_shard_size,
-                weights_name=native_weight_name,
+                weights_name=plan.weights_name,
             )
-            rewritten = []
-            copy_files = base_files if pipeline_output else [model_root / "config.json"]
-            copied = {}
-            for path in copy_files:
-                relative = path.relative_to(base) if pipeline_output else Path("config.json")
-                if pipeline_output and path in trained_weight_files:
-                    continue
-                copied[relative.as_posix()] = base_inventory[path.relative_to(base).as_posix()]
-                destination = staging / relative
-                if destination.exists():
-                    raise ValueError(f"Output path collision: {relative}")
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if path.suffix == ".json" and ("config" in path.name or path.name == "model_index.json"):
-                    original = read_json(path)
-                    portable = portable_config(original)
-                    if portable != original:
-                        write_json(destination, portable)
-                        rewritten.append(relative.as_posix())
-                        continue
-                shutil.copyfile(path, destination)
+            rewritten, copied = self._copy_base_assets(
+                staging, plan, base, base_files, pipeline_output, model_root, base_inventory
+            )
             if has_lora and not self.config.fuse_lora:
                 self.save_lora_adapter(staging / "lora_adapter")
-            output_inventory = inventory(staging, tree_files(staging))
-            for name, digest in copied.items():
-                if name not in rewritten and output_inventory.get(name) != digest:
-                    raise ValueError(f"Copied base asset verification failed: {name}")
-            if (
-                inventory(source, source_files) != source_inventory
-                or inventory(source_config_path.parent, [source_config_path]) != source_config_inventory
-                or inventory(base, tree_files(base) if pipeline_output else base_files) != base_inventory
-                or read_json(model_root / "config.json") != component_config
-                or (index is not None and read_json(index_path) != index)
-            ):
-                raise ValueError("Source/base inputs changed during export")
-            if model_rank_files(source) != rank_paths:
-                raise ValueError("Model rank inventory changed during export")
-            import diffusers
-
-            artifact_type = (
-                "minimax_h3_pipeline"
-                if native_h3
-                else ("diffusers_pipeline" if pipeline_output else "diffusers_transformer")
+            output_inventory = self._verify_copied_assets(staging, copied, rewritten)
+            self._verify_inputs_unchanged(
+                source=source,
+                source_files=source_files,
+                source_inventory=source_inventory,
+                source_config_path=source_config_path,
+                source_config_inventory=source_config_inventory,
+                base=base,
+                base_inventory=base_inventory,
+                base_files=base_files,
+                pipeline_output=pipeline_output,
+                model_root=model_root,
+                component_config=component_config,
+                index=index,
+                index_path=index_path,
+                rank_paths=rank_paths,
             )
-            manifest = {
-                "schema_version": 1,
-                "artifact_type": artifact_type,
-                "architecture": architecture,
-                "backend": "fsdp",
-                "trained_components": [component],
-                "tensor_directory": tensor_directory,
-                "dtype": self.config.dtype,
-                "max_shard_size_bytes": self.config.max_shard_size,
-                "source_fingerprint": fingerprint(
-                    source_inventory | {"huggingface/config.json": next(iter(source_config_inventory.values()))}
-                ),
-                "base_fingerprint": fingerprint(base_inventory),
-                "source_files": source_inventory,
-                "source_model_config": {
-                    "sha256": next(iter(source_config_inventory.values())),
-                    "logical_path": "huggingface/config.json",
-                },
-                "base_files": base_inventory,
-                "files": output_inventory,
-                "tensors": specs,
-                "config_transform": {"id": "remove_location_metadata_v1", "files": rewritten},
-                "producer": {"torch": torch.__version__, "diffusers": diffusers.__version__, "training": "unknown"},
-                "verification": {
-                    "structure": "passed",
-                    "source_round_trip": "passed",
-                    "artifact_round_trip": "passed",
-                    "integrity": "passed",
-                    "runtime": "not_run",
-                },
-            }
-            if self.lora_fusion is not None:
-                manifest["lora_fusion"] = self.lora_fusion
-            write_json(staging / MANIFEST_NAME, manifest)
-            validate_artifact(staging)
+            self._write_manifest(
+                staging=staging,
+                plan=plan,
+                architecture=architecture,
+                component=component,
+                tensor_directory=tensor_directory,
+                specs=specs,
+                source_inventory=source_inventory,
+                source_config_inventory=source_config_inventory,
+                base_inventory=base_inventory,
+                rewritten=rewritten,
+                output_inventory=output_inventory,
+            )
         result = MergeResult(target, target / MANIFEST_NAME)
         self.upload_to_huggingface(result.output_dir)
         return result

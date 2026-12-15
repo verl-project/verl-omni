@@ -16,15 +16,32 @@
 import inspect
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
 from ..architectures import NATIVE_TRANSFORMERS
-from ..diffusers_contract import canonical_config_value, transformer_class
+from ..base_model_merger import ExportPlan
+from ..diffusers_contract import (
+    canonical_config_value,
+    keeps_fp32,
+    transformer_class,
+    weight_files_with_index,
+)
 from ..fsdp_checkpoint import read_weight, weight_shapes
 from ..utils import read_json, weight_files
 
-__all__ = ["check_native_pipeline", "conversion_plan", "iter_native_weights", "native_name", "source_schema"]
+if TYPE_CHECKING:
+    from verl_omni.model_merger.fsdp_model_merger import FSDPModelMerger
+
+__all__ = [
+    "check_native_pipeline",
+    "conversion_plan",
+    "iter_native_weights",
+    "native_name",
+    "plan_native_export",
+    "source_schema",
+]
 
 _CONFIG_RENAMES = {
     "num_refiner_layers": "token_refiner_num_layers",
@@ -149,12 +166,6 @@ def iter_native_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Convert complete Diffusers H3 tensors to the native fused checkpoint layout."""
     plan = conversion_plan(source_shapes)
-    if set(plan) | {"rope.inv_freq"} != set(native_shapes):
-        raise ValueError(
-            "MiniMax H3 conversion does not cover the native schema: "
-            f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
-            f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
-        )
     heads = int(source_config["num_attention_heads"])
     head_dim = int(source_config["attention_head_dim"])
     ff_half = int(source_config["ffn_dim"])
@@ -185,6 +196,44 @@ def iter_native_weights(
         if tuple(value.shape) != native_shapes[target]:
             raise ValueError(f"MiniMax H3 native tensor shape mismatch: {target}")
         yield target, value
+
+
+def plan_native_export(
+    merger: "FSDPModelMerger",
+    base: Path,
+    model_root: Path,
+    source_config_path: Path,
+    lora_metadata: Mapping | None,
+) -> ExportPlan:
+    """Plan one native MiniMax H3 publication without opening rank files."""
+    check_native_pipeline(base)
+    source_shapes, keep_fp32, source_config, native_mapping, native_shapes = source_schema(
+        source_config_path, model_root
+    )
+    plan = conversion_plan(source_shapes)
+    if set(plan) | {"rope.inv_freq"} != set(native_shapes):
+        raise ValueError(
+            "MiniMax H3 conversion does not cover the native schema: "
+            f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
+            f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
+        )
+    fp32_keys = frozenset(
+        target for target, (_, names) in plan.items() if any(keeps_fp32(name, keep_fp32) for name in names)
+    )
+
+    def weights():
+        with merger.schema_tensors(source_shapes, lora_metadata) as (tensor_for, lora_plan):
+            if lora_plan is not None and not lora_plan.sources:
+                raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
+            yield from iter_native_weights(native_shapes, source_shapes, source_config, native_mapping, tensor_for)
+
+    return ExportPlan(
+        artifact_type="minimax_h3_pipeline",
+        weights_name="model.safetensors",
+        trained_weight_files=weight_files_with_index(model_root, native_mapping),
+        fp32_keys=fp32_keys,
+        weights=weights(),
+    )
 
 
 def check_native_pipeline(base: Path) -> None:
