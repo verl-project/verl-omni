@@ -121,7 +121,7 @@ class PromptEnhancerAgentLoop(SingleTurnAgentLoop):
             try:
                 image = await _generate("http://" + address, prompt, params, generator.timeout)
             finally:
-                await router.release_server.remote(address, request_id)
+                router.release_server.remote(address, request_id)
         output.extra_fields[_IMAGE] = image
         return output
 
