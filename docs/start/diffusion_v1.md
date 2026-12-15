@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/09/2026
+Last updated: 12/15/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -594,6 +594,19 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   For custom recipes, declare the tensors the training pipeline consumes,
   including embedding masks and any CFG inputs. Missing required fields
   raise without reading the full row.
+- `trainer.reuse_proximal_anchor` (default `false`) takes the old log-probs of
+  each step's first mini-batch from its own training forward, which runs before
+  any optimizer step, and skips their separate `old_log_prob` forward. Later
+  mini-batches still get theirs before the first update, so the anchor stays
+  fixed. One update per step (`train_batch_size == ppo_mini_batch_size`) drops
+  the stage, two halve it, and `separate_async` reuses the first of its
+  `parameter_sync_step` local updates. It requires an FSDP actor,
+  `ppo_epochs=1`, `shuffle=false` and no rollout correction (bypass, IS or RS).
+  A step runs the ordinary stage for all rows when its batch was padded or
+  `log_prob_micro_batch_size_per_gpu` does not divide the rows left per rank.
+  `actor/proximal_anchor_reused` reports the share of rows reused.
+  `rollout_corr/*` covers the rows with a separate forward, or every row after
+  the update when there is none.
 - `trainer.v1.separate_async.parameter_sync_step` controls the number of local
   actor updates per rollout-weight synchronization cycle.
 - `trainer.v1.separate_async.hybrid_rollout.enable_switch` lends the colocated

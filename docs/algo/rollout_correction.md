@@ -1,6 +1,6 @@
 # Rollout Correction for Diffusion Training (Experimental)
 
-Last updated: 07/22/2026
+Last updated: 12/15/2026
 
 > **Status:** Experimental. The API, default thresholds and recommended preset may change.
 
@@ -18,7 +18,9 @@ The recompute pass (step 2) typically costs ~20 % of the per-step time. Setting
 `algorithm.rollout_correction.bypass_mode=True` skips it and reuses the rollout backend's
 log-probs directly as `old_log_probs`, which yields the largest single training-time saving
 but introduces an off-policy bias because the rollout and training stacks evaluate the same
-trajectory slightly differently.
+trajectory slightly differently. `trainer.reuse_proximal_anchor=true` is the unbiased
+alternative: it drops the part of the recompute that the first optimizer update repeats (see
+[Important settings](../start/diffusion_v1.md#important-settings)).
 
 **Rollout Correction** addresses the off-policy bias with two orthogonal mechanisms:
 

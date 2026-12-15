@@ -891,6 +891,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             step_fields = dict.fromkeys(
                 (
                     "all_timesteps",
+                    "reuse_proximal_anchor",
                     "old_log_probs",
                     "advantages",
                     "ref_log_prob",
@@ -1080,6 +1081,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine with PPO forward/backward and I/O preparation."""
 
+    supports_training_model_output = True
+
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
@@ -1157,7 +1160,7 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             data = tu.get_tensordict(
                 {
                     key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
+                    for key in ("old_log_probs", "advantages", "reuse_proximal_anchor")
                     if micro_batch.get(key, None) is not None
                 },
             )
@@ -1192,7 +1195,8 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             metrics = {}
 
         output = {
-            "model_output": model_output,
+            # Training callers can ask for the log-probs; the other outputs are latent-sized.
+            "model_output": model_output if forward_only else {"log_probs": model_output["log_probs"].detach()},
             "loss": loss.detach().item(),
             "metrics": metrics,
         }

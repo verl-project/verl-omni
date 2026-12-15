@@ -92,6 +92,32 @@ def skip_old_log_prob(config) -> bool:
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
 
 
+def reuse_proximal_anchor(config) -> bool:
+    """Whether each step's first mini-batch takes its old log-probs from its own training forward (V1 trainers)."""
+    from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
+
+    if not config.trainer.get("reuse_proximal_anchor", False):
+        return False
+    actor = config.actor_rollout_ref.actor
+    correction = config.algorithm.get("rollout_correction", None) or {}
+    requirements = {
+        "algorithm.trainer_type=policy_gradient": config.algorithm.trainer_type == "policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_model": (
+            config.actor_rollout_ref.model.model_type == "diffusion_model"
+        ),
+        "an FSDP actor": actor.strategy in {"fsdp", "fsdp2"},
+        "actor.ppo_epochs=1": actor.ppo_epochs == 1,
+        "actor.shuffle=false": not actor.shuffle,
+        "algorithm.rollout_correction without bypass_mode, rollout_is or rollout_rs": (
+            not correction.get("bypass_mode", False) and not rollout_correction_enabled(correction)
+        ),
+        "a loss that reads the old log-probs": not skip_old_log_prob(config),
+    }
+    if missing := [name for name, met in requirements.items() if not met]:
+        raise ValueError(f"trainer.reuse_proximal_anchor=true requires {', '.join(missing)}.")
+    return True
+
+
 def validate_distillation_config(config) -> None:
     """Cross-check the distillation switch against the losses that consume teacher outputs."""
     actor = config.actor_rollout_ref.actor

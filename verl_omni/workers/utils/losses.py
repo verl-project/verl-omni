@@ -80,11 +80,25 @@ def _apply_bypass_rc(
         metrics[k] = Metric(value=float(v), aggregation=AggregationType.MEAN)
 
 
+def _anchor_reused_rows(model_output, data: TensorDict) -> None:
+    """Anchor the rows marked in ``reuse_proximal_anchor`` (B,) on this forward's detached outputs, in-place."""
+    reused = data["reuse_proximal_anchor"]
+    for anchor_key, output_key in (("old_log_probs", "log_probs"), ("old_prev_sample_mean", "prev_sample_mean")):
+        anchor = model_output[output_key].detach()
+        recomputed = data.get(anchor_key, None)
+        if recomputed is not None:
+            anchor = torch.where(reused.view(-1, *[1] * (anchor.ndim - 1)), anchor, recomputed)
+        data[anchor_key] = anchor
+
+
 def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict, dp_group=None):
     """Compute loss for diffusion model"""
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
 
     metrics = {}
+
+    if "reuse_proximal_anchor" in data:
+        _anchor_reused_rows(model_output, data)
 
     loss_mode = config.diffusion_loss.get("loss_mode", "flow_grpo")
     loss_func = get_diffusion_loss_fn(loss_mode)

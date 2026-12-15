@@ -101,6 +101,7 @@ def _trainer(*, direct_preference=False):
     trainer.use_teacher_policy = False
     trainer.worker_side_trajectory = False
     trainer.skip_old_log_prob = False
+    trainer.reuse_proximal_anchor = False
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
     trainer.actor_rollout_wg = SimpleNamespace()
     trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
