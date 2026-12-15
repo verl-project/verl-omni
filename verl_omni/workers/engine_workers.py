@@ -41,7 +41,7 @@ from verl.utils.distributed import initialize_global_process_group_ray, set_numa
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
@@ -470,12 +470,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
-                dp_group = self.engine.get_data_parallel_group()
-                dp_size = (
-                    torch.distributed.get_world_size(dp_group)
-                    if dp_group is not None and torch.distributed.is_initialized()
-                    else self.engine.get_data_parallel_size()
-                )
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
@@ -1502,6 +1497,11 @@ def _prepare_loss_batch(
     dp_group: torch.distributed.ProcessGroup | None,
     device: str,
 ) -> None:
+    """Call the loss function's optional ``prepare_batch(data, dp_group, device)`` hook.
+
+    The hook runs once per mini-batch on every DP rank before micro-batch splitting
+    and may run collectives on ``dp_group``.
+    """
     if loss_fn is None:
         return
     target = loss_fn
@@ -1513,25 +1513,10 @@ def _prepare_loss_batch(
 
 
 def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
-    import numpy as np
-    from verl.utils.metric import AggregationType
-
-    if not metric_lists:
-        raise ValueError("At least one Metric is required for DP aggregation.")
-    if dp_size < 1:
-        raise ValueError("DP size must be positive.")
-    aggregation = metric_lists[0].aggregation
-    if any(metric.aggregation != aggregation for metric in metric_lists):
-        raise ValueError("All Metrics must have the same aggregation.")
-    all_values = [v for metric in metric_lists for v in metric.values]
-    if not all_values:
-        raise ValueError("At least one metric value is required for DP aggregation.")
-    if aggregation == AggregationType.SUM:
-        return float(np.sum(all_values) / dp_size)
-    if aggregation == AggregationType.MEAN:
-        return float(np.mean(all_values))
-    if aggregation == AggregationType.MIN:
-        return float(np.min(all_values))
-    if aggregation == AggregationType.MAX:
-        return float(np.max(all_values))
-    raise ValueError(f"Unsupported metric aggregation: {aggregation}")
+    merged = metric_lists[0].init_list()
+    for metric in metric_lists:
+        merged.extend(metric)
+    value = merged.aggregate()
+    if merged.aggregation == AggregationType.SUM:
+        value = value / dp_size
+    return float(value)

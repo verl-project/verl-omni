@@ -24,6 +24,7 @@ from verl.trainer.distillation import (
     distillation_ppo_loss,
     register_distillation_loss,
 )
+from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
 from verl.workers.utils.losses import ppo_loss
 from verl.workers.utils.padding import no_padding_2_padding
@@ -158,11 +159,6 @@ def _differentiable_zero(model_output: dict, fallback_device: torch.device) -> t
     return torch.zeros((), dtype=torch.float32, device=fallback_device)
 
 
-def _get_non_tensor_value(data: TensorDictBase | dict[str, Any], key: str, default: Any = None) -> Any:
-    value = data.get(key, default)
-    return value.data if isinstance(value, NonTensorData) else value
-
-
 def _self_distillation_masks(
     raw_response_mask: torch.Tensor, sample_mask: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -246,15 +242,15 @@ def _compute_self_distillation_ppo_loss(
     if distill_mask.any():
         subset_tokens = subset_seqs = None
         if loss_cfg.use_task_rewards or not fallback_to_pg:
-            if _get_non_tensor_value(data, "batch_num_tokens") is not None:
-                subset_tokens = _get_non_tensor_value(data, "self_distill_batch_num_tokens")
-            if _get_non_tensor_value(data, "global_batch_size") is not None:
-                subset_seqs = _get_non_tensor_value(data, "self_distill_global_batch_size")
+            if tu.get_non_tensor_data(data, "batch_num_tokens", default=None) is not None:
+                subset_tokens = tu.get_non_tensor_data(data, "self_distill_batch_num_tokens", default=None)
+            if tu.get_non_tensor_data(data, "global_batch_size", default=None) is not None:
+                subset_seqs = tu.get_non_tensor_data(data, "self_distill_global_batch_size", default=None)
         distill_data = _clone_data_with_response_mask(
             data,
             _mask_like_response_mask(raw_response_mask, distill_mask),
-            batch_num_tokens=subset_tokens if subset_tokens is not None and subset_tokens > 0 else None,
-            global_batch_size=subset_seqs if subset_seqs is not None and subset_seqs > 0 else None,
+            batch_num_tokens=subset_tokens,
+            global_batch_size=subset_seqs,
         )
         distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, distill_data)
         metrics.update(distill_metrics)
@@ -270,7 +266,7 @@ def _compute_self_distillation_ppo_loss(
 
     distill_coef = loss_cfg.distillation_loss_coef if loss_cfg.use_task_rewards else 1.0
     total_loss = policy_loss + distill_loss * distill_coef
-    dp_size = int(_get_non_tensor_value(data, "dp_size", 1))
+    dp_size = int(tu.get_non_tensor_data(data, "dp_size", default=1))
     metrics["distillation/loss"] = Metric(value=distill_loss.detach(), aggregation=AggregationType.SUM)
     metrics["self_distillation/distilled_tokens"] = Metric(
         value=distill_mask.sum().to(dtype=torch.float32) * dp_size, aggregation=AggregationType.SUM
