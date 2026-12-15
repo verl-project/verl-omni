@@ -1086,6 +1086,15 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        if (
+            not forward_only
+            and "reuse_proximal_anchor" in data
+            and any(isinstance(module, torch.nn.Dropout) and module.p > 0 for module in self.module.modules())
+        ):
+            raise ValueError(
+                "trainer.reuse_proximal_anchor=true requires a training forward without dropout, but the actor has "
+                "active dropout modules, e.g. from the lora_dropout of an adapter loaded from model.lora_adapter_path."
+            )
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="all_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):

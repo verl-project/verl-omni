@@ -601,7 +601,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   fixed. One update per step (`train_batch_size == ppo_mini_batch_size`) drops
   the stage, two halve it, and `separate_async` reuses the first of its
   `parameter_sync_step` local updates. It requires an FSDP actor,
-  `ppo_epochs=1`, `shuffle=false` and no rollout correction (bypass, IS or RS).
+  `ppo_epochs=1`, `shuffle=false`, no rollout correction (bypass, IS or RS)
+  and no dropout in a LoRA loaded from `model.lora_adapter_path`.
   A step runs the ordinary stage for all rows when its batch was padded or
   `log_prob_micro_batch_size_per_gpu` does not divide the rows left per rank.
   `actor/proximal_anchor_reused` reports the share of rows reused.

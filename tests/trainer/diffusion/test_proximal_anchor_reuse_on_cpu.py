@@ -252,6 +252,22 @@ def test_startup_names_the_unmet_requirement(overrides, missing):
         reuse_proximal_anchor(_config(REUSE, *overrides))
 
 
+def test_dropout_in_the_training_forward_is_refused_before_the_update(patched_engine):
+    config = _config(REUSE)
+    workers = _ActorWorkerGroup(config)
+    engine = workers.worker.engine
+    weight = engine.module.weight
+    before = weight.detach().clone()
+    engine.module = torch.nn.Sequential(torch.nn.Dropout(0.1), engine.module)
+    with pytest.raises(ValueError, match="without dropout"):
+        _trainer(config, workers)._train_sampled_batch({}, {}, _meta(4), data=_rollouts(4))
+    torch.testing.assert_close(weight, before, rtol=0, atol=0)
+
+    engine.module[0].p = 0.0
+    _trainer(config, workers)._train_sampled_batch({}, {}, _meta(4), data=_rollouts(4))
+    assert not torch.equal(weight, before)
+
+
 def test_padded_batch_keeps_the_ordinary_stage():
     data = _rollouts(8)
     data.non_tensor_batch["_balance_is_pad"] = np.arange(8) >= 6
