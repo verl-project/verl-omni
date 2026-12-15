@@ -17,10 +17,22 @@ from tensordict import TensorDict
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
 from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
+from verl.workers.utils.padding import response_from_nested
 
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.omni.omni_algos import get_omni_loss_fn
 from verl_omni.workers.config import DiffusionActorConfig, OmniActorConfig
+
+
+def ppo_loss_with_proximal_anchor(loss_function, *, model_output, data, dp_group=None):
+    """Supply the detached response log-probs from the single optimizer update."""
+    batch = data.clone(recurse=False)
+    batch["old_log_probs"] = response_from_nested(model_output["log_probs"].detach(), data["response_mask"])
+    config = loss_function.keywords["config"]
+    if not config.calculate_entropy and config.entropy_coeff == 0.0:
+        # Entropy is still returned for diagnostics. Keep the native training loss unchanged.
+        model_output = {key: value for key, value in model_output.items() if key != "entropy"}
+    return loss_function(model_output=model_output, data=batch, dp_group=dp_group)
 
 
 def _apply_bypass_rc(

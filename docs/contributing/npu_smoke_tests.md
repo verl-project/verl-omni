@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 11/11/2026.
+Last updated: 12/14/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -27,6 +27,7 @@ into these runners:
 | 13 | core | FSDP/FSDP2 engine inference and training with SP=2 | tests/workers/test_diffusers_fsdp_engine_sp_npu.py | 8 |
 | 14 | core | Ulysses SP=2/SP=4 forward and backward equivalence | tests/workers/test_diffusers_ulysses.py | 8 |
 | 15 | core | FSDP2 trainable snapshot restore | tests/workers/test_trainable_snapshot_gpu.py | 8 |
+| 16 | core | Qwen3-Omni Ascend grouped-MM experts | tests/pipelines/test_qwen3_omni_ascend_experts.py | 8 |
 | 17 | core | Omni tool-agent image generation | tests/agent_loop/test_omni_agent_loop_worker_npu.py | 8 |
 | 28 | core | FSDP2 LoRA adapter switch and EMA | tests/workers/test_diffusers_fsdp_lora_adapter.py | 8 |
 | 30 | core | Image previews and H3 offload placeholders | tests/trainer/diffusion/test_artifact_preview_dump_npu.py; tests/pipelines/test_minimax_h3_meta_output_npu.py | 8 |
@@ -38,6 +39,8 @@ into these runners:
 | 21 | e2e | Qwen-Image DiffusionNFT V1 sync | tests/special_e2e/run_diffusionnft_qwen_image_npu.sh | 8 |
 | 22 | e2e | Qwen-Image FlowGRPO V1 separate-async | tests/special_e2e/run_flowgrpo_qwen_image_v1_separate_async_npu.sh | 8 |
 | 23 | e2e | MiniMax-H3 T2VA with managed ImageBind | tests/special_e2e/run_minimax_h3_imagebind_smoke.sh npu | 8 |
+| 24 | e2e | Qwen3-Omni Thinker GSPO LoRA V1 | tests/special_e2e/run_gspo_qwen3_omni_thinker_lora_v1_npu_smoke.sh | 8 |
+| 29 | e2e | Qwen3-TTS full-parameter GRPO | tests/special_e2e/run_qwen3_tts_grpo_npu.sh | 8 |
 
 Test IDs stay stable across companion PRs, so gaps are intentional. Core
 entries collect pytest cases; e2e entries run trainer workloads. These are
@@ -135,6 +138,25 @@ MODEL_PATH=/path/to/Qwen-Image-Edit NUM_NPUS=8 \
 Single-group runs retain the eight-NPU allocation. Full-CI shards use four
 NPUs per group; launchers derive their batches from that allocation and retain
 the training steps.
+
+### Qwen3-TTS
+
+Requires SoX, Qwen3-TTS at `.github/qwen_tts_pin.txt`, and the audio packages
+in `tests/npu_smoke/requirements_tts_smoke.txt`. Only E2E and shard 1 prepare
+these dependencies. Remove the workflow installation fallback once the CI
+image includes and verifies SoX, the same SDK revision, and the audio pins.
+
+After installing the prerequisites, cache the tiny source configs and
+tokenizer files before an offline run:
+
+```bash
+bash tests/npu_smoke/prepare_tts_smoke.sh
+```
+
+Use `--check-only` to check SoX, imports, installed audio versions, and project
+bounds without downloading the source. The workflow checks the SDK source
+against the pinned archive separately.
+The launcher runs two full-parameter updates with the existing duration reward.
 
 ## Add a New NPU Smoke Test
 
@@ -284,7 +306,7 @@ runs both groups.
 
 ## Runtime Environment
 
-Each job reserves eight NPUs on linux-aarch64-a2b4-8, a 120 minute timeout,
+Each job reserves eight NPUs on `linux-aarch64-a2b4-omni-karc-fed-8`, a 120 minute timeout,
 16 GiB shared memory, and this image:
 
 ```text

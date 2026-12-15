@@ -18,20 +18,18 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
-
 __all__ = [
     "await_owned",
 ]
 
 
-async def await_owned(awaitable: Any) -> Any:
+async def await_owned(awaitable: Any, *, propagate: type[BaseException] | tuple[type[BaseException], ...] = ()) -> Any:
     """Await ``awaitable`` to settlement, absorbing repeated cancellation of the awaiting task.
 
     Use when the operation must run to completion once started, even if the task
     awaiting it is cancelled: cancellation is absorbed until settlement, the
     operation's outcome is then consumed, and ``CancelledError`` is re-raised.
-    A media-contract error retains precedence over caller cancellation.
+    Exceptions matching ``propagate`` take precedence over caller cancellation.
     """
     task = asyncio.ensure_future(awaitable)
     cancelled = False
@@ -47,7 +45,7 @@ async def await_owned(awaitable: Any) -> Any:
     if cancelled:
         try:
             task.result()
-        except ArtifactContractError:
+        except propagate:
             raise
         except BaseException:
             pass

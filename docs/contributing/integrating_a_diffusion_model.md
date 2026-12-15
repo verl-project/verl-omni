@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 11/11/2026.
+Last updated: 12/15/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -114,6 +114,44 @@ optional attention mask) and runs the text encoder directly — see
 [`qwen_image_flow_grpo/common.py`](../../verl_omni/pipelines/qwen_image_flow_grpo/common.py).
 
 No `extra_tokenizers` config is needed.
+
+### Architecture prompt preparer
+
+`diffusion_single_turn_agent` is the diffusion rollout loop. It dispatches
+prompt construction with `VllmOmniPipelineBase.resolve_diffusion_prompt_preparer`,
+the same lookup as `resolve_ar_position_ids`: the rollout class registered for
+`(architecture, algorithm)`. Override `prepare_diffusion_prompt` on that class
+when Continuous Token ids are the wrong prompt contract. The base path stays
+in the shared loop when the class does not define the method.
+`default_agent_loop` stays `diffusion_single_turn_agent`.
+
+The diffusion agent-loop worker passes `architecture` and `algorithm` from the
+resolved `DiffusionModelConfig`. That config fills `architecture` from
+`model_index.json` after the checkpoint is localized, including a Hub id, and
+`algorithm` selects the registered class.
+The hook returns prompt ids, negative-prompt ids, media, and any extra sampling
+flags.
+
+Use `DiffusionPreparedPrompt.prompt_extra` to pass per-request fields to
+`prompt["extra_args"]`. The Qwen-Image 2.1 DiffusionNFT pipeline reads
+`prompt_text` from this mapping. It also requires `negative_prompt_text`
+when `true_cfg_scale > 1`.
+
+```python
+class MyModelPipelineWithLogProb(MyModelPipeline):
+    @staticmethod
+    async def prepare_diffusion_prompt(request: DiffusionPromptRequest) -> DiffusionPreparedPrompt:
+        ...
+```
+
+Share one mixin across the algorithms that use the same prompt contract, and
+inherit it from each registered rollout class. MiniMax H3
+(`MiniMaxH3Pipeline`, `MiniMaxH3ImagePipeline`) tokenizes raw text with
+`add_special_tokens=False`, keeps reference media as paths, and sets
+`minimax_h3_token_id_native`. LTX-2.3 (`LTX2Pipeline`) tokenizes raw text with
+`add_special_tokens=True`, accepts one image and no reference video or audio,
+and loads that image when the text encoder has no HF processor. Do not register
+a new agent loop for a new prompt contract.
 
 ### Multiple text encoders (SD3.5 and similar)
 
@@ -484,9 +522,10 @@ or a teacher. The end-to-end smoke is
 Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
 
 Models that are not composite stay on the default `diffusion_single_turn_agent`
-loop. Put model-specific rollout behavior in adapter hooks first — registering
-a new loop is a last resort (see "Select the rollout loop" in
-[`integrating_an_omni_model.md`](integrating_an_omni_model.md)).
+loop. Model-specific prompt construction overrides `prepare_diffusion_prompt`
+on the registered rollout class (see [Architecture prompt preparer](#architecture-prompt-preparer)).
+Do not register a per-model agent loop. Omni loop selection is in
+[`integrating_an_omni_model.md`](integrating_an_omni_model.md).
 
 ---
 
@@ -681,6 +720,19 @@ and
 [`examples/flowgrpo_trainer/data_process/qwenimage_ocr.py`](../../examples/flowgrpo_trainer/data_process/qwenimage_ocr.py)
 as templates.
 
+Dataset prompt messages belong in that dataset's data preprocessor
+(`examples/**/data_process/`). The script writes the chat fields the
+pipeline reads from the row: `prompt`, and `negative_prompt` when the
+pipeline uses a negative prompt. Training and rollout read those fields
+from the parquet.
+
+A rollout adapter can wrap text that rollout produced. DualGRPO applies
+`SYSTEM_PROMPT` in
+[`vllm_omni_rollout_adapter.py`](../../verl_omni/pipelines/qwen_image_dual_grpo/vllm_omni_rollout_adapter.py)
+to the rewritten prompt before the diffusion stage. That wrapper stays
+in the adapter. The preprocessor still owns the row's `prompt` for the
+encoder stage.
+
 The data preprocessor's tokenisation **must match the upstream
 `_encode_prompt` exactly** — same chat template, same special tokens,
 same `enable_thinking` flag, etc. Mismatches here cause silent reward
@@ -699,7 +751,7 @@ Backend selection is **orthogonal** to model integration: the adapters you wrote
 
 #### What VeOmni requires that diffusers does not
 
-1. **Upstream support in VeOmni.** Just as diffusers must provide your `<Name>Transformer2DModel`, VeOmni must be able to load your model via its `DiTTrainer` path. If VeOmni does not yet support the architecture, upstream it there first (the diffusers prerequisite from Step 1 still applies for rollout — both upstreams are required).
+1. **Upstream support in VeOmni.** Just as diffusers must provide your `<Name>Transformer2DModel`, VeOmni must be able to build your model with `build_foundation_model`. If VeOmni does not yet support the architecture, upstream it there first (the diffusers prerequisite from Step 1 still applies for rollout — both upstreams are required).
 2. **`config_path` / `transformer_subfolder`.** The VeOmni engine loads the transformer from `<local_path>/<transformer_subfolder>` and the config from `config_path` (falling back to the weights path). These fields are already on `DiffusionModelConfig` and are shared with the diffusers backend, so no new model-specific fields are needed.
 
 #### Launching with the VeOmni backend

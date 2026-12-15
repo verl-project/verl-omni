@@ -61,7 +61,6 @@ python -m verl_omni.trainer.main_diffusion_v1 \
     "actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP" \
     "actor_rollout_ref.rollout.text_encoder_tp_size=$ROLLOUT_TP" \
     "actor_rollout_ref.rollout.agent.num_workers=$((NUM_DEVICES / ROLLOUT_TP))" \
-    actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent \
     actor_rollout_ref.rollout.n=4 \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.max_num_seqs=1 \

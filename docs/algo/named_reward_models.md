@@ -844,15 +844,18 @@ FSDP2 deployments. Other callers own their final teardown.
 ## Sample-level streaming
 
 V1 synchronous diffusion can score completed samples while other samples are
-generating. Actor updates still wait for the scored batch. Streaming is off by
-default. It can hide reward latency, but smaller batches can reduce scorer utilization.
+generating. Actor updates still wait for the scored batch. The default
+`enabled: null` selects streaming for eligible deployments and batch scoring
+otherwise. Set `false` to keep batch scoring, for example when a cheap scorer
+benefits from larger batches. Set `true` to require streaming and reject an
+incompatible deployment before allocating workers.
 
-Add this to an existing named reward configuration:
+The following settings are the defaults.
 
 ```yaml
 reward:
   streaming:
-    enabled: true
+    enabled: null
     max_inflight: 8
     timeout: null
     extra_fields: null
@@ -861,12 +864,16 @@ reward:
 **Eligibility.** Use V1 synchronous policy-gradient training, scalar
 `weighted_sum`, and resident native models (`offload: false`) on a dedicated
 accelerator reward pool (`reward.reward_model.enable_resource_pool: true`).
-Function-only groups can accompany named models. Pure function-only opt-ins,
-engine models, CPU placement, offload, shared pools, FSDP2
-`placement.replica_groups` and other trainer or aggregation modes are rejected
-before allocation. Custom agent managers must extend `DiffusionAgentLoopManagerTQ`
-with callable `create` and `raise_if_reward_failed`; custom workers must expose
-`raise_if_reward_failed` and `close_reward_streaming`.
+Function-only groups can accompany named models. Engine models, CPU placement,
+offload, shared pools, FSDP2 `placement.replica_groups` and other trainer or
+aggregation modes stay on the batch path in auto mode. The switch applies only
+to named models. Legacy functions and the legacy single model keep their
+existing dispatch rules.
+
+Auto mode preserves batch scoring for `omni_skip.reward.enable=true` and
+custom agent managers. To opt in explicitly, a custom agent manager must extend
+`DiffusionAgentLoopManagerTQ` with callable `create` and `raise_if_reward_failed`.
+Custom workers must expose `raise_if_reward_failed` and `close_reward_streaming`.
 
 **Admission and payload.** `max_inflight` bounds generation and scoring per
 agent worker, from before generation until scoring settles. `extra_fields`

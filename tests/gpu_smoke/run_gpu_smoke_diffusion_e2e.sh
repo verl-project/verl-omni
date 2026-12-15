@@ -60,9 +60,18 @@ run_test 5 "Bagel PickScore LoRA FlowGRPO e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
     bash tests/special_e2e/run_flowgrpo_bagel_pickscore.sh "${diffusion_trainer_args[@]}"
 
-run_test 6 "FlowGRPO synchronous separate trainer e2e" \
-    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
-    bash tests/special_e2e/run_flowgrpo_qwen_image_separate.sh "${diffusion_trainer_args[@]}"
+run_separate_flowgrpo_e2e() (
+    local store_dir
+    store_dir=$(mktemp -d /tmp/verl-gloo.XXXXXXXX) || return 1
+    trap 'rm -rf -- "${store_dir}"' EXIT
+    PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+        CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+        bash tests/special_e2e/run_flowgrpo_qwen_image_separate.sh "${diffusion_trainer_args[@]}" \
+        +ray_kwargs.ray_init.address=local \
+        +ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=tests.smoke_rendezvous.configure_gloo_file_store \
+        "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_SMOKE_FILESTORE_DIR=${store_dir}"
+)
+run_test 6 "FlowGRPO synchronous separate trainer e2e" run_separate_flowgrpo_e2e
 
 run_test 7 "MiniMax-H3 FlowGRPO T2VA FSDP-SP with managed ImageBind v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
@@ -84,20 +93,24 @@ run_test 11 "Named image previews and MiniMax-H3 offload placeholders" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     pytest -q tests/trainer/diffusion/test_artifact_preview_dump.py tests/pipelines/test_minimax_h3_meta_output.py
 
-run_test 12 "CRD SD3 v1 sync trainer and checkpoint e2e" \
-    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
-    bash tests/special_e2e/run_crd_sd35.sh "${diffusion_trainer_args[@]}"
-
-run_test 13 "MiniMax-H3 FlowGRPO FL2VA FSDP-SP v1 sync trainer e2e" \
+run_test 12 "MiniMax-H3 FlowGRPO FL2VA FSDP-SP v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
     TOTAL_TRAINING_STEPS=1 python3 tests/special_e2e/run_flowgrpo_minimax_h3_tiny.py --task fl2va
 
-run_test 14 "MiniMax-H3 FlowGRPO Ref2VA FSDP-SP v1 sync trainer e2e" \
+run_test 13 "MiniMax-H3 FlowGRPO Ref2VA FSDP-SP v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" ACTOR_SP=2 ROLLOUT_TP=2 \
     TOTAL_TRAINING_STEPS=1 python3 tests/special_e2e/run_flowgrpo_minimax_h3_tiny.py --task ref2va
 
-run_test 15 "Qwen-Image VeOmni LoRA FlowGRPO e2e" \
+run_test 14 "Qwen-Image VeOmni LoRA FlowGRPO e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" BACKEND=veomni TOTAL_TRAIN_STEPS=2 \
     bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh "${diffusion_trainer_args[@]}" trainer.val_before_train=false
+
+run_test 15 "SD3 FlowGRPO v1 colocate_async trainer e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+    bash tests/special_e2e/run_flowgrpo_sd35_v1_colocate_async.sh "${diffusion_trainer_args[@]}"
+
+run_test 16 "V1 colocate TransferQueue checkpoint recovery" \
+    env CUDA_VISIBLE_DEVICES="" \
+    pytest -q tests/trainer/diffusion/test_v1_checkpoint_recovery.py
 
 gpu_smoke_summary

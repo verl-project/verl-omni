@@ -17,8 +17,8 @@ num_workers: 8
 streaming:
   _target_: verl_omni.workers.config.reward.StreamingRewardConfig
 
-  # Preserve full-batch named reward scoring unless explicitly enabled.
-  enabled: false
+  # Null streams eligible deployments automatically. True requires streaming and false forces batch scoring.
+  enabled: null
 
   # Bound samples generating or scoring per diffusion agent worker, including draining work.
   max_inflight: 8

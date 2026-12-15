@@ -66,6 +66,7 @@ __all__ = [
     "has_fsdp_reward_models",
     "has_reward_models",
     "is_engine_backend",
+    "named_streaming_enabled",
     "normalize_reward_config",
     "parse_reward_model_placement",
     "parse_reward_model_config",
@@ -216,8 +217,8 @@ def normalize_reward_config(config: DictConfig | dict[str, Any]) -> DictConfig |
 class StreamingRewardConfig(BaseConfig):
     """Bound named reward submissions from each diffusion agent worker."""
 
-    # Opt in to named-model streaming on a dedicated resident deployment.
-    enabled: bool = False
+    # Auto-select eligible named deployments unless the caller forces streaming or batch scoring.
+    enabled: bool | None = None
     # Maximum samples generating or scoring per agent worker, including draining requests.
     max_inflight: int = 8
     # Score expiry in seconds from scoring start; null disables it. Accepted RPCs still drain before returning.
@@ -232,8 +233,8 @@ class StreamingRewardConfig(BaseConfig):
             or len(set(self.extra_fields)) != len(self.extra_fields)
         ):
             raise ValueError("reward.streaming.extra_fields must be a list of distinct non-empty strings or null")
-        if not isinstance(self.enabled, bool):
-            raise ValueError("reward.streaming.enabled must be a boolean")
+        if self.enabled is not None and not isinstance(self.enabled, bool):
+            raise ValueError("reward.streaming.enabled must be a boolean or null")
         _validate_positive_int(self.max_inflight, "reward.streaming.max_inflight")
         if self.timeout is not None and (
             isinstance(self.timeout, bool)
@@ -246,7 +247,7 @@ class StreamingRewardConfig(BaseConfig):
 
 def get_streaming_reward_config(config) -> StreamingRewardConfig:
     """Read the validated streaming settings, including legacy config defaults."""
-    value = config["reward"].get("streaming")
+    value = config.get("reward", {}).get("streaming")
     if isinstance(value, StreamingRewardConfig):
         return value
     if value is None:
@@ -257,8 +258,8 @@ def get_streaming_reward_config(config) -> StreamingRewardConfig:
         value = OmegaConf.to_container(value, resolve=True)
     settings = omega_conf_to_dataclass(value, StreamingRewardConfig)
     # Structured config conversion can coerce strings and integers to booleans.
-    if not isinstance(value.get("enabled", False), bool):
-        raise ValueError("reward.streaming.enabled must be a boolean")
+    if value.get("enabled") is not None and not isinstance(value["enabled"], bool):
+        raise ValueError("reward.streaming.enabled must be a boolean or null")
     for key, raw in value.items():
         if raw != settings[key]:
             raise ValueError(f"Invalid reward.streaming.{key}: {raw!r}")
@@ -594,7 +595,7 @@ def to_mapping(value) -> dict[str, Any]:
 
 def get_reward_model_entries(config):
     """Return configured named reward models."""
-    return config["reward"].get("models", {}) or {}
+    return config.get("reward", {}).get("models", {}) or {}
 
 
 def has_reward_models(config) -> bool:
@@ -704,39 +705,54 @@ def reward_pool_is_separate(config) -> bool:
     return bool(config["reward"].get("reward_model", {}).get("enable_resource_pool", False))
 
 
-def streaming_reward_enabled(config) -> bool:
-    """Whether the current reward path can run inside streaming rollout workers."""
-    streaming = get_streaming_reward_config(config)
-    if streaming.enabled and not has_reward_models(config):
-        raise ValueError("reward.streaming.enabled requires named reward.models")
-    if streaming.enabled:
-        if has_fsdp_reward_models(config):
-            raise ValueError("Native FSDP does not support streaming rewards")
-        trainer = config.get("trainer", {})
-        if not trainer.get("use_v1", False) or trainer.get("v1", {}).get("trainer_mode") != "sync":
-            raise ValueError("Named reward streaming requires V1 synchronous diffusion training")
-        if config.get("algorithm", {}).get("trainer_type", "policy_gradient") != "policy_gradient":
-            raise ValueError("Named reward streaming requires algorithm.trainer_type=policy_gradient")
-        if config["reward"].get("aggregation", "weighted_sum") != "weighted_sum":
-            raise ValueError("Named reward streaming requires reward.aggregation=weighted_sum")
-        if any(model.get("backend") != "native" for model in get_reward_model_entries(config).values()):
-            raise ValueError("Named reward streaming currently supports only native reward models")
-        if any(
-            (model.get("placement") or {}).get("resource", "accelerator") != "accelerator"
-            for model in get_reward_model_entries(config).values()
-        ):
-            raise ValueError("Named reward streaming requires accelerator placement on every native model")
-    if not reward_is_enabled(config):
-        return True
-    if has_reward_models(config):
-        if not streaming.enabled:
+def _streaming_blocker(config, models) -> str | None:
+    trainer = config.get("trainer", {})
+    if not trainer.get("use_v1", False) or trainer.get("v1", {}).get("trainer_mode") != "sync":
+        return "Named reward streaming requires V1 synchronous diffusion training"
+    if config.get("algorithm", {}).get("trainer_type", "policy_gradient") != "policy_gradient":
+        return "Named reward streaming requires algorithm.trainer_type=policy_gradient"
+    if config["reward"].get("aggregation", "weighted_sum") != "weighted_sum":
+        return "Named reward streaming requires reward.aggregation=weighted_sum"
+    if has_fsdp_reward_models(config):
+        return "Native FSDP does not support streaming rewards"
+    if any(model.get("backend") != "native" for model in models.values()):
+        return "Named reward streaming currently supports only native reward models"
+    if any((model.get("placement") or {}).get("resource", "accelerator") != "accelerator" for model in models.values()):
+        return "Named reward streaming requires accelerator placement on every native model"
+    if not reward_pool_is_separate(config):
+        return "Named reward streaming requires reward.reward_model.enable_resource_pool=true"
+    if any(model.get("offload", True) is not False for model in models.values()):
+        return "Named reward streaming requires offload=false on every reward model"
+    return None
+
+
+def named_streaming_enabled(config) -> bool:
+    """Resolve auto mode conservatively and reject incompatible explicit requests."""
+    enabled = get_streaming_reward_config(config).enabled
+    if enabled is False:
+        return False
+    models = get_reward_model_entries(config)
+    if not models:
+        if enabled:
+            raise ValueError("reward.streaming.enabled requires named reward.models")
+        return False
+    if enabled is None:
+        agent = config.get("actor_rollout_ref", {}).get("rollout", {}).get("agent", {})
+        if agent.get("agent_loop_manager_class") or config.get("omni_skip", {}).get("reward", {}).get("enable"):
             return False
-        if not reward_pool_is_separate(config):
-            raise ValueError("Named reward streaming requires reward.reward_model.enable_resource_pool=true")
-        if any(model.get("offload", True) is not False for model in get_reward_model_entries(config).values()):
-            raise ValueError("Named reward streaming requires offload=false on every reward model")
-        return True
-    return reward_pool_is_separate(config)
+    blocker = _streaming_blocker(config, models)
+    if enabled and blocker:
+        raise ValueError(blocker)
+    return blocker is None
+
+
+def streaming_reward_enabled(config) -> bool:
+    """Keep legacy per-sample dispatch independent of the named-model switch."""
+    named = named_streaming_enabled(config)
+    if has_reward_models(config):
+        return named
+    legacy = config.get("reward", {}).get("reward_model", {})
+    return not legacy.get("enable", False) or bool(legacy.get("enable_resource_pool", False))
 
 
 def accelerator_workers_enabled(config) -> bool:

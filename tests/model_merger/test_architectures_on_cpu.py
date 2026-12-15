@@ -465,6 +465,28 @@ def test_minimax_h3_custom_assets_require_explicit_trust(tmp_path):
     assert (result.output_dir / "video_vae/native_module.py").read_text() == "VALUE = 1\n"
 
 
+def test_minimax_h3_native_pipeline_keeps_renamed_fp32_islands(tmp_path):
+    from safetensors.torch import load_file
+
+    config, model = _h3_pipeline_case(tmp_path)
+    result = merge_model(replace(config, dtype="bfloat16"))
+    actual = {}
+    for path in set(weight_files(result.output_dir / "transformer", "model.safetensors").values()):
+        actual.update(load_file(path))
+    expected = _h3_native_state(model)
+    islands = tuple(model._keep_in_fp32_modules)
+    plan = _h3_conversion_plan({name: tuple(value.shape) for name, value in model.state_dict().items()})
+    for target, (_, names) in plan.items():
+        in_island = any(part in name.split(".") for name in names for part in islands)
+        torch.testing.assert_close(
+            actual[target], expected[target].to(torch.float32 if in_island else torch.bfloat16), rtol=0, atol=0
+        )
+    for renamed in ("video_patch_proj", "audio_patch_proj", "final_layer.video_out", "final_layer.audio_out"):
+        assert actual[f"{renamed}.weight"].dtype == torch.float32
+        assert actual[f"{renamed}.bias"].dtype == torch.float32
+    assert actual["blocks.0.attn.qkv_proj.weight"].dtype == torch.bfloat16
+
+
 def test_component_export_from_pipeline_does_not_copy_other_assets(tmp_path):
     config, model = _case(tmp_path, "FluxPipeline", pipeline=True)
     result = merge_model(replace(config, output_format="transformer"))
@@ -492,17 +514,23 @@ def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture
         torch.testing.assert_close(values[key], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor"])
+@pytest.mark.parametrize(
+    "fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor", "bad_sample_sigmas"]
+)
 def test_pipeline_component_contract_is_not_just_an_architecture_allowlist(tmp_path, fault):
     arch = "QwenImageEditPlusPipeline" if fault == "missing_processor" else "WanPipeline"
     if fault == "wrong_tokenizer":
         arch = "FluxPipeline"
+    elif fault == "bad_sample_sigmas":
+        arch = "QwenImage21Pipeline"
     config, _ = _case(tmp_path, arch, pipeline=True)
     root = Path(config.base_model)
     path = root / "model_index.json"
     index = read_json(path)
     if fault == "option":
         index["expand_timesteps"] = "false"
+    elif fault == "bad_sample_sigmas":
+        index["sample_sigmas"] = ["diffusers", "FlowMatchEulerDiscreteScheduler"]
     elif fault == "missing_model":
         index["text_encoder"] = [None, None]
     elif fault == "wrong_model":

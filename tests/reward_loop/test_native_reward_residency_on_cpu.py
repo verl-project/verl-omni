@@ -59,7 +59,7 @@ async def test_owned_failure_after_repeated_cancellation_preserves_error_policy(
         finally:
             settled.set()
 
-    caller = asyncio.create_task(await_owned(fail()))
+    caller = asyncio.create_task(await_owned(fail(), propagate=ArtifactContractError))
     await started.wait()
     caller.cancel()
     await asyncio.sleep(0)

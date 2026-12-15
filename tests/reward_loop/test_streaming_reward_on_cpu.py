@@ -79,6 +79,8 @@ async def _score(client, data):
         ({"extra_fields": [["audio"]]}, True, "extra_fields"),
         ({"enabled": True}, False, "named reward.models"),
         ({}, True, None),
+        ({"enabled": None}, True, None),
+        ({"enabled": False}, True, None),
         ({"enabled": True}, True, None),
     ],
 )
@@ -88,7 +90,7 @@ def test_streaming_config(settings, named, error):
         with pytest.raises((ValueError, TypeError), match=error):
             streaming_reward_enabled(config)
     else:
-        assert streaming_reward_enabled(config) == settings.get("enabled", False)
+        assert streaming_reward_enabled(config) is (settings.get("enabled") is not False)
 
 
 @pytest.mark.parametrize("convert", [dict, OmegaConf.create, lambda value: StreamingRewardConfig(**value)])
@@ -121,6 +123,27 @@ def test_unsupported_streaming(path, value, message):
     OmegaConf.update(config, path, value)
     with pytest.raises(ValueError, match=message):
         validate_config(OmegaConf.to_container(config) if path == "trainer.use_v1" else config)
+    config.reward.streaming.enabled = None
+    assert not streaming_reward_enabled(config)
+
+
+@pytest.mark.parametrize(
+    "path", ["actor_rollout_ref.rollout.agent.agent_loop_manager_class", "omni_skip.reward.enable"]
+)
+def test_auto_preserves_driver_reward_consumers(path):
+    config = _config()
+    OmegaConf.update(config, path, "custom.Manager" if path.endswith("class") else True)
+    assert not streaming_reward_enabled(config)
+
+
+@pytest.mark.parametrize("separate", [True, False])
+@pytest.mark.parametrize("enabled", [None, False])
+def test_legacy_streaming_ignores_named_switch(separate, enabled):
+    config = _config(named=False, enabled=enabled)
+    config.reward.reward_model.enable_resource_pool = separate
+    assert streaming_reward_enabled(config)
+    config.reward.reward_model.enable = True
+    assert streaming_reward_enabled(config) is separate
 
 
 @pytest.mark.parametrize(

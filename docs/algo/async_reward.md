@@ -109,8 +109,8 @@ The base reward config documents these fields in
 Async reward is enabled by passing reward-loop worker handles into the rollout
 agent loop. The reward manager owns the eligibility decision. Legacy reward
 functions stream when there is no reward model, or when the legacy model has its
-own pool. Named models additionally require the explicit streaming opt-in and
-dedicated resident placement described in
+own pool. V1 sync streams eligible named models by default. Set
+`reward.streaming.enabled=false` for batch scoring. See
 [Named Reward Models](named_reward_models.md#sample-level-streaming).
 
 ```python

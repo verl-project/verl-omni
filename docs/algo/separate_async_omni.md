@@ -138,6 +138,18 @@ The trainer reads `parameter_sync_step` from `v1.separate_async` (the key the
 parent validates and syncs on), not from a mode-specific stub. The MMK12
 example sets `parameter_sync_step=8` so `128 == 8 * 16`.
 
+Set `trainer.reuse_proximal_anchor=true` to opt in on a supported Omni Megatron
+adapter. With one optimizer update, the training forward supplies both the live
+policy log-probs and the detached proximal anchor.
+
+Reuse requires GRPO with vanilla PPO or GSPO, one unshuffled full-batch PPO
+mini-batch and epoch, and `parameter_sync_step=1`. Critic training, distillation,
+reward KL, rollout bypass, importance sampling, rejection sampling, dynamic
+context parallelism, and R2 routing replay use the ordinary path. R2 needs the
+independent old-policy forward to record routes. Rollout-vs-actor diagnostics
+still use the rollout log-probs. `actor/proximal_anchor_reused` records the selected
+path. The update-vs-anchor ratio is one by construction on the reuse path.
+
 MiniCPM-o 4.5 runs the same trainer with the AVQA recipe (2 trainer + 2
 rollout GPUs as **two TP=1 replicas**; fall back to one TP=2 replica by
 overriding `rollout.tensor_model_parallel_size` if the multi-replica shape

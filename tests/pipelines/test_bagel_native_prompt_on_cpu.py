@@ -79,6 +79,12 @@ async def test_agent_loop_marks_only_native_tokens_without_mutating_sampling(nat
     loop = object.__new__(DiffusionSingleTurnAgentLoop)
     loop.rollout_config = SimpleNamespace(prompt_length=1024)
     loop.extra_tokenizer_map = {}
+    loop._diffusion_prompt_preparer = None
+    loop.tokenizer = None
+    loop.processor = None
+    loop.dataset_cls = None
+    loop.data_config = {}
+    loop.loop = None
     loop.process_multi_modal_info = AsyncMock(return_value={})
     loop.ct_build_initial_tokens = AsyncMock(return_value=[7, 8])
     loop._assert_mm_supported = lambda _: None

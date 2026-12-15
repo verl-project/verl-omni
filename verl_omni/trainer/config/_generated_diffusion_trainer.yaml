@@ -598,7 +598,7 @@ reward:
   num_workers: 8
   streaming:
     _target_: verl_omni.workers.config.reward.StreamingRewardConfig
-    enabled: false
+    enabled: null
     max_inflight: 8
     timeout: null
     extra_fields: null
@@ -770,6 +770,8 @@ global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null
   steps: null
+  perf_profiler_trigger:
+    enabled: false
   profile_continuous_steps: false
   save_path: outputs/profile
   relocate_results: false

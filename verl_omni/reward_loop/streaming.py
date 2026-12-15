@@ -21,11 +21,13 @@ from contextlib import asynccontextmanager
 import numpy as np
 from verl.protocol import DataProto
 
-from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS
+from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
 from .replica_dispatch import dispatch_reward_groups
+
+__all__ = ["AsyncRewardClient", "create_async_reward_client", "merge_reward_outputs"]
 
 
 def merge_reward_outputs(outputs: list[dict]) -> dict:
@@ -114,7 +116,7 @@ class AsyncRewardClient:
             task = asyncio.create_task(self._score(data))
             self._pending.add(task)
             try:
-                return await await_owned(task)
+                return await await_owned(task, propagate=ArtifactContractError)
             finally:
                 self._pending.remove(task)
 

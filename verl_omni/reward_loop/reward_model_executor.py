@@ -94,7 +94,7 @@ async def _run_sync_owned(method, args, kwargs=None, *, settle_result=False):
 
     future = asyncio.get_running_loop().run_in_executor(None, forward)
     try:
-        return await await_owned(future)
+        return await await_owned(future, propagate=ArtifactContractError)
     except asyncio.CancelledError:
         if settle_result and not future.cancelled():
             return future.result()
@@ -244,7 +244,7 @@ class NativeRewardExecutor:
             self._inflight += 1
             self._idle.clear()
             model = self._model
-        return await await_owned(self._infer_owned(model, args, kwargs))
+        return await await_owned(self._infer_owned(model, args, kwargs), propagate=ArtifactContractError)
 
     async def _wake_up(self) -> None:
         async with self._lifecycle_lock:
@@ -626,7 +626,7 @@ class ScorerMicrobatcher:
             if entry is not None:
                 if not await self._withdraw_owned(entry):
                     try:
-                        await await_owned(future)
+                        await await_owned(future, propagate=ArtifactContractError)
                     except ArtifactContractError:
                         raise
                     except BaseException:

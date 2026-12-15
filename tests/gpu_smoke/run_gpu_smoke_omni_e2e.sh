@@ -41,4 +41,10 @@ run_test 5 "Qwen3-Omni Thinker true on-policy gate" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     bash tests/special_e2e/run_qwen3_omni_true_on_policy_gate.sh "${omni_trainer_args[@]}"
 
+# Colocate-async: FSDP2 trainer + TP=2 rollout engine collocated on the same 2
+# GPUs; exercises warmup, per-step abort/sleep/weight-sync/resume, validation.
+run_test 6 "Qwen3-Omni Thinker GSPO LoRA colocate-async e2e (V1)" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS=2 \
+    bash tests/special_e2e/run_gspo_qwen3_omni_thinker_lora_v1_colocate_async_smoke.sh "${omni_trainer_args[@]}"
+
 gpu_smoke_summary
