@@ -1,6 +1,6 @@
 # Diffusion consistency checking
 
-Last updated: 11/20/2026
+Last updated: 12/15/2026
 
 These tools compare saved training and rollout evidence. They separate numerical
 log-probability differences from a declared scheduler-input contract violation;
@@ -10,6 +10,7 @@ module/operator localization uses the existing [#620 workflow](../../docs/perf/d
 | --- | --- |
 | `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. The existing `scripts/check_diffusion_consistency.py` command forwards here. |
 | `replay_diffusion_trainer_capture.py` | Read shared trainer capture events and compare every saved driver row/timestep; diagnose recognized timestep/sigma contracts in saved engine probes. |
+| `compare_tq_rollout.py` | Compare two independent V1 diffusion TransferQueue receipts for tensor equality and raw put submission order. |
 | [SD3.5 recipe](sd3/README.md) | Collect a fixed real rollout/actor first-forward pair, retain independent pins and replay it on CPU. |
 
 For the normal V1 PPO/SDE trainer, enable the capture library through the existing
@@ -50,6 +51,6 @@ python tools/consistency_checking/compare_tq_rollout.py \
 
 Supply a JSON list of `[gen_batch_seq, prompt_index, session, output]` rows,
 declared before running the fixture. The tool reports exact tensor equality by
-identity and raw put submission order separately. It also reports nonfinite
-tensors and fails validation when any are present. The latter uses the order
-the worker submitted rows, before trainer reordering or storage retrieval.
+identity and raw put submission order separately. Exit status 0 requires both
+to agree and every tensor to be finite. The raw order check uses the worker's
+submission sequence before trainer reordering or storage retrieval.

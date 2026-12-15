@@ -146,7 +146,7 @@ Enabling the RM requires an explicit `reward.custom_reward_function` — the tra
 
 ## Diffusion sampling determinism (V1 sync)
 
-Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, and the sampling replay below reproduces latents and log-probs bitwise at the scheduler step. The end-to-end trainer replay compares generated images and rewards only; bitwise agreement of trainer-run trajectory latents and log-probs is not yet validated by a documented procedure. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
+Scope: the V1 `sync` diffusion trainer with SD3.5-Medium LoRA, a fixed `actor_rollout_ref.rollout.seed`, and a fixed `actor_rollout_ref.rollout.algo.sde_window_seed`. Identical prompts, step index, and sampling settings produce identical SDE windows, and the sampling replay below reproduces latents and log-probs bitwise at the scheduler step. The end-to-end trainer replay compares generated images and rewards. A [separate receipt comparison](#transferqueue-rollout-receipt-check) covers trajectory tensors at the TransferQueue write boundary. Rewards agree within the declared tolerance only when the reward model's determinism settings below are configured; a generative reward model without a fixed seed transcribes identical images differently across runs. Cross-hardware bitwise equality and full training determinism are out of scope.
 
 ### Window seeding
 
@@ -180,7 +180,15 @@ pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 
 For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
 
-Trainer-run trajectory latents and log-probs are not compared by a documented procedure yet; the CPU contract test above covers latents and log-probs bitwise at the scheduler step.
+### TransferQueue rollout receipt check
+
+Use the [V1 rollout receipt comparator](../../tools/consistency_checking/README.md#compare-independent-v1-diffusion-rollouts)
+to compare latent, timestep, and rollout log-probability tensor receipts by row
+identity and check raw put submission order. The validated fixture runs two
+independent SD3.5 rollouts on one GPU with one worker and four fixed rows per
+rollout. It observes the payload at the TransferQueue write boundary when put
+returns normally. Trainer-side consumption and controller acknowledgement are
+outside this check.
 
 ## Side Effects
 

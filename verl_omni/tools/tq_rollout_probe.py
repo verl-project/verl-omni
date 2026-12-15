@@ -81,6 +81,8 @@ async def put_with_rollout_probe(
     """Record the submitted payload and order after put_batch returns normally.
 
     A normal return does not establish controller acknowledgement.
+    Snapshot failures are logged and the put proceeds without appending a
+    receipt. Receipt append failures are logged without changing the put result.
     """
     receipt = None
     try:

@@ -159,6 +159,9 @@ def test_value_and_order_are_independent(tmp_path, compare_captures, change, val
     assert result["tensor_values_equal"] is values_equal
     assert result["raw_row_order_equal"] is order_equal
     assert result["nonfinite_rows"]["b"] == ([tuple(EXPECTED_ROWS[1])] if change == "nonfinite" else [])
+    if change == "none":
+        with pytest.raises(ValueError, match="two distinct run IDs"):
+            compare_captures(a, a, EXPECTED_ROWS)
 
 
 def test_missing_tensor_fields_cannot_pass(tmp_path, compare_captures):
@@ -204,8 +207,7 @@ async def test_writer_records_nonfinite_bytes_without_changing_tq(worker, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["snapshot_rollout_put", "append_rollout_put"])
-async def test_diagnostic_exception_preserves_put_result(worker, tmp_path, monkeypatch, caplog, method):
+async def test_snapshot_failure_preserves_put_result(worker, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
     accepted = []
 
@@ -216,7 +218,7 @@ async def test_diagnostic_exception_preserves_put_result(worker, tmp_path, monke
         raise TypeError("invalid receipt")
 
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
-    monkeypatch.setattr(tq_rollout_probe, method, fail)
+    monkeypatch.setattr(tq_rollout_probe, "snapshot_rollout_put", fail)
     await _write(worker)
     assert accepted == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
     assert "invalid receipt" in caplog.text

@@ -69,8 +69,6 @@ def compare_captures(left: Path, right: Path, expected_rows: list[list[int]]) ->
         or any(len(row) != 4 or any(type(value) is not int or value < 0 for value in row) for row in expected)
     ):
         raise ValueError("expected rows must be nonempty, unique, and contain four nonnegative integers")
-    if left.samefile(right):
-        raise ValueError("two independent receipts are required")
     left_id, left_order, left_values = _read_capture(left, expected)
     right_id, right_order, right_values = _read_capture(right, expected)
     if left_id == right_id:
