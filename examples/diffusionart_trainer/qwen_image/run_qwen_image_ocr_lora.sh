@@ -8,7 +8,7 @@
 # at every visited state toward `v_old - G(c)` with a trust-region mask. The paper's two
 # disjoint updates per rollout batch come from ppo_mini_batch_size = train_batch_size / 2,
 # and the `old` adapter is hard-copied after every step (no EMA, no KL).
-set -x
+set -xeo pipefail
 
 # Set WORKSPACE to any writable directory; defaults to $HOME
 WORKSPACE=${WORKSPACE:-$HOME}
