@@ -1,0 +1,46 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""GenEval reward client for Flow-GRPO's detector-based scoring server.
+
+The scorer is adapted from Flow-GRPO (https://github.com/yifan123/flow_grpo, MIT License)
+and its GenEval server (https://github.com/yifan123/reward-server). Each GenEval row keeps
+its Flow-GRPO metadata as a JSON string in ``reward_model.ground_truth``; see
+``examples/flowgrpo_trainer/data_process/sd3_geneval.py``.
+"""
+
+import json
+
+
+def _parse_geneval_metadata(ground_truth: str) -> dict:
+    """Turn the row's ground_truth JSON string back into GenEval metadata."""
+    try:
+        metadata = json.loads(ground_truth)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError(f"GenEval ground_truth is not JSON: {repr(ground_truth)[:80]}") from error
+    if not isinstance(metadata, dict):
+        raise ValueError("GenEval metadata must be a JSON object")
+    for key in ("tag", "prompt"):  # the server reads both directly
+        if not isinstance(metadata.get(key), str):
+            raise ValueError(f"GenEval metadata needs a string {key!r}")
+    include = metadata.get("include")
+    if not isinstance(include, list) or not include:
+        raise ValueError("GenEval metadata needs a non-empty 'include' list")
+    for item in include:
+        if not isinstance(item, dict) or not isinstance(item.get("class"), str):
+            raise ValueError(f"GenEval include item needs a string 'class': {item!r}")
+        count = item.get("count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError(f"GenEval include item needs a positive int 'count': {item!r}")
+    return metadata
