@@ -32,9 +32,9 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     _config_to_sampling_dict,
     _InternalDiffusionAgentLoopOutput,
 )
-from verl_omni.agent_loop.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
 from verl_omni.pipelines.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, PREVIEW_ARTIFACT, PRIMARY_ARTIFACT
+from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

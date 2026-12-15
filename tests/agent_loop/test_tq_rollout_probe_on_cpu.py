@@ -22,7 +22,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl_omni.agent_loop import diffusion_agent_loop_tq, tq_rollout_probe
+from verl_omni.agent_loop import diffusion_agent_loop_tq
+from verl_omni.tools import tq_rollout_probe
 
 EXPECTED_ROWS = [[3, 5, 0, 0], [3, 5, 1, 0]]
 
