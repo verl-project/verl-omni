@@ -29,7 +29,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from verl.base_config import BaseConfig
@@ -127,28 +127,6 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         reward_loop_worker_handles (List[ray.actor.ActorHandle]): Optional. Actor handles for streaming
             reward computation (typically ``MultiVisualRewardManager`` for combined AR + DiT rewards).
     """
-
-    def __init__(
-        self,
-        config: DictConfig,
-        llm_client: LLMServerClient,
-        teacher_client: dict[str, LLMServerClient] | None = None,
-        reward_loop_worker_handles: list[ray.actor.ActorHandle] | None = None,
-    ):
-        super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
-
-        if self.reward_loop_worker_handles is not None:
-            # When DiT is trained, DiT applies reward/combined as reward outcome.
-            # When DiT is trained, and AR applies reward/ar as reward outcome, AR weight must be 0.
-            # If AR does not apply reward/ar as reward outcome, AR applies reward/combined as reward outcome.
-            ar_cfg = self.config.reward.get("reward_functions", {}).get("ar", None)
-            freeze_diffusion = bool(
-                OmegaConf.select(self.config, "actor_rollout_ref.model.freeze_diffusion", default=False)
-            )
-            if ar_cfg is not None and not freeze_diffusion:
-                assert ar_cfg.get("weight", 1.0) == 0, (
-                    "AR weight must be 0 when DiT is trained so reward/ar is not folded into reward/combined"
-                )
 
     async def generate_sequences(self, batch: DataProto) -> tuple[DataProto, DataProto]:
         """Generate sequences from agent loop.
@@ -451,7 +429,9 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         output.ar_reward_score = ar_reward_score
         ar_internal.ar_reward_score = ar_reward_score
 
-        ar_reward_extra_info: dict[str, Any] = {AR_REWARD_KEY: ar_reward_score}
+        ar_reward_extra_info: dict[str, Any] = {
+            AR_REWARD_KEY: ar_reward_score
+        }  # keep using "ar" as key for ar reward metrics display
         sub_prefix = AR_REWARD_KEY if detach_from_diffusion else "reward/"
 
         # extract shared keys from all reward_extra_infos,

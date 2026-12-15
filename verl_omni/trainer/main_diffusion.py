@@ -30,8 +30,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    validate_composite_policy_gradient_config,
-    validate_separate_config,
 )
 from verl_omni.utils.config import (
     determinism_requested,
@@ -79,6 +77,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
     run_diffusion(config)
@@ -148,9 +147,6 @@ def run_diffusion(config, task_runner_class=None) -> None:
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
     warn_deprecated_reward_config(config)
-    validate_separate_config(config)
-    # Before ray.init(), composite policy gradient config validation
-    validate_composite_policy_gradient_config(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)
     # Before ray.init() so actors inherit these via runtime_env.

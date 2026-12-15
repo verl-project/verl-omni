@@ -357,6 +357,179 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
         raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
 
 
+def _instantiate_algorithm_config(config: Any) -> None:
+    """Build ``algorithm`` so its dataclass ``__post_init__`` runs before Ray.
+
+    ``DiffusionAlgoConfig`` is not constructed on the launch path, so the
+    ``trainer_type`` allowlist in ``__post_init__`` would otherwise never run.
+    """
+    algorithm = _select(config, "algorithm", None)
+    if algorithm is None or not _select(algorithm, "_target_", None):
+        return
+    from verl.utils.config import omega_conf_to_dataclass
+
+    omega_conf_to_dataclass(algorithm)
+
+
+def _validate_composite_policy_gradient_config(config: Any) -> None:
+    """Reject AR/DiT settings that the ordinary policy-gradient trainer would ignore.
+
+    ``algorithm.trainer_type=composite_policy_gradient`` selects the composite trainer
+    and requires ``actor_rollout_ref.model.train_ar=true``. ``train_ar=true`` and
+    ``model.model_type=diffusion_composite_model`` require that trainer type.
+    ``freeze_diffusion`` is composite-only and, when set, requires a non-dummy
+    ``actor_rollout_ref.rollout.load_format``. ``freeze_diffusion=false`` with a
+    non-zero ``reward.reward_functions.ar`` weight is rejected. Omitting that term
+    trains AR on the mean of ``reward/combined``. ``freeze_diffusion`` requiring
+    ``train_ar`` is checked on ``DiffusionModelConfig`` before the checkpoint load.
+    """
+    trainer_type = _select(config, "algorithm.trainer_type", "policy_gradient")
+    train_ar = bool(_select(config, "actor_rollout_ref.model.train_ar", False))
+    freeze_diffusion = bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False))
+    model_type = _select(config, "actor_rollout_ref.model.model_type", "diffusion_model")
+    if freeze_diffusion and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.freeze_diffusion=true requires algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if train_ar and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.train_ar=true requires algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if model_type == "diffusion_composite_model" and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.model_type='diffusion_composite_model' requires "
+            "algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if trainer_type != "composite_policy_gradient":
+        return
+    if not train_ar:
+        raise ValueError(
+            "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
+        )
+    if not freeze_diffusion:
+        ar_cfg = _select(config, "reward.reward_functions.ar", None)
+        if ar_cfg is not None:
+            weight = float(ar_cfg.get("weight", 1.0))
+            if weight != 0:
+                raise ValueError(
+                    "reward.reward_functions.ar.weight must be 0 when actor_rollout_ref.model.freeze_diffusion "
+                    "is false, so the weighted AR score is not folded into the DiT reward/combined outcome; "
+                    f"got {weight!r}. Omit reward.reward_functions.ar to train AR on the mean of reward/combined."
+                )
+    if freeze_diffusion:
+        # Require pretrained DiT weights when weight sync cannot supply them.
+        # ``str(None)`` is ``"None"`` and would slip past a substring check.
+        load_format = _select(config, "actor_rollout_ref.rollout.load_format", "dummy")
+        if not isinstance(load_format, str) or "dummy" in load_format:
+            raise ValueError(
+                "actor_rollout_ref.model.freeze_diffusion=true skips the DiT training engine, so the first "
+                "weight sync exports only text_encoder.* and cannot supply DiT weights to a dummy-loaded rollout. "
+                "Set actor_rollout_ref.rollout.load_format to a non-dummy format (for example safetensors) so the "
+                f"rollout loads pretrained DiT weights; got {load_format!r}."
+            )
+
+
+def _validate_separate_config(config: Any) -> None:
+    """Validate the synchronous separate trainer/generator topology."""
+    separate = _select(config, "actor_rollout_ref.separate", False)
+    if not isinstance(separate, bool):
+        raise ValueError("actor_rollout_ref.separate must be a bool.")
+    if not separate:
+        return
+
+    if (config.algorithm.trainer_type, config.algorithm.sample_source) != ("policy_gradient", "online"):
+        raise ValueError(
+            "Separate mode requires algorithm.trainer_type='policy_gradient' and algorithm.sample_source='online'."
+        )
+    if config.actor_rollout_ref.hybrid_engine:
+        raise ValueError("Separate mode requires actor_rollout_ref.hybrid_engine=false.")
+
+    # A resolver ValueError means LoRA was requested in some spelling; its flat-key
+    # hint is a dead end where the flat key is refused too.
+    separate_lora_error = (
+        "Separate mode currently supports full finetuning only; "
+        "actor_rollout_ref.model.lora.rank, actor_rollout_ref.model.lora_rank, and "
+        "actor_rollout_ref.model.lora_adapter_path must respectively be 0, 0, and null."
+    )
+    try:
+        lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
+    except ValueError as e:
+        raise ValueError(separate_lora_error) from e
+    if lora_settings.enabled:
+        raise ValueError(separate_lora_error)
+
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.nnodes <= 0 or rollout.n_gpus_per_node <= 0:
+        raise ValueError("Separate mode requires positive rollout nnodes and n_gpus_per_node.")
+    if rollout.checkpoint_engine.backend == "naive":
+        raise ValueError("Separate mode requires a non-naive checkpoint engine backend.")
+
+
+def _validate_distillation_config(config: Any) -> None:
+    """Cross-check the distillation switch against the losses that consume teacher outputs.
+
+    Omni actors have no ``diffusion_loss``; this gate is diffusion-only.
+    """
+    actor = _select(config, "actor_rollout_ref.actor", None)
+    if actor is None or _select(actor, "diffusion_loss", None) is None:
+        return
+
+    from verl.trainer.distillation import is_distillation_enabled
+
+    distill_active = actor.diffusion_loss.get("loss_mode", "flow_grpo") == "distill_kl" or actor.use_distill_loss
+    enabled = is_distillation_enabled(_select(config, "distillation", None))
+    if enabled and not distill_active:
+        raise ValueError(
+            "distillation.enabled=true but no distillation loss is active; set "
+            "actor.diffusion_loss.loss_mode=distill_kl or actor.use_distill_loss=true."
+        )
+    if distill_active and not enabled:
+        raise ValueError(
+            "A distillation loss is active but no teacher is configured; set distillation.enabled=true "
+            "and distillation.teacher_models.teacher_model.model_path."
+        )
+    if enabled:
+        student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
+        inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
+        for name, teacher in config.distillation.teacher_models.items():
+            teacher_guidance_scale = teacher.get("guidance_scale")
+            if teacher_guidance_scale is None:
+                teacher_guidance_scale = inherited_guidance_scale
+            if teacher_guidance_scale > 1.0 and student_guidance_scale <= 1.0:
+                raise ValueError(
+                    f"distillation.teacher_models.{name} runs with guidance_scale={teacher_guidance_scale} (its own "
+                    "value or the inherited actor_rollout_ref.model.pipeline.guidance_scale), which needs negative "
+                    "prompt embeds that the rollout only produces with "
+                    "actor_rollout_ref.rollout.pipeline.guidance_scale > 1."
+                )
+    if enabled and actor.use_distill_loss and actor.distill_loss_mode != "distill_kl":
+        raise NotImplementedError(
+            f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
+            f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
+        )
+    if enabled and config.algorithm.trainer_type != "policy_gradient":
+        raise NotImplementedError("Diffusion distillation requires algorithm.trainer_type=policy_gradient.")
+    if enabled and config.distillation.get("scheduler", "inline") == "one_step_off":
+        v1 = config.trainer.get("use_v1", False) and config.trainer.v1.trainer_mode == "separate_async"
+        if not v1 or config.distillation.nnodes <= 0:
+            raise ValueError(
+                "distillation.scheduler=one_step_off requires the v1 separate_async trainer and standalone "
+                "teachers (distillation.nnodes > 0); colocated teachers share the actor GPUs and have "
+                "nothing to overlap with."
+            )
+        if config.trainer.v1.separate_async.get("sync_compatible", False):
+            raise ValueError(
+                "distillation.scheduler=one_step_off contradicts "
+                "trainer.v1.separate_async.sync_compatible=true, which emulates synchronous training."
+            )
+        if config.trainer.v1.separate_async.get("num_warmup_batches", 1) < 2:
+            raise ValueError(
+                "distillation.scheduler=one_step_off requires trainer.v1.separate_async.num_warmup_batches >= 2: "
+                "the teacher pipeline consumes one batch of generation lead at start-up, and with less lead every "
+                "sample waits on its own batch's generation."
+            )
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
@@ -400,6 +573,11 @@ def validate_config(config: Any) -> None:
             raise ValueError("trainer.total_training_steps must be a positive integer or null.")
 
     _validate_dynamic_resource_scheduling(config)
+
+    _instantiate_algorithm_config(config)
+    _validate_composite_policy_gradient_config(config)
+    _validate_separate_config(config)
+    _validate_distillation_config(config)
 
 
 def _validate_dynamic_resource_scheduling(config: Any) -> None:

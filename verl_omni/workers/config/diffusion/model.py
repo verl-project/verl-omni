@@ -234,6 +234,10 @@ class DiffusionModelConfig(BaseConfig):
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 
     def __post_init__(self):
+        # Same-object check, before checkpoint and tokenizer I/O.
+        if self.freeze_diffusion and not self.train_ar:
+            raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
+
         import_external_libs(self.external_lib)
 
         valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}

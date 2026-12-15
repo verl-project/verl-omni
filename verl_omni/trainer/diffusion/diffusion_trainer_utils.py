@@ -17,7 +17,6 @@ import math
 from typing import Any, Optional
 
 from verl import DataProto
-from verl.trainer.distillation import is_distillation_enabled
 
 # ``rollout_media`` artifact field names, spelled literally to keep this core
 # trainer module free of the pipeline package's import graph.
@@ -93,63 +92,6 @@ def skip_old_log_prob(config) -> bool:
         {"old_log_probs", "old_prev_sample_mean"} & set(loss_fn.required_data_keys)
     )
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
-
-
-def validate_distillation_config(config) -> None:
-    """Cross-check the distillation switch against the losses that consume teacher outputs."""
-    actor = config.actor_rollout_ref.actor
-    distill_active = actor.diffusion_loss.get("loss_mode", "flow_grpo") == "distill_kl" or actor.use_distill_loss
-    enabled = is_distillation_enabled(config.get("distillation"))
-    if enabled and not distill_active:
-        raise ValueError(
-            "distillation.enabled=true but no distillation loss is active; set "
-            "actor.diffusion_loss.loss_mode=distill_kl or actor.use_distill_loss=true."
-        )
-    if distill_active and not enabled:
-        raise ValueError(
-            "A distillation loss is active but no teacher is configured; set distillation.enabled=true "
-            "and distillation.teacher_models.teacher_model.model_path."
-        )
-    if enabled:
-        student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
-        inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
-        for name, teacher in config.distillation.teacher_models.items():
-            teacher_guidance_scale = teacher.get("guidance_scale")
-            if teacher_guidance_scale is None:
-                teacher_guidance_scale = inherited_guidance_scale
-            if teacher_guidance_scale > 1.0 and student_guidance_scale <= 1.0:
-                raise ValueError(
-                    f"distillation.teacher_models.{name} runs with guidance_scale={teacher_guidance_scale} (its own "
-                    "value or the inherited actor_rollout_ref.model.pipeline.guidance_scale), which needs negative "
-                    "prompt embeds that the rollout only produces with "
-                    "actor_rollout_ref.rollout.pipeline.guidance_scale > 1."
-                )
-    if enabled and actor.use_distill_loss and actor.distill_loss_mode != "distill_kl":
-        raise NotImplementedError(
-            f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
-            f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
-        )
-    if enabled and config.algorithm.trainer_type != "policy_gradient":
-        raise NotImplementedError("Diffusion distillation requires algorithm.trainer_type=policy_gradient.")
-    if enabled and config.distillation.get("scheduler", "inline") == "one_step_off":
-        v1 = config.trainer.get("use_v1", False) and config.trainer.v1.trainer_mode == "separate_async"
-        if not v1 or config.distillation.nnodes <= 0:
-            raise ValueError(
-                "distillation.scheduler=one_step_off requires the v1 separate_async trainer and standalone "
-                "teachers (distillation.nnodes > 0); colocated teachers share the actor GPUs and have "
-                "nothing to overlap with."
-            )
-        if config.trainer.v1.separate_async.get("sync_compatible", False):
-            raise ValueError(
-                "distillation.scheduler=one_step_off contradicts "
-                "trainer.v1.separate_async.sync_compatible=true, which emulates synchronous training."
-            )
-        if config.trainer.v1.separate_async.get("num_warmup_batches", 1) < 2:
-            raise ValueError(
-                "distillation.scheduler=one_step_off requires trainer.v1.separate_async.num_warmup_batches >= 2: "
-                "the teacher pipeline consumes one batch of generation lead at start-up, and with less lead every "
-                "sample waits on its own batch's generation."
-            )
 
 
 class NoOpCheckpointManager:

@@ -20,7 +20,8 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from verl_omni.trainer import main_diffusion
-from verl_omni.trainer.diffusion import ray_diffusion_trainer
+from verl_omni.utils.config import validate_config
+from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
 _DUMMY_ROLLOUT_MATCH = "non-dummy format"
 
@@ -47,7 +48,7 @@ def test_default_config_dummy_load_format_is_what_the_guard_rejects():
     # value rather than a load_format the test invented.
     assert config.actor_rollout_ref.rollout.load_format == "dummy"
     with pytest.raises(ValueError, match="got 'dummy'"):
-        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+        validate_config(config)
 
 
 def test_frozen_diffusion_rejects_default_dummy_before_ray(monkeypatch):
@@ -60,7 +61,7 @@ def test_frozen_diffusion_rejects_default_dummy_before_ray(monkeypatch):
     )
 
     with pytest.raises(ValueError, match=_DUMMY_ROLLOUT_MATCH):
-        main_diffusion.run_diffusion(config)
+        validate_config(config)
 
 
 def _stop_before_ray_starts():
@@ -78,12 +79,20 @@ def test_composite_trainer_type_selects_composite_trainer():
 def test_composite_trainer_type_requires_train_ar():
     config = _compose_config("algorithm.trainer_type=composite_policy_gradient")
     with pytest.raises(ValueError, match="algorithm.trainer_type='composite_policy_gradient' requires"):
-        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+        validate_config(config)
 
 
-def test_train_ar_without_composite_trainer_type_stays_on_policy_gradient():
+def test_train_ar_without_composite_trainer_type_is_rejected():
     config = _compose_config("actor_rollout_ref.model.train_ar=true")
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
+    with pytest.raises(ValueError, match="train_ar=true requires algorithm.trainer_type='composite_policy_gradient'"):
+        validate_config(config)
+
+
+def test_diffusion_composite_model_without_composite_trainer_type_is_rejected():
+    config = _compose_config("actor_rollout_ref.model.model_type=diffusion_composite_model")
+    with pytest.raises(ValueError, match="model_type='diffusion_composite_model' requires"):
+        validate_config(config)
 
 
 def test_freeze_diffusion_without_composite_trainer_type_rejects_before_ray(monkeypatch):
@@ -101,7 +110,7 @@ def test_freeze_diffusion_without_composite_trainer_type_rejects_before_ray(monk
         lambda: pytest.fail("Ray must not be inspected before freeze_diffusion trainer_type validation"),
     )
     with pytest.raises(ValueError, match="freeze_diffusion=true requires.*composite_policy_gradient"):
-        main_diffusion.run_diffusion(config)
+        validate_config(config)
 
 
 def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
@@ -110,6 +119,7 @@ def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
         "actor_rollout_ref.rollout.load_format=safetensors",
     )
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
+    validate_config(config)
 
     monkeypatch.setattr(main_diffusion.ray, "is_initialized", _stop_before_ray_starts)
     with pytest.raises(RuntimeError, match="stop before Ray starts"):
@@ -123,7 +133,7 @@ def test_joint_training_keeps_default_dummy_load_format():
     )
     assert config.actor_rollout_ref.model.freeze_diffusion is False
     assert config.actor_rollout_ref.rollout.load_format == "dummy"
-    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+    validate_config(config)
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
 
 
@@ -132,7 +142,7 @@ def test_frozen_diffusion_rejects_dummy_load_formats(load_format):
     config = _frozen_diffusion_config()
     OmegaConf.update(config, "actor_rollout_ref.rollout.load_format", load_format)
     with pytest.raises(ValueError, match=_DUMMY_ROLLOUT_MATCH):
-        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+        validate_config(config)
 
 
 def _joint_reward_overrides(ar_weight: str | None) -> list[str]:
@@ -157,12 +167,12 @@ def test_joint_training_rejects_nonzero_ar_weight_without_streaming_workers(ar_w
     config = _compose_config(*_joint_reward_overrides(ar_weight))
     assert config.actor_rollout_ref.model.freeze_diffusion is False
     with pytest.raises(ValueError, match="reward.reward_functions.ar.weight must be 0"):
-        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+        validate_config(config)
 
 
 def test_joint_training_accepts_zero_ar_weight():
     config = _compose_config(*_joint_reward_overrides("0"))
-    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+    validate_config(config)
 
 
 def test_frozen_diffusion_accepts_nonzero_ar_weight():
@@ -172,7 +182,7 @@ def test_frozen_diffusion_accepts_nonzero_ar_weight():
         "+reward.reward_functions.ar.name=compute_score",
         "+reward.reward_functions.ar.weight=1.0",
     )
-    ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+    validate_config(config)
 
 
 def test_freeze_diffusion_still_requires_train_ar():
@@ -182,4 +192,9 @@ def test_freeze_diffusion_still_requires_train_ar():
         "actor_rollout_ref.rollout.load_format=safetensors",
     )
     with pytest.raises(ValueError, match="requires actor_rollout_ref.model.train_ar=true"):
-        ray_diffusion_trainer.validate_composite_policy_gradient_config(config)
+        validate_config(config)
+
+
+def test_model_config_freeze_diffusion_requires_train_ar_before_checkpoint_load():
+    with pytest.raises(ValueError, match="freeze_diffusion requires actor_rollout_ref.model.train_ar=true"):
+        DiffusionModelConfig(path="not-a-checkpoint", algorithm="flow_grpo", freeze_diffusion=True, train_ar=False)

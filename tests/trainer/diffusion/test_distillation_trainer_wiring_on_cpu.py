@@ -19,7 +19,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 import verl_omni
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
+from verl_omni.utils.config import validate_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -36,27 +36,25 @@ def compose_cfg(overrides):
 
 class TestValidateDistillationConfig:
     def test_pure_distill_kl_passes(self):
-        validate_distillation_config(
-            compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
-        )
+        validate_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
     def test_auxiliary_distill_loss_passes(self):
-        validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.use_distill_loss=true"]))
+        validate_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.use_distill_loss=true"]))
 
     def test_default_config_passes(self):
-        validate_distillation_config(compose_cfg([]))
+        validate_config(compose_cfg([]))
 
     def test_enabled_but_no_distill_loss_raises(self):
         with pytest.raises(ValueError, match="distill"):
-            validate_distillation_config(compose_cfg(ENABLE))
+            validate_config(compose_cfg(ENABLE))
 
     def test_distill_loss_but_no_teacher_raises(self):
         with pytest.raises(ValueError, match="teacher"):
-            validate_distillation_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
+            validate_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
     def test_distill_fm_mse_rejected(self):
         with pytest.raises(NotImplementedError, match="distill_fm_mse"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -68,7 +66,7 @@ class TestValidateDistillationConfig:
 
     def test_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="guidance_scale"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -81,7 +79,7 @@ class TestValidateDistillationConfig:
 
     def test_inherited_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="model.pipeline.guidance_scale"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -93,7 +91,7 @@ class TestValidateDistillationConfig:
             )
 
     def test_teacher_cfg_with_student_cfg_passes(self):
-        validate_distillation_config(
+        validate_config(
             compose_cfg(
                 ENABLE
                 + [
@@ -105,7 +103,7 @@ class TestValidateDistillationConfig:
         )
 
     def test_teacher_without_cfg_under_cfg_free_student_passes(self):
-        validate_distillation_config(
+        validate_config(
             compose_cfg(
                 ENABLE
                 + [
@@ -118,7 +116,7 @@ class TestValidateDistillationConfig:
 
     def test_direct_preference_trainer_rejected(self):
         with pytest.raises(NotImplementedError, match="policy_gradient"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [

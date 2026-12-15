@@ -497,7 +497,7 @@ Its contract, in brief:
 - AR reward comes from the diffusion reward extras
   (`verl_omni/agent_loop/composite_agent_loop.py`). Two configs are supported:
   define a function named `ar` with `weight: 0` so AR uses the per-image
-  `reward/ar` extras (`validate_composite_policy_gradient_config` rejects any
+  `reward/ar` extras (`validate_config` rejects any
   other weight when the DiT is also trained), or omit that term and train AR
   on the mean of `reward/combined` (the LTX DualGRPO recipes do this).
 - AR `position_ids` dispatch to the registered pipeline's

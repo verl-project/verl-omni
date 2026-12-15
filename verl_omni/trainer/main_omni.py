@@ -44,7 +44,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    validate_composite_policy_gradient_config,
 )
 from verl_omni.utils.config import (
     resolve_lora_config,
@@ -388,8 +387,6 @@ def run_omni(config, task_runner_class=None) -> None:
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
     enable_rl_insight(config)
-    # Before ray.init(), composite policy gradient config validation
-    validate_composite_policy_gradient_config(config)
 
     if uses_v1_trainer(config):
         config.trainer.use_v1 = True

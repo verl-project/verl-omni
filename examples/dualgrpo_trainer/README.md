@@ -16,7 +16,7 @@ The launch scripts target a single node. Colocated scripts (`run_qwen_image.sh`,
 
 ## How DualGRPO is wired
 
-Qwen-Image is trained as a composite policy: Qwen2.5-VL writes a reasoning trace and a revised prompt, then MMDiT renders that prompt into images. Set `actor_rollout_ref.model.train_ar=True` so both stages receive a policy-gradient update. The trainer then:
+Qwen-Image is trained as a composite policy: Qwen2.5-VL writes a reasoning trace and a revised prompt, then MMDiT renders that prompt into images. Both stages receive a policy-gradient update when `algorithm.trainer_type=composite_policy_gradient`, `actor_rollout_ref.model.model_type=diffusion_composite_model`, and `actor_rollout_ref.model.train_ar=True` are set together. The composite engine starts on the AR text encoder, `infer_batch` moves it to the DiT, and the actor update then runs on the DiT. The trainer then:
 
 1. Repeats each prompt `actor_rollout_ref.rollout.m` times and samples one reasoning trace per copy (`composite_single_turn_agent`).
 2. For each rewritten prompt, samples `actor_rollout_ref.rollout.n` images with a FlowGRPO SDE window (`sde_type=sde`).
@@ -110,10 +110,20 @@ Extra Hydra overrides can be appended on the command line. Example: `bash exampl
 To isolate how much DualGRPO gains from jointly updating the DiT, run an AR-only baseline that trains only the text-encoder rewriter. Rollout still samples `m` reasoning traces and `n` images per trace so the AR reward can be averaged from image scores, but the DiT stays frozen: no DiT old-log-prob recompute, no DiT policy-gradient update, and the composite training engine does not build a DiT actor.
 
 ```bash
-bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_lora_grpo.sh
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh
 ```
 
-The example script matches the colocated LoRA DualGRPO recipe and sets `actor_rollout_ref.model.train_ar=True` with `actor_rollout_ref.model.freeze_diffusion=True`. Compare its AR and image reward curves against `run_qwen_image_lora.sh` under the same data and reward setup.
+That launcher trains full weights. 
+
+LoRA on the same frozen-DiT baseline is the same script plus adapter overrides. `actor_rollout_ref.model.lora.merge` must be `True`: the vLLM-Omni rollout engine cannot update AR LoRA weights, so the actor syncs merged full weights.
+
+```bash
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
+  actor_rollout_ref.model.lora_rank=8 \
+  actor_rollout_ref.model.lora_alpha=16 \
+  actor_rollout_ref.model.exclude_modules=".*visual.*" \
+  actor_rollout_ref.model.lora.merge=True
+```
 
 ### Environment variables
 
@@ -148,6 +158,7 @@ Each script runs `python3 -m verl_omni.trainer.main_diffusion` with:
 - `actor_rollout_ref.rollout.pipeline.height=512` and `width=512`, `true_cfg_scale=1.0`
 - `actor_rollout_ref.rollout.algo.sde_type=sde`, `noise_level=1.2`, `sde_window_size=2`, `sde_window_range=[0,5]`
 - `reward.reward_manager.name=MultiVisualRewardManager` compute AR and DiT rewards
+- `algorithm.trainer_type=composite_policy_gradient` selects the composite trainer
 - `actor_rollout_ref.model.train_ar=True` train the AR text encoder
 
 Training samples per step are `train_batch_size × rollout.m × rollout.n` images and `train_batch_size × rollout.m` reasoning traces. All four scripts use `train_batch_size=8` (128 images, 32 traces).
@@ -234,7 +245,6 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
 | LoRA + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh` | 4 actor/rollout + 2 reward | Same LoRA config as the colocated LoRA script. Reward TP=1, so two reward workers. UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `2e-6`. |
 | AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
-| AR-only LoRA | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_lora_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen. Rank 8 / alpha 16, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
 
 ### LTX-2.3
 
