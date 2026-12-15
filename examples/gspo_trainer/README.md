@@ -735,6 +735,41 @@ Keep `flash_attention_2`: sdpa breaks train/rollout consistency. See the
 [integrating guide](../../docs/contributing/integrating_an_omni_model.md) for
 the rollout memory-sizing knobs the script sets.
 
+### Video QA
+
+Prepare the data first — the launcher's default `TRAIN_FILE` / `VAL_FILE`
+point at these outputs:
+
+```bash
+# synthetic digit clips (deterministic, for end-to-end smoke of the video path)
+python examples/gspo_trainer/data_process/minicpm_video.py \
+    --synthetic --output-dir ~/data/minicpm_video_qa
+```
+
+Then launch:
+
+```bash
+bash examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_video_v1.sh
+```
+
+The same thinker GSPO recipe with video-only prompts.
+[`MiniCPMORLHFDataset`](../../verl_omni/utils/dataset/omni_rl_datasets.py)
+decodes each `videos` block on the training nodes (PyAV) and samples
+one frame per second up to the block's `max_frames` (default 32; the engine
+caps any video at 64). Every sampled frame renders as one 448×448 single-slice
+image span on both sides — the rollout expands vLLM-Omni's own video
+placeholder and the actor recompute routes the frames through the remote
+processor's images channel under the same `max_slice_nums=1,
+use_image_id=False` budget, so the two token streams stay identical. Budget
+`max_prompt_length` for roughly one thousand tokens per sampled frame. A
+request cannot mix real images with video frames yet — both expand to image
+spans, and the engine-slot collapse cannot tell them apart; the loader raises
+instead of guessing.
+
+`minicpm_video.py` also converts real annotation JSONs
+(`{"video", "question", "options", "answer"}` records) the same way
+[`avqa_video.py`](data_process/avqa_video.py) builds Qwen3 rows.
+
 ### Run disaggregated (separate-async)
 
 ```bash
@@ -871,7 +906,8 @@ examples/gspo_trainer/
 │   └── nextqa.py                                     ← NExT-QA → verl RL parquet converter
 ├── minicpm/
 │   ├── run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh ← V1 launch script (MiniCPM-o 4.5, LoRA r=32, audio + image)
-│   └── run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh ← V1 launch script (same, disaggregated 2+2 GPUs)
+│   ├── run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh ← V1 launch script (same, disaggregated 2+2 GPUs)
+│   └── run_minicpmo_4_5_thinker_gspo_lora_video_v1.sh ← V1 launch script (same, video QA)
 └── README.md                                         ← (this file)
 ```
 
