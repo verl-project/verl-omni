@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm_omni.diffusion.cache.prompt_embed_cache import install_prompt_embed_cache
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -83,7 +85,48 @@ def test_wan22_dance_grpo_validates_token_prompt_contract() -> None:
         )
 
 
-def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(monkeypatch) -> None:
+@pytest.fixture
+def wan_rollout(monkeypatch):
+    pipeline = object.__new__(Wan22DanceGRPOPipelineWithLogProb)
+    pipeline.device = torch.device("cpu")
+    pipeline.transformer_config = SimpleNamespace(patch_size=(1, 2), in_channels=4)
+    pipeline.vae_scale_factor_spatial = 8
+    pipeline.vae_scale_factor_temporal = 4
+    pipeline.transformer = SimpleNamespace(dtype=torch.float32)
+    pipeline.transformer_2 = None
+    pipeline.text_encoder = MagicMock(
+        dtype=torch.float32,
+        side_effect=lambda ids, mask: SimpleNamespace(last_hidden_state=(ids * mask).unsqueeze(-1).float()),
+    )
+    pipeline.boundary_ratio = None
+    pipeline.expand_timesteps = False
+    pipeline.scheduler = SimpleNamespace(
+        set_timesteps=MagicMock(),
+        timesteps=torch.tensor([900.0, 500.0]),
+        config=SimpleNamespace(num_train_timesteps=1000),
+    )
+
+    latents = torch.zeros(1, 4, 2, 4, 6)
+    pipeline.prepare_latents = MagicMock(return_value=latents)
+    trajectory_latents = torch.zeros(1, 2, 4, 2, 4, 6)
+    trajectory_log_probs = torch.zeros(1, 2)
+    trajectory_timesteps = torch.tensor([[900.0, 500.0]])
+    pipeline.diffuse = MagicMock(return_value=(latents, trajectory_latents, trajectory_log_probs, trajectory_timesteps))
+
+    expected = DiffusionOutput(output=latents)
+    rollout_output = MagicMock(return_value=expected)
+    monkeypatch.setattr(wan22_adapter, "rollout_output", rollout_output)
+    monkeypatch.setattr(wan22_adapter, "seed_from_prompt_ids", lambda **_: 321)
+    monkeypatch.setattr(
+        wan22_adapter,
+        "current_omni_platform",
+        SimpleNamespace(is_available=lambda: False),
+    )
+
+    return pipeline
+
+
+def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(wan_rollout) -> None:
     sampling_params = OmniDiffusionSamplingParams(
         height=64,
         width=96,
@@ -102,42 +145,10 @@ def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(monkeypatch) -
     )
     request_batch = DiffusionRequestBatch(requests=[request])
 
-    pipeline = object.__new__(Wan22DanceGRPOPipelineWithLogProb)
-    pipeline.device = torch.device("cpu")
-    pipeline.transformer_config = SimpleNamespace(patch_size=(1, 2), in_channels=4)
-    pipeline.vae_scale_factor_spatial = 8
-    pipeline.vae_scale_factor_temporal = 4
-    pipeline.transformer = SimpleNamespace(dtype=torch.float32)
-    pipeline.transformer_2 = None
-    pipeline.text_encoder = SimpleNamespace(dtype=torch.float32)
-    pipeline.boundary_ratio = None
-    pipeline.expand_timesteps = False
-    pipeline.scheduler = SimpleNamespace(
-        set_timesteps=MagicMock(),
-        timesteps=torch.tensor([900.0, 500.0]),
-        config=SimpleNamespace(num_train_timesteps=1000),
-    )
-
+    pipeline = wan_rollout
     prompt_embeds = torch.zeros(1, 4, 8)
     prompt_mask = torch.ones(1, 4, dtype=torch.long)
     pipeline.encode_prompt = MagicMock(return_value=(prompt_embeds, prompt_mask))
-    latents = torch.zeros(1, 4, 2, 4, 6)
-    pipeline.prepare_latents = MagicMock(return_value=latents)
-    trajectory_latents = torch.zeros(1, 2, 4, 2, 4, 6)
-    trajectory_log_probs = torch.zeros(1, 2)
-    trajectory_timesteps = torch.tensor([[900.0, 500.0]])
-    pipeline.diffuse = MagicMock(return_value=(latents, trajectory_latents, trajectory_log_probs, trajectory_timesteps))
-
-    expected = DiffusionOutput(output=latents)
-    rollout_output = MagicMock(return_value=expected)
-    monkeypatch.setattr(wan22_adapter, "rollout_output", rollout_output)
-    monkeypatch.setattr(wan22_adapter, "seed_from_prompt_ids", lambda **_: 321)
-    monkeypatch.setattr(
-        wan22_adapter,
-        "current_omni_platform",
-        SimpleNamespace(is_available=lambda: False),
-    )
-
     output = pipeline.forward(
         request_batch,
         height=128,
@@ -147,7 +158,9 @@ def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(monkeypatch) -
     )
 
     assert output.output["metadata"]["media_artifacts"]["primary"] == "video_latent"
-    torch.testing.assert_close(output.output["payload"]["video"][0]["video_latent"], latents[0])
+    torch.testing.assert_close(
+        output.output["payload"]["video"][0]["video_latent"], pipeline.prepare_latents.return_value[0]
+    )
     encoded_prompt_ids = pipeline.encode_prompt.call_args.kwargs["prompt_ids"]
     assert encoded_prompt_ids.tolist() == [11, 12, 13]
     prepare_kwargs = pipeline.prepare_latents.call_args.kwargs
@@ -156,12 +169,12 @@ def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(monkeypatch) -
     assert prepare_kwargs["num_frames"] == 5
     assert prepare_kwargs["generator"].initial_seed() == 321
     pipeline.diffuse.assert_called_once()
-    rollout_output.assert_called_once_with(
+    wan22_adapter.rollout_output.assert_called_once_with(
         media=None,
         media_key="video",
-        trajectory_latents=trajectory_latents,
-        trajectory_log_probs=trajectory_log_probs,
-        trajectory_timesteps=trajectory_timesteps,
+        trajectory_latents=pipeline.diffuse.return_value[1],
+        trajectory_log_probs=pipeline.diffuse.return_value[2],
+        trajectory_timesteps=pipeline.diffuse.return_value[3],
         prompt_embeddings={
             "prompt_embeds": prompt_embeds,
             "prompt_embeds_mask": prompt_mask,
@@ -170,3 +183,81 @@ def test_wan22_dance_grpo_forward_accepts_vllm_omni_request_batch(monkeypatch) -
         },
         to_cpu=True,
     )
+
+
+def _run_wan_prompt(pipeline, seed, **prompt):
+    sampling = OmniDiffusionSamplingParams(
+        height=64,
+        width=96,
+        num_frames=5,
+        num_inference_steps=2,
+        guidance_scale=2.0,
+        seed=seed,
+        output_type="latent",
+        max_sequence_length=4,
+    )
+    request = OmniDiffusionRequest(request_id=f"wan-{seed}", prompt=deepcopy(prompt), sampling_params=sampling)
+    pipeline.forward(request)
+    return wan22_adapter.rollout_output.call_args.kwargs["prompt_embeddings"]
+
+
+@pytest.mark.parametrize("ids, negative_ids", [([2, 3], [7, 8]), ([2, 3], []), ([[2, 3]], [[]])])
+def test_wan22_forward_reuses_prompt_encodings(wan_rollout, ids, negative_ids):
+    cache = install_prompt_embed_cache(wan_rollout, enabled=False)
+    prompt = {"prompt_ids": ids, "negative_prompt_ids": negative_ids}
+    expected = _run_wan_prompt(wan_rollout, seed=41, **prompt)
+    cache.enabled = True
+    for seed in (42, 43):
+        actual = _run_wan_prompt(wan_rollout, seed=seed, **prompt)
+        for name, tensor in expected.items():
+            torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
+        assert wan_rollout.text_encoder.call_count == 4
+    assert (cache.misses, cache.hits, cache.bypassed) == (2, 2, 0)
+
+    if negative_ids in ([], [[]]):
+        neg_ids, neg_mask = wan_rollout.text_encoder.call_args.args
+        torch.testing.assert_close(neg_ids, torch.zeros(1, 2, dtype=torch.long))
+        torch.testing.assert_close(neg_mask, torch.zeros(1, 2, dtype=torch.bool))
+        torch.testing.assert_close(actual["negative_prompt_embeds"], torch.zeros(1, 4, 1), rtol=0, atol=0)
+        torch.testing.assert_close(actual["negative_prompt_embeds_mask"], torch.ones(1, 4, dtype=torch.long))
+
+
+def test_wan22_forward_keys_on_mask_values(wan_rollout):
+    cache = install_prompt_embed_cache(wan_rollout)
+    prompt = {"prompt_ids": [2, 3], "negative_prompt_ids": [7, 8]}
+    first = _run_wan_prompt(wan_rollout, seed=42, prompt_mask=[1, 1], **prompt)
+    changed = _run_wan_prompt(wan_rollout, seed=43, prompt_mask=[1, 0], **prompt)
+    assert first["prompt_embeds"][0, 1, 0].item() == 3
+    assert changed["prompt_embeds"][0, 1, 0].item() == 0
+    assert (cache.misses, cache.hits, cache.bypassed) == (3, 1, 0)
+    assert wan_rollout.text_encoder.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "ids, negative_ids, bypasses",
+    [(torch.tensor([2, 3]), [], 2), ([2, 3], torch.tensor([], dtype=torch.long), 1)],
+)
+def test_wan22_forward_preserves_empty_negative_tensor_bypass(wan_rollout, ids, negative_ids, bypasses):
+    cache = install_prompt_embed_cache(wan_rollout)
+    result = _run_wan_prompt(wan_rollout, seed=42, prompt_ids=ids, negative_prompt_ids=negative_ids)
+    torch.testing.assert_close(result["negative_prompt_embeds"], torch.zeros(1, 4, 1), rtol=0, atol=0)
+    assert cache.bypassed == bypasses
+
+
+def test_wan22_encode_prompt_keeps_tensor_and_precomputed_bypasses(wan_rollout):
+    pipeline = wan_rollout
+    cache = install_prompt_embed_cache(pipeline)
+    ids = [[1, 2, 3], [4, 5, 6]]
+    mask = [[1, 1, 0], [1, 1, 1]]
+    options = {"num_videos_per_prompt": 2, "max_sequence_length": 2}
+    expected = pipeline.encode_prompt(torch.tensor(ids), torch.tensor(mask), **options)
+    for _ in range(2):
+        embeds, output_mask = pipeline.encode_prompt(ids, mask, **options)
+        torch.testing.assert_close(embeds, expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(output_mask, expected[1], rtol=0, atol=0)
+    for _ in range(2):
+        pipeline.encode_prompt(ids, torch.tensor(mask), **options)
+    precomputed, _ = pipeline.encode_prompt(None, prompt_embeds=embeds)
+    assert precomputed is embeds
+    assert (cache.misses, cache.hits, cache.bypassed) == (1, 1, 4)
+    assert pipeline.text_encoder.call_count == 4
