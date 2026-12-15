@@ -1,10 +1,10 @@
 # MiniMax H3 Image FlowGRPO
 
-Last updated: 11/18/2026.
+Last updated: 12/11/2026.
 
 Text-to-image LoRA training using the released six-step PDD grid. The actor uses
 Diffusers' native `MiniMaxH3ImageTransformer2DModel`; rollout uses vLLM-Omni's
-`MiniMaxH3ImagePipeline`. The integration reuses the existing H3 agent loop,
+`MiniMaxH3ImagePipeline`. The integration reuses the H3 prompt preparer,
 FlowGRPO scheduler, loss, and LoRA weight mapping. Actor sequence parallelism is 1.
 
 Training samples two adjacent nonterminal transitions with CPS noise 0.8 and
