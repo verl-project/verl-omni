@@ -33,7 +33,7 @@ from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration, Q
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, utils, validate_artifact
 from verl_omni.model_merger.base_model_merger import generate_config_from_args, parse_args, run_model_merger
-from verl_omni.model_merger.fsdp_model_merger import model_rank_files, reconstruct_tensor
+from verl_omni.model_merger.fsdp_checkpoint import model_rank_files, reconstruct_tensor
 from verl_omni.utils.fsdp_utils import _merge_fsdp_lora_tensors
 
 

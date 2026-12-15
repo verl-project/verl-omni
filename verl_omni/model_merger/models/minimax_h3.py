@@ -1,0 +1,225 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Convert Diffusers MiniMax-H3 checkpoints to the native fused layout."""
+
+import inspect
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+
+import torch
+
+from ..architectures import NATIVE_TRANSFORMERS
+from ..diffusers_contract import canonical_config_value, transformer_class
+from ..fsdp_checkpoint import read_weight, weight_shapes
+from ..utils import read_json, weight_files
+
+__all__ = ["check_native_pipeline", "conversion_plan", "iter_native_weights", "native_name", "source_schema"]
+
+_CONFIG_RENAMES = {
+    "num_refiner_layers": "token_refiner_num_layers",
+    "ffn_dim": "ffn_hidden_size",
+    "in_channels": "latents_dim",
+    "audio_in_channels": "audio_latents_dim",
+    "freq_dim": "timestep_input_dim",
+    "time_embed_hidden_dim": "time_embed_hidden_size",
+    "rope_freq_dim": "rope_inv_freq_len",
+}
+_SHARED_CONFIG_FIELDS = (
+    "hidden_size",
+    "num_layers",
+    "num_attention_heads",
+    "attention_head_dim",
+    "patch_size",
+    "text_dim",
+    "time_embed_dim",
+    "norm_eps",
+    "qk_norm_eps",
+    "final_norm_eps",
+)
+_TOPLEVEL_RENAMES = (
+    ("audio_proj_in", "audio_patch_proj"),
+    ("audio_proj_out", "final_layer.audio_out"),
+    ("proj_in", "video_patch_proj"),
+    ("proj_out", "final_layer.video_out"),
+    ("context_embedder", "condition_proj"),
+    ("time_embedder.linear_1", "time_embedder.proj_in"),
+    ("time_embedder.linear_2", "time_embedder.proj_out"),
+    ("norm_out.linear", "final_layer.adaln_proj.linear"),
+    ("norm_out.norm", "final_layer.norm"),
+)
+
+
+def native_name(name: str) -> str:
+    """Map one unfused Diffusers H3 parameter name to its native equivalent."""
+    name = name.replace("token_refiner.refiner_blocks.", "token_refiner.blocks.")
+    name = name.replace("transformer_blocks.", "blocks.")
+    name = name.replace(".attn.norm_q.", ".attn.q_norm.")
+    name = name.replace(".attn.norm_k.", ".attn.k_norm.")
+    name = name.replace(".attn.to_out.0.", ".attn.out_proj.")
+    name = name.replace(".ff.net.2.", ".mlp.fc2.")
+    for source, target in _TOPLEVEL_RENAMES:
+        if name.startswith(source + "."):
+            return target + name[len(source) :]
+    return name
+
+
+def source_schema(
+    source_config_path: Path, native_root: Path
+) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...], dict, dict[str, Path], dict[str, tuple[int, ...]]]:
+    """Validate equivalent Diffusers/native H3 configs and derive both tensor schemas."""
+    cls = transformer_class("MiniMaxH3Pipeline")
+    source_config = read_json(source_config_path)
+    native_config = read_json(native_root / "config.json")
+    if (
+        source_config.get("_class_name") != cls.__name__
+        or native_config.get("_class_name") != NATIVE_TRANSFORMERS["MiniMaxH3Pipeline"]
+    ):
+        raise ValueError("MiniMax H3 requires a Diffusers actor config and native MiniMaxH3DiTModel base")
+    fields = set(inspect.signature(cls.__init__).parameters) - {"self"}
+    if any(key not in fields and not key.startswith("_") for key in source_config):
+        raise ValueError("Unrecognized MiniMax H3 actor config fields")
+    with torch.device("meta"):
+        module = cls.from_config(source_config)
+    source_shapes = {key: tuple(value.shape) for key, value in module.state_dict().items()}
+    keep_fp32 = tuple(getattr(module, "_keep_in_fp32_modules", None) or ())
+    del module
+
+    for name in _SHARED_CONFIG_FIELDS:
+        if canonical_config_value(native_config.get(name)) != canonical_config_value(source_config.get(name)):
+            raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
+    for source_name, native_name in _CONFIG_RENAMES.items():
+        if canonical_config_value(native_config.get(native_name)) != canonical_config_value(
+            source_config.get(source_name)
+        ):
+            raise ValueError(f"MiniMax H3 native/base config mismatch: {native_name}")
+    hidden_size = source_config.get("hidden_size")
+    if native_config.get("adaln_out_features") != 18 * hidden_size:
+        raise ValueError("MiniMax H3 native adaln_out_features mismatch")
+    if native_config.get("final_adaln_out_features") != 2 * hidden_size:
+        raise ValueError("MiniMax H3 native final_adaln_out_features mismatch")
+
+    native_mapping = weight_files(native_root, "model.safetensors")
+    native_shapes = weight_shapes(native_mapping)
+    return source_shapes, keep_fp32, source_config, native_mapping, native_shapes
+
+
+def conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Plan the complete Diffusers-to-native H3 tensor conversion."""
+    plan: dict[str, tuple[str, tuple[str, ...]]] = {}
+    qkv: dict[str, dict[str, str]] = {}
+    for name in source_shapes:
+        if name.endswith((".attn.to_q.weight", ".attn.to_k.weight", ".attn.to_v.weight")):
+            block, projection = name.rsplit(".attn.to_", 1)
+            target = f"{native_name(block)}.attn.qkv_proj.weight"
+            qkv.setdefault(target, {})[projection[0]] = name
+            continue
+        if name.endswith(".ff.net.0.proj.weight"):
+            target = native_name(name).replace(".ff.net.0.proj.", ".mlp.fc1.")
+            kind = "geglu"
+        else:
+            target = native_name(name)
+            kind = "identity"
+        if target in plan:
+            raise ValueError(f"Duplicate MiniMax H3 native target: {target}")
+        plan[target] = (kind, (name,))
+    for target, parts in qkv.items():
+        if set(parts) != {"q", "k", "v"} or target in plan:
+            raise ValueError(f"Incomplete MiniMax H3 QKV group: {target}")
+        plan[target] = ("qkv", tuple(parts[name] for name in ("q", "k", "v")))
+    return plan
+
+
+def iter_native_weights(
+    native_shapes: Mapping[str, tuple[int, ...]],
+    source_shapes: Mapping[str, tuple[int, ...]],
+    source_config: Mapping,
+    native_mapping: Mapping[str, Path],
+    tensor_for: Callable[[str], torch.Tensor],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Convert complete Diffusers H3 tensors to the native fused checkpoint layout."""
+    plan = conversion_plan(source_shapes)
+    if set(plan) | {"rope.inv_freq"} != set(native_shapes):
+        raise ValueError(
+            "MiniMax H3 conversion does not cover the native schema: "
+            f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
+            f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
+        )
+    heads = int(source_config["num_attention_heads"])
+    head_dim = int(source_config["attention_head_dim"])
+    ff_half = int(source_config["ffn_dim"])
+    rope_len = int(source_config["rope_freq_dim"])
+    rope_theta = float(source_config.get("rope_theta", 10000.0))
+    for target in sorted(native_shapes):
+        if target == "rope.inv_freq":
+            value = rope_theta ** (-(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+            if not torch.equal(value, read_weight(native_mapping, target)):
+                raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
+        else:
+            kind, names = plan[target]
+            values = [tensor_for(name) for name in names]
+            if kind == "qkv":
+                if any(value.shape[0] != heads * head_dim for value in values):
+                    raise ValueError(f"MiniMax H3 QKV shape mismatch: {target}")
+                value = torch.stack([tensor.reshape(heads, head_dim, -1) for tensor in values], dim=1).reshape(
+                    heads * 3 * head_dim, -1
+                )
+            elif kind == "geglu":
+                if values[0].shape[0] != 2 * ff_half:
+                    raise ValueError(f"MiniMax H3 GEGLU shape mismatch: {target}")
+                up, gate = values[0].split(ff_half, dim=0)
+                value = torch.cat([gate, up], dim=0)
+            else:
+                value = values[0]
+        value = value.contiguous()
+        if tuple(value.shape) != native_shapes[target]:
+            raise ValueError(f"MiniMax H3 native tensor shape mismatch: {target}")
+        yield target, value
+
+
+def check_native_pipeline(base: Path) -> None:
+    """Validate the fixed native MiniMax H3 package boundary without importing GPU runtime code."""
+    index = read_json(base / "model_index.json")
+    expected = {
+        "transformer": "MiniMaxH3DiTModel",
+        "text_encoder": "MiniMaxH3Qwen3VLHFEncoder",
+        "video_vae": "MiniMaxH3VideoVAE",
+        "audio_vae": "MiniMaxH3AudioVAE",
+        "processor": "Qwen3VLProcessor",
+    }
+    for component, class_name in expected.items():
+        value = index.get(component)
+        if not isinstance(value, list) or len(value) != 2 or value[1] != class_name:
+            raise ValueError(f"Invalid MiniMax H3 component declaration: {component}")
+        root = base / component
+        if root.is_symlink() or not root.is_dir() or not (root / "config.json").is_file():
+            raise ValueError(f"Missing MiniMax H3 component: {component}")
+        read_json(root / "config.json")
+    tokenizer = index.get("tokenizer")
+    if (
+        not isinstance(tokenizer, list)
+        or len(tokenizer) != 2
+        or tokenizer[1]
+        not in {
+            "Qwen2Tokenizer",
+            "Qwen2TokenizerFast",
+        }
+    ):
+        raise ValueError("Invalid MiniMax H3 tokenizer declaration")
+    if not (base / "tokenizer/tokenizer_config.json").is_file():
+        raise ValueError("Missing MiniMax H3 tokenizer assets")
+    if index.get("scheduler") not in (None, [None, None]):
+        raise ValueError("MiniMax H3 native pipeline must not declare an external scheduler")
+    if not isinstance(index.get("_minimax_h3"), dict):
+        raise ValueError("Missing MiniMax H3 release metadata")
+    weight_files(base / "transformer", "model.safetensors")
