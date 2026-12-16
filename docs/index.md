@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/14/2026
+Last updated: 12/16/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -201,7 +201,7 @@ Lint setup and the commands to run it are in [CONTRIBUTING.md](https://github.co
 
 ### Adding CI tests
 
-If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Do not edit workflow YAML.
+If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Workflow edits need maintainer approval and may ship in the same PR.
 
 | Workflow | When to use |
 |---|---|

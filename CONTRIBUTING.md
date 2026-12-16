@@ -63,8 +63,8 @@ If possible, please add CI test(s) for your new feature:
    GPU group patterns in
    `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
-   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
-   `.github/workflows/` — CI infrastructure changes need maintainer approval.
+   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Edits to
+   `.github/workflows/` need maintainer approval and may ship in the same PR.
 3. Minimize the workload of the test script(s) (see existing scripts for examples).
 
 ## Building the Docs
