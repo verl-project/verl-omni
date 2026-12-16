@@ -115,12 +115,13 @@ def _load_reward_fn(path: str | None, name: str | None):
 async def _score_image(reward_fn, image: Image.Image, prompt: str, args: argparse.Namespace) -> float:
     if reward_fn is None:
         return 0.0
-    image_array = np.asarray(image).astype("float32") / 255.0
+    # Visual rewards take a declared, canonical decoded image: uint8 RGB CHW + media_kind="image".
+    image_tensor = torch.from_numpy(np.asarray(image.convert("RGB"), dtype=np.uint8).copy()).permute(2, 0, 1)
     result = reward_fn(
         data_source=args.data_source,
-        solution_image=image_array,
+        solution_image=image_tensor,
         ground_truth=prompt,
-        extra_info={"raw_prompt": prompt, "prompt": prompt},
+        extra_info={"raw_prompt": prompt, "prompt": prompt, "media_kind": "image"},
         reward_router_address=args.reward_router_address,
         model_name=args.reward_model_name,
     )
