@@ -40,6 +40,8 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
     to the thinker component, and processor/tokenizer configuration.
     """
 
+    supports_proximal_anchor_reuse = True
+
     @classmethod
     def setup_veomni(cls, model_config, engine_config) -> None:
         from .veomni import setup_backend

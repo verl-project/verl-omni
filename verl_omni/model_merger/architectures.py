@@ -16,6 +16,7 @@
 _TRANSFORMERS = {
     "QwenImagePipeline": "QwenImageTransformer2DModel",
     "QwenImageEditPlusPipeline": "QwenImageTransformer2DModel",
+    "QwenImage21Pipeline": "QwenImage21Transformer2DModel",
     "StableDiffusion3Pipeline": "SD3Transformer2DModel",
     "FluxPipeline": "FluxTransformer2DModel",
     "WanPipeline": "WanTransformer3DModel",
