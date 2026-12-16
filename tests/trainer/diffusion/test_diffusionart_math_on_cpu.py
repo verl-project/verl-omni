@@ -25,15 +25,15 @@ import numpy as np
 import pytest
 import torch
 
-from verl_omni.trainer.diffusion.diffusion_art import (
-    art_guidance,
-    art_high_noise_positions,
-    art_loss,
-    art_pairwise_labels,
-    art_reference_drift,
-    art_update_window_order,
-    group_index_from_uid,
-)
+from verl_omni.trainer.diffusion.diffusion_algos import DiffusionARTLoss
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
+
+art_guidance = DiffusionARTLoss.guidance
+art_high_noise_positions = DiffusionARTLoss.high_noise_positions
+art_loss = DiffusionARTLoss.loss_terms
+art_pairwise_labels = DiffusionARTLoss.pairwise_labels
+art_reference_drift = DiffusionARTLoss.reference_drift
+art_update_window_order = DiffusionARTLoss.update_window_order
 
 C, H, W = 2, 3, 3
 
@@ -236,10 +236,6 @@ def test_loss_validates_shapes():
 
 
 def test_group_index_from_uid_numbers_prompts_by_first_appearance():
-    import numpy as np
-
-    from verl_omni.trainer.diffusion.diffusion_art import group_index_from_uid
-
     group_index, num_groups = group_index_from_uid(np.array(["b", "a", "b", "c", "a"], dtype=object))
     assert group_index.tolist() == [0, 1, 0, 2, 1] and num_groups == 3
     assert group_index.dtype == torch.int64
@@ -249,8 +245,6 @@ def test_guidance_damps_near_zero_reward_endpoint_correlation_like_the_reference
     """Reference ``historical`` direction mode: the covariance is scaled by the group's mean absolute centred reward
     and divided by ``max(rms, eps)``. A group whose scaled covariance has RMS below ``eps`` therefore gets a damped
     push (RMS < 1) instead of a unit-RMS push along what is mostly noise; ordinary groups are unit RMS."""
-    from verl_omni.trainer.diffusion.diffusion_art import art_guidance
-
     generator = torch.Generator().manual_seed(3)
     endpoints = torch.randn(8, 6, generator=generator)
     endpoints[4:] = 1e-7 * torch.randn(
@@ -277,8 +271,6 @@ def test_guidance_damps_near_zero_reward_endpoint_correlation_like_the_reference
 
 def test_reference_drift_edge_handling_matches_the_reference():
     """``t = 1`` band within ``atol=eps`` of 1, variance floored at ``eps**2``, and a non-forward step is an error."""
-    from verl_omni.trainer.diffusion.diffusion_art import art_reference_drift
-
     energy = torch.full((3,), 0.01)
     nu = 0.8
     # 1 - 2e-6 is inside the eps=1e-5 band -> t=1 form: coefficient = h, variance = nu^2.

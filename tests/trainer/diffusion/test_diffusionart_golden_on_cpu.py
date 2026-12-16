@@ -13,7 +13,7 @@
 # limitations under the License.
 """Golden-value equivalence of verl-omni's DiffusionART math with the authors' implementation.
 
-``diffusion_art.py`` is a re-implementation from the paper, not a copy of the authors' code.
+``DiffusionARTLoss`` is a re-implementation from the paper, not a copy of the authors' code.
 The fixture ``fixtures/diffusionart_golden_8652c8a.json`` was produced by running vanzll/DiffusionART at
 commit ``8652c8a100b01a5124781124a8ccdfc4d6bef158`` (``art_scalar_covariance`` with the paper
 configuration ``unit_normalized_covariance`` / ``zero_signal_mode=exact`` and ``art_loss`` with
@@ -29,7 +29,10 @@ from pathlib import Path
 
 import torch
 
-from verl_omni.trainer.diffusion.diffusion_art import art_guidance, art_loss
+from verl_omni.trainer.diffusion.diffusion_algos import DiffusionARTLoss
+
+art_guidance = DiffusionARTLoss.guidance
+art_loss = DiffusionARTLoss.loss_terms
 
 FIXTURE = Path(__file__).parent / "fixtures" / "diffusionart_golden_8652c8a.json"
 _DTYPES = {"float32": torch.float32, "int64": torch.int64, "bool": torch.bool}

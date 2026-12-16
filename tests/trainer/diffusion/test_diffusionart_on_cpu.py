@@ -35,7 +35,6 @@ from verl.utils import tensordict_utils as tu
 import verl_omni
 from verl_omni.trainer.config.algorithm import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import DiffusionARTLoss, get_diffusion_loss_fn
-from verl_omni.trainer.diffusion.diffusion_art import art_high_noise_positions, art_loss
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 from verl_omni.workers.utils.losses import diffusion_loss
 
@@ -82,7 +81,7 @@ def test_registry_and_contract():
 def test_loss_matches_the_pure_function_and_reports_metrics():
     inputs = make_inputs()
     result = run_loss(inputs, art_guidance_gain=0.5, art_mask_threshold=1e-3)
-    terms = art_loss(
+    terms = DiffusionARTLoss.loss_terms(
         inputs["forward_prediction"],
         inputs["old_prediction"],
         inputs["art_guidance"],
@@ -599,7 +598,7 @@ def test_prepare_actor_batch_high_noise_trains_one_early_pair_per_rollout():
     result = DiffusionARTLoss.prepare_actor_batch(
         batch, torch.tensor([0.1, 0.9, 0.3, 0.5]), make_config(art_timestep_selection="high_noise")
     )
-    positions = list(art_high_noise_positions(42, 3))
+    positions = list(DiffusionARTLoss.high_noise_positions(42, 3))
     assert result.batch["train_timesteps"].shape == (4, 2)
     torch.testing.assert_close(result.batch["train_timesteps"], all_timesteps[:, positions])
     short = make_rollout_batch(uid, num_steps=3)
