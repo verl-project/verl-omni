@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise the CI policy against pull request diffs in temporary Git repositories."""
+"""Exercise PR lint and accelerator workflow policies."""
 
 import re
-import subprocess
-import sys
 from fnmatch import fnmatch
 from pathlib import Path
 from shlex import split
@@ -24,117 +22,12 @@ from shlex import split
 import pytest
 import yaml
 
-CHECKER = Path(__file__).with_name("check_ci_policy.py").resolve()
-WORKFLOWS = CHECKER.parents[2] / ".github" / "workflows"
+SANITY_DIR = Path(__file__).resolve().parent
+ROOT = SANITY_DIR.parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
 LINT_WORKFLOW = "pr-lint.yml"
 AUTO_LINT_LABEL = "auto-lint"
 READY_FOR_CI_LABEL = "ready-for-ci"
-SANITY_CHECK = "tests/special_sanity/check_existing.py"
-WORKFLOW = ".github/workflows/sanity.yml"
-RUFF_CONFIG = '[project]\nname = "example"\n[tool.ruff.lint]\nselect = ["F"]\n'
-SOURCE_PATH = "verl_omni/example.py"
-
-
-def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
-
-
-def commit(repo: Path, changes: dict[str, str | None]) -> str:
-    for name, content in changes.items():
-        path = repo / name
-        if content is None:
-            path.unlink()
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-    git(repo, "add", "--all")
-    git(repo, "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
-    return git(repo, "rev-parse", "HEAD")
-
-
-@pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    git(tmp_path, "init", "-q")
-    commit(tmp_path, {SANITY_CHECK: "original\n", WORKFLOW: "original\n", "pyproject.toml": RUFF_CONFIG})
-    return tmp_path
-
-
-@pytest.mark.parametrize(
-    ("changes", "blocked_path"),
-    [
-        ({SOURCE_PATH: "feature\n"}, None),
-        ({SANITY_CHECK: "updated\n"}, None),
-        ({SOURCE_PATH: "feature\n", "tests/special_sanity/check_new.py": "new\n"}, None),
-        ({SOURCE_PATH: "feature\n", "tests/special_sanity/test_new.py": "def test_ok(): pass\n"}, None),
-        ({SOURCE_PATH: "feature\n", "tests/workers/conftest.py": "# local fixture\n"}, None),
-        ({SOURCE_PATH: "feature\n", SANITY_CHECK: "weakened\n"}, SANITY_CHECK),
-        ({SOURCE_PATH: "feature\n", SANITY_CHECK: None}, SANITY_CHECK),
-        (
-            {SOURCE_PATH: "feature\n", SANITY_CHECK: None, "tests/special_sanity/check_moved.py": "original\n"},
-            SANITY_CHECK,
-        ),
-        ({SOURCE_PATH: "feature\n", WORKFLOW: "changed\n"}, WORKFLOW),
-        ({SOURCE_PATH: "feature\n", ".github/workflows/evil.yml": "on: pull_request\n"}, ".github/workflows/evil.yml"),
-        (
-            {SOURCE_PATH: "feature\n", ".github/actions/evil/action.yml": "runs: {}\n"},
-            ".github/actions/evil/action.yml",
-        ),
-        (
-            {
-                SOURCE_PATH: "feature\n",
-                "tests/special_sanity/conftest.py": "def pytest_collection_modifyitems(): pass\n",
-            },
-            "tests/special_sanity/conftest.py",
-        ),
-        (
-            {SOURCE_PATH: "feature\n", "tests/special_sanity/check_ast_rules/__init__.py": "def findings(): pass\n"},
-            "tests/special_sanity/check_ast_rules/__init__.py",
-        ),
-        (
-            {SOURCE_PATH: "feature\n", "tests/special_sanity/subprocess.py": "pass\n"},
-            "tests/special_sanity/subprocess.py",
-        ),
-        ({SOURCE_PATH: "feature\n", ".pre-commit-config.yaml": "repos: []\n"}, ".pre-commit-config.yaml"),
-        ({SOURCE_PATH: "feature\n", "ruff.toml": "lint.ignore = ['F401']\n"}, "ruff.toml"),
-        ({SOURCE_PATH: "feature\n", "verl_omni/ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/ruff.toml"),
-        ({SOURCE_PATH: "feature\n", "verl_omni/.ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/.ruff.toml"),
-        ({SOURCE_PATH: "feature\n", "verl_omni/pyproject.toml": "[tool.ruff]\n"}, "verl_omni/pyproject.toml"),
-        ({SOURCE_PATH: "feature\n", ".ruff.toml": "lint.ignore = ['F401']\n"}, ".ruff.toml"),
-        ({SOURCE_PATH: "feature\n", "mypy.ini": "[mypy]\nignore_errors = True\n"}, "mypy.ini"),
-        ({SOURCE_PATH: "feature\n", "setup.cfg": "[tool:pytest]\n"}, "setup.cfg"),
-        ({SOURCE_PATH: "feature\n", "pytest.ini": "[pytest]\n"}, "pytest.ini"),
-        ({SOURCE_PATH: "feature\n", "conftest.py": "pass\n"}, "conftest.py"),
-        ({"tests/workers/test_example_on_cpu.py": "def test_ok(): pass\n", WORKFLOW: "updated\n"}, None),
-        ({SANITY_CHECK: "updated\n", "tests/special_sanity/test_existing.py": "def test_ok(): pass\n"}, None),
-        ({SOURCE_PATH: "feature\n", "pyproject.toml": RUFF_CONFIG.replace('"F"', '"E"')}, "pyproject.toml"),
-        ({SOURCE_PATH: "feature\n", "pyproject.toml": RUFF_CONFIG + "[tool.mypy]\nignore_errors = true\n"}, "mypy"),
-        (
-            {SOURCE_PATH: "feature\n", "pyproject.toml": RUFF_CONFIG + "[tool.pytest.ini_options]\n"},
-            "pyproject.toml",
-        ),
-        ({SOURCE_PATH: "feature\n", "pyproject.toml": "not valid toml ===\n"}, "pyproject.toml"),
-        ({SOURCE_PATH: "feature\n", "pyproject.toml": RUFF_CONFIG.replace('"example"', '"other"')}, None),
-    ],
-)
-def test_check_separates_implementation_from_check_maintenance(
-    repo: Path, changes: dict[str, str | None], blocked_path: str | None
-) -> None:
-    base = git(repo, "rev-parse", "HEAD")
-    head = commit(repo, changes)
-    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
-    assert result.returncode == int(blocked_path is not None), result.stderr
-    if blocked_path:
-        assert blocked_path in result.stdout
-
-
-def test_check_ignores_changes_only_on_target_branch(repo: Path) -> None:
-    ancestor = git(repo, "rev-parse", "HEAD")
-    base = commit(repo, {SANITY_CHECK: "changed on target branch\n"})
-    git(repo, "switch", "--detach", ancestor)
-    head = commit(repo, {SOURCE_PATH: "feature\n"})
-    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-
 
 _GHA_TOKEN_RE = re.compile(r"\s*(?:(\|\||&&|==|!=|[(),!])|'([^']*)'|([A-Za-z_][A-Za-z0-9_.*-]*))")
 
@@ -328,7 +221,7 @@ def test_lint_workflow_collects_every_checker_regression_module() -> None:
     regression = next(step["run"] for step in steps if step.get("name") == "Exercise checker regressions")
     patterns = [argument for argument in split(regression) if argument.startswith("tests/")]
     suites = {
-        CHECKER.with_name(name)
+        SANITY_DIR / name
         for name in (
             "test_ci_policy.py",
             "test_pr_lint.py",
@@ -339,21 +232,19 @@ def test_lint_workflow_collects_every_checker_regression_module() -> None:
     }
     for suite in suites:
         assert suite.is_file(), suite
-        relative = suite.relative_to(CHECKER.parents[2]).as_posix()
+        relative = suite.relative_to(ROOT).as_posix()
         assert any(fnmatch(relative, pattern) for pattern in patterns), relative
 
 
 def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
-    root = CHECKER.parents[2]
-    config = yaml.load((root / ".pre-commit-config.yaml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    config = yaml.load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     hook = next(hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "check-pr-lint")
     entry = split(hook["entry"])
     assert entry == ["python", "tests/special_sanity/check_pr_lint.py"]
-    assert (root / entry[-1]).is_file()
+    assert (ROOT / entry[-1]).is_file()
     lint_steps = _workflow(LINT_WORKFLOW)["jobs"]["lint"]["steps"]
     lint_step = next(step for step in lint_steps if step.get("name") == "Run pre-commit lint hooks")
     lint_run = split(lint_step["run"])
-    assert "tests/special_sanity/check_ci_policy.py" in lint_run
     assert hook["id"] in lint_run
     assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA"}
 

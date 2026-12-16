@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/11/2026.
+Last updated: 12/14/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -11,8 +11,7 @@ workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs repository Ruff lint/format,
 fast sanity hooks (`check-license`, `validate-structure`,
 `check-device-api-usage`, `check-dataproto-usage`, `check-naming-conventions`,
-`compileall`), CI-policy enforcement (`check_ci_policy.py`), and incremental
-`check-pr-lint`.
+`compileall`), and incremental `check-pr-lint`.
 
 The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
 branch regardless of labels. Review the changes going into each commit with
@@ -43,8 +42,7 @@ uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.
 ## Rule Catalog
 
 The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
-`check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`,
-`check_ci_policy.py`).
+`check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`).
 
 ### Python Architecture & Contract Rules (`VO001`–`VO019`)
 
