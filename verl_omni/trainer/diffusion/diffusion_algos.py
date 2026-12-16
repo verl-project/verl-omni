@@ -2631,16 +2631,19 @@ class DiffusionARTLoss(DiffusionLossFn):
 
     @staticmethod
     def _v1_trainer_problems(config: Any) -> list[str]:
-        """v1-trainer modes that break complete groups or serve rollouts of an older policy."""
+        """Require the v1 trainer in a mode that keeps groups complete and rollouts on the current old policy."""
+        if not OmegaConf.select(config, "trainer.use_v1", default=False):
+            return [
+                "trainer.use_v1 must be True (DiffusionART runs on the V1 trainer, verl_omni.trainer.main_diffusion_v1)"
+            ]
         problems: list[str] = []
-        if bool(OmegaConf.select(config, "trainer.use_v1", default=False)):
-            if not OmegaConf.select(config, "trainer.v1.sampler.drop_incomplete_groups", default=False):
-                problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
-            if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
-                problems.append(
-                    "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
-                    "older policy than the old adapter that recomputes v_old)"
-                )
+        if not OmegaConf.select(config, "trainer.v1.sampler.drop_incomplete_groups", default=False):
+            problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
+        if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
+            problems.append(
+                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "older policy than the old adapter that recomputes v_old)"
+            )
         return problems
 
     @staticmethod

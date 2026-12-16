@@ -1779,18 +1779,6 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
         return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
-    @staticmethod
-    def _reward_infos_in_batch_order(
-        batch: DataProto, reward_tensor: torch.Tensor, reward_extra_infos_dict: Optional[dict[str, Any]]
-    ) -> Optional[dict[str, Any]]:
-        """Read the per-sample reward infos back from the batch so the rollout dump stays aligned.
-
-        The loss may reorder rows (DiffusionART splits every prompt across the updates).
-        """
-        if reward_extra_infos_dict and len(batch) == len(reward_tensor):
-            return {k: batch.non_tensor_batch.get(k, v) for k, v in reward_extra_infos_dict.items()}
-        return reward_extra_infos_dict
-
     def _update_old_policy(self) -> tuple[bool, float, Literal["none", "copy", "ema"]]:
         algo_cfg = self.config.algorithm
         if self.global_steps % algo_cfg.old_policy_update_interval != 0:
@@ -1955,9 +1943,6 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
                                     {k: np.array(v) for k, v in reward_extra_infos_dict.items()}
                                 )
                             batch = self._prepare_actor_batch(batch, reward_tensor)
-                            reward_extra_infos_dict = self._reward_infos_in_batch_order(
-                                batch, reward_tensor, reward_extra_infos_dict
-                            )
 
                         batch.batch["sample_level_rewards"] = batch.batch["sample_level_scores"]
                         if self.use_reference_policy:

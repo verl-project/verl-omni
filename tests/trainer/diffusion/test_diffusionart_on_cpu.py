@@ -646,10 +646,12 @@ def test_validate_trainer_config_requires_complete_on_policy_groups_on_v1(overri
         overrides.append("trainer.v1.sampler.drop_incomplete_groups=true")
     with pytest.raises(ValueError, match=match):
         DiffusionARTLoss.validate_trainer_config(compose_trainer_config(overrides + [override]))
-    # The legacy trainer (main_diffusion forces trainer.use_v1=false) has no replay buffer.
-    DiffusionARTLoss.validate_trainer_config(
-        compose_trainer_config([o for o in ART_OVERRIDES if not o.startswith("trainer.v1.")] + ["trainer.use_v1=false"])
-    )
+
+
+def test_validate_trainer_config_rejects_the_legacy_trainer():
+    # main_diffusion forces trainer.use_v1=false.
+    with pytest.raises(ValueError, match="trainer.use_v1 must be True"):
+        DiffusionARTLoss.validate_trainer_config(compose_trainer_config(ART_OVERRIDES + ["trainer.use_v1=false"]))
 
 
 def test_validate_trainer_config_accepts_flash_on_a_long_enough_schedule():
