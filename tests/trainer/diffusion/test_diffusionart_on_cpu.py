@@ -570,6 +570,41 @@ def test_prepare_actor_batch_split_applies_only_with_several_updates(mini_prompt
     assert (list(result.non_tensor_batch["uid"]) != uid) == reordered
 
 
+@pytest.mark.parametrize("gpus", [1, 2, 4])
+def test_split_survives_the_rank_dispatch_and_the_worker_mini_batch_iterator(gpus):
+    """The reordered batch goes through the real split: contiguous ``DataProto.chunk`` across ranks, then the
+    worker's sequential ``make_iterator``. Every optimizer update must see n / updates trajectories of each
+    prompt, on every rank and in total."""
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+        _to_diffusion_worker_tensordict,
+        group_index_from_uid,
+    )
+
+    prompts, n, mini_prompts = 4, 8, 2
+    updates = prompts // mini_prompts
+    uid = [name for name in "abcd" for _ in range(n)]
+    config = make_trainer_config(mini_prompts=mini_prompts, n=n, gpus=gpus)
+    result = DiffusionARTLoss.prepare_actor_batch(make_rollout_batch(uid), torch.linspace(0, 1, prompts * n), config)
+    result.batch["group"] = group_index_from_uid(result.non_tensor_batch["uid"])[0]
+
+    per_update = [torch.zeros(prompts, dtype=torch.long) for _ in range(updates)]
+    for rank, chunk in enumerate(result.chunk(chunks=gpus)):
+        mini_batches = tu.make_iterator(
+            _to_diffusion_worker_tensordict(chunk),
+            mini_batch_size=mini_prompts * n // gpus,
+            epochs=1,
+            seed=42 + rank,
+            dataloader_kwargs={"shuffle": False},
+        )
+        counts = [torch.bincount(mini_batch["group"], minlength=prompts) for mini_batch in mini_batches]
+        assert len(counts) == updates
+        for update, count in enumerate(counts):
+            assert set(count[count > 0].tolist()) == {n // updates}
+            per_update[update] += count
+    for count in per_update:
+        assert count.tolist() == [n // updates] * prompts
+
+
 def test_prepare_actor_batch_restores_constant_reward_groups_when_enabled():
     """Reference ``restore_zero_signal`` (its video recipes): rows of zero-guidance groups train toward v_old."""
     uid = ["a", "a", "c", "c"]
