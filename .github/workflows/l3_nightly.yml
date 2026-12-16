@@ -227,7 +227,7 @@ jobs:
           export UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
           git config --global http.postBuffer 524288000 || true
           printf 'datasets>=2.20.0\n' | uv pip install --override - --system --break-system-packages \
-            -e ".[gpu,dev,audio,ocr,veomni]" "transformers[mistral-common]"
+            -e ".[gpu,dev,audio,ocr,veomni,fa2]" "transformers[mistral-common]"
           uv pip install --system --break-system-packages torchcodec librosa soundfile av audioread
           transformers_version="$(python3 -c 'from importlib.metadata import version; print(version("transformers"))')"
           printf 'NIGHTLY_PIN_TRANSFORMERS=%s\n' "${transformers_version}" >> "${GITHUB_ENV}"

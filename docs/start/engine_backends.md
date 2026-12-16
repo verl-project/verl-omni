@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/01/2026
+Last updated: 12/16/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -52,8 +52,9 @@ uses the following native VeOmni defaults on every training node:
 | `fused_triton` MoE and `triton` load-balancing loss | `triton` from the installed torch stack; kernels ship in VeOmni |
 
 `kernels` Hub attention and vLLM's internal attention package do not supply the
-local `flash_attn` import used by VeOmni. The shared CI install and Docker
-`veomni` target do not install local FA2; add it before using this recipe.
+local `flash_attn` import used by VeOmni; the `fa2` extra does (see
+[Flash Attention 2](install.md#flash-attention-2-omni-trainer)), and both the
+shared CI install and the Docker `veomni` target include it.
 FA3, FA4 and Quack are not required by these defaults.
 
 Start from the installed torch/vLLM environment and constrain its existing
@@ -66,14 +67,10 @@ uv pip install -c /tmp/verl-omni-thinker-constraints.txt \
     liger-kernel ninja packaging psutil setuptools wheel
 ```
 
-For FA2, use a wheel matching the installed torch, CUDA, Python and platform,
-or build from source against that environment. A source build requires a CUDA
-development toolkit (`nvcc`) compatible with the installed torch build:
+FA2 comes from the `fa2` extra as a prebuilt wheel for this torch line:
 
 ```bash
-FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=4 \
-uv pip install -c /tmp/verl-omni-thinker-constraints.txt \
-    --no-build-isolation --no-binary flash-attn --reinstall-package flash-attn flash-attn
+uv pip install -c /tmp/verl-omni-thinker-constraints.txt -e ".[fa2]"
 ```
 
 These constraints prevent the added packages from replacing the installed
