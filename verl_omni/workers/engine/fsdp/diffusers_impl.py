@@ -1416,13 +1416,7 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         latents, timesteps, loss_context = DiffusionModelBase.get_class(self.model_config).prepare_training_inputs(
             micro_batch, step, self.scheduler
         )
-        model_inputs, negative_model_inputs = self._prepare_conditioned_inputs(micro_batch, latents, timesteps, step)
-        return model_inputs, negative_model_inputs, loss_context
 
-    def _prepare_conditioned_inputs(
-        self, micro_batch: TensorDict, latents: torch.Tensor, timestep: torch.Tensor, step: int
-    ):
-        """Unpad / SP-pad the prompt embeddings and build the architecture-specific model inputs."""
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
         negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
@@ -1446,11 +1440,11 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             )
 
         self._unpad_condition_rows(micro_batch)
-        return prepare_model_inputs(
+        model_inputs, negative_model_inputs = prepare_model_inputs(
             module=self.module,
             model_config=self.model_config,
             latents=latents,
-            timesteps=timestep,
+            timesteps=timesteps,
             prompt_embeds=prompt_embeds,
             prompt_embeds_mask=prompt_embeds_mask,
             negative_prompt_embeds=negative_prompt_embeds,
@@ -1458,32 +1452,29 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             micro_batch=micro_batch,
             step=step,
         )
+        return model_inputs, negative_model_inputs, loss_context
 
     def prepare_model_outputs(self, output, micro_batch: TensorDict):
         predictions, loss_context = output
         return DiffusionModelBase.get_class(self.model_config).prepare_model_outputs(predictions, loss_context)
 
-    @staticmethod
-    def _detach_predictions(prediction):
-        """Detach a single prediction tensor or a tuple of per-stream prediction tensors."""
-        if isinstance(prediction, torch.Tensor):
-            return prediction.detach()
-        return tuple(item.detach() for item in prediction)
+    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
+        model_inputs, negative_model_inputs, loss_context = self.prepare_model_inputs(
+            micro_batch=micro_batch, step=step
+        )
 
-    def _adapter_predictions(self, model_inputs, negative_model_inputs, *, reference: bool):
-        """``(old, current, reference)`` velocities at one state: the model class's sampling-policy adapter
-        (``old_policy_adapter``, no grad), the trainable ``default`` adapter (grad), and, when ``reference`` is set,
-        the model class's ``forward_reference`` with adapters disabled (no grad); the active adapter is ``default``
-        afterwards. Predictions may be tensors or per-stream tuples. Shared by the NFT and ART engines."""
         adapter_class = DiffusionModelBase.get_class(self.model_config)
         with self.use_adapter(adapter_class.old_policy_adapter), torch.no_grad():
-            old_prediction = self._detach_predictions(
-                forward(
-                    module=self.module,
-                    model_config=self.model_config,
-                    model_inputs=model_inputs,
-                    negative_model_inputs=negative_model_inputs,
-                )
+            old_prediction = forward(
+                module=self.module,
+                model_config=self.model_config,
+                model_inputs=model_inputs,
+                negative_model_inputs=negative_model_inputs,
+            )
+            old_prediction = (
+                old_prediction.detach()
+                if isinstance(old_prediction, torch.Tensor)
+                else tuple(prediction.detach() for prediction in old_prediction)
             )
 
         forward_prediction = forward(
@@ -1493,40 +1484,24 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             negative_model_inputs=negative_model_inputs,
         )
 
-        ref_forward_prediction = None
-        if reference:
+        predictions = {"old_prediction": old_prediction, "forward_prediction": forward_prediction}
+        if adapter_class.uses_reference_prediction:
             with torch.no_grad():
                 with self.disable_adapter():
-                    ref_forward_prediction = self._detach_predictions(
-                        adapter_class.forward_reference(
-                            module=self.module,
-                            model_config=self.model_config,
-                            model_inputs=model_inputs,
-                            negative_model_inputs=negative_model_inputs,
-                        )
+                    ref_forward_prediction = adapter_class.forward_reference(
+                        module=self.module,
+                        model_config=self.model_config,
+                        model_inputs=model_inputs,
+                        negative_model_inputs=negative_model_inputs,
                     )
-            self._set_adapter("default")
-        return old_prediction, forward_prediction, ref_forward_prediction
+                    predictions["ref_forward_prediction"] = (
+                        ref_forward_prediction.detach()
+                        if isinstance(ref_forward_prediction, torch.Tensor)
+                        else tuple(prediction.detach() for prediction in ref_forward_prediction)
+                    )
+        self._set_adapter("default")
 
-    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
-        model_inputs, negative_model_inputs, loss_context = self.prepare_model_inputs(
-            micro_batch=micro_batch, step=step
-        )
-        old_prediction, forward_prediction, ref_forward_prediction = self._adapter_predictions(
-            model_inputs, negative_model_inputs, reference=True
-        )
-
-        model_output = self.prepare_model_outputs(
-            output=(
-                {
-                    "old_prediction": old_prediction,
-                    "forward_prediction": forward_prediction,
-                    "ref_forward_prediction": ref_forward_prediction,
-                },
-                loss_context,
-            ),
-            micro_batch=micro_batch,
-        )
+        model_output = self.prepare_model_outputs(output=(predictions, loss_context), micro_batch=micro_batch)
 
         if loss_function is not None:
             loss_inputs = DiffusionModelBase.get_class(self.model_config).prepare_loss_inputs(micro_batch, step)
@@ -1543,83 +1518,6 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             assert forward_only, "forward_only must be True when loss_function is None"
             prediction = forward_prediction if isinstance(forward_prediction, torch.Tensor) else forward_prediction[0]
             loss = torch.tensor(1.0, device=prediction.device)
-            metrics = {}
-
-        output = {
-            "model_output": model_output,
-            "loss": loss.detach().item(),
-            "metrics": metrics,
-        }
-        return loss, output
-
-
-@EngineRegistry.register(
-    model_type="diffusion_art_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu", "mlu"]
-)
-class ARTDiffusersFSDPEngine(NFTDiffusersFSDPEngine):
-    """Diffusers FSDP engine for DiffusionART: old and current velocities at cached ODE rollout states.
-
-    Unlike the NFT engine it never re-noises the endpoint. ``train_latents[:, step]`` is the state the
-    ODE rollout actually visited at ``train_timesteps[:, step]``; the ``old`` LoRA adapter (the rollout
-    policy) recomputes ``v_old`` there and the ``default`` adapter gives ``v_theta``. No reference
-    forward is run because DiffusionART has no KL term.
-    """
-
-    def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
-        xt = micro_batch["train_latents"][:, step]
-        # Same conversion as the model classes (also records num_train_timesteps on the micro batch for the loss).
-        timestep, t = DiffusionModelBase._flow_time(micro_batch, step, self.scheduler)
-        t_expanded = t.view(-1, *([1] * (xt.ndim - 1)))
-        model_inputs, negative_model_inputs = self._prepare_conditioned_inputs(micro_batch, xt, timestep, step)
-        return model_inputs, negative_model_inputs, None, xt, t_expanded
-
-    @staticmethod
-    def art_loss_inputs(micro_batch: TensorDict, step: int, num_train_timesteps: int) -> dict[str, torch.Tensor]:
-        """Per-step batch tensors for ``DiffusionARTLoss``: the guidance, ``sigma_next`` and the optional anchors."""
-        sigma_next = micro_batch["train_timesteps_next"][:, step].float() / float(num_train_timesteps)
-        loss_inputs = {"art_guidance": micro_batch["art_guidance"], "sigma_next": sigma_next}
-        if micro_batch.get("art_anchor", None) is not None:
-            loss_inputs["art_anchor"] = micro_batch["art_anchor"]
-        return loss_inputs
-
-    def prepare_model_outputs(self, output, micro_batch: TensorDict) -> dict[str, torch.Tensor]:
-        old_prediction, forward_prediction, xt, t_expanded = output
-        return {
-            "old_prediction": old_prediction,
-            "forward_prediction": forward_prediction,
-            "xt": xt,
-            "t_expanded": t_expanded,
-        }
-
-    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
-        model_inputs, negative_model_inputs, _, xt, t_expanded = self.prepare_model_inputs(
-            micro_batch=micro_batch, step=step
-        )
-        # No reference forward: DiffusionART has no KL term.
-        old_prediction, forward_prediction, _ = self._adapter_predictions(
-            model_inputs, negative_model_inputs, reference=False
-        )
-
-        model_output = self.prepare_model_outputs(
-            output=(old_prediction, forward_prediction, xt, t_expanded), micro_batch=micro_batch
-        )
-
-        if loss_function is not None:
-            # prepare_model_inputs -> _flow_time stored num_train_timesteps on this micro batch.
-            num_train_timesteps = tu.get_non_tensor_data(micro_batch, "num_train_timesteps", default=None)
-            loss_inputs = self.art_loss_inputs(micro_batch, step, int(num_train_timesteps))
-            data = tu.get_tensordict(loss_inputs)
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-            loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
-        else:
-            assert forward_only, "forward_only must be True when loss_function is None"
-            loss = torch.tensor(1.0, device=xt.device)
             metrics = {}
 
         output = {

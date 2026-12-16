@@ -16,7 +16,7 @@
 The loss reads cached ODE states, a per-prompt guidance tensor and the next flow time from
 the batch; a wrong gather, a guidance assigned to the wrong prompt, or a config that silently falls
 back to a stochastic rollout would train without any error. These tests pin the batch contract and
-the start-up validation to what ``ARTDiffusersFSDPEngine`` and the recipe assume.
+the start-up validation to what the Qwen-Image adapter hooks and the recipe assume.
 """
 
 import logging
@@ -77,17 +77,6 @@ def test_registry_and_contract():
     assert isinstance(loss_fn, DiffusionARTLoss)
     assert loss_fn.uses_old_adapter and not loss_fn.requires_whole_groups
     assert DiffusionLossConfig(loss_mode="diffusion_art").art_mask_threshold == 1e-5
-
-
-@pytest.mark.parametrize("backend", ["fsdp", "fsdp2"])
-def test_art_engine_is_registered_for_both_fsdp_backends(backend):
-    from verl.workers.engine.base import EngineRegistry
-
-    from verl_omni.workers.engine import ARTDiffusersFSDPEngine, NFTDiffusersFSDPEngine
-
-    engine_cls = EngineRegistry.get_engine_cls(model_type="diffusion_art_model", backend=backend)
-    assert engine_cls is ARTDiffusersFSDPEngine
-    assert issubclass(engine_cls, NFTDiffusersFSDPEngine)
 
 
 def test_loss_matches_the_pure_function_and_reports_metrics():
@@ -419,7 +408,7 @@ ART_OVERRIDES = [
     "algorithm.trainer_type=direct_preference",
     "algorithm.sample_source=online",
     "actor_rollout_ref.model.algorithm=diffusion_art",
-    "actor_rollout_ref.model.model_type=diffusion_art_model",
+    "actor_rollout_ref.model.model_type=diffusion_nft_model",
     "actor_rollout_ref.model.lora_rank=64",
     'actor_rollout_ref.model.policy_state_adapters=["default","old"]',
     "actor_rollout_ref.actor.ppo_mini_batch_size=12",
