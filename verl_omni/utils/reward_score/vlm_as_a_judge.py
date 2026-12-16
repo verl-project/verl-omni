@@ -87,7 +87,9 @@ async def _post_chat_completion(
 def _to_pil(image) -> Image.Image:
     """Convert a uint8 tensor / array / PIL image to an RGB PIL image."""
     if isinstance(image, torch.Tensor):
-        image = image.permute(1, 2, 0).cpu().numpy()
+        from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil
+
+        return image_tensor_to_pil(image, alpha_background=(255, 255, 255))
     if isinstance(image, np.ndarray):
         assert image.shape[-1] == 3, "must be in HWC format"
         image = Image.fromarray(image)

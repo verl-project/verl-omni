@@ -32,6 +32,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     MiniMaxH3RolloutWeightSyncMixin,
     _PromptTokenOverride,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import configure_flow_scheduler, sample_h3_transition
 from verl_omni.pipelines.minimax_h3_image_flow_grpo.common import (
     image_latent_meta,
@@ -47,7 +48,7 @@ install_rollout_postprocessor(pipeline_minimax_h3_image, "get_minimax_h3_image_p
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3ImagePipeline", algorithm="flow_grpo")
-class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline):
+class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3ImagePipeline, MiniMaxH3PromptMixin):
     """Six-step text-to-image rollout with stochastic transitions in the training window."""
 
     diffusion_io_spec = DiffusionIOSpec(
