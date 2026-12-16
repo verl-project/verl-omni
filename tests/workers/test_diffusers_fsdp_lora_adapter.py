@@ -176,14 +176,22 @@ def _resolve_lora_test_device_count(strategy: str) -> int:
     return device_count
 
 
+def _init_lora_ray(tmp_dir: str) -> None:
+    """Give each single-host NPU group a fresh store shared by its local ranks."""
+    if os.environ.get("DEVICE_NAME") == "npu" and "DIST_INIT_METHOD" not in os.environ:
+        ray.init(runtime_env={"env_vars": {"DIST_INIT_METHOD": f"file://{tmp_dir}/rendezvous"}})
+    else:
+        ray.init()
+
+
 def _run_lora_adapter_switch_test(strategy: str) -> None:
     """Check adapter selection, parameter isolation and training under FSDP."""
     base_model_path = _require_model_path()
     device_count = _resolve_lora_test_device_count(strategy)
 
-    ray.init()
     tmp_dir = tempfile.mkdtemp(prefix="qwen_image_lora_fsdp_")
     try:
+        _init_lora_ray(tmp_dir)
         sp_enabled = device_count > 1 and _diffusers_sp_supported()
         if sp_enabled:
             model_path = _create_sp_compatible_model(tmp_dir, base_model_path, num_attention_heads=2)
@@ -270,9 +278,9 @@ def _run_copy_ema_adapter_test(strategy: str) -> None:
     base_model_path = _require_model_path()
     device_count = _resolve_lora_test_device_count(strategy)
 
-    ray.init()
     tmp_dir = tempfile.mkdtemp(prefix="qwen_image_lora_fsdp_")
     try:
+        _init_lora_ray(tmp_dir)
         sp_enabled = device_count > 1 and _diffusers_sp_supported()
         if sp_enabled:
             model_path = _create_sp_compatible_model(tmp_dir, base_model_path, num_attention_heads=2)
