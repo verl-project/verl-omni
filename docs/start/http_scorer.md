@@ -1,7 +1,7 @@
 (http_scorer)=
 # Using an External HTTP Scorer Service
 
-Last updated: 09/04/2026
+Last updated: 12/15/2026
 
 VeRL-Omni ships a generic HTTP reward client (`verl_omni.utils.reward_score.http_scorer_client`) that sends generated images to an external scorer service over HTTP and returns the score. This is useful when your reward model is too large to co-locate with training, needs a different runtime (e.g., a separate GPU pool), or is shared across multiple experiments.
 
@@ -24,6 +24,9 @@ object with a finite `score` and optional diagnostics:
 The endpoint must return `{"score": 1.25}` and may include additional scalar
 diagnostics. The client retries only transient network, timeout, HTTP 408/429,
 and 5xx failures; malformed or non-finite responses fail closed.
+
+GenEval rewards use a dedicated client for Flow-GRPO's GenEval server; see
+{ref}`geneval-http-scorer`.
 
 ## How it works
 
@@ -143,3 +146,76 @@ OCR_REWARD_SERVER_URL=http://<server-ip>:19082 \
 - Image serialization (tensor to PIL to JPEG) is offloaded to a thread pool via `asyncio.loop.run_in_executor` so it does not block the reward manager's async event loop.
 - Each attempt has a 120-second timeout. With the default retry settings, a persistent retryable failure can make three attempts before it is reported.
 - Reward-server profiling (`reward.reward_model.rollout.profiler.*`, see the [profiler guide](../perf/profiler.md)) only covers model-backed rewards served by VeRL-Omni. With an HTTP scorer, reward inference runs inside your external service — profile it there.
+
+(geneval-http-scorer)=
+## GenEval scorer
+
+`verl_omni.utils.reward_score.geneval_http_scorer_client.compute_score_geneval`
+scores images with the detector-based GenEval server from
+[yifan123/reward-server](https://github.com/yifan123/reward-server), the server
+Flow-GRPO trains GenEval against. Mask2Former counts the objects and checks their
+positions, and CLIP checks their colors. The client speaks that server's own
+protocol rather than the one above: each request carries one JPEG image, that
+row's GenEval metadata, and `only_strict=True`. It passes the server's values
+through unchanged, so rewards match Flow-GRPO's.
+
+The scorer returns two values per image:
+
+- `score`, the partial score Flow-GRPO trains on. It averages one count check per
+  requested object, plus a color or position check where the prompt asks for one,
+  so an image that gets part of the prompt right still earns part of the reward.
+  It is at most 1 and turns negative when the detector finds far more objects
+  than requested.
+- `geneval_strict`, 1 when the whole prompt is satisfied and 0 otherwise. It is
+  logged as the `reward/geneval/geneval_strict` metric and does not enter the
+  reward.
+
+### Starting the GenEval server
+
+The server needs its own environment: Python 3.10, PyTorch 2.1.2 with CUDA 12.1,
+`mmcv-full` 1.x and MMDetection 2.x, none of which fit the training environment.
+Install it as the reward-server README describes, download the Mask2Former
+checkpoint, and set `MY_CONFIG_PATH` and `MY_CKPT_PATH` in
+`reward_server/gen_eval.py`. When you build `mmcv-full` from source, list your
+GPUs' architectures in `TORCH_CUDA_ARCH_LIST` (for example `9.0` for H100);
+otherwise the detector fails with "no kernel image is available". Then start
+the server from the reward-server directory:
+
+```bash
+gunicorn "app_geneval:create_app()"
+```
+
+The bundled `gunicorn.conf.py` serves on `127.0.0.1:18085`; change `bind` to
+`0.0.0.0` to accept requests from other machines. It starts `NUM_DEVICES`
+synchronous workers, one per GPU, and each worker answers one request at a time.
+The client sends one image per request, so concurrent requests queue at the
+server: set `NUM_DEVICES` to the number of GPUs the server may use. The
+server's GPU memory is outside VeRL-Omni's sleep/wake management, so leave room
+for it on any GPU it shares with training.
+
+### Configuring the GenEval scorer
+
+Prepare the prompts with `examples/flowgrpo_trainer/data_process/sd3_geneval.py`.
+It keeps each row's GenEval metadata as a JSON string in
+`reward_model.ground_truth`, which the scorer validates and forwards to the
+server. Then select the scorer:
+
+```bash
+python3 -m verl_omni.trainer.main_diffusion_v1 \
+    ...
+    reward.reward_manager.name=MultiVisualRewardManager \
+    '+reward.scorers.geneval.path=pkg://verl_omni.utils.reward_score.geneval_http_scorer_client' \
+    '+reward.scorers.geneval.name=compute_score_geneval' \
+    '+reward.scorers.geneval.weight=1.0' \
+    '+reward.scorers.geneval.kwargs.server_url=http://127.0.0.1:18085' \
+    ...
+```
+
+`timeout` (default `120` seconds per attempt), `max_retries` (default `2`) and
+`retry_backoff` (default `0.5` seconds, doubled after each failed attempt) also
+go under `kwargs`. The client retries timeouts, connection errors and HTTP 5xx
+responses, and fails at once on other HTTP errors and malformed replies. Invalid
+metadata raises `ValueError` before any request is sent. With `required` unset
+(`false`), a failed sample scores `0` and training continues; set
+`required=true` to stop instead. The client unpickles the server's reply, so
+point `server_url` only at a server you run.
