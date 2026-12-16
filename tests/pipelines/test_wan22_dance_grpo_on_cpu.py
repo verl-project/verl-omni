@@ -244,6 +244,11 @@ def test_wan22_forward_preserves_empty_negative_tensor_bypass(wan_rollout, ids, 
     assert cache.bypassed == bypasses
 
 
+def test_wan22_encode_prompt_requires_ids_or_embeds(wan_rollout) -> None:
+    with pytest.raises(ValueError, match="`prompt_ids` must be provided when `prompt_embeds` is None"):
+        wan_rollout.encode_prompt(prompt_ids=None, prompt_embeds=None)
+
+
 def test_wan22_encode_prompt_keeps_tensor_and_precomputed_bypasses(wan_rollout):
     pipeline = wan_rollout
     cache = install_prompt_embed_cache(pipeline)

@@ -332,6 +332,9 @@ class Wan22DanceGRPOPipelineWithLogProb(Wan22Pipeline):
             prompt_embeds_mask = torch.ones(prompt_embeds.shape[:2], device=prompt_embeds.device, dtype=torch.long)
             return prompt_embeds, prompt_embeds_mask
 
+        if prompt_ids is None:
+            raise ValueError("`prompt_ids` must be provided when `prompt_embeds` is None.")
+
         device = self.device
         dtype = self.text_encoder.dtype
 
