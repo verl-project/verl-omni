@@ -736,6 +736,9 @@ trainer:
       window_size: 3
       warmup_steps: 5
       cooldown_steps: 20
+      enable_nonfinite_grad: true
+      enable_reward_zero_grad: null
+      enable_ratio_out_of_bounds: null
       reward_std_max: 1.0e-08
       grad_norm_max: 1.0e-12
       ratio_lower: 0.5

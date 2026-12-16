@@ -60,6 +60,7 @@ from verl_omni.trainer.distillation.self_distillation import (
     select_teacher_contexts,
     summarize_self_distillation_metrics,
 )
+from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
@@ -143,6 +144,24 @@ class OmniPPOTrainer(PPOTrainer):
 
     Must be the first base so this ``_setup`` precedes ``PPOTrainer._setup`` in the MRO.
     """
+
+    _training_watchdog: TrainingWatchdog | None = None
+
+    def __init__(self, config: Any) -> None:
+        super().__init__(config)
+        self._training_watchdog = build_training_watchdog(config)
+
+    def on_train_begin(self) -> None:
+        """Start each fit with fresh watchdog windows and warmup."""
+        super().on_train_begin()
+        if self._training_watchdog is not None:
+            self._training_watchdog.reset()
+
+    def _compute_metrics(
+        self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
+    ) -> None:
+        super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
+        report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
