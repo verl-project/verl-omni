@@ -69,7 +69,6 @@ omni = [
     "av",
     "qwen-vl-utils>=0.0.14",
 ]
-# Same release as upstream verl; resolved from its wheelhouse under [tool.uv].
 fa2 = [
     "flash-attn==2.8.3",
 ]
@@ -213,8 +212,6 @@ override-dependencies = [
     "transformers>=5.16.1,<5.20.0",
 ]
 
-# flash-attn has no PyPI wheels; verl's wheelhouse publishes them for the cu130 / torch 2.14
-# stack. Keep the index URL in step with upstream verl's pyproject.
 [[tool.uv.index]]
 name = "verl-wheelhouse"
 url = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.14/simple/"
