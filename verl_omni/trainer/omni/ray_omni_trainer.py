@@ -67,6 +67,28 @@ from verl_omni.workers.config import OmniModelConfig
 sys_logger = logging.getLogger(__name__)
 
 
+def _register_teacher_columns(batch) -> None:
+    """Append the teacher columns to the batch meta's field list.
+
+    The field list was fixed when the batch entered the trainer and every
+    dispatch filters the worker-side fetch through it — new columns must be
+    registered there too or the update's micro-batches never see them. A
+    present-but-unrecognized fields container is a setup the trainer cannot
+    safely extend: fail loudly instead of silently training without the
+    teacher columns.
+    """
+    fields = getattr(batch, "fields", None)
+    if fields is not None and not isinstance(fields, list):
+        raise TypeError(
+            "duplex OPD registers teacher_logprobs/teacher_ids through batch.fields, "
+            f"which must be a mutable list; got {type(fields).__name__}."
+        )
+    if isinstance(fields, list):
+        for name in ("teacher_logprobs", "teacher_ids"):
+            if name not in fields:
+                fields.append(name)
+
+
 def _duplex_teacher_columns(log_probs, input_ids):
     """Pass the teacher forward's nested outputs through as the loss's teacher columns.
 
@@ -255,11 +277,7 @@ class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):
         # trainer, and every dispatch filters the worker-side fetch through
         # it — new columns must be registered there too or the update's
         # micro-batches never see them.
-        fields = getattr(batch, "fields", None)
-        if isinstance(fields, list):
-            for name in ("teacher_logprobs", "teacher_ids"):
-                if name not in fields:
-                    fields.append(name)
+        _register_teacher_columns(batch)
         return batch
 
     def _ensure_teacher_unembeds(self):

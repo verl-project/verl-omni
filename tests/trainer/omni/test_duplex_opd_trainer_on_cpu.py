@@ -265,8 +265,10 @@ def test_all_masked_opd_microbatch_returns_finite_zero_loss():
     assert torch.count_nonzero(student.grad) == 0  # zero gradient on every rank
 
     # The same batch through verl's unguarded entry is the crash the guard
-    # prevents (min() over an empty masked selection).
-    with pytest.raises(RuntimeError):
+    # prevents: an all-masked selection violates the rmpad length contract —
+    # older verl raises RuntimeError from min()/max() over the empty selection,
+    # newer verl asserts the mismatched sequence offsets.
+    with pytest.raises((AssertionError, RuntimeError)):
         distillation_loss(config, distillation, {"log_probs": student.detach()}, data)
 
 
@@ -323,3 +325,30 @@ def test_all_masked_microbatch_keeps_the_logits_processor_call_form(monkeypatch)
     )
     assert torch.isfinite(loss)
     assert metrics["distillation/no_action_microbatch"] == 1.0
+
+
+def test_register_teacher_columns_appends_into_a_mutable_list():
+    from types import SimpleNamespace
+
+    from verl_omni.trainer.omni.ray_omni_trainer import _register_teacher_columns
+
+    batch = SimpleNamespace(fields=["log_probs", "input_ids"])
+    _register_teacher_columns(batch)
+    assert batch.fields == ["log_probs", "input_ids", "teacher_logprobs", "teacher_ids"]
+
+    # Already registered: idempotent, no duplicates.
+    _register_teacher_columns(batch)
+    assert batch.fields.count("teacher_logprobs") == 1
+
+    # No field list at all: nothing filters the dispatch, the columns pass
+    # through on their own.
+    _register_teacher_columns(SimpleNamespace(fields=None))
+
+
+def test_register_teacher_columns_fails_closed_on_a_non_list_container():
+    from types import SimpleNamespace
+
+    from verl_omni.trainer.omni.ray_omni_trainer import _register_teacher_columns
+
+    with pytest.raises(TypeError, match="mutable list"):
+        _register_teacher_columns(SimpleNamespace(fields=("log_probs",)))  # tuple: frozen, cannot extend
