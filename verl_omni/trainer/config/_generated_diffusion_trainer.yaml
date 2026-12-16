@@ -104,6 +104,9 @@ actor_rollout_ref:
       dgpo_clip_range: 0.01
       awm_clip_range: 0.0001
       awm_kl_coef: 0.1
+      art_guidance_gain: 1.0
+      art_mask_threshold: 1.0e-05
+      art_reference_noise_level: 0.8
       video_weight: 1.0
       audio_weight: 1.0
       video_ref_kl_coef: 0.0
@@ -684,6 +687,11 @@ algorithm:
   train_timestep_range: null
   train_timestep_count: null
   adv_mode: continuous
+  art_pairwise_reward: false
+  art_exclude_final_step: true
+  art_split_groups_across_updates: true
+  art_restore_zero_signal: false
+  art_timestep_selection: configured
   paired_preference: false
   rollout_correction:
     _target_: verl.trainer.config.algorithm.RolloutCorrectionConfig

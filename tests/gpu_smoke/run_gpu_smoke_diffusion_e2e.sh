@@ -113,4 +113,8 @@ run_test 16 "V1 colocate TransferQueue checkpoint recovery" \
     env CUDA_VISIBLE_DEVICES="" \
     pytest -q tests/trainer/diffusion/test_v1_checkpoint_recovery.py
 
+run_test 17 "DiffusionART v1 sync trainer e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+    bash tests/special_e2e/run_diffusionart_qwen_image.sh "${diffusion_trainer_args[@]}"
+
 gpu_smoke_summary
