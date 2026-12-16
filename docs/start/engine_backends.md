@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/02/2026
+Last updated: 12/16/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -13,9 +13,9 @@ VeOmni 0.1.14's `gpu` extra pins `torch==2.11.0+cu130`, which conflicts with the
 Install the `veomni` extra from the `verl-omni` repository root, then add its media runtime dependencies
 (CI runs the image-only VeOmni smoke and pulls `librosa`/`soundfile`/`av`/`audioread`
 from the `[audio]`/`[omni]` extras; `torchcodec` is only needed when the VeOmni
-engine decodes video). This is the shared CI install. For Qwen3-Omni Thinker,
-install the [required kernels](#qwen3-omni-thinker-kernel-dependencies) individually
-in this vLLM environment. Use a separate environment matching VeOmni's torch pin
+engine decodes video). For Qwen3-Omni Thinker, install the
+[required kernels](#qwen3-omni-thinker-kernel-dependencies) individually in this
+vLLM environment. Use a separate environment matching VeOmni's torch pin
 for the full `veomni[gpu]` extra.
 
 ```bash
@@ -52,8 +52,9 @@ uses the following native VeOmni defaults on every training node:
 | `fused_triton` MoE and `triton` load-balancing loss | `triton` from the installed torch stack; kernels ship in VeOmni |
 
 `kernels` Hub attention and vLLM's internal attention package do not supply the
-local `flash_attn` import used by VeOmni. The shared CI install and Docker
-`veomni` target do not install local FA2; add it before using this recipe.
+local `flash_attn` import used by VeOmni; the `fa2` extra does (see
+[Flash Attention 2](install.md#flash-attention-2-omni-trainer)), and both the
+shared CI install and the Docker `veomni` target include it.
 FA3, FA4 and Quack are not required by these defaults.
 
 Start from the installed torch/vLLM environment and constrain its existing
@@ -69,19 +70,10 @@ uv pip install -c /tmp/verl-omni-thinker-constraints.txt \
 These constraints keep the installed torch, Triton and CUDA packages at their
 current versions. If a dependency conflicts with them, uv reports a resolution error.
 
-For FA2, use a wheel matching the installed torch, CUDA, Python and platform.
-For example, a wheel built against torch 2.11 is incompatible with torch 2.14.
-A source build requires a CUDA development toolkit (`nvcc`) compatible with the
-installed torch build.
-
-When building [flash-attn 2.8.3.post2](https://pypi.org/project/flash-attn/2.8.3.post2/#files)
-with torch 2.14, enable C++20 for both the host compiler and `nvcc`. Run the
-following commands from the unpacked source directory.
+FA2 comes from the `fa2` extra as a prebuilt wheel for this torch line:
 
 ```bash
-sed -i 's/-std=c++17/-std=c++20/g' setup.py
-FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=4 \
-    uv pip install --no-build-isolation --no-deps .
+uv pip install -c /tmp/verl-omni-thinker-constraints.txt -e ".[fa2]"
 ```
 
 When the project pinned vLLM 0.30, the Thinker backend check passed on two GB200

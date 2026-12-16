@@ -26,7 +26,8 @@ from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
 from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -46,6 +47,7 @@ from .reward_model_executor import (
     build_engine_reward_executors,
     build_native_reward_executors,
 )
+from .streaming import merge_reward_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,9 @@ class OmniRewardLoopWorker(RewardLoopWorker):
             *(self.compute_score(data[index : index + 1]) for index in range(len(data))),
             return_exceptions=True,
         )
+        failure = next((result for result in results if isinstance(result, ArtifactContractError)), None)
+        if failure is not None:
+            raise failure
         for result in results:
             if isinstance(result, BaseException):
                 raise result
@@ -120,6 +125,10 @@ class OmniRewardLoopWorker(RewardLoopWorker):
         await executor.sleep()
 
     async def close_reward_model(self, name: str | None = None) -> None:
+        """Drain and close one native executor, or all when ``name`` is None.
+
+        Caller cancellation is reported after all submitted closes settle.
+        """
         await await_owned(self._close_reward_model(name))
 
     async def _close_reward_model(self, name: str | None = None) -> None:
@@ -177,6 +186,7 @@ class OmniRewardLoopManager(RewardLoopManager):
                     "use reward.aggregation=weighted_sum for this trainer."
                 )
         self.accelerator_resource_pool = accelerator_resource_pool
+        enable_streaming = streaming_reward_enabled(config)
         named_reward_manager_cls = None
         if has_reward_models(config):
             validate_reward_model_terms(config)
@@ -202,11 +212,30 @@ class OmniRewardLoopManager(RewardLoopManager):
             self._init_reward_loop_workers()
         else:
             super().__init__(config=config, rm_resource_pool=rm_resource_pool)
+        if self.multi_reward_model_manager.models and enable_streaming:
+            try:
+                asyncio.run(self.multi_reward_model_manager.wake_up())
+            except BaseException as wake_error:
+                try:
+                    asyncio.run(self.multi_reward_model_manager.close_native_models())
+                except BaseException as close_error:
+                    raise BaseExceptionGroup(
+                        "Native reward startup and cleanup failed", [wake_error, close_error]
+                    ) from None
+                raise
 
     @property
     def reward_loop_worker_handles(self):
+        """Expose manager-owned workers for per-sample scoring.
+
+        Returns:
+            None when disabled, a legacy actor list, or a mapping from named
+            reward groups to replica tuples. The caller does not own teardown.
+        """
         if not streaming_reward_enabled(self.config):
             return None
+        if self.multi_reward_model_manager.models:
+            return {name: tuple(workers) for name, workers in self._reward_worker_groups.items()}
         return super().reward_loop_worker_handles
 
     def get_native_scorer_stats(self) -> dict[str, list[dict[str, dict[str, int | float]]]]:
@@ -425,7 +454,7 @@ class OmniRewardLoopManager(RewardLoopManager):
 
     async def _drain_lifecycle(self, operation):
         """Keep accepted lifecycle work owned until completion, even on cancellation."""
-        result, error, cancellation = await self._settle_lifecycle(operation)
+        result, error, cancellation = await settle_owned(operation)
         if cancellation is not None:
             if isinstance(error, Exception):
                 logger.error("Reward lifecycle failed while draining cancellation", exc_info=error)
@@ -466,32 +495,16 @@ class OmniRewardLoopManager(RewardLoopManager):
                         raise
                     logger.exception("Failed to sleep reward models after scoring failed")
 
-    @staticmethod
-    async def _settle_lifecycle(operation):
-        """Wait for the owned operation and retain both its error and caller cancellation."""
-        pending = asyncio.ensure_future(operation)
-        cancellation = None
-        while not pending.done():
-            try:
-                await asyncio.wait((pending,))
-            except asyncio.CancelledError as exc:
-                if cancellation is None:
-                    cancellation = exc
-        try:
-            return pending.result(), None, cancellation
-        except BaseException as exc:
-            return None, exc, cancellation
-
     async def _score_with_release_confirmation(self, data, on_release):
         models = self.multi_reward_model_manager
-        _, wake_error, primary_error = await self._settle_lifecycle(models.wake_up())
+        _, wake_error, primary_error = await settle_owned(models.wake_up())
         if wake_error is None and primary_error is None:
             try:
                 result = await self._compute_named_model_scores(data, preserve_scoring_error_on_cancel=True)
             except BaseException as exc:
                 primary_error = exc
 
-        _, sleep_error, sleep_cancellation = await self._settle_lifecycle(models.sleep())
+        _, sleep_error, sleep_cancellation = await settle_owned(models.sleep())
         if isinstance(primary_error, asyncio.CancelledError):
             sleep_cancellation = None
         released = wake_error is None and sleep_error is None
@@ -536,20 +549,9 @@ class OmniRewardLoopManager(RewardLoopManager):
         merged_scores = []
         merged_infos = []
         for index in range(len(data)):
-            total = 0.0
-            info = {}
-            for outputs in group_outputs.values():
-                item = outputs[index]
-                total += float(item["reward_score"])
-                for key, value in item.get("reward_extra_info", {}).items():
-                    if key == "reward/combined":
-                        continue
-                    if key in info:
-                        raise ValueError(f"Duplicate reward extra-info key {key!r} across worker groups")
-                    info[key] = value
-            info["reward/combined"] = total
-            merged_scores.append(total)
-            merged_infos.append(info)
+            result = merge_reward_outputs([outputs[index] for outputs in group_outputs.values()])
+            merged_scores.append(result["reward_score"])
+            merged_infos.append(result["reward_extra_info"])
 
         meta_info = {}
         if self._preserve_reward_components:

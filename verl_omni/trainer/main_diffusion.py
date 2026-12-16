@@ -45,6 +45,7 @@ from verl_omni.workers.config.reward import (
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
+    streaming_reward_enabled,
     warn_deprecated_reward_config,
 )
 
@@ -148,6 +149,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
     warn_deprecated_reward_config(config)
+    streaming_reward_enabled(config)
     validate_separate_config(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)

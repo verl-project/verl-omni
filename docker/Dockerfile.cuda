@@ -81,8 +81,9 @@ RUN uv pip install -e ".[dev]"
 FROM base AS ocr
 RUN uv pip install -e ".[ocr]"
 
-# Optional: VeOmni engine backend ("Optional engine backends")
+# Optional: VeOmni engine backend ("Optional engine backends"); fa2 supplies the flash-attn
+# its Thinker recipe defaults to (flash_attention_2).
 FROM base AS veomni
 RUN printf 'verl @ git+https://github.com/verl-project/verl.git@%s\n' "${VERL_GIT_REF:-$(cat .github/verl_pin.txt)}" \
-    | uv pip install --override - -e ".[veomni]" \
+    | uv pip install --override - -e ".[veomni,fa2]" \
     && uv pip install torchcodec librosa soundfile av audioread
