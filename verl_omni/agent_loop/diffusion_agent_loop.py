@@ -384,7 +384,7 @@ class DiffusionAgentLoopWorker:
         input_non_tensor_batch: dict | None = None,
     ) -> DataProto:
         """Process the padded outputs from _run_agent_loop and combine them into a batch."""
-        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
+        for key in self.model_config.condition_row_fields:
             values = [item.extra_fields.get(key) for item in inputs]
             present = [value for value in values if isinstance(value, torch.Tensor)]
             if not present:

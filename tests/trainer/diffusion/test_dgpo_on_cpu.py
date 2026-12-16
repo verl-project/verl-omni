@@ -353,6 +353,7 @@ def test_dgpo_batch_through_the_nft_engine_step():
         algorithm="dgpo",
         external_lib=None,
         pipeline=SimpleNamespace(guidance_scale=4.5),
+        condition_row_fields=[],
     )
     weight = torch.nn.Parameter(torch.tensor(0.5))
     calls = []

@@ -33,7 +33,7 @@ from test_architectures_on_cpu import _case, _h3_native_state, _h3_pipeline_case
 from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
 from verl_omni.model_merger.architectures import _TRANSFORMERS
 from verl_omni.model_merger.base_model_merger import generate_config_from_args, parse_args
-from verl_omni.model_merger.fsdp_model_merger import _pipeline_class
+from verl_omni.model_merger.diffusers_contract import pipeline_class
 from verl_omni.model_merger.lora import fuse_lora, plan_lora_fusion
 from verl_omni.model_merger.utils import inventory, tree_files, weight_files, write_json
 
@@ -185,7 +185,7 @@ def test_lora_pipeline_reloads_with_unchanged_frozen_components(tmp_path, archit
     config, actor = _lora_case(tmp_path, architecture, pipeline=True, lora_only=lora_only)
     before = inventory(Path(config.base_model), tree_files(Path(config.base_model)))
     result = merge_model(config)
-    loaded = _pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
+    loaded = pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
     assert not any(isinstance(module, BaseTunerLayer) for module in loaded.transformer.modules())
     torch.testing.assert_close(loaded.transformer.state_dict(), _peft_merged_state(actor), rtol=0, atol=0)
     torch.testing.assert_close(
@@ -493,7 +493,7 @@ def test_fsdp2_lora_training_checkpoints_fuse_to_the_trained_actor(architecture,
         )
         assert native_load.returncode == 0, native_load.stdout + native_load.stderr
     else:
-        pipeline = _pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
+        pipeline = pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
         assert not any(isinstance(module, BaseTunerLayer) for module in pipeline.transformer.modules())
         torch.testing.assert_close(
             _tensor_outputs(run_forward(pipeline.transformer, architecture)), expected, rtol=1e-5, atol=1e-6

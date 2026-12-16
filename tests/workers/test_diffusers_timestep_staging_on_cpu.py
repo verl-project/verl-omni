@@ -386,6 +386,7 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
             external_lib=None,
             pipeline=SimpleNamespace(guidance_scale=1.0, true_cfg_scale=2.0),
             algo=SimpleNamespace(noise_level=0.8, sde_type="sde"),
+            condition_row_fields=[],
         )
         engine.module.config = SimpleNamespace(guidance_embeds=False)
         projection = engine.module.forward

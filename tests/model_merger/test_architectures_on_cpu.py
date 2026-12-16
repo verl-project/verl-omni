@@ -29,11 +29,8 @@ from model_fixtures import run_forward, tiny_pipeline, tiny_transformer
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
 from verl_omni.model_merger.architectures import _PIPELINES, _TRANSFORMERS
-from verl_omni.model_merger.fsdp_model_merger import (
-    _h3_conversion_plan,
-    _h3_native_name,
-    _pipeline_class,
-)
+from verl_omni.model_merger.diffusers_contract import pipeline_class
+from verl_omni.model_merger.models.minimax_h3 import conversion_plan, native_name
 from verl_omni.model_merger.utils import inventory, read_json, tree_files, weight_files, write_json
 
 
@@ -76,7 +73,7 @@ def _h3_native_config(diffusers_config):
 
 def _h3_native_state(model):
     state = model.state_dict()
-    plan = _h3_conversion_plan({name: tuple(value.shape) for name, value in state.items()})
+    plan = conversion_plan({name: tuple(value.shape) for name, value in state.items()})
     heads = model.config.num_attention_heads
     head_dim = model.config.attention_head_dim
     ff_half = model.config.ffn_dim
@@ -237,7 +234,7 @@ def test_all_pipelines_reload_and_forward(tmp_path, architecture):
     config, model = _case(tmp_path, architecture, pipeline=True)
     before = inventory(Path(config.base_model), tree_files(Path(config.base_model)))
     result = merge_model(config)
-    loaded = _pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
+    loaded = pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
     torch.testing.assert_close(loaded.transformer.state_dict(), model.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(
         run_forward(loaded.transformer, architecture), run_forward(model, architecture), rtol=1e-6, atol=1e-6
@@ -341,7 +338,7 @@ def test_all_tiny_models_train_one_step_save_with_fsdp2_and_merge(tmp_path):
             assert native_load.returncode == 0, native_load.stdout + native_load.stderr
         else:
             result = merge_model(config)
-            pipeline = _pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
+            pipeline = pipeline_class(architecture).from_pretrained(result.output_dir, local_files_only=True)
             torch.testing.assert_close(
                 _tensor_outputs(run_forward(pipeline.transformer, architecture)), expected, rtol=1e-5, atol=1e-6
             )
@@ -367,7 +364,7 @@ def test_boogu_local_module_aliases_require_trust_and_remain_portable(tmp_path):
     result = merge_model(trusted)
     assert validate_artifact(result.output_dir)["architecture"] == "BooguImagePipeline"
     assert (result.output_dir / "transformer/transformer_boogu.py").is_file()
-    loaded = _pipeline_class("BooguImagePipeline").from_pretrained(
+    loaded = pipeline_class("BooguImagePipeline").from_pretrained(
         result.output_dir,
         local_files_only=True,
         trust_remote_code=True,
@@ -451,7 +448,7 @@ def test_minimax_h3_native_pipeline_conversion_is_complete(tmp_path, layout, req
     torch.testing.assert_close(actual["blocks.0.attn.qkv_proj.weight"], qkv, rtol=0, atol=0)
     up, gate = source["transformer_blocks.0.ff.net.0.proj.weight"].split(model.config.ffn_dim, dim=0)
     torch.testing.assert_close(actual["blocks.0.mlp.fc1.weight"], torch.cat([gate, up]), rtol=0, atol=0)
-    assert _h3_native_name("transformer_blocks.0.attn.to_out.0.weight") == "blocks.0.attn.out_proj.weight"
+    assert native_name("transformer_blocks.0.attn.to_out.0.weight") == "blocks.0.attn.out_proj.weight"
     for component in ("text_encoder", "tokenizer", "video_vae", "audio_vae", "processor"):
         assert (result.output_dir / component / "config.json").is_file()
 
@@ -475,7 +472,7 @@ def test_minimax_h3_native_pipeline_keeps_renamed_fp32_islands(tmp_path):
         actual.update(load_file(path))
     expected = _h3_native_state(model)
     islands = tuple(model._keep_in_fp32_modules)
-    plan = _h3_conversion_plan({name: tuple(value.shape) for name, value in model.state_dict().items()})
+    plan = conversion_plan({name: tuple(value.shape) for name, value in model.state_dict().items()})
     for target, (_, names) in plan.items():
         in_island = any(part in name.split(".") for name in names for part in islands)
         torch.testing.assert_close(

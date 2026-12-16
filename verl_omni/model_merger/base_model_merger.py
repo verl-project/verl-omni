@@ -15,9 +15,12 @@
 
 import argparse
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import torch
 
 
 @dataclass
@@ -102,6 +105,22 @@ class MergeResult:
 
     output_dir: Path
     manifest_path: Path
+
+
+@dataclass
+class ExportPlan:
+    """How one architecture publishes the trained transformer."""
+
+    # Manifest ``artifact_type``.
+    artifact_type: str
+    # Weight file name; None keeps the Diffusers default.
+    weights_name: str | None
+    # Base files replaced by the merged weights.
+    trained_weight_files: set[Path]
+    # Tensors that keep FP32 when a cast is requested.
+    fp32_keys: frozenset[str]
+    # Complete schema-checked tensors, read lazily while the checkpoint stays mmapped.
+    weights: Iterator[tuple[str, torch.Tensor]]
 
 
 class BaseModelMerger(ABC):

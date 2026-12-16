@@ -1,14 +1,17 @@
 # Offline diffusion model publishing
 
-Last updated: 11/16/2026
+Last updated: 12/15/2026
 
 `verl_omni.model_merger` converts an existing FSDP actor checkpoint into a local
 transformer or self-contained inference pipeline. It follows verl's
 `ModelMergerConfig`, `merge_and_save()` and `cleanup()` lifecycle without routing
 diffusion configs through Transformers `AutoConfig`. The CLI entrypoint only
 parses and dispatches operations; shared arguments and configuration live in
-`base_model_merger.py`, while one `FSDPModelMerger` owns reconstruction and
-architecture-specific packaging.
+`base_model_merger.py`. One `FSDPModelMerger` in `fsdp_model_merger.py` owns
+publication and selects an `ExportPlan` per architecture: `fsdp_checkpoint.py`
+reads rank checkpoints, `diffusers_contract.py` validates the Diffusers base, and
+`models/` holds each architecture published in a native layout
+(`models/minimax_h3.py` for MiniMax H3).
 
 ## Supported architectures
 

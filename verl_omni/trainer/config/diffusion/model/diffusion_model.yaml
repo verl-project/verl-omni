@@ -130,6 +130,9 @@ trajectory_fields:
   # Pipeline tensors read when present on all sampled rows
   optional: []
 
+# Rollout fields holding ragged condition rows; each "<x>_rows" pairs with an "<x>_row_count" per sample and is padded to a shared length under an "<x>_rows_mask"
+condition_row_fields: [condition_video_rows, condition_audio_rows, condition_image_rows]
+
 # Pipeline configuration for diffusion model generation
 pipeline:
 

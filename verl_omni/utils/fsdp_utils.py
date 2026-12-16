@@ -258,7 +258,7 @@ def _discover_fsdp_rank_paths(input_dir: Path, world_size: int) -> list[Path]:
 def _merge_fsdp_lora_tensors(
     rank_paths: list[Path], adapter_name: str = "default"
 ) -> tuple[OrderedDict[str, torch.Tensor], list[str]]:
-    from verl_omni.model_merger.fsdp_model_merger import reconstruct_tensor
+    from verl_omni.model_merger.fsdp_checkpoint import reconstruct_tensor
 
     print(f"Loading rank 0/{len(rank_paths) - 1}: {rank_paths[0].name}")
     rank0_state = torch.load(rank_paths[0], map_location="cpu", weights_only=False, mmap=True)

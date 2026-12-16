@@ -49,6 +49,7 @@ from verl_omni.pipelines.minimax_h3_flow_grpo.common import (
 )
 from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
 from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import MiniMaxH3PipelineWithLogProb
+from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
 _TEXT_LEN = 7
 _TEXT_DIM = 16
@@ -275,6 +276,7 @@ def test_ref2va_actor_replays_full_layout_and_scores_only_targets(monkeypatch):
         architecture="MiniMaxH3Pipeline",
         algorithm="flow_grpo",
         external_lib=None,
+        condition_row_fields=["condition_video_rows", "condition_audio_rows"],
     )
     engine.use_ulysses_sp = False
     engine.ulysses_sequence_parallel_size = 1
@@ -577,6 +579,15 @@ def test_ref2va_layout_masks_cover_every_reference_block():
     assert int(video_visual[-1]) < int(standalone_audio[0])
 
 
+def _engine_with_condition_rows(engine_cls, *fields: str):
+    """Bypass engine and config ``__init__``: only the declared condition-row fields are under test."""
+    model_config = object.__new__(DiffusionModelConfig)
+    object.__setattr__(model_config, "condition_row_fields", list(fields))
+    engine = engine_cls.__new__(engine_cls)
+    engine.model_config = model_config
+    return engine
+
+
 def test_ref2va_engine_unpads_nested_condition_rows():
     """FlowGRPO engine restores padded condition rows before adapter slicing.
 
@@ -590,7 +601,7 @@ def test_ref2va_engine_unpads_nested_condition_rows():
 
     from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
 
-    engine = PPODiffusersFSDPEngine.__new__(PPODiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(PPODiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
 
     width = 6
     nested_video = torch.nested.as_nested_tensor([torch.randn(3, width), torch.randn(4, width)], layout=torch.jagged)
@@ -637,7 +648,7 @@ def test_ref2va_engine_rejects_mismatched_nested_mask():
 
     from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
 
-    engine = PPODiffusersFSDPEngine.__new__(PPODiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(PPODiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
     nested_video = torch.nested.as_nested_tensor([torch.randn(3, 6), torch.randn(4, 6)], layout=torch.jagged)
 
     micro_batch = TensorDict(

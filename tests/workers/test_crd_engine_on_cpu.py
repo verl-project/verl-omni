@@ -65,6 +65,7 @@ def test_engine_uses_moving_reference_and_only_updates_current_policy():
         algorithm="crd",
         external_lib=None,
         pipeline=SimpleNamespace(guidance_scale=1.0, reference_guidance_scale=4.5),
+        condition_row_fields=[],
     )
     engine.scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
     engine.use_ulysses_sp = False
@@ -152,6 +153,7 @@ def test_real_sd3_peft_gradients_match_with_gradient_checkpointing():
             external_lib=None,
             transformer_config=dict(module.config),
             pipeline=SimpleNamespace(guidance_scale=1.0, reference_guidance_scale=4.5),
+            condition_row_fields=[],
         )
         engine.scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
         engine.use_ulysses_sp = False
