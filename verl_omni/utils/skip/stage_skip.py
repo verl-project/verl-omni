@@ -13,7 +13,7 @@
 # limitations under the License.
 """Per-stage skip classes for the diffusion RL pipeline.
 
-verl's SkipManager protocol (``BaseSkip`` / ``SKIP_REGISTRY`` / ``annotate``)
+verl's SkipManager protocol (``BaseSkip`` / ``SKIP_REGISTRY``)
 is stage-agnostic but ships only rollout roles. This module registers the
 pipeline stages verl-omni owns -- reward, old/ref log-prob, advantage, actor
 update, weight sync -- plus a driver-side rollout replay for the v0 diffusion

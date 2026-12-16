@@ -77,6 +77,10 @@ def init_skip_manager(config: DictConfig) -> None:
         raise ValueError(
             "skip.async_rollout belongs to the removed verl fully-async trainer. Use skip.rollout_tq for V1."
         )
+    use_v1 = OmegaConf.select(config, "trainer.use_v1", default=False)
+    if not use_v1 and OmegaConf.select(config, "skip.rollout_tq.enable", default=False):
+        raise ValueError("skip.rollout_tq requires trainer.use_v1=true. Use skip.rollout on V0.")
+
     upstream_config = OmegaConf.create(config)
     for role in ("rollout", "async_rollout"):
         if role in upstream_config.skip:
@@ -86,6 +90,11 @@ def init_skip_manager(config: DictConfig) -> None:
     rollout = None
     if rollout_config is not None:
         rollout = omega_conf_to_dataclass(rollout_config, dataclass_type=RolloutTqSkipConfig)
+    if rollout is not None and rollout.enable:
+        if use_v1:
+            raise ValueError("skip.rollout requires trainer.use_v1=false. Use skip.rollout_tq on V1.")
+        if not rollout.steps:
+            raise ValueError("skip.rollout.steps must be non-empty when skip.rollout is enabled.")
     SkipManager.init(upstream_config)
     if rollout is not None and rollout.enable:
         SkipManager.skip_instances["rollout"] = SKIP_REGISTRY["rollout"](rollout, config)

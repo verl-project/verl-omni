@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -479,6 +480,33 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     assert injected == {"x_0_0": 0, "x_1_0": 1, "y_0_0": 2, "y_1_0": 3}
 
 
+@pytest.mark.parametrize(("use_v1", "role"), [(False, "rollout"), (True, "rollout_tq")])
+def test_rollout_skip_without_stage_config(tmp_path, reset_skip_manager, use_v1, role):
+    skip = {"rollout": {"enable": False, "steps": []}, "rollout_tq": {"enable": False, "steps": []}}
+    skip[role].update({"enable": True, "steps": [1], "dump_dir": str(tmp_path)})
+    config = make_config(tmp_path, skip=skip)
+    config.trainer.use_v1 = use_v1
+    del config.omni_skip
+    init_skip_manager(config)
+    assert SkipManager.skip_instances[role].is_enabled()
+
+
+@pytest.mark.parametrize(
+    ("use_v1", "role", "steps", "message"),
+    [
+        (True, "rollout", [1], "Use skip.rollout_tq on V1"),
+        (False, "rollout_tq", [1], "Use skip.rollout on V0"),
+        (False, "rollout", [], "skip.rollout.steps must be non-empty"),
+    ],
+)
+def test_inert_rollout_skip_rejected_without_stage_config(tmp_path, reset_skip_manager, use_v1, role, steps, message):
+    config = make_config(tmp_path, skip={role: {"enable": True, "steps": steps}})
+    config.trainer.use_v1 = use_v1
+    del config.omni_skip
+    with pytest.raises(ValueError, match=message):
+        init_skip_manager(config)
+
+
 @pytest.mark.parametrize(
     ("trainer_type", "train_ar"),
     [("policy_gradient", False), ("direct_preference", True)],
@@ -503,8 +531,35 @@ def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, 
     assert replayed.non_tensor_batch["uid"] == ["fresh-uid"]
 
 
+def test_v0_validation_generates_without_reading_or_overwriting_rollout_cache(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
+    config.trainer.use_v1 = False
+    init_skip_manager(config)
+    SkipManager.set_step(1)
+    cached = DataProto.from_single_dict(data={"responses": torch.ones(1, 4)})
+    SkipManager.skip_instances["rollout"].prepare_data(step=1, result=cached)
+    fresh = DataProto.from_single_dict(data={"responses": torch.zeros(1, 4)})
+    manager = Mock()
+    manager.generate_sequences.return_value = fresh
+    trainer = SimpleNamespace(async_rollout_manager=manager)
+    prompts = _batch(1)
+
+    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
+    manager.generate_sequences.assert_not_called()
+
+    validation = _batch(1)
+    validation.meta_info["validate"] = True
+    assert BaseRayDiffusionTrainer._generate_sequences(trainer, validation) is fresh
+    manager.generate_sequences.assert_called_once_with(validation)
+
+    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
+
+
 def test_composite_rollout_replay_restamps_each_stream(tmp_path, reset_skip_manager):
     config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
+    config.trainer.use_v1 = False
     config.trainer.train_ar = True
     config.actor_rollout_ref.rollout = {"m": 1, "n": 2}
     init_skip_manager(config)

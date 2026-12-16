@@ -1585,15 +1585,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @cached_property
     def _actor_dp_size(self) -> int:
         """Actor DP size, queried once: the dispatch mapping is fixed for the worker group's lifetime."""
-        if not hasattr(self.actor_rollout_wg, "_query_dispatch_info"):
-            return 1
-        info = self.actor_rollout_wg._query_dispatch_info("actor")
-        if isinstance(info, dict):
-            info = tuple(info.values())
-        elif not isinstance(info, list | tuple | set):
-            info = () if info is None else (info,)
-        # Newer verl returns DispatchInfo per worker. Older workers return the DP rank directly.
-        return max((int(getattr(worker, "dp_rank", worker)) for worker in info), default=0) + 1
+        dispatch = self.actor_rollout_wg._query_dispatch_info("actor")
+        return max(info.dp_rank for info in dispatch) + 1
 
     def _balance_batch(self, data: DataProto, metrics: dict) -> DataProto:
         dp_size = self._actor_dp_size

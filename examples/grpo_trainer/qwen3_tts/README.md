@@ -42,7 +42,7 @@ uv pip install --no-deps --reinstall \
 
 The pinned Qwen3-TTS revision is the upstream Transformers 5 support change
 from Qwen3-TTS PR #360. Its package metadata requires Transformers 5.15.1 or
-newer, which the repository range (`>=5.16.1,<5.20.0`) satisfies. The
+newer, which the repository range (`>=5.16.1,<5.19.0`) satisfies. The
 commit archive keeps the exact revision installable even when its source branch
 is no longer advertised by the upstream Git remote. The `--no-deps` flag keeps
 the archive's own pins — for example `accelerate==1.12.0`, below the
