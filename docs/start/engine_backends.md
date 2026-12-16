@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/16/2026
+Last updated: 12/17/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -8,7 +8,11 @@ reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alt
 
 ## Installing VeOmni alongside vLLM
 
-VeOmni 0.1.14's `gpu` extra pins `torch==2.11.0+cu130`, which conflicts with the `torch==2.14.0` pulled in by `vllm==0.33.0`. A plain `uv pip install veomni[gpu]==0.1.14` therefore fails dependency resolution.
+`vllm==0.33.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.14` requires
+`torch==2.11.0+cu130`. A single `uv pip install` command cannot satisfy both
+requirements. If a matching wheel is available, installing `veomni[gpu]`
+separately with `uv pip install` can downgrade `torch` and leave vLLM's
+dependency requirement unsatisfied.
 
 Install the `veomni` extra from the `verl-omni` repository root, then add its media runtime dependencies
 (CI runs the image-only VeOmni smoke and pulls `librosa`/`soundfile`/`av`/`audioread`
