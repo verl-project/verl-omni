@@ -1580,9 +1580,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return reward
 
     @SkipManager.annotate(role="reward")
-    def _compute_reward_colocate(self, data: DataProto) -> DataProto:
+    def _compute_reward_colocate(self, data: DataProto, *, on_release=None) -> DataProto:
         """Compute reward score with a colocated reward model on a DataProto batch."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
+        if on_release is not None:
+            return self.reward_loop_manager.compute_rm_score(data, on_release=on_release)
         return self.reward_loop_manager.compute_rm_score(data)
 
     @cached_property
