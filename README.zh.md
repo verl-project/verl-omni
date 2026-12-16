@@ -94,9 +94,9 @@
     <th>当前支持状态</th>
   </tr>
   <tr>
-    <td rowspan="7">Qwen-Image</td>
-    <td rowspan="7">扩散生成模型</td>
-    <td rowspan="7">文本 → 图像</td>
+    <td rowspan="6">Qwen-Image</td>
+    <td rowspan="6">扩散生成模型</td>
+    <td rowspan="6">文本 → 图像</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
     <td>✅ 已支持</td>
   </tr>
@@ -119,10 +119,6 @@
   <tr>
     <td>DPO</td>
     <td>✅ 已支持</td>
-  </tr>
-  <tr>
-    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
-    <td>开发中 (WIP)</td>
   </tr>
   <tr>
     <td>Qwen-Image-Edit</td>
