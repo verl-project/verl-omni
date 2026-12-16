@@ -343,7 +343,7 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         if stage == "ar":
             # input and args preparation
             ar_logprobs = coalesce_not_none(sampling_params.extra_args.get("ar_logprobs", None), ar_logprobs)
-            temperature = coalesce_not_none(sampling_params.extra_args.get("temperature", None), temperature)
+            temperature = coalesce_not_none(sampling_params.extra_args.get("temperature", 1.0), temperature)
             top_p = coalesce_not_none(sampling_params.extra_args.get("top_p", None), top_p)
             top_k = int(coalesce_not_none(sampling_params.extra_args.get("top_k", None), top_k))
             response_length = int(
@@ -352,14 +352,18 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             repetition_penalty = coalesce_not_none(
                 sampling_params.extra_args.get("repetition_penalty", None), repetition_penalty
             )
+            do_sample = temperature > 0
             ar_kwargs = dict(
                 max_new_tokens=response_length,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
                 repetition_penalty=repetition_penalty,
-                do_sample=True,
+                do_sample=do_sample,
             )
+            if do_sample:
+                ar_kwargs["temperature"] = temperature
+                if top_p is not None:
+                    ar_kwargs["top_p"] = top_p
+                if top_k is not None:
+                    ar_kwargs["top_k"] = top_k
             if sampling_params.seed is not None:
                 ar_kwargs["seed"] = int(sampling_params.seed)
             # generation

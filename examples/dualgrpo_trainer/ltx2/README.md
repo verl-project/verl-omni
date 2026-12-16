@@ -92,7 +92,7 @@ bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_ti2va_ar_lora_grpo.sh # LoRA
 
 All LoRA recipes default to 4 GPUs, full weight recipe to 8 GPUs. Accept
 `WORKSPACE`, `MODEL_PATH`, `DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`,
-`TOTAL_TRAINING_STEPS`, and `WANDB_MODE` through environment variables. Extra
+`TOTAL_TRAINING_STEPS` through environment variables. Extra
 Hydra overrides can be appended to either command.
 
 Default geometry is 256×384, 81 frames, 24 fps, 100 training steps and 5

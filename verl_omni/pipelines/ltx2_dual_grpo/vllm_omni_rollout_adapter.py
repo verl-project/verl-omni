@@ -94,18 +94,28 @@ class LTX23PipelineWithDualLogProb(LTX23PipelineWithLogProb):
             attention_mask = _as_batch(attention_mask, device)
 
         seed = ar_kwargs.pop("seed", None)
+        temperature = float(ar_kwargs.pop("temperature", 1.0))
+        top_p = ar_kwargs.pop("top_p", None)
+        top_k = ar_kwargs.pop("top_k", None)
+        do_sample = temperature > 0
         pad_id = self.tokenizer.pad_token_id
         if pad_id is None:
             pad_id = self.tokenizer.eos_token_id
         generate_kwargs: dict[str, Any] = {
             "input_ids": prompt_ids,
             "attention_mask": attention_mask,
-            "do_sample": True,
+            "do_sample": do_sample,
             "return_dict_in_generate": True,
             "pad_token_id": pad_id,
             "output_scores": return_logprobs,
             **ar_kwargs,
         }
+        if do_sample:
+            generate_kwargs["temperature"] = temperature
+            if top_p is not None:
+                generate_kwargs["top_p"] = top_p
+            if top_k is not None:
+                generate_kwargs["top_k"] = top_k
 
         fork_devices = [device] if seed is not None and device.type != "cpu" else []
         with torch.random.fork_rng(devices=fork_devices, enabled=seed is not None):
