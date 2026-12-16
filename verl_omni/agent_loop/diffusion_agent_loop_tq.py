@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import secrets
+from functools import partial
 from typing import Any
 
 import ray
@@ -33,6 +34,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
 )
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
 from verl_omni.pipelines.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, PREVIEW_ARTIFACT, PRIMARY_ARTIFACT
+from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -329,13 +331,15 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 tag["gen_batch_seq"] = int(gen_batch_seq)
             rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
 
+        capture_dir = None if validate else os.getenv(CAPTURE_DIR_ENV)
+        put_batch = tq.async_kv_batch_put
+        if capture_dir:
+            put_batch = partial(put_with_rollout_probe, put_batch, directory=capture_dir)
         for group_rows in rows.values():
-            await tq.async_kv_batch_put(
-                keys=[key for key, _field, _tag in group_rows],
-                fields=list_of_dict_to_tensordict([field for _key, field, _tag in group_rows]),
-                tags=[tag for _key, _field, tag in group_rows],
-                partition_id=partition_id,
-            )
+            keys = [key for key, _field, _tag in group_rows]
+            fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
+            tags = [tag for _key, _field, tag in group_rows]
+            await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
         return min(tag["min_global_steps"] for group_rows in rows.values() for _key, _field, tag in group_rows)
 
 
