@@ -164,6 +164,28 @@ async def test_compute_score_does_not_retry_client_errors():
 
 
 @pytest.mark.asyncio
+async def test_compute_score_does_not_follow_redirects():
+    attempts, redirected = [], []
+
+    async def other_server(request):
+        redirected.append(request.path)
+        return web.Response(body=_reply(1.0, 1.0))
+
+    async with _fake_server(other_server) as other_url:
+
+        async def handle(request):
+            attempts.append(request.path)
+            # 307 asks the client to repeat the same POST, image included, at the other server.
+            return web.Response(status=307, headers={"Location": other_url})
+
+        async with _fake_server(handle) as url:
+            with pytest.raises(RuntimeError, match="HTTP 307"):
+                await _score(url, max_retries=2, retry_backoff=0)
+    assert len(attempts) == 1  # a redirect fails the same way every time
+    assert redirected == []  # the image never reached the other server
+
+
+@pytest.mark.asyncio
 async def test_compute_score_retries_timeouts():
     attempts = []
 

@@ -88,7 +88,10 @@ async def _post_with_retries(
         try:
             session = await _session()
             request_timeout = aiohttp.ClientTimeout(total=timeout)
-            async with session.post(server_url, data=payload, timeout=request_timeout) as response:
+            # Following a redirect could send the image to another server and make us unpickle its reply.
+            async with session.post(
+                server_url, data=payload, timeout=request_timeout, allow_redirects=False
+            ) as response:
                 body = await response.read()
             if response.status == 200:
                 return body

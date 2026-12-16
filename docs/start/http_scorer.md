@@ -178,23 +178,27 @@ Install it as the reward-server README describes, download the Mask2Former
 checkpoint, and set `MY_CONFIG_PATH` and `MY_CKPT_PATH` in
 `reward_server/gen_eval.py`. When you build `mmcv-full` from source, list your
 GPUs' architectures in `TORCH_CUDA_ARCH_LIST` (for example `9.0` for H100);
-otherwise the detector fails with "no kernel image is available". Then start
-the server from the reward-server directory:
+otherwise the detector fails with "no kernel image is available".
+
+Before you start the server, set `NUM_DEVICES` in the bundled `gunicorn.conf.py`
+to the number of GPUs the server may use. It ships as `8`, which needs eight
+GPUs, so set `NUM_DEVICES = 1` on a single GPU. The server starts one
+synchronous worker per GPU, and each worker answers one request at a time.
+Worker `i` runs on GPU `i`, because the file sets each worker's
+`CUDA_VISIBLE_DEVICES` itself, overriding any value you export. Then start the
+server from the reward-server directory:
 
 ```bash
 gunicorn "app_geneval:create_app()"
 ```
 
-The bundled `gunicorn.conf.py` serves on `127.0.0.1:18085`. To score from
-another machine, forward that port over SSH
-(`ssh -L 18085:127.0.0.1:18085 <server-host>`), or change `bind` to `0.0.0.0`
-only on a network you fully control: the client unpickles the server's replies.
-It starts `NUM_DEVICES` synchronous workers, one per GPU, and each worker
-answers one request at a time.
-The client sends one image per request, so concurrent requests queue at the
-server: set `NUM_DEVICES` to the number of GPUs the server may use. The
-server's GPU memory is outside VeRL-Omni's sleep/wake management, so leave room
-for it on any GPU it shares with training.
+The same file serves on `127.0.0.1:18085`. To score from another machine,
+forward that port over SSH (`ssh -L 18085:127.0.0.1:18085 <server-host>`), or
+change `bind` to `0.0.0.0` only on a network you fully control: the client
+unpickles the server's replies. The client sends one image per request, so
+concurrent requests queue at the server's workers. The server's GPU memory is
+outside VeRL-Omni's sleep/wake management, so leave room for it on any GPU it
+shares with training.
 
 ### Configuring the GenEval scorer
 
@@ -210,6 +214,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     '+reward.scorers.geneval.path=pkg://verl_omni.utils.reward_score.geneval_http_scorer_client' \
     '+reward.scorers.geneval.name=compute_score_geneval' \
     '+reward.scorers.geneval.weight=1.0' \
+    '+reward.scorers.geneval.required=true' \
     '+reward.scorers.geneval.kwargs.server_url=http://127.0.0.1:18085' \
     ...
 ```
@@ -217,12 +222,18 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
 `timeout` (default `120` seconds per attempt), `max_retries` (default `2`) and
 `retry_backoff` (default `0.5` seconds, doubled after each failed attempt) also
 go under `kwargs`. The client retries timeouts, connection errors and HTTP 5xx
-responses, and fails at once on other HTTP errors and on malformed or
+responses, and fails at once on redirects, other HTTP errors and malformed or
 out-of-range replies. Invalid metadata raises `ValueError` before any request
-is sent. With `required` unset (`false`), a failed sample scores `0` and
-training continues; set `required=true` to stop instead. A missing decoded
-image is the exception: it raises `ArtifactContractError`, which stops training
-even when `required` is unset, so a rollout without an image never silently
-scores `0`. The client unpickles the server's reply, and unpickling can run
-code, so point `server_url` only at a server you run, reached over loopback, a
-network you fully control, or an authenticated tunnel such as SSH.
+is sent.
+
+The example sets `required=true`, so a scoring failure stops training instead
+of counting as a score of `0`. Leave `required` unset (`false`) only when you
+deliberately combine GenEval with other scorers: a failure then counts as a
+GenEval score of `0`, which can outrank valid negative GenEval scores in the
+same prompt group and so reward the failed rollout. A missing decoded image
+stops training even with `required` unset: it raises `ArtifactContractError`,
+which the reward manager always re-raises.
+
+The client unpickles the server's reply, and unpickling can run code, so point
+`server_url` only at a server you run, reached over loopback, a network you
+fully control, or an authenticated tunnel such as SSH.
