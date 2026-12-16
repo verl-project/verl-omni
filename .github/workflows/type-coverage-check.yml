@@ -48,7 +48,8 @@ jobs:
         run: |
           python .github/install_vllm_cpu.py
           pip install uv
-          uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e ".[veomni]"
+          printf 'datasets>=2.20.0\n' | uv pip install --override - --python "$(command -v python)" \
+            --constraint .github/triton_cpu_pin.txt -e ".[veomni]"
       - name: Run type annotation coverage check
         run: python3 tests/special_sanity/type_coverage_check.py
       - name: Run docstring coverage check
