@@ -34,8 +34,7 @@ def test_combined_reward_is_averaged_and_kept_on_diffusion_samples():
 
     assert output.ar_reward_score == pytest.approx(2.0)
     assert ar_internal.ar_reward_score == pytest.approx(2.0)
-    assert ar_internal.extra_fields["reward_extra_info"]["reward/combined"] == pytest.approx(2.0)
-    assert "reward/ar" not in ar_internal.extra_fields["reward_extra_info"]
+    assert ar_internal.extra_fields["reward_extra_info"]["reward/ar"] == pytest.approx(2.0)
     assert ar_internal.extra_fields["reward_extra_info"]["reward/clap"] == pytest.approx(0.5)
     assert diffusion[0].extra_fields["reward_extra_info"]["reward/combined"] == 1.0
     assert diffusion[1].extra_fields["reward_extra_info"]["reward/clap"] == 0.75
@@ -48,5 +47,5 @@ def test_missing_combined_reward_names_reward_combined():
     ar_internal = SimpleNamespace(ar_reward_score=None, extra_fields={})
     diffusion = [SimpleNamespace(extra_fields={"reward_extra_info": {"reward/clap": 0.25}})]
 
-    with pytest.raises(AssertionError, match="reward/combined"):
+    with pytest.raises(AssertionError, match="`ar` must be used as reward function name"):
         worker._apply_ar_reward_from_diffusion_internals(output, ar_internal, diffusion)
