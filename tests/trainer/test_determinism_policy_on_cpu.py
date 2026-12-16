@@ -61,7 +61,9 @@ def _entrypoint_stubs():
     return {
         "hydra": _module("hydra", main=lambda **kwargs: lambda function: function),
         "verl.trainer.distillation": _module("verl.trainer.distillation", is_distillation_enabled=lambda config: False),
-        "verl.trainer.ppo.utils": _module("verl.trainer.ppo.utils", need_reference_policy=lambda config: False),
+        "verl.trainer.ppo.utils": _module(
+            "verl.trainer.ppo.utils", need_critic=lambda config: False, need_reference_policy=lambda config: False
+        ),
         "verl.utils.import_utils": _module("verl.utils.import_utils", load_class_from_fqn=lambda value: value),
         "verl_omni.trainer.omni": _module("verl_omni.trainer.omni"),
         "verl_omni.trainer.diffusion.ray_diffusion_trainer": _module(
