@@ -464,8 +464,8 @@ def test_validate_trainer_config_rejects_the_default_engine():
 @pytest.mark.parametrize(
     "n, mini, micro, gpus, ok",
     [
-        (8, 16, 16, 8, True),  # 16 samples per rank, one micro batch of 16 (the LTX recipe uses 2 of 8)
-        (2, 16, 16, 8, False),  # LTX K=2 arm as first launched: 4 samples per rank, micro 16 -> engine assertion
+        (8, 16, 16, 8, True),  # 16 samples per rank, one micro batch of 16
+        (2, 16, 16, 8, False),  # 4 samples per rank, micro 16 -> engine assertion
         (2, 16, 2, 8, True),  # K=2 fix: 4 samples per rank = 2 micro batches of 2
         (2, 16, 4, 8, True),  # also valid: one micro batch of 4
         (2, 16, 3, 8, False),  # 4 samples per rank not divisible by 3

@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 11/01/2026.
+Last updated: 12/16/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -84,52 +84,44 @@ Because $G(c)$ is a per-prompt covariance normalised to unit RMS, any per-prompt
 *positive* affine rescaling of the rewards $R' = aR + b$ with $a > 0$ (group
 centring, division by a batch or group standard deviation) leaves it unchanged,
 so the update does not depend on verl-omni's advantage-normalisation knobs
-($a < 0$ would flip the direction and $a = 0$ gives zero guidance); only the
-*relative* scale of reward components matters when several are summed (see
-modality routing below).
+($a < 0$ would flip the direction and $a = 0$ gives zero guidance). Only the
+*relative* scale of reward components matters when several are summed: the
+covariance follows the reward manager's raw weighted sum (no per-component
+standardisation, as in DiffusionNFT), so set the reward weights to put the
+components on comparable scales.
 
 ## How verl-omni Implements DiffusionART
 
-DiffusionART reuses the online direct-preference stack (trainer, LoRA `old`
-adapter plumbing) and adds an engine that evaluates the model at cached rollout
-states instead of re-noised endpoints.
+DiffusionART reuses the online direct-preference stack (V1 trainer, LoRA `old`
+adapter plumbing) and the NFT engine. Its training adapter hands the engine the
+cached rollout states instead of re-noised endpoints.
 
 | Layer | What it does | Code |
 |---|---|---|
-| Math | `art_guidance`, `art_pairwise_labels`, `art_reference_drift`, `art_loss` (pure tensors). | `verl_omni/trainer/diffusion/diffusion_art.py` |
+| Math | `guidance`, `pairwise_labels`, `reference_drift`, `loss_terms` (static helpers on pure tensors). | `DiffusionARTLoss` in `verl_omni/trainer/diffusion/diffusion_algos.py` |
 | Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state: Qwen-Image (`all_latents` with `T + 1` entries). | `verl_omni/pipelines/qwen_image_diffusion_art/` |
-| Batch preparation | Computes `G(c)` per `uid` (per modality for audio-video latents) from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`, `train_latents_next`); drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
-| Actor loss | Trust-region-masked frozen-target MSE, `1/\|B\|` average with masked items in the denominator; per-modality losses combined with `art_video_weight` / `art_audio_weight`. | `DiffusionARTLoss` in `verl_omni/trainer/diffusion/diffusion_algos.py` |
-| FSDP engine | `diffusion_art_model`: `old`-adapter and current velocities at `(train_latents[:, s], train_timesteps[:, s])`; no reference forward. | `ARTDiffusersFSDPEngine` in `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
+| Batch preparation | Computes `G(c)` per `uid` from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`); drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
+| Actor loss | Trust-region-masked frozen-target MSE, `1/\|B\|` average with masked items in the denominator. | `DiffusionARTLoss.compute_loss` |
+| Training adapter | `prepare_training_inputs` returns the cached state `train_latents[:, s]` at `train_timesteps[:, s]` with `{xt, t_expanded}` as the loss context; `prepare_loss_inputs` supplies `art_guidance`, `sigma_next` and `art_anchor`; `uses_reference_prediction = False`. | `QwenImageDiffusionART` in `verl_omni/pipelines/qwen_image_diffusion_art/diffusers_training_adapter.py` |
+| FSDP engine | `diffusion_nft_model`: `old`-adapter and current velocities at the state the adapter returns; the adapter-disabled reference forward is skipped for adapters with `uses_reference_prediction = False`. | `NFTDiffusersFSDPEngine` in `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
 | Golden test | Guidance, loss, masks and gradient reproduce the authors' `art_scalar_covariance` / `art_loss` (vanzll/DiffusionART @ `8652c8a`) to fp32 round-off on a stored fixture. | `tests/trainer/diffusion/test_diffusionart_golden_on_cpu.py` |
-
-**Audio-video routing.** For audio-video latents the guidance is computed separately for the
-video and audio tokens, each from its own reward: `G_video = Cov(R_video, x0_video | c)`,
-`G_audio = Cov(R_audio, x0_audio | c)`, each unit-RMS. `R_video` / `R_audio` are
-weighted sums of the named reward components (standardised per component like
-DiffusionNFT advantages) with weights from `algorithm.art_modality_reward_weights`,
-or, when it is `null`, from `reward.reward_functions.<name>.routing_weights`
-(OmniNFT's assignment: VideoAlign and HPSv3 to video, AudioBox and CLAP to
-audio, DeSync to both). Without any routing information both modalities share
-the scalar reward.
 
 The old-policy velocity $v_{\text{old}}(s_t)$ is recomputed by the actor's `old`
 LoRA adapter at the cached state rather than cached from the vLLM-Omni rollout,
 so it equals the rollout prediction up to the numerical difference between the
 two execution backends *provided the training forward applies the same CFG as
 the rollout*; the trainer rejects configs whose `model.pipeline` and
-`rollout.pipeline` guidance scales differ. Also,
-`algorithm.art_log_rollout_velocity_gap=true` ships the next rollout state so the
-actor logs `actor/old_rollout_gap = mean((v_old - v_rollout)^2)` with
-$v_{\text{rollout}}$ the Euler velocity implied by consecutive states. The
-trainer also requires `model.algorithm=diffusion_art`, the hard-copied `old`
+`rollout.pipeline` guidance scales differ. The
+trainer also requires `model.algorithm=diffusion_art`,
+`model.model_type=diffusion_nft_model`, the hard-copied `old`
 adapter (`old_policy_decay_schedule=copy`, update interval 1), `ppo_epochs=1`,
 `rollout.n >= 2` (even for the pairwise variant, and divisible by the number of
 updates with `art_split_groups_across_updates`, which also needs
 `actor.shuffle=false`), an ODE rollout (`rollout.algo.noise_level=0.0`, no
 `calculate_log_probs`, no SDE window), no KL term and no
-`algorithm.paired_preference`; on the v1 trainer it also requires
-`trainer.v1.sampler.drop_incomplete_groups=true` and rejects
+`algorithm.paired_preference`. It runs on the V1 trainer only
+(`trainer.use_v1=true`, `verl_omni.trainer.main_diffusion_v1`), with
+`trainer.v1.sampler.drop_incomplete_groups=true` and without
 `trainer_mode=separate_async`. A config therefore cannot silently stop being
 DiffusionART. The two updates per rollout are realised by
 `actor_rollout_ref.actor.ppo_mini_batch_size = data.train_batch_size / 2`;
@@ -145,23 +137,17 @@ paper's on-policy, EMA-free setting.
 - When no row of a rollout has guidance (every group has constant rewards) the
   reference skips the update; here the optimizer still steps, so AdamW momentum
   and weight decay (and any restore anchors) still move the adapter.
-- Audio-video reward components are standardised like DiffusionNFT advantages
-  (`algorithm.norm_adv_by_std_in_grpo`, `algorithm.global_std`) before the
-  routing weights apply, so a component's effective weight is its routing weight
-  over its standard deviation. The reference's audio-video path weights the
-  scorer outputs directly; its post-training profile normalises per prompt
-  group, which `global_std=false` reproduces.
 - The guidance damping of near-zero reward-endpoint correlations follows the
   reference's covariance step; the reference's loss then re-normalises the
   direction to unit RMS, so the two differ only for groups whose reward-scaled
   covariance has RMS below `1e-5`.
-- Only the `velocity_linear_sigma` and `velocity_uniform` loss weightings are
-  implemented; the reference also offers an `x0`-space variant.
-- Only a Qwen-Image adapter pair is registered. Other architectures follow the same
-  pattern (a thin subclass per architecture). When a rollout denoises its modalities
-  on different sigma grids the loss takes a per-segment flow time (`segment_sigma`,
-  from the rollout's `all_segment_timesteps`) so the trust-region mask and the `t`
-  weighting use each modality's own sigma.
+- Only the paper's configuration is implemented: the $t$-weighted velocity loss
+  (the reference's `velocity_linear_sigma`) with the reference-SDE drift mask
+  (Eq. 7). The reference's other loss spaces, its raw-MSE mask metric and its
+  mask on/off switch are not exposed.
+- Only a Qwen-Image adapter pair is registered, and only single-latent models
+  are covered: per-modality guidance and reward routing for audio-video latents
+  are not implemented.
 - The paper selects a per-trajectory random subset of ODE positions; here
   `algorithm.timestep_fraction < 1` subsamples the visited states per row with
   DiffusionNFT's permutation helper, reseeded every rollout with
@@ -177,7 +163,7 @@ DiffusionART trains LoRA adapters only (`actor_rollout_ref.model.lora_rank > 0`)
 
 ```bash
 actor_rollout_ref.model.algorithm=diffusion_art
-actor_rollout_ref.model.model_type=diffusion_art_model
+actor_rollout_ref.model.model_type=diffusion_nft_model
 actor_rollout_ref.actor.diffusion_loss.loss_mode=diffusion_art
 algorithm.trainer_type=direct_preference
 algorithm.sample_source=online
@@ -187,39 +173,22 @@ actor_rollout_ref.rollout.rollout_adapter=old
 actor_rollout_ref.rollout.calculate_log_probs=False
 actor_rollout_ref.rollout.algo.noise_level=0.0
 actor_rollout_ref.actor.use_kl_loss=False
-trainer.v1.sampler.drop_incomplete_groups=True   # v1 trainer (main_diffusion_v1)
+trainer.use_v1=True                              # V1 trainer (main_diffusion_v1) only
+trainer.v1.sampler.drop_incomplete_groups=True
 ```
 
 ### Core Parameters
 
 - `actor_rollout_ref.actor.diffusion_loss.art_guidance_gain`: multiplier on the
   unit-RMS guidance. Default `1.0` (paper).
-- `actor_rollout_ref.actor.diffusion_loss.art_loss_space`:
-  `velocity_linear_sigma` (weight $t$, paper) or `velocity_uniform`.
-- `actor_rollout_ref.actor.diffusion_loss.art_mask_metric`: `sde_kl` (Eq. 7,
-  paper) or `fixed_mse` (raw mean squared drift).
 - `actor_rollout_ref.actor.diffusion_loss.art_mask_threshold`: $\delta$. Default
   `1e-5`.
 - `actor_rollout_ref.actor.diffusion_loss.art_reference_noise_level`: $\nu$.
   Default `0.8`.
-- `actor_rollout_ref.actor.diffusion_loss.art_corrective_mask_enabled`: `false`
-  ablates the trust-region mask.
-- `actor_rollout_ref.actor.diffusion_loss.art_video_weight` /
-  `art_audio_weight`: weights of the per-modality losses for audio-video latents.
 - `algorithm.art_pairwise_reward`: DiffusionART-Pairwise labels instead of
   scalar rewards.
 - `algorithm.art_exclude_final_step`: drop the last ODE position from the
   trainable pool. Default `true`.
-- `algorithm.art_log_rollout_velocity_gap`: log `actor/old_rollout_gap`
-  (doubles the cached-state memory). Default `false`.
-- `algorithm.art_modality_reward_weights`: `{video: {name: w}, audio: {name: w}}`
-  reward routing for audio-video models; `null` reads
-  `reward_functions.*.routing_weights`. Once any reward is routed, both latents
-  need one (checked at start-up). Single-latent models (Qwen-Image) use the reward
-  manager's weighted-sum scalar as is, without per-component standardisation, as
-  DiffusionNFT does: with several components, the covariance follows their raw
-  weighted sum, so set the reward weights to put the components on comparable
-  scales.
 - `algorithm.timestep_fraction`: fraction of visited states trained per rollout.
 - `algorithm.art_split_groups_across_updates`: give every optimizer update
   $K/\text{updates}$ trajectories of every prompt instead of all $K$ of half the
@@ -242,8 +211,8 @@ position. One pair is drawn per rollout from `data_loader_seed` and
 `global_steps` with the reference's private RNG
 (`diffusionart/high_noise/v1:<seed>:<attempt>`), so every row, rank and update
 uses the same pair and a resumed run redraws the same pairs. verl-omni's
-counter is the rollout's weight version (`global_steps` stamped by the legacy
-rollout, `min_global_steps` on the v1 trainer), so the sequence of pairs is not
+counter is the rollout's weight version (`global_steps` stamped by the rollout
+strategy, or `min_global_steps` from the V1 agent loop), so the sequence of pairs is not
 index-aligned with the reference's one-based attempt counter.
 Generation is unchanged: the full schedule is still rolled out and each chosen
 position keeps its own next sigma in the mask and the weight. The reference
@@ -252,9 +221,6 @@ cost; that claim has not been reproduced in verl-omni. Requires
 `timestep_fraction = 1.0` and at least four eligible positions.
 
 ### Metrics to watch
-
-Audio-video models report every metric per modality as `actor/video/*` and
-`actor/audio/*`.
 
 | Metric | Meaning | Healthy pattern |
 |---|---|---|
@@ -267,34 +233,10 @@ Audio-video models report every metric per modality as `actor/video/*` and
 | `actor/old_deviate` | $\mathrm{mean}(d^2)$, the squared drift from $v_{\text{old}}$. | Zero on the first update (up to backend numerics), small and stable on the second. |
 | `actor/movement_score` | Mean $m(s_t)$, the reference-SDE KL proxy compared with `art_mask_threshold`. | Well below $10^{-5}$ on the first update. |
 | `actor/guidance_rms` | RMS of the guidance over items. | 1 when every prompt is active (`active_frac` otherwise). |
-| `actor/reward/<name>/{mean,std,min,max}`, `actor/reward/sum/{mean,std}` | Whole-rollout summaries of the raw reward components (population std; `sum` = unweighted total). Emitted when the weighted-sum reward manager attaches per-component `reward/<name>` extra infos. | Per-component training curves (the trainer's own `critic/reward/<name>/mean` reports the means too). |
-| `actor/<modality>/policy_loss` | Per-modality masked MSE (audio-video models); `actor/policy_loss` is their `art_video_weight` / `art_audio_weight` average. | Same key as OmniNFT's per-modality policy loss; magnitudes differ by construction (different objectives). |
-| `actor/<modality>/covariance_rms` | Mean over active prompts of the RMS of the raw reward-endpoint covariance before unit-RMS normalisation, i.e. the strength of the reward-endpoint correlation (in the units of the reward that feeds the covariance: standardised components for routed audio-video rewards, the raw reward otherwise). | Falls as rewards saturate within prompts; a collapse to 0 with `inactive_group_frac` rising means the reward no longer separates samples. |
-| `actor/<modality>/inactive_group_frac` | Fraction of prompts with zero guidance (constant rewards). | Near 0. |
-| `actor/<modality>/routed_reward_{mean,std}` | The routed (standardised, weighted) reward that feeds the covariance; ART's analogue of OmniNFT's `reward_prob_mean`. | Routed audio-video rewards: mean near 0 by construction (group centring), std stable. Single-modality models log the raw reward. |
-| `actor/<modality>/movement_score_{t_high,t_mid,t_low}`, `mask_frac_{t_high,t_mid,t_low}`, `n_items_{t_high,t_mid,t_low}` | Drift proxy and mask rate for active states with $t \ge 2/3$, $1/3 \le t < 2/3$, $t < 1/3$, with the number of items averaged; always emitted (0 for an empty bucket) because the dp aggregation needs identical key sets across micro batches and ranks. | Shows where along the trajectory the trust region bites; weight by `n_items_*` when averaging across steps. |
-| `actor/old_rollout_gap` | `art_log_rollout_velocity_gap`: $\mathrm{mean}((v_{\text{old}} - v_{\text{rollout}})^2)$ with $v_{\text{rollout}}$ from consecutive rollout states. | Small and constant (backend numerics only). Growth means the training forward no longer reproduces the rollout (CFG mismatch, adapter not copied). |
+| `actor/movement_score_{t_high,t_mid,t_low}`, `actor/mask_frac_{t_high,t_mid,t_low}`, `actor/n_items_{t_high,t_mid,t_low}` | Drift proxy and mask rate for active states with $t \ge 2/3$, $1/3 \le t < 2/3$, $t < 1/3$, with the number of items averaged; always emitted (0 for an empty bucket) because the dp aggregation needs identical key sets across micro batches and ranks. | Shows where along the trajectory the trust region bites; weight by `n_items_*` when averaging across steps. |
 
-OmniNFT keys without an ART analogue: `actor/<modality>/positive_loss`,
-`negative_loss` (NFT's two implicit branches), `ref_kl_loss` (reference MSE; ART
-has no KL/reference term) and `reward_prob_mean` (NFT's optimality probability;
-see `routed_reward_mean` above).
-
-### Per-sample training records
-
-`algorithm.art_sample_log_dir=<dir>` writes `<dir>/step_<N>.jsonl`, one line per
-rollout sample: `sample`, `uid`, `group_index`, `prompt_index` (from
-`extra_info.index` when present), `reward` (the scalar the trainer logs),
-`reward_raw` / `reward_standardized` per component (when components are
-available), `<modality>_routed`, `<modality>_group_active`, pairwise labels and
-`anchor` flags. No latents or media are written; the file is a few kB per step
-and enables paired per-prompt analyses against other runs at matched steps. An
-`index.jsonl` in the same directory records `step`, `step_key`, `seed`, `file`
-and `n_rows` per write, so files stay orderable even if a rollout path did not
-stamp `global_steps` and the uid-hash fallback named the file. The step is read
-from the per-sample `global_steps` field the rollout strategy adds to the batch
-(never written to `meta_info`, which `to_tensordict` folds into the worker
-TensorDict and would collide).
+Per-component reward means are logged by the trainer as
+`critic/reward/<name>/mean`.
 
 ## Reference Examples
 
@@ -308,8 +250,10 @@ LoRA settings as the DiffusionNFT Qwen-Image recipe. See the
 
 CPU math tests plus golden equivalence to the authors' code
 (`tests/trainer/diffusion/test_diffusionart_*_on_cpu.py`; fixture generated from
-vanzll/DiffusionART @ `8652c8a`, whose `src/visual_rl/algorithms/` code is
-unchanged through `b51e6ec`, 2026-10-30). The GPU smoke entry (tiny Qwen-Image,
-4 steps) passed on 8×B200 on 2026-10-15 and again on 2026-11-04, before main moved
-to its current vLLM-Omni pin and the named reward models; it has not been re-run
-since. No convergence claim is made here.
+vanzll/DiffusionART @ `8652c8a`). The reference's `src/visual_rl/algorithms/`
+code was unchanged from that commit through `b51e6ec` (2026-10-30), the last
+reference commit compared; later reference commits have not been compared. The
+GPU smoke entry (tiny Qwen-Image, 4 steps) passed in this repository's GPU smoke
+CI on 2026-12-16 on the current vLLM-Omni pin (run 49685185149, at `f550e05`,
+when DiffusionART still had its own engine class; the NFT-engine path has CPU
+coverage only until that job runs again). No convergence claim is made here.

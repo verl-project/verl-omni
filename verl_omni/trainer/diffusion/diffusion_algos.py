@@ -2740,7 +2740,7 @@ class DiffusionARTLoss(DiffusionLossFn):
     def _global_step(batch: DataProto) -> Optional[int]:
         """The trainer step of this rollout, if the batch carries it.
 
-        The legacy rollout strategy stamps ``global_steps`` per sample into the batch (non-tensor or tensor
+        The rollout strategy stamps ``global_steps`` per sample into the batch (non-tensor or tensor
         field); the v1 agent loop forwards only ``min_global_steps`` (the weight version the rollout started
         on). ``meta_info`` is honoured too but must never be *written* by trainers: ``DataProto.to_tensordict``
         folds ``meta_info`` into the worker TensorDict and asserts that no key collides with a batch field.
