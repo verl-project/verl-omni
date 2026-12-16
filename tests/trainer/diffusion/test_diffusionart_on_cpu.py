@@ -449,6 +449,7 @@ def test_validate_trainer_config_warns_on_a_single_update_per_rollout(caplog):
         ("actor_rollout_ref.actor.enable_timestep_staging=true", "enable_timestep_staging must be False"),
         ("algorithm.train_timestep_count=3", "only used by the dgpo, awm and crd losses"),
         ("actor_rollout_ref.model.algorithm=dgpo", "model.algorithm must be diffusion_art"),
+        ("actor_rollout_ref.model.model_type=diffusion_dpo_model", "model_type must be diffusion_nft_model"),
         ("algorithm.old_policy_decay_schedule=linear_to_0_5", "old_policy_decay_schedule must be copy"),
         ("algorithm.old_policy_decay=0.5", "old_policy_decay must be null or 0.0"),
         ("algorithm.old_policy_update_interval=2", "old_policy_update_interval must be 1"),
@@ -460,6 +461,14 @@ def test_validate_trainer_config_warns_on_a_single_update_per_rollout(caplog):
 def test_validate_trainer_config_rejects_unsupported_settings(override, match):
     config = compose_trainer_config(ART_OVERRIDES + [override])
     with pytest.raises(ValueError, match=match):
+        DiffusionARTLoss.validate_trainer_config(config)
+
+
+def test_validate_trainer_config_rejects_the_default_engine():
+    overrides = [o for o in ART_OVERRIDES if not o.startswith("actor_rollout_ref.model.model_type=")]
+    config = compose_trainer_config(overrides)
+    assert config.actor_rollout_ref.model.model_type == "diffusion_model"
+    with pytest.raises(ValueError, match="model_type must be diffusion_nft_model"):
         DiffusionARTLoss.validate_trainer_config(config)
 
 

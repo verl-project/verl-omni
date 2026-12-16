@@ -2542,7 +2542,8 @@ class DiffusionARTLoss(DiffusionLossFn):
     def validate_trainer_config(config: Any) -> None:
         """Fail at trainer start on settings under which the run would no longer be DiffusionART.
 
-        The rollout policy must be the exact old policy (hard-copied ``old`` adapter, no EMA), each
+        The engine must be the NFT engine (``model.model_type=diffusion_nft_model``), the rollout policy
+        must be the exact old policy (hard-copied ``old`` adapter, no EMA), each
         visited state is used once per rollout (``ppo_epochs=1``), the guidance is a per-prompt
         covariance (``rollout.n >= 2``), the rollout is an ODE, ``v_old`` is recomputed by the
         training forward, so the training-side CFG must equal the rollout CFG, and the per-rank mini
@@ -2559,6 +2560,12 @@ class DiffusionARTLoss(DiffusionLossFn):
         actor_cfg = config.actor_rollout_ref.actor
         rollout_cfg = config.actor_rollout_ref.rollout
         problems = _old_adapter_config_problems(config, "diffusion_art", "DiffusionART", "DiffusionART has no KL term")
+        model_type = config.actor_rollout_ref.model.get("model_type", None)
+        if model_type != "diffusion_nft_model":
+            problems.append(
+                f"actor_rollout_ref.model.model_type must be diffusion_nft_model (the engine that recomputes v_old "
+                f"with the old adapter), got {model_type}"
+            )
         problems += DiffusionARTLoss._old_policy_problems(algorithm_cfg, actor_cfg)
         problems += DiffusionARTLoss._rollout_problems(algorithm_cfg, rollout_cfg)
         problems += DiffusionARTLoss._v1_trainer_problems(config)
