@@ -181,10 +181,10 @@ def test_loss_second_update_descends_along_guidance_minus_drift():
     old, guidance, sigma, sigma_next = make_loss_inputs()
     drift = 0.01 * torch.randn_like(old)
     velocity = (old + drift).requires_grad_(True)
-    terms = art_loss(velocity, old, guidance, sigma, sigma_next, loss_space="velocity_uniform", mask_threshold=1e9)
+    terms = art_loss(velocity, old, guidance, sigma, sigma_next, mask_threshold=1e9)
     (grad,) = torch.autograd.grad(terms["per_item_loss"].sum(), velocity)
     # target - v = -(G + d) in the v = noise - x0 convention, so -grad is along -(G + d).
-    torch.testing.assert_close(grad, 2 * (guidance + drift) / (C * H * W))
+    torch.testing.assert_close(grad, 2 * sigma[:, None, None, None] * (guidance + drift) / (C * H * W))
     torch.testing.assert_close(terms["movement_energy"], drift.square().flatten(1).mean(dim=1))
 
 
@@ -195,7 +195,7 @@ def test_mask_zeroes_large_outward_drift_but_keeps_inward_and_small_moves():
     # Item 2: tiny outward drift below the threshold -> kept.
     velocity = torch.stack([old[0] - 0.5 * guidance[0], old[1] + 0.5 * guidance[1], old[2] - 1e-4 * guidance[2]])
     velocity.requires_grad_(True)
-    terms = art_loss(velocity, old, guidance, sigma, sigma_next, mask_metric="fixed_mse", mask_threshold=1e-5)
+    terms = art_loss(velocity, old, guidance, sigma, sigma_next, mask_threshold=1e-5)
 
     assert terms["masked"].tolist() == [True, False, False]
     assert terms["keep_mask"].tolist() == [False, True, True]
@@ -205,17 +205,11 @@ def test_mask_zeroes_large_outward_drift_but_keeps_inward_and_small_moves():
     assert torch.count_nonzero(grad[0]) == 0
     assert torch.count_nonzero(grad[1]) > 0 and torch.count_nonzero(grad[2]) > 0
 
-    unmasked = art_loss(
-        velocity, old, guidance, sigma, sigma_next, mask_metric="fixed_mse", corrective_mask_enabled=False
-    )
-    assert not unmasked["masked"].any()
-    assert unmasked["per_item_loss"][0] > 0
 
-
-def test_sde_kl_mask_uses_the_reference_drift_proxy():
+def test_mask_uses_the_reference_drift_proxy():
     old, guidance, sigma, sigma_next = make_loss_inputs(batch=2)
     velocity = old - 0.05 * guidance  # outward
-    terms = art_loss(velocity, old, guidance, sigma, sigma_next, mask_metric="sde_kl", mask_threshold=1e-5)
+    terms = art_loss(velocity, old, guidance, sigma, sigma_next, mask_threshold=1e-5)
     expected = art_reference_drift(terms["movement_energy"], sigma, sigma_next, 0.8)
     torch.testing.assert_close(terms["movement_score"], expected)
     assert terms["masked"].all()
@@ -232,12 +226,8 @@ def test_inactive_items_have_zero_loss_and_zero_gradient():
     assert torch.count_nonzero(grad[1]) == 0
 
 
-def test_loss_validates_options_and_shapes():
+def test_loss_validates_shapes():
     old, guidance, sigma, sigma_next = make_loss_inputs()
-    with pytest.raises(ValueError, match="loss_space"):
-        art_loss(old, old, guidance, sigma, sigma_next, loss_space="x0")
-    with pytest.raises(ValueError, match="mask_metric"):
-        art_loss(old, old, guidance, sigma, sigma_next, mask_metric="kl")
     with pytest.raises(ValueError, match="share one shape"):
         art_loss(old, old, guidance[:2], sigma, sigma_next)
     with pytest.raises(ValueError, match="one value per item"):

@@ -32,8 +32,6 @@ import numpy as np
 import torch
 
 __all__ = [
-    "ART_LOSS_SPACES",
-    "ART_MASK_METRICS",
     "art_guidance",
     "art_high_noise_positions",
     "art_loss",
@@ -42,9 +40,6 @@ __all__ = [
     "art_update_window_order",
     "group_index_from_uid",
 ]
-
-ART_LOSS_SPACES = ("velocity_linear_sigma", "velocity_uniform")
-ART_MASK_METRICS = ("sde_kl", "fixed_mse")
 
 
 def group_index_from_uid(uid: np.ndarray) -> tuple[torch.Tensor, int]:
@@ -66,9 +61,8 @@ def art_guidance(
     rewards: torch.Tensor,
     group_index: torch.Tensor,
     num_groups: int,
-    return_covariance_rms: bool = False,
     eps: float = 1e-5,
-) -> tuple[torch.Tensor, ...]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-group reward-endpoint covariance normalised to unit RMS (paper Eq. 5).
 
     ``Cov(R, x0 | c) = 1/K sum_i (R_i - mean R)(x0_i - mean x0)`` over the ``K`` endpoints of
@@ -85,15 +79,12 @@ def art_guidance(
         rewards: One scalar reward (or pairwise label) per endpoint, ``(B,)``.
         group_index: Prompt index of every endpoint in ``[0, num_groups)``, ``(B,)`` int64.
         num_groups: Number of prompts in the batch.
-        return_covariance_rms: Also return the RMS of the raw covariance per group, ``(num_groups,)``
-            float32 (the strength of the reward-endpoint correlation before normalisation; a diagnostic).
         eps: Floor of the RMS normaliser applied to the reward-MAD-scaled covariance (reference default
             ``1e-5``); groups below it receive a damped direction instead of a unit-RMS one.
 
     Returns:
         ``(guidance, active)``: ``guidance`` has shape ``(num_groups, *latent_shape)`` in
         float32 and is zero for inactive groups; ``active`` is a ``(num_groups,)`` bool mask.
-        With ``return_covariance_rms`` a third element ``covariance_rms`` is appended.
     """
     if endpoints.ndim < 2:
         raise ValueError(f"endpoints must have shape (B, ...), got {tuple(endpoints.shape)}.")
@@ -122,7 +113,6 @@ def art_guidance(
     covariance = torch.zeros(num_groups, flat.shape[1], device=flat.device, dtype=torch.float64)
     covariance.index_add_(0, groups, centered.double()[:, None] * flat.double())
     covariance = covariance / safe_counts.double()[:, None]
-    rms = covariance.square().mean(dim=1).sqrt()
     # Reference normalisation (vanzll/DiffusionART ``art_scalar_covariance``, ``direction_mode="historical"``): the
     # covariance is first scaled by the group's mean absolute centred reward (MAD) and then divided by its RMS
     # floored at ``eps``, so a group whose reward-scaled covariance is below ``eps`` RMS gets a *damped* push
@@ -136,10 +126,7 @@ def art_guidance(
     active = (counts > 1) & ~constant & (mad > 0) & (signal_rms > 0)
     direction = signal / signal_rms.clamp_min(eps)[:, None]
     direction = torch.where(active[:, None], direction, torch.zeros_like(direction)).float()
-    guidance = direction.reshape(num_groups, *endpoints.shape[1:])
-    if return_covariance_rms:
-        return guidance, active, rms.float()
-    return guidance, active
+    return direction.reshape(num_groups, *endpoints.shape[1:]), active
 
 
 @torch.no_grad()
@@ -238,11 +225,8 @@ def art_loss(
     sigma_next: torch.Tensor,
     *,
     guidance_gain: float = 1.0,
-    loss_space: str = "velocity_linear_sigma",
-    mask_metric: str = "sde_kl",
     mask_threshold: float = 1e-5,
     reference_noise_level: float = 0.8,
-    corrective_mask_enabled: bool = True,
     restore_anchor: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Trust-region-masked frozen-target velocity MSE (paper Eq. 6-8, Algorithm 1).
@@ -253,7 +237,7 @@ def art_loss(
     and a restoration ``-d`` proportional to the drift. The mask zeroes items whose drift
     score ``m(s_t)`` reaches ``mask_threshold`` *and* whose displacement points along the
     descent direction (``<d, target - v_theta> > 0``, an outward move). The weight is ``t``
-    for ``velocity_linear_sigma`` and ``1`` for ``velocity_uniform``. Items with zero
+    (the reference's ``velocity_linear_sigma``). Items with zero
     guidance (inactive prompts) or ``t = 0`` contribute zero loss but stay in the batch
     denominator, unless they are *restore anchors*: pairwise tie rows of a batch that holds
     at least one decided pair (paper App. C.3) keep a pure restoration loss toward ``v_old``.
@@ -266,11 +250,8 @@ def art_loss(
         sigma: Flow time ``t`` of every state, ``(B,)``.
         sigma_next: Flow time of the next ODE state, ``(B,)``.
         guidance_gain: Scalar multiplier on ``G(c)`` (paper: ``1``).
-        loss_space: One of :data:`ART_LOSS_SPACES`.
-        mask_metric: ``"sde_kl"`` (Eq. 7) or ``"fixed_mse"`` (raw ``mean(d^2)``).
-        mask_threshold: Drift threshold ``delta`` (paper: ``1e-5``).
-        reference_noise_level: ``nu`` of the reference SDE used by ``"sde_kl"``.
-        corrective_mask_enabled: Disable to ablate the trust-region mask.
+        mask_threshold: Threshold ``delta`` on the drift score of Eq. 7 (paper: ``1e-5``).
+        reference_noise_level: ``nu`` of the reference SDE behind the drift score.
         restore_anchor: Optional ``(B,)`` bool; inactive rows flagged here train toward ``v_old``.
 
     Returns:
@@ -278,10 +259,6 @@ def art_loss(
         ``active``, ``anchor``, ``keep_mask``, ``masked``, ``movement_energy``,
         ``movement_score`` and ``outward_alignment`` (all ``(B,)`` except ``target``).
     """
-    if loss_space not in ART_LOSS_SPACES:
-        raise ValueError(f"loss_space must be one of {ART_LOSS_SPACES}, got {loss_space!r}.")
-    if mask_metric not in ART_MASK_METRICS:
-        raise ValueError(f"mask_metric must be one of {ART_MASK_METRICS}, got {mask_metric!r}.")
     if current_velocity.shape != old_velocity.shape or current_velocity.shape != guidance.shape:
         raise ValueError("current_velocity, old_velocity and guidance must share one shape.")
     velocity = current_velocity.float()
@@ -302,22 +279,16 @@ def art_loss(
     target = (old - float(guidance_gain) * direction).detach()
     residual = target - velocity
     per_item_mse = residual.square().flatten(1).mean(dim=1)
-    weight = sigma if loss_space == "velocity_linear_sigma" else torch.ones_like(sigma)
 
     with torch.no_grad():
         movement = velocity - old
         movement_energy = movement.square().flatten(1).mean(dim=1)
         outward_alignment = (movement * residual).flatten(1).mean(dim=1)
-        if mask_metric == "sde_kl":
-            movement_score = art_reference_drift(movement_energy, sigma, sigma_next, reference_noise_level)
-        else:
-            movement_score = movement_energy
+        movement_score = art_reference_drift(movement_energy, sigma, sigma_next, reference_noise_level)
         masked = active & (movement_score >= float(mask_threshold)) & (outward_alignment > 0)
-        if not corrective_mask_enabled:
-            masked = torch.zeros_like(masked)
         keep = anchor | (active & ~masked)
 
-    per_item_loss = torch.where(keep, weight * per_item_mse, torch.zeros_like(per_item_mse))
+    per_item_loss = torch.where(keep, sigma * per_item_mse, torch.zeros_like(per_item_mse))
     return {
         "per_item_loss": per_item_loss,
         "per_item_mse": per_item_mse,

@@ -65,7 +65,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${mini_bsz} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     actor_rollout_ref.actor.diffusion_loss.art_guidance_gain=1.0 \
-    actor_rollout_ref.actor.diffusion_loss.art_mask_metric=sde_kl \
     actor_rollout_ref.actor.diffusion_loss.art_mask_threshold=1e-5 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.fsdp_config.param_offload=True \

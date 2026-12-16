@@ -46,9 +46,6 @@ class DiffusionAlgoConfig(BaseConfig):
     adv_mode: str = "continuous"
     art_pairwise_reward: bool = False
     art_exclude_final_step: bool = True
-    art_log_rollout_velocity_gap: bool = False
-    art_modality_reward_weights: Optional[dict] = None
-    art_sample_log_dir: Optional[str] = None
     art_split_groups_across_updates: bool = True
     art_restore_zero_signal: bool = False
     art_timestep_selection: str = "configured"
@@ -90,19 +87,6 @@ class DiffusionAlgoConfig(BaseConfig):
                 )
         if self.train_timestep_count is not None and self.train_timestep_count <= 0:
             raise ValueError(f"train_timestep_count must be positive, got {self.train_timestep_count}.")
-        self._validate_art_modality_reward_weights()
-
-    def _validate_art_modality_reward_weights(self) -> None:
-        if self.art_modality_reward_weights is None:
-            return
-        for modality, weights in dict(self.art_modality_reward_weights).items():
-            if modality not in ("video", "audio") or not isinstance(weights, dict) or not weights:
-                raise ValueError(
-                    "art_modality_reward_weights must map 'video' / 'audio' to non-empty {reward_name: weight} "
-                    f"dicts, got {self.art_modality_reward_weights}."
-                )
-            if any(float(value) < 0 for value in weights.values()):
-                raise ValueError(f"art_modality_reward_weights.{modality} must be non-negative, got {weights}.")
 
 
 @dataclass

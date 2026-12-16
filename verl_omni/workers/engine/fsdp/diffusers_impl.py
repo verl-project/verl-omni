@@ -1574,55 +1574,12 @@ class ARTDiffusersFSDPEngine(NFTDiffusersFSDPEngine):
         return model_inputs, negative_model_inputs, None, xt, t_expanded
 
     @staticmethod
-    def art_loss_inputs(
-        micro_batch: TensorDict,
-        step: int,
-        xt: torch.Tensor,
-        t_expanded: torch.Tensor,
-        num_train_timesteps: int,
-    ) -> dict[str, torch.Tensor]:
-        """Per-step batch tensors for ``DiffusionARTLoss``: ``sigma_next`` plus the optional segment, anchor and
-        rollout-velocity inputs.
-
-        ``rollout_velocity`` is the Euler velocity implied by consecutive rollout states,
-        ``(x_next - x_t) / (sigma_next - sigma)``, available when the trainer shipped ``train_latents_next``.
-        With per-modality flow times, the video and audio tokens (split at ``video_seq_len``) are each divided
-        by their own ``segment_sigma_next - segment_sigma``.
-        """
+    def art_loss_inputs(micro_batch: TensorDict, step: int, num_train_timesteps: int) -> dict[str, torch.Tensor]:
+        """Per-step batch tensors for ``DiffusionARTLoss``: the guidance, ``sigma_next`` and the optional anchors."""
         sigma_next = micro_batch["train_timesteps_next"][:, step].float() / float(num_train_timesteps)
         loss_inputs = {"art_guidance": micro_batch["art_guidance"], "sigma_next": sigma_next}
-        for key in ("video_seq_len", "art_anchor"):
-            if micro_batch.get(key, None) is not None:
-                loss_inputs[key] = micro_batch[key]
-        if micro_batch.get("train_segment_timesteps", None) is not None:
-            # Per-modality flow times (pipelines that denoise video and audio on different sigma grids).
-            loss_inputs["segment_sigma"] = micro_batch["train_segment_timesteps"][:, step].float() / float(
-                num_train_timesteps
-            )
-            loss_inputs["segment_sigma_next"] = micro_batch["train_segment_timesteps_next"][:, step].float() / float(
-                num_train_timesteps
-            )
-        # Whole-rollout scalars replicated per sample (logging only, see DiffusionARTLoss.batch_metric_prefix).
-        for key in micro_batch.keys():
-            if isinstance(key, str) and key.startswith("_art_metric::"):
-                loss_inputs[key] = micro_batch[key]
-        if micro_batch.get("train_latents_next", None) is not None:
-            sigma = t_expanded.reshape(xt.shape[0], -1)[:, 0]
-            token_step = (sigma_next - sigma)[:, None].expand(-1, xt.shape[1])
-            if "segment_sigma" in loss_inputs and "video_seq_len" in loss_inputs:
-                split = int(loss_inputs["video_seq_len"].reshape(-1)[0].item())
-                segment_step = loss_inputs["segment_sigma_next"] - loss_inputs["segment_sigma"]
-                token_step = torch.cat(
-                    (
-                        segment_step[:, :1].expand(-1, split),
-                        segment_step[:, 1:2].expand(-1, xt.shape[1] - split),
-                    ),
-                    dim=1,
-                )
-            step_size = token_step.reshape(*token_step.shape, *([1] * (xt.ndim - 2)))
-            loss_inputs["rollout_velocity"] = (
-                micro_batch["train_latents_next"][:, step].float() - xt.float()
-            ) / step_size
+        if micro_batch.get("art_anchor", None) is not None:
+            loss_inputs["art_anchor"] = micro_batch["art_anchor"]
         return loss_inputs
 
     def prepare_model_outputs(self, output, micro_batch: TensorDict) -> dict[str, torch.Tensor]:
@@ -1650,7 +1607,7 @@ class ARTDiffusersFSDPEngine(NFTDiffusersFSDPEngine):
         if loss_function is not None:
             # prepare_model_inputs -> _flow_time stored num_train_timesteps on this micro batch.
             num_train_timesteps = tu.get_non_tensor_data(micro_batch, "num_train_timesteps", default=None)
-            loss_inputs = self.art_loss_inputs(micro_batch, step, xt, t_expanded, int(num_train_timesteps))
+            loss_inputs = self.art_loss_inputs(micro_batch, step, int(num_train_timesteps))
             data = tu.get_tensordict(loss_inputs)
             tu.assign_non_tensor(
                 data,

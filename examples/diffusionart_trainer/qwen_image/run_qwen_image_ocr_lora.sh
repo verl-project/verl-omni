@@ -49,11 +49,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=12 \
     actor_rollout_ref.actor.diffusion_loss.loss_mode=diffusion_art \
     actor_rollout_ref.actor.diffusion_loss.art_guidance_gain=1.0 \
-    actor_rollout_ref.actor.diffusion_loss.art_loss_space=velocity_linear_sigma \
-    actor_rollout_ref.actor.diffusion_loss.art_mask_metric=sde_kl \
     actor_rollout_ref.actor.diffusion_loss.art_mask_threshold=1e-5 \
     actor_rollout_ref.actor.diffusion_loss.art_reference_noise_level=0.8 \
-    actor_rollout_ref.actor.diffusion_loss.art_corrective_mask_enabled=true \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \

@@ -114,15 +114,6 @@ algorithm:
   # DiffusionART: drop the last ODE position from the trainable state pool (the paper's recipes do)
   art_exclude_final_step: true
 
-  # DiffusionART: also ship the next ODE state so the actor logs mean((v_old - v_rollout)^2); doubles state memory
-  art_log_rollout_velocity_gap: false
-
-  # DiffusionART audio-video routing {video: {reward_name: weight}, audio: {...}}; null reads reward_functions.*.routing_weights
-  art_modality_reward_weights: null
-
-  # DiffusionART per-sample training records (uid, raw/standardised reward components, routed rewards, group) as <dir>/step_<N>.jsonl; null disables
-  art_sample_log_dir: null
-
   # DiffusionART: give every optimizer update n / updates trajectories of every prompt (reference since 2026-10-16) instead of all n of half the prompts
   art_split_groups_across_updates: true
 

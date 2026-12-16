@@ -72,8 +72,6 @@ def test_loss_mask_and_gradient_match_authors_art_loss():
         inputs["sigma"],
         inputs["sigma_next"],
         guidance_gain=1.0,
-        loss_space="velocity_linear_sigma",
-        mask_metric="sde_kl",
         mask_threshold=1e-5,
         reference_noise_level=0.8,
     )
