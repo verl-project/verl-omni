@@ -20,7 +20,7 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
-  pull_request:
+  pull_request_target:
     branches:
       - main
       - v0.*
@@ -43,8 +43,8 @@ on:
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content and PR file metadata.
 permissions:
@@ -56,14 +56,54 @@ env:
   DYNAMIC_RUNNER_ENDPOINT: "https://sd7upeujs1b9g1a958pn0.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:
-  pr_lint:
+  authorize:
     if: >-
       github.repository_owner == 'verl-project' &&
-      github.event_name == 'pull_request' &&
-      (contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-core') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-e2e-omni') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-e2e-diffusion'))
+      github.event_name == 'pull_request_target' &&
+      (github.event.label.name == 'ready-for-ci' ||
+       github.event.label.name == 'ci-core' ||
+       github.event.label.name == 'ci-e2e-omni' ||
+       github.event.label.name == 'ci-e2e-diffusion')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Authorize GPU CI trigger
+        env:
+          ACTOR: ${{ github.actor }}
+          APPROVERS: ${{ vars.GPU_CI_APPROVERS }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          actor = os.environ.get("ACTOR", "").strip().lower()
+          raw = os.environ.get("APPROVERS", "")
+          approvers = {u.strip().lower() for u in raw.split(",") if u.strip()}
+          label = os.environ.get("TRIGGER_LABEL", "")
+
+          if not approvers:
+              print("::error::Repository variable GPU_CI_APPROVERS is empty or not configured.")
+              sys.exit(1)
+
+          if actor not in approvers:
+              print(f"::error::@{actor} is not authorized to trigger GPU CI via label '{label}'.")
+              print("Ask a maintainer in GPU_CI_APPROVERS to review the PR and re-apply the label.")
+              sys.exit(1)
+
+          print(f"Authorized GPU CI trigger by @{actor} via label '{label}'.")
+          PY
+
+  pr_lint:
+    needs: authorize
+    if: >-
+      github.repository_owner == 'verl-project' &&
+      github.event_name == 'pull_request_target' &&
+      needs.authorize.result == 'success' &&
+      (github.event.label.name == 'ready-for-ci' ||
+       github.event.label.name == 'ci-core' ||
+       github.event.label.name == 'ci-e2e-omni' ||
+       github.event.label.name == 'ci-e2e-diffusion')
     uses: ./.github/workflows/pr-lint.yml
     with:
       bypass_label_gate: true
@@ -75,10 +115,12 @@ jobs:
     #   ci-e2e-omni                -> omni trainer e2e coverage on one 2-GPU runner
     #   ci-e2e-diffusion           -> diffusion trainer e2e coverage on one 4-GPU runner
     # Push events also run all groups on one 8-GPU runner.
-    needs: pr_lint
+    needs:
+      - authorize
+      - pr_lint
     if: >-
       !cancelled() && github.repository_owner == 'verl-project' &&
-      (github.event_name == 'push' || needs.pr_lint.result == 'success')
+      (github.event_name == 'push' || (needs.authorize.result == 'success' && needs.pr_lint.result == 'success'))
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.resolve-mode.outputs.mode }}
@@ -92,8 +134,8 @@ jobs:
       - id: resolve-mode
         run: |
           mode="none"
-          pr_labels="${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}"
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+          pr_labels="${{ github.event_name == 'pull_request_target' && join(github.event.pull_request.labels.*.name, ',') || '' }}"
+          if [[ "${{ github.event_name }}" != "pull_request_target" ]]; then
             mode="all"
           elif [[ ",${pr_labels}," == *",ready-for-ci,"* ]]; then
             mode="all"
@@ -114,7 +156,7 @@ jobs:
         run: |
           mode="${{ steps.resolve-mode.outputs.mode }}"
 
-          if [[ "${mode}" == "all" && "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "${mode}" == "all" && "${{ github.event_name }}" == "pull_request_target" ]]; then
             gh api \
               "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
               --paginate \
@@ -165,6 +207,8 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Keep the uv cache on the runner's persistent HOME
         run: |
@@ -288,7 +332,7 @@ jobs:
     needs:
       - setup_runner
       - gpu_smoke
-    if: always()
+    if: always() && needs.setup_runner.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
         if: needs.setup_runner.outputs.mlp-task-id != ''

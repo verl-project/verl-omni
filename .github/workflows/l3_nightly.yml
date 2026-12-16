@@ -38,7 +38,7 @@ on:
         description: "Branch whose latest baseline artifact should be used"
         required: false
         default: main
-  pull_request:
+  pull_request_target:
     branches:
       - main
       - v0.*
@@ -53,7 +53,7 @@ on:
 
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'nightly' || github.event.inputs.mode || 'nightly' }}
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request_target' && 'nightly' || github.event.inputs.mode || 'nightly' }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -67,7 +67,7 @@ env:
   BASELINE_STAGING_ARTIFACT_PREFIX: l3-nightly-baseline-staging
   CURRENT_ARTIFACT_PREFIX: l3-nightly-current
   REPORT_ARTIFACT_PREFIX: l3-nightly-reports
-  RUN_MODE: ${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'pull_request' && 'nightly' || github.event.inputs.mode || 'nightly' }}
+  RUN_MODE: ${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'pull_request_target' && 'nightly' || github.event.inputs.mode || 'nightly' }}
   L3_CASE: ${{ github.event.inputs.case || 'all' }}
   ALL_L3_CASES: qwen_image_flowgrpo qwen_image_diffusion_nft qwen_image_online_dpo qwen3_omni_thinker_gspo minicpmo_4_5_thinker_gspo
   NUM_GPUS: ${{ github.event.inputs.num_gpus || '1' }}
@@ -78,7 +78,7 @@ jobs:
   setup:
     if: >-
       github.repository_owner == 'verl-project' && (
-        github.event_name != 'pull_request' ||
+        github.event_name != 'pull_request_target' ||
         github.event.label.name == 'L3-nightly-ci'
       )
     runs-on: ubuntu-latest
@@ -87,6 +87,34 @@ jobs:
       mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
       baseline-found: ${{ steps.baseline.outputs.found }}
     steps:
+      - name: Authorize GPU CI trigger
+        if: github.event_name == 'pull_request_target'
+        env:
+          ACTOR: ${{ github.actor }}
+          APPROVERS: ${{ vars.GPU_CI_APPROVERS }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          actor = os.environ.get("ACTOR", "").strip().lower()
+          raw = os.environ.get("APPROVERS", "")
+          approvers = {u.strip().lower() for u in raw.split(",") if u.strip()}
+          label = os.environ.get("TRIGGER_LABEL", "")
+
+          if not approvers:
+              print("::error::Repository variable GPU_CI_APPROVERS is empty or not configured.")
+              sys.exit(1)
+
+          if actor not in approvers:
+              print(f"::error::@{actor} is not authorized to trigger GPU CI via label '{label}'.")
+              print("Ask a maintainer in GPU_CI_APPROVERS to review the PR and re-apply the label.")
+              sys.exit(1)
+
+          print(f"Authorized GPU CI trigger by @{actor} via label '{label}'.")
+          PY
+
       - name: Check L3_CASE
         run: |
           set -euo pipefail
@@ -210,6 +238,8 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Keep the uv cache on the runner's persistent HOME
