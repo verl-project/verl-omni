@@ -12,7 +12,7 @@ For the shared FlowGRPO denoising loss used by the DiT update, see [Algorithms -
 
 Follow the [installation guide](../../docs/start/install.md) to set up the base environment, including `vllm-omni`.
 
-The launch scripts target a single node. Colocated scripts (`run_qwen_image.sh`, `run_qwen_image_lora.sh`) put the actor, rollout, and UnifiedReward worker on one `NUM_GPUS` pool. Async scripts (`run_qwen_image_async_reward.sh`, `run_qwen_image_lora_async_reward.sh`) split that into an actor/rollout pool and a reward pool. Visible GPUs must cover both pools.
+The launch scripts target a single node. Joint full-weight training uses the async script (`run_qwen_image_async_reward.sh`), which splits devices into an actor/rollout pool and a dedicated UnifiedReward pool. Visible GPUs must cover both pools. The colocated full-weight recipe was dropped after OOM on shared GPUs.
 
 ## How DualGRPO is wired
 
@@ -62,7 +62,7 @@ Each subcategory is split 80/20 into train and test. The split is deterministic 
 
 Dual rewards are applied for the AR (LLM) and DiT stages:
 
-- **DiT reward model (UnifiedReward 2.0).** Colocated scripts use the smaller local checkpoint `CodeGoat24/UnifiedReward-2.0-qwen3vl-2b`. Async scripts use `$WORKSPACE/models/CodeGoat24/UnifiedReward-2.0-qwen3vl-8b`. Edit `DIT_REWARD_MODEL_NAME` to use Hub IDs or other local paths.
+- **DiT reward model (UnifiedReward 2.0).** The async joint recipe uses `CodeGoat24/UnifiedReward-2.0-qwen3vl-8b`. Edit `DIT_REWARD_MODEL_NAME` to use Hub IDs or other local paths.
 
   UnifiedReward scores Alignment, Coherence, and Style on a 1–5 scale. Axes outside that range are treated as a malformed reply. The DiT reward is the mean of the parsed axes, normalized to `[0, 1]`. The scripts set `reward.reward_functions.dit.on_malformed=zero`, so a reply that cannot be parsed contributes score `0` and still returns the same reward fields.
 
@@ -77,33 +77,28 @@ Dual rewards are applied for the AR (LLM) and DiT stages:
 
 Launch from the repository root.
 
-**Full weight, colocated reward** (`NUM_GPUS` defaults to 4):
-
-```bash
-bash examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh
-```
-
-**LoRA, colocated reward** (`lora_rank=8`, `lora_alpha=16`, `exclude_modules=".*visual.*"`, `lora.merge=True`; `NUM_GPUS` defaults to 4):
-
-```bash
-bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh
-```
-
 **Full weight, async reward** (actor/rollout pool defaults to 4 GPUs, reward pool to 2):
 
 ```bash
 bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh
 ```
 
-**LoRA, async reward** (same pools and the same LoRA settings as the colocated LoRA script):
+Extra Hydra overrides can be appended on the command line. Example: `bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh trainer.total_training_steps=100`.
+
+### LoRA
+
+To try LoRA on the async full-weight script, append the adapter overrides. For example,
 
 ```bash
-bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh \
+  actor_rollout_ref.model.lora_rank=32 \
+  actor_rollout_ref.model.lora_alpha=64 \
+  actor_rollout_ref.model.exclude_modules=".*visual.*" \
+  actor_rollout_ref.model.lora.merge=True \
+  actor_rollout_ref.model.ar.optim.lr=2e-6
 ```
 
-AR and DiT must use the same mode: both full weight, or both LoRA. Do not attach LoRA to only one of them.
-
-Extra Hydra overrides can be appended on the command line. Example: `bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh trainer.total_training_steps=100`.
+`actor_rollout_ref.model.lora.merge` must be `True`: the vLLM-Omni rollout engine cannot update AR LoRA weights, so the actor syncs merged full weights.
 
 ### AR-only training baseline
 
@@ -113,33 +108,30 @@ To isolate how much DualGRPO gains from jointly updating the DiT, run an AR-only
 bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh
 ```
 
-That launcher trains full weights. 
-
-LoRA on the same frozen-DiT baseline is the same script plus adapter overrides. `actor_rollout_ref.model.lora.merge` must be `True`: the vLLM-Omni rollout engine cannot update AR LoRA weights, so the actor syncs merged full weights.
+That launcher trains full weights. LoRA on the same frozen-DiT baseline uses the same adapter overrides as above:
 
 ```bash
 bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
-  actor_rollout_ref.model.lora_rank=8 \
-  actor_rollout_ref.model.lora_alpha=16 \
+  actor_rollout_ref.model.lora_rank=32 \
+  actor_rollout_ref.model.lora_alpha=64 \
   actor_rollout_ref.model.exclude_modules=".*visual.*" \
   actor_rollout_ref.model.lora.merge=True
 ```
 
 ### Environment variables
 
-| Variable | Colocated scripts | Async scripts | Description |
-| --- | --- | --- | --- |
-| `WORKSPACE` | `$HOME` | `$HOME` | Root for parquet files and local model directories |
-| `NUM_GPUS` | `4` | fallback for the actor pool | Devices shared by actor, rollout, and optional the colocated UnifiedReward worker |
-| `NUM_GPUS_ACTOR_ROLLOUT_REWARD` | `NUM_GPUS`, else `4` | — | Actor and rollout and reward shared GPUs |
-| `NUM_GPUS_ACTOR_ROLLOUT` | — | `NUM_GPUS`, else `4` | Actor and rollout GPUs |
-| `NUM_GPUS_REWARD` | — | `2` | Dedicated UnifiedReward GPUs |
-| `NUM_NODES` | `1` | `1` | Ray nodes |
-| `MAX_NUM_SEQS` | `256` | `256` | vLLM-Omni `max_num_seqs` |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WORKSPACE` | `$HOME` | Root for parquet files and local model directories |
+| `NUM_GPUS` | fallback for the actor pool | Fills `NUM_GPUS_ACTOR_ROLLOUT` when that variable is unset |
+| `NUM_GPUS_ACTOR_ROLLOUT` | `NUM_GPUS`, else `4` | Actor and rollout GPUs |
+| `NUM_GPUS_REWARD` | `2` | Dedicated UnifiedReward GPUs |
+| `NUM_NODES` | `1` | Ray nodes |
+| `MAX_NUM_SEQS` | `256` | vLLM-Omni `max_num_seqs` |
 
 `data.train_files` and `data.val_files` are `$WORKSPACE/data/r2i_bench/qwen_image/{train,test}.parquet`.
 
-On the async scripts, `NUM_GPUS` only fills `NUM_GPUS_ACTOR_ROLLOUT` when that variable is unset. `NUM_GPUS_REWARD` stays `2` unless you set it. `reward.reward_functions.ar.device` is `cuda:0` on the colocated scripts and `cuda:4` on the async scripts, matching a 4-GPU actor pool followed by the reward pool. If you change the actor pool size, point that device at a GPU in the reward pool.
+`reward.reward_functions.ar.device` defaults to `cuda:4` on the async script, matching a 4-GPU actor pool followed by the reward pool. If you change the actor pool size, point that device at a GPU in the reward pool. The AR-only baseline shares actor GPUs and uses PickScore on `cuda:0`.
 
 ### Shared trainer settings
 
@@ -161,38 +153,28 @@ Each script runs `python3 -m verl_omni.trainer.main_diffusion` with:
 - `algorithm.trainer_type=composite_policy_gradient` selects the composite trainer
 - `actor_rollout_ref.model.train_ar=True` train the AR text encoder
 
-Training samples per step are `train_batch_size × rollout.m × rollout.n` images and `train_batch_size × rollout.m` reasoning traces. All four scripts use `train_batch_size=8` (128 images, 32 traces).
+Training samples per step are `train_batch_size × rollout.m × rollout.n` images and `train_batch_size × rollout.m` reasoning traces. The shipped scripts use `train_batch_size=8` (128 images, 32 traces).
 
-The composite actor supports only two weight modes. AR and DiT must both train full weights, or both train LoRA. LoRA uses one config for both actors:
-- `actor_rollout_ref.model.lora_rank=8`
-- `actor_rollout_ref.model.lora_alpha=16`
-- `actor_rollout_ref.model.exclude_modules=".*visual.*"`
-- `actor_rollout_ref.model.lora.merge=True`: required. The vLLM-Omni rollout engine cannot update AR (text encoder) LoRA weights yet, so both actors sync merged full weights.
+The composite actor supports only two weight modes. AR and DiT must both train full weights, or both train LoRA. See [LoRA](#lora) for the override knobs.
 
 ### Dual reward config
 
-Similar to the paper's VLM-as-a-judge setup, PickScore measures semantic consistency for the AR stage. UnifiedReward scores Alignment, Coherence, and Style for the DiT stage. `MultiVisualRewardManager` computes both. Colocated scripts configure UnifiedReward as a named engine deployment under `reward.models.unified_reward` (`reward.reward_model.enable=False`, `enable_resource_pool=False`) and share the actor GPUs. Async scripts keep `reward.reward_model.enable=True` and `enable_resource_pool=True` so the rollout agent loop can stream finished images to reward workers while later samples are still generating (streaming for named `reward.models` is tracked separately). See [Named Reward Models](../../docs/algo/named_reward_models.md) and [Async Reward](../../docs/algo/async_reward.md).
+Similar to the paper's VLM-as-a-judge setup, PickScore measures semantic consistency for the AR stage. UnifiedReward scores Alignment, Coherence, and Style for the DiT stage. `MultiVisualRewardManager` computes both. The async joint recipe keeps `reward.reward_model.enable=True` and `enable_resource_pool=True` so the rollout agent loop can stream finished images to reward workers while later samples are still generating. See [Async Reward](../../docs/algo/async_reward.md).
 
 ```bash
 REWARD_ENGINE=vllm
-# Colocated scripts: UnifiedReward-2.0-qwen3vl-2b
-# Async scripts:     UnifiedReward-2.0-qwen3vl-8b
-DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-2b
+DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-8b
 
-# Named engine deployment for colocated full-weight DiT reward
-# (LoRA variant sets offload=True and inherits max_model_len=null)
-reward.reward_model.enable=False
-reward.reward_model.enable_resource_pool=False
+reward.reward_model.enable=True
+reward.reward_model.enable_resource_pool=True
+reward.reward_model.n_gpus_per_node=$NUM_GPUS_REWARD
+reward.reward_model.nnodes=1
+reward.reward_model.model_path=$DIT_REWARD_MODEL_NAME
+reward.reward_model.rollout.name=$REWARD_ENGINE
+reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP
+reward.reward_model.rollout.gpu_memory_utilization=0.6
+reward.reward_model.rollout.max_model_len=8192
 reward.reward_manager.name=MultiVisualRewardManager
-+reward.models.unified_reward.backend=engine
-+reward.models.unified_reward.offload=False
-+reward.models.unified_reward.model_path=$DIT_REWARD_MODEL_NAME
-+reward.models.unified_reward.n_gpus_per_node=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / NUM_NODES))
-+reward.models.unified_reward.nnodes=$NUM_NODES
-+reward.models.unified_reward.rollout.name=$REWARD_ENGINE
-+reward.models.unified_reward.rollout.tensor_model_parallel_size=$REWARD_TP
-+reward.models.unified_reward.rollout.gpu_memory_utilization=0.3
-+reward.models.unified_reward.rollout.max_model_len=8192
 
 # Bind AR and DiT scorers
 "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.pickscore_reward"
@@ -200,9 +182,7 @@ reward.reward_manager.name=MultiVisualRewardManager
 '+reward.reward_functions.ar.weight=0.0' # must stay zero
 "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.vlm_as_a_judge"
 '+reward.reward_functions.dit.name=compute_score_unified_reward'
-'+reward.reward_functions.dit.model=unified_reward'
 '+reward.reward_functions.dit.weight=1.0' # combined score equals the DiT score
-'+reward.reward_functions.dit.use_rollout_sampling_params=True'
 '+reward.reward_functions.dit.on_malformed=zero'
 ```
 
@@ -240,8 +220,6 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 
 | Variant | Script | Default GPUs | Notes |
 | --- | --- | --- | --- |
-| Full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh` | `NUM_GPUS=4`, shared | SP across all GPUs, rollout TP=2, reward TP across those GPUs, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0`, AR lr `5e-6`. |
-| LoRA | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh` | `NUM_GPUS=4`, shared | SP across all GPUs, rollout TP=2, reward TP across those GPUs, Rank 8 / alpha 16, UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0`, AR lr `2e-6`. |
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
-| LoRA + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh` | 4 actor/rollout + 2 reward | Same LoRA config as the colocated LoRA script. Reward TP=1, so two reward workers. UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `2e-6`. |
-| AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
+| AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
+| LoRA (experimental) | async or AR-only script + overrides | same as base script | No dedicated launcher. See [LoRA](#lora). `lora.merge=True`, AR lr `2e-6`. |
