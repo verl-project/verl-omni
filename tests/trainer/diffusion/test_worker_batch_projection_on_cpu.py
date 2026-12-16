@@ -143,6 +143,15 @@ def test_worker_projection_preserves_driver_batch_and_shared_tensor_storage(incl
     assert tu.get(worker_batch, "driver_tag") == "keep-me"
 
 
+def test_worker_projection_rejects_a_meta_info_key_that_collides_with_a_batch_field():
+    """``DataProto.to_tensordict`` folds ``meta_info`` into the TensorDict, so a trainer must not write a
+    ``meta_info`` key that the rollout already stamps per sample."""
+    driver_batch = _make_batch()
+    driver_batch.meta_info["sample_id"] = "sample-0"
+    with pytest.raises(AssertionError):
+        _to_diffusion_worker_tensordict(driver_batch)
+
+
 @pytest.mark.parametrize(
     ("trainer_cls", "method_name", "worker_attr", "remote_method"),
     [

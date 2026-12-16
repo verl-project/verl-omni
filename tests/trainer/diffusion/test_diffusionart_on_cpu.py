@@ -332,17 +332,6 @@ def test_prepared_batch_converts_to_the_worker_tensordict():
     assert "global_steps" not in result.meta_info
 
 
-def test_meta_info_key_colliding_with_a_batch_field_is_rejected_by_the_conversion():
-    """Pins the hazard: DataProto.to_tensordict folds meta_info into the TensorDict and asserts no collision, so
-    trainers must not write e.g. meta_info['global_steps'] (the rollout already stamps it per sample)."""
-    from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
-
-    batch = make_post_rollout_batch(["a", "a", "a", "b", "b", "b"], step=3)
-    batch.meta_info["global_steps"] = 3
-    with pytest.raises(AssertionError):
-        _to_diffusion_worker_tensordict(batch)
-
-
 def test_step_is_read_from_the_per_sample_rollout_field():
     uid = ["a", "a", "a", "b", "b", "b"]
     batch = make_post_rollout_batch(uid, step=11)
