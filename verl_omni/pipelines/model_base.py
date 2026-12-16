@@ -118,6 +118,9 @@ class DiffusionModelBase(ABC):
     # Adapter used for the detached loss-reference prediction.
     old_policy_adapter: str = "old"
 
+    # Whether the loss consumes the adapter-disabled ``ref_forward_prediction``; ``False`` skips that forward.
+    uses_reference_prediction: bool = True
+
     @classmethod
     def forward_reference(cls, module, model_config, model_inputs, negative_model_inputs):
         """Forward for the adapter-disabled pretrained reference."""
