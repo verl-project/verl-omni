@@ -248,6 +248,9 @@ class DiffusionRolloutConfig(BaseConfig):
     # For multi-stage generation (e.g, text rewriting -> image generation)
     ar: Optional[DiffusionARConfig] = field(default_factory=DiffusionARConfig)
 
+    # Expose /v1/images/generations for the native pretrained diffusion pipeline.
+    serve_native_images: bool = False
+
     def to_vllm_omni_attention_config(self) -> dict:
         """Convert the rollout backend to vLLM-Omni's canonical config form."""
         return {"default": {"backend": self.rollout_attn_backend}}

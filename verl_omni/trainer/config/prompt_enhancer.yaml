@@ -1,0 +1,126 @@
+# Standard token GRPO owns only the rewriter.
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+trainer:
+  use_v1: true
+  task_runner_class: verl_omni.trainer.prompt_enhancer.PromptEnhancerTaskRunner
+  v1:
+    trainer_mode: sync
+  nnodes: 1
+  n_gpus_per_node: 1
+  project_name: prompt_enhancer
+  experiment_name: single_turn
+  logger: [console]
+  save_freq: 10
+  test_freq: 10
+
+transfer_queue:
+  enable: true
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        VERL_USE_EXTERNAL_MODULES: ${oc.env:VERL_USE_EXTERNAL_MODULES,verl_omni}
+
+algorithm:
+  adv_estimator: grpo
+
+data:
+  train_files: ???
+  val_files: ???
+  train_batch_size: 8
+  val_batch_size: 8
+  max_prompt_length: 1024
+  max_response_length: 1024
+  return_raw_chat: true
+
+actor_rollout_ref:
+  model:
+    path: ???
+    lora_rank: 16
+    lora_alpha: 32
+    target_modules: all-linear
+    exclude_modules: '.*visual.*'
+  actor:
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+  ref:
+    log_prob_micro_batch_size_per_gpu: 1
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 1
+    # Cover the prompt and response budgets above without reserving Qwen's full context.
+    # Increase this limit as well when increasing either token budget.
+    max_model_len: 2048
+    max_num_seqs: 32
+    log_prob_micro_batch_size_per_gpu: 1
+    n: 4
+    agent:
+      default_agent_loop: prompt_enhancer
+      agent_loop_manager_class: verl_omni.agent_loop.prompt_enhancer.PromptEnhancerAgentLoopManager
+
+# This second manager has its own capacity and no reference to the AR checkpoint manager.
+prompt_enhancer:
+  startup_timeout: 3600
+  # Covers the entire worker batch, including AR, queued images, scoring and TQ writes.
+  batch_timeout: 3600
+
+generator:
+  service_url: null
+  timeout: 900
+  sampling: {}
+  model:
+    _target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
+    path: ???
+    algorithm: inference
+    load_tokenizer: false
+    attn_backend: native
+  rollout:
+    _target_: verl_omni.workers.config.diffusion.DiffusionRolloutConfig
+    name: vllm_omni
+    mode: async
+    nnodes: 1
+    n_gpus_per_node: 1
+    tensor_model_parallel_size: 1
+    data_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    ulysses_degree: 1
+    ring_degree: 1
+    max_num_seqs: 1
+    load_format: auto
+    enable_sleep_mode: false
+    serve_native_images: true
+    rollout_attn_backend: TORCH_SDPA
+    disable_log_stats: true
+    disaggregation:
+      _target_: verl.workers.config.DisaggregationConfig
+      enabled: false
+    prometheus:
+      _target_: verl.workers.config.PrometheusConfig
+      enable: false
+    engine_kwargs:
+      vllm_omni:
+        diffusion_load_format: default
+
+reward:
+  # Only named native replicas score. Their count comes from placement.
+  num_workers: 0
+  reward_model:
+    enable: false
+    enable_resource_pool: true
+    nnodes: 1
+    n_gpus_per_node: 1
+  reward_manager:
+    source: importlib
+    name: MultiVisualRewardManager
+    module:
+      path: pkg://verl_omni.reward_loop.reward_manager
+  models: {}
+  reward_functions: {}
