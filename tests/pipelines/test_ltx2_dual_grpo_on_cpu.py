@@ -11,13 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for the LTX-2.3 DualGRPO adapters and launch contract."""
+"""CPU tests for the LTX-2.3 DualGRPO adapters."""
 
 import asyncio
 import logging
-import os
-import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -338,88 +335,3 @@ def test_ar_generation_returns_one_revised_prompt(monkeypatch):
     revised = output.output["metadata"]["rl"]["refined_prompt"]
     assert revised == [[{"role": "user", "content": "A quiet fox."}]]
     assert output.output["metadata"]["rl"]["ar_response_ids"] == [[3, 4]]
-
-
-def _run_ltx2_launcher(tmp_path, script_name, *, env_updates=None):
-    script = Path(__file__).resolve().parents[2] / "examples/dualgrpo_trainer/ltx2" / script_name
-    args_path = tmp_path / "args.txt"
-    python = tmp_path / "python3"
-    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$LTX_TEST_ARGS"\n')
-    python.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "OUTPUT_DIR": str(tmp_path / "output"),
-        "LTX_TEST_ARGS": str(args_path),
-    }
-    if env_updates:
-        env.update(env_updates)
-    subprocess.run(
-        ["bash", str(script)],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    overrides = {}
-    for arg in args_path.read_text().splitlines():
-        if "=" not in arg:
-            continue
-        key, value = arg.split("=", 1)
-        overrides[key.lstrip("+")] = value
-    return overrides
-
-
-@pytest.mark.parametrize(
-    ("script_name", "task", "freeze"),
-    [
-        ("run_ltx2_3_t2av_lora.sh", None, "false"),
-        ("run_ltx2_3_t2av_ar_lora_grpo.sh", None, "true"),
-        ("run_ltx2_3_ti2va_ar_lora_grpo.sh", "ti2va", "true"),
-    ],
-)
-def test_ltx2_dual_launcher_uses_flowgrpo_combined_reward(tmp_path, script_name, task, freeze):
-    env_updates = {"LTX_TASK": task or "t2av"}
-    if freeze is not None:
-        env_updates["LTX_FREEZE_DIFFUSION"] = freeze
-    overrides = _run_ltx2_launcher(tmp_path, script_name, env_updates=env_updates)
-    assert overrides["trainer.use_v1"] == "false"
-    assert overrides["algorithm.trainer_type"] == "composite_policy_gradient"
-    assert overrides["actor_rollout_ref.model.algorithm"] == "dual_grpo"
-    assert overrides["actor_rollout_ref.rollout.agent.default_agent_loop"] == "composite_single_turn_agent"
-    assert overrides["reward.reward_functions.clap.name"] == "compute_score"
-    assert overrides["reward.reward_functions.clap.weight"] == "1.0"
-    assert overrides["reward.reward_functions.imagebind.name"] == "compute_score_native"
-    assert overrides["reward.reward_functions.imagebind.weight"] == "1.0"
-    assert overrides["reward.reward_functions.imagebind.model"] == "imagebind"
-    assert overrides["reward.models.imagebind.backend"] == "native"
-    assert "reward.reward_functions.ar.name" not in overrides
-    assert "reward.scorers.ar.name" not in overrides
-    assert "reward.models.unified_reward.backend" not in overrides
-    if task is not None:
-        assert overrides["actor_rollout_ref.rollout.pipeline.task"] == task
-    else:
-        assert "actor_rollout_ref.rollout.pipeline.task" not in overrides
-    if freeze is not None:
-        assert overrides["actor_rollout_ref.model.freeze_diffusion"] == freeze
-    else:
-        assert "actor_rollout_ref.model.freeze_diffusion" not in overrides
-
-
-def test_ltx2_full_weight_ar_launcher_avoids_lora_checkpoint_dir(tmp_path):
-    """Full-weight AR must not resume LoRA PEFT weights via an inherited OUTPUT_DIR."""
-    lora_output = tmp_path / "outputs" / "ltx2_3_t2av_ar_lora_grpo"
-    overrides = _run_ltx2_launcher(
-        tmp_path,
-        "run_ltx2_3_t2av_ar_grpo.sh",
-        env_updates={
-            "OUTPUT_DIR": str(lora_output),
-            "EXP_NAME": "ltx2_3_t2av_ar_lora_grpo",
-            "LTX_FREEZE_DIFFUSION": "true",
-        },
-    )
-    assert overrides["actor_rollout_ref.model.lora_rank"] == "0"
-    assert overrides["actor_rollout_ref.model.lora.merge"] == "False"
-    assert overrides["trainer.experiment_name"] == "ltx2_3_t2av_ar_grpo"
-    assert overrides["trainer.default_local_dir"].endswith("ltx2_3_t2av_ar_grpo/checkpoints")
-    assert "ar_lora_grpo" not in overrides["trainer.default_local_dir"]

@@ -504,7 +504,7 @@ Its contract, in brief:
   define a function named `ar` with `weight: 0` so AR uses the per-image
   `reward/ar` extras (`validate_config` rejects any
   other weight when the DiT is also trained), or omit that term and train AR
-  on the mean of `reward/combined` (the LTX DualGRPO recipes do this).
+  on the mean of `reward/combined` (the LTX DualGRPO path does this).
 - AR `position_ids` dispatch to the registered pipeline's
   `build_ar_position_ids` hook (`verl_omni/pipelines/model_base.py`).
 - The manager is `CompositeAgentLoopManager`

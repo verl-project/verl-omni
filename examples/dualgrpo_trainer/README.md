@@ -245,14 +245,3 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
 | LoRA + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh` | 4 actor/rollout + 2 reward | Same LoRA config as the colocated LoRA script. Reward TP=1, so two reward workers. UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `2e-6`. |
 | AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). UnifiedReward 2B, `gpu_memory_utilization=0.3`, PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
-
-### LTX-2.3
-
-| Variant | Script | Default GPUs | Notes |
-| --- | --- | --- | --- |
-| T2AV LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | `NUM_GPUS=4` | Gemma and the LTX transformer both train. CLAP + ImageBind as one combined score. `rollout.m=4`, `rollout.n=4`, LoRA rank 64 / alpha 128. |
-| T2AV AR-only LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo.sh` | `NUM_GPUS=4` | DiT frozen; only Gemma is updated. Same CLAP + ImageBind score. `rollout.m=8`, `rollout.n=1`. |
-| T2AV AR-only full weight | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_grpo.sh` | `NUM_GPUS=8` | Full-weight Gemma, DiT frozen. |
-| TI2VA AR-only LoRA | `examples/dualgrpo_trainer/ltx2/run_ltx2_3_ti2va_ar_lora_grpo.sh` | `NUM_GPUS=4` | First-frame-conditioned joint audio-video. Same AR-only LoRA recipe as T2AV (`LTX_TASK=ti2va`). |
-
-Data prep and the CLAP + ImageBind reward setup are in [LTX-2.3 DualGRPO](../../docs/examples/ltx2/dualgrpo_trainer_ltx2.md).
