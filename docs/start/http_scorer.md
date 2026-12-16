@@ -185,9 +185,12 @@ the server from the reward-server directory:
 gunicorn "app_geneval:create_app()"
 ```
 
-The bundled `gunicorn.conf.py` serves on `127.0.0.1:18085`; change `bind` to
-`0.0.0.0` to accept requests from other machines. It starts `NUM_DEVICES`
-synchronous workers, one per GPU, and each worker answers one request at a time.
+The bundled `gunicorn.conf.py` serves on `127.0.0.1:18085`. To score from
+another machine, forward that port over SSH
+(`ssh -L 18085:127.0.0.1:18085 <server-host>`), or change `bind` to `0.0.0.0`
+only on a network you fully control: the client unpickles the server's replies.
+It starts `NUM_DEVICES` synchronous workers, one per GPU, and each worker
+answers one request at a time.
 The client sends one image per request, so concurrent requests queue at the
 server: set `NUM_DEVICES` to the number of GPUs the server may use. The
 server's GPU memory is outside VeRL-Omni's sleep/wake management, so leave room
@@ -217,8 +220,9 @@ go under `kwargs`. The client retries timeouts, connection errors and HTTP 5xx
 responses, and fails at once on other HTTP errors and on malformed or
 out-of-range replies. Invalid metadata raises `ValueError` before any request
 is sent. With `required` unset (`false`), a failed sample scores `0` and
-training continues; set `required=true` to stop instead. A missing or invalid
-decoded image is the exception: it raises `ArtifactContractError`, which stops
-training even when `required` is unset, so a rollout without an image never
-silently scores `0`. The client unpickles the server's reply, so point
-`server_url` only at a server you run.
+training continues; set `required=true` to stop instead. A missing decoded
+image is the exception: it raises `ArtifactContractError`, which stops training
+even when `required` is unset, so a rollout without an image never silently
+scores `0`. The client unpickles the server's reply, and unpickling can run
+code, so point `server_url` only at a server you run, reached over loopback, a
+network you fully control, or an authenticated tunnel such as SSH.
