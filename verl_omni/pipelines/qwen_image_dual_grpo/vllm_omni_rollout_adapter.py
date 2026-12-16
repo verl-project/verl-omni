@@ -266,6 +266,90 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             text_encoder_responses=all_text_encoder_responses,
         )
 
+    def _forward_ar(
+        self,
+        request_batch: DiffusionRequestBatch,
+        *,
+        prompt_token_ids: torch.Tensor | None,
+        prompt_mask: torch.Tensor | None,
+        ar_logprobs: bool,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        response_length: int,
+        repetition_penalty: float,
+        num_images_per_prompt: int,
+        return_batch: bool,
+    ) -> DiffusionOutput | list[DiffusionOutput]:
+        """Run the text-encoder rewrite stage and return AR rollout metadata."""
+        sampling_params = request_batch.sampling_params_list[0]
+        ar_logprobs = coalesce_not_none(sampling_params.extra_args.get("ar_logprobs", None), ar_logprobs)
+        temperature = float(coalesce_not_none(sampling_params.extra_args.get("temperature", 1.0), temperature))
+        top_p = coalesce_not_none(sampling_params.extra_args.get("top_p", None), top_p)
+        top_k = int(coalesce_not_none(sampling_params.extra_args.get("top_k", None), top_k))
+        response_length = int(
+            coalesce_not_none(sampling_params.extra_args.get("response_length", None), response_length)
+        )
+        repetition_penalty = coalesce_not_none(
+            sampling_params.extra_args.get("repetition_penalty", None), repetition_penalty
+        )
+        do_sample = temperature > 0
+        ar_kwargs: dict[str, Any] = {
+            "max_new_tokens": response_length,
+            "repetition_penalty": repetition_penalty,
+            "do_sample": do_sample,
+        }
+        if do_sample:
+            ar_kwargs["temperature"] = temperature
+            if top_p is not None:
+                ar_kwargs["top_p"] = top_p
+            if top_k is not None:
+                ar_kwargs["top_k"] = top_k
+        if sampling_params.seed is not None:
+            ar_kwargs["seed"] = int(sampling_params.seed)
+
+        num_responses_per_prompt = 1
+        response = self.generate_text_encoder_response(
+            prompt_ids=prompt_token_ids,
+            attention_mask=prompt_mask,
+            num_responses_per_prompt=num_responses_per_prompt,
+            return_logprobs=ar_logprobs,
+            **ar_kwargs,
+        )
+
+        refined_prompts = extract_prompt(response.text_encoder_responses)
+        messages = [
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": e},
+            ]
+            for e in refined_prompts
+        ]
+
+        # Token stage only. An empty payload keeps the engine from treating this
+        # call as an image; ``rl`` carries the AR tensors for the strategy.
+        result = DiffusionOutput(
+            output={
+                "payload": {},
+                "metadata": {
+                    "rl": {
+                        "ar_response_ids": _token_rows_to_lists(response.ar_response_ids),
+                        "ar_response_mask": _token_rows_to_lists(response.ar_response_mask),
+                        "ar_all_log_probs": response.ar_log_probs,
+                        "refined_prompt": messages,
+                        "text_encoder_responses": response.text_encoder_responses,
+                    }
+                },
+            },
+            to_cpu=True,
+        )
+        outputs = _split_diffusion_output_by_request(
+            result,
+            request_batch,
+            num_outputs_per_prompt=num_images_per_prompt,
+        )
+        return outputs if return_batch else outputs[0]
+
     def forward(
         self,
         req: OmniDiffusionRequest | DiffusionRequestBatch,
@@ -339,77 +423,20 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         sampling_params = request_batch.sampling_params_list[0]
         stage = coalesce_not_none(sampling_params.extra_args.get("stage", None), stage)
 
-        # Stage 1: Agent LLM generation
         if stage == "ar":
-            # input and args preparation
-            ar_logprobs = coalesce_not_none(sampling_params.extra_args.get("ar_logprobs", None), ar_logprobs)
-            temperature = coalesce_not_none(sampling_params.extra_args.get("temperature", 1.0), temperature)
-            top_p = coalesce_not_none(sampling_params.extra_args.get("top_p", None), top_p)
-            top_k = int(coalesce_not_none(sampling_params.extra_args.get("top_k", None), top_k))
-            response_length = int(
-                coalesce_not_none(sampling_params.extra_args.get("response_length", None), response_length)
-            )
-            repetition_penalty = coalesce_not_none(
-                sampling_params.extra_args.get("repetition_penalty", None), repetition_penalty
-            )
-            do_sample = temperature > 0
-            ar_kwargs = dict(
-                max_new_tokens=response_length,
-                repetition_penalty=repetition_penalty,
-                do_sample=do_sample,
-            )
-            if do_sample:
-                ar_kwargs["temperature"] = temperature
-                if top_p is not None:
-                    ar_kwargs["top_p"] = top_p
-                if top_k is not None:
-                    ar_kwargs["top_k"] = top_k
-            if sampling_params.seed is not None:
-                ar_kwargs["seed"] = int(sampling_params.seed)
-            # generation
-            num_responses_per_prompt = 1
-            response = self.generate_text_encoder_response(
-                prompt_ids=prompt_token_ids,
-                attention_mask=prompt_mask,
-                num_responses_per_prompt=num_responses_per_prompt,
-                return_logprobs=ar_logprobs,
-                **ar_kwargs,
-            )
-
-            # extract the actual image generation prompt
-            refined_prompts = extract_prompt(response.text_encoder_responses)
-            # apply chat template
-            messages = [
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": e},
-                ]
-                for e in refined_prompts
-            ]
-
-            # Token stage only. An empty payload keeps the engine from treating this
-            # call as an image; ``rl`` carries the AR tensors for the strategy.
-            result = DiffusionOutput(
-                output={
-                    "payload": {},
-                    "metadata": {
-                        "rl": {
-                            "ar_response_ids": _token_rows_to_lists(response.ar_response_ids),
-                            "ar_response_mask": _token_rows_to_lists(response.ar_response_mask),
-                            "ar_all_log_probs": response.ar_log_probs,
-                            "refined_prompt": messages,  # formatted prompt
-                            "text_encoder_responses": response.text_encoder_responses,  # CoT + prompt
-                        }
-                    },
-                },
-                to_cpu=True,
-            )
-            outputs = _split_diffusion_output_by_request(
-                result,
+            return self._forward_ar(
                 request_batch,
-                num_outputs_per_prompt=num_images_per_prompt,
+                prompt_token_ids=prompt_token_ids,
+                prompt_mask=prompt_mask,
+                ar_logprobs=ar_logprobs,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                response_length=response_length,
+                repetition_penalty=repetition_penalty,
+                num_images_per_prompt=num_images_per_prompt,
+                return_batch=return_batch,
             )
-            return outputs if return_batch else outputs[0]
 
         # Stage 2: DiT image generation
         # input and args preparation
