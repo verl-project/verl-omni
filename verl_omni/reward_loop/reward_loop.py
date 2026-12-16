@@ -27,7 +27,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -454,7 +454,7 @@ class OmniRewardLoopManager(RewardLoopManager):
 
     async def _drain_lifecycle(self, operation):
         """Keep accepted lifecycle work owned until completion, even on cancellation."""
-        result, error, cancellation = await self._settle_lifecycle(operation)
+        result, error, cancellation = await settle_owned(operation)
         if cancellation is not None:
             if isinstance(error, Exception):
                 logger.error("Reward lifecycle failed while draining cancellation", exc_info=error)
@@ -495,32 +495,16 @@ class OmniRewardLoopManager(RewardLoopManager):
                         raise
                     logger.exception("Failed to sleep reward models after scoring failed")
 
-    @staticmethod
-    async def _settle_lifecycle(operation):
-        """Wait for the owned operation and retain both its error and caller cancellation."""
-        pending = asyncio.ensure_future(operation)
-        cancellation = None
-        while not pending.done():
-            try:
-                await asyncio.wait((pending,))
-            except asyncio.CancelledError as exc:
-                if cancellation is None:
-                    cancellation = exc
-        try:
-            return pending.result(), None, cancellation
-        except BaseException as exc:
-            return None, exc, cancellation
-
     async def _score_with_release_confirmation(self, data, on_release):
         models = self.multi_reward_model_manager
-        _, wake_error, primary_error = await self._settle_lifecycle(models.wake_up())
+        _, wake_error, primary_error = await settle_owned(models.wake_up())
         if wake_error is None and primary_error is None:
             try:
                 result = await self._compute_named_model_scores(data, preserve_scoring_error_on_cancel=True)
             except BaseException as exc:
                 primary_error = exc
 
-        _, sleep_error, sleep_cancellation = await self._settle_lifecycle(models.sleep())
+        _, sleep_error, sleep_cancellation = await settle_owned(models.sleep())
         if isinstance(primary_error, asyncio.CancelledError):
             sleep_cancellation = None
         released = wake_error is None and sleep_error is None

@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import secrets
+from collections.abc import Iterable
 from typing import Any
 
 import ray
@@ -39,6 +40,18 @@ from verl_omni.workers.config.reward import named_streaming_enabled
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
+    """Wait for submitted RPCs even if submitting a later one fails."""
+    refs = []
+    try:
+        for request in requests:
+            refs.append(request)
+    finally:
+        if refs:
+            ray.wait(refs, num_returns=len(refs))
+    ray.get(refs)
 
 
 @ray.remote
@@ -157,6 +170,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         uid = prompt["uid"]
         partition_id = "val" if trajectory["validate"] else "train"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
+        named = self.async_reward_client is not None and self.async_reward_client.requires_drain
         tasks = []
         try:
             config = self.rollout_config
@@ -192,6 +206,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 tasks.append(task)
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
+            tasks.clear()
             successes = [
                 (session_id, result)
                 for session_id, result in enumerate(results)
@@ -199,14 +214,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             ]
             errors = [result for result in results if isinstance(result, BaseException)]
             for error in errors:
-                logger.error(
-                    f"Error in _run_prompt for uid={uid}",
-                    exc_info=(type(error), error, error.__traceback__),
-                )
-            if self.async_reward_client is not None and self.async_reward_client.requires_drain:
-                for error in errors:
-                    if isinstance(error, ArtifactContractError):
-                        raise error
+                if named and isinstance(error, ArtifactContractError):
+                    raise error
+                logger.error("Session failed for uid=%s", uid, exc_info=error)
             # One put per prompt group instead of one per session: every TQ put
             # is a ZMQ roundtrip carrying the full image payload, and the
             # replay buffer waits for the whole group anyway, so per-session
@@ -225,12 +235,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag=tag)
         except Exception as e:
             logger.exception(f"Error in _run_prompt for uid={uid}: {e}")
-            if (
-                isinstance(e, ArtifactContractError)
-                and self.async_reward_client is not None
-                and self.async_reward_client.requires_drain
-                and self._fatal_reward_error is None
-            ):
+            if named and isinstance(e, ArtifactContractError) and self._fatal_reward_error is None:
                 self._fatal_reward_error = str(e)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -366,15 +371,14 @@ class DiffusionAgentLoopManagerTQ(AgentLoopManagerTQ):
         self.agent_loop_workers_class = DiffusionAgentLoopWorkerTQ
 
     async def _init_agent_loop_workers(self):
-        if named_streaming_enabled(self.config):
-            if not all(
-                callable(getattr(self.agent_loop_workers_class, method, None))
-                for method in ("raise_if_reward_failed", "close_reward_streaming")
-            ):
-                raise ValueError(
-                    "Named reward streaming requires agent workers with callable "
-                    "raise_if_reward_failed and close_reward_streaming methods"
-                )
+        if named_streaming_enabled(self.config) and not all(
+            callable(getattr(self.agent_loop_workers_class, method, None))
+            for method in ("raise_if_reward_failed", "close_reward_streaming")
+        ):
+            raise ValueError(
+                "Named reward streaming requires agent workers with callable "
+                "raise_if_reward_failed and close_reward_streaming methods"
+            )
         await super()._init_agent_loop_workers()
 
     def raise_if_reward_failed(self) -> None:
@@ -384,14 +388,8 @@ class DiffusionAgentLoopManagerTQ(AgentLoopManagerTQ):
     def generate_sequences(self, prompts: TensorDict) -> None:
         """Dispatch prompts and settle accepted RPCs before returning or raising."""
         chunks = prompts.chunk(len(self.agent_loop_workers))
-        requests = []
-        try:
-            for worker, chunk in zip(self.agent_loop_workers, chunks, strict=False):
-                requests.append(worker.generate_sequences.remote(chunk))
-        finally:
-            if requests:
-                ray.wait(requests, num_returns=len(requests))
-        ray.get(requests)
+        assignments = zip(self.agent_loop_workers, chunks, strict=False)
+        wait_for_agent_rpcs(worker.generate_sequences.remote(chunk) for worker, chunk in assignments)
 
 
 @auto_await

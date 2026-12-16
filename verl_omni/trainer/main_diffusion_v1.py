@@ -177,19 +177,14 @@ class DiffusionTaskRunnerV1:
         from verl_omni.agent_loop import create_diffusion_agent_loop_manager
 
         manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
+        create = create_diffusion_agent_loop_manager
         if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-            self.agent_loop_manager = agent_loop_manager_cls.create(
-                config=self.config,
-                llm_client=self.trainer.get_llm_client(),
-                reward_loop_worker_handles=self.trainer.get_reward_handles(),
-            )
-        else:
-            self.agent_loop_manager = create_diffusion_agent_loop_manager(
-                config=self.config,
-                llm_client=self.trainer.get_llm_client(),
-                reward_loop_worker_handles=self.trainer.get_reward_handles(),
-            )
+            create = load_class_from_fqn(manager_class_fqn, "AgentLoopManager").create
+        self.agent_loop_manager = create(
+            config=self.config,
+            llm_client=self.trainer.get_llm_client(),
+            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+        )
 
     def _close_agent_loops(self):
         if named_streaming_enabled(self.config):
@@ -228,15 +223,11 @@ class DiffusionTaskRunnerV1:
             finish_training_resources(self.trainer, config, tq.close, primary_error, self._close_agent_loops)
 
     def _close_reward_streaming(self):
+        from verl_omni.agent_loop.diffusion_agent_loop_tq import wait_for_agent_rpcs
+
         if self.agent_loop_manager is not None:
-            requests = []
-            try:
-                for worker in self.agent_loop_manager.agent_loop_workers:
-                    requests.append(worker.close_reward_streaming.remote())
-            finally:
-                if requests:
-                    ray.wait(requests, num_returns=len(requests))
-            ray.get(requests)
+            workers = self.agent_loop_manager.agent_loop_workers
+            wait_for_agent_rpcs(worker.close_reward_streaming.remote() for worker in workers)
 
 
 @hydra.main(config_path="./config", config_name="diffusion_trainer", version_base=None)

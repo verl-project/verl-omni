@@ -18,36 +18,30 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-__all__ = [
-    "await_owned",
-]
+__all__ = ["await_owned", "settle_owned"]
+
+
+async def settle_owned(awaitable: Any) -> tuple[Any, BaseException | None, asyncio.CancelledError | None]:
+    """Wait for completion and return the result, task error and first caller cancellation."""
+    task = asyncio.ensure_future(awaitable)
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+    try:
+        return task.result(), None, cancellation
+    except BaseException as exc:
+        return None, exc, cancellation
 
 
 async def await_owned(awaitable: Any, *, propagate: type[BaseException] | tuple[type[BaseException], ...] = ()) -> Any:
-    """Await ``awaitable`` to settlement, absorbing repeated cancellation of the awaiting task.
-
-    Use when the operation must run to completion once started, even if the task
-    awaiting it is cancelled: cancellation is absorbed until settlement, the
-    operation's outcome is then consumed, and ``CancelledError`` is re-raised.
-    Exceptions matching ``propagate`` take precedence over caller cancellation.
-    """
-    task = asyncio.ensure_future(awaitable)
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():
-                cancelled = True
-        except BaseException:
-            if not task.done():
-                raise
-    if cancelled:
-        try:
-            task.result()
-        except propagate:
-            raise
-        except BaseException:
-            pass
+    """Finish the operation before reporting cancellation. Errors in ``propagate`` take priority."""
+    result, error, cancellation = await settle_owned(awaitable)
+    if cancellation is not None and not isinstance(error, propagate):
         raise asyncio.CancelledError
-    return task.result()
+    if error is not None:
+        raise error
+    return result

@@ -31,7 +31,7 @@ __all__ = ["AsyncRewardClient", "create_async_reward_client", "merge_reward_outp
 
 
 def merge_reward_outputs(outputs: list[dict]) -> dict:
-    """Merge already weighted group results without weighting them a second time."""
+    """Sum weighted group scores and merge their metadata."""
     total = 0.0
     info = {}
     for output in outputs:
@@ -49,28 +49,25 @@ def merge_reward_outputs(outputs: list[dict]) -> dict:
 def create_async_reward_client(
     handles: list | dict | None, config: StreamingRewardConfig
 ) -> "AsyncRewardClient | None":
-    """Adapt manager-owned handles without changing legacy dispatch semantics."""
+    """Route a sample to one legacy worker or one replica per named group."""
     if handles is None:
         return None
     if isinstance(handles, list):
+        return AsyncRewardClient(lambda data: random.choice(handles).compute_score.remote(data))
 
-        async def score(data):
-            return await random.choice(handles).compute_score.remote(data)
-
-        return AsyncRewardClient(score)
+    retained = None
+    if config.extra_fields is not None:
+        retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
 
     async def score(data):
         if len(data) != 1:
             raise ValueError(f"Streaming rewards require one sample, got {len(data)}")
-        if config.extra_fields is not None and "tool_extra_fields" in data.non_tensor_batch:
-            retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
-            projected = [
-                {key: value for key, value in fields.items() if key in retained or key.startswith(ARTIFACT_PREFIX)}
-                for fields in data.non_tensor_batch["tool_extra_fields"]
-            ]
+        if retained is not None and "tool_extra_fields" in data.non_tensor_batch:
+            fields = data.non_tensor_batch["tool_extra_fields"][0]
+            projected = {k: v for k, v in fields.items() if k in retained or k.startswith(ARTIFACT_PREFIX)}
             data = DataProto(
                 batch=data.batch,
-                non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array(projected, dtype=object)},
+                non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array([projected], dtype=object)},
                 meta_info=data.meta_info,
             )
         selected = {name: (random.choice(workers),) for name, workers in handles.items()}
@@ -81,7 +78,7 @@ def create_async_reward_client(
 
 
 class AsyncRewardClient:
-    """Score through existing reward workers; protect admitted named requests until drain."""
+    """Track in-flight scores for one agent worker."""
 
     def __init__(self, score: Callable[[DataProto], Awaitable[dict]], config: StreamingRewardConfig | None = None):
         self._score = score
@@ -97,7 +94,7 @@ class AsyncRewardClient:
 
     @asynccontextmanager
     async def sample_slot(self):
-        """Bound generation through scoring, so completed media cannot queue without a limit."""
+        """Hold one slot from generation through score completion."""
         if self._slots is None:
             yield
         else:
@@ -107,7 +104,7 @@ class AsyncRewardClient:
                 yield
 
     async def compute_score(self, data: DataProto) -> dict:
-        """Score a sample; the generation caller owns sample_slot()."""
+        """Score a sample within the caller's sample_slot()."""
         if self._slots is None:
             return await self._score(data)
         if self._closed:
@@ -121,6 +118,6 @@ class AsyncRewardClient:
                 self._pending.remove(task)
 
     async def close(self) -> None:
-        """Fence new submissions and wait for accepted group RPCs to settle."""
+        """Stop accepting samples and wait for pending scores."""
         self._closed = True
         await await_owned(asyncio.gather(*self._pending, return_exceptions=True))
