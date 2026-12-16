@@ -214,8 +214,11 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
 `timeout` (default `120` seconds per attempt), `max_retries` (default `2`) and
 `retry_backoff` (default `0.5` seconds, doubled after each failed attempt) also
 go under `kwargs`. The client retries timeouts, connection errors and HTTP 5xx
-responses, and fails at once on other HTTP errors and malformed replies. Invalid
-metadata raises `ValueError` before any request is sent. With `required` unset
-(`false`), a failed sample scores `0` and training continues; set
-`required=true` to stop instead. The client unpickles the server's reply, so
-point `server_url` only at a server you run.
+responses, and fails at once on other HTTP errors and on malformed or
+out-of-range replies. Invalid metadata raises `ValueError` before any request
+is sent. With `required` unset (`false`), a failed sample scores `0` and
+training continues; set `required=true` to stop instead. A missing or invalid
+decoded image is the exception: it raises `ArtifactContractError`, which stops
+training even when `required` is unset, so a rollout without an image never
+silently scores `0`. The client unpickles the server's reply, so point
+`server_url` only at a server you run.
