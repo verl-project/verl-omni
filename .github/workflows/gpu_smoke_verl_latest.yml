@@ -81,7 +81,7 @@ jobs:
         continue-on-error: true
         run: |
           ray stop --force
-          bash tests/gpu_smoke/run_gpu_smoke_tests.sh --num-gpus 8
+          bash tests/gpu_smoke/run_gpu_smoke_tests.sh
 
   cleanup:
     runs-on: ubuntu-latest
