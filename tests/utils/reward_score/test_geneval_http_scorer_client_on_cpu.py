@@ -197,6 +197,8 @@ async def test_compute_score_retries_a_dead_server_then_fails():
         (pickle.dumps({"scores": [0.5, 0.25], "strict_rewards": [0.0, 1.0]}), "one value in 'scores'"),
         (pickle.dumps({"scores": ["high"], "strict_rewards": [0.0]}), "non-numeric"),
         (pickle.dumps({"scores": [float("nan")], "strict_rewards": [0.0]}), "non-finite"),
+        (pickle.dumps({"scores": [1.5], "strict_rewards": [1.0]}), "above 1"),
+        (pickle.dumps({"scores": [0.5], "strict_rewards": [0.5]}), "other than 0 or 1"),
     ],
 )
 def test_read_reply_rejects_malformed_bodies(body, reason):
@@ -207,3 +209,8 @@ def test_read_reply_rejects_malformed_bodies(body, reason):
 def test_read_reply_keeps_negative_partial_scores():
     # Finding 5 of 2 requested objects scores 1 - |2 - 5| / 2 = -0.5; Flow-GRPO trains on it unchanged.
     assert _read_geneval_reply(_reply(-0.5, 0.0)) == (-0.5, 0.0)
+
+
+def test_read_reply_keeps_perfect_scores():
+    # The upper bounds are inclusive: a perfect image scores 1.0 on both values.
+    assert _read_geneval_reply(_reply(1.0, 1.0)) == (1.0, 1.0)

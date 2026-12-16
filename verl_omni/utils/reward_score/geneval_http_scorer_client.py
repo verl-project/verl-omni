@@ -126,6 +126,10 @@ def _read_geneval_reply(body: bytes) -> tuple[float, float]:
             raise RuntimeError(f"GenEval server returned a non-finite {key!r}: {value}")
         values.append(value)
     score, strict = values
+    if score > 1.0:  # every part of the partial score is at most 1, so their mean is too
+        raise RuntimeError(f"GenEval server returned a partial score above 1: {score}")
+    if strict not in (0.0, 1.0):
+        raise RuntimeError(f"GenEval server returned a strict result other than 0 or 1: {strict}")
     return score, strict
 
 
