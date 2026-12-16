@@ -14,8 +14,7 @@
 """Launcher contract test for the MiniCPM-o 4.5 thinker GSPO collocated-sync smoke.
 
 Pins the wiring the smoke shares with the production recipe
-(examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh)
-plus the deviations the GPU CI environment forces (the sdpa attention pin),
+(examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh),
 not the tunable hyperparameters.
 """
 
@@ -41,10 +40,10 @@ def test_smoke_wires_the_minicpm_path():
     settings = _active_settings()
 
     # Model and rollout: remote-code load, the AR pipeline, and its engine stack.
-    # GPU CI ships no flash-attn while OmniModelConfig defaults the actor attention
-    # to flash_attention_2, so the smoke pins sdpa like the Qwen3-Omni smoke.
     assert "actor_rollout_ref.model.trust_remote_code=True" in settings
-    assert "+actor_rollout_ref.model.override_config.attn_implementation=sdpa" in settings
+    # GPU CI installs the fa2 extra, so the smoke runs OmniModelConfig's flash_attention_2
+    # default like the recipe instead of pinning an attention backend.
+    assert not any("override_config.attn_implementation=" in line for line in settings)
     assert '+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name="minicpmo_4_5"' in settings
     assert '+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.output_mode="ar"' in settings
     assert "actor_rollout_ref.rollout.load_format=safetensors" in settings

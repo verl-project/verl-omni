@@ -69,7 +69,7 @@ jobs:
         run: |
           export UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
           git config --global http.postBuffer 524288000 || true
-          uv pip install --system --break-system-packages -e ".[gpu,dev,audio,omni,ocr]"
+          uv pip install --system --break-system-packages -e ".[gpu,dev,audio,omni,ocr,fa2]"
           uv pip install --system --break-system-packages --no-deps --reinstall "verl @ git+https://github.com/verl-project/verl.git@main"
           uv pip install --system --break-system-packages --no-deps \
             "boogu-image @ git+https://github.com/boogu-project/Boogu-Image.git@$(cat .github/boogu_image_pin.txt)"
