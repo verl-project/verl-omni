@@ -29,6 +29,19 @@ MEDIA_ARTIFACT_METADATA_FIELDS = frozenset(
 )
 
 
+def group_index_from_uid(uid: np.ndarray) -> tuple[torch.Tensor, int]:
+    """Number prompts ``0, 1, ...`` in order of first appearance of their ``uid``.
+
+    Returns:
+        ``(group_index, num_groups)`` with ``group_index`` an int64 tensor of shape ``(B,)``.
+    """
+    _, first, inverse = np.unique(np.asarray(uid), return_index=True, return_inverse=True)
+    rank = np.empty_like(first)
+    rank[np.argsort(first, kind="stable")] = np.arange(first.size)
+    group_index = torch.from_numpy(rank[inverse.reshape(-1)].astype(np.int64))
+    return group_index, int(first.size)
+
+
 def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
     """Read the score tensor and the per-example fields declared by the reward worker."""
     keys = batch.meta_info.get("reward_extra_keys", [])

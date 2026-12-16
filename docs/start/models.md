@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/11/2026.
+Last updated: 12/15/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -49,6 +49,7 @@ requirements.
 | Mix-GRPO | `examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh` | 4×GPU |
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
+| [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
 
 **Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
 
@@ -84,6 +85,17 @@ For dataset layout, launch overrides, and sequence-parallel constraints, see
 **Reward model:** PickScore (`yuvalkirstain/PickScore_v1`) — CLIP preference
 scorer, async workers (default 4). PickScore measures instruction/image
 alignment and does not directly enforce source-image preservation.
+
+### Qwen-Image 2.1
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) |
+| **Modality** | Text → Image and Text + Image → Image |
+| **Trainer** | DiffusionNFT LoRA (V1 sync, FSDP2) |
+| **Condition images** | Zero for text-to-image or one to four ordered references for editing |
+| **Reward** | Qwen3-VL OCR judge for text rendering, PickScore for editing |
+| **Example** | [Qwen-Image 2.1 DiffusionNFT training](../examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md) |
 
 ### Stable Diffusion 3.5 Medium
 
@@ -468,6 +480,7 @@ trainer's README in `examples/`.
 | OmniNFT | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionART](../algo/diffusionart.md) | WIP | — | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 

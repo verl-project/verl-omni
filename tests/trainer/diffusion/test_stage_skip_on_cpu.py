@@ -588,6 +588,24 @@ def test_compare_script_fails_when_nothing_is_comparable(tmp_path):
     assert "no comparable" in result.stdout
 
 
+def test_diffusion_rollout_publish_failure_raises_and_leaves_cache_miss(tmp_path, monkeypatch):
+    skip = DiffusionRolloutSkip(
+        OmegaConf.create({"enable": True, "dump_dir": str(tmp_path), "steps": [1], "action": "cache"}),
+        make_config(tmp_path),
+    )
+    replace = Path.replace
+
+    def fail_metadata_publish(path, target):
+        if path.name == "meta.json":
+            raise OSError("disk full")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_metadata_publish)
+    with pytest.raises(OSError, match="disk full"):
+        skip.prepare_data(step=1, result=_batch())
+    assert not skip.meet_precondition(1, None)
+
+
 def test_diffusion_rollout_skip_restamps_input_metadata(tmp_path, reset_skip_manager):
     config = OmegaConf.create(
         {

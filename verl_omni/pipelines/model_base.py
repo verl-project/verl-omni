@@ -118,6 +118,9 @@ class DiffusionModelBase(ABC):
     # Adapter used for the detached loss-reference prediction.
     old_policy_adapter: str = "old"
 
+    # Whether the loss consumes the adapter-disabled ``ref_forward_prediction``; ``False`` skips that forward.
+    uses_reference_prediction: bool = True
+
     @classmethod
     def forward_reference(cls, module, model_config, model_inputs, negative_model_inputs):
         """Forward for the adapter-disabled pretrained reference."""
@@ -700,6 +703,7 @@ class OmniModelBase(ABC):
 
     _registry: dict[tuple[str, str], type["OmniModelBase"]] = {}
     auto_model_class: Any = None
+    supports_proximal_anchor_reuse: bool = False
 
     @classmethod
     def register(cls, architecture: str, stage: str = "thinker"):

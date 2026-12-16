@@ -236,8 +236,8 @@ class NativeRewardExecutor:
                 )
             self._inflight += 1
             self._idle.clear()
-            model = self._model
-        return await await_owned(self._infer_owned(model, args, kwargs))
+            inference = self._infer_owned(self._model, args, kwargs)
+        return await await_owned(inference)
 
     async def _wake_up(self) -> None:
         async with self._lifecycle_lock:
@@ -358,21 +358,23 @@ class NativeRewardExecutor:
         if self._supports_cpu_offload(self._model):
             await self._call(self._model.sleep)
         else:
-            await self._drop_model(self._model)
+            await self._drop_model()
 
     async def _sleep_legacy_model(self) -> None:
         """Park the frozen ``infer()`` adapter — dropped at post-window cleanup (#723)."""
         if self._supports_cpu_offload(self._model):
             await self._call(self._model.sleep)
         else:
-            await self._drop_model(self._model)
+            await self._drop_model()
 
-    async def _drop_model(self, model) -> None:
+    async def _drop_model(self) -> None:
         """Dispose weights that cannot be parked on the host; the microbatcher goes with them."""
-        self._model = None
+        model, self._model = self._model, None
         self._microbatcher = None
         self._close_failed = True
-        await self._dispose(model)
+        await self._close_model(model)
+        del model
+        gc.collect()
         self._close_failed = False
 
     async def _close(self) -> None:
@@ -384,49 +386,45 @@ class NativeRewardExecutor:
             async with self._lock:
                 self._awake = False
                 self._closed = True
-            # Detach and mark failed up front: any failure below must leave the
-            # accurate failed-cleanup state, not a resident model reporting closed.
-            model, self._model = self._model, None
             self._close_failed = True
-            if self._microbatcher is not None:
-                # Same ordering as sleep: unaccepted work fails before the idle wait.
-                await self._microbatcher.close()
-            await self._idle.wait()
-            await self._teardown(model)
+            await self._teardown()
             self._close_failed = False
 
     async def _fail_closed(self) -> None:
         async with self._lock:
             self._awake = False
             self._closed = True
-        model, self._model = self._model, None
-        if model is None and self._close_failed:
+        if self._model is None and self._close_failed:
             return
         self._close_failed = True
         try:
-            await self._teardown(model)
+            await self._teardown()
         except BaseException:
             logger.exception("Failed to clean up native reward model %s", self.spec.name)
         else:
             self._close_failed = False
 
-    async def _teardown(self, model) -> None:
-        """Close the microbatcher (scorer path), dispose the model, clear the accelerator cache."""
+    async def _teardown(self) -> None:
+        """Drain accepted work before taking the shared device lock for cleanup."""
+        model, self._model = self._model, None
         microbatcher, self._microbatcher = self._microbatcher, None
         if microbatcher is not None:
             await microbatcher.close()
+            del microbatcher  # Its bound score_batch method retains the model.
+        await self._idle.wait()
         async with self._forward_lock or nullcontext():
-            await self._dispose(model)
+            await self._close_model(model)
+            del model
+            gc.collect()
             if self.spec.device_type != "cpu":
                 _empty_accelerator_cache()
 
     @classmethod
-    async def _dispose(cls, model) -> None:
+    async def _close_model(cls, model) -> None:
         if model is not None:
             close = getattr(model, "close", None)
             if callable(close):
                 await cls._call(close)
-        gc.collect()
 
     @staticmethod
     def _supports_cpu_offload(model) -> bool:

@@ -272,25 +272,20 @@ class DiffusionRolloutSkip(StageSkip):
 
     def prepare_data(self, step: int, result: DataProto | tuple[DataProto, DataProto], *args, **kwargs) -> None:
         directory = self._role_dir() / str(step)
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=directory) as tmp:
-                staging = Path(tmp)
-                if self.composite:
-                    torch.save(result, staging / self.filename)
-                else:
-                    result.save_to_disk(staging / self.filename)
-                (staging / "meta.json").write_text(json.dumps({"global_steps": step}))
-                # When repairing an incomplete cache, publish its missing file last.
-                names = (self.filename, "meta.json")
-                if (directory / "meta.json").is_file():
-                    names = ("meta.json", self.filename)
-                for name in names:
-                    (staging / name).replace(directory / name)
-        except Exception as exc:
-            logger.warning(
-                "Could not cache V0 rollout at step %s in %s: %s: %s", step, directory, type(exc).__name__, exc
-            )
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as tmp:
+            staging = Path(tmp)
+            if self.composite:
+                torch.save(result, staging / self.filename)
+            else:
+                result.save_to_disk(staging / self.filename)
+            (staging / "meta.json").write_text(json.dumps({"global_steps": step}))
+            # When repairing an incomplete cache, publish its missing file last.
+            names = (self.filename, "meta.json")
+            if (directory / "meta.json").is_file():
+                names = ("meta.json", self.filename)
+            for name in names:
+                (staging / name).replace(directory / name)
 
     def warp_function(self, step: int, func: Callable, *args, **kwargs) -> DataProto | tuple[DataProto, DataProto]:
         load_step = step if self.action == StageAction.CACHE else self._find_latest_step(step)

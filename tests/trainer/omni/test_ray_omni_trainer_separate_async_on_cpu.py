@@ -87,7 +87,7 @@ def test_init_tokenizer_wires_omni_model_config():
     trainer = OmniPPOTrainerSeparateAsync.__new__(OmniPPOTrainerSeparateAsync)
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"model": {"path": "/dummy"}}})
 
-    fake_cfg = SimpleNamespace(tokenizer="fake_tok", processor="fake_proc")
+    fake_cfg = SimpleNamespace(tokenizer="fake_tok", processor="fake_proc", architecture="fake_arch")
     with patch(
         "verl_omni.trainer.omni.ray_omni_trainer_separate_async.omega_conf_to_dataclass",
         return_value=fake_cfg,
@@ -96,6 +96,7 @@ def test_init_tokenizer_wires_omni_model_config():
 
     assert trainer.tokenizer == "fake_tok"
     assert trainer.processor == "fake_proc"
+    assert trainer._model_architecture == "fake_arch"
 
 
 class TestLoraAwareWiring:
