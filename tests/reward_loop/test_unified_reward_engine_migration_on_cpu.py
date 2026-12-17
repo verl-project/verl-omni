@@ -13,11 +13,11 @@
 # limitations under the License.
 """CPU regression and parity checks for the UnifiedReward 2.0 named-engine path.
 
-Shipped DualGRPO joint training uses the async-reward recipe
+Shipped DualGRPO joint training still has an async-reward recipe
 (``reward.reward_model.enable=True`` with a dedicated resource pool) until
-named-model streaming lands. Named-engine scoring parity is covered with a
-synthetic colocated config so the manager contract stays tested without a
-shipped colocated recipe.
+named-model streaming lands. The V1 LoRA DualGRPO launcher already ships a
+colocated named-engine recipe (``reward.models.unified_reward``). Named-engine
+scoring parity is also covered with a synthetic colocated config.
 """
 
 from __future__ import annotations
@@ -69,6 +69,11 @@ EXPECTED_UNIFIED_TOP_P = 1.0
 DEFERRED_STREAMING_SCRIPT_RELPATHS = frozenset(
     {
         "examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh",
+    }
+)
+NAMED_ENGINE_SCRIPT_RELPATHS = frozenset(
+    {
+        "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh",
     }
 )
 
@@ -226,7 +231,8 @@ def test_repo_drift_guard_covers_all_unified_reward_training_scripts():
             if "compute_score_unified_reward" in text:
                 discovered.add(script.relative_to(ROOT).as_posix())
 
-    assert discovered == DEFERRED_STREAMING_SCRIPT_RELPATHS
+    assert discovered == DEFERRED_STREAMING_SCRIPT_RELPATHS | NAMED_ENGINE_SCRIPT_RELPATHS
+    assert DEFERRED_STREAMING_SCRIPT_RELPATHS.isdisjoint(NAMED_ENGINE_SCRIPT_RELPATHS)
 
 
 def _sample_image_dataproto() -> DataProto:

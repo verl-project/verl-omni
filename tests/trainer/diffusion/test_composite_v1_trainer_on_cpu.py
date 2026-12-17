@@ -262,6 +262,38 @@ def test_ar_only_step_skips_dit_infer_and_update(monkeypatch):
     assert trainer.freeze_diffusion is True
 
 
+@pytest.mark.parametrize("global_std", [True, False])
+def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
+    """``_balance_batch`` pad copies must not enter AR GRPO stats or carry nonzero advantages."""
+    trainer = make_trainer(
+        composite_overrides(
+            f"algorithm.global_std={str(global_std).lower()}",
+            "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+        )
+    )
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+
+    def ar_rollout_batch():
+        return DataProto.from_dict(
+            tensors={
+                "rm_scores": torch.tensor([[1.0], [0.0], [0.5], [0.25], [0.75], [0.1]]),
+                "old_log_probs": torch.zeros(6, 3),
+                "responses": torch.zeros(6, 3, dtype=torch.long),
+            },
+            non_tensors={"uid": np.array(["p0", "p0", "p1", "p1", "p2", "p2"], dtype=object)},
+        )
+
+    expected = trainer._compute_ar_advantage(ar_rollout_batch()).batch["advantages"]
+    # samples_per_prompt=m=2 -> actor_global_mini_batch_size=4; dp_size=4; 6%4=2 -> pad to 8.
+    padded = trainer._balance_batch(ar_rollout_batch(), {}, samples_per_prompt=2)
+    advantage_batch = trainer._compute_ar_advantage(padded)
+    advantages = advantage_batch.batch["advantages"]
+
+    torch.testing.assert_close(advantages[:6], expected)
+    assert torch.all(advantages[6:] == 0.0)
+    assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
+
+
 @pytest.mark.parametrize(
     ("extra", "match"),
     [

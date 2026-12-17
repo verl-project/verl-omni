@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .agent_loop import LTX2CompositeSingleTurnAgentLoop  # registers ltx2_composite_single_turn_agent
 from .ar_training_adapter import LTX23DualGRPOAR
 from .diffusers_training_adapter import LTX23DualGRPO
 from .vllm_omni_rollout_adapter import LTX23PipelineWithDualLogProb
@@ -21,5 +20,4 @@ __all__ = [
     "LTX23DualGRPO",
     "LTX23DualGRPOAR",
     "LTX23PipelineWithDualLogProb",
-    "LTX2CompositeSingleTurnAgentLoop",
 ]

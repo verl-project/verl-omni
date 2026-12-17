@@ -20,17 +20,14 @@ data_train_path=$WORKSPACE/data/r2i_bench/qwen_image/train.parquet
 data_test_path=$WORKSPACE/data/r2i_bench/qwen_image/test.parquet
 
 model_name=Qwen/Qwen-Image
-DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-2b
 
 NUM_GPUS_ACTOR_ROLLOUT_REWARD=${NUM_GPUS:-4}
 NUM_NODES=${NUM_NODES:-1}
 ACTOR_SP=$NUM_GPUS_ACTOR_ROLLOUT_REWARD
 ROLLOUT_TP=2
-REWARD_TP=$NUM_GPUS_ACTOR_ROLLOUT_REWARD
 IMAGE_RESOLUTION=512
 
 ENGINE=vllm_omni
-REWARD_ENGINE=vllm
 # Step-wise continuous batching (mutually exclusive with request-level packing).
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-256}
 
@@ -97,14 +94,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.step_execution=False \
     ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.max_num_seqs=${MAX_NUM_SEQS} \
     reward.num_workers=1 \
-    reward.reward_model.enable=True \
-    reward.reward_model.enable_resource_pool=False \
-    reward.reward_model.n_gpus_per_node=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP)) \
-    reward.reward_model.nnodes=1 \
-    reward.reward_model.model_path=$DIT_REWARD_MODEL_NAME \
-    reward.reward_model.rollout.name=$REWARD_ENGINE \
-    reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP \
-    reward.reward_model.rollout.gpu_memory_utilization=0.3 \
+    reward.reward_model.enable=False \
     reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
     reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \

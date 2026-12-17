@@ -622,8 +622,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
 
                 tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
-                if self._is_composite:
-                    self._clear_composite_ar_rows(batch, m=int(self.config.actor_rollout_ref.rollout.m))
+                self._clear_composite_ar_rows_for_step(batch)
                 sidecar = getattr(self, "_step_sidecar", None)
                 if sidecar is not None:
                     sidecar.evict(batch.partition_id, batch.keys)
@@ -1638,8 +1637,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             # pad_dataproto_to_divisor pads by duplicating real rows, uid included,
             # which would skew rollout correction and group advantage statistics and
             # carry real advantages into the unmasked FlowGRPO loss mean. Mark the
-            # duplicated tail so rollout correction and _compute_advantage leave it
-            # out of batch statistics and zero its outputs.
+            # duplicated tail so rollout correction, _compute_advantage, and
+            # _compute_ar_advantage leave it out of batch statistics and zero its outputs.
             data, pad_size = pad_dataproto_to_divisor(data, size_divisor=batch_multiple)
             is_pad = np.zeros(len(data), dtype=bool)
             is_pad[-pad_size:] = True
@@ -1870,6 +1869,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             raise ValueError(f"Composite AR partition returned {len(ar_batch)} rows for {len(keys)} trace keys.")
         return ar_batch
 
+    def _clear_composite_ar_rows_for_step(self, batch_meta: KVBatchMeta) -> None:
+        if self._is_composite:
+            self._clear_composite_ar_rows(batch_meta, m=int(self.config.actor_rollout_ref.rollout.m))
+
     def _clear_composite_ar_rows(self, batch_meta: KVBatchMeta, *, m: int) -> None:
         uids = self._composite_prompt_uids(batch_meta)
         keys = composite_ar_row_keys(uids, m)
@@ -1925,7 +1928,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         ar_batch.meta_info["reward_extra_keys"] = ar_reward_extra_keys
 
     def _compute_ar_advantage(self, ar_batch: DataProto) -> DataProto:
-        """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens."""
+        """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens.
+
+        Rows padded by ``_balance_batch`` are left out of the advantage statistics and get zero advantages.
+        """
         ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
         ar_scores = ar_reward_tensor
         # Outcome reward is one scalar per AR row. Collapse accidental trailing
@@ -1942,17 +1948,35 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             ar_batch.non_tensor_batch.update(
                 {key: np.array(value) for key, value in ar_reward_extra_infos_dict.items()}
             )
+
+        is_pad = ar_batch.non_tensor_batch.pop("_balance_is_pad", None)
+        advantage_data = ar_batch
+        if is_pad is not None:
+            batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in ar_batch.batch]
+            advantage_data = ar_batch.select(batch_keys=batch_keys, non_tensor_batch_keys=["uid"])
+            advantage_data = advantage_data.select_idxs(~is_pad)
+
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
-        ar_batch = compute_advantage(
-            ar_batch,
+        advantage_data = compute_advantage(
+            advantage_data,
             adv_estimator=self.config.algorithm.adv_estimator,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             global_std=self.config.algorithm.global_std,
             config=self.config.algorithm,
         )
         response_length = ar_batch.batch["old_log_probs"].shape[1]
-        ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()
-        ar_batch.batch["returns"] = ar_batch.batch["returns"].expand(-1, response_length).contiguous()
+        if is_pad is None:
+            ar_batch = advantage_data
+            ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()
+            ar_batch.batch["returns"] = ar_batch.batch["returns"].expand(-1, response_length).contiguous()
+            return ar_batch
+
+        is_real = torch.from_numpy(~is_pad)
+        for key in ("advantages", "returns"):
+            real_values = advantage_data.batch[key]
+            values = real_values.new_zeros((len(ar_batch), *real_values.shape[1:]))
+            values[is_real.to(values.device)] = real_values
+            ar_batch.batch[key] = values.expand(-1, response_length).contiguous()
         return ar_batch
 
     def _attach_diffusion_sample_rewards(self, data: DataProto) -> DataProto:
@@ -2070,9 +2094,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 data = self._attach_diffusion_sample_rewards(data)
             else:
                 data = self._compute_advantage(data)
-                data = self._zero_pad_row_advantages(data)
             ar_batch = self._compute_ar_advantage(ar_batch)
-            ar_batch = self._zero_pad_row_advantages(ar_batch)
 
         with marked_timer("update_actor", timing_raw, color="red"):
             ar_actor_output = self._update_ar_actor(ar_batch)
