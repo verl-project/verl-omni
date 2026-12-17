@@ -63,8 +63,9 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
 #   temperature 1.
 # - use_kl_loss=false: the reference-KL regularizer is dropped — the OPD
 #   objective is itself a KL toward the frozen teacher. The ``ref.*`` block
-#   still configures the teacher worker (engine shape, CPU offload between
-#   scoring passes) because the teacher derives its config from it.
+#   still configures the teacher worker (engine shape, sharded weights
+#   streaming through the pinned engine's own CPUOffloadPolicy) because the
+#   teacher derives its config from it.
 # - The teacher must share the student's tokenizer, special-token ids, and
 #   codec vocabulary ; an identical checkpoint is a numerical
 #   consistency smoke test, not a distillation result.
@@ -159,8 +160,6 @@ export VERL_OMNI_DUPLEX_MAX_SESSIONS="${VERL_OMNI_DUPLEX_MAX_SESSIONS:-${NUM_AGE
     actor_rollout_ref.ref.fsdp_config.model_dtype=float32 \
     actor_rollout_ref.ref.fsdp_config.dtype=bfloat16 \
     '+actor_rollout_ref.ref.fsdp_config.mixed_precision={param_dtype:bf16,reduce_dtype:fp32,buffer_dtype:fp32}' \
-    actor_rollout_ref.ref.fsdp_config.param_offload=true \
-    actor_rollout_ref.ref.fsdp_config.optimizer_offload=true \
     actor_rollout_ref.ref.fsdp_config.use_orig_params=true \
     distillation.enabled=true \
     distillation.nnodes=1 \

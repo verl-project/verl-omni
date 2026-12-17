@@ -118,22 +118,31 @@ def test_duplex_teacher_columns_fail_closed_on_nonfinite_score():
         _duplex_teacher_columns(log_probs, input_ids)
 
 
-def test_duplex_opd_recipe_agent_loop_manager_is_addressable():
-    from verl_omni.agent_loop.duplex_opd_agent_loop import DuplexOPDAgentLoopManagerTQ
-
-    assert DuplexOPDAgentLoopManagerTQ.__name__ == "DuplexOPDAgentLoopManagerTQ"
-    # The recipe selects it by fully-qualified name; keep the path in sync.
-    import verl_omni.agent_loop.duplex_opd_agent_loop as module
-
-    assert f"{module.__name__}.{DuplexOPDAgentLoopManagerTQ.__name__}" == (
-        "verl_omni.agent_loop.duplex_opd_agent_loop.DuplexOPDAgentLoopManagerTQ"
-    )
-
-
 def test_duplex_agent_loop_worker_never_requests_an_engine_teacher():
     import asyncio
 
-    from verl_omni.agent_loop.duplex_opd_agent_loop import DuplexOPDAgentLoopWorker
+    # The recipe selects the manager by fully-qualified override, not by a
+    # direct import: resolve that launch wiring the same way the trainer does,
+    # so a recipe pointing Hydra at the wrong manager fails right here. The
+    # manager this resolves to spawns the duplex-OPD worker exercised below.
+    from verl.utils.import_utils import load_class_from_fqn
+
+    from verl_omni.agent_loop.duplex_opd_agent_loop import (
+        DuplexOPDAgentLoopManagerTQ,
+        DuplexOPDAgentLoopWorker,
+    )
+
+    trainer = _trainer_with_overrides(
+        DUPLEX_OVERRIDES
+        + [
+            "+actor_rollout_ref.rollout.agent.agent_loop_manager_class="
+            "verl_omni.agent_loop.duplex_opd_agent_loop.DuplexOPDAgentLoopManagerTQ"
+        ]
+    )
+    manager_fqn = trainer.config.actor_rollout_ref.rollout.agent.agent_loop_manager_class
+    resolved = load_class_from_fqn(manager_fqn, "AgentLoopManager")
+    assert resolved is DuplexOPDAgentLoopManagerTQ
+    assert DuplexOPDAgentLoopWorker.__module__ == DuplexOPDAgentLoopManagerTQ.__module__
 
     worker = DuplexOPDAgentLoopWorker.__new__(DuplexOPDAgentLoopWorker)
 

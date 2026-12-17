@@ -660,11 +660,13 @@ def build_omni_teacher_training_config(
         # teacher engine must run fsdp2 whatever the ref block says. The model
         # itself is fully frozen (``frozen_model``: the adapter freezes every
         # parameter at configure time, so the unsharded towers satisfy FSDP2's
-        # frozen-required contract without LoRA's peft freezing). And the
-        # teacher owns its dedicated GPUs: keep it resident there — param
-        # offload juggles devices around the forward_only engine's to() no-op
-        # and strands the replay's mel features off the (auto-loaded) weights'
-        # device.
+        # frozen-required contract without LoRA's peft freezing). The config's
+        # offload flags are reset here because they describe whole-module
+        # residency the pinned engine does not follow: the FSDP2 engine
+        # installs its own CPUOffloadPolicy for a forward-only teacher, so the
+        # sharded weights still stream from CPU, while the unsharded encoder
+        # towers stay resident on the teacher's dedicated GPUs next to the
+        # replay's mel features.
         config.ref.strategy = "fsdp2"
         config.ref.fsdp_config.param_offload = False
         config.ref.fsdp_config.optimizer_offload = False
