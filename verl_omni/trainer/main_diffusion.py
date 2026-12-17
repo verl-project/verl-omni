@@ -147,6 +147,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
+    validate_config(config)
     warn_deprecated_reward_config(config)
     streaming_reward_enabled(config)
     enable_rl_insight(config)
