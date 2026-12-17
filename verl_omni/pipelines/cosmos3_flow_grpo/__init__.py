@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cosmos3 T2I and first-frame I2V FlowGRPO shared utilities."""
+"""Cosmos3 T2I and first-frame I2V FlowGRPO adapters."""
 
-__all__: list[str] = []
+from .diffusers_training_adapter import Cosmos3FlowGRPO
+from .vllm_omni_rollout_adapter import Cosmos3FlowGRPOPipeline
+
+__all__ = [
+    "Cosmos3FlowGRPO",
+    "Cosmos3FlowGRPOPipeline",
+]
