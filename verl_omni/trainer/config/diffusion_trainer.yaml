@@ -263,6 +263,10 @@ trainer:
   # diffusion-only runs.
   train_ar: false
 
+  # Take the old log-probs of each step's first mini-batch from its own training forward instead of a separate one.
+  # V1 policy-gradient trainers with an FSDP actor only; see docs/start/diffusion_v1.md.
+  reuse_proximal_anchor: false
+
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
   v1:
 

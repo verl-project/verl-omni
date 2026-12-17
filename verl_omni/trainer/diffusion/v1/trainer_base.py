@@ -79,6 +79,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     old_policy_decay,
+    reuse_proximal_anchor,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
     validate_distillation_config,
@@ -246,6 +247,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.skip_old_log_prob = skip_old_log_prob(config)
         if self.skip_old_log_prob:
             logger.info("The actor loss reads no log-probs; skipping the old_log_prob stage.")
+        self.reuse_proximal_anchor = reuse_proximal_anchor(config)
         self._teacher_one_step_off = self.use_teacher_policy and self.distillation_config.scheduler == "one_step_off"
         self._pending_teacher_batch = None
         self.replay_buffer = self._build_replay_buffer()
@@ -804,11 +806,24 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if bypass_recomputing_logprobs:
             apply_bypass_mode_to_diffusion_batch(data)
         elif not self.skip_old_log_prob:
-            with marked_timer("old_log_prob", timing_raw, color="blue"):
-                old_log_prob = self._compute_old_log_prob(data)
-                metrics.update(old_log_prob.meta_info.pop("metrics", {}))
-                data = data.union(old_log_prob)
-            assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+            reused = self._proximal_anchor_rows(data)
+            if self.reuse_proximal_anchor:
+                metrics["actor/proximal_anchor_reused"] = 0.0 if reused is None else float(reused.mean())
+            if reused is None or not reused.all():
+                with marked_timer("old_log_prob", timing_raw, color="blue"):
+                    old_log_prob = self._compute_old_log_prob(data if reused is None else data.select_idxs(~reused))
+                    metrics.update(old_log_prob.meta_info.pop("metrics", {}))
+                    if reused is not None:
+                        anchor = {}
+                        for key, value in old_log_prob.batch.items():
+                            anchor[key] = value.new_zeros((len(data), *value.shape[1:]))
+                            anchor[key][torch.from_numpy(~reused)] = value
+                        old_log_prob = DataProto.from_dict(tensors=anchor)
+                    data = data.union(old_log_prob)
+                assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+            if reused is not None:
+                num_timesteps = data.batch["all_timesteps"].shape[1]
+                data.batch["reuse_proximal_anchor"] = torch.from_numpy(reused)[:, None].repeat(1, num_timesteps)
 
         data = self._apply_rollout_correction(
             data,
@@ -1630,6 +1645,23 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.non_tensor_batch["_balance_is_pad"] = is_pad
         return data
 
+    def _proximal_anchor_rows(self, data: DataProto) -> np.ndarray | None:
+        """Return a ``(B,)`` mask of the rows whose own training forward supplies the proximal anchor.
+
+        These are the rows of each rank's first mini-batch, which run before any optimizer step. Dispatch gives
+        every actor DP rank a contiguous chunk, and an unshuffled epoch walks that chunk in order.
+        """
+        if not self.reuse_proximal_anchor or "_balance_is_pad" in data.non_tensor_batch:
+            return None
+        actor = self.config.actor_rollout_ref.actor
+        rollout = self.config.actor_rollout_ref.rollout
+        rows_per_rank = len(data) // self._actor_dp_size
+        reused_per_rank = actor.ppo_mini_batch_size * rollout.n // self._actor_dp_size
+        infer_micro_batch_size = rollout.log_prob_micro_batch_size_per_gpu or actor.ppo_micro_batch_size_per_gpu
+        if (rows_per_rank - reused_per_rank) % infer_micro_batch_size != 0:
+            return None
+        return np.arange(len(data)) % rows_per_rank < reused_per_rank
+
     @SkipManager.annotate(role="old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
@@ -1698,11 +1730,13 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             return data
 
         is_pad = data.non_tensor_batch.get("_balance_is_pad", None)
+        reused = data.batch.get("reuse_proximal_anchor", None) if data.batch is not None else None
+        excluded = is_pad if reused is None else reused[:, 0].numpy()
         rc_data = data
-        if is_pad is not None and data.batch is not None:
+        if excluded is not None and data.batch is not None:
             rc_keys = [key for key in ("old_log_probs", "rollout_log_probs", "all_timesteps") if key in data.batch]
             if rc_keys:
-                rc_data = data.select(batch_keys=rc_keys, non_tensor_batch_keys=[]).select_idxs(~is_pad)
+                rc_data = data.select(batch_keys=rc_keys, non_tensor_batch_keys=[]).select_idxs(~excluded)
 
         metrics.update(
             compute_rollout_corr_metrics_from_batch(
@@ -1805,11 +1839,16 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             width=self.config.actor_rollout_ref.model.pipeline.width,
             vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
         )
-        actor_output = self.actor_rollout_wg.update_actor(batch_td)
-        actor_output = tu.get(actor_output, "metrics")
-        actor_output = rename_dict(actor_output, "actor/")
+        anchored_by_update = "reuse_proximal_anchor" in data.batch and "old_log_probs" not in data.batch
+        if anchored_by_update:
+            tu.assign_non_tensor(batch_td, return_model_output=True)
+        output = self.actor_rollout_wg.update_actor(batch_td)
+        actor_output = rename_dict(tu.get(output, "metrics"), "actor/")
         if (actor_mfu := actor_output.pop("actor/mfu", None)) is not None:
             actor_output["perf/mfu/actor"] = actor_mfu
+        if anchored_by_update:
+            data.batch["old_log_probs"] = output["log_probs"].float()
+            actor_output.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
         return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
     def _validate(self) -> dict:

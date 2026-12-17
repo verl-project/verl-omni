@@ -232,6 +232,14 @@ def test_old_log_prob_conflicts_with_rollout_correction_bypass(tmp_path, reset_s
         init_skip_manager(config)
 
 
+def test_old_log_prob_conflicts_with_proximal_anchor_reuse(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path)
+    config.trainer.reuse_proximal_anchor = True
+    enable_stage(config, "old_log_prob", steps=[1])
+    with pytest.raises(ValueError, match="reuse_proximal_anchor"):
+        init_skip_manager(config)
+
+
 def test_old_log_prob_inert_for_direct_preference(tmp_path, reset_skip_manager):
     config = make_config(tmp_path, trainer_type="direct_preference")
     enable_stage(config, "old_log_prob", steps=[1])
