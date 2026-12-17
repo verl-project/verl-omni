@@ -141,6 +141,8 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
         encoder_hidden_states = model_inputs["encoder_hidden_states"]
         encoder_mask = model_inputs["encoder_mask"]
         timestep = model_inputs["timestep"]
+        # Absent for DiffusionNFT, whose audio rows are noised at the video timestep.
+        audio_timestep = model_inputs.get("audio_timestep", timestep)
         meta = model_inputs["latent_meta"]
         sp_size = model_inputs.get("_h3_sp_size", 1)
         device = video_rows.device
@@ -204,7 +206,7 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
                 num_cond_audio,
                 num_text_tokens,
                 video_timestep=video_t,
-                audio_timestep=video_t,
+                audio_timestep=float(audio_timestep[index]),
                 condition_video_timestep=max(video_t, 0.999),
                 condition_audio_timestep=1.0 if ref_block_meta is not None else video_t,
             )

@@ -285,6 +285,7 @@ _REFERENCE_OVERFLOW_CASES = (
     ("BooguImagePipeline", "diffusion_nft", 1, "single reference image"),
     ("QwenImageEditPlusPipeline", "flow_grpo", 1, "exactly one condition image"),
     ("QwenImage21Pipeline", "flow_grpo", 0, "text-to-image requests only"),
+    ("MiniMaxH3Pipeline", "diffusion_art", 0, "text-to-audio-video requests only"),
 )
 
 

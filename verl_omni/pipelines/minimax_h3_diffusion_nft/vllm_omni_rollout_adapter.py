@@ -87,7 +87,7 @@ class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pi
         if task == "ref2va" and not ref_blocks:
             raise ValueError("MiniMax H3 Ref2VA requires reference block metadata.")
 
-        video_latent, audio_latent = super().diffuse(**kwargs)
+        video_latent, audio_latent = self._denoise(**kwargs)
 
         condition_rows = video_latent.new_zeros((0, 96), dtype=torch.float32)
         condition_audio_rows = audio_latent.new_zeros((0, AUDIO_ROW_WIDTH), dtype=torch.float32)
@@ -153,6 +153,10 @@ class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pi
             "base_schedule": kwargs.get("base_schedule"),
         }
         return video_latent, audio_latent
+
+    def _denoise(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the official H3 denoiser; an adapter that also needs the visited states overrides this."""
+        return super().diffuse(**kwargs)
 
     def forward(self, request: Any):
         """Generate video+audio and attach DiffusionNFT training tensors."""
