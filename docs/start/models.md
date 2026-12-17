@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 11/24/2026.
+Last updated: 12/15/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -49,6 +49,7 @@ requirements.
 | Mix-GRPO | `examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh` | 4×GPU |
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
+| [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
 
 **Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
 
@@ -84,6 +85,17 @@ For dataset layout, launch overrides, and sequence-parallel constraints, see
 **Reward model:** PickScore (`yuvalkirstain/PickScore_v1`) — CLIP preference
 scorer, async workers (default 4). PickScore measures instruction/image
 alignment and does not directly enforce source-image preservation.
+
+### Qwen-Image 2.1
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) |
+| **Modality** | Text → Image and Text + Image → Image |
+| **Trainer** | DiffusionNFT LoRA (V1 sync, FSDP2) |
+| **Condition images** | Zero for text-to-image or one to four ordered references for editing |
+| **Reward** | Qwen3-VL OCR judge for text rendering, PickScore for editing |
+| **Example** | [Qwen-Image 2.1 DiffusionNFT training](../examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md) |
 
 ### Stable Diffusion 3.5 Medium
 
@@ -172,7 +184,7 @@ reward workers). Prompts are user-supplied text files converted to parquet by
 | **Architecture** | Audio-free MiniMax H3 DiT with per-step fused PDD output heads |
 | **Modality** | Text → Image and Text + Reference Images → Image (`MiniMaxH3ImagePipeline`, up to 12 serialized reference blocks in DiffusionNFT) |
 | **Pipeline** | 6-step CFG-distilled PDD sampler (`minimax_h3_image_diffusion_nft`) |
-| **Agent loop** | `minimax_h3_diffusion_single_turn_agent` (tokenizes text once for the H3 Qwen3-VL text encoder) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 Qwen3-VL text encoder) |
 
 See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md) for data preparation, checkpoint conversion, and launch instructions.
 
@@ -261,7 +273,7 @@ ImageBind but does not put their scores in the loss — see
 | **Architecture** | MiniMax H3 transformer (CFG-distilled; no negative prompts) |
 | **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA); Text + multiple reference Images → Video + Audio (Ref2VA) |
 | **Pipeline** | Online DiffusionNFT with joint video and audio rollouts |
-| **Agent loop** | `minimax_h3_diffusion_single_turn_agent` (tokenizes text once for the H3 text encoder) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 text encoder) |
 
 FlowGRPO for MiniMax-H3 runs on the V1 sync trainer. For checkpoint layout,
 data prep, and Diffusers pin, see
@@ -446,6 +458,7 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |
 | Whisper large-v3-turbo | `openai/whisper-large-v3-turbo` | Audio (ASR CER) | Qwen3-TTS Hindi GRPO | External JSON audio scorer |
 | JPEG incompressibility | Rule-based | Image stats | Any diffusion model | No model process needed |
+| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
 
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.
@@ -467,6 +480,7 @@ trainer's README in `examples/`.
 | OmniNFT | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionART](../algo/diffusionart.md) | WIP | — | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 

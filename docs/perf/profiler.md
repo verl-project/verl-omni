@@ -1,6 +1,6 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
-Last updated: 12/01/2026.
+Last updated: 12/08/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -40,6 +40,8 @@ global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null                     # one of: nsys, npu, torch, torch_memory (null disables)
   steps: null                    # e.g. [1, 2, 5]
+  perf_profiler_trigger:
+    enabled: false               # Diffusion V1 sync only
   profile_continuous_steps: False
   save_path: outputs/profile
   relocate_results: False
@@ -111,9 +113,9 @@ To configure an actor-only finish command, set
 be selected for actor profiling. See [Implementation notes](#implementation-notes)
 for finish-command timing.
 
-All the profiler keys below already exist in the composed config, so use
-plain `key=value` overrides — a `+key=value` append fails with "An item is
-already at ...".
+Use plain `key=value` overrides for fields in the composed config. For the
+trigger's built-in tuning options, use the append syntax shown in
+[Step-time regression profiler trigger](#step-time-regression-profiler-trigger-diffusion-v1-sync).
 
 ## Quick recipes
 
@@ -323,6 +325,13 @@ layout, rather than using replica indices or physical device IDs.
 Combine with recipe 1 to capture the actor train phase and the rollout in the
 same step.
 
+In diffusion V1 `colocate_async`, rollout profiling ends at the handoff to the
+actor. The actor profiling window stays open through weight synchronization
+and the rollout handoff back. For controller-side timing, use Nsight Systems
+with NVTX tracing and inspect `colocate_weight_sync`, `colocate_resume`, and
+`colocate_route_open` in the controller report. The rollout trace does not
+contain these controller ranges.
+
 ### 6. Reward-model servers
 
 When `reward.reward_model.enable=True`, the reward model runs in its own
@@ -501,6 +510,77 @@ the actor's `analysis=True` does not configure rollout parsing.
   VeRL-Omni launchers.
 - [Ascend profiling guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/dev_guide/performance/ascend_profiling.rst)
   explains collection levels, Agent Loop profiling, and trace analysis.
+
+## Step-time regression profiler trigger (Diffusion V1 sync)
+
+Once you have configured profiling for a synchronous Diffusion V1 run, add
+this override to enable one-step captures after sustained slowdowns.
+
+```bash
+global_profiler.perf_profiler_trigger.enabled=true
+```
+
+The trigger uses `global_profiler.tool` and reuses each role's profiler settings,
+including rank selection. The trainer fails at startup if no enabled profiler
+matches the global tool and an active role.
+
+| Role | Profiler configuration |
+| --- | --- |
+| Train, reference policy, and colocated teacher | `actor_rollout_ref.actor.profiler` |
+| Dedicated teacher (`distillation.nnodes > 0`) | `actor_rollout_ref.ref.profiler` |
+| Rollout | `actor_rollout_ref.rollout.profiler` with `torch` or `npu` and `tool_config.<tool>.discrete=true` |
+
+Roles that share a worker group share a capture. Rollout uses the backend's
+replica selection. For `nsys`, configure nonempty `global_profiler.steps` so
+Ray starts the workers under Nsight. An explicit Nsight capture range limit
+counts static windows against the available ranges before a trigger can
+schedule a capture.
+
+After warmup, the trigger builds a rolling median from comparable normal steps.
+Once the baseline has enough samples, a step counts as slow when it meets both
+slowdown thresholds. Sustained slow steps request a capture of the next training
+step. Slow samples stay out of the baseline, and a normal sample clears the slow
+window. Static and triggered captures are excluded from comparison. If the next
+step already has a static capture, its existing schedule takes precedence.
+With the trigger enabled, `global_profiler.finish_hook_cmd` runs at most once
+per fit, when a worker profiling window closes and no later capture can be
+scheduled.
+
+To override a built-in default, append
+`+global_profiler.perf_profiler_trigger.<key>=<value>` to the launcher.
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `warmup_steps` | `5` | Completed steps to skip at the start of each fit. |
+| `baseline_window_size` | `10` | Maximum samples in the rolling median. |
+| `min_baseline_steps` | `5` | Minimum samples needed before checking for slow steps. |
+| `sustained_steps` | `3` | Consecutive slow steps needed to request a capture. |
+| `min_slowdown_ratio` | `1.25` | Minimum ratio of step time to the baseline median. |
+| `min_slowdown_s` | `0.5` | Minimum increase over the baseline median, in seconds. |
+| `cooldown_steps` | `20` | Minimum training steps between trigger decisions. |
+| `max_triggers_per_run` | `3` | Maximum triggered captures per fit. |
+| `step_metric` | `timing_s/step` | Timing metric to compare. |
+| `require_in_scope_phase` | `true` | Reject slowdowns dominated by post-step phases. |
+
+The fingerprint uses the trainer type, train batch size, observed image count,
+rollout count, resolution, frame count, and denoising steps when available.
+A change resets the comparison windows. Checkpoint, validation, and rollout
+failure refill steps, missing or invalid step timing, and a changed
+fingerprint each produce an insufficient-evidence result. `timing_s/step`
+includes post-step checkpoint and weight-sync work. The trace window wraps
+`step()`, and rollout collection can end at sampling.
+By default, the trigger declines a capture when the selected metric measures
+a post-step phase or when the summed positive checkpoint, weight-sync, and
+validation deltas exceed the summed positive in-step phase deltas. Each phase
+delta compares the median of the available samples in the two windows.
+
+After a capture, the trainer logs a compact report and writes
+`perf_trigger_step_<step>.json` under `global_profiler.save_path` when set.
+The report records the trigger reason and steps, timing windows and
+medians, slowdown ratio and seconds, workload fingerprint, five largest
+positive phase deltas, capture-step timing, and trace scope with roles, ranks,
+and backend output directories. Reports also surface capture and slowdown
+scalars under `perf_trigger/*` in the training logger.
 
 ## Lightweight profiling recipe
 

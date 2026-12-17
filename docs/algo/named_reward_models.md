@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/01/2026
+Last updated: 12/15/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -794,9 +794,18 @@ All engine allocations are carved out first in configuration order. Each
 native model then receives an independent subpool at the parent-pool bundle
 indices listed in `placement.devices`. These are global indices within the
 trainer-selected parent resource pool, not physical CUDA/NPU IDs and not
-tensor-parallel ranks. Indices may be non-contiguous, but cannot overlap another
-native model or the engine allocation. Each index creates one complete native
-replica in this PR; it does not identify a rank in a sharded model group.
+tensor-parallel ranks. Indices may be non-contiguous. Each index creates a
+complete native replica, and native models cannot overlap an engine allocation.
+
+Class-based native scorers can share a bundle by selecting the same single
+index, for example `placement.devices: [0]` on both models. One worker owns
+separate executors and queues for those scorers. It serializes `score_batch`
+with device-side load, wake, offload, close and cache cleanup. Each reward term
+keeps its weight, error handling, and metrics.
+Co-located scorers must use the same `offload` setting and static dispatch
+(omit `dispatch_batch_size`). The bundle must fit all active scorers together.
+Legacy `infer()` adapters, multi-device deployments, and FSDP groups require
+their own bundles.
 
 An engine model's world size is
 `replicas * TP * DP * PP`. If `n_gpus_per_node` and `nnodes` are set on that
@@ -809,10 +818,17 @@ whose size is controlled by `reward.reward_model.n_gpus_per_node` and `nnodes`.
 
 ## Lifecycle and execution
 
-`offload` has the same meaning for both backends:
+`offload` controls model residency for both backends:
 
 - `true` (default): wake before scoring and sleep afterward;
-- `false`: keep the model resident across training steps.
+- `false` (where supported): keep the model resident across training steps.
+
+V1 synchronous diffusion validation waits for release confirmation when all
+named accelerator rewards sharing the rollout pool are unsharded native models
+with effective `offload=true`. This path requires
+`actor_rollout_ref.rollout.free_cache_engine=true`. If any shared accelerator
+reward stays resident (`offload=false`), validation uses the standard scoring
+path without requesting release confirmation.
 
 Independent named models are woken, scored, and slept concurrently. Native
 batches are padded and split evenly across the workers assigned to that model
@@ -822,6 +838,20 @@ with `dispatch_batch_size`; see [Native replica scheduling](#native-replica-sche
 The reward loop exposes `async_compute_rm_score()` for asynchronous callers and
 keeps `compute_rm_score()` as the synchronous compatibility entrypoint used by
 current trainers. Cleanup is attempted even when inference or scoring fails.
+
+Both entrypoints accept the optional keyword-only `on_release` callback for
+named reward models. The reward manager calls it at most once under its score
+lock, after accepted scoring work settles and reward wake and sleep succeed.
+The callback can run even when scoring raises. It must be synchronous and return
+without raising or re-entering scoring. A caller using it for a shared pool must
+use offload-enabled models whose sleep operation releases accelerator resources
+and serialize access across the handoff. For release-confirmed V1 synchronous
+validation, the trainer sleeps rollout before scoring, restores it only after
+the callback, and waits for the weight update to commit before continuing.
+
+During V1 synchronous colocated training, a scoring or reward sleep error aborts
+the step before the step-end rollout weight update. If both fail, the manager logs
+the sleep error and propagates the scoring error.
 
 Native PickScore can retain its existing weights on CPU while sleeping by setting
 `executor.kwargs.retain_weights_on_cpu: true`. This opt-in requires a CUDA or Intel GPU worker;

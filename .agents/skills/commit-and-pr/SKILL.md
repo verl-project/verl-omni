@@ -86,6 +86,10 @@ Real history to match style: `[trainer, algo, cfg] feat: ...`,
 
 ## Commit messages
 
+Before drafting each commit message, run [code-quality](../code-quality/SKILL.md)
+on the changes going into that commit. After review, include `Comment-Cleanup: done`
+alongside the other trailers. Repeat the review before amending a commit.
+
 Body explains **why**, not what. Wrap ~72 chars. For AI-assisted commits, add an
 explicit disclosure line in the **body** and attribution **trailers** (this is
 the actual repo convention — see recent history):
@@ -98,6 +102,7 @@ flow-GRPO runs can optimize human-preference reward.
 
 AI assistance (<your tool name>) was used for this change.
 
+Comment-Cleanup: done
 Co-authored-by: <your tool name>
 Signed-off-by: Your Name <your.email@example.com>
 ```

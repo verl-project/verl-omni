@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/03/2026
+Last updated: 12/16/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -72,6 +72,7 @@ algo/flowdppo.md
 algo/diffusion_dpo.md
 algo/diffusionnft.md
 algo/dgpo.md
+algo/diffusionart.md
 algo/crd.md
 algo/grpo_guard.md
 algo/mixgrpo.md
@@ -105,10 +106,12 @@ examples/dgpo_trainer.md
 examples/crd_trainer.md
 examples/awm_trainer.md
 examples/dualgrpo_trainer.md
+examples/diffusionart_trainer.md
 examples/diffusionopd_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
+examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md
 examples/ltx2/flowgrpo_trainer_ltx2.md
 examples/ltx2/omninft_trainer_ltx2.md
 examples/ltx2/diffusionopd_trainer_ltx2.md
@@ -200,7 +203,7 @@ Lint setup and the commands to run it are in [CONTRIBUTING.md](https://github.co
 
 ### Adding CI tests
 
-If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Do not edit workflow YAML.
+If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Workflow edits need maintainer approval and may ship in the same PR.
 
 | Workflow | When to use |
 |---|---|
@@ -218,11 +221,11 @@ the matching checks:
 
 | Label | Effect |
 |---|---|
-| `auto-lint` | Persistent PR lint and CI-policy checks (`pr-lint.yml`) on every push (not removed on push) |
+| `auto-lint` | Persistent PR lint checks (`pr-lint.yml`) on every push (not removed on push) |
 | `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
 | `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
 | `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
-| `ready-for-ci` | PR lint and CI-policy checks (`pr-lint.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
+| `ready-for-ci` | PR lint checks (`pr-lint.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
 | `ci-npu` | Full NPU smoke suite (8 NPUs) |
 | `ci-npu-core` | Core NPU smoke tests; currently the rollout test |
 | `ci-npu-e2e` | NPU end-to-end smoke tests for FlowGRPO and DanceGRPO |

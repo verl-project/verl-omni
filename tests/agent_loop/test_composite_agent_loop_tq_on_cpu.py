@@ -69,9 +69,6 @@ async def test_write_ar_rows_rm_scores_stack_to_batch_by_one(monkeypatch):
 
     # Guard the writer convention independently of the TQ put path used above.
     stacked = list_of_dict_to_tensordict(
-        [
-            {"rm_scores": torch.tensor([float(score)], dtype=torch.float32)}
-            for score in (1.25, 0.5)
-        ]
+        [{"rm_scores": torch.tensor([float(score)], dtype=torch.float32)} for score in (1.25, 0.5)]
     )
     assert stacked["rm_scores"].shape == (2, 1)

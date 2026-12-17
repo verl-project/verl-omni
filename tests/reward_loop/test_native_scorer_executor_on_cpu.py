@@ -21,7 +21,7 @@ import pytest
 import torch
 
 from verl_omni.reward_loop import reward_model_executor as executor_module
-from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
+from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor, build_native_reward_executors
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import register_scorer
 from verl_omni.workers.config.reward import NativeRewardModelExecutorConfig, RewardModelSpec
@@ -148,7 +148,12 @@ class LoadFailingScorer(RewardScorer):
 
 
 def _executor(
-    monkeypatch, model_ref: str, kwargs: dict | None = None, model_path: str | None = None
+    monkeypatch,
+    model_ref: str,
+    kwargs: dict | None = None,
+    model_path: str | None = None,
+    *,
+    forward_lock: asyncio.Lock | None = None,
 ) -> NativeRewardExecutor:
     monkeypatch.setattr(executor_module, "get_device_name", lambda: "cpu")
     monkeypatch.setattr(executor_module, "get_device_id", lambda: 0)
@@ -158,7 +163,8 @@ def _executor(
             backend="native",
             model_path=model_path,
             executor_config={"model": model_ref, "kwargs": kwargs or {}},
-        )
+        ),
+        forward_lock=forward_lock,
     )
 
 
@@ -291,9 +297,12 @@ async def test_failed_load_fails_closed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_load_disposes_the_half_built_scorer(monkeypatch):
+@pytest.mark.parametrize("shared_device", (False, True))
+async def test_failed_load_disposes_the_half_built_scorer(monkeypatch, shared_device):
     LoadFailingScorer.instances = []
-    executor = _executor(monkeypatch, f"{_TEST_MODULE}:LoadFailingScorer")
+    executor = _executor(
+        monkeypatch, f"{_TEST_MODULE}:LoadFailingScorer", forward_lock=asyncio.Lock() if shared_device else None
+    )
     with pytest.raises(OSError, match="weights unavailable"):
         await executor.wake_up()
     assert executor._closed
@@ -320,8 +329,13 @@ async def test_sleep_waits_for_the_in_flight_forward_before_offload(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_sleep_fails_queued_requests_retryably_and_offloads_after_the_accepted_forward(monkeypatch):
-    executor = _executor(monkeypatch, f"{_TEST_MODULE}:GatedScorer")
+@pytest.mark.parametrize("shared_device", (False, True))
+async def test_sleep_fails_queued_requests_retryably_and_offloads_after_the_accepted_forward(
+    monkeypatch, shared_device
+):
+    executor = _executor(
+        monkeypatch, f"{_TEST_MODULE}:GatedScorer", forward_lock=asyncio.Lock() if shared_device else None
+    )
     await executor.wake_up()
     scorer = executor._model
     accepted = asyncio.create_task(executor.score({"i": 0}))
@@ -345,8 +359,11 @@ async def test_sleep_fails_queued_requests_retryably_and_offloads_after_the_acce
 
 
 @pytest.mark.asyncio
-async def test_close_fails_queued_requests_and_closes_after_the_accepted_forward(monkeypatch):
-    executor = _executor(monkeypatch, f"{_TEST_MODULE}:GatedScorer")
+@pytest.mark.parametrize("shared_device", (False, True))
+async def test_close_fails_queued_requests_and_closes_after_the_accepted_forward(monkeypatch, shared_device):
+    executor = _executor(
+        monkeypatch, f"{_TEST_MODULE}:GatedScorer", forward_lock=asyncio.Lock() if shared_device else None
+    )
     await executor.wake_up()
     scorer = executor._model
     accepted = asyncio.create_task(executor.score({"i": 0}))
@@ -554,3 +571,116 @@ def test_executor_config_rejects_bare_registered_names(model):
 )
 def test_executor_config_accepts_import_specs(model):
     assert NativeRewardModelExecutorConfig(model=model).model == model
+
+
+@pytest.mark.asyncio
+async def test_colocated_scorer_forward_waits_for_cancelled_peer_to_settle(monkeypatch):
+    monkeypatch.setattr(NativeRewardExecutor, "_placement_device", lambda self: torch.device("cpu"))
+    workers = build_native_reward_executors(
+        {
+            name: RewardModelSpec(name=name, backend="native", executor_config={"model": f"{_TEST_MODULE}:{model}"})
+            for name, model in (("first", "GatedScorer"), ("second", "AsyncGatedScorer"))
+        }
+    )
+    first, second = workers.values()
+    await asyncio.gather(first.wake_up(), second.wake_up())
+    first_call = asyncio.create_task(first.score({"i": 1}))
+    second_call = None
+    try:
+        await asyncio.wait_for(first._model.entered.wait(), timeout=5)
+        second_call = asyncio.create_task(second.score({"i": 2}))
+        async with asyncio.timeout(5):
+            while second.get_runtime_stats()["accepted_requests"] < 1:
+                await asyncio.sleep(0)
+        first_call.cancel()
+        await asyncio.sleep(0)
+        assert not first_call.done()
+        assert not second._model.entered.is_set()
+
+        first._model.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first_call
+        await asyncio.wait_for(second._model.entered.wait(), timeout=5)
+        second._model.release.set()
+        assert await second_call == {"score": 2}
+    finally:
+        first._model.release.set()
+        second._model.release.set()
+        await asyncio.gather(*(task for task in (first_call, second_call) if task is not None), return_exceptions=True)
+        await asyncio.gather(first.close(), second.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "scorer_method"),
+    [("wake_up", "load"), ("wake_up", "wake_up"), ("sleep", "sleep"), ("close", "close")],
+)
+async def test_colocated_lifecycle_waits_for_peer_forward(monkeypatch, method, scorer_method):
+    events = asyncio.Queue()
+    monkeypatch.setattr(NativeRewardExecutor, "_placement_device", lambda self: torch.device("cpu"))
+    specs = {
+        name: RewardModelSpec(name=name, backend="native", executor_config={"model": f"{_TEST_MODULE}:{model}"})
+        for name, model in (("first", "AsyncGatedScorer"), ("second", "FakeScorer"))
+    }
+    first, second = build_native_reward_executors(specs).values()
+    independent = build_native_reward_executors(specs)["second"]
+    lock = first._forward_lock
+    assert lock is not None and lock is second._forward_lock
+    assert independent._forward_lock is not lock
+    acquire = lock.acquire
+
+    async def observe_acquire():
+        if lock.locked():
+            events.put_nowait("waiting for device")
+        return await acquire()
+
+    monkeypatch.setattr(lock, "acquire", observe_acquire)
+    await first.wake_up()
+    await independent.wake_up()
+    if scorer_method != "load":
+        await second.wake_up()
+        if scorer_method == "wake_up":
+            await second.sleep()
+
+    original = getattr(FakeScorer, scorer_method)
+
+    async def observe(scorer, *args):
+        events.put_nowait(scorer_method)
+        original(scorer, *args)
+
+    monkeypatch.setattr(FakeScorer, scorer_method, observe)
+    monkeypatch.setattr(executor_module, "_empty_accelerator_cache", lambda: events.put_nowait("cache cleanup"))
+    scoring = asyncio.create_task(first.score({"i": 1}))
+    other_score = lifecycle = None
+    try:
+        await asyncio.wait_for(first._model.entered.wait(), timeout=5)
+        other_score = asyncio.create_task(independent.score({"i": 2}))
+        done, _ = await asyncio.wait((other_score,), timeout=5)
+        assert other_score in done and other_score.result() == {"score": 2}
+        lifecycle = asyncio.create_task(getattr(second, method)())
+        assert await asyncio.wait_for(events.get(), timeout=5) == "waiting for device"
+
+        first._model.release.set()
+        assert await scoring == {"score": 1}
+        await asyncio.wait_for(lifecycle, timeout=5)
+        assert events.get_nowait() == scorer_method
+        if method in ("sleep", "close"):
+            assert events.get_nowait() == "cache cleanup"
+    finally:
+        first._model.release.set()
+        await asyncio.gather(
+            *(task for task in (scoring, other_score, lifecycle) if task is not None), return_exceptions=True
+        )
+        await asyncio.gather(first.close(), second.close(), independent.close())
+
+
+@pytest.mark.asyncio
+async def test_colocated_executor_rejects_a_legacy_infer_adapter():
+    executors = build_native_reward_executors(
+        {
+            name: RewardModelSpec(name=name, backend="native", executor_config={"model": f"{_TEST_MODULE}:{model}"})
+            for name, model in (("scorer", "FakeScorer"), ("legacy", "LegacyModel"))
+        }
+    )
+    with pytest.raises(TypeError, match="Co-located native model 'legacy' must implement RewardScorer"):
+        await executors["legacy"].wake_up()

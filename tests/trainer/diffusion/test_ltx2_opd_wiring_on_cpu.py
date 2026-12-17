@@ -33,7 +33,6 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), 
 # examples/flowgrpo_trainer/ltx2 and examples/diffusionopd_trainer/ltx2.
 LTX2_T2AV = [
     "actor_rollout_ref.model.algorithm=flow_grpo",
-    "actor_rollout_ref.rollout.agent.default_agent_loop=ltx2_diffusion_single_turn_agent",
     "actor_rollout_ref.rollout.pipeline.height=256",
     "actor_rollout_ref.rollout.pipeline.width=384",
     "actor_rollout_ref.rollout.pipeline.num_frames=81",
@@ -228,7 +227,7 @@ class TestLTX2OPDRecipeLauncher:
         assert cfg.actor_rollout_ref.actor.use_kl_loss is False
         # OPD is a config composition on top of the registered (LTX2Pipeline, flow_grpo) pair
         assert cfg.actor_rollout_ref.model.algorithm == "flow_grpo"
-        assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "ltx2_diffusion_single_turn_agent"
+        assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "diffusion_single_turn_agent"
         assert overrides["actor_rollout_ref.rollout.pipeline.num_frames"] == "81"
 
     def test_standalone_pool_is_opt_in_through_the_environment(self, tmp_path):

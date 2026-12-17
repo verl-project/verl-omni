@@ -108,6 +108,21 @@ algorithm:
   # DiffusionNFT advantage mapping mode before reward-probability scaling
   adv_mode: continuous
 
+  # DiffusionART-Pairwise: replace scalar rewards by random disjoint-pair win/lose labels in the guidance covariance
+  art_pairwise_reward: false
+
+  # DiffusionART: drop the last ODE position from the trainable state pool (the paper's recipes do)
+  art_exclude_final_step: true
+
+  # DiffusionART: give every optimizer update n / updates trajectories of every prompt (reference since 2026-10-16) instead of all n of half the prompts
+  art_split_groups_across_updates: true
+
+  # DiffusionART scalar mode: restore constant-reward (zero-guidance) groups toward v_old; the reference enables it in its HunyuanVideo/Wan paper recipes
+  art_restore_zero_signal: false
+
+  # DiffusionART trained ODE positions: configured (timestep_fraction of the pool) or high_noise (DiffusionART-Flash: two of the first four per rollout)
+  art_timestep_selection: configured
+
   # True for pair-based algorithms (e.g. offline DPO); doubles actor batch size and disables shuffle
   paired_preference: false
 
@@ -284,13 +299,14 @@ trainer:
       # Optional maximum trajectory staleness in model versions; null disables this rule.
       max_staleness: null
 
-    # Trainer mode: "sync", "separate_async".
+    # Trainer mode: "sync", "colocate_async", "separate_async".
     trainer_mode: sync
 
     # Synchronous diffusion trainer (colocated rollout, no partial rollout).
     sync: {}
 
-    # Asynchronous diffusion trainer with colocated trainer and rollout (not implemented yet).
+    # Asynchronous FlowGRPO with colocated actor/rollout and whole-sample retries.
+    # One weight sync per trainer step; actor PPO mini-batches are unchanged.
     colocate_async:
 
       # Number of warmup batches to add before the training loop starts.
@@ -380,8 +396,15 @@ global_profiler:
   # Profiling tool: choose between nsys, npu, torch, torch_memory
   tool: null
 
-  # Steps at which profiling should be performed (e.g. [1, 2, 5]). null disables profiling.
+  # Steps scheduled for static profiling (e.g. [1, 2, 5]). null disables static profiling.
   steps: null
+
+  # Optional step-time regression trigger (Diffusion V1 sync).
+  # Reuses existing profiler tool, role, rank, and save_path settings with built-in defaults.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
 
   # Whether to combine continuous steps into one database.
   # If True, worker.profiler.discrete must be False, [1,2] in one db, [5] in another.

@@ -14,6 +14,7 @@
 import asyncio
 import copy
 import logging
+from collections.abc import Callable
 
 import numpy as np
 import ray
@@ -254,31 +255,7 @@ class OmniRewardLoopManager(RewardLoopManager):
                     # Start shared actors before native replicas reserve the available CPUs.
                     ray.get([worker.__ray_ready__.remote() for worker in workers])
 
-            for model_name, terms in terms_by_group.items():
-                model_config = parse_reward_model_config(model_name, models[model_name])
-                if model_config.dispatch_batch_size is not None:
-                    self._reward_dispatch_batch_sizes[model_name] = model_config.dispatch_batch_size
-                placement = self.multi_reward_model_manager.models[model_name].placement
-                group_config = self._copy_reward_config(terms)
-                with open_dict(group_config.reward):
-                    group_config.reward.num_workers = (
-                        1
-                        if placement.replica_groups
-                        else placement.num_replicas
-                        if placement.is_cpu
-                        else len(placement.devices)
-                    )
-                if model_config.placement.replica_groups:
-                    workers = self._create_fsdp_worker(group_config, specs[model_name], model_config)
-                else:
-                    workers = self._create_native_workers(
-                        group_config,
-                        {model_name: specs[model_name]},
-                        model_name,
-                        f"native_reward_loop_worker_{model_name}",
-                    )
-                self._register_worker_group(model_name, workers, group_config)
-                self.multi_reward_model_manager.bind_native_workers(model_name, workers)
+            self._register_native_worker_groups(terms_by_group, models, specs)
 
             if not self._reward_worker_groups:
                 raise ValueError("reward.models produced no reward worker groups")
@@ -340,6 +317,44 @@ class OmniRewardLoopManager(RewardLoopManager):
             for index in range(config.reward.num_workers)
         ]
 
+    def _register_native_worker_groups(self, terms_by_model, models, specs):
+        groups = {}
+        single_device_owners = {}
+        for name in terms_by_model:
+            placement = self.multi_reward_model_manager.models[name].placement
+            group = name
+            if not placement.is_cpu and len(placement.devices) == 1:
+                group = single_device_owners.setdefault(placement.devices[0], name)
+            groups.setdefault(group, []).append(name)
+
+        for name, members in groups.items():
+            model = parse_reward_model_config(name, models[name])
+            if model.dispatch_batch_size is not None:
+                self._reward_dispatch_batch_sizes[name] = model.dispatch_batch_size
+            placement = model.placement
+            terms = {term_name: term for member in members for term_name, term in terms_by_model[member].items()}
+            group_config = self._copy_reward_config(terms)
+            with open_dict(group_config.reward):
+                group_config.reward.num_workers = (
+                    1
+                    if placement.replica_groups
+                    else placement.num_replicas
+                    if placement.is_cpu
+                    else len(placement.devices)
+                )
+            if placement.replica_groups:
+                workers = self._create_fsdp_worker(group_config, specs[name], model)
+            else:
+                workers = self._create_native_workers(
+                    group_config,
+                    {member: specs[member] for member in members},
+                    name,
+                    f"native_reward_loop_worker_{name}",
+                )
+            self._register_worker_group(name, workers, group_config)
+            for member in members:
+                self.multi_reward_model_manager.bind_native_workers(member, workers)
+
     def _create_native_workers(self, config, specs, model_name, name_prefix):
         model = self.multi_reward_model_manager.models[model_name]
         if model.placement.is_cpu:
@@ -396,38 +411,46 @@ class OmniRewardLoopManager(RewardLoopManager):
             raise BaseExceptionGroup("FSDP scoring worker construction failed", errors) from None
         return [worker]
 
-    def compute_rm_score(self, data):
-        """Synchronous compatibility entrypoint for current trainers."""
+    def compute_rm_score(self, data, *, on_release: Callable[[], None] | None = None):
+        """Score a batch synchronously. See `async_compute_rm_score` for release confirmation."""
         if not self.multi_reward_model_manager.models:
+            if on_release is not None:
+                raise ValueError("Release confirmation requires named reward models")
             return super().compute_rm_score(data)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.async_compute_rm_score(data))
+            return asyncio.run(self.async_compute_rm_score(data, on_release=on_release))
         raise RuntimeError("compute_rm_score() cannot run inside an event loop; await async_compute_rm_score() instead")
 
     async def _drain_lifecycle(self, operation):
         """Keep accepted lifecycle work owned until completion, even on cancellation."""
-        pending = asyncio.ensure_future(operation)
-        cancellation = None
-        while not pending.done():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-            except Exception:
-                if cancellation is None:
-                    raise
-                logger.exception("Reward lifecycle failed while draining cancellation")
+        result, error, cancellation = await self._settle_lifecycle(operation)
         if cancellation is not None:
+            if isinstance(error, Exception):
+                logger.error("Reward lifecycle failed while draining cancellation", exc_info=error)
             raise cancellation
-        return pending.result()
+        if error is not None:
+            raise error
+        return result
 
-    async def async_compute_rm_score(self, data):
-        """Score named reward models without blocking the caller's event loop."""
+    async def async_compute_rm_score(self, data, *, on_release: Callable[[], None] | None = None):
+        """Score a batch and optionally acknowledge release before returning or raising.
+
+        The callback runs at most once under the score lock after accepted scoring
+        work settles and reward wake and sleep succeed. It confirms reward release
+        for this call only. The caller owns rollout restoration and must serialize
+        access across the handoff and use offload-enabled shared models with an
+        acknowledged sleep contract. The callback must be synchronous, must not
+        re-enter scoring, and must not raise.
+        """
         if not self.multi_reward_model_manager.models:
+            if on_release is not None:
+                raise ValueError("Release confirmation requires named reward models")
             return await asyncio.to_thread(super().compute_rm_score, data)
         async with self._score_lock:
+            if on_release is not None:
+                return await self._score_with_release_confirmation(data, on_release)
             scoring_error = None
             try:
                 await self._drain_lifecycle(self.multi_reward_model_manager.wake_up())
@@ -443,7 +466,54 @@ class OmniRewardLoopManager(RewardLoopManager):
                         raise
                     logger.exception("Failed to sleep reward models after scoring failed")
 
-    async def _compute_named_model_scores(self, data: DataProto) -> DataProto:
+    @staticmethod
+    async def _settle_lifecycle(operation):
+        """Wait for the owned operation and retain both its error and caller cancellation."""
+        pending = asyncio.ensure_future(operation)
+        cancellation = None
+        while not pending.done():
+            try:
+                await asyncio.wait((pending,))
+            except asyncio.CancelledError as exc:
+                if cancellation is None:
+                    cancellation = exc
+        try:
+            return pending.result(), None, cancellation
+        except BaseException as exc:
+            return None, exc, cancellation
+
+    async def _score_with_release_confirmation(self, data, on_release):
+        models = self.multi_reward_model_manager
+        _, wake_error, primary_error = await self._settle_lifecycle(models.wake_up())
+        if wake_error is None and primary_error is None:
+            try:
+                result = await self._compute_named_model_scores(data, preserve_scoring_error_on_cancel=True)
+            except BaseException as exc:
+                primary_error = exc
+
+        _, sleep_error, sleep_cancellation = await self._settle_lifecycle(models.sleep())
+        if isinstance(primary_error, asyncio.CancelledError):
+            sleep_cancellation = None
+        released = wake_error is None and sleep_error is None
+        if released:
+            on_release()
+
+        # A failed wake can leave a fail-closed worker whose later sleep is a no-op.
+        if wake_error is not None:
+            wake_error.add_note("Named reward wake failed")
+        if sleep_error is not None:
+            sleep_error.add_note("Named reward sleep failed")
+        errors = [error for error in (wake_error, primary_error, sleep_cancellation, sleep_error) if error is not None]
+        if not errors:
+            return result
+        if len(errors) == 1:
+            raise errors[0]
+        message = "Named reward scoring failed" if released else "Named reward release unconfirmed"
+        raise BaseExceptionGroup(message, errors)
+
+    async def _compute_named_model_scores(
+        self, data: DataProto, *, preserve_scoring_error_on_cancel: bool = False
+    ) -> DataProto:
         if has_fsdp_reward_models(self.config):
             group_outputs = await dispatch_reward_groups(
                 data,
@@ -457,7 +527,10 @@ class OmniRewardLoopManager(RewardLoopManager):
             )
         else:
             group_outputs = await dispatch_reward_groups(
-                data, self._reward_worker_groups, self._reward_dispatch_batch_sizes
+                data,
+                self._reward_worker_groups,
+                self._reward_dispatch_batch_sizes,
+                preserve_scoring_error_on_cancel=preserve_scoring_error_on_cancel,
             )
 
         merged_scores = []

@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared MiniMax H3 token-ID-native agent loop."""
+from .diffusers_training_adapter import *  # noqa: F401,F403
+from .vllm_omni_rollout_adapter import *  # noqa: F401,F403
 
-from verl_omni.pipelines.minimax_h3_diffusion_nft.agent_loop import MiniMaxH3DiffusionSingleTurnAgentLoop
-
-__all__ = ["MiniMaxH3DiffusionSingleTurnAgentLoop"]
+__all__ = ["QwenImageDiffusionART", "QwenImageDiffusionARTPipeline"]

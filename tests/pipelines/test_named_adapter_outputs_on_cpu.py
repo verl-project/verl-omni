@@ -352,7 +352,7 @@ def test_request_artifact_selection_fails_before_engine_generation(monkeypatch, 
         default_sampling_params_list=[None],
         engine=SimpleNamespace(get_stage_metadata=lambda index: SimpleNamespace(stage_type="diffusion")),
     )
-    strategy = DiffusionStrategy(SimpleNamespace(engine=engine))
+    strategy = DiffusionStrategy(SimpleNamespace(config=SimpleNamespace(full_determinism=False), engine=engine))
     monkeypatch.setattr(strategy, "_diffusion_io_spec", lambda: QwenImagePipelineWithLogProb.diffusion_io_spec)
     with pytest.raises(ValueError, match="requested_outputs|undeclared artifacts"):
         strategy.preprocess_input(
@@ -407,8 +407,9 @@ def test_unknown_representation_is_not_treated_as_pixels(output_type):
         default_sampling_params_list=[None],
         engine=SimpleNamespace(get_stage_metadata=lambda index: SimpleNamespace(stage_type="diffusion")),
     )
+    strategy = DiffusionStrategy(SimpleNamespace(config=SimpleNamespace(full_determinism=False), engine=engine))
     with pytest.raises(ValueError, match="Unsupported diffusion output_type"):
-        DiffusionStrategy(SimpleNamespace(engine=engine)).preprocess_input(
+        strategy.preprocess_input(
             OmniRolloutRequest.from_generate_kwargs(prompt_ids=[1]),
             {"output_type": output_type},
             None,

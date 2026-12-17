@@ -56,6 +56,9 @@ class DiffusionLossConfig(BaseConfig):
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
     awm_kl_coef: float = 0.1
+    art_guidance_gain: float = 1.0
+    art_mask_threshold: float = 1e-5
+    art_reference_noise_level: float = 0.8
     # OmniNFT-only modality weights and reference regularization coefficients.
     video_weight: float = 1.0
     audio_weight: float = 1.0
@@ -73,6 +76,7 @@ class DiffusionLossConfig(BaseConfig):
             "dgpo",
             "crd",
             "awm",
+            "diffusion_art",
             "dpo",
             "dmd2",
             "dance_grpo",
@@ -103,6 +107,15 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        self._validate_art()
+
+    def _validate_art(self) -> None:
+        if self.art_guidance_gain <= 0:
+            raise ValueError(f"art_guidance_gain must be positive, got {self.art_guidance_gain}.")
+        if self.art_mask_threshold <= 0:
+            raise ValueError(f"art_mask_threshold must be positive, got {self.art_mask_threshold}.")
+        if self.art_reference_noise_level <= 0:
+            raise ValueError(f"art_reference_noise_level must be positive, got {self.art_reference_noise_level}.")
 
 
 @dataclass

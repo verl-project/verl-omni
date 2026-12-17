@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/03/2026.
+Last updated: 12/14/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -11,8 +11,17 @@ workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs repository Ruff lint/format,
 fast sanity hooks (`check-license`, `validate-structure`,
 `check-device-api-usage`, `check-dataproto-usage`, `check-naming-conventions`,
-`compileall`), CI-policy enforcement (`check_ci_policy.py`), and incremental
-`check-pr-lint`.
+`compileall`), and incremental `check-pr-lint`.
+
+The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
+branch regardless of labels. Review the changes going into each commit with
+the [code-quality skill](../../.agents/skills/code-quality/SKILL.md) and add the
+`Comment-Cleanup: done` trailer to its commit message after review. The job
+verifies the trailer in every commit unique to the PR branch. A two-parent
+merge is exempt when its second parent is the PR base or an ancestor of that
+base, its first parent is not, and the commit tree matches a conflict-free
+merge of those parents. That commit only joins upstream history. The trailer
+is a self-reported declaration.
 
 ## Running Locally
 
@@ -20,18 +29,20 @@ fast sanity hooks (`check-license`, `validate-structure`,
 # Check staged changes (reads the Git index without importing or running code)
 uvx pre-commit run check-pr-lint
 
+# Check comment cleanup trailers against the PR's target branch
+uv run --no-project python tests/special_sanity/check_comment_cleanup.py upstream/main HEAD
+
 # Run checker regression suites
 uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.2 pytest -q \
   tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py \
   tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py \
-  tests/special_sanity/test_example_recipes.py
+  tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
 ```
 
 ## Rule Catalog
 
 The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
-`check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`,
-`check_ci_policy.py`).
+`check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`).
 
 ### Python Architecture & Contract Rules (`VO001`–`VO019`)
 

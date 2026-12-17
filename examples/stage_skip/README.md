@@ -147,9 +147,9 @@ Rollout itself is replayed by verl's roles under `skip:`. Use
 `skip.rollout_tq` on the V1 trainer and `skip.rollout` on the V0 trainer. The
 omni (AR) stack delegates its trainer to verl and supports only those `skip:`
 roles.
-The V1 separate-async trainer omits warmup submissions whenever
-`skip.rollout_tq.enable=true`; the regular step submission handles replay so
-warmup cannot inject the same cached trajectories twice.
+The V1 separate-async and colocate-async trainers omit warmup submissions
+whenever `skip.rollout_tq.enable=true`; the regular step submission handles
+replay so warmup cannot inject the same cached trajectories twice.
 
 ### Actions
 
