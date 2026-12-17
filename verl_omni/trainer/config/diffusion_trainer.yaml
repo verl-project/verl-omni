@@ -568,17 +568,16 @@ transfer_queue:
       # Set to null to disable hard pinning when offload is enabled and enable it otherwise.
       hard_pin: true
 
-# SkipManager configs (mirrors verl/trainer/config/ppo_trainer.yaml `skip`).
-# V1 replays rollouts via rollout_tq, V0 via rollout; no-op until enabled.
+# V1 uses verl's rollout_tq for replay. The V0 diffusion trainer implements rollout locally.
 skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
   _target_: verl.utils.skip.SkipManagerConfig
 
-  # Configs for RolloutSkip.
+  # V0 diffusion rollout replay.
   rollout:
 
-    # Whether to enable RolloutSkip.
+    # Whether to enable rollout replay on V0.
     enable: false
 
     # Directory to save rollout data.
@@ -600,21 +599,6 @@ skip:
     dump_dir: "~/.verl/rollout_dump"
 
     # Steps to skip rollout.
-    steps: []
-
-    # Action to take when rollout is skipped (cache | repeat).
-    action: cache
-
-  # Configs for AsyncRolloutSkip (fully async policy).
-  async_rollout:
-
-    # Whether to enable AsyncRolloutSkip.
-    enable: false
-
-    # Directory to save rollout data.
-    dump_dir: "~/.verl/rollout_dump"
-
-    # Steps to skip rollout (rollouter global_steps from sample_id).
     steps: []
 
     # Action to take when rollout is skipped (cache | repeat).
