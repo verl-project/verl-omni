@@ -88,8 +88,17 @@ def mixed_changes(base: str, head: str) -> tuple[list[str], list[str]]:
 
 
 def _lint_config_changed(ancestor: str, head: str) -> bool:
-    """Separate a dependency bump from Ruff, mypy or pytest config maintenance inside pyproject.toml."""
-    if not _git("diff", "--name-only", "--no-renames", ancestor, head, "--", "pyproject.toml").strip():
+    """Separate a dependency bump from Ruff, mypy or pytest config maintenance, wherever that configuration lives."""
+    changed = [
+        path
+        for path in os.fsdecode(_git("diff", "--name-only", "--no-renames", "-z", ancestor, head)).split("\0")
+        if path
+    ]
+    for path in changed:
+        basename = PurePosixPath(path).name
+        if basename in PROTECTED_ANY_DEPTH_FILENAMES or (basename == "pyproject.toml" and path != "pyproject.toml"):
+            return True
+    if "pyproject.toml" not in changed:
         return False
     return _lint_config(ancestor) != _lint_config(head)
 

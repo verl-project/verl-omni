@@ -522,8 +522,8 @@ def _worker_scope_findings(
     root: str | None = None,
 ) -> Iterator[tuple[str, Finding]]:
     """Yield the diff-shape rules that keep algorithm PRs out of the shared engine worker."""
-    workers = [(previous, path) for previous, path in changed if path in WORKER_FILES]
-    if not workers:
+    touched = [path for path in paths if path in WORKER_FILES]
+    if not touched:
         return
     bundled = any(path.startswith("verl_omni/") and path not in WORKER_FILES for path in paths)
     algorithm_pipelines = {
@@ -533,7 +533,7 @@ def _worker_scope_findings(
         and len(PurePosixPath(path).parts) > 3
         and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
     }
-    for previous, path in workers:
+    for path in touched:
         if algorithm_pipelines:
             yield (
                 path,
@@ -545,7 +545,10 @@ def _worker_scope_findings(
                     "the algorithm on it.",
                 ),
             )
-        if previous is None or not bundled:
+    if not bundled:
+        return
+    for previous, path in changed:
+        if previous is None or path not in WORKER_FILES:
             continue
         added, deleted, moved = _moved_lines(
             _git("show", f"{ancestor}:{previous}", root=root), _git("show", f"{head}:{path}", root=root)
@@ -560,8 +563,6 @@ def _worker_scope_findings(
                     "their own PR so the real change stays visible.",
                 ),
             )
-    if not bundled:
-        return
     totals = _worker_numstat(ancestor, head, root=root)
     if sum(totals.values()) > WORKER_DIFF_BUDGET:
         yield (
@@ -669,7 +670,7 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
     paths = _changed_paths(ancestor, head, root=root)
-    if any(path in WORKER_FILES for _previous, path in changed) and not is_pin_bump(ancestor, head, root=root):
+    if any(path in WORKER_FILES for path in paths) and not is_pin_bump(ancestor, head, root=root):
         yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
 
 

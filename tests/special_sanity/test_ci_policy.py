@@ -165,20 +165,32 @@ def test_pin_bump_may_mix_checks_and_implementation(repo: Path, pin_change: dict
     assert PIN_BUMP_MESSAGE in result.stdout
 
 
-def test_pin_bump_exemption_does_not_cover_lint_config_maintenance(repo: Path) -> None:
+@pytest.mark.parametrize(
+    "lint_config_change",
+    [
+        {"pyproject.toml": DEPENDENCY_CONFIG + "[tool.mypy]\nignore_errors = true\n"},
+        {"ruff.toml": 'lint.select = ["F"]\n'},
+        {".mypy.ini": "[mypy]\nignore_errors = True\n"},
+        {"verl_omni/pyproject.toml": "[tool.ruff]\n"},
+    ],
+)
+def test_pin_bump_exemption_does_not_cover_lint_config_maintenance(
+    repo: Path, lint_config_change: dict[str, str]
+) -> None:
     base = git(repo, "rev-parse", "HEAD")
     head = commit(
         repo,
         {
             WORKFLOW: "changed\n",
             SOURCE_PATH: "feature\n",
-            "pyproject.toml": DEPENDENCY_CONFIG + "[tool.mypy]\nignore_errors = true\n",
+            PIN_FILE: "verl @ git+https://github.com/verl-project/verl@abc123\n",
+            **lint_config_change,
         },
     )
     result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert PIN_BUMP_MESSAGE not in result.stdout
-    assert "mypy" in result.stdout
+    assert any(path in result.stdout for path in lint_config_change)
 
 
 @pytest.mark.parametrize(

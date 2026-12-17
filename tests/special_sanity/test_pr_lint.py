@@ -1236,6 +1236,27 @@ def test_vo025_passes_a_standalone_refactor_and_an_in_place_re_indentation(
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize("rename_to", [None, "verl_omni/workers/renamed_engine_workers.py"])
+def test_vo023_counts_a_deleted_or_renamed_shared_worker(tmp_path: Path, rename_to: str | None) -> None:
+    _git(tmp_path, "init", "-q")
+    worker = tmp_path / WORKER_PATH
+    worker.parent.mkdir(parents=True)
+    worker.write_bytes(BASE_WORKER)
+    base = _commit(tmp_path)
+    if rename_to is None:
+        worker.unlink()
+    else:
+        worker.rename(tmp_path / rename_to)
+    pipeline = tmp_path / ALGORITHM_PIPELINE
+    pipeline.parent.mkdir(parents=True)
+    pipeline.write_bytes(b"ADAPTER = True\n")
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line} == {WORKER_PATH}
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("added_lines", "companions", "expected"),
     [
