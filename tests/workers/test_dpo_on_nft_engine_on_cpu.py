@@ -28,7 +28,11 @@ import torch
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.qwen_image_dpo.diffusers_training_adapter import QwenImageDPO
+from verl_omni.pipelines.sd3_awm.diffusers_training_adapter import StableDiffusion3AWM
+from verl_omni.pipelines.sd3_dgpo.diffusers_training_adapter import StableDiffusion3DGPO
+from verl_omni.pipelines.sd3_dpo.common import DiffusionDPOModelBase
 from verl_omni.pipelines.sd3_dpo.diffusers_training_adapter import StableDiffusion3DPO
 from verl_omni.pipelines.utils import prepare_noisy_latents
 from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
@@ -228,3 +232,23 @@ def test_dpo_adapters_declare_a_single_policy_forward(adapter_cls):
     """The engine reads these flags to skip the ``old`` and reference forwards."""
     assert adapter_cls.uses_old_prediction is False
     assert adapter_cls.uses_reference_prediction is False
+
+
+def test_dpo_hooks_reach_only_the_dpo_adapters():
+    """The DPO hooks must not leak into adapters that share SD3 architecture code.
+
+    ``StableDiffusion3DGPO``, ``StableDiffusion3AWM`` and ``StableDiffusion3CRD`` subclass the
+    SD3 architecture base. Through it they keep the base NFT hooks: the old and reference
+    forwards stay enabled and the base training, output and loss-input hooks stay in effect.
+    """
+    for (architecture, algorithm), adapter in DiffusionModelBase._registry.items():
+        assert issubclass(adapter, DiffusionDPOModelBase) == (algorithm == "dpo"), (
+            architecture,
+            algorithm,
+            adapter.__name__,
+        )
+    assert StableDiffusion3DGPO.uses_old_prediction is True
+    assert StableDiffusion3DGPO.uses_reference_prediction is True
+    assert StableDiffusion3AWM.prepare_training_inputs.__func__ is DiffusionModelBase.prepare_training_inputs.__func__
+    assert StableDiffusion3AWM.prepare_model_outputs is DiffusionModelBase.prepare_model_outputs
+    assert StableDiffusion3AWM.prepare_loss_inputs is DiffusionModelBase.prepare_loss_inputs
