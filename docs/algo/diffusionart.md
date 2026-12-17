@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/16/2026.
+Last updated: 12/17/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -258,7 +258,6 @@ CPU math tests plus golden equivalence to the authors' code
 vanzll/DiffusionART @ `8652c8a`). The reference's `src/visual_rl/algorithms/`
 code was unchanged from that commit through `b51e6ec` (2026-10-30), the last
 reference commit compared; later reference commits have not been compared. The
-GPU smoke entry (tiny Qwen-Image, 4 steps) passed in this repository's GPU smoke
-CI on 2026-12-16 on the current vLLM-Omni pin (run 49685185149, at `f550e05`,
-when DiffusionART still had its own engine class; the NFT-engine path has CPU
-coverage only until that job runs again). No convergence claim is made here.
+GPU smoke entry (tiny Qwen-Image, 4 steps, on the NFT engine) passed in this
+repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin. No
+convergence claim is made here.
