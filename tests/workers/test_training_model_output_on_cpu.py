@@ -50,6 +50,38 @@ def worker():
     return worker
 
 
+@pytest.mark.parametrize("entrypoint", ["train_mini_batch", "train_batch", "infer_batch"])
+def test_positions_are_token_aligned_before_iteration_or_engine_call(worker, monkeypatch, entrypoint):
+    tokens = torch.nested.as_nested_tensor([torch.arange(5), torch.arange(5)], layout=torch.jagged)
+    positions = torch.arange(30).reshape(2, 3, 5)
+    batch = TensorDict(
+        {"input_ids": tokens, "position_ids": torch.nested.as_nested_tensor(list(positions), layout=torch.jagged)},
+        batch_size=[2],
+    )
+    received = []
+
+    def capture(data, **kwargs):
+        received.append(data["position_ids"])
+        return []
+
+    worker.engine.is_mp_src_rank_with_outputs = lambda: False
+    if entrypoint == "train_mini_batch":
+        tu.assign_non_tensor(batch, mini_batch_size=1)
+        monkeypatch.setattr(tu, "make_iterator", capture)
+    elif entrypoint == "infer_batch":
+        worker.engine_config.infer_max_token_len_per_gpu = None
+        worker.engine_config.infer_micro_batch_size_per_gpu = 1
+        worker.engine.eval_mode = lambda **kwargs: nullcontext()
+        worker.engine.infer_batch = capture
+    else:
+        worker.engine.train_batch = capture
+
+    unwrap(getattr(TrainingWorker, entrypoint))(worker, batch)
+    (aligned,) = received
+    torch.testing.assert_close(aligned.offsets(), tokens.offsets())
+    torch.testing.assert_close(aligned.values(), torch.cat(positions.unbind(), dim=1))
+
+
 @pytest.mark.parametrize("return_model_output", [False, True])
 def test_train_mini_batch_outputs_and_metrics(worker, return_model_output):
     rows = torch.tensor([3.0, 1.0, 4.0])
