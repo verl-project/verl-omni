@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare offline microbatch candidates using a trusted single-process worker."""
+"""Compare offline microbatch or token-budget candidates using a trusted single-process worker."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -124,10 +125,11 @@ class SearchPlan:
     steps: int
     atol: float
     rtol: float
+    candidate_kind: str = "microbatch"
 
     @classmethod
     def parse(cls, value: Any) -> SearchPlan:
-        """Validate the exact plan schema and all divisibility constraints.
+        """Validate the exact schema for the selected candidate kind.
 
         Args:
             value: JSON plan with candidates, baseline, budget and tolerances.
@@ -135,25 +137,37 @@ class SearchPlan:
         Returns:
             Validated search plan.
         """
-        value = _keys(value, {"effective_batch", "candidates", "baseline", "max_trials", "steps", "atol", "rtol"})
+        keys = {"effective_batch", "candidates", "baseline", "max_trials", "steps", "atol", "rtol"}
+        token_mode = type(value) is dict and "candidate_kind" in value
+        if token_mode:
+            keys.add("candidate_kind")
+        value = _keys(value, keys)
+        if token_mode and (type(value["candidate_kind"]) is not str or value["candidate_kind"] != "token_budget"):
+            raise ValueError("candidate_kind must be token_budget when specified")
         batch = _integer(value["effective_batch"])
         raw = value["candidates"]
         if type(raw) is not list or not raw:
             raise ValueError("candidates must be a nonempty list")
         candidates = tuple(_integer(item) for item in raw)
-        if len(set(candidates)) != len(candidates) or any(batch % item for item in candidates):
+        if not token_mode and (len(set(candidates)) != len(candidates) or any(batch % item for item in candidates)):
             raise ValueError("candidates must be unique divisors of effective_batch")
+        if token_mode and len(set(candidates)) != len(candidates):
+            raise ValueError("token_budget candidates must be unique")
         baseline = _integer(value["baseline"])
         if baseline not in candidates:
             raise ValueError("baseline must be a candidate")
+        steps = _integer(value["steps"])
+        if token_mode and steps != 1:
+            raise ValueError("token_budget plans require exactly one measured update")
         return cls(
             batch,
             candidates,
             baseline,
             _integer(value["max_trials"]),
-            _integer(value["steps"]),
+            steps,
             _number(value["atol"]),
             _number(value["rtol"]),
+            "token_budget" if token_mode else "microbatch",
         )
 
     def ordered(self) -> tuple[int, ...]:
@@ -188,23 +202,17 @@ def _witness(value: Any, steps: int) -> list[dict[str, list[float]]]:
 
 
 def _result(value: Any, request: dict[str, Any]) -> dict[str, Any]:
-    value = _keys(
-        value,
-        {
-            "trial_id",
-            "microbatch",
-            "accumulation",
-            "steps",
-            "workload",
-            "workload_digest",
-            "status",
-            "reason",
-            "initial_state_digest",
-            "update_seconds",
-            "witnesses",
-        },
+    token_mode = "token_budget" in request
+    echo = (
+        tuple(request)
+        if token_mode
+        else ("trial_id", "microbatch", "accumulation", "steps", "workload", "workload_digest")
     )
-    for key in ("trial_id", "microbatch", "accumulation", "steps", "workload", "workload_digest"):
+    keys = set(echo) | {"status", "reason", "initial_state_digest", "update_seconds", "witnesses"}
+    if token_mode:
+        keys.add("evidence")
+    value = _keys(value, keys)
+    for key in echo:
         if type(value[key]) is not type(request[key]) or value[key] != request[key]:
             raise ValueError(f"result {key} mismatch")
     if value["status"] not in ("ok", "oom", "failure") or type(value["status"]) is not str:
@@ -218,8 +226,26 @@ def _result(value: Any, request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("wrong timing count")
         value["update_seconds"] = [_number(item, positive=True) for item in value["update_seconds"]]
         value["witnesses"] = _witness(value["witnesses"], request["steps"])
+        if token_mode:
+            evidence = _keys(
+                value["evidence"], {"packed_token_counts", "action_tokens", "batch_digest", "peak_memory_bytes"}
+            )
+            counts = evidence["packed_token_counts"]
+            if type(counts) is not list or not counts:
+                raise ValueError("packed_token_counts must be a nonempty list")
+            counts = [_integer(count) for count in counts]
+            if max(counts) > request["token_budget"]:
+                raise ValueError("packed token count exceeds token_budget")
+            if len(counts) > request["effective_batch"] or _integer(evidence["action_tokens"]) > sum(counts):
+                raise ValueError("pack count or action-token count is inconsistent with the replay batch")
+            _integer(evidence["peak_memory_bytes"])
+            digest = evidence["batch_digest"]
+            if type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise ValueError("batch_digest must be a lowercase SHA256 digest")
     elif value["update_seconds"] != [] or value["witnesses"] != [] or value["initial_state_digest"] is not None:
         raise ValueError("failed result has successful data")
+    elif token_mode and value["evidence"] is not None:
+        raise ValueError("failed result has successful evidence")
     return value
 
 
@@ -276,32 +302,37 @@ def run(plan: SearchPlan, workload: WorkloadIdentity, argv: list[str], output: P
         raise ValueError("controller must run on the main thread for exact child interrupt cleanup")
     if type(plan) is not SearchPlan or type(workload) is not WorkloadIdentity:
         raise ValueError("plan and workload must use the declared dataclasses")
-    checked_plan = SearchPlan.parse({**asdict(plan), "candidates": list(plan.candidates)})
+    source_plan = asdict(plan)
+    source_plan["candidates"] = list(plan.candidates)
+    if type(plan.candidate_kind) is str and plan.candidate_kind == "microbatch":
+        del source_plan["candidate_kind"]
+    checked_plan = SearchPlan.parse(source_plan)
     if checked_plan != plan or WorkloadIdentity.parse(workload.mapping()) != workload:
         raise ValueError("noncanonical or invalid plan or workload")
     if not argv or any(type(arg) is not str or not arg for arg in argv):
         raise ValueError("worker argv must be a nonempty string list")
     output.mkdir(parents=True, exist_ok=False)
-    source_plan = asdict(plan)
-    source_plan["candidates"] = list(plan.candidates)
     source = {"plan": source_plan, "workload": workload.mapping(), "workload_digest": workload.digest(), "argv": argv}
     _write(output / "source.json", source)
     ordered = plan.ordered()
     records: list[dict[str, Any]] = []
     baseline: dict[str, Any] | None = None
-    best: tuple[float, int] | None = None
-    for index, microbatch in enumerate(ordered[: plan.max_trials]):
+    token_mode = plan.candidate_kind == "token_budget"
+    best: tuple[float, int, int] | None = None
+    for index, candidate in enumerate(ordered[: plan.max_trials]):
         trial_dir = output / f"trial-{index:03d}"
         trial_dir.mkdir()
+        candidate_field = {"token_budget" if token_mode else "microbatch": candidate}
         request = {
             "trial_id": index,
-            "microbatch": microbatch,
-            "accumulation": plan.effective_batch // microbatch,
+            **candidate_field,
             "steps": plan.steps,
             "effective_batch": plan.effective_batch,
             "workload": workload.mapping(),
             "workload_digest": workload.digest(),
         }
+        if not token_mode:
+            request["accumulation"] = plan.effective_batch // candidate
         _write(trial_dir / "request.json", request)
         launch_error = ""
         with (trial_dir / "stdout.txt").open("x") as stdout, (trial_dir / "stderr.txt").open("x") as stderr:
@@ -337,27 +368,44 @@ def run(plan: SearchPlan, workload: WorkloadIdentity, argv: list[str], output: P
                 baseline = result
             elif baseline is None:
                 raise ValueError("baseline unavailable")
+            elif token_mode and any(
+                baseline["evidence"][key] != result["evidence"][key] for key in ("batch_digest", "action_tokens")
+            ):
+                raise ValueError("batch identity or action-token mismatch")
+            elif token_mode and sum(baseline["evidence"]["packed_token_counts"]) != sum(
+                result["evidence"]["packed_token_counts"]
+            ):
+                raise ValueError("total attended token count differs from the baseline")
             elif not _aligned(baseline, result, plan):
                 raise ValueError("numerical or initial-state mismatch")
         except (OSError, ValueError, TypeError, KeyError) as error:
             reason = str(error)
-        if not reason and result is not None:
-            if best is None or latency < best[0]:
-                best = (latency, microbatch)
-        record = {
+        record: dict[str, Any] = {
             "trial_id": index,
-            "microbatch": microbatch,
+            **candidate_field,
             "status": "valid" if not reason else "excluded",
             "reason": reason,
             "per_update_seconds": None if reason else latency,
         }
+        if not reason and result is not None and latency is not None:
+            peak_memory = 0
+            if token_mode:
+                record["evidence"] = result["evidence"]
+                peak_memory = result["evidence"]["peak_memory_bytes"]
+            if best is None or (latency, peak_memory) < best[:2]:
+                best = (latency, peak_memory, candidate)
         records.append(record)
         _write(trial_dir / "evaluation.json", record)
+    recommendation = None
+    if best is not None:
+        recommendation = {"token_budget" if token_mode else "microbatch": best[2], "per_update_seconds": best[0]}
+        if token_mode:
+            recommendation["peak_memory_bytes"] = best[1]
     aggregate = {
         "source": source,
         "trials": records,
         "budget_excluded": list(ordered[plan.max_trials :]),
-        "recommendation": None if best is None else {"microbatch": best[1], "per_update_seconds": best[0]},
+        "recommendation": recommendation,
         "exploratory_only": True,
     }
     _write(output / "aggregate.json", aggregate)
