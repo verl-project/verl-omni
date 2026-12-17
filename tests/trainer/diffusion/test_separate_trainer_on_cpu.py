@@ -19,7 +19,7 @@ import sys
 import types
 
 import pytest
-import verl.trainer.ppo.ray_trainer as upstream_ray_trainer
+import verl.trainer.ppo.utils as upstream_ppo_utils
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
@@ -94,7 +94,7 @@ def test_task_runner_rejects_missing_actor_role_support(monkeypatch, separate_co
     engine_workers = types.ModuleType("verl_omni.workers.engine_workers")
     engine_workers.ActorRolloutRefWorker = FakeWorker
     monkeypatch.setitem(sys.modules, "verl_omni.workers.engine_workers", engine_workers)
-    monkeypatch.setattr(upstream_ray_trainer, "Role", RoleWithoutActor)
+    monkeypatch.setattr(upstream_ppo_utils, "Role", RoleWithoutActor)
 
     with pytest.raises(ValueError, match="Separate training without colocated rollout requires verl Role.Actor"):
         main_diffusion.TaskRunner().add_actor_rollout_worker(separate_config)

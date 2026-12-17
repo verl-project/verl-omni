@@ -329,7 +329,7 @@ Reference:
 
 ### VeOmni backend (optional)
 
-Install PyPI VeOmni **0.1.12** and its GPU kernels using the
+Install PyPI VeOmni **0.1.14** and its GPU kernels using the
 [optional engine backends guide](../start/engine_backends.md).
 The [Thinker GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#veomni-full-parameter-thinker-training)
 provides a complete launch example. Select the backend with:
@@ -376,20 +376,17 @@ as a model-specific reference:
   Input preparation rejects audio/video features.
 - Before creating the optimizer, the adapter freezes vision/audio encoders
   and rejects a loaded graph containing `talker`, `code2wav`, `code_predictor`
-  or `has_talker=True`. VeOmni 0.1.12 constructs only the Thinker even when
+  or `has_talker=True`. VeOmni constructs only the Thinker even when
   the checkpoint config enables speech; the guard detects changes to that
   behavior. These are the same excluded-module names used by the FSDP adapter.
-- The version-sensitive `create_causal_mask` shim drops the obsolete
-  `cache_position` keyword from VeOmni 0.1.12's generated GPU model when the
-  Transformers signature no longer accepts it. The masked signature was
-  re-verified at Transformers 5.19.0; end-to-end behavior was last validated
-  at Transformers 5.14.1. Compatible signatures are unchanged and other
-  unknown arguments still raise.
+- VeOmni 0.1.14 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
+  standalone model calls `create_causal_mask` directly. The adapter skips
+  the legacy shim when the generated model is absent.
 
 #### Select native operators
 
 Set VeOmni's operator fields under `actor_rollout_ref.actor.veomni`. The
-Thinker launcher explicitly selects VeOmni 0.1.12's GPU defaults for the
+Thinker launcher selects these implementations for the
 Qwen3 operators, overriding verl's conservative eager defaults:
 
 | VeOmni selector | Recipe default |
@@ -398,7 +395,7 @@ Qwen3 operators, overriding verl's conservative eager defaults:
 | `moe_implementation` | `fused_triton` |
 | `cross_entropy_loss_implementation` | `liger_kernel` |
 | `rms_norm_implementation` | `liger_kernel` |
-| `swiglu_mlp_implementation` | `liger_kernel` |
+| `gated_mlp_implementation` | `liger_kernel` |
 | `rotary_pos_emb_implementation` | `liger_kernel` |
 | `load_balancing_loss_implementation` | `triton` |
 
@@ -418,19 +415,21 @@ deprecated `fused` alias. The field mapping to VeOmni's builder and
 adds no operator-selection mapping.
 
 `actor_rollout_ref.model.use_fused_kernels=true` selects verl's RL output
-protocol: the engine passes `return_log_probs=True`, temperature and
-pre-shifted labels. It does not select MoE, norm or CE operators. VeOmni's
-non-eager CE implementation computes chunked log-probabilities without
-materializing the full logits tensor; `cross_entropy_loss_implementation=eager`
-may still materialize logits.
+protocol. The engine passes pre-shifted labels, temperature and
+`return_log_probs=True`. The composite model computes its LM loss on
+`module.thinker`, so the adapter selects that child for verl's fused
+log-probability and entropy implementation. The backend for this calculation
+comes from `model.fused_kernel_options.impl_backend`. VeOmni's
+`cross_entropy_loss_implementation` configures the model's native CE path.
 
 #### Validate the VeOmni integration
 
 Run both checks from the repository root through normal package initialization
 with the installed VeOmni and pinned verl/vLLM-Omni stack. They need two GPUs
 and use tiny random checkpoints without downloading the 30B model. Both use
-the launcher's default FA2 / fused Triton / Liger operators; the backend check
-uses eager operators on CPU only when generating its checkpoint fixture.
+FA2 and fused Triton MoE. The EP check keeps the pinned engine's defaults for
+other VeOmni selectors and compares verl's torch fused LM output with logits.
+The two-step GSPO smoke exercises the launcher's explicit actor/ref Liger settings.
 
 ```bash
 torchrun --standalone --nproc_per_node=2 \

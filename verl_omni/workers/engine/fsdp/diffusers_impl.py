@@ -1484,32 +1484,24 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             negative_model_inputs=negative_model_inputs,
         )
 
-        with torch.no_grad():
-            with self.disable_adapter():
-                ref_forward_prediction = adapter_class.forward_reference(
-                    module=self.module,
-                    model_config=self.model_config,
-                    model_inputs=model_inputs,
-                    negative_model_inputs=negative_model_inputs,
-                )
-                ref_forward_prediction = (
-                    ref_forward_prediction.detach()
-                    if isinstance(ref_forward_prediction, torch.Tensor)
-                    else tuple(prediction.detach() for prediction in ref_forward_prediction)
-                )
+        predictions = {"old_prediction": old_prediction, "forward_prediction": forward_prediction}
+        if adapter_class.uses_reference_prediction:
+            with torch.no_grad():
+                with self.disable_adapter():
+                    ref_forward_prediction = adapter_class.forward_reference(
+                        module=self.module,
+                        model_config=self.model_config,
+                        model_inputs=model_inputs,
+                        negative_model_inputs=negative_model_inputs,
+                    )
+                    predictions["ref_forward_prediction"] = (
+                        ref_forward_prediction.detach()
+                        if isinstance(ref_forward_prediction, torch.Tensor)
+                        else tuple(prediction.detach() for prediction in ref_forward_prediction)
+                    )
         self._set_adapter("default")
 
-        model_output = self.prepare_model_outputs(
-            output=(
-                {
-                    "old_prediction": old_prediction,
-                    "forward_prediction": forward_prediction,
-                    "ref_forward_prediction": ref_forward_prediction,
-                },
-                loss_context,
-            ),
-            micro_batch=micro_batch,
-        )
+        model_output = self.prepare_model_outputs(output=(predictions, loss_context), micro_batch=micro_batch)
 
         if loss_function is not None:
             loss_inputs = DiffusionModelBase.get_class(self.model_config).prepare_loss_inputs(micro_batch, step)

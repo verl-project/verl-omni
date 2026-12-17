@@ -55,7 +55,6 @@ bash "${REPO_ROOT}/tests/nightly/run_l3_case.sh" \
     +data.apply_chat_template_kwargs.enable_thinking=false \
     actor_rollout_ref.model.path="${POLICY_MODEL_PATH}" \
     actor_rollout_ref.model.trust_remote_code=True \
-    +actor_rollout_ref.model.override_config.attn_implementation=sdpa \
     actor_rollout_ref.model.lora_rank=8 \
     actor_rollout_ref.model.lora_alpha=16 \
     actor_rollout_ref.model.lora_dtype=float32 \

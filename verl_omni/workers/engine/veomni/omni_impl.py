@@ -55,6 +55,20 @@ class OmniVeOmniEngine(VeOmniEngineWithLMHead):
             )
         return model_inputs, output_args
 
+    def _build_model_optimizer(self):
+        super()._build_model_optimizer()
+        if self.model_config.use_fused_kernels:
+            loss_module = self.model_adapter_cls.get_veomni_loss_module(self.module)
+            if loss_module is not self.module:
+                from verl.models.transformers.monkey_patch import patch_veomni_forward_with_backends
+
+                # verl installs the fused loss on the root. A composite model may call it on a child.
+                patch_veomni_forward_with_backends(
+                    model=loss_module,
+                    use_fused_kernels=True,
+                    fused_kernels_backend=self.model_config.fused_kernel_options["impl_backend"],
+                )
+
     def _build_optimizer(self, module):
         self.model_adapter_cls.configure_veomni_trainable_params(module, self.model_config)
         return super()._build_optimizer(module)

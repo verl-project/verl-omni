@@ -56,6 +56,7 @@ from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
+    named_streaming_enabled,
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
@@ -138,7 +139,7 @@ class RayTrainerTaskRunner:
     def add_actor_rollout_worker(self, config):
         """Add actor (and optional rollout/ref) workers using the unified model engine."""
         from verl.single_controller.ray import RayWorkerGroup
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -181,13 +182,13 @@ class RayTrainerTaskRunner:
             config.reward.reward_model.nnodes = config.trainer.nnodes
             config.reward.reward_model.n_gpus_per_node = config.trainer.n_gpus_per_node
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+        from verl.single_controller.ray import ResourcePoolManager
 
         return ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
 
     def add_reward_model_resource_pool(self, config):
         """Register reward-model GPU pool for online sampling."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         if config.algorithm.sample_source == "online":
             if reward_role_required(config):
@@ -389,6 +390,11 @@ def run_omni(config, task_runner_class=None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
+    if named_streaming_enabled(config):
+        raise ValueError(
+            "The Omni entrypoint does not support named reward streaming; "
+            "use verl_omni.trainer.main_diffusion_v1 for V1 synchronous diffusion training"
+        )
     enable_rl_insight(config)
 
     if uses_v1_trainer(config):

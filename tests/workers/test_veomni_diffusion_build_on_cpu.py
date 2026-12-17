@@ -97,6 +97,8 @@ def _build(
     )
     (tmp_path / "transformer").mkdir(exist_ok=True)
     for name, value in {
+        "architecture": "StableDiffusion3Pipeline",
+        "algorithm": "flow_grpo",
         "local_path": str(tmp_path),
         "transformer_subfolder": "transformer",
         "config_path": config_path,

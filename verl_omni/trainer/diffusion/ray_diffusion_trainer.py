@@ -42,7 +42,6 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, Res
 from verl.single_controller.ray.base import create_colocated_worker_cls, split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
-from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import Role, WorkerType, need_reference_policy
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
@@ -77,6 +76,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     NoOpCheckpointManager,
     _to_diffusion_worker_tensordict,
+    extract_reward,
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
@@ -91,7 +91,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import init_skip_manager, log_skip_summary
+from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import (
     _export_video,
     batch_items,
@@ -722,7 +722,12 @@ class BaseRayDiffusionTrainer(ABC):
 
         return gen_batch
 
-    @SkipManager.annotate(role="reward")
+    @annotate_stage("rollout")
+    def _generate_sequences(self, prompts: DataProto) -> DataProto | tuple[DataProto, DataProto]:
+        """Generate or replay a V0 diffusion batch before the trainer joins its reward data."""
+        return self.async_rollout_manager.generate_sequences(prompts)
+
+    @annotate_stage("reward")
     def _compute_reward_colocate(self, batch: DataProto) -> tuple[torch.Tensor, dict[str, Any]] | torch.Tensor:
         """
         compute reward use colocate reward model
@@ -777,7 +782,7 @@ class BaseRayDiffusionTrainer(ABC):
             # pad to be divisible by dp_size
             size_divisor = self.config.actor_rollout_ref.rollout.agent.num_workers
             test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
-            test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
+            test_output_gen_batch_padded = self._generate_sequences(test_gen_batch_padded)
 
             if self.use_rm and "rm_scores" not in test_output_gen_batch_padded.batch.keys():
                 # Stage-skip decorators bypass marked calls: validation must never poison training caches.
@@ -1228,7 +1233,7 @@ class BaseRayDiffusionTrainer(ABC):
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -1316,7 +1321,7 @@ class BaseRayDiffusionTrainer(ABC):
 class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
     """Policy-gradient diffusion trainer for FlowGRPO, MixGRPO, DanceGRPO, GRPO-Guard, etc."""
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
         batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
@@ -1341,7 +1346,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
         )
         return DataProto.from_tensordict(ref_log_prob)
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_old_log_prob(self, batch: DataProto) -> tuple[DataProto, Optional[float]]:
         batch_td = _to_diffusion_worker_tensordict(batch)
         batch_td = embeds_padding_2_no_padding(batch_td)
@@ -1463,7 +1468,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                             # streaming reward scores inside the gen window; colocate in the reward phase
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.start_profile()
-                        gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+                        gen_batch_output = self._generate_sequences(gen_batch_output)
                         if not self.separate:
                             self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
@@ -1693,7 +1698,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
             return {"val/offline/skipped": 1.0}
         return super()._validate()
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -1737,7 +1742,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
             actor_output["perf/mfu/actor"] = actor_mfu
         return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, batch: DataProto) -> Optional[DataProto]:
         """Reference transformer output and shared flow tensors."""
         batch_td = _to_diffusion_worker_tensordict(batch)
@@ -1914,7 +1919,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
                                 # streaming reward scores inside the gen window; colocate in the reward phase
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.start_profile()
-                            gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+                            gen_batch_output = self._generate_sequences(gen_batch_output)
                             self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
                                 self.llm_server_manager.stop_profile()
@@ -2070,7 +2075,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         return CompositeAgentLoopManager
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_ar_old_log_prob(self, batch: DataProto) -> tuple[DataProto, Optional[float]]:
         from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
@@ -2139,7 +2144,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     batch_reward.meta_info["reward_extra_keys"].remove(key)
             ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
         from verl.workers.utils.padding import left_right_2_no_padding
 
@@ -2206,7 +2211,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     def _dump_ar_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, max_samples=None):
         """Dump AR validation samples as JSONL under ``{dump_path}/ar``."""
-        from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+        from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
         n_full = len(inputs)
         n = n_full if max_samples is None else min(max_samples, n_full)
@@ -2221,7 +2226,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             }
 
         dump_path = os.path.join(dump_path, "ar")
-        RayPPOTrainer._write_generations(
+        PPOTrainer._write_generations(
             inputs,
             outputs,
             gts,
@@ -2289,9 +2294,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
             size_divisor = rollout_cfg.agent.num_workers
             test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
-            ar_output_gen_batch_padded, test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(
-                test_gen_batch_padded
-            )
+            ar_output_gen_batch_padded, test_output_gen_batch_padded = self._generate_sequences(test_gen_batch_padded)
 
             if self.use_rm and "rm_scores" not in test_output_gen_batch_padded.batch.keys():
                 # Stage-skip decorators bypass marked calls: validation must never poison training caches.
@@ -2543,9 +2546,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                             # streaming reward scores inside the gen window; colocate in the reward phase
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.start_profile()
-                        ar_gen_batch_output, gen_batch_output = self.async_rollout_manager.generate_sequences(
-                            gen_batch_for_rollout
-                        )
+                        ar_gen_batch_output, gen_batch_output = self._generate_sequences(gen_batch_for_rollout)
                         if not self.separate:
                             self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:

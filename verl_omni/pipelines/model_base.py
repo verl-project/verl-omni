@@ -118,6 +118,9 @@ class DiffusionModelBase(ABC):
     # Adapter used for the detached loss-reference prediction.
     old_policy_adapter: str = "old"
 
+    # Whether the loss consumes the adapter-disabled ``ref_forward_prediction``; ``False`` skips that forward.
+    uses_reference_prediction: bool = True
+
     @classmethod
     def forward_reference(cls, module, model_config, model_inputs, negative_model_inputs):
         """Forward for the adapter-disabled pretrained reference."""
@@ -203,6 +206,11 @@ class DiffusionModelBase(ABC):
     @classmethod
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Validate LoRA settings; default no-op. Override for rollout-sync-constrained models."""
+        return
+
+    @classmethod
+    def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
+        """Adapt the base transformer after VeOmni inserts LoRA layers, before parallelization."""
         return
 
     @classmethod
@@ -792,6 +800,11 @@ class OmniModelBase(ABC):
         The shared ``prepare_model_inputs`` replay hook still runs afterwards.
         """
         return model_inputs
+
+    @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """Return the module whose forward invokes the language-model loss."""
+        return module
 
     @classmethod
     def configure_veomni_trainable_params(cls, module: torch.nn.Module, model_config) -> None:

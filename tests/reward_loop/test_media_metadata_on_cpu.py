@@ -179,6 +179,8 @@ async def test_decoded_audio_primary_is_self_describing_not_inferred_from_pixel_
 )
 async def test_conflicting_generated_media_sources_fail_before_scoring(monkeypatch, manager_cls, field, value):
     """Contradictory preview selectors fail before invoking a scorer."""
+    from verl_omni.pipelines.rollout_media import ArtifactContractError
+
     data, _ = _data(monkeypatch, "top")
     if field == "preview_artifact":
         data.non_tensor_batch[field] = np.array(["video_preview"], dtype=object)
@@ -187,7 +189,7 @@ async def test_conflicting_generated_media_sources_fail_before_scoring(monkeypat
     async def scorer(**kwargs):
         pytest.fail("Conflicting generated media must not reach the scorer")
 
-    with pytest.raises(ValueError, match=f"Conflicting rollout media field.*{field}"):
+    with pytest.raises(ArtifactContractError, match=f"Conflicting rollout media field.*{field}"):
         await _manager(monkeypatch, manager_cls, scorer).run_single(data)
 
 

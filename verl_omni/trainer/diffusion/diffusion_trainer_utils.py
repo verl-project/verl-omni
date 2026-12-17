@@ -16,6 +16,8 @@
 import math
 from typing import Any, Optional
 
+import numpy as np
+import torch
 from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 
@@ -25,6 +27,25 @@ MEDIA_ARTIFACT_FIELD_PREFIX = "media_artifact__"
 MEDIA_ARTIFACT_METADATA_FIELDS = frozenset(
     {"media_artifact_specs", "primary_artifact", "preview_artifact", "media_artifact_context"}
 )
+
+
+def group_index_from_uid(uid: np.ndarray) -> tuple[torch.Tensor, int]:
+    """Number prompts ``0, 1, ...`` in order of first appearance of their ``uid``.
+
+    Returns:
+        ``(group_index, num_groups)`` with ``group_index`` an int64 tensor of shape ``(B,)``.
+    """
+    _, first, inverse = np.unique(np.asarray(uid), return_index=True, return_inverse=True)
+    rank = np.empty_like(first)
+    rank[np.argsort(first, kind="stable")] = np.arange(first.size)
+    group_index = torch.from_numpy(rank[inverse.reshape(-1)].astype(np.int64))
+    return group_index, int(first.size)
+
+
+def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
+    """Read the score tensor and the per-example fields declared by the reward worker."""
+    keys = batch.meta_info.get("reward_extra_keys", [])
+    return batch.batch["rm_scores"], {key: batch.non_tensor_batch[key] for key in keys}
 
 
 def _to_diffusion_worker_tensordict(batch: DataProto):
