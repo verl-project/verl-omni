@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/16/2026
+Last updated: 12/17/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -474,7 +474,9 @@ Every term must have `required: true` and `weight: 1.0`; missing or non-finite
 components are rejected before actor update. Per-term `reward/<name>` metrics
 remain available. Summing the columns produces an unweighted diagnostic total,
 not a modality-weighted training objective. `routing_weights` is reserved for
-the companion OmniNFT consumer and is not forwarded to scorers.
+the audio-video consumers and is not forwarded to scorers: OmniNFT reads it in
+component mode, and DiffusionART reads it under `weighted_sum` to route the
+per-term `reward/<name>` scores.
 
 ## Use engine only
 
