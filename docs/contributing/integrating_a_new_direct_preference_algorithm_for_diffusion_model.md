@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 07/06/2026.
+Last updated: 12/17/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -45,10 +45,10 @@ implementation: rollout produces final clean latents, reward scoring happens
 live, and `DiffusionNFTLoss.prepare_actor_batch(...)` converts rollout outputs
 into the forward-process actor batch.
 
-| Algorithm family | Examples | Data source | Trainer | Engine contract |
+| Algorithm family | Examples | Data source | Trainer | Engine and training-adapter contract |
 |---|---|---|---|---|
 | PPO-like policy gradient | FlowGRPO, MixGRPO, GRPO-Guard | Online rollout trajectories | `PolicyGradientRayTrainer` | `PPODiffusersFSDPEngine`, reverse logprob tensors |
-| Offline direct preference | Offline DPO | Precomputed win/lose pairs | `DirectPreferenceRayTrainer` | `DPODiffusersFSDPEngine`, paired noisy-latent tensors |
+| Offline direct preference | Offline DPO | Precomputed win/lose pairs | `DirectPreferenceRayTrainer` | `NFTDiffusersFSDPEngine`, paired noisy-latent tensors |
 | Online direct preference | DiffusionNFT | Live rollout + reward | `DirectPreferenceRayTrainer` | `NFTDiffusersFSDPEngine`, clean latents + forward timesteps |
 
 ---
@@ -61,9 +61,9 @@ A new direct-preference algorithm usually needs **five pieces**:
 2. **A data-source contract** via `algorithm.sample_source=offline` or
    `algorithm.sample_source=online`.
 3. **A loss** registered with `@register_diffusion_loss(...)`.
-4. **An algorithm-specific FSDP engine** registered with
-   `@EngineRegistry.register(model_type=...)` when the actor batch differs
-   from PPO's reverse-trajectory contract.
+4. **Hooks on the shared direct-preference engine**: DPO and DiffusionNFT both run
+   on `NFTDiffusersFSDPEngine` (`model_type=diffusion_nft_model`); the training
+   adapter's `DiffusionModelBase` hooks carry the algorithm's differences.
 5. **Model and rollout adapters** only when the algorithm changes the
    architecture-specific input/output contract.
 
@@ -125,8 +125,8 @@ samples remain together. The reference DPO path uses:
 - `OfflineDPODataset` to read one win/lose row per prompt.
 - `offline_dpo_collate_fn` to expand rows into adjacent `[win, lose]` samples
   with a shared `uid`.
-- `DPODiffusersFSDPEngine` to create shared `noise` and `timesteps` for each
-  pair.
+- The DPO training adapter's `prepare_training_inputs` hook to create shared
+  `noise` and `timesteps` for each pair.
 - `DPOLoss` to compare model and reference prediction errors pairwise.
 
 For online algorithms such as DiffusionNFT, keep:
@@ -184,40 +184,31 @@ forward-process tensors such as `reward_prob` and `train_timesteps`.
 
 ---
 
-## Step 4 — Register the FSDP Engine
+## Step 4 — Reuse the Shared FSDP Engine
 
-Direct-preference algorithms usually need their own engine because their actor
-batch does not match PPO's reverse-trajectory contract. Register the engine in
-[`verl_omni/workers/engine/fsdp/diffusers_impl.py`](../../verl_omni/workers/engine/fsdp/diffusers_impl.py):
+Direct-preference algorithms run on `NFTDiffusersFSDPEngine`
+([`verl_omni/workers/engine/fsdp/diffusers_impl.py`](../../verl_omni/workers/engine/fsdp/diffusers_impl.py)),
+selected by `model_type=diffusion_nft_model`. Do not register an engine per
+algorithm. A new engine class is for a new actor-batch and forward-pass contract
+or a new model topology; the shared core under `workers/` stays
+algorithm-agnostic. The training adapter's
+`DiffusionModelBase` hooks carry what differs between algorithms:
 
-```python
-@EngineRegistry.register(
-    model_type="<your_algo>_model",
-    backend=["fsdp", "fsdp2"],
-    device=["cuda", "npu"],
-)
-class MyDirectPreferenceDiffusersFSDPEngine(DiffusersFSDPEngine):
-    """FSDP engine for <your_algo>."""
+| Hook | Carries |
+|---|---|
+| `prepare_training_inputs(micro_batch, step, scheduler)` | How the training state and timestep are chosen. DiffusionNFT reads `train_timesteps[:, step]` and noises `latents_clean`; DPO reuses the batch's pair-shared `noise`/`timesteps` or samples them. |
+| `uses_old_prediction`, `uses_reference_prediction` | Which detached forwards the engine runs: the `old_policy_adapter` pass and the adapter-disabled reference pass. DPO sets both `False`; its reference reaches the loss as `ref_noise_pred`. |
+| `prepare_model_outputs(predictions, loss_context)` | The keys the loss reads from `model_output`. |
+| `prepare_loss_inputs(micro_batch, step)` | The batch fields the loss reads from `data`. |
 
-    def forward_backward_batch(self, data, loss_function, forward_only=False):
-        ...
+A batch without the engine's timestep key is a single-step batch, which is how
+DPO's adapter-disabled reference pass and training pass both run on this engine.
 
-    def prepare_model_inputs(self, micro_batch, step: int):
-        ...
-
-    def prepare_model_outputs(self, output, micro_batch):
-        ...
-```
-
-Then set:
+Set:
 
 ```bash
-actor_rollout_ref.model.model_type=<your_algo>_model
+actor_rollout_ref.model.model_type=diffusion_nft_model
 ```
-
-DPO uses `model_type=diffusion_dpo_model` and
-`DPODiffusersFSDPEngine`. DiffusionNFT uses
-`model_type=diffusion_nft_model` and `NFTDiffusersFSDPEngine`.
 
 ---
 
@@ -289,7 +280,7 @@ algorithm.trainer_type=direct_preference \
 algorithm.sample_source=offline \
 algorithm.paired_preference=true \
 actor_rollout_ref.model.algorithm=dpo \
-actor_rollout_ref.model.model_type=diffusion_dpo_model \
+actor_rollout_ref.model.model_type=diffusion_nft_model \
 actor_rollout_ref.actor.diffusion_loss.loss_mode=dpo \
 data.custom_cls.path=pkg://verl_omni.utils.dataset.offline_dpo_dataset \
 ```
@@ -341,10 +332,9 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       added to `DiffusionLossConfig.valid_modes`.
 - [ ] Online algorithms that need rollout-to-actor transformation implement
       `DiffusionLossFn.prepare_actor_batch(...)`.
-- [ ] FSDP engine is registered with `@EngineRegistry.register(model_type=...)`
-      or an existing compatible direct-preference engine is reused.
-- [ ] Launch script sets `actor_rollout_ref.model.model_type` to the matching
-      engine key.
+- [ ] The algorithm runs on `NFTDiffusersFSDPEngine` through its training
+      adapter's hooks.
+- [ ] Launch script sets `actor_rollout_ref.model.model_type=diffusion_nft_model`.
 - [ ] Model and rollout adapters are registered only for the contexts the
       algorithm uses.
 - [ ] Old-policy algorithms declare `policy_state_adapters` and

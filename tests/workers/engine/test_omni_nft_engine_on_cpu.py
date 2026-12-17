@@ -115,4 +115,5 @@ def test_default_adapter_keeps_nft_forward_and_loss_inputs(monkeypatch, algorith
     assert engine.module.weights["old"].grad is None
     assert engine.module.weights["reference"].grad is None
     assert output["loss"] == pytest.approx(loss.item())
-    engine._set_adapter.assert_called_once_with("default")
+    engine._set_adapter.assert_not_called()
+    assert engine.module.active == "current"

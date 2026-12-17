@@ -1,6 +1,6 @@
 # DiffusionNFT
 
-Last updated: 11/10/2026.
+Last updated: 12/17/2026.
 
 DiffusionNFT ([paper](https://arxiv.org/abs/2509.16117),
 [code](https://github.com/NVlabs/DiffusionNFT),
@@ -101,7 +101,9 @@ DiffusionNFT and OmniNFT share `NFTDiffusersFSDPEngine`, selected by
 `model_type=diffusion_nft_model`. The engine resolves the model adapter through
 `DiffusionModelBase`'s `(architecture, algorithm)` registry. For each selected
 training timestep, the adapter prepares noisy latents and loss context; the
-engine runs the old, current and reference policies; then the adapter assembles
+engine runs the old-policy forward when the adapter keeps `uses_old_prediction = True`
+and the adapter-disabled reference forward when it keeps `uses_reference_prediction = True`
+(DPO shares this engine and sets both to `False`); then the adapter assembles
 the predictions and per-step reward inputs for the configured loss. The engine
 handles policy switching and backward execution, while the current-policy
 prediction retains its gradients.

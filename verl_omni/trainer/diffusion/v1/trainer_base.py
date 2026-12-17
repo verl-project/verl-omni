@@ -887,7 +887,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if noise_pred is None:
             raise RuntimeError(
                 "Reference infer returned noise_pred=None. Diffusion DPO requires "
-                "model_type=diffusion_dpo_model so infer_actor_batch / infer_ref_batch "
+                "model_type=diffusion_nft_model so infer_actor_batch / infer_ref_batch "
                 "emit noise_pred rather than SDE log_probs."
             )
         if noise_pred.ndim >= 2 and noise_pred.shape[1] == 1:

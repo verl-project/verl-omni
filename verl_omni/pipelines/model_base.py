@@ -118,6 +118,9 @@ class DiffusionModelBase(ABC):
     # Adapter used for the detached loss-reference prediction.
     old_policy_adapter: str = "old"
 
+    # Whether the loss consumes the ``old_prediction`` from the ``old_policy_adapter`` forward; ``False`` skips it.
+    uses_old_prediction: bool = True
+
     # Whether the loss consumes the adapter-disabled ``ref_forward_prediction``; ``False`` skips that forward.
     uses_reference_prediction: bool = True
 

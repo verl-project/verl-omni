@@ -19,19 +19,19 @@ import torch
 from diffusers import ModelMixin
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.sd3_dpo.diffusers_training_adapter import StableDiffusion3DPO
+from verl_omni.pipelines.sd3_dpo.common import StableDiffusion3ModelBase
 from verl_omni.workers.config import DiffusionModelConfig
 
 __all__ = ["StableDiffusion3DGPO"]
 
 
 @DiffusionModelBase.register("StableDiffusion3Pipeline", algorithm="dgpo")
-class StableDiffusion3DGPO(StableDiffusion3DPO):
+class StableDiffusion3DGPO(StableDiffusion3ModelBase):
     """Forward-process SD3 adapter used by DGPO.
 
-    Inputs are built exactly as for Diffusion-DPO (noised latents at a sampled timestep).
-    DGPO scores the conditional velocity, so the forward pass never applies CFG; the
-    rollout guidance scale only shapes the sampled images.
+    Transformer inputs are built exactly as for Diffusion-DPO. DGPO scores the
+    conditional velocity, so the forward pass never applies CFG; the rollout guidance
+    scale only shapes the sampled images.
     """
 
     @classmethod
