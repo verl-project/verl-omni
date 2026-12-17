@@ -375,7 +375,8 @@ def _validate_composite_policy_gradient_config(config: Any) -> None:
     """Reject AR/DiT settings that the ordinary policy-gradient trainer would ignore.
 
     ``algorithm.trainer_type=composite_policy_gradient`` selects the composite trainer
-    and requires ``actor_rollout_ref.model.train_ar=true``. ``train_ar=true`` and
+    and requires ``actor_rollout_ref.model.train_ar=true`` and
+    ``model.model_type=diffusion_composite_model``. ``train_ar=true`` and
     ``model.model_type=diffusion_composite_model`` require that trainer type.
     ``freeze_diffusion`` is composite-only and, when set, requires a non-dummy
     ``actor_rollout_ref.rollout.load_format``. ``freeze_diffusion=false`` with a
@@ -405,6 +406,12 @@ def _validate_composite_policy_gradient_config(config: Any) -> None:
     if not train_ar:
         raise ValueError(
             "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
+        )
+    if model_type != "diffusion_composite_model":
+        raise ValueError(
+            "algorithm.trainer_type='composite_policy_gradient' requires "
+            "actor_rollout_ref.model.model_type='diffusion_composite_model' so the composite engine "
+            f"handles AR packed-token tensors; got {model_type!r}."
         )
     if not freeze_diffusion:
         ar_cfg = _select(config, "reward.reward_functions.ar", None)

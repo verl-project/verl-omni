@@ -36,6 +36,7 @@ def _frozen_diffusion_config(*overrides):
     """Shipped diffusion config with AR-only training and no load_format override."""
     return _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.model.train_ar=true",
         "actor_rollout_ref.model.freeze_diffusion=true",
         *overrides,
@@ -61,7 +62,7 @@ def test_frozen_diffusion_rejects_default_dummy_before_ray(monkeypatch):
     )
 
     with pytest.raises(ValueError, match=_DUMMY_ROLLOUT_MATCH):
-        validate_config(config)
+        main_diffusion.run_diffusion(config)
 
 
 def _stop_before_ray_starts():
@@ -71,14 +72,31 @@ def _stop_before_ray_starts():
 def test_composite_trainer_type_selects_composite_trainer():
     config = _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.model.train_ar=true",
     )
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
 
 
 def test_composite_trainer_type_requires_train_ar():
-    config = _compose_config("algorithm.trainer_type=composite_policy_gradient")
+    config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
+    )
     with pytest.raises(ValueError, match="algorithm.trainer_type='composite_policy_gradient' requires"):
+        validate_config(config)
+
+
+def test_composite_trainer_type_requires_diffusion_composite_model():
+    """Default model_type=diffusion_model selects the DiT engine, which cannot handle AR tokens."""
+    config = _compose_config(
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.freeze_diffusion=true",
+        "actor_rollout_ref.rollout.load_format=safetensors",
+    )
+    assert config.actor_rollout_ref.model.model_type == "diffusion_model"
+    with pytest.raises(ValueError, match="model_type='diffusion_composite_model'"):
         validate_config(config)
 
 
@@ -110,7 +128,7 @@ def test_freeze_diffusion_without_composite_trainer_type_rejects_before_ray(monk
         lambda: pytest.fail("Ray must not be inspected before freeze_diffusion trainer_type validation"),
     )
     with pytest.raises(ValueError, match="freeze_diffusion=true requires.*composite_policy_gradient"):
-        validate_config(config)
+        main_diffusion.run_diffusion(config)
 
 
 def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
@@ -118,6 +136,7 @@ def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
         "algorithm.trainer_type=composite_policy_gradient",
         "actor_rollout_ref.rollout.load_format=safetensors",
     )
+    assert config.actor_rollout_ref.model.model_type == "diffusion_composite_model"
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
     validate_config(config)
 
@@ -129,6 +148,7 @@ def test_frozen_diffusion_accepts_safetensors_and_reaches_ray(monkeypatch):
 def test_joint_training_keeps_default_dummy_load_format():
     config = _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.model.train_ar=true",
     )
     assert config.actor_rollout_ref.model.freeze_diffusion is False
@@ -149,6 +169,7 @@ def _joint_reward_overrides(ar_weight: str | None) -> list[str]:
     """Joint DiT config: quality and ar both present, ar weight optional."""
     overrides = [
         "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.model.train_ar=true",
         "+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
         "+reward.reward_functions.quality.name=compute_score",
@@ -188,6 +209,7 @@ def test_frozen_diffusion_accepts_nonzero_ar_weight():
 def test_freeze_diffusion_still_requires_train_ar():
     config = _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.model.freeze_diffusion=true",
         "actor_rollout_ref.rollout.load_format=safetensors",
     )
