@@ -116,7 +116,8 @@ async def _score_image(reward_fn, image: Image.Image, prompt: str, args: argpars
     if reward_fn is None:
         return 0.0
     # Visual rewards take a declared, canonical decoded image: uint8 RGB CHW + media_kind="image".
-    image_tensor = torch.from_numpy(np.asarray(image.convert("RGB"), dtype=np.uint8).copy()).permute(2, 0, 1)
+    image_array = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+    image_tensor = torch.from_numpy(image_array).permute(2, 0, 1).contiguous()
     result = reward_fn(
         data_source=args.data_source,
         solution_image=image_tensor,
