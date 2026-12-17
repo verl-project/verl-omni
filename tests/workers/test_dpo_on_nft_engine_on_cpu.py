@@ -13,11 +13,11 @@
 # limitations under the License.
 """CPU tests for diffusion DPO on ``NFTDiffusersFSDPEngine``.
 
-Necessity: DPO's reference prediction is computed on the ``noise``/``timesteps`` the
-adapter-disabled pass samples, and the trainer copies both into the actor batch. If the
-training pass resampled them instead of reusing the batch's, ``noise_pred`` and
-``ref_noise_pred`` would be taken on different noise and nothing would raise. These tests
-pin the reuse by value, and that the engine touches no LoRA adapter for DPO.
+DPO's reference prediction is computed on the ``noise``/``timesteps`` the adapter-disabled
+pass samples, and the trainer copies both into the actor batch. If the training pass
+resampled them instead of reusing the batch's, ``noise_pred`` and ``ref_noise_pred`` would
+be taken on different noise and nothing would raise. These tests pin the reuse by value,
+and that the engine touches no LoRA adapter for DPO.
 """
 
 from types import SimpleNamespace
