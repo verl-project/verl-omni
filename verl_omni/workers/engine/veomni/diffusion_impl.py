@@ -287,9 +287,7 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
-            configure_lora = getattr(DiffusionModelBase.get_class(self.model_config), "configure_veomni_lora", None)
-            if configure_lora is not None:
-                configure_lora(module.get_base_model())
+            DiffusionModelBase.get_class(self.model_config).configure_veomni_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)

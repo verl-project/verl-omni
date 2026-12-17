@@ -43,8 +43,8 @@ def apply_true_cfg(
 class QwenImageVeOmniMixin:
     """Adapt native LoRA projections for the VeOmni Qwen-Image kernel."""
 
-    @staticmethod
-    def configure_veomni_lora(transformer: torch.nn.Module) -> None:
+    @classmethod
+    def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
         """Expose the base query weight used for attention dtype selection."""
         from .veomni import configure_lora_queries
 
