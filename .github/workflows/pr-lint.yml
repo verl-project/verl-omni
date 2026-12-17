@@ -57,6 +57,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           status=0
+          uv run --no-project --python 3.12 python tests/special_sanity/check_ci_policy.py "$BASE_SHA" "$HEAD_SHA" || status=1
           uvx --python 3.12 pre-commit run check-pr-lint --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA" || status=1
           uvx --python 3.12 pre-commit run ruff --all-files --show-diff-on-failure || status=1
           uvx --python 3.12 pre-commit run ruff-format --all-files --show-diff-on-failure || status=1

@@ -31,6 +31,11 @@ SDE_HELPER = "verl_omni/pipelines/example/common.py"
 REQUEST_SEED = "generator.manual_seed(hash(request.request_id))\n"
 MASK_LENGTH = "txt_seq_lens = prompt_embeds_mask.sum(dim=1).tolist()\n"
 SMOKE_PATH = "tests/workers/test_example.py"
+ENGINE = "verl_omni/workers/engine/fsdp/example.py"
+REGISTER = '@EngineRegistry.register(model_type="example")\n'
+AGENT_LOOP = "verl_omni/agent_loop/dpo_agent_loop.py"
+TRAINER = "verl_omni/trainer/diffusion/example.py"
+WORKER = "verl_omni/workers/engine_workers.py"
 
 
 @pytest.mark.parametrize(
@@ -897,3 +902,102 @@ def test_artifact_contract_error_must_propagate_in_rewards(path: str, source: st
 )
 def test_tests_do_not_grep_production_source_as_unit_tests(path: str, source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (ENGINE, f'{REGISTER}class ARTEngine(Base):\n    """Engine."""\n', ["VO020"]),
+        (ENGINE, f'{REGISTER}class PPODiffusersFSDPEngine(Base):\n    """Engine."""\n', []),
+        (ENGINE, 'class Helper(Base):\n    """Helper."""\n', []),
+        ("verl_omni/workers/engine/fsdp/diffusers_impl.py", f'{REGISTER}class ART(B):\n    """E."""\n', ["VO020"]),
+        ("verl_omni/workers/other.py", f'{REGISTER}class NewEngine(Base):\n    """Engine."""\n', []),
+    ],
+)
+def test_engine_registrations_belong_to_an_infrastructure_pr(path: str, source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
+
+
+def test_engine_registration_finding_points_at_the_class() -> None:
+    source = f"class Base:\n    pass\n\n\n{REGISTER}class ARTEngine(Base):\n    pass\n"
+    assert [(line, code) for line, code, _message in findings(ENGINE, ast.parse(source)) if code == "VO020"] == [
+        (6, "VO020")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("verl_omni/agent_loop/dpo_agent_loop.py", ["VO021"]),
+        ("verl_omni/agent_loop/experimental/loop.py", ["VO021"]),
+        ("verl_omni/agent_loop/dpo_agent_loop/__init__.py", ["VO021"]),
+        ("verl_omni/agent_loop/utils/legacy.py", ["VO021"]),
+        ("verl_omni/agent_loop/diffusion_agent_loop.py", []),
+        ("verl_omni/agent_loop/utils.py", []),
+        ("verl_omni/agent_loop/__init__.py", []),
+        ("verl_omni/agent_loop/README.md", []),
+        ("verl_omni/workers/agent_loop/dpo_agent_loop.py", []),
+    ],
+)
+def test_agent_loop_modules_belong_to_an_infrastructure_pr(path: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(""))] == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class DPORayTrainer(BaseRayDiffusionTrainer):\n    pass\n", ["VO022"]),
+        ("class DPOTrainer:\n    pass\n", ["VO022"]),
+        ("class OmniSync(base.OmniPPOTrainer):\n    pass\n", ["VO022"]),
+        ("class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):\n    pass\n", []),
+        ("class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):\n    pass\n", []),
+        ("class PolicyGradientDiffusionTrainerV1(ABC):\n    pass\n", []),
+        ("class DPOLoss(nn.Module):\n    pass\n", []),
+        ("class RayTrainerTaskRunner:\n    pass\n", []),
+    ],
+)
+def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(TRAINER, ast.parse(source))] == expected
+    assert "VO022" not in [
+        code for _line, code, _message in findings(CORE.replace("/trainer/", "/workers/"), ast.parse(source))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (WORKER, "def _dpo_weight(self):\n    return 1\n", [(1, "VO024")]),
+        (WORKER, "class NFT_DiffusionWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, 'def model_type(self):\n    return "diffusion_nft_model"\n', [(1, "VO024")]),
+        (WORKER, "def config(self):\n    return self.distillation_enabled\n", [(1, "VO024")]),
+        (WORKER, "def build():\n    return Engine(distillation_config=None)\n", [(1, "VO024")]),
+        (WORKER, "class DiffusionDPOWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class NFTWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class SelfDistillationWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "def weight(self, nft_weight):\n    return nft_weight\n", [(1, "VO024")]),
+        (WORKER, "def batch(self):\n    return self.nftBatch\n", [(1, "VO024")]),
+        (WORKER, "def engine(self):\n    return 'DPODiffusersFSDPEngine'\n", [(1, "VO024")]),
+        (WORKER, "def flags(self):\n    return GRPO_FLAG, self.grpo_weight\n", []),
+        (
+            WORKER,
+            "class Worker:\n    def init_model(self):\n        return is_self_distillation_enabled(cfg)\n",
+            [(1, "VO024"), (2, "VO024")],
+        ),
+        (
+            "verl_omni/workers/omni_engine_workers.py",
+            "def __init__(self, config):\n    self.distillation_config = config\n",
+            [(1, "VO024")],
+        ),
+        (WORKER, "def weight(self):\n    return self.config.actor\n", []),
+        (WORKER, 'def m():\n    """DPO / NFT distillation helper."""\n    return 1\n', []),
+        (WORKER, 'class Worker:\n    """Diffusion ART engine."""\n    pass\n', []),
+        (WORKER, "def m():\n    # dpo, nft and self-distillation\n    return 1\n", []),
+        (WORKER, "DPO_WEIGHT = 1.0\nfrom verl.trainer.distillation import dpo_loss\n", []),
+        (WORKER, "def record(self):\n    return self.opendp, self.window_dpointer\n", []),
+        (WORKER, "class NiftyWorker:\n    def opendp(self):\n        return 1\n", []),
+        ("verl_omni/workers/other_workers.py", "def run_dpo():\n    return 1\n", []),
+        (CORE, "def run_dpo():\n    return 1\n", []),
+    ],
+)
+def test_shared_worker_stays_algorithm_agnostic(path: str, source: str, expected: list[tuple[int, str]]) -> None:
+    assert [(line, code) for line, code, _message in findings(path, ast.parse(source)) if code == "VO024"] == expected

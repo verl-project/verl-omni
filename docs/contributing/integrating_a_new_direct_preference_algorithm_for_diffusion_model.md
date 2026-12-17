@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 07/06/2026.
+Last updated: 12/17/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -61,9 +61,10 @@ A new direct-preference algorithm usually needs **five pieces**:
 2. **A data-source contract** via `algorithm.sample_source=offline` or
    `algorithm.sample_source=online`.
 3. **A loss** registered with `@register_diffusion_loss(...)`.
-4. **An algorithm-specific FSDP engine** registered with
-   `@EngineRegistry.register(model_type=...)` when the actor batch differs
-   from PPO's reverse-trajectory contract.
+4. **No new engine**: the algorithm runs on an existing direct-preference
+   engine through its training adapter's `DiffusionModelBase` hooks. A new
+   engine class is for a new actor-batch and forward-pass contract or a new
+   model topology only.
 5. **Model and rollout adapters** only when the algorithm changes the
    architecture-specific input/output contract.
 
@@ -184,40 +185,24 @@ forward-process tensors such as `reward_prob` and `train_timesteps`.
 
 ---
 
-## Step 4 — Register the FSDP Engine
+## Step 4 — Reuse the Shared FSDP Engine
 
-Direct-preference algorithms usually need their own engine because their actor
-batch does not match PPO's reverse-trajectory contract. Register the engine in
-[`verl_omni/workers/engine/fsdp/diffusers_impl.py`](../../verl_omni/workers/engine/fsdp/diffusers_impl.py):
+Direct-preference algorithms run on the existing engines. Offline DPO uses
+`DPODiffusersFSDPEngine` (`model_type=diffusion_dpo_model`). DiffusionNFT, CRD,
+DGPO, AWM and DiffusionART use `NFTDiffusersFSDPEngine`
+(`model_type=diffusion_nft_model`), and each carries what differs in its
+training adapter's `DiffusionModelBase` hooks: `prepare_training_inputs`,
+`prepare_model_outputs` and `prepare_loss_inputs`. Do not register an engine per
+algorithm. A new engine class is for a new actor-batch and forward-pass contract
+or a new model topology only, and the shared core under `workers/` stays
+algorithm-agnostic ([trainer rules](../../.agents/rules/trainer.md)).
 
-```python
-@EngineRegistry.register(
-    model_type="<your_algo>_model",
-    backend=["fsdp", "fsdp2"],
-    device=["cuda", "npu"],
-)
-class MyDirectPreferenceDiffusersFSDPEngine(DiffusersFSDPEngine):
-    """FSDP engine for <your_algo>."""
-
-    def forward_backward_batch(self, data, loss_function, forward_only=False):
-        ...
-
-    def prepare_model_inputs(self, micro_batch, step: int):
-        ...
-
-    def prepare_model_outputs(self, output, micro_batch):
-        ...
-```
-
-Then set:
+Set, for the family you extend:
 
 ```bash
-actor_rollout_ref.model.model_type=<your_algo>_model
+actor_rollout_ref.model.model_type=diffusion_nft_model   # online algorithms
+actor_rollout_ref.model.model_type=diffusion_dpo_model   # offline DPO
 ```
-
-DPO uses `model_type=diffusion_dpo_model` and
-`DPODiffusersFSDPEngine`. DiffusionNFT uses
-`model_type=diffusion_nft_model` and `NFTDiffusersFSDPEngine`.
 
 ---
 
@@ -341,8 +326,8 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       added to `DiffusionLossConfig.valid_modes`.
 - [ ] Online algorithms that need rollout-to-actor transformation implement
       `DiffusionLossFn.prepare_actor_batch(...)`.
-- [ ] FSDP engine is registered with `@EngineRegistry.register(model_type=...)`
-      or an existing compatible direct-preference engine is reused.
+- [ ] The algorithm runs on an existing direct-preference engine through its
+      training adapter's `DiffusionModelBase` hooks; no engine is registered for it.
 - [ ] Launch script sets `actor_rollout_ref.model.model_type` to the matching
       engine key.
 - [ ] Model and rollout adapters are registered only for the contexts the

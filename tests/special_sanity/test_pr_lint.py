@@ -39,6 +39,23 @@ SDE_HELPER = "verl_omni/pipelines/example/common.py"
 REQUEST_SEED = "generator.manual_seed(hash(request.request_id))\n"
 MASK_LENGTH = "txt_seq_lens = prompt_embeds_mask.sum(dim=1).tolist()\n"
 SMOKE_PATH = "tests/workers/test_example.py"
+WORKER_PATH = "verl_omni/workers/engine_workers.py"
+OMNI_WORKER_PATH = "verl_omni/workers/omni_engine_workers.py"
+ALGORITHM_PIPELINE = "verl_omni/pipelines/dpo_demo/adapter.py"
+MECHANISM_PATH = "verl_omni/trainer/example.py"
+PIN_FILE = ".github/verl_pin.txt"
+BASE_WORKER = b"def run():\n    pass\n"
+WORKER_EDIT = BASE_WORKER + b"\n\ndef capability():\n    return True\n"
+
+
+def _numbered_block(name: str, size: int) -> bytes:
+    lines = [f"def {name}():", f"    {name}_value = 0"]
+    lines += [f"    {name}_value += {index}" for index in range(1, size - 2)]
+    lines.append(f"    return {name}_value")
+    return ("\n".join(lines) + "\n").encode()
+
+
+ALPHA, BETA = _numbered_block("alpha", 10), _numbered_block("beta", 10)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -49,6 +66,25 @@ def _commit(repo: Path) -> str:
     _git(repo, "add", "--all")
     _git(repo, "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
     return _git(repo, "rev-parse", "HEAD")
+
+
+def _run_checker(repo: Path, base: str, head: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+
+
+def _worker_pr(repo: Path, base_worker: bytes, head_worker: bytes, companions: dict[str, bytes]) -> tuple[str, str]:
+    """Commit the base worker, then the head worker plus companion files; return (base, head)."""
+    _git(repo, "init", "-q")
+    worker = repo / WORKER_PATH
+    worker.parent.mkdir(parents=True, exist_ok=True)
+    worker.write_bytes(base_worker)
+    base = _commit(repo)
+    worker.write_bytes(head_worker)
+    for name, content in companions.items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return base, _commit(repo)
 
 
 def _staged_env() -> dict[str, str]:
@@ -443,6 +479,9 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
         "VO013",
         "VO014",
         "VO016",
+        "VO020",
+        "VO021",
+        "VO022",
         "CM004",
         "EX001",
         "EX002",
@@ -456,6 +495,7 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
     assert counts["VO011"] <= 3
     assert counts["VO015"] <= 6
     assert counts["VO018"] <= 96
+    assert counts["VO024"] <= 9
     assert counts["CM001"] <= 7
     assert counts["CM003"] <= 15
     assert counts["CM005"] <= 28
@@ -619,6 +659,33 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         "verl_omni/utils/demo.py",
         b"def _unused_helper() -> None:\n    pass\n\ndef run() -> None:\n    _unused_helper()\n",
     ),
+    "VO020": (
+        "verl_omni/workers/engine/fsdp/example.py",
+        b'@EngineRegistry.register(model_type="example")\nclass ARTEngine(Base):\n    """Engine."""\n',
+        "verl_omni/workers/engine/fsdp/example.py",
+        b'class ARTEngine(Base):\n    """Engine."""\n',
+    ),
+    "VO021": (
+        "verl_omni/agent_loop/dpo_agent_loop.py",
+        b"",
+        "verl_omni/pipelines/dpo_demo/hook.py",
+        b"",
+    ),
+    "VO022": (
+        "verl_omni/trainer/diffusion/example.py",
+        b"class DPORayTrainer(BaseRayDiffusionTrainer):\n    pass\n",
+        "verl_omni/trainer/diffusion/example.py",
+        b"class DPOLoss(nn.Module):\n    pass\n",
+    ),
+    "VO023": (WORKER_PATH, WORKER_EDIT, WORKER_PATH, BASE_WORKER),
+    "VO024": (
+        WORKER_PATH,
+        b"def _dpo_weight(self):\n    return 1\n",
+        WORKER_PATH,
+        b"def weight(self):\n    return 1\n",
+    ),
+    "VO025": (WORKER_PATH, BETA + ALPHA, WORKER_PATH, ALPHA + BETA + b"def gamma():\n    return 1\n"),
+    "VO026": (WORKER_PATH, BASE_WORKER + _numbered_block("gamma", 61), WORKER_PATH, WORKER_EDIT),
     "CM001": (
         CORE_PATH,
         b"# Added handling for input\nvalue = 1\n",
@@ -692,6 +759,14 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
 }
 
 
+_WORKER_DIFF_BASE: dict[str, bytes] = {"VO023": BASE_WORKER, "VO025": ALPHA + BETA, "VO026": BASE_WORKER}
+_WORKER_DIFF_COMPANIONS: dict[str, dict[str, bytes]] = {
+    "VO023": {ALGORITHM_PIPELINE: b"ADAPTER = True\n"},
+    "VO025": {},
+    "VO026": {MECHANISM_PATH: b"MECHANISM = True\n"},
+}
+
+
 def _declared_rule_codes() -> set[str]:
     codes: set[str] = set()
     for name in ("check_pr_lint.py", "check_ast_rules.py", "check_comments.py", "check_example_recipes.py"):
@@ -752,6 +827,18 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         good_run = subprocess.run(
             [sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True
         )
+        assert good_run.returncode == 0, good_run.stdout + good_run.stderr
+        return
+    if code in _WORKER_DIFF_BASE:
+        if shutil.which("ruff") is None:
+            pytest.skip("The CI workflow supplies pinned Ruff.")
+        base, head = _worker_pr(tmp_path, _WORKER_DIFF_BASE[code], bad_bytes, _WORKER_DIFF_COMPANIONS[code])
+        bad_run = _run_checker(tmp_path, base, head)
+        assert bad_run.returncode == 1, bad_run.stdout + bad_run.stderr
+        assert code in bad_run.stdout
+        (tmp_path / good_path).write_bytes(good_bytes)
+        head = _commit(tmp_path)
+        good_run = _run_checker(tmp_path, base, head)
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
     if code == "EX009":
@@ -1051,6 +1138,150 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
     )
     assert staged_res.returncode == 1, staged_res.stdout + staged_res.stderr
     assert "VO019" in staged_res.stdout and "_staged_dead" in staged_res.stdout
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("companion", "expected"),
+    [
+        (ALGORITHM_PIPELINE, {WORKER_PATH}),
+        ("verl_omni/pipelines/dpo_demo/__init__.py", {WORKER_PATH}),
+        ("verl_omni/pipelines/dpo_demo.txt", set()),
+        ("verl_omni/pipelines/dpo_demo.py", set()),
+        ("verl_omni/pipelines/utils.py", set()),
+        ("verl_omni/pipelines/schedulers/base.py", set()),
+        (MECHANISM_PATH, set()),
+        ("tests/workers/test_engine_on_cpu.py", set()),
+    ],
+)
+def test_vo023_keeps_algorithm_pipelines_out_of_shared_worker_prs(
+    tmp_path: Path, companion: str, expected: set[str]
+) -> None:
+    base, head = _worker_pr(tmp_path, BASE_WORKER, WORKER_EDIT, {companion: b"VALUE = 1\n"})
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line} == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+def test_vo023_and_vo026_report_every_shared_worker_and_the_largest_one(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    for name, source in ((WORKER_PATH, BASE_WORKER), (OMNI_WORKER_PATH, BASE_WORKER)):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source)
+    base = _commit(tmp_path)
+    (tmp_path / WORKER_PATH).write_bytes(BASE_WORKER + _numbered_block("gamma", 30))
+    (tmp_path / OMNI_WORKER_PATH).write_bytes(BASE_WORKER + _numbered_block("delta", 40))
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    pipeline = tmp_path / ALGORITHM_PIPELINE
+    pipeline.parent.mkdir(parents=True)
+    pipeline.write_bytes(b"ADAPTER = True\n")
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 1, res.stdout + res.stderr
+    vo023 = {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line}
+    vo026 = {line.split("'")[1] for line in res.stdout.splitlines() if "VO026" in line}
+    assert vo023 == {WORKER_PATH, OMNI_WORKER_PATH}
+    assert vo026 == {OMNI_WORKER_PATH}
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("base_worker", "head_worker", "expected"),
+    [
+        (ALPHA + BETA, BETA + ALPHA, {"VO025"}),
+        (ALPHA + BETA, BETA + ALPHA + _numbered_block("gamma", 13), {"VO025"}),
+        (ALPHA + BETA, BETA + ALPHA + _numbered_block("gamma", 14), set()),
+        (
+            _numbered_block("alpha", 9) + _numbered_block("beta", 9),
+            _numbered_block("beta", 9) + _numbered_block("alpha", 9),
+            set(),
+        ),
+        (ALPHA + BETA, ALPHA + BETA + b"def gamma():\n    return 1\n", set()),
+        (ALPHA + BETA, ALPHA, set()),
+    ],
+)
+def test_vo025_flags_mostly_moved_shared_worker_diffs_at_the_ratio_boundary(
+    tmp_path: Path, base_worker: bytes, head_worker: bytes, expected: set[str]
+) -> None:
+    base, head = _worker_pr(tmp_path, base_worker, head_worker, {})
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO025" in line} == (
+        {WORKER_PATH} if expected else set()
+    )
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("added_lines", "companions", "expected"),
+    [
+        (60, {MECHANISM_PATH: b"MECHANISM = True\n"}, set()),
+        (61, {MECHANISM_PATH: b"MECHANISM = True\n"}, {"VO026"}),
+        (61, {}, set()),
+        (61, {"tests/workers/test_engine_on_cpu.py": b"def test_engine():\n    pass\n"}, set()),
+        (61, {"examples/demo/run.sh": b"python3 t.py\n"}, set()),
+    ],
+)
+def test_vo026_caps_the_shared_worker_diff_when_other_verl_omni_files_change(
+    tmp_path: Path, added_lines: int, companions: dict[str, bytes], expected: set[str]
+) -> None:
+    base, head = _worker_pr(tmp_path, BASE_WORKER, BASE_WORKER + _numbered_block("gamma", added_lines), companions)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO026" in line} == (
+        {WORKER_PATH} if expected else set()
+    )
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize("code", ["VO023", "VO025", "VO026"])
+def test_pin_bump_prs_are_exempt_from_the_shared_worker_diff_rules(tmp_path: Path, code: str) -> None:
+    _bad_path, bad_bytes, _good_path, _good_bytes = RULE_MATRIX[code]
+    companions = {
+        **_WORKER_DIFF_COMPANIONS[code],
+        PIN_FILE: b"verl @ git+https://github.com/verl-project/verl@abc123\n",
+    }
+    base, head = _worker_pr(tmp_path, _WORKER_DIFF_BASE[code], bad_bytes, companions)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "VO023" not in res.stdout and "VO025" not in res.stdout and "VO026" not in res.stdout
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize("pyproject_change", ["lint-config", "dependency"])
+def test_pyproject_change_exempts_the_shared_worker_diff_rules_only_for_a_dependency_bump(
+    tmp_path: Path, pyproject_change: str
+) -> None:
+    _bad_path, bad_bytes, _good_path, _good_bytes = RULE_MATRIX["VO023"]
+    _git(tmp_path, "init", "-q")
+    worker = tmp_path / WORKER_PATH
+    worker.parent.mkdir(parents=True)
+    worker.write_bytes(_WORKER_DIFF_BASE["VO023"])
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_bytes(b'[project]\nname = "x"\ndependencies = ["verl==1"]\n')
+    base = _commit(tmp_path)
+    worker.write_bytes(bad_bytes)
+    for name, content in _WORKER_DIFF_COMPANIONS["VO023"].items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    pyproject.write_bytes(
+        b'[project]\nname = "x"\ndependencies = ["verl==2"]\n'
+        if pyproject_change == "dependency"
+        else b'[project]\nname = "x"\ndependencies = ["verl==1"]\n[tool.ruff]\nline-length = 100\n'
+    )
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    if pyproject_change == "dependency":
+        assert res.returncode == 0, res.stdout + res.stderr
+    else:
+        assert res.returncode == 1, res.stdout + res.stderr
+        assert "VO023" in res.stdout
 
 
 def test_cross_command_ex007_is_not_masked_by_fixing_another_command(tmp_path: Path) -> None:

@@ -19,15 +19,17 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Iterator
 from difflib import SequenceMatcher
+from fnmatch import fnmatch
 from importlib.util import resolve_name
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from check_ast_rules import SHARED_PIPELINE_MODULES, _static_exports
+from check_ast_rules import SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
 from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
@@ -38,6 +40,24 @@ RUFF_RULES = (
     "PLE0101,PLE0604,PLE0605,PLW0127,PLW1510,PIE794,SIM115,RUF006,S307,S602,T100,ERA001"
 )
 TEST_RUFF_RULES = "PT015,T100"
+PIN_FILE_PATTERNS = (
+    ".github/*_pin.txt",
+    "docker/Dockerfile.*",
+    "uv.lock",
+    "requirements*.txt",
+    "*/requirements*.txt",
+)
+PYPROJECT = "pyproject.toml"
+DEPENDENCY_TABLES = (
+    ("project", "dependencies"),
+    ("project", "optional-dependencies"),
+    ("dependency-groups",),
+    ("tool", "uv", "sources"),
+    ("tool", "uv", "override-dependencies"),
+    ("tool", "uv", "constraint-dependencies"),
+)
+WORKER_DIFF_BUDGET = 60
+_MOVED_LINE_MINIMUM = 10
 
 
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -426,6 +446,132 @@ def _tree_object_id(snapshot: str, subpath: str, root: str | None = None) -> str
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _changed_paths(ancestor: str, head: str, root: str | None = None) -> list[str]:
+    raw = _git("diff", "--name-only", "--no-renames", "-z", ancestor, head, root=root)
+    return [path for path in os.fsdecode(raw).split("\0") if path]
+
+
+def _dependency_tables(revision: str, root: str | None) -> tuple | None:
+    """Return pyproject.toml's dependency tables at a revision, or None when the file is absent or unparsable."""
+    try:
+        data = tomllib.loads(_git("show", f"{revision}:{PYPROJECT}", root=root).decode("utf-8"))
+    except (subprocess.CalledProcessError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    tables = []
+    for keys in DEPENDENCY_TABLES:
+        table: object = data
+        for key in keys:
+            table = table.get(key) if isinstance(table, dict) else None
+        tables.append(table)
+    return tuple(tables)
+
+
+def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
+    """True when the dependency tables differ; lint and tool configuration changes do not count."""
+    before = _dependency_tables(ancestor, root)
+    if before is None:
+        return True
+    after = _dependency_tables(head, root)
+    return after is not None and before != after
+
+
+def is_pin_bump(ancestor: str, head: str, root: str | None = None) -> bool:
+    """True when the PR touches a dependency pin; such a PR lands atomically."""
+    paths = _changed_paths(ancestor, head, root=root)
+    if any(fnmatch(path, pattern) for path in paths for pattern in PIN_FILE_PATTERNS):
+        return True
+    return PYPROJECT in paths and _dependencies_changed(ancestor, head, root)
+
+
+def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
+    """Return the counts of stripped non-empty added, deleted and moved lines between two sources."""
+    old_lines = old_source.decode("utf-8", errors="replace").splitlines()
+    new_lines = new_source.decode("utf-8", errors="replace").splitlines()
+    added: list[str] = []
+    deleted: list[str] = []
+    matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "delete"}:
+            deleted.extend(old_lines[i1:i2])
+        if tag in {"replace", "insert"}:
+            added.extend(new_lines[j1:j2])
+    added = [line.strip() for line in added if line.strip()]
+    deleted = [line.strip() for line in deleted if line.strip()]
+    deleted_counts = Counter(deleted)
+    moved = sum(min(count, deleted_counts[line]) for line, count in Counter(added).items())
+    return len(added), len(deleted), moved
+
+
+def _worker_numstat(ancestor: str, head: str, root: str | None = None) -> dict[str, int]:
+    raw = _git("diff", "--numstat", "--no-renames", ancestor, head, "--", *WORKER_FILES, root=root)
+    totals: dict[str, int] = {}
+    for line in os.fsdecode(raw).splitlines():
+        added, deleted, path = line.split("\t", 2)
+        if added != "-" and deleted != "-":
+            totals[path] = int(added) + int(deleted)
+    return totals
+
+
+def _worker_scope_findings(
+    ancestor: str,
+    head: str,
+    changed: list[tuple[str | None, str]],
+    paths: list[str],
+    root: str | None = None,
+) -> Iterator[tuple[str, Finding]]:
+    """Yield the diff-shape rules that keep algorithm PRs out of the shared engine worker."""
+    workers = [(previous, path) for previous, path in changed if path in WORKER_FILES]
+    if not workers:
+        return
+    algorithm_pipelines = {
+        PurePosixPath(path).parts[2]
+        for path in paths
+        if path.startswith("verl_omni/pipelines/")
+        and len(PurePosixPath(path).parts) > 3
+        and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
+    }
+    for previous, path in workers:
+        if algorithm_pipelines:
+            yield (
+                path,
+                Finding(
+                    1,
+                    "VO023",
+                    "An algorithm or model PR does not edit the shared engine worker: land the generic worker "
+                    "interface first (opt-in flag, engine-declared capability, default path unchanged), then build "
+                    "the algorithm on it.",
+                ),
+            )
+        if previous is None:
+            continue
+        added, deleted, moved = _moved_lines(
+            _git("show", f"{ancestor}:{previous}", root=root), _git("show", f"{head}:{path}", root=root)
+        )
+        if moved >= _MOVED_LINE_MINIMUM and 10 * moved >= 3 * (added + deleted):
+            yield (
+                path,
+                Finding(
+                    1,
+                    "VO025",
+                    "The shared engine worker diff is mostly moved lines: land refactors of the shared worker in "
+                    "their own PR so the real change stays visible.",
+                ),
+            )
+    if not any(path.startswith("verl_omni/") and path not in WORKER_FILES for path in paths):
+        return
+    totals = _worker_numstat(ancestor, head, root=root)
+    if sum(totals.values()) > WORKER_DIFF_BUDGET:
+        yield (
+            max(totals, key=totals.get),
+            Finding(
+                1,
+                "VO026",
+                "A large shared-engine-worker change travels alone: keep this PR to the worker interface and its "
+                "tests; the mechanism and its callers land in follow-up PRs.",
+            ),
+        )
+
+
 def _baseline_key(finding: Finding) -> tuple[str, str, tuple[str, ...]]:
     return (finding.code, _LINE_NUMBER_RE.sub("line <N>", finding.message), finding.scope)
 
@@ -519,6 +665,9 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
                 continue
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
+    paths = _changed_paths(ancestor, head, root=root)
+    if any(path in WORKER_FILES for _previous, path in changed) and not is_pin_bump(ancestor, head, root=root):
+        yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
 
 
 def main() -> int:

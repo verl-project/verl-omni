@@ -40,7 +40,7 @@ pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
 Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
-sanity hooks, and incremental `check-pr-lint`), while
+sanity hooks, CI-policy enforcement, and incremental `check-pr-lint`), while
 the persistent `auto-lint` label re-runs it automatically on every push;
 labeled GPU or NPU workflows also run `Lint` before allocating accelerator
 runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
@@ -63,8 +63,8 @@ If possible, please add CI test(s) for your new feature:
    GPU group patterns in
    `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
-   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Edits to
-   `.github/workflows/` need maintainer approval and may ship in the same PR.
+   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
+   `.github/workflows/` — CI infrastructure changes need maintainer approval.
 3. Minimize the workload of the test script(s) (see existing scripts for examples).
 
 ## Building the Docs

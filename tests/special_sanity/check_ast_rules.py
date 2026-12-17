@@ -31,6 +31,39 @@ SHARED_PIPELINE_MODULES = {
     "schedulers",
     "utils",
 }
+SHARED_AGENT_LOOP_MODULES = {
+    "__init__",
+    "composite_agent_loop",
+    "diffusion_agent_loop",
+    "diffusion_agent_loop_tq",
+    "diffusion_prompt",
+    "omni_agent_loop",
+    "single_turn_agent_loop",
+    "tool_agent_loop",
+    "utils",
+}
+ENGINE_CLASSES = {
+    "CompositeFSDPEngine",
+    "DPODiffusersFSDPEngine",
+    "NFTDiffusersFSDPEngine",
+    "OmniFSDPEngine",
+    "OmniMegatronEngine",
+    "OmniVeOmniEngine",
+    "PPODiffusersFSDPEngine",
+    "VeOmniDiffusionEngine",
+}
+TRAINER_CLASSES = {
+    "BaseRayDiffusionTrainer",
+    "CompositePolicyGradientRayTrainer",
+    "DirectPreferenceRayTrainer",
+    "OmniDirectPreferenceRayTrainer",
+    "OmniPPOTrainer",
+    "OmniPPOTrainerColocateAsync",
+    "OmniPPOTrainerSeparateAsync",
+    "OmniPPOTrainerSync",
+    "PolicyGradientRayTrainer",
+}
+WORKER_FILES = ("verl_omni/workers/engine_workers.py", "verl_omni/workers/omni_engine_workers.py")
 TRAINING_BASES = {
     "DiffusionModelBase",
     "DiffusionModelARBase",
@@ -61,6 +94,18 @@ MODEL_NAME = re.compile(
     r"boogu|bagel|wan22|wanpipeline|ltx[-_]?2|minicpm|stable[-_]?diffusion|sd3(?:5|(?=[_\-]|$))|"
     r"flux(?:1|pipeline|[-_]dance[-_]grpo|$)|z[-_]?image)",
     re.IGNORECASE,
+)
+ALGORITHM_NAME = re.compile(
+    r"(?<![a-z0-9])(?:dpo|nft|flow[-_]?grpo|mix[-_]?grpo|dance[-_]?grpo|gspo|grpo[-_]?guard|"
+    r"proximal[-_]?(?:reuse|anchor)|self[-_]?distillation|distillation|diffusion[-_]?art|crd|dgpo|awm|opd|"
+    r"sdpo|boogu|ema[-_]?teacher)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+ALGORITHM_CAMEL_NAME = re.compile(
+    r"(?:DPO|Dpo|NFT|Nft|CRD|Crd|DGPO|Dgpo|AWM|Awm|OPD|Opd|SDPO|Sdpo|GSPO|Gspo|GRPOGuard|GrpoGuard|"
+    r"FlowGRPO|FlowGrpo|MixGRPO|MixGrpo|DanceGRPO|DanceGrpo|DiffusionART|DiffusionArt|SelfDistillation|"
+    r"Distillation|ProximalAnchor|ProximalReuse|Boogu|EmaTeacher|EMATeacher|"
+    r"(?:nft|crd|opd|dpo|awm|sdpo|dgpo|gspo|boogu|proximalAnchor|proximalReuse|emaTeacher)[A-Z])"
 )
 
 
@@ -1222,6 +1267,106 @@ def _source_grep_tests(path: str, tree: ast.AST, aliases: dict[str, str]) -> Ite
             )
 
 
+def _engine_registrations(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    if not path.startswith("verl_omni/workers/engine/"):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name in ENGINE_CLASSES:
+            continue
+        if any(
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "register"
+            for decorator in node.decorator_list
+        ):
+            yield (
+                node.lineno,
+                "VO020",
+                "Algorithm and model PRs do not register engine classes: extend the existing engine through "
+                "DiffusionModelBase / OmniModelBase hooks. A new engine is an infrastructure change with its own RFC; "
+                "add its class to ENGINE_CLASSES in check_ast_rules.py in that PR.",
+            )
+
+
+def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    prefix = "verl_omni/agent_loop/"
+    if not path.startswith(prefix) or not path.endswith(".py"):
+        return
+    if "/" not in path[len(prefix) :] and PurePosixPath(path).stem in SHARED_AGENT_LOOP_MODULES:
+        return
+    yield (
+        1,
+        "VO021",
+        "Algorithm and model PRs do not add agent loops: extend the shared loop through the pipeline hooks. "
+        "A new loop is an infrastructure change with its own RFC; add its module to SHARED_AGENT_LOOP_MODULES "
+        "in check_ast_rules.py in that PR.",
+    )
+
+
+def _trainer_classes(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    if not path.startswith("verl_omni/trainer/"):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name in TRAINER_CLASSES:
+            continue
+        if node.name.endswith("Trainer") or any(_reference_name(base).endswith("Trainer") for base in node.bases):
+            yield (
+                node.lineno,
+                "VO022",
+                "Algorithm and model PRs do not add trainer classes: register a loss / advantage estimator and "
+                "ride the existing trainers. A new trainer is an infrastructure change with its own RFC; "
+                "add its class to TRAINER_CLASSES in check_ast_rules.py in that PR.",
+            )
+
+
+def _docstrings(tree: ast.AST) -> set[ast.Constant]:
+    docstrings: set[ast.Constant] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            continue
+        first = node.body[0] if node.body else None
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            docstrings.add(first.value)
+    return docstrings
+
+
+def _mentions_algorithm(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, docstrings: set[ast.Constant]
+) -> bool:
+    names = [node.name]
+    literals = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            names.append(sub.attr)
+        elif isinstance(sub, ast.arg):
+            names.append(sub.arg)
+        elif isinstance(sub, ast.keyword) and sub.arg is not None:
+            names.append(sub.arg)
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub not in docstrings:
+            literals.append(sub.value)
+    identifiers_match = any(ALGORITHM_NAME.search(name) or ALGORITHM_CAMEL_NAME.search(name) for name in names)
+    literals_match = any(ALGORITHM_NAME.search(literal) or ALGORITHM_CAMEL_NAME.search(literal) for literal in literals)
+    return identifiers_match or literals_match
+
+
+def _worker_algorithm_names(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    if path not in WORKER_FILES:
+        return
+    docstrings = _docstrings(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            continue
+        if _mentions_algorithm(node, docstrings):
+            yield (
+                node.lineno,
+                "VO024",
+                "The shared engine worker stays algorithm-agnostic: move algorithm-specific logic to the trainer, "
+                "the loss utility, the engine implementation or the pipeline adapter.",
+            )
+
+
 def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """Yield explicit import, dispatch and class-contract violations for one file."""
     aliases = _aliases(tree, PurePosixPath(path).parent.parts)
@@ -1240,6 +1385,10 @@ def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
         yield from _training_adapters(tree, aliases)
     if path.startswith(("verl_omni/trainer/config/", "verl_omni/workers/config/")):
         yield from _config_dataclasses(tree, aliases)
+    yield from _engine_registrations(path, tree)
+    yield from _agent_loop_modules(path, tree)
+    yield from _trainer_classes(path, tree)
+    yield from _worker_algorithm_names(path, tree)
     if path.startswith("verl_omni/reward_loop/reward_manager/"):
         yield from _network_imports(tree)
     if path.startswith(("verl_omni/utils/reward_score/", "verl_omni/reward_loop/")):
