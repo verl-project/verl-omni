@@ -64,7 +64,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
     actor_rollout_ref.model.algorithm=dpo \
-    actor_rollout_ref.model.model_type=diffusion_dpo_model \
+    actor_rollout_ref.model.model_type=diffusion_nft_model \
     actor_rollout_ref.model.external_lib=verl_omni.pipelines.qwen_image_dpo \
     actor_rollout_ref.model.lora_rank=8 \
     actor_rollout_ref.model.lora_alpha=16 \

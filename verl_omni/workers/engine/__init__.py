@@ -13,7 +13,6 @@
 # limitations under the License.
 from .fsdp import (  # noqa: F401
     DiffusersFSDPEngine,
-    DPODiffusersFSDPEngine,
     NFTDiffusersFSDPEngine,
     PPODiffusersFSDPEngine,
 )
@@ -35,7 +34,6 @@ except ImportError:
 
 __all__ = [
     "PPODiffusersFSDPEngine",
-    "DPODiffusersFSDPEngine",
     "NFTDiffusersFSDPEngine",
     "DiffusersFSDPEngine",
     "OmniVeOmniEngine",

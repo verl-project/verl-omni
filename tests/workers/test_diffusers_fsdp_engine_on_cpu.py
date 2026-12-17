@@ -27,7 +27,6 @@ from verl_omni.workers.engine.fsdp import diffusers_impl
     "model_type,expected_class_name",
     [
         ("diffusion_model", "PPODiffusersFSDPEngine"),
-        ("diffusion_dpo_model", "DPODiffusersFSDPEngine"),
         ("diffusion_nft_model", "NFTDiffusersFSDPEngine"),
     ],
 )
@@ -80,7 +79,6 @@ def test_engine_registered_via_decorator(model_type, expected_class_name):
     "model_type,expected_class_name",
     [
         ("diffusion_model", "PPODiffusersFSDPEngine"),
-        ("diffusion_dpo_model", "DPODiffusersFSDPEngine"),
         ("diffusion_nft_model", "NFTDiffusersFSDPEngine"),
     ],
 )
@@ -106,7 +104,6 @@ def test_engine_registered_for_fsdp_and_fsdp2_backends(model_type, expected_clas
     "model_type,expected_class_name",
     [
         ("diffusion_model", "PPODiffusersFSDPEngine"),
-        ("diffusion_dpo_model", "DPODiffusersFSDPEngine"),
         ("diffusion_nft_model", "NFTDiffusersFSDPEngine"),
     ],
 )

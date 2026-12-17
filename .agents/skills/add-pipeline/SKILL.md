@@ -24,7 +24,10 @@ number of architectures through the adapter pair, and vice versa.
 Read `## Classify the Algorithm First` at the top of the direct-preference guide
 even if you land on the policy-gradient one: it also splits offline vs online and
 maps each family to its trainer (`PolicyGradientRayTrainer` /
-`DirectPreferenceRayTrainer`) and FSDP engine. That decides
+`DirectPreferenceRayTrainer`) and FSDP engine. Both direct-preference families share
+one engine; an algorithm's differences live in its training adapter's
+`DiffusionModelBase` hooks ([trainer](../../rules/trainer.md) says when a new
+engine class is warranted). That decides
 `algorithm.trainer_type` and `algorithm.sample_source`, which nothing else in the
 repo infers for you.
 

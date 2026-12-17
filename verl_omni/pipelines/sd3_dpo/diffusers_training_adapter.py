@@ -21,6 +21,7 @@ from diffusers import FlowMatchEulerDiscreteScheduler, ModelMixin, SchedulerMixi
 from tensordict import TensorDict
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
+from verl_omni.pipelines.sd3_dpo.common import DiffusionDPOModelBase
 from verl_omni.workers.config import DiffusionModelConfig
 
 __all__ = ["StableDiffusion3DPO"]
@@ -34,7 +35,7 @@ def _build_sd3_scheduler(model_path: str) -> FlowMatchEulerDiscreteScheduler:
 
 
 @DiffusionModelBase.register("StableDiffusion3Pipeline", algorithm="dpo")
-class StableDiffusion3DPO(DiffusionModelBase):
+class StableDiffusion3DPO(DiffusionDPOModelBase):
     """Training adapter for SD3 Diffusion-DPO.
 
     This adapter is intentionally limited to SD3-specific tensor preparation and

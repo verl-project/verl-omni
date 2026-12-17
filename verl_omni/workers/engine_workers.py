@@ -258,7 +258,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         elif self.config.model_type in (
             "diffusion_model",
             "diffusion_composite_model",
-            "diffusion_dpo_model",
             "diffusion_nft_model",
         ):
             self.flops_counter = DiffusionFlopsCounter(
@@ -741,7 +740,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         is_diffusion = model_config.get("model_type", "language_model") in (
             "diffusion_model",
             "diffusion_composite_model",
-            "diffusion_dpo_model",
             "diffusion_nft_model",
         )
         self._trajectory_materializer = (

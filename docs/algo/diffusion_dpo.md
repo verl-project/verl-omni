@@ -1,6 +1,6 @@
 # Diffusion-DPO
 
-Last updated: 11/10/2026.
+Last updated: 12/17/2026.
 
 Diffusion-DPO
 ([paper](https://arxiv.org/abs/2311.12908),
@@ -83,16 +83,17 @@ VeRL-Omni runs Diffusion-DPO through the direct-preference trainer.
 |---|---|---|
 | Trainer | Runs online rollout, reward scoring, best/worst pair selection, reference prediction, and actor update. | `verl_omni/trainer/diffusion/ray_diffusion_trainer.py` |
 | Actor loss | Selects online pairs and computes the pairwise DPO objective from model and reference prediction errors. | `verl_omni/trainer/diffusion/diffusion_algos.py` |
-| FSDP engine | Re-noises clean latents with shared pairwise noise/timesteps and performs a one-shot flow-matching forward pass. | `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
+| FSDP engine | `NFTDiffusersFSDPEngine` runs the DPO adapter's `prepare_training_inputs` hook, which re-noises clean latents with shared pairwise noise/timesteps, and performs a one-shot flow-matching forward pass. | `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
 | Pairwise utilities | Samples and validates shared noise/timesteps for adjacent chosen/rejected pairs. | `verl_omni/pipelines/utils.py` |
 | Qwen-Image adapter | Builds Qwen-Image transformer inputs for DPO training and optional True-CFG inference. | `verl_omni/pipelines/qwen_image_dpo/` |
 
 The online batch layout is important. After rollout and reward scoring,
 `DPOLoss.prepare_actor_batch(...)` groups samples by prompt `uid`, sorts each
 group by reward, and keeps `[chosen, rejected]` adjacent in the actor batch.
-`DPODiffusersFSDPEngine` then samples one shared noise tensor and one shared
-timestep per pair, repeats both across the chosen and rejected samples, and
-returns:
+`NFTDiffusersFSDPEngine` then noises each pair with one shared noise tensor and
+one shared timestep (the DPO adapter's `prepare_training_inputs` reuses the
+batch's pair-shared `noise`/`timesteps` when present, else samples them),
+forwards the module once per sample, and returns:
 
 - `noise_pred`: current actor prediction.
 - `noise`: shared pairwise flow noise.
@@ -113,7 +114,7 @@ algorithm.trainer_type=direct_preference
 algorithm.sample_source=online
 algorithm.paired_preference=true
 actor_rollout_ref.model.algorithm=dpo
-actor_rollout_ref.model.model_type=diffusion_dpo_model
+actor_rollout_ref.model.model_type=diffusion_nft_model
 actor_rollout_ref.model.external_lib=verl_omni.pipelines.qwen_image_dpo
 actor_rollout_ref.actor.diffusion_loss.loss_mode=dpo
 actor_rollout_ref.actor.diffusion_loss.dpo_beta=100.0
