@@ -152,9 +152,10 @@ memory (the per-rank mini batch of `16` samples must stay divisible by it).
   repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin.
 - LTX-2.3: CPU tests only
   (`tests/pipelines/test_ltx2_diffusion_art_adapter_on_cpu.py`,
-  `tests/pipelines/test_ltx2_diffusion_art_training_on_cpu.py`, which also
-  composes and validates the launcher's exact arguments, and the audio-video
-  cases of `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe
+  `tests/pipelines/test_ltx2_diffusion_art_training_on_cpu.py`,
+  `tests/pipelines/test_ltx2_diffusion_art_recipe_on_cpu.py`, which composes
+  and validates the launcher's exact arguments, and the audio-video cases of
+  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe
   has not been run on a GPU, and there is no GPU smoke entry because the
   repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
   runs made in October 2026 used an earlier implementation and predate the
