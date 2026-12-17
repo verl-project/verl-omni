@@ -43,7 +43,7 @@ from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
-from .common import normalize_ltx_output_type
+from .common import LTX_NEUTRAL_GUIDANCE, normalize_ltx_output_type
 from .rollout_prompt import LTX2PromptMixin
 
 __all__ = ["LTX23PipelineWithLogProb"]
@@ -168,14 +168,7 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
                     f"LTX-2.3 FlowGRPO requires {key} to match guidance_scale={guidance_scale}, got {configured}."
                 )
             extra_args[key] = guidance_scale
-        for key, expected in {
-            "video_stg_scale": 0.0,
-            "audio_stg_scale": 0.0,
-            "video_modality_scale": 1.0,
-            "audio_modality_scale": 1.0,
-            "video_rescale_scale": 0.0,
-            "audio_rescale_scale": 0.0,
-        }.items():
+        for key, expected in LTX_NEUTRAL_GUIDANCE.items():
             configured = float(extra_args.get(key, expected))
             if not math.isclose(configured, expected):
                 raise NotImplementedError(f"LTX-2.3 FlowGRPO does not support {key}={configured}; expected {expected}.")
@@ -373,6 +366,14 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
         )
         return LTXAVState(video=video, audio=audio)
 
+    def _training_fields(self) -> dict[str, Any]:
+        """Per-sample tensors published for the training adapter next to the trajectory."""
+        return {
+            "all_next_latents": self._flow_grpo_trajectory.get("all_next_latents"),
+            "video_seq_len": self._flow_grpo_trajectory.get("video_seq_len"),
+            "condition_image_latents": self._flow_grpo_trajectory.get("condition_image_latents"),
+        }
+
     def _decode_output(self, *, latents, audio_latents, output_type, **kwargs):
         self._flow_grpo_native_latents = (latents, audio_latents)
         return super()._decode_output(
@@ -429,13 +430,7 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
                 "negative_audio_prompt_embeds": prompt_context.negative_connector_audio_prompt_embeds,
                 "negative_prompt_embeds_mask": prompt_context.negative_connector_attention_mask,
             },
-            rl={
-                "all_next_latents": self._flow_grpo_trajectory.get("all_next_latents"),
-                "video_seq_len": self._flow_grpo_trajectory.get("video_seq_len"),
-                "condition_image_latents": self._flow_grpo_trajectory.get("condition_image_latents"),
-                "audio": audio,
-                "audio_sample_rate": audio_sample_rate,
-            },
+            rl={**self._training_fields(), "audio": audio, "audio_sample_rate": audio_sample_rate},
             to_cpu=True,
         )
         self._current_timestep = None
