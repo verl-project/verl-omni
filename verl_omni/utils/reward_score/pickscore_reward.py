@@ -22,6 +22,7 @@ import asyncio
 import gc
 import logging
 import os
+import threading
 from contextlib import nullcontext
 
 import aiohttp
@@ -31,7 +32,12 @@ from transformers import CLIPModel, CLIPProcessor
 from verl.utils.device import get_device_id, get_device_name
 
 from verl_omni.utils.asyncio_utils import await_owned
-from verl_omni.utils.reward_score.image_preference_utils import clip_feature_tensor, decoded_reward_image, to_rgb_image
+from verl_omni.utils.reward_score.image_preference_utils import (
+    RequestBatcher,
+    clip_feature_tensor,
+    decoded_reward_image,
+    to_rgb_image,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -40,11 +46,32 @@ _PROCESSOR_PATH = "laion/CLIP-ViT-H-14-laion2B-s32B-b79K"
 _MODEL_PATH = "yuvalkirstain/PickScore_v1"
 _MAX_BATCH_SIZE = 16
 
-_inferencer = None
-_score_queue = asyncio.Queue()
-_consumer_task = None
-_consumer_started = False
-_consumer_lock = asyncio.Lock()
+
+class _PickScoreRuntime:
+    """Process-local inferencer and per-event-loop batcher for ``compute_score_pickscore``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.inferencer: _PickScoreInferencer | None = None
+        self.batcher: RequestBatcher | None = None
+        self.batcher_loop: asyncio.AbstractEventLoop | None = None
+
+    def ensure_inferencer(self, device: str | None) -> "_PickScoreInferencer":
+        if self.inferencer is None:
+            with self._lock:
+                if self.inferencer is None:
+                    self.inferencer = _PickScoreInferencer(device=device)
+        return self.inferencer
+
+    def loop_batcher(self, score_batch) -> RequestBatcher:
+        loop = asyncio.get_running_loop()
+        if self.batcher is None or self.batcher_loop is not loop:
+            self.batcher = RequestBatcher(score_batch, max_batch_size=_MAX_BATCH_SIZE)
+            self.batcher_loop = loop
+        return self.batcher
+
+
+_runtime = _PickScoreRuntime()
 
 
 def _pairwise_pickscore(
@@ -320,76 +347,32 @@ class PickScoreNativeModel:
 
 def _score_batch(requests) -> list[float | Exception]:
     """Convert and score a batch in a thread so the event loop is never blocked."""
-    results = [None] * len(requests)
+    results: list[float | Exception | None] = [None] * len(requests)
     prompts = []
     images = []
     valid_indices = []
 
-    for index, (prompt, solution_image, _) in enumerate(requests):
+    for index, (prompt, solution_image) in enumerate(requests):
         try:
             images.append(to_rgb_image(solution_image))
             prompts.append(prompt)
             valid_indices.append(index)
         except Exception as e:
+            logger.error("PickScore inference failed", exc_info=(type(e), e, e.__traceback__))
             results[index] = e
 
     if valid_indices:
         try:
-            scores = _inferencer.score(prompts, images).tolist()
+            assert _runtime.inferencer is not None
+            scores = _runtime.inferencer.score(prompts, images).tolist()
             for index, score in zip(valid_indices, scores, strict=True):
                 results[index] = score
         except Exception as e:
+            logger.error("PickScore inference failed", exc_info=(type(e), e, e.__traceback__))
             for index in valid_indices:
                 results[index] = e
 
     return results
-
-
-async def _consumer_loop():
-    loop = asyncio.get_running_loop()
-    while True:
-        request = await _score_queue.get()
-        if request[0] is None:
-            break
-
-        requests = [request]
-        should_stop = False
-        await asyncio.sleep(0)
-        while len(requests) < _MAX_BATCH_SIZE:
-            try:
-                request = _score_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if request[0] is None:
-                should_stop = True
-                break
-            requests.append(request)
-
-        results = await loop.run_in_executor(None, _score_batch, requests)
-        for (_, _, future), result in zip(requests, results, strict=True):
-            if future.done():
-                continue
-            if isinstance(result, Exception):
-                logger.error("PickScore inference failed", exc_info=(type(result), result, result.__traceback__))
-                future.set_exception(result)
-            else:
-                future.set_result(result)
-
-        if should_stop:
-            break
-
-
-async def _ensure_consumer(device: str | None):
-    global _inferencer, _consumer_started, _consumer_task
-    if _consumer_started:
-        return
-    async with _consumer_lock:
-        if not _consumer_started:
-            # Model creation happens here so any error surfaces to the
-            # first caller instead of silently killing the background task.
-            _inferencer = _PickScoreInferencer(device=device)
-            _consumer_started = True
-            _consumer_task = asyncio.create_task(_consumer_loop())
 
 
 async def compute_score_pickscore(
@@ -401,13 +384,12 @@ async def compute_score_pickscore(
     **kwargs,
 ) -> dict:
     solution_image = decoded_reward_image(solution_image, extra_info, scorer="PickScore")
-    await _ensure_consumer(device)
+    # Model creation happens here so any error surfaces to the first caller
+    # instead of silently killing the background task.
+    _runtime.ensure_inferencer(device)
 
     prompt = ground_truth if ground_truth else ""
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    await _score_queue.put((prompt, solution_image, future))
-    raw_score = await future
+    (raw_score,) = await _runtime.loop_batcher(_score_batch).submit([(prompt, solution_image)])
 
     return {"score": raw_score, "pickscore_raw": raw_score}
 

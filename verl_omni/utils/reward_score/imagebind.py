@@ -29,26 +29,13 @@ import torch.nn.functional as F
 from verl.utils.device import get_device_name
 
 _AUDIO_SAMPLE_RATE = 16_000
-_AUDIO_NUM_MEL_BINS = 128
-_AUDIO_TARGET_LENGTH = 204
 _AUDIO_CLIP_SAMPLES = 2 * _AUDIO_SAMPLE_RATE
-_AUDIO_CLIPS = 3
-_AUDIO_MEAN = -4.268
-_AUDIO_STD = 9.138
-_VISION_SIZE = 224
-_VISION_MEAN = (0.48145466, 0.4578275, 0.40821073)
-_VISION_STD = (0.26862954, 0.26130258, 0.27577711)
 _MODEL_CACHE = {}
 _MODEL_LOCK = threading.Lock()
 _DEFAULT_MODEL_PATH = ".checkpoints/imagebind_huge.pth"
 _DEFAULT_MODE = "audio_video"
 _PAIR_MODES = ("audio_video", "text_audio", "text_video")
 _SUPPORTED_MODES = (*_PAIR_MODES, "all")
-_DEFAULT_WEIGHTS = {
-    "audio_video": 0.5,
-    "text_audio": 0.25,
-    "text_video": 0.25,
-}
 
 
 def _create_imagebind(device, model_path: str):
@@ -107,30 +94,34 @@ def _waveform_to_melspec(waveform: torch.Tensor) -> torch.Tensor:
         sample_frequency=_AUDIO_SAMPLE_RATE,
         use_energy=False,
         window_type="hanning",
-        num_mel_bins=_AUDIO_NUM_MEL_BINS,
+        num_mel_bins=128,
         dither=0.0,
         frame_length=25,
         frame_shift=10,
     ).transpose(0, 1)
-    if fbank.shape[1] < _AUDIO_TARGET_LENGTH:
-        fbank = F.pad(fbank, (0, _AUDIO_TARGET_LENGTH - fbank.shape[1]))
+    audio_target_length = 204
+    if fbank.shape[1] < audio_target_length:
+        fbank = F.pad(fbank, (0, audio_target_length - fbank.shape[1]))
     else:
-        fbank = fbank[:, :_AUDIO_TARGET_LENGTH]
+        fbank = fbank[:, :audio_target_length]
     return fbank.unsqueeze(0)
 
 
 def _preprocess_audio(audio, source_rate: int, device: str) -> torch.Tensor:
+    audio_clips = 3
+    audio_mean = -4.268
+    audio_std = 9.138
     waveform = _normalize_audio(audio, source_rate)
     duration = waveform.shape[1] / _AUDIO_SAMPLE_RATE
     clip_duration = _AUDIO_CLIP_SAMPLES / _AUDIO_SAMPLE_RATE
-    spacing = max(duration - clip_duration, 0.0) / max(_AUDIO_CLIPS - 1, 1)
+    spacing = max(duration - clip_duration, 0.0) / max(audio_clips - 1, 1)
     clips = []
-    for index in range(_AUDIO_CLIPS):
+    for index in range(audio_clips):
         start = int(index * spacing * _AUDIO_SAMPLE_RATE)
         clip = waveform[:, start : start + _AUDIO_CLIP_SAMPLES]
         if clip.shape[1] < _AUDIO_CLIP_SAMPLES:
             clip = F.pad(clip, (0, _AUDIO_CLIP_SAMPLES - clip.shape[1]))
-        mel = (_waveform_to_melspec(clip) - _AUDIO_MEAN) / _AUDIO_STD
+        mel = (_waveform_to_melspec(clip) - audio_mean) / audio_std
         clips.append(mel)
     return torch.stack(clips).unsqueeze(0).to(device)
 
@@ -151,6 +142,9 @@ def _to_tchw(video) -> torch.Tensor:
 
 
 def _preprocess_video(video, device: str) -> torch.Tensor:
+    vision_size = 224
+    vision_mean = (0.48145466, 0.4578275, 0.40821073)
+    vision_std = (0.26862954, 0.26130258, 0.27577711)
     video = _to_tchw(video)
     frame_count, channels, height, width = video.shape
     clips = []
@@ -159,24 +153,24 @@ def _preprocess_video(video, device: str) -> torch.Tensor:
         indices = torch.linspace(max(0, center - 1), min(frame_count - 1, center), 2).long()
         clip = video[indices].permute(1, 0, 2, 3)
         if width <= height:
-            resized_width, resized_height = _VISION_SIZE, int(height / width * _VISION_SIZE)
+            resized_width, resized_height = vision_size, int(height / width * vision_size)
         else:
-            resized_width, resized_height = int(width / height * _VISION_SIZE), _VISION_SIZE
+            resized_width, resized_height = int(width / height * vision_size), vision_size
         clip = F.interpolate(
             clip.reshape(channels * 2, 1, height, width),
             size=(resized_height, resized_width),
             mode="bilinear",
             align_corners=False,
         ).reshape(channels, 2, resized_height, resized_width)
-        mean = torch.tensor(_VISION_MEAN).view(3, 1, 1, 1)
-        std = torch.tensor(_VISION_STD).view(3, 1, 1, 1)
+        mean = torch.tensor(vision_mean).view(3, 1, 1, 1)
+        std = torch.tensor(vision_std).view(3, 1, 1, 1)
         clip = (clip - mean) / std
         if resized_height > resized_width:
-            offsets = [0, (resized_height - _VISION_SIZE) // 2, resized_height - _VISION_SIZE]
-            clips.extend(clip[:, :, offset : offset + _VISION_SIZE, :] for offset in offsets)
+            offsets = [0, (resized_height - vision_size) // 2, resized_height - vision_size]
+            clips.extend(clip[:, :, offset : offset + vision_size, :] for offset in offsets)
         else:
-            offsets = [0, (resized_width - _VISION_SIZE) // 2, resized_width - _VISION_SIZE]
-            clips.extend(clip[:, :, :, offset : offset + _VISION_SIZE] for offset in offsets)
+            offsets = [0, (resized_width - vision_size) // 2, resized_width - vision_size]
+            clips.extend(clip[:, :, :, offset : offset + vision_size] for offset in offsets)
     return torch.stack(clips).unsqueeze(0).to(device)
 
 
@@ -210,7 +204,12 @@ def _compute_similarities(embeddings: dict) -> dict[str, float]:
 
 
 def _aggregate_similarities(similarities: dict[str, float], weights: Mapping[str, float] | None) -> float:
-    selected_weights = _DEFAULT_WEIGHTS if weights is None else weights
+    default_weights = {
+        "audio_video": 0.5,
+        "text_audio": 0.25,
+        "text_video": 0.25,
+    }
+    selected_weights = default_weights if weights is None else weights
     missing = set(_PAIR_MODES) - set(selected_weights)
     if missing:
         raise ValueError(f"ImageBind weights are missing modes: {sorted(missing)}.")

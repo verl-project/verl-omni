@@ -24,10 +24,6 @@ from verl_omni.utils.config import resolve_lora_config
 
 logger = logging.getLogger(__name__)
 
-# peft stores adapter weights in per-adapter containers on each tuner layer.
-_ADAPTER_MODULE_CONTAINERS = ("lora_A", "lora_B", "lora_magnitude_vector")
-_ADAPTER_PARAMETER_CONTAINERS = ("lora_embedding_A", "lora_embedding_B")
-
 
 def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
     """Cast every PEFT adapter parameter to its base layer's device and dtype.
@@ -45,12 +41,13 @@ def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
         base_param = next(submodule.get_base_layer().parameters(), None)
         if base_param is None:
             continue
-        for attr in _ADAPTER_MODULE_CONTAINERS:
+        # peft stores adapter weights in per-adapter containers on each tuner layer.
+        for attr in ("lora_A", "lora_B", "lora_magnitude_vector"):
             container = getattr(submodule, attr, None)
             if isinstance(container, torch.nn.ModuleDict):
                 for adapter_name, layer in container.items():
                     container[adapter_name] = layer.to(device=base_param.device, dtype=base_param.dtype)
-        for attr in _ADAPTER_PARAMETER_CONTAINERS:
+        for attr in ("lora_embedding_A", "lora_embedding_B"):
             container = getattr(submodule, attr, None)
             if isinstance(container, torch.nn.ParameterDict):
                 for adapter_name, param in container.items():
