@@ -165,17 +165,11 @@ class TrainingWatchdog:
             return self._emit(rule, step, list(window))
         return None
 
-    def _advance(self, step: int) -> None:
-        if self._last_step is not None and step > self._last_step + 1:
-            for window in self._windows.values():
-                window.clear()
-        self._last_step = step
-        self._observations += 1
-
     def observe(self, step: int, metrics: Mapping[str, object]) -> tuple[list[WatchdogAlert], dict[str, float]]:
         """Return new alerts and numeric logger metrics for one accepted step."""
         if isinstance(step, bool) or not isinstance(step, Integral):
             raise ValueError("step must be an integer")
+        step = int(step)
         if self._last_step is not None and step <= self._last_step:
             return [], {
                 "watchdog/alerts": 0.0,
@@ -183,7 +177,11 @@ class TrainingWatchdog:
                 "watchdog/warmup_remaining": float(max(0, self.warmup_steps - self._observations)),
                 **{f"watchdog/coverage/{rule}": 0.0 for rule in _RULES},
             }
-        self._advance(int(step))
+        if self._last_step is not None and step > self._last_step + 1:
+            for window in self._windows.values():
+                window.clear()
+        self._last_step = step
+        self._observations += 1
         warmup = self._observations <= self.warmup_steps
         coverage = dict.fromkeys(_RULES, 0.0)
         alerts: list[WatchdogAlert] = []
@@ -194,8 +192,9 @@ class TrainingWatchdog:
             if math.isfinite(grad):
                 self._active["nonfinite_grad"] = False
             elif not self._active["nonfinite_grad"] and self._ready("nonfinite_grad"):
-                alerts.append(self._emit("nonfinite_grad", int(step), [(int(step), {_GRAD: grad})]))
+                alerts.append(self._emit("nonfinite_grad", step, [(step, {_GRAD: grad})]))
 
+        window_alerts: list[WatchdogAlert | None] = []
         if self.enable_reward_zero_grad:
             zero_std = _scalar(metrics, _ZERO_STD)
             std_mean = _scalar(metrics, _STD_MEAN)
@@ -221,9 +220,7 @@ class TrainingWatchdog:
                 )
             else:
                 evidence, faulty = None, None
-            alert = self._window_rule("reward_zero_grad", int(step), None if warmup else evidence, faulty)
-            if alert is not None:
-                alerts.append(alert)
+            window_alerts.append(self._window_rule("reward_zero_grad", step, None if warmup else evidence, faulty))
 
         if self.enable_ratio_out_of_bounds:
             ratio = _scalar(metrics, _RATIO)
@@ -233,11 +230,9 @@ class TrainingWatchdog:
                 ratio_faulty = ratio < self.ratio_lower or ratio > self.ratio_upper
             else:
                 ratio_evidence, ratio_faulty = None, None
-            alert = self._window_rule(
-                "ratio_out_of_bounds", int(step), None if warmup else ratio_evidence, ratio_faulty
+            window_alerts.append(
+                self._window_rule("ratio_out_of_bounds", step, None if warmup else ratio_evidence, ratio_faulty)
             )
-            if alert is not None:
-                alerts.append(alert)
 
         staleness = _scalar(metrics, _STALENESS)
         if self.max_staleness is not None and staleness is not None:
@@ -246,9 +241,10 @@ class TrainingWatchdog:
             stale_faulty = staleness > self.max_staleness
         else:
             stale_evidence, stale_faulty = None, None
-        alert = self._window_rule("trajectory_staleness", int(step), None if warmup else stale_evidence, stale_faulty)
-        if alert is not None:
-            alerts.append(alert)
+        window_alerts.append(
+            self._window_rule("trajectory_staleness", step, None if warmup else stale_evidence, stale_faulty)
+        )
+        alerts.extend(filter(None, window_alerts))
 
         result = {
             "watchdog/alerts": float(len(alerts)),
@@ -260,7 +256,10 @@ class TrainingWatchdog:
 
 
 def build_training_watchdog(config: Any, *, defaults: Mapping[str, Any] | None = None) -> TrainingWatchdog | None:
-    """Build the optional driver watchdog from trainer.v1.watchdog."""
+    """Build the optional driver watchdog from trainer.v1.watchdog.
+
+    Each entry in defaults fills only a missing or None (YAML null) value, preserving explicit False and True.
+    """
     for key in ("trainer", "v1", "watchdog"):
         config = config.get(key) if isinstance(config, Mapping) else getattr(config, key, None)
         if config is None:

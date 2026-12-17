@@ -222,3 +222,27 @@ trainer:
 
   # Reuse the detached training log-probs as the proximal anchor for a single update.
   reuse_proximal_anchor: false
+
+  # V1 trainer settings.
+  v1:
+
+    # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
+    watchdog:
+
+      # Disabled by default; uses existing reduced scalar metrics on the trainer driver.
+      enabled: false
+
+      # Consecutive complete observations required for sustained warnings.
+      window_size: 3
+
+      # Accepted observations skipped for sustained rules after start or resume.
+      warmup_steps: 5
+
+      # Minimum accepted observations between alerts for recovered/recurrent episodes.
+      cooldown_steps: 20
+
+      # Warn immediately on a nonfinite gradient norm.
+      enable_nonfinite_grad: true
+
+      # Optional maximum trajectory staleness in model versions; null disables this rule.
+      max_staleness: null

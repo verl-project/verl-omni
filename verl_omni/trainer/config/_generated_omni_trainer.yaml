@@ -1065,8 +1065,6 @@ trainer:
       warmup_steps: 5
       cooldown_steps: 20
       enable_nonfinite_grad: true
-      enable_reward_zero_grad: false
-      enable_ratio_out_of_bounds: false
       max_staleness: null
   ray_master_port_range: null
 global_profiler:

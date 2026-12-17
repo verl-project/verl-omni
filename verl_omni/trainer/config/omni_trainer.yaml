@@ -96,12 +96,6 @@ trainer:
       # Warn immediately on a nonfinite gradient norm.
       enable_nonfinite_grad: true
 
-      # Warn on sustained flat group rewards with near-zero gradients.
-      enable_reward_zero_grad: false
-
-      # Warn when the mean policy ratio stays outside the configured bounds.
-      enable_ratio_out_of_bounds: false
-
       # Optional maximum trajectory staleness in model versions; null disables this rule.
       max_staleness: null
 

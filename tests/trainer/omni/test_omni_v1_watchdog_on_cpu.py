@@ -26,9 +26,9 @@ from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import OmniPPOTraine
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
 
 
-def _config(*options):
+def _config(*options, config_name="omni_trainer"):
     with initialize_config_module(config_module="verl_omni.trainer.config", version_base=None):
-        return compose(config_name="omni_trainer", overrides=[f"trainer.v1.watchdog.{opt}" for opt in options])
+        return compose(config_name=config_name, overrides=[f"trainer.v1.watchdog.{opt}" for opt in options])
 
 
 @pytest.fixture
@@ -37,12 +37,17 @@ def parent():
         yield PPOTrainer
 
 
+@pytest.fixture(params=["omni_trainer", "omni_megatron_trainer"])
+def config_name(request):
+    return request.param
+
+
 @patch("verl_omni.trainer.training_watchdog.TrainingWatchdog")
-def test_defaults_disabled_and_invalid_enabled(constructor, parent):
-    config = _config()
+def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name):
+    config = _config(config_name=config_name)
     cfg = config.trainer.v1.watchdog
     assert cfg.enabled is False and cfg.enable_nonfinite_grad is True and cfg.max_staleness is None
-    assert cfg.enable_reward_zero_grad is False and cfg.enable_ratio_out_of_bounds is False
+    assert "enable_reward_zero_grad" not in cfg and "enable_ratio_out_of_bounds" not in cfg
     metrics = {"actor/grad_norm": 1.0}
     trainer = OmniPPOTrainerSync(config)
     parent.__init__.assert_called_once_with(config)
@@ -50,11 +55,11 @@ def test_defaults_disabled_and_invalid_enabled(constructor, parent):
     parent._compute_metrics.assert_called_once_with(None, metrics, {}, 7, 1)
     assert trainer._training_watchdog is None and metrics == {"actor/grad_norm": 1.0}
     with pytest.raises(ValueError, match="trainer.v1.watchdog.enabled must be a boolean"):
-        OmniPPOTrainerSync(_config('enabled="yes"'))
+        OmniPPOTrainerSync(_config('enabled="yes"', config_name=config_name))
     assert parent.__init__.call_count == 2 and not constructor.called
 
 
-def test_nonfinite_grad_fires_after_super_compute_metrics(parent, caplog):
+def test_nonfinite_grad_fires_after_super_compute_metrics(parent, caplog, config_name):
     def reduce_metrics(batch, metrics, timing, step, epoch):
         assert metrics == {}
         metrics.update({"actor/grad_norm": float("nan"), "actor/ratio_mean": 10.0})
@@ -63,7 +68,10 @@ def test_nonfinite_grad_fires_after_super_compute_metrics(parent, caplog):
 
     parent._compute_metrics.side_effect = reduce_metrics
     metrics = {}
-    OmniPPOTrainerSync(_config("enabled=true"))._compute_metrics(None, metrics, {}, 42, 1)
+    trainer = OmniPPOTrainerSync(_config("enabled=true", config_name=config_name))
+    watchdog = trainer._training_watchdog
+    assert watchdog.enable_reward_zero_grad is False and watchdog.enable_ratio_out_of_bounds is False
+    trainer._compute_metrics(None, metrics, {}, 42, 1)
     parent._compute_metrics.assert_called_once_with(None, metrics, {}, 42, 1)
     warning = "Training watchdog rule=nonfinite_grad step=42"
     assert any(record.levelname == "WARNING" and warning in record.getMessage() for record in caplog.records)
