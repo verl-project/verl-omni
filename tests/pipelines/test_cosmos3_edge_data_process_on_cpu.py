@@ -1,0 +1,96 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit tests for Cosmos3 T2I and first-frame I2V dataset preprocessors."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from PIL import Image
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DATA_PROCESS_DIR = _REPO_ROOT / "examples" / "flowgrpo_trainer" / "data_process"
+
+
+def _load_script(name: str) -> ModuleType:
+    path = _DATA_PROCESS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"cosmos3_data_process_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_cosmos3_t2i_split_and_schema(tmp_path: Path):
+    mod = _load_script("cosmos3_t2i")
+
+    captions = [
+        "too short",
+        "A red ceramic teacup sitting on a wooden desk",
+        "A red ceramic teacup sitting on a wooden desk",  # duplicate
+        "Golden sunset over snow capped mountain peaks",
+        "Vintage bicycle parked beside a cobblestone alley",
+        "Macro photo of morning dew on green fern leaves",
+    ]
+    train, val = mod.split_captions(captions, seed=7, validation_size=1, min_spaces=3, train_size=2)
+    assert len(train) == 2 and len(val) == 1
+    assert set(train).isdisjoint(val)
+
+    ds = mod.build_split(train, "train", source="unit", data_source="pickapic_v1", negative_prompt="blurry")
+    assert len(ds) == 2
+    row = ds[0]
+    assert row["data_source"] == "pickapic_v1"
+    assert row["prompt"] == [{"role": "user", "content": train[0]}]
+    assert row["negative_prompt"] == [{"role": "user", "content": "blurry"}]
+    assert row["reward_model"] == {"style": "model", "ground_truth": train[0]}
+    assert row["extra_info"]["raw_prompt"] == train[0]
+
+    txt = tmp_path / "train.txt"
+    txt.write_text("\nFirst caption here\nSecond caption here\n", encoding="utf-8")
+    assert mod.read_prompt_file(txt) == ["First caption here", "Second caption here"]
+
+
+def test_cosmos3_i2v_convert_split_and_validation(tmp_path: Path):
+    mod = _load_script("cosmos3_i2v")
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    img_path = img_dir / "frame_0.png"
+    Image.new("RGB", (64, 64), color=(12, 34, 56)).save(img_path)
+
+    jsonl = tmp_path / "train.jsonl"
+    jsonl.write_text(
+        json.dumps({"prompt": "Camera pans right smoothly", "image": "images/frame_0.png"}) + "\n",
+        encoding="utf-8",
+    )
+    df = mod.convert_split(tmp_path, "train", data_source="cosmos3_i2v", negative_prompt="static")
+    assert len(df) == 1
+    row = df.iloc[0]
+    assert row["data_source"] == "cosmos3_i2v"
+    assert row["prompt"] == [{"role": "user", "content": "<image>Camera pans right smoothly"}]
+    assert row["negative_prompt"] == [{"role": "user", "content": "static"}]
+    assert len(row["images"]) == 1 and isinstance(row["images"][0]["bytes"], bytes)
+    assert row["reward_model"] == {"style": "model", "ground_truth": "Camera pans right smoothly"}
+
+    bad_jsonl = tmp_path / "bad.jsonl"
+    bad_jsonl.write_text(
+        json.dumps({"prompt": "Two images", "images": ["images/frame_0.png", "images/frame_0.png"]}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exactly one reference image"):
+        mod.convert_split(tmp_path, "bad")

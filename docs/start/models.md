@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/21/2026.
+Last updated: 12/23/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -205,6 +205,25 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 ---
 
 ## Diffusion Video and Audio Models
+
+### Cosmos3-Edge
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B; shared adapter package also inspects `Cosmos3-Nano` 16B and `Cosmos3-Super*` 64B) |
+| **Architecture** | Mixture-of-Transformers (`Cosmos3OmniTransformer`, Nemotron/Qwen3 understanding backbone + generation DiT stream with 3D M-RoPE) |
+| **Modality** | Text → Image and Text + First-Frame Image → Video (`Cosmos3OmniPipeline` / `Cosmos3OmniDiffusersPipeline`) |
+| **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`) |
+| **Condition images** | Zero for T2I; exactly one first-frame reference image for I2V |
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| FlowGRPO T2I LoRA (PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+| FlowGRPO I2V LoRA (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+
+See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, and B200/H100 convergence summaries.
 
 ### Wan2.2-TI2V-5B
 
