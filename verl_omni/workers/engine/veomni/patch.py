@@ -14,16 +14,6 @@
 
 import torch
 
-# TODO: Remove this shim, its call sites and tests once the required VeOmni includes
-# ByteDance-Seed/VeOmni#1214 and #1236. VeOmni 0.1.12 rejects Hub attention names and Qwen-Image
-# ignores attn_implementation. Only Hub varlen backends handle Qwen-Image's text padding correctly,
-# so this table is the allowlist for every model; the diffusers backend is applied to Qwen-Image only.
-_DIFFUSERS_ATTENTION_BACKENDS = {
-    "eager": "native",
-    "flash_attention_2_hub": "flash_varlen_hub",
-    "flash_attention_3_hub": "_flash_3_varlen_hub",
-}
-
 
 def _veomni_attn_implementation(attn_implementation: str) -> str:
     """Build with eager when the installed VeOmni cannot parse Hub attention names."""
@@ -40,11 +30,20 @@ def _apply_attention_backend(model: torch.nn.Module, attn_implementation: str) -
         QwenImageSPAttnProcessor,
     )
 
-    backend = _DIFFUSERS_ATTENTION_BACKENDS.get(attn_implementation)
+    # TODO: Remove this shim, its call sites and tests once the required VeOmni includes
+    # ByteDance-Seed/VeOmni#1214 and #1236. VeOmni 0.1.12 rejects Hub attention names and Qwen-Image
+    # ignores attn_implementation. Only Hub varlen backends handle Qwen-Image's text padding correctly,
+    # so this table is the allowlist for every model; the diffusers backend is applied to Qwen-Image only.
+    diffusers_attention_backends = {
+        "eager": "native",
+        "flash_attention_2_hub": "flash_varlen_hub",
+        "flash_attention_3_hub": "_flash_3_varlen_hub",
+    }
+    backend = diffusers_attention_backends.get(attn_implementation)
     if backend is None:
         raise ValueError(
             f"veomni_config.attn_implementation={attn_implementation!r} is not supported by the VeOmni "
-            f"diffusion engine; use one of {sorted(_DIFFUSERS_ATTENTION_BACKENDS)}. Local flash_attention_2/3 "
+            f"diffusion engine; use one of {sorted(diffusers_attention_backends)}. Local flash_attention_2/3 "
             "map to diffusers varlen kernels that mishandle Qwen-Image's text padding."
         )
     if not any(isinstance(getattr(m, "processor", None), QwenImageSPAttnProcessor) for m in model.modules()):

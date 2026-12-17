@@ -57,8 +57,6 @@ __all__ = [
 
 STAGE_SKIP_ROLES = ("reward", "old_log_prob", "ref_log_prob", "advantage", "actor_update")
 
-PAYLOAD_NAME = "stage_payload.pt"
-
 
 class StageSkip(BaseSkip):
     """Replay one pipeline stage's cached output for configured steps.
@@ -154,7 +152,7 @@ class StageSkip(BaseSkip):
         return Path(self.dump_dir).expanduser().resolve() / f"{self.exp_name}_{self.project_name}" / self.role
 
     def _payload_path(self, step: int, call_idx: int) -> Path:
-        return self._role_dir() / str(step) / str(call_idx) / PAYLOAD_NAME
+        return self._role_dir() / str(step) / str(call_idx) / "stage_payload.pt"
 
     def _step_cache_complete(self, step: int) -> bool:
         return all(self._payload_path(step, i).is_file() for i in range(self.calls_per_step))
