@@ -44,7 +44,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    validate_composite_policy_gradient_config,
 )
 from verl_omni.utils.config import (
     resolve_lora_config,
@@ -56,6 +55,7 @@ from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
+    named_streaming_enabled,
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
@@ -387,10 +387,12 @@ def run_omni(config, task_runner_class=None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
+    if named_streaming_enabled(config):
+        raise ValueError(
+            "The Omni entrypoint does not support named reward streaming; "
+            "use verl_omni.trainer.main_diffusion_v1 for V1 synchronous diffusion training"
+        )
     enable_rl_insight(config)
-    # Before ray.init(), composite policy gradient config validation
-    validate_composite_policy_gradient_config(config)
-
     if uses_v1_trainer(config):
         config.trainer.use_v1 = True
         if task_runner_class is None:

@@ -102,6 +102,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.exclude_modules=".*visual.*" \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.actor.optim.lr=1e-4 \
+    algorithm.trainer_type=composite_policy_gradient \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${mini_bsz} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \

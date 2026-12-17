@@ -81,7 +81,6 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
-    validate_distillation_config,
 )
 from verl_omni.trainer.diffusion.perf_profiler_trigger import (
     PerfProfilerTriggerController,
@@ -94,7 +93,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     _validate_generation_outputs,
     compute_advantage,
     dump_generations,
-    validate_composite_v1_config,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (
     apply_bypass_mode_to_diffusion_batch,
@@ -114,7 +112,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
@@ -124,6 +122,7 @@ from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_KEYS,
 )
 from verl_omni.workers.config.reward import (
+    named_streaming_enabled,
     reward_is_enabled,
     reward_pool_is_separate,
     reward_role_required,
@@ -237,7 +236,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             if not fields.required:
                 raise ValueError("worker_side_trajectory requires actor_rollout_ref.model.trajectory_fields.required")
         self.distillation_config = omega_conf_to_dataclass(config.distillation) if self.use_teacher_policy else None
-        validate_distillation_config(config)
         self._perf_profiler_controller = build_perf_profiler_controller(
             config,
             trainer_mode=self.trainer_mode,
@@ -1376,9 +1374,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             accelerator_resource_pool=actor_rollout_resource_pool,
         )
 
-        # Streaming agent reward loop when there is no rm, or the rm has a separate pool.
-        self.enable_agent_reward_loop = streaming_reward_enabled(self.config)
-
         self.llm_server_manager = LLMServerManager.create(
             config=self.config,
             worker_group=self.actor_rollout_wg,
@@ -1396,9 +1391,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return self.llm_server_manager.get_client()
 
     def get_reward_handles(self):
-        if self.enable_agent_reward_loop:
-            return self.reward_loop_manager.reward_loop_workers
-        return None
+        """Borrow the reward manager's per-sample worker handles, or None when disabled."""
+        return self.reward_loop_manager.reward_loop_worker_handles
 
     def _fetch_one_gen_batch(self):
         if self.train_dataloader_it is None:
@@ -1469,12 +1463,21 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         parts = key.rsplit("_", 2)
         return parts[0] if len(parts) == 3 else key
 
+    def _sample_rollout_batch(self, *, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
+        """Propagate fatal background reward errors even if replay cannot materialize a batch."""
+        try:
+            return self.replay_buffer.sample(
+                global_steps=self.global_steps, partition_id=partition_id, batch_size=batch_size
+            )
+        finally:
+            if named_streaming_enabled(self.config):
+                self.agent_loop_manager.raise_if_reward_failed()
+
     def _sample_training_batch(self, batch_size: int) -> tuple[KVBatchMeta, dict]:
         """Use the upstream replay buffer and replace only selected failed groups."""
         sampler_config = self.config.trainer.v1.sampler
         if not sampler_config.get("drop_incomplete_groups", False):
-            batch_meta, off_policy_metrics = self.replay_buffer.sample(
-                global_steps=self.global_steps,
+            batch_meta, off_policy_metrics = self._sample_rollout_batch(
                 partition_id="train",
                 batch_size=batch_size,
             )
@@ -1492,8 +1495,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         while remaining_batch_size > 0:
             try:
-                batch, current_metrics = self.replay_buffer.sample(
-                    global_steps=self.global_steps,
+                batch, current_metrics = self._sample_rollout_batch(
                     partition_id="train",
                     batch_size=remaining_batch_size,
                 )
@@ -2124,9 +2126,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             tq.kv_batch_put(keys=list(batch["uid"]), partition_id="val", tags=tags)
             self.agent_loop_manager.generate_sequences(batch)
 
-            batch_meta, _ = self.replay_buffer.sample(
-                global_steps=self.global_steps, partition_id="val", batch_size=len(batch)
-            )
+            batch_meta, _ = self._sample_rollout_batch(partition_id="val", batch_size=len(batch))
             batch_meta = canonicalize_diffusion_tq_meta(batch_meta)
             # Full payload on purpose: the colocated reward model receives this
             # DataProto and may read any pipeline-emitted row field.

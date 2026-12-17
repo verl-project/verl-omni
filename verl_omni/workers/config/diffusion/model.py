@@ -223,7 +223,8 @@ class DiffusionModelConfig(BaseConfig):
     # algorithm.trainer_type is composite_policy_gradient.
     train_ar: bool = False
 
-    # Joint training or AR-only training only (requires train_ar): skip DiT old_log_prob /
+    # AR-only training on the composite path only (requires train_ar and
+    # algorithm.trainer_type=composite_policy_gradient): skip DiT old_log_prob /
     # policy-gradient update, skip building the DiT training engine, and keep
     # the composite stage on AR. Weight sync then exports only text_encoder.*, so
     # rollout.load_format must be non-dummy and the rollout must load pretrained DiT weights.
@@ -233,6 +234,10 @@ class DiffusionModelConfig(BaseConfig):
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 
     def __post_init__(self):
+        # Same-object check, before checkpoint and tokenizer I/O.
+        if self.freeze_diffusion and not self.train_ar:
+            raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
+
         import_external_libs(self.external_lib)
 
         valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
@@ -245,6 +250,12 @@ class DiffusionModelConfig(BaseConfig):
             except ImportError as e:
                 raise ImportError(f"attn_backend '{self.attn_backend}' requires `kernels` package. ") from e
 
+        self._resolve_local_model()
+        self._load_tokenizers()
+        self._validate_target_modules()
+        self._validate_lora_config()
+
+    def _resolve_local_model(self) -> None:
         self.local_path = resolve_model_local_dir(self.path, use_shm=self.use_shm)
         if self.tokenizer_path is None:
             tokenizer_path = os.path.join(self.local_path, "tokenizer")
@@ -270,56 +281,62 @@ class DiffusionModelConfig(BaseConfig):
                     config_path,
                 )
 
-        # construct tokenizer
-        if self.load_tokenizer:
-            self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
-            self.tokenizer = hf_tokenizer(
-                self.local_tokenizer_path, trust_remote_code=self.trust_remote_code, use_fast=True
-            )
-            processor_path = os.path.join(self.local_path, "processor")
-            if os.path.exists(processor_path):
-                self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
-            else:
-                self.processor = None
+    def _load_tokenizers(self) -> None:
+        if not self.load_tokenizer:
+            return
 
-            self.extra_tokenizer_map = {}
-            for name, spec in (self.extra_tokenizers or {}).items():
-                path = spec.get("path") if hasattr(spec, "get") else None
-                if not path:
-                    raise ValueError(f"extra_tokenizers[{name!r}] must define a 'path' entry.")
-                if not os.path.isabs(path):
-                    path = os.path.join(self.local_path, path)
-                local_path = copy_to_local(path, use_shm=self.use_shm)
-                tokenizer = hf_tokenizer(local_path, trust_remote_code=self.trust_remote_code, use_fast=True)
-                max_length = spec.get("max_length")
-                self.extra_tokenizer_map[name] = {
-                    "tokenizer": tokenizer,
-                    "max_length": int(max_length) if max_length is not None else None,
-                }
+        self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
+        self.tokenizer = hf_tokenizer(
+            self.local_tokenizer_path, trust_remote_code=self.trust_remote_code, use_fast=True
+        )
+        processor_path = os.path.join(self.local_path, "processor")
+        if os.path.exists(processor_path):
+            self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
+        else:
+            self.processor = None
 
+        self.extra_tokenizer_map = {}
+        for name, spec in (self.extra_tokenizers or {}).items():
+            path = spec.get("path") if hasattr(spec, "get") else None
+            if not path:
+                raise ValueError(f"extra_tokenizers[{name!r}] must define a 'path' entry.")
+            if not os.path.isabs(path):
+                path = os.path.join(self.local_path, path)
+            local_path = copy_to_local(path, use_shm=self.use_shm)
+            tokenizer = hf_tokenizer(local_path, trust_remote_code=self.trust_remote_code, use_fast=True)
+            max_length = spec.get("max_length")
+            self.extra_tokenizer_map[name] = {
+                "tokenizer": tokenizer,
+                "max_length": int(max_length) if max_length is not None else None,
+            }
+
+    def _validate_target_modules(self) -> None:
         # Ensure target_modules is a str or list[str] (only if not None)
-        if self.target_modules is not None:
-            if not isinstance(self.target_modules, (str | list)):
-                raise TypeError(
-                    "target_modules must be a string or a list of strings, "
-                    f"but got {type(self.target_modules).__name__}"
-                )
-            if isinstance(self.target_modules, list):
-                for x in self.target_modules:
-                    if not isinstance(x, str):
-                        raise TypeError(
-                            f"All elements in target_modules list must be strings, but found {type(x).__name__}"
-                        )
+        if self.target_modules is None:
+            return
+        if not isinstance(self.target_modules, (str | list)):
+            raise TypeError(
+                f"target_modules must be a string or a list of strings, but got {type(self.target_modules).__name__}"
+            )
+        if isinstance(self.target_modules, list):
+            for x in self.target_modules:
+                if not isinstance(x, str):
+                    raise TypeError(
+                        f"All elements in target_modules list must be strings, but found {type(x).__name__}"
+                    )
 
-        if self.lora_rank > 0:
-            # Validate LoRA targets via the model adapter's hook so this generic config
-            # stays architecture-agnostic (non-fatal lookup; unregistered architectures
-            # fall back to the default no-op).
-            from verl_omni.pipelines.model_base import DiffusionModelBase
+    def _validate_lora_config(self) -> None:
+        if self.lora_rank <= 0:
+            return
 
-            adapter = DiffusionModelBase.peek_class(self.architecture, self.algorithm)
-            if adapter is not None:
-                adapter.validate_lora_config(self)
+        # Validate LoRA targets via the model adapter's hook so this generic config
+        # stays architecture-agnostic (non-fatal lookup; unregistered architectures
+        # fall back to the default no-op).
+        from verl_omni.pipelines.model_base import DiffusionModelBase
+
+        adapter = DiffusionModelBase.peek_class(self.architecture, self.algorithm)
+        if adapter is not None:
+            adapter.validate_lora_config(self)
 
     def get_processor(self):
         return self.processor if self.processor is not None else self.tokenizer

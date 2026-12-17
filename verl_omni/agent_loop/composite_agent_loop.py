@@ -128,21 +128,6 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
             reward computation (typically ``MultiVisualRewardManager`` for combined AR + DiT rewards).
     """
 
-    def __init__(
-        self,
-        config: DictConfig,
-        llm_client: LLMServerClient,
-        teacher_client: dict[str, LLMServerClient] | None = None,
-        reward_loop_worker_handles: list[ray.actor.ActorHandle] | None = None,
-    ):
-        super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
-
-        if self.reward_loop_worker_handles is not None:
-            ar_cfg = self.config.reward.get("reward_functions", {}).get("ar", None)
-            dit_cfg = self.config.reward.get("reward_functions", {}).get("dit", None)
-            if ar_cfg is not None and dit_cfg is not None:
-                assert ar_cfg.get("weight", 1.0) == 0, "AR weight must be 0 for AR reward when joint training"
-
     async def generate_sequences(self, batch: DataProto) -> tuple[DataProto, DataProto]:
         """Generate sequences from agent loop.
 
@@ -444,7 +429,9 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         output.ar_reward_score = ar_reward_score
         ar_internal.ar_reward_score = ar_reward_score
 
-        ar_reward_extra_info: dict[str, Any] = {AR_REWARD_KEY: ar_reward_score}
+        ar_reward_extra_info: dict[str, Any] = {
+            AR_REWARD_KEY: ar_reward_score
+        }  # keep using "ar" as key for ar reward metrics display
         sub_prefix = AR_REWARD_KEY if detach_from_diffusion else "reward/"
 
         # extract shared keys from all reward_extra_infos,

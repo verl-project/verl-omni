@@ -643,6 +643,12 @@ reward:
     nnodes: 0
     model_path: null
   num_workers: 8
+  streaming:
+    _target_: verl_omni.workers.config.reward.StreamingRewardConfig
+    enabled: null
+    max_inflight: 8
+    timeout: null
+    extra_fields: null
   custom_reward_function:
     path: null
     name: compute_score
@@ -772,7 +778,6 @@ trainer:
   ray_master_port_range: null
   device: cuda
   use_v1: true
-  train_ar: false
   v1:
     worker_side_trajectory: false
     watchdog:

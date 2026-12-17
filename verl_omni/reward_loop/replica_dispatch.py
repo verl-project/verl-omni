@@ -17,6 +17,8 @@ import asyncio
 
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+
 
 async def dispatch_reward_groups(
     data: DataProto,
@@ -31,8 +33,9 @@ async def dispatch_reward_groups(
     Groups absent from ``batch_sizes`` retain static padded splitting. Other
     groups dispatch at most one microbatch per replica, replenishing on completion.
     Failure or caller cancellation stops new dispatch, but does not cancel an RPC.
-    With ``preserve_scoring_error_on_cancel``, group the first scoring error with
-    caller cancellation after all accepted RPCs settle.
+    Media contract errors take precedence over other scoring errors. With
+    ``preserve_scoring_error_on_cancel``, group the selected error with caller
+    cancellation after all accepted RPCs settle.
     """
     outputs = {}
     next_index = {}
@@ -97,11 +100,23 @@ async def dispatch_reward_groups(
             # Remote work can outlive a cancelled await; keep its ownership until completion.
             stopped = True
             cancellation = exc
-    scoring_error = next((result for result in results if isinstance(result, BaseException)), None)
+    _raise_dispatch_error(results, cancellation, preserve_scoring_error_on_cancel=preserve_scoring_error_on_cancel)
+    return {name: values[: len(data)] for name, values in outputs.items()}
+
+
+def _raise_dispatch_error(
+    results: list[BaseException | None],
+    cancellation: asyncio.CancelledError | None,
+    *,
+    preserve_scoring_error_on_cancel: bool,
+) -> None:
+    scoring_error = next((result for result in results if isinstance(result, ArtifactContractError)), None)
+    if scoring_error is None:
+        scoring_error = next((result for result in results if isinstance(result, BaseException)), None)
     if cancellation is not None:
         if preserve_scoring_error_on_cancel and scoring_error is not None:
             raise BaseExceptionGroup("Reward scoring failed during cancellation", [scoring_error, cancellation])
-        raise cancellation
+        if not isinstance(scoring_error, ArtifactContractError):
+            raise cancellation
     if scoring_error is not None:
         raise scoring_error
-    return {name: values[: len(data)] for name, values in outputs.items()}
