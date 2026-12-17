@@ -74,18 +74,17 @@ def mixed_changes(base: str, head: str) -> tuple[list[str], list[str]]:
     ancestor = _git("merge-base", base, head).decode("ascii").strip()
     diff = _git("diff", "--name-status", "--no-renames", "-z", ancestor, head, "--")
     fields = os.fsdecode(diff).split("\0")[:-1]
-    implementation = sorted(path for path in fields[1::2] if path.startswith(IMPLEMENTATION_DIRECTORIES))
-    if not implementation:
-        return [], []
-
+    implementation = []
     checks = []
     for status, path in zip(fields[::2], fields[1::2], strict=True):
         protected = _is_protected_check(status, path)
         if protected is not None:
             checks.append(protected)
-        elif path == "pyproject.toml" and (status != "M" or _lint_config(ancestor) != _lint_config(head)):
+        elif path.startswith(IMPLEMENTATION_DIRECTORIES):
+            implementation.append(path)
+        if path == "pyproject.toml" and (status != "M" or _lint_config(ancestor) != _lint_config(head)):
             checks.append("pyproject.toml (Ruff, mypy, or pytest config)")
-    return (sorted(checks), implementation) if checks else ([], [])
+    return (sorted(checks), sorted(implementation)) if checks and implementation else ([], [])
 
 
 def _lint_config_changed(ancestor: str, head: str) -> bool:

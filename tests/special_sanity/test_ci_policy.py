@@ -101,6 +101,11 @@ def repo(tmp_path: Path) -> Path:
         ({SOURCE_PATH: "feature\n", ".pre-commit-config.yaml": "repos: []\n"}, ".pre-commit-config.yaml"),
         ({SOURCE_PATH: "feature\n", "ruff.toml": "lint.ignore = ['F401']\n"}, "ruff.toml"),
         ({SOURCE_PATH: "feature\n", "verl_omni/ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/ruff.toml"),
+        ({"verl_omni/ruff.toml": "lint.ignore = ['ALL']\n"}, None),
+        (
+            {"verl_omni/.mypy.ini": "[mypy]\n", "examples/demo/run.sh": "python3 t.py\n"},
+            "verl_omni/.mypy.ini",
+        ),
         ({SOURCE_PATH: "feature\n", "verl_omni/.ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/.ruff.toml"),
         ({SOURCE_PATH: "feature\n", "verl_omni/pyproject.toml": "[tool.ruff]\n"}, "verl_omni/pyproject.toml"),
         ({SOURCE_PATH: "feature\n", ".ruff.toml": "lint.ignore = ['F401']\n"}, ".ruff.toml"),

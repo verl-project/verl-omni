@@ -25,7 +25,9 @@ Read `## Classify the Algorithm First` at the top of the direct-preference guide
 even if you land on the policy-gradient one: it also splits offline vs online and
 maps each family to its trainer (`PolicyGradientRayTrainer` /
 `DirectPreferenceRayTrainer`) and FSDP engine. A new algorithm's differences live
-in its training adapter's `DiffusionModelBase` hooks, not in a new engine
+in the training adapter's `DiffusionModelBase` hooks the engine dispatches, not
+in a new engine: all four hooks on `NFTDiffusersFSDPEngine`, only
+`prepare_model_inputs` on offline DPO's `DPODiffusersFSDPEngine`
 ([trainer](../../rules/trainer.md) says when a new engine class is warranted).
 That decides
 `algorithm.trainer_type` and `algorithm.sample_source`, which nothing else in the

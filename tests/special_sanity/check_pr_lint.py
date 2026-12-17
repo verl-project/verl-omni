@@ -484,9 +484,13 @@ def is_pin_bump(ancestor: str, head: str, root: str | None = None) -> bool:
 
 
 def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
-    """Return the counts of stripped non-empty added, deleted and moved lines between two sources."""
-    old_lines = old_source.decode("utf-8", errors="replace").splitlines()
-    new_lines = new_source.decode("utf-8", errors="replace").splitlines()
+    """Return the counts of added, deleted and moved statements between two sources.
+
+    Lines are compared stripped, so a re-indentation is not a move; the same statement appearing at
+    another position is.
+    """
+    old_lines = [line.strip() for line in old_source.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    new_lines = [line.strip() for line in new_source.decode("utf-8", errors="replace").splitlines() if line.strip()]
     added: list[str] = []
     deleted: list[str] = []
     matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
@@ -495,8 +499,6 @@ def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
             deleted.extend(old_lines[i1:i2])
         if tag in {"replace", "insert"}:
             added.extend(new_lines[j1:j2])
-    added = [line.strip() for line in added if line.strip()]
-    deleted = [line.strip() for line in deleted if line.strip()]
     deleted_counts = Counter(deleted)
     moved = sum(min(count, deleted_counts[line]) for line, count in Counter(added).items())
     return len(added), len(deleted), moved
@@ -523,6 +525,7 @@ def _worker_scope_findings(
     workers = [(previous, path) for previous, path in changed if path in WORKER_FILES]
     if not workers:
         return
+    bundled = any(path.startswith("verl_omni/") and path not in WORKER_FILES for path in paths)
     algorithm_pipelines = {
         PurePosixPath(path).parts[2]
         for path in paths
@@ -542,7 +545,7 @@ def _worker_scope_findings(
                     "the algorithm on it.",
                 ),
             )
-        if previous is None:
+        if previous is None or not bundled:
             continue
         added, deleted, moved = _moved_lines(
             _git("show", f"{ancestor}:{previous}", root=root), _git("show", f"{head}:{path}", root=root)
@@ -557,7 +560,7 @@ def _worker_scope_findings(
                     "their own PR so the real change stays visible.",
                 ),
             )
-    if not any(path.startswith("verl_omni/") and path not in WORKER_FILES for path in paths):
+    if not bundled:
         return
     totals = _worker_numstat(ancestor, head, root=root)
     if sum(totals.values()) > WORKER_DIFF_BUDGET:

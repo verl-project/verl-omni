@@ -949,6 +949,16 @@ def test_agent_loop_modules_belong_to_an_infrastructure_pr(path: str, expected: 
         ("class DPORayTrainer(BaseRayDiffusionTrainer):\n    pass\n", ["VO022"]),
         ("class DPOTrainer:\n    pass\n", ["VO022"]),
         ("class OmniSync(base.OmniPPOTrainer):\n    pass\n", ["VO022"]),
+        (
+            "from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync as Sync\n"
+            "class CustomSync(Sync):\n    pass\n",
+            ["VO022"],
+        ),
+        (
+            "import verl_omni.trainer.omni.ray_omni_trainer as rt\n"
+            "class CustomAsync(rt.OmniPPOTrainerSeparateAsync):\n    pass\n",
+            ["VO022"],
+        ),
         ("class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):\n    pass\n", []),
         ("class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):\n    pass\n", []),
         ("class PolicyGradientDiffusionTrainerV1(ABC):\n    pass\n", []),

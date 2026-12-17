@@ -762,7 +762,7 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
 _WORKER_DIFF_BASE: dict[str, bytes] = {"VO023": BASE_WORKER, "VO025": ALPHA + BETA, "VO026": BASE_WORKER}
 _WORKER_DIFF_COMPANIONS: dict[str, dict[str, bytes]] = {
     "VO023": {ALGORITHM_PIPELINE: b"ADAPTER = True\n"},
-    "VO025": {},
+    "VO025": {MECHANISM_PATH: b"MECHANISM = True\n"},
     "VO026": {MECHANISM_PATH: b"MECHANISM = True\n"},
 }
 
@@ -1208,12 +1208,31 @@ def test_vo023_and_vo026_report_every_shared_worker_and_the_largest_one(tmp_path
 def test_vo025_flags_mostly_moved_shared_worker_diffs_at_the_ratio_boundary(
     tmp_path: Path, base_worker: bytes, head_worker: bytes, expected: set[str]
 ) -> None:
-    base, head = _worker_pr(tmp_path, base_worker, head_worker, {})
+    base, head = _worker_pr(tmp_path, base_worker, head_worker, {MECHANISM_PATH: b"MECHANISM = True\n"})
     res = _run_checker(tmp_path, base, head)
     assert res.returncode == int(bool(expected)), res.stdout + res.stderr
     assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO025" in line} == (
         {WORKER_PATH} if expected else set()
     )
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("head_worker", "companions"),
+    [
+        (BETA + ALPHA, {}),
+        (
+            b"def wrapper():\n" + b"".join(b"    " + line for line in ALPHA.splitlines(keepends=True)) + BETA,
+            {MECHANISM_PATH: b"MECHANISM = True\n"},
+        ),
+    ],
+)
+def test_vo025_passes_a_standalone_refactor_and_an_in_place_re_indentation(
+    tmp_path: Path, head_worker: bytes, companions: dict[str, bytes]
+) -> None:
+    base, head = _worker_pr(tmp_path, ALPHA + BETA, head_worker, companions)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 0, res.stdout + res.stderr
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")

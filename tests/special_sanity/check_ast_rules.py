@@ -1303,13 +1303,14 @@ def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, st
     )
 
 
-def _trainer_classes(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
     if not path.startswith("verl_omni/trainer/"):
         return
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef) or node.name in TRAINER_CLASSES:
             continue
-        if node.name.endswith("Trainer") or any(_reference_name(base).endswith("Trainer") for base in node.bases):
+        bases = {aliases.get(_reference_name(base), _reference_name(base)).rsplit(".", 1)[-1] for base in node.bases}
+        if node.name.endswith("Trainer") or any(base.endswith("Trainer") or base in TRAINER_CLASSES for base in bases):
             yield (
                 node.lineno,
                 "VO022",
@@ -1387,7 +1388,7 @@ def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
         yield from _config_dataclasses(tree, aliases)
     yield from _engine_registrations(path, tree)
     yield from _agent_loop_modules(path, tree)
-    yield from _trainer_classes(path, tree)
+    yield from _trainer_classes(path, tree, aliases)
     yield from _worker_algorithm_names(path, tree)
     if path.startswith("verl_omni/reward_loop/reward_manager/"):
         yield from _network_imports(tree)

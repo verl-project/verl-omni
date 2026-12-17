@@ -42,7 +42,8 @@ Never edit CI or repository infrastructure — `.github/workflows/`,
 user explicitly asks for that exact change in the current session. If a task seems
 to require it, stop and ask instead. The Lint workflow also rejects a PR that mixes changes
 to the checks (`tests/special_sanity/`, workflows, pre-commit and lint configuration) with
-implementation changes under `verl_omni/` or `examples/`; a pin bump is the one exception
+implementation changes under `verl_omni/` or `examples/`; a pin bump is the one exception,
+provided its Ruff, mypy and pytest configuration stay unchanged
 ([PR lint checks](docs/contributing/pr_lint_checks.md)).
 
 The agent-instruction layer itself — `AGENTS.md`/`CLAUDE.md` and `.agents/`
