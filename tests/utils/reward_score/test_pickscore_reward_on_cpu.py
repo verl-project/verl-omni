@@ -16,6 +16,7 @@
 import asyncio
 import gc
 import importlib.util
+import threading
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -302,11 +303,8 @@ async def test_native_reward_function_computes_score_from_model_output():
 @pytest.mark.asyncio
 async def test_consumer_batches_burst_requests_and_preserves_order(monkeypatch):
     inferencer = _FakeInferencer()
-    queue = asyncio.Queue()
-    monkeypatch.setattr(pickscore_reward, "_score_queue", queue)
-    monkeypatch.setattr(pickscore_reward, "_consumer_started", False)
-    monkeypatch.setattr(pickscore_reward, "_consumer_task", None)
-    monkeypatch.setattr(pickscore_reward, "_consumer_lock", asyncio.Lock())
+    runtime = pickscore_reward._PickScoreRuntime()
+    monkeypatch.setattr(pickscore_reward, "_runtime", runtime)
     monkeypatch.setattr(pickscore_reward, "_PickScoreInferencer", lambda device: inferencer)
 
     scores = await asyncio.gather(
@@ -321,8 +319,9 @@ async def test_consumer_batches_burst_requests_and_preserves_order(monkeypatch):
             for index in range(4)
         )
     )
-    queue.put_nowait((None, None, None))
-    await pickscore_reward._consumer_task
+    batcher = runtime.current_batcher()
+    assert batcher is not None
+    await batcher.stop()
 
     assert scores == [
         {"score": 0.0, "pickscore_raw": 0.0},
@@ -337,46 +336,109 @@ async def test_consumer_batches_burst_requests_and_preserves_order(monkeypatch):
 @pytest.mark.asyncio
 async def test_consumer_caps_each_micro_batch(monkeypatch):
     inferencer = _FakeInferencer()
-    queue = asyncio.Queue()
-    monkeypatch.setattr(pickscore_reward, "_inferencer", inferencer)
-    monkeypatch.setattr(pickscore_reward, "_score_queue", queue)
+    runtime = pickscore_reward._PickScoreRuntime()
+    runtime.inferencer = inferencer
+    monkeypatch.setattr(pickscore_reward, "_runtime", runtime)
     monkeypatch.setattr(pickscore_reward, "_MAX_BATCH_SIZE", 2)
 
-    consumer = asyncio.create_task(pickscore_reward._consumer_loop())
-    futures = []
-    for index in range(5):
-        future = asyncio.get_running_loop().create_future()
-        futures.append(future)
-        queue.put_nowait(("prompt", Image.new("L", (1, 1), index), future))
-    queue.put_nowait((None, None, None))
+    batcher = runtime.loop_batcher(pickscore_reward._score_batch)
+    scores = await batcher.submit([("prompt", Image.new("L", (1, 1), index)) for index in range(5)])
+    await batcher.stop()
 
-    assert await asyncio.gather(*futures) == [0.0, 1.0, 2.0, 3.0, 4.0]
-    await consumer
+    assert scores == [0.0, 1.0, 2.0, 3.0, 4.0]
     assert [len(prompts) for prompts, _ in inferencer.batches] == [2, 2, 1]
 
 
 @pytest.mark.asyncio
 async def test_consumer_isolates_invalid_image_from_batch(monkeypatch):
     inferencer = _FakeInferencer()
-    queue = asyncio.Queue()
-    monkeypatch.setattr(pickscore_reward, "_inferencer", inferencer)
-    monkeypatch.setattr(pickscore_reward, "_score_queue", queue)
+    runtime = pickscore_reward._PickScoreRuntime()
+    runtime.inferencer = inferencer
+    monkeypatch.setattr(pickscore_reward, "_runtime", runtime)
 
-    consumer = asyncio.create_task(pickscore_reward._consumer_loop())
-    futures = [asyncio.get_running_loop().create_future() for _ in range(3)]
-    queue.put_nowait(("prompt", Image.new("L", (1, 1), 1), futures[0]))
-    queue.put_nowait(("prompt", object(), futures[1]))
-    queue.put_nowait(("prompt", Image.new("L", (1, 1), 3), futures[2]))
-    queue.put_nowait((None, None, None))
+    batcher = runtime.loop_batcher(pickscore_reward._score_batch)
+    results = await asyncio.gather(
+        batcher.submit([("prompt", Image.new("L", (1, 1), 1))]),
+        batcher.submit([("prompt", object())]),
+        batcher.submit([("prompt", Image.new("L", (1, 1), 3))]),
+        return_exceptions=True,
+    )
+    await batcher.stop()
 
-    results = await asyncio.gather(*futures, return_exceptions=True)
-    await consumer
-
-    assert results[0] == 1.0
+    assert results[0] == [1.0]
     assert isinstance(results[1], TypeError)
-    assert results[2] == 3.0
+    assert results[2] == [3.0]
     assert len(inferencer.batches) == 1
     assert inferencer.batches[0][0] == ["prompt", "prompt"]
+
+
+def test_compute_score_pickscore_rebinds_batcher_across_event_loops(monkeypatch):
+    inferencer = _FakeInferencer()
+    runtime = pickscore_reward._PickScoreRuntime()
+    monkeypatch.setattr(pickscore_reward, "_runtime", runtime)
+    monkeypatch.setattr(pickscore_reward, "_PickScoreInferencer", lambda device: inferencer)
+
+    async def _run_once(pixel: int) -> tuple[dict, object]:
+        result = await pickscore_reward.compute_score_pickscore(
+            data_source="test",
+            solution_image=torch.full((3, 1, 1), pixel, dtype=torch.uint8),
+            ground_truth="prompt",
+            extra_info={"media_kind": "image"},
+            device="cpu",
+        )
+        batcher = runtime.current_batcher()
+        assert batcher is not None
+        await batcher.stop()
+        return result, batcher
+
+    first, first_batcher = asyncio.run(_run_once(2))
+    second, second_batcher = asyncio.run(_run_once(5))
+
+    assert first == {"score": 2.0, "pickscore_raw": 2.0}
+    assert second == {"score": 5.0, "pickscore_raw": 5.0}
+    assert second_batcher is not first_batcher
+
+
+def test_compute_score_pickscore_isolates_concurrent_event_loops_across_threads(monkeypatch):
+    inferencer = _FakeInferencer()
+    runtime = pickscore_reward._PickScoreRuntime()
+    monkeypatch.setattr(pickscore_reward, "_runtime", runtime)
+    monkeypatch.setattr(pickscore_reward, "_PickScoreInferencer", lambda device: inferencer)
+    barrier = threading.Barrier(2)
+    results: dict[int, tuple[dict, object]] = {}
+    errors: list[BaseException] = []
+
+    def _worker(pixel: int) -> None:
+        async def _run() -> tuple[dict, object]:
+            batcher = runtime.loop_batcher(pickscore_reward._score_batch)
+            barrier.wait(timeout=5.0)
+            result = await pickscore_reward.compute_score_pickscore(
+                data_source="test",
+                solution_image=torch.full((3, 1, 1), pixel, dtype=torch.uint8),
+                ground_truth=f"prompt-{pixel}",
+                extra_info={"media_kind": "image"},
+                device="cpu",
+            )
+            assert runtime.current_batcher() is batcher
+            await batcher.stop()
+            return result, batcher
+
+        try:
+            results[pixel] = asyncio.run(_run())
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(pixel,)) for pixel in (3, 7)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+
+    assert not errors
+    assert results[3][0] == {"score": 3.0, "pickscore_raw": 3.0}
+    assert results[7][0] == {"score": 7.0, "pickscore_raw": 7.0}
+    assert results[3][1] is not results[7][1]
 
 
 @pytest.mark.asyncio

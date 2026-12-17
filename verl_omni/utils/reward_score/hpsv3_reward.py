@@ -28,8 +28,6 @@ from verl.utils.device import get_device_name
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-# Count flattened image/video frames rather than top-level reward requests.
-_DEFAULT_MAX_BATCH_SIZE = 4
 _MAX_QUEUED_REQUESTS = 64
 
 _lock = threading.Lock()
@@ -113,22 +111,11 @@ _INSTRUCTION = (
     "\n\n"
 )
 
-_PROMPT_WITH_SPECIAL_TOKEN = """
-Please provide the overall ratings of this image: <|Reward|>
-
-END
-"""
-
-_PROMPT_WITHOUT_SPECIAL_TOKEN = """
-Please provide the overall ratings of this image: 
-"""
-
 _BASE_MODEL = "Qwen/Qwen2-VL-7B-Instruct"
 
 _IMAGE_FACTOR = 28
 _MIN_PIXELS = 4 * 28 * 28
 _MAX_PIXELS = 16384 * 28 * 28
-_MAX_RATIO = 200
 
 
 def _round_by_factor(number, factor):
@@ -151,9 +138,10 @@ def smart_resize(
     max_pixels: int = _MAX_PIXELS,
 ) -> tuple[int, int]:
     """Return factor-aligned (height, width) within the pixel budget."""
-    if max(height, width) / min(height, width) > _MAX_RATIO:
+    max_ratio = 200
+    if max(height, width) / min(height, width) > max_ratio:
         raise ValueError(
-            f"absolute aspect ratio must be smaller than {_MAX_RATIO}, got {max(height, width) / min(height, width)}"
+            f"absolute aspect ratio must be smaller than {max_ratio}, got {max(height, width) / min(height, width)}"
         )
     h_bar = max(factor, _round_by_factor(height, factor))
     w_bar = max(factor, _round_by_factor(width, factor))
@@ -410,7 +398,10 @@ class _HPSv3Inferencer:
                             {"type": "image", "image": image, "min_pixels": max_pixels, "max_pixels": max_pixels},
                             {
                                 "type": "text",
-                                "text": _INSTRUCTION.format(text_prompt=text) + _PROMPT_WITH_SPECIAL_TOKEN,
+                                "text": (
+                                    _INSTRUCTION.format(text_prompt=text)
+                                    + "\nPlease provide the overall ratings of this image: <|Reward|>\n\nEND\n"
+                                ),
                             },
                         ],
                     }
@@ -603,7 +594,8 @@ async def compute_score_hpsv3(
     model_name: str = None,
     reward_scale: float = 0.1,
     device: str = None,
-    max_batch_size: int = _DEFAULT_MAX_BATCH_SIZE,
+    # Count flattened image/video frames rather than top-level reward requests.
+    max_batch_size: int = 4,
     *,
     reward_model=None,
     batch=None,
