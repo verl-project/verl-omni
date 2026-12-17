@@ -104,10 +104,10 @@ cached rollout states instead of re-noised endpoints.
 | Layer | What it does | Code |
 |---|---|---|
 | Math | `guidance`, `pairwise_labels`, `reference_drift`, `loss_terms` (static helpers on pure tensors). | `DiffusionARTLoss` in `verl_omni/trainer/diffusion/diffusion_algos.py` |
-| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state (`all_latents` with `T + 1` entries): Qwen-Image, and LTX-2.3 text-to-audio-video over the unified `[video \| audio]` tokens, with `video_seq_len` and the applied `cfg_scales`. | `verl_omni/pipelines/qwen_image_diffusion_art/`, `verl_omni/pipelines/ltx2_diffusion_art/` |
-| Batch preparation | Computes `G(c)` per `uid` from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`), per modality for audio-video latents; drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
+| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state (`all_latents` with `T + 1` entries): Qwen-Image, and LTX-2.3 text-to-audio-video over the unified `[video \| audio]` tokens, with `video_seq_len` and the applied `cfg_scales`, and MiniMax-H3 text-to-audio-video over the packed `[video \| audio]` rows, with `video_seq_len` and both sigma schedules (`all_segment_timesteps`). | `verl_omni/pipelines/qwen_image_diffusion_art/`, `verl_omni/pipelines/ltx2_diffusion_art/`, `verl_omni/pipelines/minimax_h3_diffusion_art/` |
+| Batch preparation | Computes `G(c)` per `uid` from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`), per modality for audio-video latents (+ `train_segment_timesteps`, `train_segment_timesteps_next` when the rollout published one schedule per modality); drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
 | Actor loss | Trust-region-masked frozen-target MSE, `1/\|B\|` average with masked items in the denominator; for audio-video latents the mean of the video and the audio loss. | `DiffusionARTLoss.compute_loss` |
-| Training adapter | `prepare_training_inputs` returns the cached state `train_latents[:, s]` at `train_timesteps[:, s]` with `{xt, t_expanded}` as the loss context; `prepare_loss_inputs` supplies `art_guidance`, `sigma_next` and `art_anchor`; `uses_reference_prediction = False`. The LTX-2.3 adapter also passes `video_seq_len` and applies the rollout's per-modality CFG. | `QwenImageDiffusionART` in `verl_omni/pipelines/qwen_image_diffusion_art/diffusers_training_adapter.py`, `LTX23DiffusionART` in `verl_omni/pipelines/ltx2_diffusion_art/diffusers_training_adapter.py` |
+| Training adapter | `prepare_training_inputs` returns the cached state `train_latents[:, s]` at `train_timesteps[:, s]` with `{xt, t_expanded}` as the loss context; `prepare_loss_inputs` supplies `art_guidance`, `sigma_next` and `art_anchor`; `uses_reference_prediction = False`. The LTX-2.3 adapter also passes `video_seq_len` and applies the rollout's per-modality CFG. The MiniMax-H3 adapter passes `video_seq_len` and each modality's flow times (`art_segment_times`) and gives the audio rows their own timestep. | `QwenImageDiffusionART` in `verl_omni/pipelines/qwen_image_diffusion_art/diffusers_training_adapter.py`, `LTX23DiffusionART` in `verl_omni/pipelines/ltx2_diffusion_art/diffusers_training_adapter.py`, `MiniMaxH3DiffusionART` in `verl_omni/pipelines/minimax_h3_diffusion_art/diffusers_training_adapter.py` |
 | FSDP engine | `diffusion_nft_model`: `old`-adapter and current velocities at the state the adapter returns; the adapter-disabled reference forward is skipped for adapters with `uses_reference_prediction = False`. | `NFTDiffusersFSDPEngine` in `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
 | Golden test | Guidance, loss, masks and gradient reproduce the authors' `art_scalar_covariance` / `art_loss` (vanzll/DiffusionART @ `8652c8a`) to fp32 round-off on a stored fixture. | `tests/trainer/diffusion/test_diffusionart_golden_on_cpu.py` |
 
@@ -186,6 +186,38 @@ Every metric below is emitted once per modality as `actor/video/<name>` and
 `actor/audio/<name>`, together with `actor/<modality>/policy_loss`;
 `actor/policy_loss` is the mean of the two.
 
+### Per-modality flow times (MiniMax-H3)
+
+MiniMax-H3 also denoises one packed `[video | audio]` sequence and is trained
+per modality exactly as above (routed rewards, unit-RMS guidance, mask and
+anchors per modality, mean of the two losses). Unlike LTX-2.3 it denoises the
+two modalities on different sigma grids: the same base schedule is shifted by
+`12` for video and by `3` for audio, so at one ODE position the video tokens
+and the audio tokens sit at different flow times.
+
+The rollout adapter runs the official Euler sampler unchanged, records the
+`T + 1` states it visits and publishes both schedules as
+`all_segment_timesteps` (`T x 2`) next to `video_seq_len`; `all_timesteps` is
+the video schedule. Batch preparation gathers the two schedules at the trained
+positions. The training forward then gives the audio rows the audio timestep of
+the cached state, and the loss uses each modality's own flow time and next flow
+time in the weight $w(s_t)$, the drift score, the mask and the
+`t_high / t_mid / t_low` buckets. The video schedule alone selects the trained
+positions (`art_exclude_final_step`, `timestep_fraction`, the Flash pair).
+Without `all_segment_timesteps` nothing changes for single-latent models and
+LTX-2.3.
+
+The H3 sampler applies no classifier-free guidance, so the training forward is
+a single pass and needs no guidance field. A rollout request records every
+state when `rollout.algo.sde_window_size` is unset, which the trainer requires
+for training, and none when it is `0`. The recipe sets
+`rollout.val_kwargs.algo.sde_window_size=0` because validation samples 40 steps
+at a higher resolution and is never trained on; training on such a rollout
+stops with an explicit error. Only text-to-audio-video with the Euler sampler
+and one denoising pass per request is supported; first/last-frame and reference
+conditioning, other samplers and latent refine are rejected when a trajectory
+is recorded.
+
 ### Differences from the reference implementation
 
 - The reference caches $v_{\text{old}}(s_t)$ during rollout; here it is
@@ -201,11 +233,11 @@ Every metric below is emitted once per modality as `actor/video/<name>` and
   (the reference's `velocity_linear_sigma`) with the reference-SDE drift mask
   (Eq. 7). The reference's other loss spaces, its raw-MSE mask metric and its
   mask on/off switch are not exposed.
-- Adapter pairs are registered for Qwen-Image and LTX-2.3 text-to-audio-video.
-  The per-modality guidance and reward routing for audio-video latents build on
-  OmniNFT's `routing_weights` in this repository and were not compared with the
-  reference's audio-video code. The two modalities share one flow time; models
-  that denoise them on different sigma grids are not covered.
+- Adapter pairs are registered for Qwen-Image and for LTX-2.3 and MiniMax-H3
+  text-to-audio-video. The per-modality guidance and reward routing for
+  audio-video latents build on OmniNFT's `routing_weights` in this repository,
+  and the per-modality flow times of MiniMax-H3 follow its sampler's two sigma
+  schedules; neither was compared with the reference's audio-video code.
 - The paper selects a per-trajectory random subset of ODE positions; here
   `algorithm.timestep_fraction < 1` subsamples the visited states per row with
   DiffusionNFT's permutation helper, reseeded every rollout with
@@ -309,6 +341,11 @@ post-trains LTX-2.3 text-to-audio-video with LoRA on the OmniNFT LTX-2.3
 recipe's data, five rewards, routing weights, LoRA and sampler settings,
 changing only what the algorithm requires.
 
+[`examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh)
+post-trains MiniMax-H3 text-to-audio-video with LoRA on the DiffusionNFT
+MiniMax-H3 recipe's data, CLAP and ImageBind rewards, LoRA and sampler
+settings, changing only what the algorithm requires.
+
 ## Validation status
 
 CPU math tests plus golden equivalence to the authors' code
@@ -362,5 +399,15 @@ repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
 runs made in October 2026 used an earlier implementation and predate the
 per-prompt update split, the zero-signal restoration, the neutral STG default
 and the move to the NFT engine, so they do not validate this code.
+
+The MiniMax-H3 adapters, the per-modality flow times and the recipe are covered
+by CPU tests only (`tests/pipelines/test_minimax_h3_diffusion_art_*_on_cpu.py`,
+including the NFT engine path on a toy transformer, a test that binds the
+arguments of the recorded sampling pass to the installed vLLM-Omni signatures
+and a test that composes and validates the launcher's exact arguments). They
+have not been run on a GPU, with a real or a tiny checkpoint, and no GPU smoke
+entry is registered. MiniMax-H3 runs made in October 2026 used an earlier
+implementation (one scalar reward for both modalities, the legacy trainer) and
+do not validate this code.
 
 No convergence claim is made here.

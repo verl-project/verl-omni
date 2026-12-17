@@ -18,10 +18,12 @@ schedule and no KL term.
 > smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and one
 > GPU run of its 150 steps (10.33 → 14.79 on 96 unseen prompts, validation
 > reward 9.26 → 13.97 on 16 prompts; one run, the gain is mostly on the video
-> rewards). See [Validation status](#validation-status).
+> rewards); the MiniMax-H3 recipe is covered by CPU tests only and has not been
+> run on a GPU. See [Validation status](#validation-status).
 
-An [LTX-2.3 text-to-audio-video recipe](#ltx-23-text-to-audio-video) follows the
-Qwen-Image one.
+An [LTX-2.3](#ltx-23-text-to-audio-video) and a
+[MiniMax-H3](#minimax-h3-text-to-audio-video) text-to-audio-video recipe follow
+the Qwen-Image one.
 
 ## Installation
 
@@ -139,6 +141,58 @@ forward relative to OmniNFT's guidance-free one; lower
 `actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu` if a rank runs out of
 memory (the per-rank mini batch of `16` samples must stay divisible by it).
 
+## MiniMax-H3 text-to-audio-video
+
+[`minimax_h3/run_minimax_h3_t2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh)
+is the
+[MiniMax-H3 DiffusionNFT T2VA recipe](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md)
+with the algorithm changed: same prompts, CLAP and ImageBind rewards, LoRA
+r64 / alpha 128 on the same targets, lr `3e-4`, 32 prompts x 16 samples,
+256x384x121 frames, 10 rollout steps, validation at 512x768 with 40 steps. It is
+configured for a single node with `8` GPUs and runs on the V1 trainer.
+
+Prepare the data, the MiniMax-H3 checkpoint and the reward checkpoints exactly
+as the
+[DiffusionNFT README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md)
+describes, then launch:
+
+```bash
+MODEL_PATH=/path/to/MiniMax-H3 bash examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh
+```
+
+The launcher takes the same environment overrides as the DiffusionNFT one
+(`DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`, `ROLLOUT_N`, `ACTOR_SP`, ...).
+
+What differs from the DiffusionNFT launcher, and why:
+
+| Setting | DiffusionNFT | DiffusionART | Reason |
+|---|---|---|---|
+| `algorithm.old_policy_decay_schedule`, `old_policy_update_interval` | `delayed_linear_to_0_999`, `2` | `copy`, `1` | The rollout policy is hard-copied every step; there is no EMA. |
+| `algorithm.adv_mode`, `diffusion_loss.clip_ratio`, `mix_beta`, `ref_kl_coef`, `adv_clip_max` | set | not set | DiffusionNFT's loss settings; DiffusionART has no reward probability and no KL term. |
+| `rollout.algo.noise_level`, `rollout.val_kwargs.algo.noise_level` | unset | `0.0` | The trainer requires an explicit ODE rollout. The H3 sampler is the same Euler ODE in both recipes. |
+| `rollout.val_kwargs.algo.sde_window_size` | unset | `0` | Training requests record every visited state; validation requests record none. |
+| `reward.reward_functions.*.routing_weights` | none | CLAP to audio; ImageBind to video and audio | Guidance is computed per modality from the routed `reward/<name>` scores. |
+| Trainer | `main_diffusion` (`trainer.use_v1=false`) | `main_diffusion_v1` (sync, `drop_incomplete_groups`) | DiffusionART runs on the V1 trainer only. |
+
+`ppo_mini_batch_size=16` of 32 prompts already gives the two updates per rollout
+batch, and `algorithm.art_restore_zero_signal` keeps its default `false`.
+
+MiniMax-H3 denoises video and audio on different sigma grids; the rollout
+publishes both schedules and the loss uses each modality's own flow time (see
+*Per-modality flow times* on the [algorithm page](../../docs/algo/diffusionart.md)).
+Metrics appear as `actor/video/*` and `actor/audio/*`.
+
+Two things to know before a long run:
+
+- Memory. A training rollout keeps its 11 states of about 1.2 MiB each
+  (256x384x121 frames), 12.9 MiB per sample and about 6.6 GiB for the 512 samples
+  of one step, where DiffusionNFT keeps one state per sample. These sizes are
+  computed from the latent shape, not measured in a run.
+- Rewards. CLAP scores the audio and ImageBind the audio-video agreement;
+  neither scores the video on its own, so the video guidance comes from
+  ImageBind alone. Add a video-quality reward (routed to video) if the video
+  degrades.
+
 ## Validation status
 
 - CPU unit tests: `tests/trainer/diffusion/test_diffusionart_math_on_cpu.py`,
@@ -175,4 +229,18 @@ memory (the per-rank mini batch of `16` samples must stay divisible by it).
   runs made in October 2026 used an earlier implementation and predate the
   per-prompt update split, the zero-signal restoration, the neutral STG default
   and the move to the NFT engine, so they do not validate this recipe.
-- No convergence claim is made for either recipe.
+- MiniMax-H3: CPU tests only
+  (`tests/pipelines/test_minimax_h3_diffusion_art_adapter_on_cpu.py`, which
+  covers the recorded sampling pass with the sampler's arguments bound to the
+  installed vLLM-Omni signatures, the training forward and the NFT engine path
+  on a toy transformer; `tests/pipelines/test_minimax_h3_diffusion_art_recipe_on_cpu.py`,
+  which composes and validates the launcher's exact arguments; and the
+  per-modality flow-time cases of
+  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe has not
+  been run on a GPU, with a real or a tiny checkpoint, and no GPU smoke entry is
+  registered. The DiffusionNFT launcher this recipe derives from runs on the
+  legacy trainer (`trainer.use_v1=false`), so the rollout adapter it builds on
+  is first used with the V1 trainer here. MiniMax-H3 runs made in
+  October 2026 used an earlier implementation (one scalar reward for both
+  modalities, the legacy trainer) and do not validate this recipe.
+- No convergence claim is made for any recipe.
