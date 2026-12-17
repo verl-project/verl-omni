@@ -1,7 +1,7 @@
 (async_reward)=
 # Async Reward for Diffusion Training
 
-Last updated: 11/14/2026
+Last updated: 12/16/2026
 
 Async reward lets VeRL-Omni score completed rollout samples through reward-loop
 workers while other samples are still being generated. It is useful when reward
@@ -106,47 +106,27 @@ The base reward config documents these fields in
 
 ## How it plugs in
 
-Async reward is enabled by passing reward-loop worker handles into the rollout
-agent loop. This happens when either there is no reward model, or when the reward
-model has its own resource pool:
+The reward manager passes worker handles to the agent loop when streaming is
+enabled. Legacy rewards stream when there is no reward model or the model has
+a dedicated pool. V1 sync streams [eligible named rewards](named_reward_models.md#sample-level-streaming)
+by default. Set `reward.streaming.enabled=false` to batch named rewards.
+
+For each completed sample, the agent builds a `DataProto` with the prompt,
+response and reward metadata. `AsyncRewardClient` sends it to one legacy worker
+or one replica per named group and sums the weighted group scores.
 
 ```python
-enable_agent_reward_loop = (
-    not self.use_rm or self.config.reward.reward_model.enable_resource_pool
-)
-reward_loop_worker_handles = (
-    self.reward_loop_manager.reward_loop_workers
-    if enable_agent_reward_loop
-    else None
-)
-```
-
-The diffusion agent loop runs one async task per rollout sample. After a sample
-finishes generation, `_compute_score` builds a one-sample `DataProto` containing
-the prompt, visual response, and reward metadata, then sends it to a reward-loop
-worker:
-
-```python
-selected_reward_loop_worker_handle = random.choice(
-    self.reward_loop_worker_handles
-)
-result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+result = await self.async_reward_client.compute_score(data)
 output.reward_score = result["reward_score"]
 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
 ```
 
-When the rollout manager returns to the trainer, samples that were scored through
-the reward loop already contain `rm_scores`. The trainer therefore skips the
-colocated reward path:
+The V1 trainer scores the batch itself when the manager supplies no handles.
 
 ```python
-if self.use_rm and "rm_scores" not in batch.batch.keys():
-    batch_reward = self._compute_reward_colocate(batch)
-    batch = batch.union(batch_reward)
+if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
+    data = data.union(self._compute_reward_colocate(data))
 ```
-
-This is why async reward can reduce the measured `reward` section in the trainer
-timer: the reward work has already been streamed during generation.
 
 ## Profiling the reward servers
 

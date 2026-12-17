@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/15/2026
+Last updated: 12/16/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -859,7 +859,50 @@ the default native lifecycle still closes and reconstructs the model. CPU
 retention keeps the same model and processor, and inference is rejected while
 asleep. Call `await multi_reward_model_manager.close_native_models()` for final
 native teardown when the caller owns the manager. This does not close engine
-models. No automatic trainer teardown hook is provided for this opt-in.
+models. V1 automatically tears down native models for named streaming and experimental
+FSDP2 deployments. Other callers own their final teardown.
+
+## Sample-level streaming
+
+V1 synchronous diffusion can score each sample as it finishes generating.
+The actor waits for the full scored batch before updating.
+
+```yaml
+reward:
+  streaming:
+    enabled: null
+    max_inflight: 8
+    timeout: null
+    extra_fields: null
+```
+
+With the defaults above, streaming runs when all of the following hold.
+
+- Training uses policy gradients and `reward.aggregation=weighted_sum`.
+- Every named model is a resident native replica (`offload: false`) on a dedicated
+  accelerator pool (`reward.reward_model.enable_resource_pool: true`) without
+  FSDP2 `placement.replica_groups`. Function-only groups can run alongside them.
+- The job uses the default agent manager with `omni_skip.reward.enable=false`.
+
+Other named configurations use batch scoring. Set `enabled=false` to force batch
+scoring or `true` to require streaming and check eligibility before allocating
+workers. Legacy rewards keep their existing routing.
+
+To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
+`create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`
+and `close_reward_streaming`.
+
+Each agent worker holds up to `max_inflight` samples from generation through
+scoring. `timeout` counts seconds from the start of scoring. After expiry or
+cancellation, the slot stays occupied until submitted requests finish.
+Media contract errors take priority at replay sampling. On shutdown, the runner
+drains agent work before closing native models and TransferQueue. Cleanup
+failures propagate to the caller.
+
+`extra_fields: null` forwards all generated metadata. A list selects additional
+fields. Even an empty list retains named artifact tensors, declarations,
+selectors, context, `media_kind`, `audio`, `audio_sample_rate`, `audio_layout`
+and `img_shapes`. See the [media contract](../advanced/diffusion_media_artifacts.md).
 
 ## PickScore validation recipe
 
@@ -915,9 +958,8 @@ workload benefits.
   not supported.
 - Native routing defaults to a static even split; optional microbatch dispatch
   balances available work, without preempting or stealing an active batch.
-- Named models do not participate in streaming reward computation.
 - vLLM-Omni reward serving is not implemented.
 
 Automatic migration of every existing reward implementation and a unified
-streaming integration remain follow-up work. The configuration migration and
+shared GPU streaming/FSDP design remain follow-up work. The configuration migration and
 extension contracts supported by this change are documented above.
