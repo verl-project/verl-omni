@@ -140,6 +140,7 @@ async def write_diffusion_trajectories_to_tq(
         await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
     return min(tag["min_global_steps"] for group_rows in rows.values() for _key, _field, tag in group_rows)
 
+
 def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
     """Wait for submitted RPCs even if submitting a later one fails."""
     refs = []
