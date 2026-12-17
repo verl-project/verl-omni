@@ -704,3 +704,161 @@ def test_validate_trainer_config_allows_odd_n_without_the_split():
         "actor_rollout_ref.actor.ppo_mini_batch_size=8",
     ]
     DiffusionARTLoss.validate_trainer_config(compose_trainer_config(overrides))
+
+
+# Audio-video latents: one unified ``[video | audio]`` token axis (dim 1) split at ``video_seq_len``.
+VIDEO_TOKENS = 3
+AV_UID = ["a", "a", "a", "b", "b", "b"]
+AV_SCORES = {
+    "look": [0.1, 0.9, 0.5, 0.2, 0.2, 0.2],  # constant for prompt b
+    "sound": [0.3, 0.3, 0.3, 0.9, 0.1, 0.4],  # constant for prompt a
+}
+AV_REWARD = {
+    "sound": {"routing_weights": {"video": 0.0, "audio": 0.5}},
+    "look": {"routing_weights": {"video": 1.5, "audio": 0.0}},
+}
+
+
+def make_av_rollout_batch(scores=AV_SCORES, uid=AV_UID):
+    batch = make_rollout_batch(uid)
+    batch.batch["video_seq_len"] = torch.full((len(uid),), VIDEO_TOKENS)
+    for name, values in scores.items():
+        batch.non_tensor_batch[f"reward/{name}"] = np.array(values, dtype=np.float32)
+    return batch
+
+
+def make_av_config(reward_functions=AV_REWARD, **algorithm_kwargs):
+    return make_config(reward=SimpleNamespace(reward_functions=reward_functions), **algorithm_kwargs)
+
+
+def test_loss_averages_the_video_and_the_audio_loss_with_their_own_mask_and_anchor():
+    inputs = make_inputs()
+    inputs["video_seq_len"] = torch.full((4,), VIDEO_TOKENS)
+    inputs["art_guidance"][1, :VIDEO_TOKENS] = 0.0  # no video signal for row 1: its video tokens restore
+    inputs["art_anchor"] = torch.tensor([[False, False], [True, False], [False, False], [False, False]])
+    model_output = {key: inputs[key] for key in DiffusionARTLoss.required_model_output_keys}
+    data = TensorDict(
+        {key: inputs[key] for key in ("art_guidance", "sigma_next", "art_anchor", "video_seq_len")}, batch_size=[4]
+    )
+    result = get_diffusion_loss_fn("diffusion_art")(config=make_actor(), model_output=model_output, data=data)
+
+    expected = {}
+    for column, (name, tokens) in enumerate((("video", slice(0, VIDEO_TOKENS)), ("audio", slice(VIDEO_TOKENS, C)))):
+        expected[name] = DiffusionARTLoss.loss_terms(
+            inputs["forward_prediction"][:, tokens],
+            inputs["old_prediction"][:, tokens],
+            inputs["art_guidance"][:, tokens],
+            inputs["t_expanded"].flatten(),
+            inputs["sigma_next"],
+            mask_threshold=1e-5,
+            restore_anchor=inputs["art_anchor"][:, column],
+        )["per_item_loss"].mean()
+        assert result.metrics[f"actor/{name}/policy_loss"] == pytest.approx(expected[name].item())
+    torch.testing.assert_close(result.loss, (expected["video"] + expected["audio"]) / 2)
+    assert result.metrics["actor/video/anchor_frac"] == pytest.approx(0.25)
+    assert result.metrics["actor/audio/anchor_frac"] == 0.0
+    # Every single-modality diagnostic exists once per modality and never unprefixed.
+    plain = {key.removeprefix("actor/") for key in run_loss(make_inputs()).metrics} - {"policy_loss", "total_loss"}
+    for name in ("video", "audio"):
+        assert {key.removeprefix(f"actor/{name}/") for key in result.metrics if f"/{name}/" in key} == plain | {
+            "policy_loss"
+        }
+    assert {key for key in result.metrics if key.count("/") == 1} == {"actor/policy_loss", "actor/total_loss"}
+
+    data["video_seq_len"] = torch.tensor([3, 3, 2, 3])
+    with pytest.raises(ValueError, match="one shared value"):
+        get_diffusion_loss_fn("diffusion_art")(config=make_actor(), model_output=model_output, data=data)
+
+
+def test_prepare_actor_batch_guides_each_modality_with_its_own_routed_reward():
+    batch = make_av_rollout_batch()
+    endpoints = batch.batch["all_latents"][:, -1].clone()
+    result = DiffusionARTLoss.prepare_actor_batch(
+        batch, torch.zeros(len(AV_UID)), make_av_config(art_restore_zero_signal=True)
+    )
+    guidance = result.batch["art_guidance"]
+
+    # ``look`` moves only the video tokens of prompt a, ``sound`` only the audio tokens of prompt b.
+    for tokens, name in ((slice(0, VIDEO_TOKENS), "look"), (slice(VIDEO_TOKENS, C), "sound")):
+        alone = make_rollout_batch(AV_UID)
+        alone.batch["all_latents"] = alone.batch["all_latents"][:, :, tokens]
+        expected = DiffusionARTLoss.prepare_actor_batch(alone, torch.tensor(AV_SCORES[name]), make_config())
+        torch.testing.assert_close(guidance[:, tokens], expected.batch["art_guidance"], atol=1e-5, rtol=1e-4)
+    video_rms = guidance[:, :VIDEO_TOKENS].flatten(1).square().mean(dim=1).sqrt()
+    audio_rms = guidance[:, VIDEO_TOKENS:].flatten(1).square().mean(dim=1).sqrt()
+    torch.testing.assert_close(video_rms, torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(audio_rms, torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), atol=1e-5, rtol=1e-5)
+    # One restore-anchor column per modality: each prompt restores the modality whose reward was constant.
+    assert result.batch["art_anchor"].tolist() == [[False, True]] * 3 + [[True, False]] * 3
+    torch.testing.assert_close(result.batch["latents_clean"], endpoints)
+    assert result.batch["video_seq_len"].tolist() == [VIDEO_TOKENS] * len(AV_UID)  # the loss splits on it again
+
+
+def test_segment_rewards_centre_each_function_per_prompt_and_route_it_by_name():
+    scores = {"look": [0.0, 2.0, 1.0, 5.0], "sound": [4.0, 0.0, 3.0, 3.0], "sync": [1.0, 3.0, 0.0, 2.0]}
+    reward_functions = {
+        "sync": {"routing_weights": {"video": 1.0, "audio": 1.0}},
+        "sound": {"routing_weights": {"video": 0.0, "audio": 0.5}},
+        "look": {"routing_weights": {"video": 1.5, "audio": 0.0}},
+    }
+    uid = ["a", "a", "b", "b"]
+    batch = make_av_rollout_batch(scores, uid)
+    config = make_av_config(reward_functions, norm_adv_by_std_in_grpo=False)
+
+    routed = DiffusionARTLoss._segment_rewards(batch, torch.zeros(4), config, 2)
+
+    centred = {name: torch.tensor(values).view(2, 2) for name, values in scores.items()}
+    centred = {name: (values - values.mean(dim=1, keepdim=True)).flatten() for name, values in centred.items()}
+    torch.testing.assert_close(routed[:, 0], 1.5 * centred["look"] + centred["sync"])
+    torch.testing.assert_close(routed[:, 1], 0.5 * centred["sound"] + centred["sync"])
+    # A single-segment latent keeps the scalar reward and never reads the routing.
+    scalar = torch.tensor([0.3, 0.1, 0.4, 0.1])
+    torch.testing.assert_close(DiffusionARTLoss._segment_rewards(batch, scalar, make_config(), 1), scalar[:, None])
+
+
+def test_prepare_actor_batch_rejects_audio_video_latents_without_routed_scores():
+    with pytest.raises(ValueError, match=r"reward/<name>.*\['sound'\]"):
+        DiffusionARTLoss.prepare_actor_batch(
+            make_av_rollout_batch({"look": AV_SCORES["look"]}), torch.zeros(len(AV_UID)), make_av_config()
+        )
+    unrouted = {"look": {"routing_weights": None}, "sound": AV_REWARD["sound"]}
+    with pytest.raises(ValueError, match="Reward 'look' must define routing_weights"):
+        DiffusionARTLoss.prepare_actor_batch(
+            make_av_rollout_batch(), torch.zeros(len(AV_UID)), make_av_config(unrouted)
+        )
+    not_finite = make_av_rollout_batch({"look": AV_SCORES["look"], "sound": [float("nan")] * len(AV_UID)})
+    with pytest.raises(ValueError, match="finite score"):
+        DiffusionARTLoss.prepare_actor_batch(not_finite, torch.zeros(len(AV_UID)), make_av_config())
+
+
+def routing_overrides(**weights):
+    """Hydra overrides declaring ``routing_weights`` for reward functions; ``None`` leaves a function unrouted."""
+    overrides = []
+    for name, routing in weights.items():
+        overrides.append(f"+reward.reward_functions.{name}.weight=1.0")
+        if routing is not None:
+            video, audio = routing
+            overrides.append(f"+reward.reward_functions.{name}.routing_weights={{video:{video},audio:{audio}}}")
+    return overrides
+
+
+def test_validate_trainer_config_accepts_routing_that_reaches_both_modalities():
+    DiffusionARTLoss.validate_trainer_config(
+        compose_trainer_config(ART_OVERRIDES + routing_overrides(look=(1.5, 0.0), sound=(0.0, 0.5)))
+    )
+    # Without any routing the reward is one scalar for the whole latent: nothing to check.
+    DiffusionARTLoss.validate_trainer_config(compose_trainer_config(ART_OVERRIDES + routing_overrides(look=None)))
+
+
+@pytest.mark.parametrize(
+    "weights, match",
+    [
+        ({"look": (1.5, 0.0), "sound": None}, "Reward 'sound' must define routing_weights"),
+        ({"look": (1.5, 0.0), "clip": (1.0, 0.0)}, "No reward is routed to the audio latents"),
+        ({"look": (0.0, 0.0), "sound": (1.0, 1.0)}, "Reward 'look' must route to at least one modality"),
+    ],
+)
+def test_validate_trainer_config_rejects_incomplete_reward_routing(weights, match):
+    config = compose_trainer_config(ART_OVERRIDES + routing_overrides(**weights))
+    with pytest.raises(ValueError, match=match):
+        DiffusionARTLoss.validate_trainer_config(config)
