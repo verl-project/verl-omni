@@ -24,6 +24,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
+from verl.single_controller.base.worker import DispatchInfo
 
 import verl_omni
 from verl_omni.agent_loop.composite_agent_loop_tq import COMPOSITE_V1_AGENT_LOOP_MANAGER, composite_session_id
@@ -281,7 +282,8 @@ def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
             "actor_rollout_ref.actor.ppo_mini_batch_size=2",
         )
     )
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    dispatch = [DispatchInfo(dp_rank=rank, is_mp_src=True) for rank in range(4)]
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: dispatch)
 
     def ar_rollout_batch():
         return DataProto.from_dict(
