@@ -18,7 +18,8 @@ The CI-policy check fails a PR that changes both protected checks (`.github/work
 `.github/actions/`, `tests/special_sanity/`, lint configuration) and implementation
 (`verl_omni/`, `examples/`). Two PR kinds are exempt, provided their Ruff, mypy and pytest
 configuration stay unchanged: a pin bump, and a PR whose title type is `refactor` (the workflow
-passes the PR title to the check; a local run without `PR_TITLE` set applies no refactor exemption).
+passes the PR title to the check and reruns the lint when the title changes; a local run without
+`PR_TITLE` set applies no refactor exemption).
 A pin bump is a PR that touches a dependency pin (`.github/*_pin.txt`, the dependency tables of
 `pyproject.toml` — a new or removed optional-dependency extra does not count — `docker/Dockerfile.*`,
 `uv.lock`, or a `requirements*.txt` at the root, under `docker/` or under `tests/`). The scope rules

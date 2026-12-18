@@ -57,6 +57,11 @@ def commit(repo: Path, changes: dict[str, str | None]) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_pr_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PR_TITLE", "")
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     git(tmp_path, "init", "-q")
@@ -409,7 +414,7 @@ def _workflow(name: str) -> dict:
 
 def test_lint_uses_persistent_auto_lint_label() -> None:
     lint = _workflow(LINT_WORKFLOW)
-    assert set(lint["on"]["pull_request"]["types"]) == {"opened", "labeled", "synchronize", "reopened"}
+    assert set(lint["on"]["pull_request"]["types"]) == {"opened", "labeled", "synchronize", "reopened", "edited"}
     bypass_input = lint["on"]["workflow_call"]["inputs"]["bypass_label_gate"]
     assert bypass_input["type"] == "boolean"
     assert bypass_input["default"] == "false"
@@ -434,6 +439,8 @@ def test_lint_uses_persistent_auto_lint_label() -> None:
         ("opened", (AUTO_LINT_LABEL,), "", None, True),
         ("opened", (READY_FOR_CI_LABEL,), "", None, False),
         ("opened", (), "", None, False),
+        ("edited", (AUTO_LINT_LABEL,), "", None, True),
+        ("edited", (READY_FOR_CI_LABEL,), "", None, False),
     ]
     for action, labels, event_label, bypass, expected in lint_cases:
         assert (

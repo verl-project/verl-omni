@@ -71,7 +71,7 @@ def _commit(repo: Path) -> str:
 def _run_checker(
     repo: Path, base: str, head: str, extra_env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, **(extra_env or {})}
+    env = {**os.environ, "PR_TITLE": "", **(extra_env or {})}
     return subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True, env=env)
 
 
@@ -1311,6 +1311,7 @@ def test_a_refactor_title_exempts_the_shared_worker_scope_rules(tmp_path: Path, 
     ("title", "expected"),
     [
         ("[worker] refactor: x", True),
+        ("  [worker] refactor: x  ", True),
         ("[BREAKING][worker] refactor: x", True),
         ("[1/N][BREAKING][trainer] refactor: x", True),
         ("[worker] feat: refactor the engine", False),

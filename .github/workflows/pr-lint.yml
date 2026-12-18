@@ -2,7 +2,7 @@ name: Lint
 
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened, edited]
   workflow_call:
     inputs:
       bypass_label_gate:

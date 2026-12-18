@@ -490,7 +490,7 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
 
 def is_refactor(title: str | None) -> bool:
     """True when a PR title's type is ``refactor``; such a PR lands atomically like a pin bump."""
-    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", title or "", count=1, flags=re.IGNORECASE)
+    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", (title or "").strip(), count=1, flags=re.IGNORECASE)
     core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
     return re.match(r"^\[[a-z_,\s]+\]\s+refactor\s*:", core, flags=re.IGNORECASE) is not None
 
