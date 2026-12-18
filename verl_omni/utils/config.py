@@ -311,6 +311,17 @@ def _validate_true_on_policy(config: Any) -> None:
         raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
 
 
+def _validate_omni_colocate_async(config: Any) -> None:
+    # main_omni sets trainer.use_v1 after this check, so the mode name is the gate.
+    if _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async":
+        return
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError(
+            "omni_colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive"
+        )
+
+
 def _validate_diffusion_colocate_async(config: Any) -> None:
     if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
         return
@@ -348,6 +359,11 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
 
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
+    if _select(config, "reward.streaming") is not None:
+        from verl_omni.workers.config.reward import streaming_reward_enabled
+
+        streaming_reward_enabled(config)
+
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
         sp_size = _select(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", 1)
         if sp_size != 1:
@@ -356,6 +372,8 @@ def validate_config(config: Any) -> None:
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)
+
+    _validate_omni_colocate_async(config)
 
     _validate_diffusion_colocate_async(config)
 
@@ -412,9 +430,9 @@ def _validate_dynamic_resource_scheduling(config: Any) -> None:
 # LoRA config surface
 # ---------------------------------------------------------------------------
 
-# The only nested model.lora keys verl-omni reads. Everything else nested is
+# Nested model.lora keys consumed by the resolver or the upstream rollout. Other keys are
 # either Megatron grammar (below) or a mistake.
-NESTED_LORA_READ_KEYS = frozenset({"rank", "merge"})
+NESTED_LORA_READ_KEYS = frozenset({"rank", "merge", "resync_base", "enable_tower_connector_lora"})
 
 # Nested model.lora keys that verl's pinned default config tree injects into
 # every composed config (origin: verl/trainer/config/model/hf_model.yaml).
@@ -432,6 +450,10 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
         "dropout_position",
         "lora_A_init_method",
         "lora_B_init_method",
+        "normalize_moe_lora",
+        "share_expert_adapters",
+        "experts_shared_outer_loras",
+        "lora_plus_ratio",
         "a2a_experimental",
         "dtype",
         "adapter_path",
@@ -491,6 +513,9 @@ def resolve_lora_config(model_config: Any) -> LoRASettings:
                 "Remove the override; if the key comes from a newer verl default config, "
                 "this build needs a verl pin bump."
             )
+
+    if nested.get("resync_base", False):
+        raise ValueError("actor_rollout_ref.model.lora.resync_base=true is unsupported by verl-omni weight sync.")
 
     # A CLI override can arrive as the string "8"; compare ints, not the raw values.
     rank = int(_select(model_config, "lora_rank", 0) or 0)

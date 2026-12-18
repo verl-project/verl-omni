@@ -13,6 +13,10 @@
 # limitations under the License.
 """Diffusion-specific loss functions and KL penalties."""
 
+import hashlib
+import logging
+import random
+import zlib
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -29,7 +33,10 @@ from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils import tensordict_utils as tu
 
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
 from verl_omni.workers.config import DiffusionActorConfig
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1406,6 +1413,34 @@ class OmniNFTLoss(DiffusionNFTLoss):
         return batch
 
 
+def _old_adapter_config_problems(config: Any, algorithm: str, label: str, kl_hint: str) -> list[str]:
+    """Start-up rules shared by the losses that roll out and train against the LoRA ``old`` adapter.
+
+    DGPO, AWM and DiffusionART select their adapters through ``actor_rollout_ref.model.algorithm``, train LoRA
+    adapters, roll out with the ``old`` adapter, carry no actor KL term and run the unstaged NFT engine path.
+    """
+    actor_cfg = config.actor_rollout_ref.actor
+    model_cfg = config.actor_rollout_ref.model
+    rollout_cfg = config.actor_rollout_ref.rollout
+    problems = []
+    if model_cfg.get("algorithm", None) != algorithm:
+        problems.append(
+            f"actor_rollout_ref.model.algorithm must be {algorithm} when diffusion_loss.loss_mode is {algorithm}, got "
+            f"{model_cfg.get('algorithm', None)}"
+        )
+    if not int(model_cfg.get("lora_rank", 0) or 0) > 0:
+        problems.append(f"actor_rollout_ref.model.lora_rank must be > 0 ({label} trains LoRA adapters)")
+    if "old" not in tuple(model_cfg.get("policy_state_adapters", ("default",))):
+        problems.append('actor_rollout_ref.model.policy_state_adapters must include "old"')
+    if rollout_cfg.get("rollout_adapter", None) != "old":
+        problems.append("actor_rollout_ref.rollout.rollout_adapter must be old")
+    if actor_cfg.get("use_kl_loss", False):
+        problems.append(f"actor_rollout_ref.actor.use_kl_loss must be False ({kl_hint})")
+    if actor_cfg.get("enable_timestep_staging", False):
+        problems.append("actor_rollout_ref.actor.enable_timestep_staging must be False")
+    return problems
+
+
 @register_diffusion_loss("dgpo")
 class DGPOLoss(DiffusionLossFn):
     """DGPO group-level direct preference objective (Luo et al., arXiv:2510.08425).
@@ -1542,7 +1577,6 @@ class DGPOLoss(DiffusionLossFn):
         timesteps that fit the rollout schedule.
         """
         actor_cfg = config.actor_rollout_ref.actor
-        model_cfg = config.actor_rollout_ref.model
         rollout_cfg = config.actor_rollout_ref.rollout
         n = int(rollout_cfg.n)
         micro = actor_cfg.get("ppo_micro_batch_size_per_gpu", None)
@@ -1553,12 +1587,7 @@ class DGPOLoss(DiffusionLossFn):
         if use_v1:
             mode = OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync")
             update_prompts //= int(OmegaConf.select(config, f"trainer.v1.{mode}.parameter_sync_step", default=1) or 1)
-        problems = []
-        if model_cfg.get("algorithm", None) != "dgpo":
-            problems.append(
-                "actor_rollout_ref.model.algorithm must be dgpo when diffusion_loss.loss_mode is dgpo, got "
-                f"{model_cfg.get('algorithm', None)}"
-            )
+        problems = _old_adapter_config_problems(config, "dgpo", "DGPO", "use diffusion_loss.ref_kl_coef")
         if micro is None or int(micro) % n != 0:
             problems.append(f"ppo_micro_batch_size_per_gpu={micro} must be a multiple of rollout.n={n}")
         if int(actor_cfg.ppo_mini_batch_size) % dp_size != 0:
@@ -1568,16 +1597,6 @@ class DGPOLoss(DiffusionLossFn):
             problems.append(f"the {update_prompts} prompts per actor update must be divisible by dp size {dp_size}")
         if actor_cfg.get("use_dynamic_bsz", False):
             problems.append("use_dynamic_bsz must be False")
-        if not int(model_cfg.get("lora_rank", 0) or 0) > 0:
-            problems.append("actor_rollout_ref.model.lora_rank must be > 0 (DGPO trains LoRA adapters)")
-        if "old" not in tuple(model_cfg.get("policy_state_adapters", ("default",))):
-            problems.append('actor_rollout_ref.model.policy_state_adapters must include "old"')
-        if rollout_cfg.get("rollout_adapter", None) != "old":
-            problems.append("actor_rollout_ref.rollout.rollout_adapter must be old")
-        if actor_cfg.get("use_kl_loss", False):
-            problems.append("actor_rollout_ref.actor.use_kl_loss must be False (use diffusion_loss.ref_kl_coef)")
-        if actor_cfg.get("enable_timestep_staging", False):
-            problems.append("actor_rollout_ref.actor.enable_timestep_staging must be False")
         if use_v1 and not OmegaConf.select(config, "trainer.v1.sampler.drop_incomplete_groups", default=False):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         num_steps = OmegaConf.select(rollout_cfg, "pipeline.num_inference_steps", default=None)
@@ -1600,11 +1619,8 @@ class DGPOLoss(DiffusionLossFn):
 
     @staticmethod
     def _first_appearance_index(uid: np.ndarray) -> np.ndarray:
-        """Number groups 0, 1, ... in the order their uid first appears."""
-        _, first, inverse = np.unique(uid, return_index=True, return_inverse=True)
-        rank = np.empty_like(first)
-        rank[np.argsort(first, kind="stable")] = np.arange(first.size)
-        return rank[inverse.reshape(-1)]
+        """Number groups 0, 1, ... in the order their uid first appears (shared with DiffusionART)."""
+        return group_index_from_uid(uid)[0].numpy()
 
     @staticmethod
     def _make_groups_contiguous(batch: DataProto, reward_tensor: torch.Tensor) -> tuple[torch.Tensor, np.ndarray]:
@@ -1821,25 +1837,8 @@ class AWMLoss(DiffusionLossFn):
         when this loss is selected. The staged NFT engine path expects a per-step ``reward_prob`` tensor that
         AWM does not produce.
         """
-        actor_cfg = config.actor_rollout_ref.actor
-        model_cfg = config.actor_rollout_ref.model
         rollout_cfg = config.actor_rollout_ref.rollout
-        problems = []
-        if model_cfg.get("algorithm", None) != "awm":
-            problems.append(
-                "actor_rollout_ref.model.algorithm must be awm when diffusion_loss.loss_mode is awm, got "
-                f"{model_cfg.get('algorithm', None)}"
-            )
-        if not int(model_cfg.get("lora_rank", 0) or 0) > 0:
-            problems.append("actor_rollout_ref.model.lora_rank must be > 0 (AWM trains LoRA adapters)")
-        if "old" not in tuple(model_cfg.get("policy_state_adapters", ("default",))):
-            problems.append('actor_rollout_ref.model.policy_state_adapters must include "old"')
-        if rollout_cfg.get("rollout_adapter", None) != "old":
-            problems.append("actor_rollout_ref.rollout.rollout_adapter must be old")
-        if actor_cfg.get("use_kl_loss", False):
-            problems.append("actor_rollout_ref.actor.use_kl_loss must be False (use diffusion_loss.ref_kl_coef)")
-        if actor_cfg.get("enable_timestep_staging", False):
-            problems.append("actor_rollout_ref.actor.enable_timestep_staging must be False")
+        problems = _old_adapter_config_problems(config, "awm", "AWM", "use diffusion_loss.ref_kl_coef")
         num_steps = OmegaConf.select(rollout_cfg, "pipeline.num_inference_steps", default=None)
         timestep_range = OmegaConf.select(config, "algorithm.train_timestep_range", default=None)
         count = OmegaConf.select(config, "algorithm.train_timestep_count", default=None)
@@ -2099,6 +2098,841 @@ class CRDLoss(DiffusionLossFn):
         if not torch.isfinite(rewards).all() or ((rewards < 0) | (rewards > 1)).any():
             raise ValueError("CRD requires raw rewards in [0, 1]; normalize the reward scorer before training.")
         batch.batch["raw_rewards"] = rewards
+        return batch
+
+
+@register_diffusion_loss("diffusion_art")
+class DiffusionARTLoss(DiffusionLossFn):
+    """DiffusionART: aggregation-first reward tilting (Wan et al., arXiv:2610.12572).
+
+    Implemented from the paper's Section 4 and Appendix C (authors' code:
+    https://github.com/vanzll/DiffusionART, Apache-2.0).
+    Per prompt, the rewards and clean endpoints of its ``n`` ODE rollouts are aggregated into one
+    unit-RMS guidance direction ``G(c)`` (the reward-endpoint covariance, ``guidance``). Every
+    ODE state ``s_t`` the rollouts visited then regresses the current velocity toward the frozen
+    target ``v_old(s_t) - G(c)`` (verl-omni's adapters predict ``v = noise - x0``; the paper writes
+    ``u_t = x0 - noise`` and ``v_old + G``; the mask's inner products only involve velocity differences)
+    with weight ``t``, and a trust-region mask drops items whose drift from ``v_old`` is both large
+    and outward (``loss_terms``). Splitting each rollout batch into two optimizer steps
+    (``ppo_mini_batch_size = data.train_batch_size / 2``) gives the paper's second, drift-restoring
+    update: the second mini batch sees ``v_theta`` after the first step while its target still comes
+    from ``v_old``. There are no likelihoods, no differentiable reward, no EMA and no KL term.
+    """
+
+    uses_old_adapter = True
+    required_model_output_keys = ("forward_prediction", "old_prediction", "t_expanded")
+    required_data_keys = ("art_guidance", "sigma_next")
+    optional_data_keys = ("art_anchor",)
+
+    @staticmethod
+    @torch.no_grad()
+    def guidance(
+        endpoints: torch.Tensor,
+        rewards: torch.Tensor,
+        group_index: torch.Tensor,
+        num_groups: int,
+        eps: float = 1e-5,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-group reward-endpoint covariance normalised to unit RMS (paper Eq. 5).
+
+        ``Cov(R, x0 | c) = 1/K sum_i (R_i - mean R)(x0_i - mean x0)`` over the ``K`` endpoints of
+        prompt ``c``; the ``mean x0`` term vanishes because the centred rewards sum to zero. The
+        covariance, scaled by the group's mean absolute centred reward, is divided by its RMS (floored at
+        ``eps``) so every active prompt contributes a direction of unit RMS independent of the reward
+        scale, except that near-zero reward-endpoint correlations are damped rather than amplified (the
+        reference covariance's ``historical`` direction mode; the reference loss re-normalises the direction to
+        unit RMS, so end to end it damps only below ``eps**2``). A group yields zero guidance (and is marked inactive)
+        when it has a single sample, constant rewards, or an exactly zero covariance.
+
+        Args:
+            endpoints: Clean final latents, ``(B, *latent_shape)``.
+            rewards: One scalar reward (or pairwise label) per endpoint, ``(B,)``.
+            group_index: Prompt index of every endpoint in ``[0, num_groups)``, ``(B,)`` int64.
+            num_groups: Number of prompts in the batch.
+            eps: Floor of the RMS normaliser applied to the reward-MAD-scaled covariance (reference default
+                ``1e-5``); groups below it receive a damped direction instead of a unit-RMS one.
+
+        Returns:
+            ``(guidance, active)``: ``guidance`` has shape ``(num_groups, *latent_shape)`` in
+            float32 and is zero for inactive groups; ``active`` is a ``(num_groups,)`` bool mask.
+        """
+        if endpoints.ndim < 2:
+            raise ValueError(f"endpoints must have shape (B, ...), got {tuple(endpoints.shape)}.")
+        flat = endpoints.detach().float().flatten(1)
+        rewards = rewards.detach().to(device=flat.device, dtype=torch.float32).reshape(-1)
+        groups = group_index.to(device=flat.device, dtype=torch.long).reshape(-1)
+        if rewards.numel() != flat.shape[0] or groups.numel() != flat.shape[0]:
+            raise ValueError("rewards and group_index must have one entry per endpoint.")
+        if num_groups < 1 or (groups < 0).any() or (groups >= num_groups).any():
+            raise ValueError(f"group_index must lie in [0, {num_groups}).")
+        if not torch.isfinite(flat).all() or not torch.isfinite(rewards).all():
+            raise ValueError("endpoints and rewards must be finite.")
+
+        counts = torch.bincount(groups, minlength=num_groups).float()
+        safe_counts = counts.clamp_min(1.0)
+        reward_mean = torch.zeros(num_groups, device=flat.device).index_add_(0, groups, rewards) / safe_counts
+        reward_max = torch.full((num_groups,), -torch.inf, device=flat.device).scatter_reduce(
+            0, groups, rewards, reduce="amax"
+        )
+        reward_min = torch.full((num_groups,), torch.inf, device=flat.device).scatter_reduce(
+            0, groups, rewards, reduce="amin"
+        )
+        constant = reward_max == reward_min  # exact check: summing equal fp32 rewards can round the mean
+        centered = torch.where(constant[groups], torch.zeros_like(rewards), rewards - reward_mean[groups])
+
+        covariance = torch.zeros(num_groups, flat.shape[1], device=flat.device, dtype=torch.float64)
+        covariance.index_add_(0, groups, centered.double()[:, None] * flat.double())
+        covariance = covariance / safe_counts.double()[:, None]
+        # Reference normalisation (vanzll/DiffusionART ``art_scalar_covariance``, ``direction_mode="historical"``): the
+        # covariance is first scaled by the group's mean absolute centred reward (MAD) and then divided by its RMS
+        # floored at ``eps``, so a group whose reward-scaled covariance is below ``eps`` RMS gets a *damped* push
+        # instead of a unit-RMS push along what is mostly noise. For every other group this equals ``cov / rms(cov)``.
+        mad = (
+            torch.zeros(num_groups, device=flat.device, dtype=torch.float64).index_add_(
+                0, groups, centered.abs().double()
+            )
+            / safe_counts.double()
+        )
+        signal = covariance / torch.where(mad > 0, mad, torch.ones_like(mad))[:, None]
+        signal_rms = signal.square().mean(dim=1).sqrt()
+        active = (counts > 1) & ~constant & (mad > 0) & (signal_rms > 0)
+        direction = signal / signal_rms.clamp_min(eps)[:, None]
+        direction = torch.where(active[:, None], direction, torch.zeros_like(direction)).float()
+        return direction.reshape(num_groups, *endpoints.shape[1:]), active
+
+    @staticmethod
+    @torch.no_grad()
+    def pairwise_labels(
+        scores: torch.Tensor,
+        group_index: torch.Tensor,
+        num_groups: int,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Winner/loser labels for DiffusionART-Pairwise (paper Sec. 4.4, App. C.3).
+
+        Every group's ``K`` endpoints are split into ``K / 2`` random disjoint pairs; the winner
+        gets ``1``, the loser ``0`` and a tie gives both ``0.5``. The labels replace the scalar
+        rewards in ``guidance``, which is unchanged otherwise.
+
+        Args:
+            scores: Scalar scores used only to decide each pair's winner, ``(B,)``.
+            group_index: Prompt index of every endpoint, ``(B,)`` int64.
+            num_groups: Number of prompts in the batch.
+            generator: CPU generator for the pairing permutation.
+
+        Returns:
+            ``(B,)`` float32 labels in ``{0, 0.5, 1}``.
+
+        Raises:
+            ValueError: If a group has an odd number of endpoints.
+        """
+        scores = scores.detach().float().reshape(-1)
+        groups = group_index.to(device=scores.device, dtype=torch.long).reshape(-1)
+        labels = torch.full_like(scores, 0.5)
+        for group in range(num_groups):
+            rows = torch.nonzero(groups == group, as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            if rows.numel() % 2:
+                raise ValueError(f"Pairwise guidance needs an even group size; group {group} has {rows.numel()} rows.")
+            perm = torch.randperm(rows.numel(), generator=generator).to(rows.device)
+            left, right = rows[perm].reshape(-1, 2).unbind(1)
+            win = torch.where(scores[left] > scores[right], 1.0, torch.where(scores[left] < scores[right], 0.0, 0.5))
+            labels[left] = win
+            labels[right] = 1.0 - win
+        return labels
+
+    @staticmethod
+    def reference_drift(
+        movement_energy: torch.Tensor,
+        sigma: torch.Tensor,
+        sigma_next: torch.Tensor,
+        reference_noise_level: float,
+        eps: float = 1e-5,
+    ) -> torch.Tensor:
+        """Per-coordinate KL proxy between the current and old reference SDE transitions (Eq. 7, App. C.2).
+
+        ODE rollouts have no finite KL, so the paper measures policy change through Flow-GRPO's
+        ODE-to-SDE reference transition ``q(. | s_t) = N(mu(s_t, v), sigma_ref^2 I)`` with
+        ``mu(s_t, v) = x_t + h [(1 + nu^2 / 2) v - nu^2 / (2 (1 - t)) x_t]`` and
+        ``sigma_ref^2 = nu^2 t / (1 - t) h`` for ``0 < t < 1``, where ``h = t - t_next`` and ``nu`` is
+        the reference noise level. At ``t = 1`` the paper uses ``mu = x_t + h v`` and
+        ``sigma_ref^2 = nu^2``. The proxy is ``||mu_cur - mu_old||^2 / (2 D sigma_ref^2)``.
+
+        Args:
+            movement_energy: ``mean((v_theta - v_old)^2)`` over latent coordinates, ``(B,)``.
+            sigma: Flow time ``t`` in ``(0, 1]`` of every state, ``(B,)``.
+            sigma_next: Flow time of the next ODE state (``0`` for the last step), ``(B,)``.
+            reference_noise_level: ``nu`` of the reference SDE (paper default ``0.8``).
+            eps: Tolerance of the ``t = 1`` band, floor for ``1 - t``, and square-root floor of the variance
+                (reference default ``1e-5``).
+
+        Raises:
+            ValueError: if any ``sigma`` is outside ``[0, 1]`` or any ``sigma - sigma_next`` is not a positive finite
+                step (a broken schedule would otherwise deflate the score and silently disable the mask).
+
+        Returns:
+            ``(B,)`` drift scores ``m(s_t)``.
+        """
+        nu2 = float(reference_noise_level) ** 2
+        sigma = sigma.float()
+        step = sigma - sigma_next.float()
+        if not torch.isfinite(sigma).all() or bool(((sigma < 0) | (sigma > 1)).any()):
+            raise ValueError("DiffusionART needs flow times sigma in [0, 1].")
+        if not torch.isfinite(step).all() or bool((step <= 0).any()):
+            raise ValueError("DiffusionART needs sigma > sigma_next for every item (a forward ODE step).")
+        # Reference edge handling (vanzll ``art_loss``): the ``t = 1`` form applies within ``atol=eps`` of 1, the
+        # variance is floored at ``eps**2`` (a std floor of ``eps``), and ``1 - t`` is floored at ``eps``.
+        initial = torch.isclose(sigma, torch.ones_like(sigma), atol=eps, rtol=0.0)
+        coefficient = torch.where(initial, step, step * (1.0 + 0.5 * nu2))
+        variance = torch.where(initial, torch.full_like(sigma, nu2), nu2 * sigma / (1.0 - sigma).clamp_min(eps) * step)
+        return coefficient.square() * movement_energy.float() / (2.0 * variance.clamp_min(eps**2))
+
+    @staticmethod
+    def loss_terms(
+        current_velocity: torch.Tensor,
+        old_velocity: torch.Tensor,
+        guidance: torch.Tensor,
+        sigma: torch.Tensor,
+        sigma_next: torch.Tensor,
+        *,
+        guidance_gain: float = 1.0,
+        mask_threshold: float = 1e-5,
+        reference_noise_level: float = 0.8,
+        restore_anchor: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Trust-region-masked frozen-target velocity MSE (paper Eq. 6-8, Algorithm 1).
+
+        Every state regresses toward the frozen target ``v_old - gain * G(c)`` (see the class
+        docstring for the sign). With ``d = v_theta - v_old`` the descent direction is
+        ``target - v_theta``; the second update of a rollout therefore carries both the guidance
+        and a restoration ``-d`` proportional to the drift. The mask zeroes items whose drift
+        score ``m(s_t)`` reaches ``mask_threshold`` *and* whose displacement points along the
+        descent direction (``<d, target - v_theta> > 0``, an outward move). The weight is ``t``
+        (the reference's ``velocity_linear_sigma``). Items with zero
+        guidance (inactive prompts) or ``t = 0`` contribute zero loss but stay in the batch
+        denominator, unless they are *restore anchors*: pairwise tie rows of a batch that holds
+        at least one decided pair (paper App. C.3) keep a pure restoration loss toward ``v_old``.
+
+        Args:
+            current_velocity: ``v_theta(s_t)``, ``(B, *latent_shape)``; the only input with gradient.
+            old_velocity: Rollout-policy prediction ``v_old(s_t)``, same shape.
+            guidance: Guidance ``G(c)`` of each item's prompt from ``guidance`` (unit RMS, damped for
+                groups below its ``eps``), same shape; zero when inactive.
+            sigma: Flow time ``t`` of every state, ``(B,)``.
+            sigma_next: Flow time of the next ODE state, ``(B,)``.
+            guidance_gain: Scalar multiplier on ``G(c)`` (paper: ``1``).
+            mask_threshold: Threshold ``delta`` on the drift score of Eq. 7 (paper: ``1e-5``).
+            reference_noise_level: ``nu`` of the reference SDE behind the drift score.
+            restore_anchor: Optional ``(B,)`` bool; inactive rows flagged here train toward ``v_old``.
+
+        Returns:
+            Dict with ``per_item_loss`` ``(B,)`` (differentiable), ``per_item_mse``, ``target``,
+            ``active``, ``anchor``, ``keep_mask``, ``masked``, ``movement_energy``,
+            ``movement_score`` and ``outward_alignment`` (all ``(B,)`` except ``target``).
+        """
+        if current_velocity.shape != old_velocity.shape or current_velocity.shape != guidance.shape:
+            raise ValueError("current_velocity, old_velocity and guidance must share one shape.")
+        velocity = current_velocity.float()
+        old = old_velocity.detach().to(velocity)
+        direction = guidance.detach().to(velocity)
+        sigma = sigma.detach().to(velocity).reshape(-1)
+        sigma_next = sigma_next.detach().to(velocity).reshape(-1)
+        if sigma.numel() != velocity.shape[0] or sigma_next.numel() != velocity.shape[0]:
+            raise ValueError("sigma and sigma_next need one value per item.")
+        if not torch.isfinite(sigma).all() or bool(((sigma < 0) | (sigma > 1)).any()):
+            raise ValueError("DiffusionART needs flow times sigma in [0, 1].")
+
+        active = (direction.flatten(1).square().sum(dim=1) > 0) & (sigma > 0)
+        if restore_anchor is None:
+            anchor = torch.zeros_like(active)
+        else:
+            anchor = restore_anchor.detach().to(device=active.device).reshape(-1).bool() & ~active & (sigma > 0)
+        target = (old - float(guidance_gain) * direction).detach()
+        residual = target - velocity
+        per_item_mse = residual.square().flatten(1).mean(dim=1)
+
+        with torch.no_grad():
+            movement = velocity - old
+            movement_energy = movement.square().flatten(1).mean(dim=1)
+            outward_alignment = (movement * residual).flatten(1).mean(dim=1)
+            movement_score = DiffusionARTLoss.reference_drift(movement_energy, sigma, sigma_next, reference_noise_level)
+            masked = active & (movement_score >= float(mask_threshold)) & (outward_alignment > 0)
+            keep = anchor | (active & ~masked)
+
+        per_item_loss = torch.where(keep, sigma * per_item_mse, torch.zeros_like(per_item_mse))
+        return {
+            "per_item_loss": per_item_loss,
+            "per_item_mse": per_item_mse,
+            "target": target,
+            "active": active,
+            "anchor": anchor,
+            "keep_mask": keep,
+            "masked": masked,
+            "movement_energy": movement_energy,
+            "movement_score": movement_score,
+            "outward_alignment": outward_alignment,
+        }
+
+    @staticmethod
+    def update_window_order(group_index: torch.Tensor, num_updates: int, dp_size: int) -> torch.Tensor:
+        """Row order that gives every optimizer update ``K / num_updates`` trajectories of every prompt.
+
+        The reference splits each prompt's ``K`` trajectories evenly between its disjoint update windows
+        (vanzll/DiffusionART ``prompt_disjoint_windows``, 2026-10-16) instead of giving each update all ``K``
+        trajectories of half the prompts. verl-omni hands rank ``r`` the ``r``-th contiguous ``1 / dp_size`` of
+        the batch and cuts it into ``num_updates`` contiguous mini batches, so window ``w`` of rank ``r`` is the
+        ``r``-th slice of window ``w``'s rows. Within a prompt, trajectories keep their order (the reference's
+        video setting). Guidance must already be computed over the complete groups.
+
+        Args:
+            group_index: ``(B,)`` prompt index of every row (``group_index_from_uid``).
+            num_updates: optimizer updates per rollout batch (mini batches).
+            dp_size: data-parallel ranks the actor batch is split across.
+
+        Returns:
+            ``(B,)`` int64 permutation; ``batch[order]`` is the reordered batch.
+        """
+        group_index = group_index.reshape(-1).cpu()
+        batch_size = group_index.numel()
+        counts = torch.bincount(group_index)
+        group_size = int(counts[0]) if counts.numel() else 0
+        if batch_size == 0 or not bool((counts == group_size).all()):
+            raise ValueError(f"Every prompt group must have the same size, got sizes {counts.tolist()}.")
+        if group_size % num_updates:
+            raise ValueError(
+                f"Each prompt's {group_size} trajectories must split evenly into {num_updates} updates per rollout."
+            )
+        if batch_size % (num_updates * dp_size):
+            raise ValueError(f"{batch_size} rows do not split into {num_updates} updates x {dp_size} ranks.")
+        per_window = group_size // num_updates
+        # Rows of each group in their original order; position j within its group puts a row in window j // per_window.
+        members = torch.argsort(group_index, stable=True).view(-1, group_size)
+        windows = [members[:, w * per_window : (w + 1) * per_window].reshape(-1) for w in range(num_updates)]
+        rows_per_rank_window = batch_size // (num_updates * dp_size)
+        return torch.cat(
+            [
+                window[rank * rows_per_rank_window : (rank + 1) * rows_per_rank_window]
+                for rank in range(dp_size)
+                for window in windows
+            ]
+        )
+
+    @staticmethod
+    def high_noise_positions(seed: int, attempt: int, pool: int = 4, count: int = 2) -> tuple[int, ...]:
+        """DiffusionART-Flash: ``count`` distinct ODE positions from the first ``pool``, in chronological order.
+
+        Mirrors the reference's ``timestep_selection: high_noise`` (vanzll/DiffusionART ``art_training_positions``):
+        a private RNG keyed by the experiment seed and the rollout attempt picks one pair shared by every rank,
+        trajectory and update of that rollout, without consuming any training RNG, so retries and resumes
+        reproduce it.
+        """
+        if pool < count:
+            raise ValueError(f"Cannot choose {count} positions from a pool of {pool}.")
+        digest = hashlib.sha256(f"diffusionart/high_noise/v1:{seed}:{attempt}".encode()).digest()
+        return tuple(sorted(random.Random(int.from_bytes(digest, "big")).sample(range(pool), count)))
+
+    @classmethod
+    def compute_loss(
+        cls,
+        *,
+        forward_prediction: torch.Tensor,
+        old_prediction: torch.Tensor,
+        t_expanded: torch.Tensor,
+        art_guidance: torch.Tensor,
+        sigma_next: torch.Tensor,
+        config: DiffusionActorConfig,
+        art_anchor: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Masked frozen-target MSE averaged over the micro batch (paper Algorithm 1, step 5).
+
+        Masked and inactive items contribute zero but stay in the denominator, as in the paper's
+        ``1/|B|`` average.
+        """
+        loss_cfg = config.diffusion_loss
+        sigma = t_expanded.reshape(t_expanded.shape[0], -1)[:, 0]
+        terms = cls.loss_terms(
+            forward_prediction,
+            old_prediction,
+            art_guidance,
+            sigma,
+            sigma_next,
+            guidance_gain=loss_cfg.art_guidance_gain,
+            mask_threshold=loss_cfg.art_mask_threshold,
+            reference_noise_level=loss_cfg.art_reference_noise_level,
+            restore_anchor=art_anchor,
+        )
+        metrics = cls._drift_metrics(terms, art_guidance)
+        metrics.update(cls._bucket_metrics(terms, sigma))
+        loss = terms["per_item_loss"].mean()
+        metrics["actor/policy_loss"] = loss.detach().item()
+        metrics["actor/total_loss"] = loss.detach().item()
+        return loss, metrics
+
+    @staticmethod
+    def _drift_metrics(
+        terms: dict[str, torch.Tensor],
+        guidance: torch.Tensor,
+    ) -> dict[str, float]:
+        """Loss diagnostics; fractions are over active items so constant-reward batches stay readable."""
+        with torch.no_grad():
+            active = terms["active"]
+            num_active = active.sum().clamp_min(1).float()
+            metrics = {
+                "actor/unmasked_loss": ((terms["per_item_mse"] * active).sum() / num_active).item(),
+                "actor/active_frac": active.float().mean().item(),
+                "actor/anchor_frac": terms["anchor"].float().mean().item(),
+                "actor/mask_frac": (terms["masked"].float().sum() / num_active).item(),
+                "actor/outward_frac": (((terms["outward_alignment"] > 0) & active).float().sum() / num_active).item(),
+                "actor/old_deviate": terms["movement_energy"].mean().item(),
+                "actor/movement_score": terms["movement_score"].mean().item(),
+                "actor/guidance_rms": guidance.float().flatten(1).square().mean(dim=1).sqrt().mean().item(),
+            }
+        return metrics
+
+    @staticmethod
+    def _bucket_metrics(terms: dict[str, torch.Tensor], sigma: torch.Tensor) -> dict[str, float]:
+        """Trust-region drift and mask rate per flow-time bucket (``t_high`` >= 2/3, ``t_mid``, ``t_low`` < 1/3).
+
+        Every key is emitted on every call (``0.0`` for an empty bucket) together with ``n_items_<bucket>``, the
+        number of active items it averaged over: the dp aggregation requires an identical key set and value count
+        on every micro batch and rank, so no key may be conditional.
+        """
+        metrics: dict[str, float] = {}
+        with torch.no_grad():
+            active = terms["active"]
+            buckets = (
+                ("t_high", sigma >= 2.0 / 3.0),
+                ("t_mid", (sigma >= 1.0 / 3.0) & (sigma < 2.0 / 3.0)),
+                ("t_low", sigma < 1.0 / 3.0),
+            )
+            for name, in_bucket in buckets:
+                selected = active & in_bucket
+                count = int(selected.sum().item())
+                metrics[f"actor/n_items_{name}"] = float(count)
+                if count:
+                    metrics[f"actor/movement_score_{name}"] = terms["movement_score"][selected].mean().item()
+                    metrics[f"actor/mask_frac_{name}"] = terms["masked"][selected].float().mean().item()
+                else:
+                    metrics[f"actor/movement_score_{name}"] = 0.0
+                    metrics[f"actor/mask_frac_{name}"] = 0.0
+        return metrics
+
+    def __call__(
+        self,
+        *,
+        config: DiffusionActorConfig,
+        model_output: dict[str, Any],
+        data: TensorDict,
+    ) -> DiffusionLossResult:
+        self.validate_inputs(loss_name="diffusion_art", model_output=model_output, data=data)
+        optional = {key: data[key] for key in self.optional_data_keys if key in data.keys()}
+        loss, metrics = self.compute_loss(
+            forward_prediction=model_output["forward_prediction"],
+            old_prediction=model_output["old_prediction"],
+            t_expanded=model_output["t_expanded"],
+            art_guidance=data["art_guidance"],
+            sigma_next=data["sigma_next"],
+            config=config,
+            **optional,
+        )
+        return DiffusionLossResult(loss=loss, metrics=metrics)
+
+    @staticmethod
+    def validate_trainer_config(config: Any) -> None:
+        """Fail at trainer start on settings under which the run would no longer be DiffusionART.
+
+        The engine must be the NFT engine (``model.model_type=diffusion_nft_model``), the rollout policy
+        must be the exact old policy (hard-copied ``old`` adapter, no EMA), each
+        visited state is used once per rollout (``ppo_epochs=1``), the guidance is a per-prompt
+        covariance (``rollout.n >= 2``), the rollout is an ODE, ``v_old`` is recomputed by the
+        training forward, so the training-side CFG must equal the rollout CFG, and the per-rank mini
+        batch (``ppo_mini_batch_size * n / dp`` samples) must be divisible by
+        ``ppo_micro_batch_size_per_gpu``, which the engine otherwise asserts only after the first rollout.
+        The paper's two-update restoration follows from ``ppo_mini_batch_size`` splitting the rollout batch
+        in two; any other split only logs a warning so ablations stay possible. Splitting every prompt's
+        trajectories across those updates (``art_split_groups_across_updates``) needs ``n`` divisible by the
+        number of updates and no actor shuffle; pairwise ART needs an even ``n``; Flash
+        (``art_timestep_selection=high_noise``) replaces ``timestep_fraction``.
+        """
+        DiffusionLossFn.validate_trainer_config(config)
+        algorithm_cfg = config.algorithm
+        actor_cfg = config.actor_rollout_ref.actor
+        rollout_cfg = config.actor_rollout_ref.rollout
+        problems = _old_adapter_config_problems(config, "diffusion_art", "DiffusionART", "DiffusionART has no KL term")
+        model_type = config.actor_rollout_ref.model.get("model_type", None)
+        if model_type != "diffusion_nft_model":
+            problems.append(
+                f"actor_rollout_ref.model.model_type must be diffusion_nft_model (the engine that recomputes v_old "
+                f"with the old adapter), got {model_type}"
+            )
+        problems += DiffusionARTLoss._old_policy_problems(algorithm_cfg, actor_cfg)
+        problems += DiffusionARTLoss._rollout_problems(algorithm_cfg, rollout_cfg)
+        problems += DiffusionARTLoss._v1_trainer_problems(config)
+        if bool(algorithm_cfg.get("paired_preference", False)):
+            problems.append(
+                "algorithm.paired_preference must be False (the trainers double the mini batch for it, which the "
+                "per-rank micro-batching check below does not model; DiffusionART's pairwise variant is "
+                "algorithm.art_pairwise_reward)"
+            )
+        problems += DiffusionARTLoss._guidance_scale_problems(config)
+        problems += DiffusionARTLoss._batch_split_problems(config, algorithm_cfg, actor_cfg, rollout_cfg)
+        problems += DiffusionARTLoss._timestep_selection_problems(config, algorithm_cfg)
+        if problems:
+            raise ValueError("DiffusionART config is not supported: " + "; ".join(problems) + ".")
+
+        update_prompts = int(config.data.train_batch_size)
+        mini = int(actor_cfg.ppo_mini_batch_size)
+        if update_prompts != 2 * mini:
+            logger.warning(
+                "DiffusionART (paper Sec. 4.2) applies two disjoint updates per rollout batch, i.e. "
+                "ppo_mini_batch_size = prompts per update / 2; got ppo_mini_batch_size=%d for %d prompts.",
+                mini,
+                update_prompts,
+            )
+
+    @staticmethod
+    def _old_policy_problems(algorithm_cfg: Any, actor_cfg: Any) -> list[str]:
+        """Settings under which the rollout policy is not the exact old policy, used once per rollout."""
+        problems: list[str] = []
+        if algorithm_cfg.get("old_policy_decay_schedule", "copy") != "copy":
+            problems.append(
+                "algorithm.old_policy_decay_schedule must be copy (the rollout policy is the exact old policy)"
+            )
+        if algorithm_cfg.get("old_policy_decay", None) not in (None, 0, 0.0):
+            problems.append("algorithm.old_policy_decay must be null or 0.0 (no EMA)")
+        if int(algorithm_cfg.get("old_policy_update_interval", 1)) != 1:
+            problems.append("algorithm.old_policy_update_interval must be 1")
+        if int(actor_cfg.get("ppo_epochs", 1)) != 1:
+            problems.append(
+                "actor_rollout_ref.actor.ppo_epochs must be 1 (each visited state is used once per rollout)"
+            )
+        return problems
+
+    @staticmethod
+    def _rollout_problems(algorithm_cfg: Any, rollout_cfg: Any) -> list[str]:
+        """Rollout settings that do not give ``n >= 2`` deterministic ODE trajectories per prompt."""
+        problems: list[str] = []
+        if int(rollout_cfg.n) < 2:
+            problems.append("actor_rollout_ref.rollout.n must be >= 2 (the guidance is a per-prompt covariance)")
+        elif bool(algorithm_cfg.get("art_pairwise_reward", False)) and int(rollout_cfg.n) % 2:
+            problems.append(
+                f"actor_rollout_ref.rollout.n={rollout_cfg.n} must be even with algorithm.art_pairwise_reward "
+                "(each group is split into disjoint win/lose pairs)"
+            )
+        noise_level = OmegaConf.select(rollout_cfg, "algo.noise_level", default=None)
+        if noise_level is None or float(noise_level) != 0.0:
+            # null is not accepted either: some rollout adapters substitute their own default noise level for it.
+            problems.append("actor_rollout_ref.rollout.algo.noise_level must be 0.0 (DiffusionART rolls out an ODE)")
+        if rollout_cfg.get("calculate_log_probs", False):
+            problems.append(
+                "actor_rollout_ref.rollout.calculate_log_probs must be False (DiffusionART uses no likelihoods)"
+            )
+        for key in ("sde_window_size", "sde_window_range"):
+            if OmegaConf.select(rollout_cfg, f"algo.{key}", default=None) is not None:
+                problems.append(
+                    f"actor_rollout_ref.rollout.algo.{key} must be null (the DiffusionART rollout records every "
+                    "ODE transition, so an SDE window would be ignored)"
+                )
+        return problems
+
+    @staticmethod
+    def _v1_trainer_problems(config: Any) -> list[str]:
+        """Require the v1 trainer in a mode that keeps groups complete and rollouts on the current old policy."""
+        if not OmegaConf.select(config, "trainer.use_v1", default=False):
+            return [
+                "trainer.use_v1 must be True (DiffusionART runs on the V1 trainer, verl_omni.trainer.main_diffusion_v1)"
+            ]
+        problems: list[str] = []
+        if not OmegaConf.select(config, "trainer.v1.sampler.drop_incomplete_groups", default=False):
+            problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
+        if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
+            problems.append(
+                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "older policy than the old adapter that recomputes v_old)"
+            )
+        return problems
+
+    @staticmethod
+    def _guidance_scale_problems(config: Any) -> list[str]:
+        """Training-side guidance scales that differ from the rollout's (``v_old`` is recomputed in training)."""
+        problems: list[str] = []
+        for key in ("guidance_scale", "true_cfg_scale"):
+            raw, effective = {}, {}
+            for side in ("model", "rollout"):
+                value = OmegaConf.select(config, f"actor_rollout_ref.{side}.pipeline.{key}", default=None)
+                raw[side] = value
+                effective[side] = float(value) if value is not None else 1.0
+            if effective["model"] != effective["rollout"]:
+                problems.append(
+                    f"actor_rollout_ref.model.pipeline.{key}={raw['model']} must equal "
+                    f"actor_rollout_ref.rollout.pipeline.{key}={raw['rollout']} (applied scales "
+                    f"{effective['model']} vs {effective['rollout']}; v_old is recomputed by the training forward)"
+                )
+        return problems
+
+    @staticmethod
+    def _batch_split_problems(config: Any, algorithm_cfg: Any, actor_cfg: Any, rollout_cfg: Any) -> list[str]:
+        """Mini- and micro-batch sizes the engine or the per-prompt update split cannot divide."""
+        problems: list[str] = []
+        # Micro-batching: each rank receives ppo_mini_batch_size * n / dp samples per mini batch and the engine
+        # (verl prepare_micro_batches, force_group_size defaults to 1) asserts that this count is divisible by
+        # ppo_micro_batch_size_per_gpu -- after the first rollout, so check it here. ART guidance is per sample, so
+        # micro batches need not hold whole rollout groups.
+        n = int(rollout_cfg.n)
+        micro = actor_cfg.get("ppo_micro_batch_size_per_gpu", None)
+        dp_size = DiffusionARTLoss._actor_dp_size(config)
+        mini_samples = int(actor_cfg.ppo_mini_batch_size) * n
+        if mini_samples % dp_size:
+            problems.append(
+                f"ppo_mini_batch_size * rollout.n = {mini_samples} samples must be divisible by the dp size {dp_size}"
+            )
+        elif micro is not None and (mini_samples // dp_size) % int(micro):
+            per_gpu = mini_samples // dp_size
+            problems.append(
+                f"each rank gets {per_gpu} samples per mini batch (ppo_mini_batch_size "
+                f"{actor_cfg.ppo_mini_batch_size} x rollout.n {n} / dp {dp_size}), which must be divisible by "
+                f"ppo_micro_batch_size_per_gpu={micro}; set it to a divisor of {per_gpu} or raise ppo_mini_batch_size"
+            )
+        # Only separate_async splits a rollout batch across parameter syncs, and _v1_trainer_problems rejects it.
+        update_prompts = int(config.data.train_batch_size)
+        mini = int(actor_cfg.ppo_mini_batch_size)
+        num_updates = update_prompts // mini if update_prompts % mini == 0 else 1
+        if algorithm_cfg.get("art_split_groups_across_updates", True) and num_updates > 1:
+            # prepare_actor_batch reorders rows for the trainers' contiguous mini-batch split; shuffling would undo it.
+            if n % num_updates:
+                problems.append(
+                    f"rollout.n={n} must be divisible by the {num_updates} updates per rollout when "
+                    "algorithm.art_split_groups_across_updates is true (each update gets n / updates trajectories "
+                    "of every prompt)"
+                )
+            if actor_cfg.get("shuffle", False):
+                problems.append(
+                    "actor_rollout_ref.actor.shuffle must be False when algorithm.art_split_groups_across_updates is "
+                    "true (shuffling would undo the per-prompt update split)"
+                )
+        return problems
+
+    @staticmethod
+    def _timestep_selection_problems(config: Any, algorithm_cfg: Any) -> list[str]:
+        """``art_timestep_selection`` values, and Flash settings, that the batch preparation cannot honour."""
+        problems: list[str] = []
+        selection = algorithm_cfg.get("art_timestep_selection", "configured")
+        if selection not in ("configured", "high_noise"):
+            problems.append(f"algorithm.art_timestep_selection must be configured or high_noise, got {selection!r}")
+        elif selection == "high_noise":
+            if float(algorithm_cfg.get("timestep_fraction", 1.0)) != 1.0:
+                problems.append(
+                    "algorithm.timestep_fraction must be 1.0 with art_timestep_selection=high_noise (Flash fixes the "
+                    "trained positions to two of the first four)"
+                )
+            steps = OmegaConf.select(config, "actor_rollout_ref.rollout.pipeline.num_inference_steps", default=None)
+            if steps is not None:
+                eligible = int(steps) - (1 if algorithm_cfg.get("art_exclude_final_step", True) else 0)
+                if eligible < 4:
+                    problems.append(
+                        f"art_timestep_selection=high_noise needs 4 eligible ODE positions; rollout.pipeline."
+                        f"num_inference_steps={steps} leaves {eligible}"
+                    )
+        return problems
+
+    @staticmethod
+    def _global_step(batch: DataProto) -> Optional[int]:
+        """The trainer step of this rollout, if the batch carries it.
+
+        The rollout strategy stamps ``global_steps`` per sample into the batch (non-tensor or tensor
+        field); the v1 agent loop forwards only ``min_global_steps`` (the weight version the rollout started
+        on). ``meta_info`` is honoured too but must never be *written* by trainers: ``DataProto.to_tensordict``
+        folds ``meta_info`` into the worker TensorDict and asserts that no key collides with a batch field.
+        """
+        value = batch.meta_info.get("global_steps")
+        for key in ("global_steps", "min_global_steps"):
+            if value is None and key in batch.non_tensor_batch:
+                value = next((v for v in np.asarray(batch.non_tensor_batch[key]).reshape(-1) if v is not None), None)
+        if value is None and "global_steps" in batch.batch.keys():
+            value = batch.batch["global_steps"].reshape(-1)[0].item()
+        return None if value is None else int(value)
+
+    @classmethod
+    def _rollout_attempt(cls, batch: DataProto) -> int:
+        """The rollout's ``global_steps``, or a hash of its ``uid``s when the batch carries no step (uids are fresh
+        every rollout)."""
+        global_steps = cls._global_step(batch)
+        if global_steps is not None:
+            return global_steps
+        return zlib.crc32("".join(map(str, batch.non_tensor_batch["uid"])).encode())
+
+    @classmethod
+    def _step_seed(cls, batch: DataProto, base_seed: int) -> int:
+        """Deterministic per-rollout seed: ``data_loader_seed + global_steps`` (see ``_rollout_attempt``)."""
+        return base_seed + cls._rollout_attempt(batch)
+
+    @staticmethod
+    def _actor_dp_size(config: Any) -> int:
+        """Data-parallel ranks of the actor: the trainer's GPUs over the Ulysses sequence-parallel size."""
+        actor_cfg = config.actor_rollout_ref.actor
+        sp_size = int(OmegaConf.select(actor_cfg, "fsdp_config.ulysses_sequence_parallel_size", default=1) or 1)
+        return max(int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes) // sp_size, 1)
+
+    @classmethod
+    def _split_groups_across_updates(cls, batch: DataProto, group_index: torch.Tensor, config: Any) -> None:
+        """Reorder rows so every optimizer update gets ``K / updates`` trajectories of every prompt.
+
+        The trainers cut the actor batch into ``ppo_mini_batch_size * n`` row mini batches (after the contiguous
+        split across data-parallel ranks), which would otherwise give each update all ``K`` trajectories of half
+        the prompts (``update_window_order``). A no-op for a single update per call.
+        """
+        actor_cfg = config.actor_rollout_ref.actor
+        rollout_cfg = getattr(config.actor_rollout_ref, "rollout", None)
+        mini = getattr(actor_cfg, "ppo_mini_batch_size", None)
+        n = getattr(rollout_cfg, "n", None) if rollout_cfg is not None else None
+        if mini is None or n is None or getattr(config, "trainer", None) is None:
+            return
+        mini_rows = int(mini) * int(n)
+        batch_size = len(batch)
+        if batch_size % mini_rows:
+            logger.warning(
+                "DiffusionART: %d rows are not a multiple of ppo_mini_batch_size * rollout.n = %d; prompt groups are "
+                "not split across updates.",
+                batch_size,
+                mini_rows,
+            )
+            return
+        num_updates = batch_size // mini_rows
+        if num_updates > 1:
+            batch.reorder(cls.update_window_order(group_index, num_updates, cls._actor_dp_size(config)))
+
+    @staticmethod
+    def _trajectory(batch: DataProto) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(states, next_states, timesteps)`` with ``T`` entries each.
+
+        The rollout emits ``all_latents`` ``(B, T + 1, ...)`` whose last entry is the clean endpoint.
+        """
+        all_latents = batch.batch["all_latents"]
+        all_timesteps = batch.batch["all_timesteps"]
+        batch_size, num_steps = all_timesteps.shape
+        if all_latents.ndim < 3 or all_latents.shape[:2] != (batch_size, num_steps + 1):
+            raise ValueError(
+                "DiffusionART needs the full ODE trajectory: `all_latents` must have shape (B, T + 1, ...) for "
+                f"`all_timesteps` of shape (B, T); got {tuple(all_latents.shape)} and {tuple(all_timesteps.shape)}."
+            )
+        return all_latents[:, :-1], all_latents[:, 1:], all_timesteps
+
+    @staticmethod
+    def _check_rollout_batch(batch: DataProto, reward_tensor: torch.Tensor) -> None:
+        """Require the ``uid``, the full trajectory of a ``diffusion_art`` rollout and a ``(B,)`` reward."""
+        if "uid" not in batch.non_tensor_batch:
+            raise ValueError("DiffusionART actor batch requires `uid` in non_tensor_batch.")
+        for key in ("all_latents", "all_timesteps"):
+            if key not in batch.batch.keys():
+                raise ValueError(f"DiffusionART actor batch requires `{key}` from the diffusion_art rollout adapter.")
+        if reward_tensor.ndim != 1:
+            raise ValueError(f"DiffusionART expects a (B,) reward tensor, got {tuple(reward_tensor.shape)}.")
+
+    @classmethod
+    def _train_step_index(
+        cls, batch: DataProto, algorithm_cfg: Any, actor_cfg: Any, num_steps: int, batch_size: int, step_seed: int
+    ) -> torch.Tensor:
+        """Indices ``(B, S)`` of the ODE positions to train, drawn from the eligible pool."""
+        pool = num_steps - 1 if algorithm_cfg.get("art_exclude_final_step", True) and num_steps > 1 else num_steps
+        if algorithm_cfg.get("art_timestep_selection", "configured") == "high_noise":
+            # DiffusionART-Flash: two of the first four ODE positions, one pair per rollout for every row and rank.
+            if pool < 4:
+                raise ValueError(
+                    f"art_timestep_selection=high_noise needs 4 eligible ODE positions, the rollout has {pool}."
+                )
+            positions = cls.high_noise_positions(int(actor_cfg.data_loader_seed), cls._rollout_attempt(batch))
+            return torch.tensor(positions, dtype=torch.long).repeat(batch_size, 1)
+        # Fresh random subset of ODE positions per rollout batch (paper Algorithm 1); DiffusionNFT reseeds the
+        # same helper with the fixed data_loader_seed every step, which would train the same positions each step.
+        return DiffusionNFTLoss._select_train_timesteps(
+            torch.arange(pool).expand(batch_size, -1),
+            timestep_fraction=algorithm_cfg.timestep_fraction,
+            seed=step_seed,
+        )
+
+    @classmethod
+    def prepare_actor_batch(
+        cls,
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        config: Any,
+    ) -> DataProto:
+        """Turn ODE rollouts into DiffusionART actor tensors: cached states, schedule and per-prompt guidance.
+
+        Requires the full trajectory from a ``diffusion_art`` rollout adapter (see ``_trajectory``) and the
+        ``(B,)`` scalar reward. Writes ``train_latents`` ``(B, S, *latent)``, ``train_timesteps`` /
+        ``train_timesteps_next`` ``(B, S)`` (``S`` states per rollout drawn from the first ``T - 1`` ODE
+        positions by default, ``algorithm.art_exclude_final_step``, times ``algorithm.timestep_fraction``,
+        reseeded per rollout with ``data_loader_seed + global_steps``; or, with
+        ``algorithm.art_timestep_selection=high_noise``, one pair of the first four positions per rollout),
+        ``art_guidance`` ``(B, *latent)`` shared by all rows of a prompt, the ``art_anchor`` flags (pairwise
+        ties, or constant-reward groups with ``algorithm.art_restore_zero_signal``), and ``advantages`` /
+        ``returns`` / ``sample_level_rewards`` for logging. The raw trajectory tensors are dropped afterwards
+        so the worker batch stays as small as DiffusionNFT's. Finally, with
+        ``algorithm.art_split_groups_across_updates`` the rows are reordered so every optimizer update gets
+        ``n / updates`` trajectories of every prompt.
+        """
+        algorithm_cfg = config.algorithm
+        actor_cfg = config.actor_rollout_ref.actor
+        cls._check_rollout_batch(batch, reward_tensor)
+        states, next_states, all_timesteps = cls._trajectory(batch)
+        batch_size, num_steps = all_timesteps.shape
+        endpoints = next_states[:, -1].float()
+
+        uid = batch.non_tensor_batch["uid"]
+        group_index, num_groups = group_index_from_uid(uid)
+        pairwise = bool(algorithm_cfg.get("art_pairwise_reward", False))
+        restore_zero_signal = not pairwise and bool(algorithm_cfg.get("art_restore_zero_signal", False))
+        step_seed = cls._step_seed(batch, int(actor_cfg.data_loader_seed))
+
+        labels = reward_tensor.detach().float().cpu()
+        anchor = torch.zeros(batch_size, dtype=torch.bool)
+        decided = torch.ones(batch_size, dtype=torch.bool)
+        if pairwise:
+            labels = cls.pairwise_labels(labels, group_index, num_groups, torch.Generator().manual_seed(step_seed))
+            decided = labels != 0.5
+            anchor = ~decided & bool(decided.any())  # paper App. C.3: ties restore toward v_old
+        direction, active = cls.guidance(endpoints, labels, group_index, num_groups)
+        if restore_zero_signal:
+            anchor = ~active[group_index]  # reference restore_zero_signal: constant-reward groups keep v_old
+        guidance = direction[group_index] * decided.view(-1, *([1] * (direction.ndim - 1))).float()
+        if not bool(active.any()):
+            # The reference skips such rollouts; here the optimizer still steps on zero (or anchor-only) gradients,
+            # so AdamW momentum and weight decay still move the adapter.
+            logger.warning(
+                "DiffusionART: every prompt group in this batch has constant rewards, so no row carries guidance; "
+                "the optimizer still steps (momentum / weight decay only, plus any restore anchors)."
+            )
+
+        step_index = cls._train_step_index(batch, algorithm_cfg, actor_cfg, num_steps, batch_size, step_seed)
+        num_train = step_index.shape[1]
+        next_timesteps = torch.cat([all_timesteps[:, 1:], torch.zeros_like(all_timesteps[:, :1])], dim=1)
+        latent_index = step_index.view(batch_size, num_train, *([1] * (states.ndim - 2))).expand(
+            -1, -1, *states.shape[2:]
+        )
+
+        advantages = DiffusionNFTLoss._compute_group_advantages(
+            rewards=reward_tensor,
+            uid=uid,
+            norm_by_std=algorithm_cfg.norm_adv_by_std_in_grpo,
+            global_std=algorithm_cfg.global_std,
+        )
+        batch.batch["train_latents"] = states.gather(1, latent_index)
+        batch.batch["train_timesteps"] = all_timesteps.gather(1, step_index)
+        batch.batch["train_timesteps_next"] = next_timesteps.gather(1, step_index)
+        batch.batch["art_guidance"] = guidance
+        if pairwise or restore_zero_signal:
+            batch.batch["art_anchor"] = anchor
+        batch.batch["latents_clean"] = endpoints
+        batch.batch["advantages"] = advantages[:, None].expand(-1, num_train)
+        batch.batch["returns"] = batch.batch["advantages"]
+        batch.batch["sample_level_rewards"] = reward_tensor[:, None].expand(-1, num_train)
+        for key in ("all_latents", "all_log_probs"):
+            if key in batch.batch.keys():
+                del batch.batch[key]
+        if algorithm_cfg.get("art_split_groups_across_updates", True):
+            cls._split_groups_across_updates(batch, group_index, config)
         return batch
 
 

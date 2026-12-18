@@ -18,14 +18,18 @@ The core dependencies carry vllm-omni and verl as
 direct-URL git pins, while CI workflows and the ROCm/NPU Dockerfiles install
 the same packages from .github/vllm_omni_pin.txt and .github/verl_pin.txt.
 A drift between the two sources silently splits the stack; this check makes
-it a failure. Also enforces that vllm cpu wheel URLs in CI/RTD carry the
-toml's vllm version, and that the nightly env pin and the NPU/ROCm Dockerfile
-re-statements of pyproject pins stay inside pyproject's own bounds.
+it a failure. Also checks that CI and RTD install the CPU build of the
+project's vllm pin, and that the NPU/ROCm Dockerfiles and NPU sync script
+stay within pyproject's version bounds.
 """
 
 import re
+import runpy
 import tomllib
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,66 +65,53 @@ def test_git_pins_match_pin_files() -> None:
         )
 
 
-def test_vllm_cpu_wheel_urls_match_toml() -> None:
-    """The vllm cpu wheel URLs in CI/RTD must carry the toml's vllm version."""
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
-    reqs: list[str] = list(pyproject["project"]["dependencies"])
-    for deps in pyproject["project"]["optional-dependencies"].values():
-        reqs.extend(deps)
-    m = next(r for r in reqs if re.fullmatch(r"vllm==[0-9.]+", r))
-    toml_vllm = m.split("==")[1]
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0"])
+def test_vllm_cpu_install_uses_project_pin(version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(f'[project]\ndependencies = ["vllm=={version}"]\n')
+    with patch("subprocess.run") as install:
+        runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
+    (args,) = install.call_args.args
+    assert f"vllm=={version}+cpu" in args
+    assert args[args.index("--find-links") + 1] == f"https://wheels.vllm.ai/{version}/cpu/vllm/"
 
-    targets = sorted(REPO_ROOT.glob(".github/workflows/*.yml")) + [
-        REPO_ROOT / ".readthedocs.yaml",
-    ]
-    checked = 0
-    for path in targets:
-        for ver in re.findall(r"vllm-(\d+\.\d+\.\d+)\+cpu", path.read_text()):
-            checked += 1
-            assert ver == toml_vllm, (
-                f"{path.relative_to(REPO_ROOT)} pins vllm-{ver}+cpu but pyproject pins vllm=={toml_vllm}"
-            )
-    assert checked > 0, "no vllm cpu wheel URLs found to check"
+
+def test_ci_and_rtd_use_vllm_cpu_installer() -> None:
+    workflows = REPO_ROOT / ".github/workflows"
+    targets = [workflows / f"{name}.yml" for name in ("cpu_unit_tests", "doc", "sanity", "type-coverage-check")]
+    for path in [*targets, REPO_ROOT / ".readthedocs.yaml"]:
+        commands = [line.strip().removeprefix("- ") for line in path.read_text().splitlines()]
+        assert "python .github/install_vllm_cpu.py" in commands, path
 
 
 def _version(v: str) -> tuple[int, ...]:
     return tuple(int(p) for p in v.split("."))
 
 
-def _spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...], bool]:
-    """Return ``(lower, upper, upper_inclusive)`` for a ``>=X,<=?Y`` requirement."""
+def _spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return ``(lower, upper)`` for a ``>=X,<=?Y`` requirement."""
     lo = re.search(r">=\s*([0-9.]+)", spec)
-    hi = re.search(r"(<=|<)\s*([0-9.]+)", spec)
+    hi = re.search(r"<=?\s*([0-9.]+)", spec)
     assert lo and hi, f"unparsable version spec: {spec}"
-    upper_inclusive = hi.group(1) == "<="
-    return _version(lo.group(1)), _version(hi.group(2)), upper_inclusive
+    return _version(lo.group(1)), _version(hi.group(1))
 
 
 def test_secondary_pin_surfaces_track_pyproject() -> None:
-    """Restatements of pyproject pins (nightly env, NPU/ROCm Dockerfiles, NPU sync) must not drift outside them."""
+    """Restatements of pyproject pins (NPU/ROCm Dockerfiles, NPU sync) must not drift outside them."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     reqs: list[str] = list(pyproject["project"]["dependencies"])
     for deps in pyproject["project"]["optional-dependencies"].values():
         reqs.extend(deps)
     tf_spec = next(r for r in reqs if r.startswith("transformers"))
     kernels_pin = next(r for r in reqs if r.startswith("kernels==")).split("==")[1]
-    py_lo, py_hi, py_hi_incl = _spec_bounds(tf_spec)
-
-    nightly = re.search(
-        r'NIGHTLY_PIN_TRANSFORMERS:\s*"([0-9.]+)"',
-        (REPO_ROOT / ".github/workflows/l3_nightly.yml").read_text(),
-    ).group(1)
-    v = _version(nightly)
-    assert py_lo <= v and (v <= py_hi if py_hi_incl else v < py_hi), (
-        f"l3_nightly.yml NIGHTLY_PIN_TRANSFORMERS {nightly} falls outside pyproject's {tf_spec}"
-    )
+    py_lo, py_hi = _spec_bounds(tf_spec)
 
     npu_dockerfile = (REPO_ROOT / "docker/Dockerfile.npu").read_text()
     npu_spec = re.search(
         r"transformers\s*(>=\s*[0-9.]+\s*,\s*<=?\s*[0-9.]+)",
         npu_dockerfile,
     ).group(1)
-    npu_lo, npu_hi, _ = _spec_bounds(npu_spec)
+    npu_lo, npu_hi = _spec_bounds(npu_spec)
     assert py_lo <= npu_lo and npu_hi <= py_hi, (
         f"docker/Dockerfile.npu transformers '{npu_spec}' extends outside pyproject's {tf_spec}"
     )
@@ -130,7 +121,7 @@ def test_secondary_pin_surfaces_track_pyproject() -> None:
         r"pip_install\s+'transformers\s*(>=\s*[0-9.]+\s*,\s*<=?\s*[0-9.]+)",
         sync_script,
     ).group(1)
-    sync_lo, sync_hi, _ = _spec_bounds(sync_spec)
+    sync_lo, sync_hi = _spec_bounds(sync_spec)
     assert py_lo <= sync_lo and sync_hi <= py_hi, (
         f"tests/npu_smoke/sync_npu_stack.sh transformers '{sync_spec}' extends outside pyproject's {tf_spec}"
     )

@@ -133,6 +133,7 @@ The current integration audits every token-ID rollout path that reaches
 | Qwen-Image MixGRPO | Reuses the Qwen-Image FlowGRPO rollout adapter and inherits the same changes. |
 | Qwen-Image DiffusionNFT | [`qwen_image_diffusion_nft/vllm_omni_rollout_adapter.py`](../../verl_omni/pipelines/qwen_image_diffusion_nft/vllm_omni_rollout_adapter.py): step-execution `prepare_encode()` and `_tokenize_step_prompt()`. List-to-Tensor conversion is owned by the shared [`QwenImageTokenIdPromptMixin`](../../verl_omni/pipelines/qwen_image_flow_grpo/common.py). |
 | Qwen-Image online DPO | [`qwen_image_dpo/vllm_omni_rollout_adapter.py`](../../verl_omni/pipelines/qwen_image_dpo/vllm_omni_rollout_adapter.py): normal `forward()` retains compatible IDs and masks through each `encode_prompt()` call. |
+| Wan2.2 DanceGRPO | [`wan22_dance_grpo/vllm_omni_rollout_adapter.py`](../../verl_omni/pipelines/wan22_dance_grpo/vllm_omni_rollout_adapter.py): single-request `forward()`, including positive and negative prompt IDs and masks. |
 
 Use this table as an audit checklist for a new model. A model can omit paths it
 does not implement, but every text-encoding path it does implement must obey

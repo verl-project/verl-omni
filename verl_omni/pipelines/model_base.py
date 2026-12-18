@@ -118,6 +118,9 @@ class DiffusionModelBase(ABC):
     # Adapter used for the detached loss-reference prediction.
     old_policy_adapter: str = "old"
 
+    # Whether the loss consumes the adapter-disabled ``ref_forward_prediction``; ``False`` skips that forward.
+    uses_reference_prediction: bool = True
+
     @classmethod
     def forward_reference(cls, module, model_config, model_inputs, negative_model_inputs):
         """Forward for the adapter-disabled pretrained reference."""
@@ -203,6 +206,11 @@ class DiffusionModelBase(ABC):
     @classmethod
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Validate LoRA settings; default no-op. Override for rollout-sync-constrained models."""
+        return
+
+    @classmethod
+    def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
+        """Adapt the base transformer after VeOmni inserts LoRA layers, before parallelization."""
         return
 
     @classmethod
@@ -636,6 +644,31 @@ class VllmOmniPipelineBase:
             return cls.build_ar_position_ids(attention_mask)
         return builder(attention_mask)
 
+    @classmethod
+    def resolve_diffusion_prompt_preparer(cls, architecture: str | None, algorithm: str | None) -> Callable | None:
+        """Return ``prepare_diffusion_prompt`` for ``(architecture, algorithm)``, or None.
+
+        None keeps Continuous Token prompt construction in ``diffusion_single_turn_agent``.
+        A rollout class overrides the hook as a staticmethod, the same dispatch as
+        :meth:`resolve_ar_position_ids`.
+
+        Args:
+            architecture: ``DiffusionModelConfig.architecture``.
+            algorithm: ``DiffusionModelConfig.algorithm``.
+
+        Returns:
+            The override, or None when this pair keeps the default prompt path.
+        """
+        if not architecture or not algorithm:
+            return None
+        pipeline_cls = cls.get_class(architecture, algorithm)
+        if pipeline_cls is None:
+            return None
+        try:
+            return pipeline_cls.prepare_diffusion_prompt
+        except AttributeError:
+            return None
+
 
 class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):
     """Registry of rollout pipelines for vLLM-Omni's diffusers backend.
@@ -675,6 +708,7 @@ class OmniModelBase(ABC):
 
     _registry: dict[tuple[str, str], type["OmniModelBase"]] = {}
     auto_model_class: Any = None
+    supports_proximal_anchor_reuse: bool = False
 
     @classmethod
     def register(cls, architecture: str, stage: str = "thinker"):
@@ -766,6 +800,11 @@ class OmniModelBase(ABC):
         The shared ``prepare_model_inputs`` replay hook still runs afterwards.
         """
         return model_inputs
+
+    @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """Return the module whose forward invokes the language-model loss."""
+        return module
 
     @classmethod
     def configure_veomni_trainable_params(cls, module: torch.nn.Module, model_config) -> None:

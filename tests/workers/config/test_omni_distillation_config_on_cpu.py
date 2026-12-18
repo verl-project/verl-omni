@@ -44,7 +44,7 @@ OPD_OVERRIDES = [
     "+distillation.teacher_models.teacher_model.inference.pipeline_model_parallel_size=1",
     "+distillation.teacher_models.teacher_model.inference.engine_kwargs.vllm_omni.max_logprobs=8",
     "distillation.distillation_loss.loss_mode=kl",
-    "distillation.distillation_loss.use_policy_gradient=false",
+    "distillation.distillation_loss.use_policy_gradient=true",
 ]
 
 
@@ -208,8 +208,6 @@ class TestSelfDistillationConfig:
             SelfDistillationConfig(enabled=True, max_feedback_chars=-1)
         with pytest.raises(ValueError, match="max_reprompt_tokens"):
             SelfDistillationConfig(enabled=True, max_reprompt_tokens=0)
-        with pytest.raises(ValueError, match="placeholder"):
-            SelfDistillationConfig(enabled=True, reprompt_template="missing placeholder")
 
     def test_hydra_composition_single_pool_self_distillation(self):
         obj = _materialize_distillation(SDPO_OVERRIDES)

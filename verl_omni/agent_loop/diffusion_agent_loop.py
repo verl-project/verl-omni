@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import random
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import hydra
@@ -33,7 +33,9 @@ from verl.utils.profiler import simple_timer
 from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
+from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl_omni.workers.config.reward import get_streaming_reward_config
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -84,7 +86,7 @@ def _pad_prompt_extra_field(key: str, value: torch.Tensor, target_length: int) -
                 "Configure max_prompt_embed_length for the final embedding sequence, not only one text encoder."
             )
         return F.pad(value, (0, 0, 0, target_length - current_length), value=0)
-    if key in {"prompt_embeds_mask", "negative_prompt_embeds_mask", "prompt_token_tags"}:
+    if key in {"prompt_embeds_mask", "negative_prompt_embeds_mask", "prompt_token_tags", "negative_prompt_token_tags"}:
         current_length = int(value.shape[0])
         if current_length > target_length:
             raise ValueError(
@@ -141,8 +143,7 @@ class DiffusionAgentLoopWorker:
         teacher_client (dict[str, LLMServerClient]): Not used by diffusion training; accepted to
             keep the constructor signature compatible with verl's ``AgentLoopManager.create()``,
             which positionally forwards a teacher client argument to each worker.
-        reward_loop_worker_handles (List[ray.actor.ActorHandle]): Actor handles for streaming
-            reward computation.
+        reward_loop_worker_handles: Legacy reward actors, or named reward worker groups.
     """
 
     def __init__(
@@ -150,7 +151,7 @@ class DiffusionAgentLoopWorker:
         config: DictConfig,
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] | None = None,
-        reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        reward_loop_worker_handles: list[ray.actor.ActorHandle] | dict[str, tuple[ray.actor.ActorHandle, ...]] = None,
     ):
         self.config = config
         rollout_config = config.actor_rollout_ref.rollout
@@ -163,6 +164,9 @@ class DiffusionAgentLoopWorker:
 
         self.dataset_cls = get_dataset_class(config.data)
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self.async_reward_client = create_async_reward_client(
+            reward_loop_worker_handles, get_streaming_reward_config(config)
+        )
 
         self.tokenizer = self.model_config.tokenizer
         self.processor = self.model_config.processor
@@ -186,6 +190,11 @@ class DiffusionAgentLoopWorker:
             if self.model_config.processor is not None:
                 self.model_config.processor.chat_template = self.model_config.custom_chat_template
             self.model_config.tokenizer.chat_template = self.model_config.custom_chat_template
+
+    async def close_reward_streaming(self) -> None:
+        """Stop reward admission and drain before the owner closes reward models."""
+        if self.async_reward_client is not None:
+            await self.async_reward_client.close()
 
     async def generate_sequences(self, batch: DataProto) -> DataProto:
         """Generate sequences from agent loop.
@@ -285,9 +294,13 @@ class DiffusionAgentLoopWorker:
             data_config=DictConfigWrap(self.config.data),
             hf_model_type=self.hf_model_type,
             extra_tokenizer_map=self.model_config.extra_tokenizer_map,
+            model_architecture=self.model_config.architecture,
+            model_algorithm=self.model_config.algorithm,
         )
-        output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-        return await self._agent_loop_postprocess(output, validate=validate, **kwargs)
+        admission = self.async_reward_client.sample_slot() if self.async_reward_client else nullcontext()
+        async with admission:
+            output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            return await self._agent_loop_postprocess(output, validate=validate, **kwargs)
 
     async def _agent_loop_postprocess(
         self, output, validate: bool = False, **kwargs
@@ -347,9 +360,7 @@ class DiffusionAgentLoopWorker:
 
     async def _compute_score(self, output, prompts, responses, kwargs, validate: bool = False):
         """Compute reward score for single sample."""
-        enable_async_reward = self.reward_loop_worker_handles is not None
-
-        if output.reward_score is None and enable_async_reward:
+        if output.reward_score is None and self.async_reward_client is not None:
             timing = {}
             with simple_timer("compute_score", timing):
                 batch = TensorDict(
@@ -370,8 +381,7 @@ class DiffusionAgentLoopWorker:
                     non_tensor_batch=non_tensor_batch,
                     meta_info={"validate": validate},
                 )
-                selected_reward_loop_worker_handle = random.choice(self.reward_loop_worker_handles)
-                result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+                result = await self.async_reward_client.compute_score(data)
                 output.reward_score = result["reward_score"]
                 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
             output.metrics.compute_score = timing["compute_score"]
@@ -382,7 +392,7 @@ class DiffusionAgentLoopWorker:
         input_non_tensor_batch: dict | None = None,
     ) -> DataProto:
         """Process the padded outputs from _run_agent_loop and combine them into a batch."""
-        for key in ("condition_video_rows", "condition_audio_rows"):
+        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = [item.extra_fields.get(key) for item in inputs]
             present = [value for value in values if isinstance(value, torch.Tensor)]
             if not present:

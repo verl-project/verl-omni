@@ -124,7 +124,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_TP)) \
-    actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent \
     actor_rollout_ref.rollout.max_prompt_embed_length=$MAX_PROMPT_EMBEDS \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.calculate_log_probs=True \

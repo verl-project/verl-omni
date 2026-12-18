@@ -28,7 +28,7 @@ gh pr list --repo verl-project/verl-omni --state open --search "<short area keyw
 - If an open PR already addresses it → **do not open another.**
 - If your approach differs materially → explain the difference in the issue.
 - **No low-value busywork PRs** (single typo, one style tweak, one mutable
-  default). Mechanical cleanups are acceptable only bundled with substantive work.
+  default). Scope and cleanup bundling follow `AGENTS.md` §1.
 - If the work is duplicate/trivial → **stop** and report what's missing.
 
 ## PR title format

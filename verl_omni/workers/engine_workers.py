@@ -44,7 +44,6 @@ from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 from verl.utils.torch_functional import allgather_dict_into_dict
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import (
@@ -80,6 +79,7 @@ from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
+from verl_omni.workers.utils.padding import normalize_position_ids
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -135,9 +135,8 @@ def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     def get_peft_model_from_engine(engine: BaseEngine) -> torch.nn.Module | None:
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
-        if peft_model is not None and getattr(peft_model, "peft_config", None):
-            if peft_model.peft_config.get(adapter_name) is not None:
-                return peft_model
+        if peft_model is not None and _get_engine_lora_config(engine, adapter_name) is not None:
+            return peft_model
         return None
 
     if engine is None:
@@ -397,7 +396,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Returns:
 
         """
-        maybe_fix_3d_position_ids(data)
+        normalize_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
@@ -493,6 +492,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
         return_model_output = tu.get(data, key="return_model_output", default=False)
@@ -560,6 +560,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def infer_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         # add mfu calculator
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)

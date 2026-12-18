@@ -102,8 +102,6 @@ actor_rollout_ref:
     free_cache_engine: true
     enable_sleep_mode: true
     seed: 42
-    agent:
-      default_agent_loop: ltx2_diffusion_single_turn_agent
     load_format: safetensors
     layered_summon: true
     calculate_log_probs: false

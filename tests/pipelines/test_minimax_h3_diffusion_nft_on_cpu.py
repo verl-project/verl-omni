@@ -503,7 +503,7 @@ class TestMiniMaxH3TokenIdNativePrompt:
             sampling_params=SimpleNamespace(extra_args={}),
         )
 
-        with pytest.raises(ValueError, match="default_agent_loop=minimax_h3_diffusion_single_turn_agent"):
+        with pytest.raises(ValueError, match="minimax_h3_token_id_native=True"):
             pipeline._ensure_prompt_text(request)
 
     def test_missing_prompt_ids_clear_stale_request_state(self):

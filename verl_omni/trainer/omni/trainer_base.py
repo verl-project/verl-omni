@@ -35,9 +35,13 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
-from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, create_colocated_worker_cls
+from verl.single_controller.ray import (
+    RayClassWithInitArgs,
+    RayWorkerGroup,
+    ResourcePoolManager,
+    create_colocated_worker_cls,
+)
 from verl.trainer.distillation import is_distillation_enabled
-from verl.trainer.ppo.ray_trainer import ResourcePoolManager
 from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.config import omega_conf_to_dataclass
@@ -214,10 +218,15 @@ class OmniPPOTrainer(PPOTrainer):
 
     def _validate_self_teacher_trainer_config(self) -> None:
         """Cross-section validation for self-distillation at trainer init (read-only)."""
+        trainer_mode = OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None)
+        if trainer_mode == "omni_colocate_async":
+            raise NotImplementedError(
+                "distillation.self_teacher is not supported with trainer.v1.trainer_mode='omni_colocate_async'. "
+                "Use omni_sync."
+            )
         self_cfg = self.distillation_config.self_teacher
         is_separate_async = (
-            OmegaConf.select(self.config, "trainer.v1.trainer_mode", default=None) == "omni_separate_async"
-            or getattr(self, "standalone_server_manager", None) is not None
+            trainer_mode == "omni_separate_async" or getattr(self, "standalone_server_manager", None) is not None
         )
         if self_cfg.teacher_source == "ema":
             if is_separate_async:
@@ -754,6 +763,7 @@ class OmniPPOTrainer(PPOTrainer):
                 mm_processor_kwargs=sample_mm_kwargs,
                 config=self_cfg,
                 max_prompt_tokens=per_sample_max_prompt,
+                reprompt_template=decision.reprompt_template,
             )
             if not reprompted.context_retained:
                 return _neutral_row(student_prompt_len, response_len)

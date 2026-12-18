@@ -31,7 +31,8 @@ from verl.utils import hf_tokenizer
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fs import copy_to_local
 
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import import_from_spec
 from verl_omni.workers.config.reward import RewardModelSpec, is_engine_backend
@@ -70,7 +71,7 @@ class _ScorerRuntimeStats:
         return vars(self).copy()
 
 
-def _future_error(error: Exception) -> Exception:
+def _future_error(error: BaseException) -> BaseException:
     # asyncio Futures reject StopIteration rather than delivering it to the
     # awaiting request. Preserve the scorer's error as the explicit cause.
     if isinstance(error, StopIteration):
@@ -80,18 +81,24 @@ def _future_error(error: Exception) -> Exception:
     return error
 
 
-async def _run_sync_owned(method, *args, **kwargs):
+async def _run_sync_owned(method, args, kwargs=None, *, settle_result=False):
     """Join a synchronous reward call even during global event-loop shutdown."""
     context = contextvars.copy_context()
 
     def forward():
         try:
-            return context.run(method, *args, **kwargs)
+            return context.run(method, *args, **(kwargs or {}))
         except StopIteration as error:
             # asyncio cannot chain StopIteration into its executor Future.
             raise _future_error(error) from error
 
-    return await await_owned(asyncio.get_running_loop().run_in_executor(None, forward))
+    future = asyncio.get_running_loop().run_in_executor(None, forward)
+    try:
+        return await await_owned(future, propagate=ArtifactContractError)
+    except asyncio.CancelledError:
+        if settle_result and not future.cancelled():
+            return future.result()
+        raise
 
 
 class EngineRouterClient:
@@ -236,8 +243,8 @@ class NativeRewardExecutor:
                 )
             self._inflight += 1
             self._idle.clear()
-            model = self._model
-        return await await_owned(self._infer_owned(model, args, kwargs))
+            inference = self._infer_owned(self._model, args, kwargs)
+        return await await_owned(inference, propagate=ArtifactContractError)
 
     async def _wake_up(self) -> None:
         async with self._lifecycle_lock:
@@ -321,7 +328,7 @@ class NativeRewardExecutor:
             if inspect.iscoroutinefunction(infer_fn):
                 result = await infer_fn(*args, **kwargs)
             else:
-                result = await _run_sync_owned(infer_fn, *args, **kwargs)
+                result = await _run_sync_owned(infer_fn, args, kwargs)
             return await result if inspect.isawaitable(result) else result
         finally:
             async with self._lock:
@@ -358,21 +365,23 @@ class NativeRewardExecutor:
         if self._supports_cpu_offload(self._model):
             await self._call(self._model.sleep)
         else:
-            await self._drop_model(self._model)
+            await self._drop_model()
 
     async def _sleep_legacy_model(self) -> None:
         """Park the frozen ``infer()`` adapter — dropped at post-window cleanup (#723)."""
         if self._supports_cpu_offload(self._model):
             await self._call(self._model.sleep)
         else:
-            await self._drop_model(self._model)
+            await self._drop_model()
 
-    async def _drop_model(self, model) -> None:
+    async def _drop_model(self) -> None:
         """Dispose weights that cannot be parked on the host; the microbatcher goes with them."""
-        self._model = None
+        model, self._model = self._model, None
         self._microbatcher = None
         self._close_failed = True
-        await self._dispose(model)
+        await self._close_model(model)
+        del model
+        gc.collect()
         self._close_failed = False
 
     async def _close(self) -> None:
@@ -384,49 +393,45 @@ class NativeRewardExecutor:
             async with self._lock:
                 self._awake = False
                 self._closed = True
-            # Detach and mark failed up front: any failure below must leave the
-            # accurate failed-cleanup state, not a resident model reporting closed.
-            model, self._model = self._model, None
             self._close_failed = True
-            if self._microbatcher is not None:
-                # Same ordering as sleep: unaccepted work fails before the idle wait.
-                await self._microbatcher.close()
-            await self._idle.wait()
-            await self._teardown(model)
+            await self._teardown()
             self._close_failed = False
 
     async def _fail_closed(self) -> None:
         async with self._lock:
             self._awake = False
             self._closed = True
-        model, self._model = self._model, None
-        if model is None and self._close_failed:
+        if self._model is None and self._close_failed:
             return
         self._close_failed = True
         try:
-            await self._teardown(model)
+            await self._teardown()
         except BaseException:
             logger.exception("Failed to clean up native reward model %s", self.spec.name)
         else:
             self._close_failed = False
 
-    async def _teardown(self, model) -> None:
-        """Close the microbatcher (scorer path), dispose the model, clear the accelerator cache."""
+    async def _teardown(self) -> None:
+        """Drain accepted work before taking the shared device lock for cleanup."""
+        model, self._model = self._model, None
         microbatcher, self._microbatcher = self._microbatcher, None
         if microbatcher is not None:
             await microbatcher.close()
+            del microbatcher  # Its bound score_batch method retains the model.
+        await self._idle.wait()
         async with self._forward_lock or nullcontext():
-            await self._dispose(model)
+            await self._close_model(model)
+            del model
+            gc.collect()
             if self.spec.device_type != "cpu":
                 _empty_accelerator_cache()
 
     @classmethod
-    async def _dispose(cls, model) -> None:
+    async def _close_model(cls, model) -> None:
         if model is not None:
             close = getattr(model, "close", None)
             if callable(close):
                 await cls._call(close)
-        gc.collect()
 
     @staticmethod
     def _supports_cpu_offload(model) -> bool:
@@ -436,7 +441,7 @@ class NativeRewardExecutor:
 
     @staticmethod
     async def _call(method, *args):
-        result = await method(*args) if inspect.iscoroutinefunction(method) else await _run_sync_owned(method, *args)
+        result = await method(*args) if inspect.iscoroutinefunction(method) else await _run_sync_owned(method, args)
         return await result if inspect.isawaitable(result) else result
 
     def _placement_device(self) -> torch.device:
@@ -562,74 +567,64 @@ class ScorerMicrobatcher:
             asyncio.get_running_loop().create_task(self._fail_pending([], dead=task))
 
     async def submit(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Submit one request and await its score dict.
+        """Queue a score request while the scorer is running.
 
-        Raises:
-            RuntimeError: admission stopped by :meth:`pause` (retry after wake)
-                or the microbatcher closed before this request was accepted —
-                including via a consumer that was cancelled.
-            asyncio.CancelledError: the caller left. A request not yet accepted
-                is withdrawn (never scored); an accepted one settles first —
-                its outcome is consumed — and the cancellation re-raises after.
+        Cancellation withdraws queued requests. Once a batch starts, the caller
+        waits for its score and reports any media contract error before cancellation.
         """
         self._bind_loop()
-        entry: tuple[dict[str, Any], asyncio.Future] | None = None
-        future: asyncio.Future | None = None
+        async with self._cond:
+            if self._state == "running" and self._consumer.done():
+                # A consumer cancelled before its first step settles nothing itself.
+                for _, done in self._settle_closed_locked([]):
+                    if not done.done():
+                        done.set_exception(RuntimeError(f"Reward scorer {self._name!r} consumer was cancelled"))
+                raise RuntimeError(f"Reward scorer {self._name!r} consumer was cancelled")
+            capacity_wait_started = None
+            try:
+                while self._state == "running" and len(self._queue) >= self._max_inflight:
+                    if capacity_wait_started is None:
+                        capacity_wait_started = perf_counter()
+                        self._stats.capacity_wait_requests += 1
+                    await self._cond.wait()
+            finally:
+                if capacity_wait_started is not None:
+                    self._stats.capacity_wait_seconds += perf_counter() - capacity_wait_started
+            if self._state == "paused":
+                raise RuntimeError(f"Reward scorer {self._name!r} is asleep; retry after wake_up")
+            if self._state == "closed":
+                raise RuntimeError(f"Reward scorer {self._name!r} is closed")
+            if self._state != "running":
+                raise RuntimeError(f"Reward scorer microbatcher {self._name!r} is not started")
+            future = asyncio.get_running_loop().create_future()
+            # A cancelled caller may leave the exception unread.
+            future.add_done_callback(lambda f: f.cancelled() or f.exception())
+            entry = (request, future)
+            self._queue.append(entry)
+            self._enqueued_at[future] = perf_counter()
+            self._stats.enqueued_requests += 1
+            self._stats.peak_queue_size = max(self._stats.peak_queue_size, len(self._queue))
+            self._cond.notify_all()
+
         try:
-            async with self._cond:
-                if self._state == "running" and self._consumer.done():
-                    # A consumer cancelled before its first step settles nothing itself.
-                    for _, done in self._settle_closed_locked([]):
-                        if not done.done():
-                            done.set_exception(RuntimeError(f"Reward scorer {self._name!r} consumer was cancelled"))
-                    raise RuntimeError(f"Reward scorer {self._name!r} consumer was cancelled")
-                capacity_wait_started = None
-                try:
-                    while self._state == "running" and len(self._queue) >= self._max_inflight:
-                        if capacity_wait_started is None:
-                            capacity_wait_started = perf_counter()
-                            self._stats.capacity_wait_requests += 1
-                        await self._cond.wait()
-                finally:
-                    if capacity_wait_started is not None:
-                        self._stats.capacity_wait_seconds += perf_counter() - capacity_wait_started
-                if self._state == "paused":
-                    raise RuntimeError(f"Reward scorer {self._name!r} is asleep; retry after wake_up")
-                if self._state == "closed":
-                    raise RuntimeError(f"Reward scorer {self._name!r} is closed")
-                if self._state != "running":
-                    raise RuntimeError(f"Reward scorer microbatcher {self._name!r} is not started")
-                future = asyncio.get_running_loop().create_future()
-                # An abandoned (caller-cancelled) future never awaits its exception;
-                # marking it retrieved at creation keeps every settlement site plain.
-                future.add_done_callback(lambda f: f.cancelled() or f.exception())
-                entry = (request, future)
-                self._queue.append(entry)
-                self._enqueued_at[future] = perf_counter()
-                self._stats.enqueued_requests += 1
-                self._stats.peak_queue_size = max(self._stats.peak_queue_size, len(self._queue))
-                self._cond.notify_all()
-            # Shielded: a caller cancel must not cancel the future itself — it
-            # is the settlement signal an accepted request waits on.
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            # Unaccepted work is withdrawn; accepted work settles before the
-            # cancellation re-raises — the boundary is the consumer's dequeue.
-            if entry is not None:
-                if not await self._withdraw_owned(entry):
-                    try:
-                        await await_owned(future)
-                    except BaseException:
-                        pass
+            await self._cancel_submission(entry)
             raise
 
-    async def _withdraw_owned(self, entry: tuple[dict[str, Any], asyncio.Future]) -> bool:
-        """Withdrawal that repeated caller cancellation cannot abort."""
+    async def _cancel_submission(self, entry: tuple[dict[str, Any], asyncio.Future]) -> None:
+        """Withdraw queued work or wait for a request already owned by the scorer."""
         while True:
             try:
-                return await self._withdraw(entry)
+                if await self._withdraw(entry):
+                    return
+                break
             except asyncio.CancelledError:
                 continue
+        _, future = entry
+        _, error, _ = await settle_owned(future)
+        if isinstance(error, ArtifactContractError):
+            raise error
 
     async def _withdraw(self, entry: tuple[dict[str, Any], asyncio.Future]) -> bool:
         """Remove a queued-but-unaccepted entry; False once the consumer dequeues it."""
@@ -758,8 +753,6 @@ class ScorerMicrobatcher:
                     results = await self._forward([request for request, _ in batch])
                 finally:
                     self._stats.forward_seconds += perf_counter() - forward_started
-            if asyncio.current_task().cancelling():
-                raise asyncio.CancelledError
             if not isinstance(results, list | tuple) or len(results) != len(batch):
                 raise ValueError(
                     f"score_batch for {self._name!r} must return one entry per request in input order, "
@@ -770,27 +763,29 @@ class ScorerMicrobatcher:
             self._stats.failed_batches += 1
             # A scorer may translate or suppress cancellation while cleaning up.
             # The consumer still owns its requested cancellation after it settles.
-            if asyncio.current_task().cancelling():
+            if asyncio.current_task().cancelling() and not isinstance(error, ArtifactContractError):
                 raise asyncio.CancelledError from error
             if isinstance(error, asyncio.CancelledError):
                 failure = RuntimeError(f"Reward scorer {self._name!r} cancelled its batch")
                 failure.__cause__ = error
                 error = failure
             logger.error("Reward scorer %r microbatch failed", self._name, exc_info=error)
-            for _, future in batch:
-                if not future.done():
-                    self._stats.failed_requests += 1
-                    future.set_exception(error)
-            return
-        failed_slot = any(isinstance(result, Exception) for result in results)
+            results = [error] * len(batch)
+        else:
+            self._stats.failed_batches += bool(
+                asyncio.current_task().cancelling() or any(isinstance(result, BaseException) for result in results)
+            )
+        cancelled = asyncio.current_task().cancelling()
         for (_, future), result in zip(batch, results, strict=True):
-            if isinstance(result, Exception) and not future.done():
+            if cancelled and not isinstance(result, ArtifactContractError):
+                continue
+            if isinstance(result, BaseException):
                 self._stats.failed_requests += 1
                 future.set_exception(_future_error(result))
-            elif not future.done():
+            else:
                 future.set_result(result)
-        if failed_slot:
-            self._stats.failed_batches += 1
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _forward(self, requests: list[dict[str, Any]]) -> list[Any]:
         if self._is_async:
@@ -798,7 +793,7 @@ class ScorerMicrobatcher:
         else:
             # Keep the thread owned through consumer cancellation and loop shutdown,
             # so weights are never offloaded under a live forward.
-            result = await _run_sync_owned(self._score_batch, requests)
+            result = await _run_sync_owned(self._score_batch, (requests,), settle_result=True)
         return await result if inspect.isawaitable(result) else result
 
 
