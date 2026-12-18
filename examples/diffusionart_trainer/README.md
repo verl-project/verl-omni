@@ -1,6 +1,6 @@
 # DiffusionART Trainer
 
-Last updated: 12/17/2026
+Last updated: 12/18/2026
 
 This example post-trains `Qwen/Qwen-Image` with
 [DiffusionART](../../docs/algo/diffusionart.md) (aggregation-first reward
@@ -15,8 +15,8 @@ adapter is updated. There is no likelihood ratio, no differentiable reward, no E
 schedule and no KL term.
 
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
-> smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests only and
-> has not been run on a GPU. See [Validation status](#validation-status).
+> smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and two
+> short GPU runs of the path (at most two steps). See [Validation status](#validation-status).
 
 An [LTX-2.3 text-to-audio-video recipe](#ltx-23-text-to-audio-video) follows the
 Qwen-Image one.
@@ -150,13 +150,17 @@ memory (the per-rank mini batch of `16` samples must stay divisible by it).
   through `b51e6ec`, 2026-10-30, the last reference commit compared).
 - GPU: the GPU smoke entry (tiny Qwen-Image, on the NFT engine) passed in this
   repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin.
-- LTX-2.3: CPU tests only
+- LTX-2.3: CPU tests
   (`tests/pipelines/test_ltx2_diffusion_art_adapter_on_cpu.py`,
   `tests/pipelines/test_ltx2_diffusion_art_training_on_cpu.py`,
   `tests/pipelines/test_ltx2_diffusion_art_recipe_on_cpu.py`, which composes
   and validates the launcher's exact arguments, and the audio-video cases of
-  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe
-  has not been run on a GPU, and there is no GPU smoke entry because the
+  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe also
+  ran on one 8×H200 node on 2026-12-18: two training steps at 8 prompts × 8
+  samples, and validation before training plus one training step as shipped
+  (2048 s for the step, about 40 GB per GPU during the actor update, 62 GB
+  peak during the rollout). That shows the path works, not that rewards
+  improve. There is no GPU smoke entry because the
   repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
   runs made in October 2026 used an earlier implementation and predate the
   per-prompt update split, the zero-signal restoration, the neutral STG default
