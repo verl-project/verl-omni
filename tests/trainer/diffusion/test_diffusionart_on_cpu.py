@@ -816,6 +816,27 @@ def test_segment_rewards_centre_each_function_per_prompt_and_route_it_by_name():
     torch.testing.assert_close(DiffusionARTLoss._segment_rewards(batch, scalar, make_config(), 1), scalar[:, None])
 
 
+def test_segment_rewards_read_scores_from_the_rows_of_agent_loop_scoring():
+    reward_functions = {
+        "look": {"routing_weights": {"video": 1.0, "audio": 0.0}},
+        "sound": {"routing_weights": {"video": 0.0, "audio": 1.0}},
+    }
+    scores = {"look": [0.0, 2.0, 1.0, 5.0], "sound": [4.0, 0.0, 3.0, 3.0]}
+    uid = ["a", "a", "b", "b"]
+    config = make_av_config(reward_functions, norm_adv_by_std_in_grpo=False)
+    expected = DiffusionARTLoss._segment_rewards(make_av_rollout_batch(scores, uid), torch.zeros(4), config, 2)
+
+    batch = make_av_rollout_batch(scores, uid)
+    columns = {f"reward/{name}": batch.non_tensor_batch.pop(f"reward/{name}") for name in scores}
+    rows = [{key: float(values[i]) for key, values in columns.items()} for i in range(4)]
+    batch.non_tensor_batch["reward_extra_info"] = np.array(rows, dtype=object)
+    torch.testing.assert_close(DiffusionARTLoss._segment_rewards(batch, torch.zeros(4), config, 2), expected)
+
+    del rows[1]["reward/sound"]
+    with pytest.raises(ValueError, match=r"reward/<name>.*\['sound'\]"):
+        DiffusionARTLoss._segment_rewards(batch, torch.zeros(4), config, 2)
+
+
 def test_prepare_actor_batch_rejects_audio_video_latents_without_routed_scores():
     with pytest.raises(ValueError, match=r"reward/<name>.*\['sound'\]"):
         DiffusionARTLoss.prepare_actor_batch(
