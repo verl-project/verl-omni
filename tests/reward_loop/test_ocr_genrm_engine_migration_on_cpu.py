@@ -464,6 +464,9 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
     assert base.enable is False
     assert base.model_path is None
     assert base.enable_resource_pool == case.enable_resource_pool
+    assert streaming_reward_enabled(config) is (
+        case.case_id in {"flowgrpo_sd35", "diffusionopd_sd35_ocr_distill", "diffusionopd_sd35_mopd"}
+    )
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
     assert config.reward.aggregation == "weighted_sum"
     assert config.reward.custom_reward_function.path is None
