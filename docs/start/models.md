@@ -329,7 +329,7 @@ default to FSDP2. The synchronous V1 launcher supports VeOmni on Ascend with
 | DiffusionNFT (T2VA LoRA, Ascend NPU) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh` | 16×NPU (FSDP=8, TP=4, CPU offload) |
 | DiffusionNFT (FL2VA LoRA) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_fl2va_lora.sh` | 8×GPU (TP=4) |
 | DiffusionNFT (Ref2VA LoRA) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_ref2va_lora.sh` | 8×GPU (TP=4) |
-| [DiffusionART](../algo/diffusionart.md) (T2VA LoRA, V1 sync) | `examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh` | 8×GPU (TP=2, planned) |
+| [DiffusionART](../algo/diffusionart.md) (T2VA LoRA, V1 sync) | `examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh` | 8×GPU (TP=2) |
 
 **Reward models:** CLAP and ImageBind (audio-video alignment), same pair as LTX-2.3.
 The DiffusionART recipe uses the five OmniNFT rewards of LTX-2.3 instead

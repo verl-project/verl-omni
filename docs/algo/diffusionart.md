@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/30/2026.
+Last updated: 12/31/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -404,13 +404,22 @@ per-prompt update split, the zero-signal restoration, the neutral STG default
 and the move to the NFT engine, so they do not validate this code.
 
 The MiniMax-H3 adapters, the per-modality flow times and the recipe are covered
-by CPU tests only (`tests/pipelines/test_minimax_h3_diffusion_art_*_on_cpu.py`,
-including the NFT engine path on a toy transformer, a test that binds the
+by CPU tests (`tests/pipelines/test_minimax_h3_diffusion_art_*_on_cpu.py`,
+including the NFT engine path on a toy transformer, tests that bind the
 arguments of the recorded sampling pass to the installed vLLM-Omni signatures
-and a test that composes and validates the launcher's exact arguments). They
-have not been run on a GPU, with a real or a tiny checkpoint. A GPU smoke entry
-on the tiny-random checkpoint is registered
-(`tests/special_e2e/run_diffusionart_minimax_h3.sh`) and has not run yet.
+and compare them with those of the official pass, and a test that composes and
+validates the launcher's exact arguments), by a
+GPU smoke entry on the tiny-random checkpoint
+(`tests/special_e2e/run_diffusionart_minimax_h3.sh`, passed on 4 and on 8 H200
+GPUs on 2026-12-18) and by two short runs with the real checkpoint on one
+8×H200 node on 2026-12-18: two training steps at 8 prompts × 8 samples, and
+validation before training plus one training step of the recipe as shipped
+(512 clips: 2717 s for the step, about 62 GB per GPU during the actor update,
+76 GB peak during the rollout). These runs show that the path works and what a
+step costs; they are too short to show that rewards improve, and they predate
+the vLLM-Omni and verl pin upgrades of late December 2026 (not repeated on the
+new pins). The recipe's learning rate is the DiffusionNFT recipe's and is not
+tuned for DiffusionART.
 MiniMax-H3 runs made in October 2026 used an earlier
 implementation (one scalar reward for both modalities, the legacy trainer) and
 do not validate this code.
