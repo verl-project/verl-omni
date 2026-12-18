@@ -19,10 +19,10 @@ Fail CI if any function or class that is publicly exported via
 Usage
 -----
   # Check specific modules or packages
-  python check_docstrings.py mypkg.core mypkg.utils
+  python check_api_docs.py mypkg.core mypkg.utils
 
   # Check an entire source tree (all top-level packages under cwd)
-  python check_docstrings.py
+  python check_api_docs.py
 """
 
 from __future__ import annotations

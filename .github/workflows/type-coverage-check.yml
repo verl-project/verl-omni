@@ -1,6 +1,17 @@
 name: type_coverage_check
 
 on:
+  push:
+    branches:
+      - main
+      - v0.*
+    paths:
+      - "**/*.py"
+      - pyproject.toml
+      - .github/triton_cpu_pin.txt
+      - .github/verl_pin.txt
+      - .github/vllm_omni_pin.txt
+      - .github/workflows/type-coverage-check.yml
   pull_request:
     branches:
       - main
@@ -16,14 +27,17 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   type_coverage_check:
-    if: contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
+    if: >-
+      (github.event_name != 'pull_request' &&
+       github.event.before != '0000000000000000000000000000000000000000') ||
+      contains(github.event.pull_request.labels.*.name, 'ci')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -51,6 +65,8 @@ jobs:
           printf 'datasets>=2.20.0\n' | uv pip install --override - --python "$(command -v python)" \
             --constraint .github/triton_cpu_pin.txt -e ".[veomni]"
       - name: Run type annotation coverage check
-        run: python3 tests/special_sanity/type_coverage_check.py
+        env:
+          TYPE_COVERAGE_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
+        run: python3 tests/special_sanity/type_coverage_check.py --base "$TYPE_COVERAGE_BASE"
       - name: Run docstring coverage check
         run: python3 tests/special_sanity/check_api_docs.py verl_omni

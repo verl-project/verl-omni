@@ -177,7 +177,7 @@ jobs:
 
       - name: Upload L3 baseline staging artifact
         if: steps.baseline.outputs.found == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.BASELINE_STAGING_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: ${{ env.OUTPUT_ROOT }}/baseline
@@ -238,7 +238,7 @@ jobs:
 
       - name: Download L3 baseline from setup job
         if: needs.setup.outputs.baseline-found == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ env.BASELINE_STAGING_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: ${{ env.OUTPUT_ROOT }}/baseline
@@ -291,7 +291,7 @@ jobs:
 
       - name: Upload current nightly artifacts
         if: always() && env.RUN_MODE == 'nightly'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.CURRENT_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: |
@@ -301,7 +301,7 @@ jobs:
 
       - name: Upload baseline artifact
         if: success() && env.RUN_MODE == 'baseline'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.BASELINE_ARTIFACT_NAME }}
           path: |
@@ -311,7 +311,7 @@ jobs:
 
       - name: Upload reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.REPORT_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: |

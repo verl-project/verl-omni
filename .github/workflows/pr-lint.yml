@@ -63,6 +63,9 @@ jobs:
           uvx --python 3.12 pre-commit run check-pr-lint --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA" || status=1
           uvx --python 3.12 pre-commit run ruff --all-files --show-diff-on-failure || status=1
           uvx --python 3.12 pre-commit run ruff-format --all-files --show-diff-on-failure || status=1
+          uvx --python 3.12 pre-commit run mypy --all-files || status=1
+          uvx --python 3.12 pre-commit run check-docs-time-info --all-files || status=1
+          uvx --python 3.12 pre-commit run check-docstrings --all-files || status=1
           uvx --python 3.12 pre-commit run check-license --all-files || status=1
           uvx --python 3.12 pre-commit run validate-structure --all-files || status=1
           uvx --python 3.12 pre-commit run check-device-api-usage --all-files || status=1
@@ -76,3 +79,5 @@ jobs:
           tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py
           tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py
           tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
+          tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py
+          tests/special_sanity/test_type_coverage_check.py

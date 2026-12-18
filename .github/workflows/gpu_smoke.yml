@@ -11,6 +11,9 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
@@ -31,6 +34,9 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
