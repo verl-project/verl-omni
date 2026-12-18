@@ -128,6 +128,13 @@
     <td>✅ 已支持</td>
   </tr>
   <tr>
+    <td><a href="examples/diffusionnft_trainer/qwen_image_21/README.md">Qwen-Image 2.1</a></td>
+    <td>扩散生成模型</td>
+    <td>文本 → 图像、文本 + 图像 → 图像</td>
+    <td>DiffusionNFT (LoRA)</td>
+    <td>✅ 已支持</td>
+  </tr>
+  <tr>
     <td>Wan2.2</td>
     <td>扩散生成模型</td>
     <td>文本 → 视频</td>
