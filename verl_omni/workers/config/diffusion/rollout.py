@@ -274,6 +274,16 @@ class DiffusionRolloutConfig(BaseConfig):
         if self.prompt_embed_cache_size <= 0:
             raise ValueError(f"prompt_embed_cache_size must be positive, got {self.prompt_embed_cache_size}.")
 
+        algo = self.algo
+        if algo is not None and algo.sde_type == "cps" and algo.sde_window_size is not None and algo.sde_window_range:
+            num_inference_steps = self.pipeline.num_inference_steps
+            if algo.sde_window_range[1] >= num_inference_steps:
+                raise ValueError(
+                    "The final CPS denoising step adds no noise and cannot be a training timestep: "
+                    f"algo.sde_window_range[1] must be < pipeline.num_inference_steps ({num_inference_steps}) "
+                    f"when algo.sde_type is 'cps', got sde_window_range={list(algo.sde_window_range)}."
+                )
+
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm_omni":
                 raise NotImplementedError(
