@@ -66,7 +66,9 @@ The audio managers pass no `solution_image`. Both supply `data_source`,
 integer rate — and `MultiAudioRewardManager` adds it only to a term whose
 signature declares that parameter. A scorer that requires `solution_image`
 raises `TypeError` under either; an optional `MultiAudioRewardManager` term
-then contributes `0.0`.
+then contributes `0.0`. A native scorer that also requires `reward_model`
+is the exception: its arguments are bound before the term runs, so a missing
+`solution_image` raises `ValueError` and the run fails.
 
 - **`async` is optional.** Managers detect it with `inspect.iscoroutinefunction` and
   push sync scorers to an executor. Write whichever fits.

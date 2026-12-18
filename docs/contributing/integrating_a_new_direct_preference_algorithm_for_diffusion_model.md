@@ -205,8 +205,8 @@ algorithm-agnostic ([trainer rules](../../.agents/rules/trainer.md)).
 Set, for the family you extend:
 
 ```bash
-actor_rollout_ref.model.model_type=diffusion_nft_model   # online algorithms
-actor_rollout_ref.model.model_type=diffusion_dpo_model   # offline DPO
+actor_rollout_ref.model.model_type=diffusion_nft_model   # DiffusionNFT, DGPO, CRD, AWM, DiffusionART
+actor_rollout_ref.model.model_type=diffusion_dpo_model   # DPO, offline and online
 ```
 
 ---

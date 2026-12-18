@@ -10,7 +10,11 @@ config — there is no code registration step for the flat free-function scorers
 The class-based `scorers/` package (`pkg://...scorers.<name>`) is the exception:
 a new `RewardScorer` subclass carries `@register_scorer("<name>")`, which runs
 when `scorers/__init__.py` imports its module, so it also needs one import line
-there; the import alone registers nothing.
+there; the import alone registers nothing. Registration only makes the class
+resolvable. A run selects it through a named native model
+(`reward.models.<name>.executor.model`) that a reward term submits to; the
+[reward-scorer guide](../../../docs/contributing/integrating_a_reward_scorer.md#selecting-a-class-based-scorer-from-config)
+shows the keys.
 
 The signature, return, failure, and caching contracts live in the
 [reward rule](../../rules/reward.md); read it first, this skill does not repeat it.

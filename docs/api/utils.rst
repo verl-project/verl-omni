@@ -28,9 +28,11 @@ skipped) so adapter-declared frozen subtrees stay unsharded.
 ``layer_prefixes``, and FSDP wrapper-token name cleaning.
 ``export_fsdp_lora_adapter`` and ``fsdp_summon_full_params`` are local
 helpers: the first exports a PEFT adapter from a sharded FSDP checkpoint
-without instantiating the model, the second summons unsharded parameters on
-FSDP1 and FSDP2 alike; on FSDP2 it summons each nested ``fully_shard``
-submodule, so a module that is itself the only FSDP2 root stays sharded.
+without instantiating the model, the second wraps the parameters of an FSDP
+module in the ``summon_full_params`` context. On an FSDP2 model it applies
+that FSDP1 context to each nested ``fully_shard`` submodule and skips the
+root; the FSDP1 context does not unshard FSDP2 parameters, so the helper
+never unshards an FSDP2 model.
 
 .. autofunction:: verl_omni.utils.fsdp_utils.apply_fsdp2
 .. autofunction:: verl_omni.utils.fsdp_utils.collect_lora_params

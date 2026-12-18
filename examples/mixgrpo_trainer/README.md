@@ -27,6 +27,7 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository:
 Place the raw dataset under `$WORKSPACE/data/ocr` (where `WORKSPACE` defaults to `$HOME`), then preprocess it into parquet files:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
   --input_dir $WORKSPACE/data/ocr \
   --output_dir $WORKSPACE/data/ocr/qwen_image
