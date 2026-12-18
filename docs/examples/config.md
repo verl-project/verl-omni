@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/16/2026
+Last updated: 12/17/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -631,6 +631,10 @@ Which loss block is active depends on `algorithm.trainer_type`:
 ### `trainer.v1`
 
 - `trainer.v1.trainer_mode`: Omni recipes set `omni_sync` (vs diffusion `sync` / async placeholders).
+- `trainer.v1.watchdog.*`: Disabled by default in `omni_trainer.yaml` and `omni_megatron_trainer.yaml`.
+  On Omni V1, `enable_nonfinite_grad` and `max_staleness` read live metrics; `reward_zero_grad` and
+  `ratio_out_of_bounds` stay off because Omni V1 does not emit their inputs. See {doc}`../start/diffusion_v1`
+  for shared watchdog semantics.
 
 ---
 

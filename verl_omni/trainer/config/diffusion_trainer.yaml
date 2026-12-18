@@ -284,6 +284,15 @@ trainer:
       # Minimum accepted observations between alerts for recovered/recurrent episodes.
       cooldown_steps: 20
 
+      # Warn immediately on a nonfinite gradient norm.
+      enable_nonfinite_grad: true
+
+      # Warn on sustained flat group rewards with near-zero gradients. null enables only for ratio-producing diffusion losses.
+      enable_reward_zero_grad: null
+
+      # Warn when the mean policy ratio stays outside the configured bounds. null enables only for ratio-producing diffusion losses.
+      enable_ratio_out_of_bounds: null
+
       # Maximum per-prompt reward std for the joint flat-reward/zero-gradient warning.
       reward_std_max: 1.0e-8
 

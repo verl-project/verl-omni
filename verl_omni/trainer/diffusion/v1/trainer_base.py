@@ -15,7 +15,6 @@
 import logging
 import math
 import os
-import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
@@ -24,7 +23,7 @@ from dataclasses import replace
 from functools import cached_property
 from numbers import Integral
 from pprint import pprint
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import ray
@@ -102,7 +101,6 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
@@ -111,6 +109,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
@@ -133,6 +132,8 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_RATIO_LOSS_MODES = frozenset({"flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"})
 
 
 def _tq_supports_checkpoint() -> bool:
@@ -262,11 +263,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.timing_raw = {}
         self.curr_step_profile = False
         self._init_profile_state()
-        watchdog_config = dict(config.trainer.v1.get("watchdog", {}))
-        watchdog_enabled = watchdog_config.pop("enabled", False)
-        if not isinstance(watchdog_enabled, bool):
-            raise ValueError("trainer.v1.watchdog.enabled must be a boolean")
-        self._training_watchdog = TrainingWatchdog(loss_mode=loss_mode, **watchdog_config) if watchdog_enabled else None
+        default_ratio_rules = loss_mode in _RATIO_LOSS_MODES
+        self._training_watchdog = build_training_watchdog(
+            config,
+            defaults={
+                "enable_reward_zero_grad": default_ratio_rules,
+                "enable_ratio_out_of_bounds": default_ratio_rules,
+            },
+        )
 
     def _build_replay_buffer(self) -> ReplayBuffer:
         sampler_config = self.config.trainer.v1.sampler
@@ -635,23 +639,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 sidecar.clear()
             self._cleanup_active_profiling()
 
-    def _report_training_watchdog(self, metrics: dict) -> None:
+    def _report_training_watchdog(self, metrics: dict[str, Any]) -> None:
         if self._training_watchdog is None:
             return
-        started = time.perf_counter()
-        alerts, diagnostics = self._training_watchdog.observe(self.global_steps, metrics)
-        for alert in alerts:
-            logger.warning(
-                "Training watchdog rule=%s step=%d window=[%d,%d] observations=%d evidence=%s",
-                alert.rule,
-                alert.step,
-                alert.first_step,
-                alert.last_step,
-                alert.observations,
-                alert.evidence,
-            )
-        metrics.update(diagnostics)
-        metrics["watchdog/processing_time_s"] = time.perf_counter() - started
+        report_training_watchdog(self._training_watchdog, self.global_steps, metrics, logger)
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         """Feed one train batch and run ``parameter_sync_step`` local updates."""
