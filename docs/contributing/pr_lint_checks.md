@@ -53,7 +53,8 @@ uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.
   tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py \
   tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py \
   tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py \
-  tests/special_sanity/test_check_pr_description.py
+  tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py \
+  tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py
 ```
 
 ## Rule Catalog

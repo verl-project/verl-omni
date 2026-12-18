@@ -15,6 +15,7 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -38,6 +39,7 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt

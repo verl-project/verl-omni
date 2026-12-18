@@ -21,7 +21,7 @@ import re
 NUM_LINES = 5
 
 OVERVIEW_HEADING = "### What does this PR do?"
-HEADING = re.compile(r"^#{1,6}\s")
+HEADING = re.compile(r"^ {0,3}#{1,3}\s")
 
 
 # Custom exception types for clear error handling
@@ -71,7 +71,7 @@ def load_pr_body(event_path):
 def overview_content(body, template_lines):
     """
     Return the overview section's non-blank lines that are not template text,
-    or None when the section is absent.
+    or None when the section is absent. Subheadings deeper than level 3 stay part of the overview.
     """
     lines = body.splitlines()
     start = next((i for i, line in enumerate(lines) if line.strip() == OVERVIEW_HEADING), None)

@@ -17,7 +17,14 @@
 from pathlib import Path
 
 import pytest
-from check_pr_description import NUM_LINES, OVERVIEW_HEADING, PRDescriptionError, check_pr_description, load_template
+from check_pr_description import (
+    NUM_LINES,
+    OVERVIEW_HEADING,
+    PRDescriptionError,
+    check_pr_description,
+    load_template,
+    overview_content,
+)
 
 TEMPLATE = Path(__file__).resolve().parents[2] / ".github" / "PULL_REQUEST_TEMPLATE.md"
 
@@ -37,6 +44,13 @@ def test_placeholder_only_overview_fails() -> None:
     assert [line.strip() for line in body.splitlines()[:NUM_LINES]] != template_lines
     with pytest.raises(PRDescriptionError, match="placeholder"):
         check_pr_description(body, template_lines)
+
+
+def test_subsection_inside_the_overview_passes() -> None:
+    body = f"{OVERVIEW_HEADING}\n\n#### Summary\n\nFixes rollout recovery.\n\n### Checklist Before Starting\n"
+    template_lines = _template_lines()
+    check_pr_description(body, template_lines)
+    assert overview_content(body, template_lines) == ["#### Summary", "Fixes rollout recovery."]
 
 
 def test_real_description_passes() -> None:

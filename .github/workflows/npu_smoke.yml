@@ -14,6 +14,7 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt
@@ -34,6 +35,7 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt

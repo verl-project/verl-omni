@@ -26,7 +26,7 @@ on:
       - .github/workflows/type-coverage-check.yml
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -37,7 +37,7 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' &&
        github.event.before != '0000000000000000000000000000000000000000') ||
-      contains(github.event.pull_request.labels.*.name, 'ci')
+      contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -66,7 +66,7 @@ jobs:
             --constraint .github/triton_cpu_pin.txt -e ".[veomni]"
       - name: Run type annotation coverage check
         env:
-          TYPE_COVERAGE_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
+          TYPE_COVERAGE_BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: python3 tests/special_sanity/type_coverage_check.py --base "$TYPE_COVERAGE_BASE"
       - name: Run docstring coverage check
         run: python3 tests/special_sanity/check_api_docs.py verl_omni
