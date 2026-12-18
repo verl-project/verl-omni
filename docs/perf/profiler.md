@@ -1,6 +1,6 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
-Last updated: 12/16/2026.
+Last updated: 12/18/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -41,7 +41,7 @@ global_profiler:
   tool: null                     # one of: nsys, npu, torch, torch_memory (null disables)
   steps: null                    # e.g. [1, 2, 5]
   perf_profiler_trigger:
-    enabled: false               # Diffusion V1 sync only
+    enabled: false               # Diffusion V1 sync and Omni V1 sync
   profile_continuous_steps: False
   save_path: outputs/profile
   relocate_results: False
@@ -115,7 +115,7 @@ for finish-command timing.
 
 Use plain `key=value` overrides for fields in the composed config. For the
 trigger's built-in tuning options, use the append syntax shown in
-[Step-time regression profiler trigger](#step-time-regression-profiler-trigger-diffusion-v1-sync).
+[Step-time regression profiler trigger](#step-time-regression-profiler-trigger).
 
 ## Quick recipes
 
@@ -511,10 +511,10 @@ the actor's `analysis=True` does not configure rollout parsing.
 - [Ascend profiling guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/dev_guide/performance/ascend_profiling.rst)
   explains collection levels, Agent Loop profiling, and trace analysis.
 
-## Step-time regression profiler trigger (Diffusion V1 sync)
+## Step-time regression profiler trigger
 
-Once you have configured profiling for a synchronous Diffusion V1 run, add
-this override to enable one-step captures after sustained slowdowns.
+For Diffusion V1 (`sync`) and Omni V1 (`omni_sync`), add this override to
+capture one step after a sustained slowdown. Async modes reject the trigger.
 
 ```bash
 global_profiler.perf_profiler_trigger.enabled=true
@@ -526,8 +526,9 @@ matches the global tool and an active role.
 
 | Role | Profiler configuration |
 | --- | --- |
-| Train, reference policy, and colocated teacher | `actor_rollout_ref.actor.profiler` |
-| Dedicated teacher (`distillation.nnodes > 0`) | `actor_rollout_ref.ref.profiler` |
+| Train, colocated reference policy, and colocated Diffusion teacher | `actor_rollout_ref.actor.profiler` |
+| Dedicated Diffusion teacher (`distillation.nnodes > 0`) or standalone Omni reference policy | `actor_rollout_ref.ref.profiler` |
+| Omni critic | `critic.profiler` |
 | Rollout | `actor_rollout_ref.rollout.profiler` with `torch` or `npu` and `tool_config.<tool>.discrete=true` |
 
 Roles that share a worker group share a capture. Rollout uses the backend's
@@ -562,13 +563,15 @@ To override a built-in default, append
 | `step_metric` | `timing_s/step` | Timing metric to compare. |
 | `require_in_scope_phase` | `true` | Reject slowdowns dominated by post-step phases. |
 
-The fingerprint uses the trainer type, train batch size, observed image count,
-rollout count, resolution, frame count, and denoising steps when available.
+Both trainers compare batch size and rollouts per prompt. Diffusion also tracks
+trainer type, observed image count, resolution, frame count, and denoising steps.
+Omni tracks prompt and response length limits and the parameter sync interval.
 A change resets the comparison windows. Checkpoint, validation, and rollout
 failure refill steps, missing or invalid step timing, and a changed
 fingerprint each produce an insufficient-evidence result. `timing_s/step`
-includes post-step checkpoint and weight-sync work. The trace window wraps
-`step()`, and rollout collection can end at sampling.
+includes checkpoint and weight-sync work. Rollout collection can end at sampling.
+Omni counts value estimation, critic updates, and self-teacher scoring as
+in-step phases.
 By default, the trigger declines a capture when the selected metric measures
 a post-step phase or when the summed positive checkpoint, weight-sync, and
 validation deltas exceed the summed positive in-step phase deltas. Each phase

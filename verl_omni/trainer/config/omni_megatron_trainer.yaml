@@ -217,6 +217,15 @@ distillation:
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
       _target_: verl_omni.workers.config.omni.distillation.OmniDistillationTeacherModelConfig
 
+# Profiler settings inherited from verl.
+global_profiler:
+
+  # Optional step-time regression trigger for Omni V1 sync.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
+
 # Trainer configuration.
 trainer:
 

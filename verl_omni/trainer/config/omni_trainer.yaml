@@ -65,6 +65,15 @@ actor_rollout_ref:
       # Save only LoRA model weights with the FSDP checkpoint saver.
       save_lora_only: false
 
+# Profiler settings inherited from verl.
+global_profiler:
+
+  # Optional step-time regression trigger for Omni V1 sync.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
+
 # Trainer configuration.
 trainer:
 
