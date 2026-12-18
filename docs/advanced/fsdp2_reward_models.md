@@ -106,7 +106,12 @@ Trainer finalization closes reward resources and the transfer queue on both succ
 
 The CPU regressions in `tests/reward_loop/test_native_fsdp_integration_on_cpu.py` cover configuration,
 construction rollback, cancellation and shutdown without starting Ray or loading model weights.
-GPU parity, fault-injection and end-to-end training evidence are recorded in
+The opt-in `tests/reward_loop/test_native_fsdp.py` compares raw features and scores against an unsharded model,
+checks reload and verifies cleanup after rank loss. Set `FSDP_CLIPSCORE_MODEL` to a local CLIP checkpoint,
+or set both `FSDP_PICKSCORE_MODEL` and `FSDP_PICKSCORE_PROCESSOR`. Expose two or four GPUs and run
+`python -m pytest tests/reward_loop/test_native_fsdp.py -k accelerator`. Hide GPUs and use `-k cpu` for two Gloo pairs.
+
+The original PickScore training and fault-injection results are recorded in
 [PR #855](https://github.com/verl-project/verl-omni/pull/855).
 
 Run the CPU regressions from the repository root:
