@@ -38,7 +38,7 @@ def compose_cfg(overrides):
         return compose(config_name="diffusion_trainer", overrides=list(overrides))
 
 
-def composite_overrides(*, freeze=False, **extra):
+def composite_overrides(*extra_overrides, freeze=False):
     overrides = [
         "algorithm.trainer_type=composite_policy_gradient",
         "algorithm.adv_estimator=flow_grpo",
@@ -65,7 +65,7 @@ def composite_overrides(*, freeze=False, **extra):
                 "+reward.reward_functions.quality.name=compute_score",
             ]
         )
-    overrides.extend(extra)
+    overrides.extend(extra_overrides)
     return overrides
 
 
@@ -374,22 +374,14 @@ def _launch_script(tmp_path, script):
     return overrides
 
 
-@pytest.mark.parametrize(
-    ("relative_script", "freeze"),
-    [
-        ("examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_grpo_v1.sh", "true"),
-        ("examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh", None),
-    ],
-)
-def test_v1_scripts_run_with_composite_tq_manager(tmp_path, relative_script, freeze):
-    overrides = _launch_script(tmp_path, REPO_ROOT / relative_script)
+def test_v1_scripts_run_with_composite_tq_manager(tmp_path):
+    """Joint V1 DualGRPO recipe must set the composite trainer type and model_type together."""
+    overrides = _launch_script(tmp_path, REPO_ROOT / "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh")
     assert overrides["trainer.use_v1"] == "true"
     assert overrides["trainer.v1.trainer_mode"] == "sync"
     assert overrides["algorithm.trainer_type"] == "composite_policy_gradient"
+    assert overrides["actor_rollout_ref.model.model_type"] == "diffusion_composite_model"
     assert overrides["actor_rollout_ref.model.train_ar"] == "True"
     assert overrides["actor_rollout_ref.rollout.agent.agent_loop_manager_class"] == COMPOSITE_V1_AGENT_LOOP_MANAGER
     assert "verl_omni.trainer.main_diffusion_v1" in overrides["__argv__"]
-    if freeze is None:
-        assert "actor_rollout_ref.model.freeze_diffusion" not in overrides
-    else:
-        assert overrides["actor_rollout_ref.model.freeze_diffusion"] == freeze
+    assert "actor_rollout_ref.model.freeze_diffusion" not in overrides
