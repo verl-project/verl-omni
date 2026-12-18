@@ -494,37 +494,65 @@ Its contract, in brief:
   composite output contract — one AR result plus its diffusion samples per
   row — or the worker's unpack fails).
 - `rollout.m` is the AR repeat count. The loop emits one AR output per input
-  row; `CompositePolicyGradientRayTrainer` repeats each prompt
+  row. On V1 the TQ worker fans out the `m` traces itself; on V0,
+  `CompositePolicyGradientRayTrainer` repeats each prompt
   (`batch.repeat(rollout.m)`) before `generate_sequences`.
-  `rollout.m × rollout.n` is the diffusion group size per raw prompt sample. 
+  `rollout.m × rollout.n` is the diffusion group size per raw prompt sample.
   Validation repeats with `rollout.val_kwargs.m` and `rollout.val_kwargs.n`.
 - AR sampling lives under `actor_rollout_ref.rollout.ar.*`.
-- The reward config must define a function named `ar` with `weight: 0` — AR
-  reward is derived from the per-image `reward/ar` extras and the loop asserts
-  the zero weight (`verl_omni/agent_loop/composite_agent_loop.py`).
+- AR reward comes from the diffusion reward extras
+  (`verl_omni/agent_loop/composite_agent_loop.py`). Two configs are supported:
+  define a function named `ar` with `weight: 0` so AR uses the per-image
+  `reward/ar` extras (`validate_config` rejects any
+  other weight when the DiT is also trained), or omit that term and train AR
+  on the mean of `reward/combined` (the LTX DualGRPO path does this).
 - AR `position_ids` dispatch to the registered pipeline's
   `build_ar_position_ids` hook (`verl_omni/pipelines/model_base.py`).
-- The manager is `CompositeAgentLoopManager`
-  (`verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager`),
-  selected via `+actor_rollout_ref.rollout.agent.agent_loop_manager_class`
-  (the `+` prefix is needed — the key is absent from the shipped config).
+- Agent-loop managers differ by trainer generation. Select one via
+  `+actor_rollout_ref.rollout.agent.agent_loop_manager_class` (the `+` prefix
+  is needed — the key is absent from the shipped config):
+  - **V1:** `CompositeAgentLoopManagerTQ`
+    (`verl_omni.agent_loop.composite_agent_loop_tq.CompositeAgentLoopManagerTQ`).
+    Diffusion rows stay on the train/val TransferQueue partition; AR rows go
+    to a side partition so they are not counted as diffusion trajectories.
+  - **V0 (deprecated):** `CompositeAgentLoopManager`
+    (`verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager`).
+    `generate_sequences` returns an `(ar_batch, diffusion_batch)` tuple.
 
-**Trainer status.** `CompositeAgentLoopManager.generate_sequences` returns an
-`(ar_batch, diffusion_batch)` tuple. The v0 trainer
-[`CompositePolicyGradientRayTrainer`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py)
-unpacks that tuple and runs a policy-gradient update on each batch:
-`rollout.m` AR traces per prompt and `rollout.n` images per trace. Launch it
-with `python -m verl_omni.trainer.main_diffusion`,
-`algorithm.trainer_type=policy_gradient`, and `trainer.train_ar=true`. [`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py)
-selects the class through `use_composite_policy_gradient`. This trainer rejects a reference model
-or a teacher. The end-to-end smoke is
+**V1 trainer.** Launch with `python -m verl_omni.trainer.main_diffusion_v1`,
+`trainer.use_v1=true`, `trainer.v1.trainer_mode=sync`,
+`algorithm.trainer_type=composite_policy_gradient`, and
+`actor_rollout_ref.model.train_ar=true`, plus the TQ manager above.
+[`validate_composite_v1_config`](../../verl_omni/utils/config.py) also requires
+colocated hybrid (`actor_rollout_ref.separate=false`),
+`trainer.v1.worker_side_trajectory=false`, no reference or teacher model, no
+`algorithm.rollout_correction.bypass_mode`, and when LoRA is enabled 
+`actor_rollout_ref.model.lora.merge=true`. The sync V1 trainer samples the TQ
+partitions and runs AR infer → DiT infer → AR update → DiT update (AR-only
+when `freeze_diffusion=true`). The end-to-end smoke is
 [`tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh`](../../tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh).
-Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
+A worked launcher is
+[`examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh`](../../examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh).
+
+**V0 trainer (deprecated).** The legacy tuple-returning manager pairs with
+[`CompositePolicyGradientRayTrainer`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py),
+which unpacks `(ar_batch, diffusion_batch)` and runs a policy-gradient update
+on each batch: `rollout.m` AR traces per prompt and `rollout.n` images per
+trace. Launch it with `python -m verl_omni.trainer.main_diffusion`,
+`algorithm.trainer_type=composite_policy_gradient`,
+`actor_rollout_ref.model.train_ar=true`, and
+`+actor_rollout_ref.rollout.agent.agent_loop_manager_class=...CompositeAgentLoopManager`.
+[`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py) selects
+`CompositePolicyGradientRayTrainer` from that trainer type. This trainer
+rejects a reference model or a teacher.
 
 Models that are not composite stay on the default `diffusion_single_turn_agent`
 loop. Model-specific prompt construction overrides `prepare_diffusion_prompt`
 on the registered rollout class (see [Architecture prompt preparer](#architecture-prompt-preparer)).
-Do not register a per-model agent loop. Omni loop selection is in
+`composite_single_turn_agent` uses that same hook for the AR prompt when the
+rollout class defines it, and keeps non-text parts from the original prompt on
+the rewritten diffusion prompt. Do not register a per-model agent loop. Omni
+loop selection is in
 [`integrating_an_omni_model.md`](integrating_an_omni_model.md).
 
 ---

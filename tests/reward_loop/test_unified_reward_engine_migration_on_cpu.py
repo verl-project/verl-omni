@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU regression and parity checks for the UnifiedReward 2.0 named-engine migration.
+"""CPU regression and parity checks for the UnifiedReward 2.0 named-engine path.
 
-Maintained colocated DualGRPO UnifiedReward scripts register a named engine
-deployment under ``reward.models.unified_reward`` and bind the ``dit`` scorer
-term to it instead of using the legacy global ``reward.reward_model.enable=True``
-path. Dedicated async-reward scripts stay on the legacy resource pool until
-named-model streaming support lands so streaming reward stays enabled.
+Shipped DualGRPO joint training still has an async-reward recipe
+(``reward.reward_model.enable=True`` with a dedicated resource pool) until
+named-model streaming lands. The V1 LoRA DualGRPO launcher already ships a
+colocated named-engine recipe (``reward.models.unified_reward``). Named-engine
+scoring parity is also covered with a synthetic colocated config.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ import json
 import os
 import subprocess
 import warnings
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,55 +66,15 @@ EXPECTED_UNIFIED_MAX_TOKENS = 2048
 EXPECTED_UNIFIED_TEMPERATURE = 0.0
 EXPECTED_UNIFIED_TOP_P = 1.0
 
-MIGRATED_SCRIPT_RELPATHS = frozenset(
-    {
-        "examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh",
-        "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh",
-    }
-)
 DEFERRED_STREAMING_SCRIPT_RELPATHS = frozenset(
     {
         "examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh",
-        "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh",
     }
 )
-
-
-@dataclass(frozen=True)
-class ColocatedUnifiedRewardCase:
-    """One migrated colocated DualGRPO recipe and its expected reward contract."""
-
-    case_id: str
-    recipe: str
-    offload: bool
-    num_workers: int
-    n_gpus_per_node: int
-    tensor_parallel_size: int
-    gpu_memory_utilization: float
-    max_model_len: int | None
-
-
-COLOCATED_CASES = (
-    ColocatedUnifiedRewardCase(
-        case_id="dualgrpo_qwen_image_full",
-        recipe="examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh",
-        offload=False,
-        num_workers=1,
-        n_gpus_per_node=4,
-        tensor_parallel_size=4,
-        gpu_memory_utilization=0.3,
-        max_model_len=8192,
-    ),
-    ColocatedUnifiedRewardCase(
-        case_id="dualgrpo_qwen_image_lora",
-        recipe="examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh",
-        offload=True,
-        num_workers=1,
-        n_gpus_per_node=4,
-        tensor_parallel_size=4,
-        gpu_memory_utilization=0.3,
-        max_model_len=None,
-    ),
+NAMED_ENGINE_SCRIPT_RELPATHS = frozenset(
+    {
+        "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh",
+    }
 )
 
 
@@ -146,9 +105,46 @@ def _compose_recipe(recipe_relpath: str, tmp_path: Path, extra_env: dict[str, st
         return compose(config_name="diffusion_trainer", overrides=overrides)
 
 
-@pytest.mark.parametrize("case", COLOCATED_CASES, ids=lambda case: case.case_id)
-def test_colocated_unified_reward_recipes_compose_named_engine_model(case: ColocatedUnifiedRewardCase, tmp_path: Path):
-    config = _compose_recipe(case.recipe, tmp_path)
+def _compose_named_engine_reward_config(tmp_path: Path, *, n_gpus_per_node: int = 4, nnodes: int = 1):
+    """Synthetic colocated named-engine DualGRPO reward config (no shipped recipe)."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    overrides = [
+        f"data.train_files={workspace}/train.parquet",
+        f"data.val_files={workspace}/test.parquet",
+        "actor_rollout_ref.model.path=Qwen/Qwen-Image",
+        "reward.num_workers=1",
+        "reward.reward_model.enable=False",
+        "reward.reward_model.enable_resource_pool=False",
+        "reward.reward_manager.name=MultiVisualRewardManager",
+        "+reward.models.unified_reward.backend=engine",
+        "+reward.models.unified_reward.offload=False",
+        f"+reward.models.unified_reward.model_path={COLOCATED_MODEL_PATH}",
+        f"+reward.models.unified_reward.n_gpus_per_node={n_gpus_per_node}",
+        f"+reward.models.unified_reward.nnodes={nnodes}",
+        "+reward.models.unified_reward.rollout.name=vllm",
+        f"+reward.models.unified_reward.rollout.tensor_model_parallel_size={n_gpus_per_node}",
+        "+reward.models.unified_reward.rollout.gpu_memory_utilization=0.3",
+        "+reward.models.unified_reward.rollout.max_model_len=8192",
+        f"+reward.reward_functions.ar.path={PICKSCORE_SCORER_PATH}",
+        "+reward.reward_functions.ar.name=compute_score_pickscore",
+        "+reward.reward_functions.ar.weight=0.0",
+        "+reward.reward_functions.ar.device=cuda:0",
+        f"+reward.reward_functions.dit.path={VLM_JUDGE_SCORER_PATH}",
+        "+reward.reward_functions.dit.name=compute_score_unified_reward",
+        "+reward.reward_functions.dit.model=unified_reward",
+        "+reward.reward_functions.dit.weight=1.0",
+        "+reward.reward_functions.dit.use_rollout_sampling_params=True",
+        "+reward.reward_functions.dit.on_malformed=zero",
+        f"trainer.n_gpus_per_node={n_gpus_per_node}",
+        f"trainer.nnodes={nnodes}",
+    ]
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        return compose(config_name="diffusion_trainer", overrides=overrides)
+
+
+def test_named_engine_unified_reward_config_composes(tmp_path: Path):
+    config = _compose_named_engine_reward_config(tmp_path)
 
     validate_reward_model_terms(config)
     with warnings.catch_warnings(record=True) as caught:
@@ -164,29 +160,29 @@ def test_colocated_unified_reward_recipes_compose_named_engine_model(case: Coloc
     assert config.reward.reward_model.enable_resource_pool is False
     assert config.reward.custom_reward_function.path is None
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
-    assert config.reward.num_workers == case.num_workers
+    assert config.reward.num_workers == 1
 
     model = parse_reward_model_config("unified_reward", config.reward.models.unified_reward)
     assert isinstance(model, EngineRewardModelConfig)
     assert model.backend == "engine"
     assert model.model_path == COLOCATED_MODEL_PATH
-    assert model.resolved_offload is case.offload
-    assert model.n_gpus_per_node == case.n_gpus_per_node
+    assert model.resolved_offload is False
+    assert model.n_gpus_per_node == 4
     assert model.nnodes == 1
-    assert model.requested_resource_size(config.reward.reward_model) == case.n_gpus_per_node
+    assert model.requested_resource_size(config.reward.reward_model) == 4
     assert model.requested_resource_size(config.reward.reward_model) <= (
         config.trainer.n_gpus_per_node * config.trainer.nnodes
     )
     assert model.rollout["name"] == "vllm"
-    assert model.rollout["tensor_model_parallel_size"] == case.tensor_parallel_size
-    assert model.rollout["gpu_memory_utilization"] == pytest.approx(case.gpu_memory_utilization)
-    assert model.rollout.get("max_model_len") == case.max_model_len
+    assert model.rollout["tensor_model_parallel_size"] == 4
+    assert model.rollout["gpu_memory_utilization"] == pytest.approx(0.3)
+    assert model.rollout.get("max_model_len") == 8192
 
     prepared = _prepare_engine_config(model, config.reward.reward_model)
     assert prepared.model_path == COLOCATED_MODEL_PATH
-    assert prepared.rollout.free_cache_engine is case.offload
-    assert prepared.rollout.tensor_model_parallel_size == case.tensor_parallel_size
-    assert prepared.rollout.gpu_memory_utilization == pytest.approx(case.gpu_memory_utilization)
+    assert prepared.rollout.free_cache_engine is False
+    assert prepared.rollout.tensor_model_parallel_size == 4
+    assert prepared.rollout.gpu_memory_utilization == pytest.approx(0.3)
     assert prepared.rollout.response_length == EXPECTED_UNIFIED_MAX_TOKENS
 
     terms = config.reward.reward_functions
@@ -208,11 +204,8 @@ def test_colocated_unified_reward_recipes_compose_named_engine_model(case: Coloc
     assert load_extern_object(terms.dit.path, terms.dit.name) is vlm_as_a_judge.compute_score_unified_reward
 
 
-@pytest.mark.parametrize("case", COLOCATED_CASES, ids=lambda case: case.case_id)
-def test_colocated_unified_reward_recipes_match_multinode_trainer_geometry(
-    case: ColocatedUnifiedRewardCase, tmp_path: Path
-):
-    config = _compose_recipe(case.recipe, tmp_path, extra_env={"NUM_GPUS": "4", "NUM_NODES": "2"})
+def test_named_engine_unified_reward_matches_multinode_trainer_geometry(tmp_path: Path):
+    config = _compose_named_engine_reward_config(tmp_path, n_gpus_per_node=2, nnodes=2)
     model = parse_reward_model_config("unified_reward", config.reward.models.unified_reward)
     assert model.n_gpus_per_node == config.trainer.n_gpus_per_node == 2
     assert model.nnodes == config.trainer.nnodes == 2
@@ -238,7 +231,8 @@ def test_repo_drift_guard_covers_all_unified_reward_training_scripts():
             if "compute_score_unified_reward" in text:
                 discovered.add(script.relative_to(ROOT).as_posix())
 
-    assert discovered == MIGRATED_SCRIPT_RELPATHS | DEFERRED_STREAMING_SCRIPT_RELPATHS
+    assert discovered == DEFERRED_STREAMING_SCRIPT_RELPATHS | NAMED_ENGINE_SCRIPT_RELPATHS
+    assert DEFERRED_STREAMING_SCRIPT_RELPATHS.isdisjoint(NAMED_ENGINE_SCRIPT_RELPATHS)
 
 
 def _sample_image_dataproto() -> DataProto:
@@ -331,7 +325,7 @@ async def test_named_engine_unified_reward_matches_legacy_dualgrpo_scoring_parit
     monkeypatch.setattr(pickscore_reward, "compute_score_pickscore", _fake_pickscore)
 
     router_address = "127.0.0.1:28123"
-    named_cfg = _compose_recipe("examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh", tmp_path)
+    named_cfg = _compose_named_engine_reward_config(tmp_path)
     with open_dict(named_cfg.reward.models.unified_reward.rollout):
         for key, value in rollout_overrides.items():
             named_cfg.reward.models.unified_reward.rollout[key] = value

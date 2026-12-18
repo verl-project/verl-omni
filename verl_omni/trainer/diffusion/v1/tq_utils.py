@@ -172,10 +172,27 @@ def _stack_field(value: Any, padding: float = 0.0) -> torch.Tensor | None:
     return torch.as_tensor(value)
 
 
+def composite_ar_partition(diffusion_partition: str) -> str:
+    """Return the AR side partition that pairs with a diffusion partition."""
+    if diffusion_partition == "train":
+        return "ar"
+    if diffusion_partition == "val":
+        return "val_ar"
+    raise ValueError(f"Composite AR rows are stored beside train or val, got {diffusion_partition!r}.")
+
+
+def composite_ar_row_keys(prompt_uids: list[str], traces_per_prompt: int) -> list[str]:
+    """Return AR keys in prompt order, trace ``0 .. m-1`` within each prompt."""
+    if traces_per_prompt < 1:
+        raise ValueError(f"traces_per_prompt must be positive, got {traces_per_prompt}.")
+    return [f"{uid}_{trace_idx}" for uid in prompt_uids for trace_idx in range(traces_per_prompt)]
+
+
 def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
     select_fields: list[str] | None = None,
+    preserve_key_order: bool = False,
 ) -> DataProto:
     """Read TQ rows and assemble a diffusion ``DataProto``.
 
@@ -184,13 +201,18 @@ def diffusion_tq_batch_to_dataproto(
         pad_token_id: Padding token id for variable-length prompt token tensors.
         select_fields: Optional TQ fields to retrieve. ``None`` preserves the
             full-payload behavior required by training and validation.
+        preserve_key_order: Read rows in ``batch_meta.keys`` order. Composite AR
+            rows are requested already ordered by prompt and trace.
 
     Returns:
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
         whose ``non_tensor_batch`` carries row metadata and ``extra_fields``.
     """
-    sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
-    keys = [batch_meta.keys[i] for i in sort_idx]
+    if preserve_key_order:
+        keys = list(batch_meta.keys)
+    else:
+        sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
+        keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id
 
     data = tq.kv_batch_get(
