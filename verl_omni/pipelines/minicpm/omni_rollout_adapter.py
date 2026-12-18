@@ -32,7 +32,7 @@ from typing import Any
 import torch
 from vllm_omni.config.pipeline_registry import register_pipeline
 from vllm_omni.config.stage_config import PipelineConfig
-from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import _CODEC_EOS_TOKEN_ID, MINICPMO_4_5_PIPELINE
 
 from verl_omni.pipelines.minicpm.prompt_parity import resolve_media_tokens
 from verl_omni.pipelines.minicpm.talker_training_adapter import MINICPM_TALKER_REPLAY_KEY
@@ -62,7 +62,6 @@ MINICPMO_4_5_TALKER_PIPELINE = PipelineConfig(
     hf_architectures=("MiniCPMO", "MiniCPMO45OmniForConditionalGeneration"),
     hf_config_predicate=lambda config: str(getattr(config, "version", "")) == "4.5",
     stages=(
-        # Stage 0: the thinker, final as text. Both stages are final: the
         # Stage 0: the thinker (serial bridge to the talker).
         MINICPMO_4_5_PIPELINE.stages[0],
         # Stage 1: the talker, promoted to the pipeline's final codec output.
@@ -71,6 +70,31 @@ MINICPMO_4_5_TALKER_PIPELINE = PipelineConfig(
             final_output=True,
             final_output_type="codec",
         ),
+    ),
+)
+
+MINICPMO_4_5_TALKER_AUDIO_PIPELINE = PipelineConfig(
+    model_type="minicpmo_4_5_talker_audio",
+    model_arch="MiniCPMO45OmniForConditionalGeneration",
+    hf_architectures=("MiniCPMO", "MiniCPMO45OmniForConditionalGeneration"),
+    hf_config_predicate=lambda config: str(getattr(config, "version", "")) == "4.5",
+    # The engine's own three-stage topology: the thinker bridges to the talker
+    # over llm2tts and the talker's codec frames flow to the frozen Code2Wav
+    # stage whose audio is the pipeline's final output. The talker is promoted
+    # to a final codec output — the orchestrator publishes completion outputs
+    # for final stages only, and the training rollout needs the talker
+    # trajectory next to the decoded audio — the same promotion the serving
+    # stack accepts for its two final stages, so a final stage can still
+    # bridge onward. ``rollout_flags`` demotes the thinker from its
+    # serving-config final role at runtime.
+    stages=(
+        MINICPMO_4_5_PIPELINE.stages[0],
+        replace(
+            MINICPMO_4_5_PIPELINE.stages[1],
+            final_output=True,
+            final_output_type="codec",
+        ),
+        MINICPMO_4_5_PIPELINE.stages[2],
     ),
 )
 
@@ -95,9 +119,10 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
 
     @classmethod
     def _check_mode(cls, pipeline_mode):
-        if pipeline_mode not in ("thinker_only", "thinker_talker"):
+        if pipeline_mode not in ("thinker_only", "thinker_talker", "thinker_talker_audio"):
             raise ValueError(
-                f"MiniCPMORolloutAdapter implements thinker_only / thinker_talker only, got {pipeline_mode!r}."
+                "MiniCPMORolloutAdapter implements thinker_only / thinker_talker / "
+                f"thinker_talker_audio only, got {pipeline_mode!r}."
             )
 
     @classmethod
@@ -111,11 +136,11 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         is rejected. Unknown modes fail fast instead of falling back.
         """
         cls._check_mode(pipeline_mode)
-        if pipeline_mode != "thinker_talker":
+        if pipeline_mode == "thinker_only":
             return async_chunk if async_chunk is not None else True
         if async_chunk is True:
             raise ValueError(
-                "MiniCPMORolloutAdapter thinker_talker mode requires async_chunk=false: "
+                "MiniCPMORolloutAdapter talker modes require async_chunk=false: "
                 "the engine's async-chunk prewarm submits unconditioned placeholder requests "
                 "to the talker stage (its preprocess requires the thinker bridge tensors)."
             )
@@ -140,6 +165,13 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
                 "The runtime clone of MINICPMO_4_5_PIPELINE.stages[0] is wrong."
             )
             return stages
+        if pipeline_mode == "thinker_talker_audio":
+            stages = list(MINICPMO_4_5_TALKER_AUDIO_PIPELINE.stages)
+            assert len(stages) == 3, (
+                f"Expected 3 stages in the talker-audio pipeline, got {len(stages)}. "
+                "The engine's MINICPMO_4_5_PIPELINE grew or lost a stage."
+            )
+            return stages
         stages = list(MINICPMO_4_5_TALKER_PIPELINE.stages)
         assert len(stages) == 2, (
             f"Expected 2 stages in the talker pipeline, got {len(stages)}. "
@@ -153,6 +185,8 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         cls._check_mode(pipeline_mode)
         if pipeline_mode == "thinker_only":
             return MINICPMO_4_5_THINKER_ONLY_PIPELINE.model_type
+        if pipeline_mode == "thinker_talker_audio":
+            return MINICPMO_4_5_TALKER_AUDIO_PIPELINE.model_type
         return MINICPMO_4_5_TALKER_PIPELINE.model_type
 
     @classmethod
@@ -161,6 +195,8 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         cls._check_mode(pipeline_mode)
         if pipeline_mode == "thinker_only":
             register_pipeline(MINICPMO_4_5_THINKER_ONLY_PIPELINE)
+        elif pipeline_mode == "thinker_talker_audio":
+            register_pipeline(MINICPMO_4_5_TALKER_AUDIO_PIPELINE)
         else:
             register_pipeline(MINICPMO_4_5_TALKER_PIPELINE)
 
@@ -169,7 +205,11 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         """Return per-stage rollout flags for *pipeline_mode*.
 
         In ``thinker_talker`` mode the Thinker's output is an internal latent
-        (not a final output) and the Talker emits the final codec frames.
+        (not a final output) and the Talker emits the final codec frames. In
+        ``thinker_talker_audio`` mode the Talker is a final codec-output stage
+        that also bridges onward to the frozen Code2Wav decoder (whose audio
+        stays the pipeline's other final output), so only the Thinker needs
+        the runtime demotion.
         """
         cls._check_mode(pipeline_mode)
         if pipeline_mode == "thinker_talker":
@@ -177,25 +217,29 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
                 0: {"return_hidden_states": True, "final_output": False, "final_output_type": None},
                 1: {"final_output": True, "final_output_type": "codec"},
             }
+        if pipeline_mode == "thinker_talker_audio":
+            return {0: {"return_hidden_states": True, "final_output": False, "final_output_type": None}}
         return {}
 
     @classmethod
     def policy_stage_id(cls, pipeline_mode: str = "thinker_only") -> int:
-        """The Talker owns the trained policy in ``thinker_talker`` mode."""
+        """The Talker owns the trained policy in both talker modes."""
         cls._check_mode(pipeline_mode)
-        if pipeline_mode == "thinker_talker":
+        if pipeline_mode in ("thinker_talker", "thinker_talker_audio"):
             return 1
         return 0
 
     @classmethod
     def weight_sync_stage_ids(cls, pipeline_mode="thinker_only") -> list[int] | None:
-        """Sync only the Talker engine; the frozen Thinker never changes.
+        """Sync only the Talker engine; the frozen stages never change.
 
         ``None`` keeps the default (sync all stages) for thinker_only, where
-        the single LLM stage is the merged-LoRA target.
+        the single LLM stage is the merged-LoRA target. Both talker modes sync
+        stage 1 alone — the Thinker is frozen and, in the audio mode, so is
+        the Code2Wav decoder.
         """
         cls._check_mode(pipeline_mode)
-        if pipeline_mode == "thinker_talker":
+        if pipeline_mode in ("thinker_talker", "thinker_talker_audio"):
             return [1]
         return None
 
@@ -227,7 +271,7 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
                 # pressure starts preempting; upstream MiniCPM-o deploy profiles pin this too.
                 "async_scheduling": False,
             }
-        if pipeline_mode == "thinker_talker" and stage_id == 0:
+        if pipeline_mode in ("thinker_talker", "thinker_talker_audio") and stage_id == 0:
             # The latent-bridge stage needs the same async-scheduling pin.
             return {"async_scheduling": False}
         return {}
@@ -264,6 +308,30 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
             "tts_audio_codes": torch.as_tensor(codec_ids, dtype=torch.long).detach().cpu(),
             "tts_text_response_ids": text_response_ids,
         }
+        decoder_outputs = [output for output in outputs if getattr(output, "stage_id", -1) == 2]
+        if decoder_outputs:
+            # thinker_talker_audio: the engine's frozen Code2Wav stage decoded
+            # the rollout; publish the waveform next to the codec frames so
+            # audio-aware reward managers can score the generated speech.
+            decoder_output = decoder_outputs[-1]
+            try:
+                waveform = torch.as_tensor(decoder_output.multimodal_output["audio"]).detach().cpu().float()
+                sample_rate = torch.as_tensor(decoder_output.multimodal_output["sr"])
+            except (KeyError, TypeError, ValueError, RuntimeError) as error:
+                raise RuntimeError(
+                    "MiniCPM-o Code2Wav rollout output does not match the pinned audio contract."
+                ) from error
+            if waveform.ndim != 1:
+                raise RuntimeError("MiniCPM-o Code2Wav must return a one-dimensional mono waveform.")
+            if waveform.numel() == 0:
+                raise RuntimeError("MiniCPM-o Code2Wav returned an empty waveform.")
+            if sample_rate.numel() != 1:
+                raise RuntimeError("MiniCPM-o Code2Wav must return one scalar sample rate.")
+            sample_rate_value = float(sample_rate.item())
+            if sample_rate_value <= 0 or not sample_rate_value.is_integer():
+                raise RuntimeError(f"MiniCPM-o Code2Wav returned an invalid sample rate: {sample_rate_value!r}.")
+            fields["audio"] = waveform
+            fields["audio_sample_rate"] = int(sample_rate_value)
         return talker_output, fields
 
     @classmethod
@@ -312,6 +380,12 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
             "response_end": span_end,
             "audio_codes": codes.tolist(),
         }
+        # The completion signal for audio-aware rewards: a response that
+        # emitted the codec stop token ended on its own, one without it hit
+        # the rollout length cap. The talker's stop id is the last codec id
+        # (``tts_config.num_audio_tokens - 1``); deployments that arm the
+        # multi-frame decode collapse the head and stop on a different marker.
+        extra["talker_ended_on_stop"] = _CODEC_EOS_TOKEN_ID in codes.tolist()
         del extra["tts_audio_codes"]
         del extra["tts_text_response_ids"]
         output.prompt_ids = [0]
