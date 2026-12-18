@@ -154,7 +154,7 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         self._replica = attach_replica(workers, processor_path, timeout)
         super().__init__(config, reward_model_specs=specs)
         name = next(iter(specs))
-        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica)}
+        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica, specs[name].executor_config["model"])}
         self.reward_manager.set_reward_executors({}, self.native_reward_executors)
 
     def ready(self):
@@ -411,10 +411,10 @@ class OmniRewardLoopManager(RewardLoopManager):
         )
 
     def _create_fsdp_workers(self, config, spec, model):
-        from .native_fsdp import build_replica, validate_executor_config
+        from .native_fsdp import build_replica, resolve_processor_path, validate_executor_config
 
         validate_executor_config(model.executor)
-        processor_path = model.executor.kwargs.get("processor_path")
+        processor_path = resolve_processor_path(model)
         owner = self.multi_reward_model_manager.models[model.name]
         workers = []
         try:
@@ -426,6 +426,7 @@ class OmniRewardLoopManager(RewardLoopManager):
                     timeout=model.fsdp.timeout,
                     collective_timeout=model.fsdp.collective_timeout,
                     bundle_indices=indices,
+                    executor_model=model.executor.model,
                 )
                 owner.bind_rank_workers(replica.worker_group.workers)
                 worker = ray.remote(OmniFSDPRewardLoopWorker).remote(

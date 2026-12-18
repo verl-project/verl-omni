@@ -166,6 +166,32 @@ def test_entrypoint_rejects_fsdp_before_trainer_selection(monkeypatch, invalid):
         main_module.main.__wrapped__(cfg)
 
 
+@pytest.mark.asyncio
+async def test_clipscore_batches_sharded_features_and_preserves_request_scales():
+    calls = []
+
+    def infer(prompts, images):
+        calls.append(prompts)
+        return {
+            "text_embeddings": torch.tensor([[1.0], [-1.0]]),
+            "image_embeddings": torch.ones(2, 1),
+        }
+
+    replica = SimpleNamespace(infer=infer, wake_up=lambda: None, close=lambda: None)
+    executor = NativeFSDPExecutor(replica, "verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer")
+    request = {"solution_image": torch.zeros(3, 8, 8, dtype=torch.uint8), "extra_info": {"media_kind": "image"}}
+    await executor.wake_up()
+    try:
+        scores = await asyncio.gather(
+            executor.score(dict(request, ground_truth="cat", scale_factor=3.0)),
+            executor.score(dict(request, ground_truth="dog")),
+        )
+    finally:
+        await executor.close()
+    assert calls == [["cat", "dog"]]
+    assert scores == [{"score": 3.0, "clipscore_raw": 3.0}, {"score": 0.0, "clipscore_raw": 0.0}]
+
+
 def test_pinned_verl_worker_hooks_and_wrap_config_contract():
     from verl.single_controller.ray import RayWorkerGroup
     from verl.utils.fsdp_utils import _select_fsdp2_wrap_targets
