@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """The MiniMax H3 DiffusionART launcher must pass the start-up validation and differ from DiffusionNFT's only
-in the algorithm.
+in the algorithm and the rewards, which are the five scorers of the LTX-2.3 DiffusionART recipe.
 
 Nothing else exercises the launcher without a GPU node. This test runs it with a stand-in ``python3`` and
 composes exactly the arguments it would hand to the trainer.
@@ -24,6 +24,7 @@ import subprocess
 from pathlib import Path
 
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 import verl_omni
@@ -36,7 +37,7 @@ LAUNCHER = "minimax_h3/run_minimax_h3_t2va_lora.sh"
 
 def launcher_arguments(launcher: Path, tmp_path: Path) -> list[str]:
     """Run a launcher with a stand-in ``python3`` and return the arguments it passes to it."""
-    work = tmp_path / launcher.parent.parent.name
+    work = tmp_path / f"{launcher.parent.parent.name}_{launcher.parent.name}"
     model = work / "model"
     for name in ("FL2VA", "transformer"):
         (model / name).mkdir(parents=True)
@@ -52,6 +53,7 @@ def launcher_arguments(launcher: Path, tmp_path: Path) -> list[str]:
             "OUTPUT_DIR": str(work / "output"),
             "WORKSPACE": str(work),
             "MODEL_PATH": str(model),
+            "REWARD_ROOT": "/rewards",
             "H3_TEST_ARGS": str(args_path),
         },
         check=True,
@@ -61,12 +63,14 @@ def launcher_arguments(launcher: Path, tmp_path: Path) -> list[str]:
     return [line.replace(str(work), "/work") for line in args_path.read_text().splitlines()]
 
 
-def test_recipe_launcher_composes_validates_and_changes_only_the_algorithm(tmp_path):
+def test_recipe_launcher_composes_validates_and_changes_only_the_algorithm_and_rewards(tmp_path):
     arguments = launcher_arguments(EXAMPLES / "diffusionart_trainer" / LAUNCHER, tmp_path)
     assert arguments[:2] == ["-m", "verl_omni.trainer.main_diffusion_v1"]
     overrides = arguments[2:]
+    ltx_launcher = launcher_arguments(EXAMPLES / "diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh", tmp_path)
     with initialize_config_dir(config_dir=str(Path(verl_omni.__file__).parent / "trainer/config"), version_base=None):
         config = compose(config_name="diffusion_trainer", overrides=overrides)
+        ltx_config = compose(config_name="diffusion_trainer", overrides=ltx_launcher[2:])
 
     DiffusionARTLoss.validate_trainer_config(config)
     assert config.trainer.use_v1 and config.actor_rollout_ref.model.model_type == "diffusion_nft_model"
@@ -88,13 +92,25 @@ def test_recipe_launcher_composes_validates_and_changes_only_the_algorithm(tmp_p
     assert (validation["noise_level"], validation["sde_window_size"]) == (0.0, 0)
     assert (validation["num_inference_steps"], validation["height"], validation["width"]) == (40, 512, 768)
 
-    # Against the DiffusionNFT launcher: same model, data, LoRA, optimizer, sampler and rewards.
+    # Rewards: the LTX-2.3 recipe's five scorers with its keys, weights and routing. MiniMax-H3 prompts carry no
+    # per-modality reward text, so the scorers read the full prompt instead of the LTX recipe's ``prompt_key``.
+    ltx = OmegaConf.to_container(ltx_config.reward, resolve=False)
+    rewards = OmegaConf.to_container(config.reward, resolve=False)
+    assert rewards["reward_functions"] == {
+        name: {key: value for key, value in function.items() if key != "prompt_key"}
+        for name, function in ltx["reward_functions"].items()
+    }
+    assert {config.reward.reward_functions[name].fps for name in ("video_align", "desync")} == {24.0}
+    assert len(ltx["models"]) == 5 and rewards["models"] == ltx["models"]
+
+    # Against the DiffusionNFT launcher: same model, data, LoRA, optimizer and sampler.
     nft = launcher_arguments(EXAMPLES / "diffusionnft_trainer" / LAUNCHER, tmp_path)
     assert nft[:2] == ["-m", "verl_omni.trainer.main_diffusion"]
     art_only, nft_only = sorted(set(overrides) - set(nft[2:])), sorted(set(nft[2:]) - set(overrides))
-    assert art_only == [
-        "+reward.reward_functions.clap.routing_weights={video:0.0,audio:1.0}",
-        "+reward.reward_functions.imagebind.routing_weights={video:1.0,audio:1.0}",
+    scorer = ("+reward.models.", "+reward.reward_functions.")
+    assert {argument.split(".")[2] for argument in art_only if argument.startswith(scorer)} == set(ltx["models"])
+    assert {argument.split(".")[2] for argument in nft_only if argument.startswith(scorer)} == {"clap", "imagebind"}
+    assert [argument for argument in art_only if not argument.startswith(scorer)] == [
         "actor_rollout_ref.actor.diffusion_loss.loss_mode=diffusion_art",
         "actor_rollout_ref.model.algorithm=diffusion_art",
         "actor_rollout_ref.rollout.algo.noise_level=0.0",
@@ -107,7 +123,7 @@ def test_recipe_launcher_composes_validates_and_changes_only_the_algorithm(tmp_p
         "trainer.v1.sampler.drop_incomplete_groups=True",
         "trainer.v1.trainer_mode=sync",
     ]
-    assert nft_only == [
+    assert [argument for argument in nft_only if not argument.startswith(scorer)] == [
         "actor_rollout_ref.actor.diffusion_loss.adv_clip_max=5.0",
         "actor_rollout_ref.actor.diffusion_loss.clip_ratio=1e-5",
         "actor_rollout_ref.actor.diffusion_loss.loss_mode=diffusion_nft",
