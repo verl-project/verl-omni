@@ -37,8 +37,8 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository
 ```bash
 export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr"
 ```
 
 This produces `$WORKSPACE/data/ocr/train.parquet` and `$WORKSPACE/data/ocr/test.parquet`.

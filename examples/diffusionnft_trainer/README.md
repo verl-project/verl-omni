@@ -62,8 +62,8 @@ Place the raw dataset under `$WORKSPACE/data/ocr` (where `WORKSPACE` defaults to
 ```bash
 export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr"
 ```
 
 The script reads:
