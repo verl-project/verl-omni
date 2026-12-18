@@ -15,8 +15,10 @@
 """Shared VeOmni dispatch, with CPU tensors and a stub distributed base."""
 
 import importlib.util
+import os
 import sys
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -27,6 +29,41 @@ from tensordict import TensorDict
 
 _ROOT = Path(__file__).resolve().parents[2]
 _QWEN_BACKEND = "verl_omni.pipelines.qwen3_omni.veomni"
+
+
+def _check_smoke_expert_group(rank, rendezvous):
+    from check_qwen3_omni_veomni_backend import _init_parallel_state
+    from veomni.distributed import parallel_state
+
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2")
+    dist = torch.distributed
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
+    try:
+        init_from_config = parallel_state.init_parallel_state_from_config
+        with (
+            patch.object(parallel_state, "get_device_type", return_value="cpu"),
+            patch.object(parallel_state, "init_parallel_state_from_config", wraps=init_from_config) as init,
+        ):
+            _init_parallel_state()
+        assert init.call_args.kwargs["name"] is None
+        state = parallel_state.get_parallel_state()
+        assert (state.dp_replicate_size, state.dp_shard_size, state.ulysses_size, state.dp_mode) == (1, 2, 1, "fsdp2")
+        group = state.ep_group
+        assert group is not None
+        assert state.ep_size == dist.get_world_size(group) == 2
+        total = torch.tensor(rank + 1)
+        dist.all_reduce(total, group=group)
+        assert total.item() == 3
+    finally:
+        parallel_state.clear_parallel_state()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
+def test_backend_smoke_builds_a_shared_expert_group(tmp_path, monkeypatch):
+    pytest.importorskip("veomni")
+    monkeypatch.syspath_prepend(str(_ROOT / "tests/special_e2e"))
+    torch.multiprocessing.spawn(_check_smoke_expert_group, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
 
 def _load_source(name, path):
@@ -95,16 +132,13 @@ OmniVeOmniEngine = _engine_module.OmniVeOmniEngine
 @pytest.fixture
 def backend_setup():
     handlers = {}
-    with (
-        patch.object(qwen_backend, "patch_veomni_causal_mask_kwargs") as compat,
-        _patch_modules(
-            {
-                "verl.workers.engine.veomni.utils": SimpleNamespace(MOE_PARAM_HANDERS=handlers),
-                _QWEN_BACKEND: qwen_backend,
-            },
-        ),
+    with _patch_modules(
+        {
+            "verl.workers.engine.veomni.utils": SimpleNamespace(MOE_PARAM_HANDERS=handlers),
+            _QWEN_BACKEND: qwen_backend,
+        }
     ):
-        yield handlers, compat
+        yield handlers
 
 
 def _engine(architecture="Qwen3OmniMoeForConditionalGeneration"):
@@ -143,12 +177,10 @@ def test_registers_one_shared_omni_engine():
 
 
 def test_resolves_existing_adapter_and_sets_up_before_loading(backend_setup):
-    handlers, compat = backend_setup
     engine = _engine()
     assert engine._get_model_config_path() == "checkpoint"
     assert engine.model_adapter_cls is Qwen3OmniThinkerAdapter
-    assert handlers["qwen3_omni_moe"] is qwen_backend.map_qwen3_omni_moe_param
-    compat.assert_called_once_with()
+    assert backend_setup["qwen3_omni_moe"] is qwen_backend.map_qwen3_omni_moe_param
 
 
 def test_engine_masks_the_prompt_image_and_preserves_response_ids(backend_setup):
@@ -196,7 +228,7 @@ def test_engine_rejects_unsupported_config_before_model_loading(owner, key, valu
     setattr(getattr(engine, owner), key, value)
     with pytest.raises(NotImplementedError):
         engine._get_model_config_path()
-    backend_setup[1].assert_not_called()
+    assert not backend_setup
 
 
 def test_optimizer_excludes_modality_towers(backend_setup):

@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/11/2026.
+Last updated: 12/17/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -380,8 +380,8 @@ as a model-specific reference:
   the checkpoint config enables speech; the guard detects changes to that
   behavior. These are the same excluded-module names used by the FSDP adapter.
 - VeOmni 0.1.14 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
-  standalone model calls `create_causal_mask` directly. The adapter skips
-  the legacy shim when the generated model is absent.
+  standalone model calls `create_causal_mask` directly, so no adapter
+  causal-mask shim is needed.
 
 #### Select native operators
 
