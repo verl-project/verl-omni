@@ -408,8 +408,10 @@ by CPU tests only (`tests/pipelines/test_minimax_h3_diffusion_art_*_on_cpu.py`,
 including the NFT engine path on a toy transformer, a test that binds the
 arguments of the recorded sampling pass to the installed vLLM-Omni signatures
 and a test that composes and validates the launcher's exact arguments). They
-have not been run on a GPU, with a real or a tiny checkpoint, and no GPU smoke
-entry is registered. MiniMax-H3 runs made in October 2026 used an earlier
+have not been run on a GPU, with a real or a tiny checkpoint. A GPU smoke entry
+on the tiny-random checkpoint is registered
+(`tests/special_e2e/run_diffusionart_minimax_h3.sh`) and has not run yet.
+MiniMax-H3 runs made in October 2026 used an earlier
 implementation (one scalar reward for both modalities, the legacy trainer) and
 do not validate this code.
 
