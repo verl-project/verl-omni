@@ -209,6 +209,11 @@ class DiffusionModelBase(ABC):
         return
 
     @classmethod
+    def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
+        """Adapt the base transformer after VeOmni inserts LoRA layers, before parallelization."""
+        return
+
+    @classmethod
     def prepare_processor_files(cls, model_path: str) -> Optional[str]:
         """Prepare model-specific processor files before ``hf_processor()`` loads them.
 
@@ -795,6 +800,11 @@ class OmniModelBase(ABC):
         The shared ``prepare_model_inputs`` replay hook still runs afterwards.
         """
         return model_inputs
+
+    @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """Return the module whose forward invokes the language-model loss."""
+        return module
 
     @classmethod
     def configure_veomni_trainable_params(cls, module: torch.nn.Module, model_config) -> None:

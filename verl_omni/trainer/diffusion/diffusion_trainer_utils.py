@@ -41,6 +41,12 @@ def group_index_from_uid(uid: np.ndarray) -> tuple[torch.Tensor, int]:
     return group_index, int(first.size)
 
 
+def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
+    """Read the score tensor and the per-example fields declared by the reward worker."""
+    keys = batch.meta_info.get("reward_extra_keys", [])
+    return batch.batch["rm_scores"], {key: batch.non_tensor_batch[key] for key in keys}
+
+
 def _to_diffusion_worker_tensordict(batch: DataProto):
     """Project a driver batch for actor/ref workers without copying tensor storage.
 

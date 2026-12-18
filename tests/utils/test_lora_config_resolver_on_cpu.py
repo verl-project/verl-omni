@@ -162,10 +162,14 @@ def test_generated_omni_configs_carry_exactly_the_pinned_megatron_keys(generated
     config = OmegaConf.load(_CONFIG_DIR / generated_yaml)
     model = config.actor_rollout_ref.model
     assert set(model.lora.keys()) == MEGATRON_PINNED_LORA_KEYS | NESTED_LORA_READ_KEYS
+    assert model.lora.resync_base is False
     settings = resolve_lora_config(model)
     assert settings.enabled is False
     assert settings.merge is False
     assert model.lora_rank == 0
+    model.lora.resync_base = True
+    with pytest.raises(ValueError, match="resync_base=true is unsupported"):
+        resolve_lora_config(model)
 
 
 @pytest.mark.parametrize(

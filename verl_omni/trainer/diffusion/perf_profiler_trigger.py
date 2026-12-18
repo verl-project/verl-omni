@@ -26,7 +26,7 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
-from verl_omni.trainer.diffusion.training_watchdog import _nonnegative_int
+from verl_omni.trainer.training_watchdog import nonnegative_int
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -158,12 +158,12 @@ class PerfProfilerTrigger:
         step_metric: str = "timing_s/step",
         require_in_scope_phase: bool = True,
     ) -> None:
-        self.warmup_steps = _nonnegative_int("warmup_steps", warmup_steps)
-        self.baseline_window_size = _nonnegative_int("baseline_window_size", baseline_window_size, positive=True)
-        self.min_baseline_steps = _nonnegative_int("min_baseline_steps", min_baseline_steps, positive=True)
-        self.sustained_steps = _nonnegative_int("sustained_steps", sustained_steps, positive=True)
-        self.cooldown_steps = _nonnegative_int("cooldown_steps", cooldown_steps)
-        self.max_triggers_per_run = _nonnegative_int("max_triggers_per_run", max_triggers_per_run, positive=True)
+        self.warmup_steps = nonnegative_int("warmup_steps", warmup_steps)
+        self.baseline_window_size = nonnegative_int("baseline_window_size", baseline_window_size, positive=True)
+        self.min_baseline_steps = nonnegative_int("min_baseline_steps", min_baseline_steps, positive=True)
+        self.sustained_steps = nonnegative_int("sustained_steps", sustained_steps, positive=True)
+        self.cooldown_steps = nonnegative_int("cooldown_steps", cooldown_steps)
+        self.max_triggers_per_run = nonnegative_int("max_triggers_per_run", max_triggers_per_run, positive=True)
         if self.min_baseline_steps > self.baseline_window_size:
             raise ValueError("min_baseline_steps must not exceed baseline_window_size")
         if self.sustained_steps < 2:
