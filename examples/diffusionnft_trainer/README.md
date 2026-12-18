@@ -78,10 +78,10 @@ This produces:
 - `$WORKSPACE/data/ocr/train.parquet`
 - `$WORKSPACE/data/ocr/test.parquet`
 
-Override `WORKSPACE` when launching if your data is elsewhere:
+The launcher reads the `WORKSPACE` set in the preparation step:
 
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
+bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
 ## Prepare the models

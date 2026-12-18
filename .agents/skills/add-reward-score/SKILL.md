@@ -66,6 +66,11 @@ def test_score_is_finite_on_cpu():
     assert 0.0 <= out["score"]
 ```
 
+A class-based scorer is tested through `score_batch` on a list of per-sample
+keyword dictionaries, under `tests/utils/reward_score/scorers/`; the guide's
+[Tests](../../../docs/contributing/integrating_a_reward_scorer.md#tests) section
+lists the invariants to assert.
+
 <!--
 MAINTAINER GUIDE — keep this procedural; contracts belong in rules/reward.md. Update
 Step 1's prose when the set of reference scorers changes materially.

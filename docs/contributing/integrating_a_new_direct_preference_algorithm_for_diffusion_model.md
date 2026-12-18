@@ -132,11 +132,15 @@ samples remain together. The reference DPO path uses:
   pair.
 - `DPOLoss` to compare model and reference prediction errors pairwise.
 
-For online algorithms such as DiffusionNFT, keep:
+For unpaired online algorithms such as DiffusionNFT, keep:
 
 ```bash
 algorithm.paired_preference=false
 ```
+
+Online DPO sets `paired_preference=true` as well: `_update_actor` then disables
+the actor shuffle so adjacent chosen and rejected rows stay in one mini batch.
+The launchers under `examples/dpo_trainer/qwen_image/` show the setting.
 
 The rollout batch should contain final clean samples rather than reverse
 trajectories. The reference DiffusionNFT path uses:

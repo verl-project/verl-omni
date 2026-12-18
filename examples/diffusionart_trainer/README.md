@@ -45,8 +45,10 @@ This produces `$WORKSPACE/data/ocr/train.parquet` and `$WORKSPACE/data/ocr/test.
 
 ## Launch
 
+The launcher reads the `WORKSPACE` set in the preparation step:
+
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
 ```
 
 [`qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh)
