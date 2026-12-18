@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/17/2026.
+Last updated: 12/18/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -317,9 +317,14 @@ GPU smoke entry (tiny Qwen-Image, 4 steps, on the NFT engine) passed in this
 repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin.
 
 The LTX-2.3 adapters, the per-modality loss and the recipe are covered by CPU
-tests only (`tests/pipelines/test_ltx2_diffusion_art_*_on_cpu.py`, including a
-test that composes and validates the launcher's exact arguments); they have not
-been run on a GPU. There is no GPU smoke entry for LTX-2.3 because the
+tests (`tests/pipelines/test_ltx2_diffusion_art_*_on_cpu.py`, including a
+test that composes and validates the launcher's exact arguments) and by two
+short runs on one 8×H200 node on 2026-12-18: two training steps at 8 prompts ×
+8 samples, and validation before training plus one training step of the recipe
+as shipped (32 prompts × 8 samples: 2048 s for the step, about 40 GB per GPU
+during the actor update, 62 GB peak during the rollout). These runs show that
+the path works and what a step costs; they are too short to show that rewards
+improve. There is no GPU smoke entry for LTX-2.3 because the
 repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
 runs made in October 2026 used an earlier implementation and predate the
 per-prompt update split, the zero-signal restoration, the neutral STG default

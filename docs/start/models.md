@@ -279,7 +279,7 @@ For dataset layout and launch overrides, see
 | Flow-GRPO (T2AV LoRA, NPU) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_npu.sh` | 16×NPU (TP=4) |
 | Flow-GRPO (T2AV LoRA, v1 sync) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh` | 16×NPU (TP=4) or 8×GPU (TP=1) |
 | OmniNFT (T2AV LoRA, NPU) | `examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh` | 16×NPU (TP=4) |
-| [DiffusionART](../algo/diffusionart.md) (T2AV LoRA, V1 sync) | `examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | 8×GPU (TP=2, planned) |
+| [DiffusionART](../algo/diffusionart.md) (T2AV LoRA, V1 sync) | `examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | 8×GPU (TP=2) |
 | [DiffusionOPD](../algo/diffusion_opd.md) (T2AV, single teacher) | `examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh` | 16×NPU (TP=4, teacher colocated) |
 
 **Reward models:** FlowGRPO uses CLAP (`laion/larger_clap_general`) and
