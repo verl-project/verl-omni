@@ -2,7 +2,7 @@ name: Lint
 
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened, edited]
   workflow_call:
     inputs:
       bypass_label_gate:
@@ -33,6 +33,7 @@ jobs:
   lint:
     if: >-
       inputs.bypass_label_gate == true ||
+      github.event.action == 'edited' ||
       (github.event.action == 'labeled' &&
        (github.event.label.name == 'auto-lint' ||
         github.event.label.name == 'ready-for-ci')) ||
@@ -55,6 +56,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           status=0
           uv run --no-project --python 3.12 python tests/special_sanity/check_ci_policy.py "$BASE_SHA" "$HEAD_SHA" || status=1

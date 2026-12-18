@@ -14,10 +14,19 @@
 """Config schema of the ``omni_skip:`` block, mirroring verl's ``SkipManagerConfig``."""
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from verl.base_config import BaseConfig
 
-__all__ = ["ActorUpdateSkipConfig", "OmniSkipConfig", "StageSkipConfig"]
+__all__ = ["ActorUpdateSkipConfig", "OmniSkipConfig", "StageAction", "StageSkipConfig"]
+
+
+class StageAction(StrEnum):
+    """Actions supported by verl-omni's diffusion stage replay."""
+
+    CACHE = "cache"
+    REPEAT = "repeat"
+    EMPTY = "empty"
 
 
 @dataclass
@@ -37,11 +46,11 @@ class StageSkipConfig(BaseConfig):
     enable: bool = False
     dump_dir: str = "~/.verl/stage_dump"
     steps: list[int] = field(default_factory=list)
-    action: str = "cache"
+    action: str = StageAction.CACHE.value
 
     def __post_init__(self) -> None:
-        if self.action not in {"cache", "repeat", "empty"}:
-            raise ValueError(f"Invalid omni_skip action: {self.action}. Must be one of cache, repeat, empty.")
+        if self.action not in tuple(StageAction):
+            raise ValueError(f"Invalid omni_skip action: {self.action}. Must be one of {', '.join(StageAction)}.")
         if self.enable and not self.steps:
             raise ValueError("An enabled omni_skip role needs a non-empty steps list: an empty list never fires.")
 
@@ -50,7 +59,7 @@ class StageSkipConfig(BaseConfig):
 class ActorUpdateSkipConfig(StageSkipConfig):
     """Skip settings of the actor update, which also supports the ``empty`` action."""
 
-    action: str = "empty"
+    action: str = StageAction.EMPTY.value
 
 
 @dataclass

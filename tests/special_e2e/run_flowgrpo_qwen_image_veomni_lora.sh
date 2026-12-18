@@ -5,7 +5,7 @@
 #   parquet load -> vllm_omni rollout -> jpeg_compressibility rule reward ->
 #   flow_grpo -> VeOmni LoRA actor update -> adapter weight sync.
 #
-# Requires veomni>=0.1.12 (veomni.lora) for BACKEND=veomni.
+# Requires veomni==0.1.14 (veomni.lora) for BACKEND=veomni.
 # Set MODEL_PATH to reuse a tiny checkpoint instead of building one offline.
 set -euo pipefail
 

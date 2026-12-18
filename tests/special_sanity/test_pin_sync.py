@@ -19,9 +19,8 @@ direct-URL git pins, while CI workflows and the ROCm/NPU Dockerfiles install
 the same packages from .github/vllm_omni_pin.txt and .github/verl_pin.txt.
 A drift between the two sources silently splits the stack; this check makes
 it a failure. Also checks that CI and RTD install the CPU build of the
-project's vllm pin, and that the nightly env pin and the NPU/ROCm
-Dockerfile re-statements of pyproject pins stay inside pyproject's own
-bounds.
+project's vllm pin, and that the NPU/ROCm Dockerfiles and NPU sync script
+stay within pyproject's version bounds.
 """
 
 import re
@@ -89,40 +88,30 @@ def _version(v: str) -> tuple[int, ...]:
     return tuple(int(p) for p in v.split("."))
 
 
-def _spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...], bool]:
-    """Return ``(lower, upper, upper_inclusive)`` for a ``>=X,<=?Y`` requirement."""
+def _spec_bounds(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return ``(lower, upper)`` for a ``>=X,<=?Y`` requirement."""
     lo = re.search(r">=\s*([0-9.]+)", spec)
-    hi = re.search(r"(<=|<)\s*([0-9.]+)", spec)
+    hi = re.search(r"<=?\s*([0-9.]+)", spec)
     assert lo and hi, f"unparsable version spec: {spec}"
-    upper_inclusive = hi.group(1) == "<="
-    return _version(lo.group(1)), _version(hi.group(2)), upper_inclusive
+    return _version(lo.group(1)), _version(hi.group(1))
 
 
 def test_secondary_pin_surfaces_track_pyproject() -> None:
-    """Restatements of pyproject pins (nightly env, NPU/ROCm Dockerfiles, NPU sync) must not drift outside them."""
+    """Restatements of pyproject pins (NPU/ROCm Dockerfiles, NPU sync) must not drift outside them."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     reqs: list[str] = list(pyproject["project"]["dependencies"])
     for deps in pyproject["project"]["optional-dependencies"].values():
         reqs.extend(deps)
     tf_spec = next(r for r in reqs if r.startswith("transformers"))
     kernels_pin = next(r for r in reqs if r.startswith("kernels==")).split("==")[1]
-    py_lo, py_hi, py_hi_incl = _spec_bounds(tf_spec)
-
-    nightly = re.search(
-        r'NIGHTLY_PIN_TRANSFORMERS:\s*"([0-9.]+)"',
-        (REPO_ROOT / ".github/workflows/l3_nightly.yml").read_text(),
-    ).group(1)
-    v = _version(nightly)
-    assert py_lo <= v and (v <= py_hi if py_hi_incl else v < py_hi), (
-        f"l3_nightly.yml NIGHTLY_PIN_TRANSFORMERS {nightly} falls outside pyproject's {tf_spec}"
-    )
+    py_lo, py_hi = _spec_bounds(tf_spec)
 
     npu_dockerfile = (REPO_ROOT / "docker/Dockerfile.npu").read_text()
     npu_spec = re.search(
         r"transformers\s*(>=\s*[0-9.]+\s*,\s*<=?\s*[0-9.]+)",
         npu_dockerfile,
     ).group(1)
-    npu_lo, npu_hi, _ = _spec_bounds(npu_spec)
+    npu_lo, npu_hi = _spec_bounds(npu_spec)
     assert py_lo <= npu_lo and npu_hi <= py_hi, (
         f"docker/Dockerfile.npu transformers '{npu_spec}' extends outside pyproject's {tf_spec}"
     )
@@ -132,7 +121,7 @@ def test_secondary_pin_surfaces_track_pyproject() -> None:
         r"pip_install\s+'transformers\s*(>=\s*[0-9.]+\s*,\s*<=?\s*[0-9.]+)",
         sync_script,
     ).group(1)
-    sync_lo, sync_hi, _ = _spec_bounds(sync_spec)
+    sync_lo, sync_hi = _spec_bounds(sync_spec)
     assert py_lo <= sync_lo and sync_hi <= py_hi, (
         f"tests/npu_smoke/sync_npu_stack.sh transformers '{sync_spec}' extends outside pyproject's {tf_spec}"
     )

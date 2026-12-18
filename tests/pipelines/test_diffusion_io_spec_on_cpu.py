@@ -49,6 +49,12 @@ _PRIMARY_MODALITY = [
         "image",
     ),
     ("verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "dpo", "image"),
+    (
+        "verl_omni.pipelines.qwen_image_diffusion_art.vllm_omni_rollout_adapter",
+        "QwenImagePipeline",
+        "diffusion_art",
+        "image",
+    ),
     # dual_grpo / mix_grpo subclass QwenImagePipelineWithLogProb and inherit the spec.
     ("verl_omni.pipelines.qwen_image_dual_grpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "dual_grpo", "image"),
     ("verl_omni.pipelines.qwen_image_mix_grpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "mix_grpo", "image"),

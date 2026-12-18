@@ -19,6 +19,7 @@ on:
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
   pull_request:
     branches:
       - main
@@ -38,6 +39,7 @@ on:
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
 
 # Declare permissions just read content and PR file metadata.
 permissions:
@@ -110,7 +112,7 @@ jobs:
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: linux-aarch64-a2b4-8
+    runs-on: linux-aarch64-a2b4-omni-karc-fed-8
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -156,6 +158,24 @@ jobs:
           MODEL_PATH="${HOME}/.cache/modelscope/hub/models/tiny-random/Qwen-Image"
           python tests/special_e2e/build_qwen_image_tiny_random.py \
             --output-dir "${MODEL_PATH}"
+      # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
+      - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
+        if: matrix.group == 'e2e' || matrix.group == 'shard-1'
+        shell: bash
+        run: |
+          requirements=tests/npu_smoke/requirements_tts_smoke.txt
+          sdk="qwen-tts @ https://github.com/QwenLM/Qwen3-TTS/archive/$(cat .github/qwen_tts_pin.txt).tar.gz"
+          if ! python3 -m pip install --dry-run --no-index --no-deps -r "$requirements" >/dev/null 2>&1; then
+            python3 -m pip install --no-deps -r "$requirements"
+          fi
+          if ! python3 -m pip freeze | cut -d '#' -f 1 | grep -Fx "$sdk" >/dev/null; then
+            python3 -m pip install --no-deps --force-reinstall "$sdk"
+          fi
+          if ! command -v sox >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends sox
+          fi
+          bash tests/npu_smoke/prepare_tts_smoke.sh
       - name: Run NPU smoke ${{ matrix.group }} tests
         shell: bash
         env:
