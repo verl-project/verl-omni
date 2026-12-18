@@ -1,6 +1,6 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 11/13/2026.
+Last updated: 12/18/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
@@ -9,12 +9,14 @@ For scorer configuration and the inference/scoring contract, see [Named Reward M
 
 ## Supported deployment
 
-The initial adapter supports pretrained PickScore with float32 inference, one node and one dedicated two-GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade and required reward terms.
+The initial adapter supports pretrained PickScore with float32 inference, one node and one dedicated GPU
+reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
 Streaming, shared-GPU phase scheduling, additional adapters and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
-Both indices must identify distinct GPU bundles. Flat `placement.devices` continues to select complete model replicas.
+For two replicas, set `n_gpus_per_node: 4` and `replica_groups: [[3, 1], [0, 2]]`. Each pair runs an independent
+process group. All indices must be distinct across groups. The dispatcher restores sample order across replicas.
+Flat `placement.devices` continues to select complete model replicas.
 An omitted or null `fsdp` uses default deadlines for replica groups and leaves flat placement unchanged.
 
 ```yaml
@@ -79,8 +81,8 @@ rollback terminate actors even when the facade constructor or readiness check fa
 
 ## Failure and shutdown contract
 
-A rank error, timeout, partial submission or facade failure invalidates the whole replica. Cleanup attempts the
-facade and both ranks even if one termination fails. A definite actor-death response is required for success;
+A rank error, timeout, partial submission or facade failure invalidates the whole deployment. Cleanup attempts every
+facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.
 The failed replica is not retried or reused.
