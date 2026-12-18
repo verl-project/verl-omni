@@ -56,6 +56,15 @@ def _format_available_keys(mapping: Any) -> str:
     return "[" + ", ".join(keys) + "]"
 
 
+def _require_positive_std_dev_t(std_dev_t: torch.Tensor, loss_name: str) -> None:
+    if (std_dev_t <= 0).any():
+        raise ValueError(
+            f"{loss_name} divides by std_dev_t, which must be positive, but a training timestep has std_dev_t <= 0. "
+            "A deterministic step, such as the final CPS step, cannot be a training timestep: keep it out of "
+            "actor_rollout_ref.rollout.algo.sde_window_range."
+        )
+
+
 class DiffusionLossFn(ABC):
     """Abstract base for worker-side diffusion loss functions."""
 
@@ -430,6 +439,7 @@ class FlowDPPOLoss(DiffusionLossFn):
 
         mean_diff_sq = (prev_sample_mean - old_prev_sample_mean).pow(2)
         if getattr(loss_cfg, "add_kl_coefficient", True):
+            _require_positive_std_dev_t(std_dev_t, "FlowDPPOLoss")
             sigma_t = std_dev_t * cls._broadcast_sqrt_dt(sqrt_dt, std_dev_t)
             kl_per_elem = mean_diff_sq / (2 * sigma_t.pow(2))
         else:
@@ -567,6 +577,7 @@ class GRPOGuardLoss(DiffusionLossFn):
             loss_cfg.adv_clip_max,
         )
 
+        _require_positive_std_dev_t(std_dev_t, "GRPOGuardLoss")
         batch_size = log_prob.shape[0]
         sigma_t = cls._reduce_per_sample(std_dev_t, batch_size, "std_dev_t")
         sqrt_dt_per_sample = cls._reduce_per_sample(sqrt_dt, batch_size, "sqrt_dt")
@@ -2958,6 +2969,7 @@ class KLLoss(DiffusionLossFn):
             ref_prev_sample_mean: (torch.Tensor) shape is (bs, s, c)
             std_dev_t: (torch.Tensor) shape is (bs, 1, 1)
         """
+        _require_positive_std_dev_t(std_dev_t, "KLLoss")
         kl_loss = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1, 2), keepdim=True) / (2 * std_dev_t**2)
         metrics = {"actor/kl_loss": kl_loss.mean().detach().item()}
         return kl_loss.mean(), metrics
