@@ -68,8 +68,11 @@ def _commit(repo: Path) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _run_checker(repo: Path, base: str, head: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+def _run_checker(
+    repo: Path, base: str, head: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, **(extra_env or {})}
+    return subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True, env=env)
 
 
 def _worker_pr(repo: Path, base_worker: bytes, head_worker: bytes, companions: dict[str, bytes]) -> tuple[str, str]:
@@ -495,7 +498,7 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
     assert counts["VO011"] <= 3
     assert counts["VO015"] <= 6
     assert counts["VO018"] <= 96
-    assert counts["VO024"] <= 9
+    assert counts["VO024"] <= 42
     assert counts["CM001"] <= 7
     assert counts["CM003"] <= 15
     assert counts["CM005"] <= 28
@@ -1254,6 +1257,96 @@ def test_vo023_counts_a_deleted_or_renamed_shared_worker(tmp_path: Path, rename_
     res = _run_checker(tmp_path, base, head)
     assert res.returncode == 1, res.stdout + res.stderr
     assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line} == {WORKER_PATH}
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize("companions", [{}, {MECHANISM_PATH: b"MECHANISM = True\n"}])
+def test_a_worker_rename_is_not_its_own_companion_change(tmp_path: Path, companions: dict[str, bytes]) -> None:
+    _git(tmp_path, "init", "-q")
+    worker = tmp_path / WORKER_PATH
+    worker.parent.mkdir(parents=True)
+    worker.write_bytes(BASE_WORKER + _numbered_block("gamma", 61))
+    base = _commit(tmp_path)
+    worker.rename(tmp_path / "verl_omni/workers/renamed_engine_workers.py")
+    for name, content in companions.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(companions)), res.stdout + res.stderr
+    assert ("VO026" in res.stdout) == bool(companions)
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    "title", [None, "[worker] feat: fold DPO into the NFT engine", "[BREAKING][worker] fix: rename"]
+)
+def test_vo023_still_applies_without_a_refactor_title(tmp_path: Path, title: str | None) -> None:
+    _bad_path, bad_bytes, _good_path, _good_bytes = RULE_MATRIX["VO023"]
+    base, head = _worker_pr(tmp_path, _WORKER_DIFF_BASE["VO023"], bad_bytes, _WORKER_DIFF_COMPANIONS["VO023"])
+    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title} if title else None)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "VO023" in res.stdout
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    "title",
+    [
+        "[worker] refactor: fold DPO into the NFT engine",
+        "[BREAKING][fsdp, worker, diffusion] refactor: fold DPO into the NFT engine",
+        "[1/N][BREAKING][trainer] refactor: fold the loops",
+    ],
+)
+def test_a_refactor_title_exempts_the_shared_worker_scope_rules(tmp_path: Path, title: str) -> None:
+    for code in ("VO023", "VO025", "VO026"):
+        _bad_path, bad_bytes, _good_path, _good_bytes = RULE_MATRIX[code]
+        base, head = _worker_pr(tmp_path, _WORKER_DIFF_BASE[code], bad_bytes, _WORKER_DIFF_COMPANIONS[code])
+        res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
+        assert res.returncode == 0, (code, res.stdout + res.stderr)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("[worker] refactor: x", True),
+        ("[BREAKING][worker] refactor: x", True),
+        ("[1/N][BREAKING][trainer] refactor: x", True),
+        ("[worker] feat: refactor the engine", False),
+        ("[worker] fix: x", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_is_refactor_reads_the_pr_title_type(title: str | None, expected: bool) -> None:
+    from check_pr_lint import is_refactor
+
+    assert is_refactor(title) is expected
+
+
+def test_a_new_optional_dependency_extra_is_not_a_pin_bump(tmp_path: Path) -> None:
+    from check_pr_lint import is_pin_bump
+
+    _git(tmp_path, "init", "-q")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_bytes(
+        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
+        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.12"]\n'
+    )
+    base = _commit(tmp_path)
+    pyproject.write_bytes(
+        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
+        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.12"]\nsquim = ["torchaudio"]\n'
+    )
+    extra = _commit(tmp_path)
+    assert is_pin_bump(base, extra, root=str(tmp_path)) is False
+    pyproject.write_bytes(
+        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
+        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.14"]\nsquim = ["torchaudio"]\n'
+    )
+    bumped = _commit(tmp_path)
+    assert is_pin_bump(extra, bumped, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")

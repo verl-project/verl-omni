@@ -14,6 +14,7 @@
 
 """Exercise the CI policy against pull request diffs in temporary Git repositories."""
 
+import os
 import re
 import subprocess
 import sys
@@ -154,7 +155,7 @@ def test_check_ignores_changes_only_on_target_branch(repo: Path) -> None:
         {"docker/Dockerfile.cuda": "FROM nvcr.io/nvidia/pytorch:25.01-py3\n"},
         {"uv.lock": "version = 1\n"},
         {"requirements.txt": "verl==1.0\n"},
-        {"docs/requirements-docs.txt": "sphinx\n"},
+        {"tests/npu_smoke/requirements_tts_smoke.txt": "torchaudio==2.5.0\n"},
     ],
 )
 def test_pin_bump_may_mix_checks_and_implementation(repo: Path, pin_change: dict[str, str]) -> None:
@@ -203,9 +204,10 @@ def test_pin_bump_exemption_does_not_cover_lint_config_maintenance(
         (["docker/Dockerfile.rocm-prebuilt"], True),
         (["uv.lock"], True),
         (["requirements.txt"], True),
-        (["docs/requirements-docs.txt"], True),
+        (["docs/requirements-docs.txt"], False),
+        (["examples/dpo_demo/requirements.txt"], False),
         (["tests/npu_smoke/requirements_tts_smoke.txt"], True),
-        (["verl_omni/example.py", "docs/requirements-docs.txt"], True),
+        (["verl_omni/example.py", "docs/requirements-docs.txt"], False),
         ([".github/verl_pin.json"], False),
         (["docker/Dockerfile"], False),
         (["verl_omni/requirements_helper.py"], False),
@@ -219,6 +221,42 @@ def test_is_pin_bump_matches_dependency_pin_files(repo: Path, paths: list[str], 
     head = commit(repo, {path: DEPENDENCY_CONFIG if path == "pyproject.toml" else "changed\n" for path in paths})
     assert is_pin_bump(base, head, root=str(repo)) is expected
     assert is_pin_bump(base, base, root=str(repo)) is False
+
+
+def test_a_refactor_title_may_carry_check_maintenance_with_implementation(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {WORKFLOW: "changed\n", SOURCE_PATH: "feature\n"})
+    plain = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert plain.returncode == 1, plain.stdout + plain.stderr
+    refactor = subprocess.run(
+        [sys.executable, str(CHECKER), base, head],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PR_TITLE": "[BREAKING][worker] refactor: fold DPO into the NFT engine"},
+    )
+    assert refactor.returncode == 0, refactor.stdout + refactor.stderr
+    assert "Refactor PR: check and implementation changes may land together." in refactor.stdout
+    lint_head = commit(repo, {"ruff.toml": 'lint.select = ["F"]\n'})
+    refactor_with_lint = subprocess.run(
+        [sys.executable, str(CHECKER), base, lint_head],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PR_TITLE": "[worker] refactor: fold DPO into the NFT engine"},
+    )
+    assert refactor_with_lint.returncode == 1, refactor_with_lint.stdout + refactor_with_lint.stderr
+
+
+def test_a_deleted_pyproject_fails_closed_without_a_traceback(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(
+        repo, {WORKFLOW: "changed\n", SOURCE_PATH: "feature\n", PIN_FILE: "verl@abc123\n", "pyproject.toml": None}
+    )
+    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert "pyproject.toml" in result.stdout
 
 
 def test_pyproject_lint_config_change_is_not_a_pin_bump(repo: Path) -> None:
@@ -448,7 +486,8 @@ def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
     lint_run = split(lint_step["run"])
     assert "tests/special_sanity/check_ci_policy.py" in lint_run
     assert hook["id"] in lint_run
-    assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA"}
+    assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA", "PR_TITLE"}
+    assert lint_step["env"]["PR_TITLE"] == "${{ github.event.pull_request.title }}"
 
 
 @pytest.mark.parametrize(

@@ -61,6 +61,10 @@ TRAINER_CLASSES = {
     "OmniPPOTrainerColocateAsync",
     "OmniPPOTrainerSeparateAsync",
     "OmniPPOTrainerSync",
+    "PolicyGradientDiffusionTrainerV1",
+    "PolicyGradientDiffusionTrainerV1ColocateAsync",
+    "PolicyGradientDiffusionTrainerV1SeparateAsync",
+    "PolicyGradientDiffusionTrainerV1Sync",
     "PolicyGradientRayTrainer",
 }
 WORKER_FILES = ("verl_omni/workers/engine_workers.py", "verl_omni/workers/omni_engine_workers.py")
@@ -1267,25 +1271,29 @@ def _source_grep_tests(path: str, tree: ast.AST, aliases: dict[str, str]) -> Ite
             )
 
 
-def _engine_registrations(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
-    if not path.startswith("verl_omni/workers/engine/"):
+def _engine_registrations(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
+    if not path.startswith("verl_omni/"):
         return
+    in_engine_directory = path.startswith("verl_omni/workers/engine/")
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef) or node.name in ENGINE_CLASSES:
             continue
-        if any(
-            isinstance(decorator, ast.Call)
-            and isinstance(decorator.func, ast.Attribute)
-            and decorator.func.attr == "register"
-            for decorator in node.decorator_list
-        ):
-            yield (
-                node.lineno,
-                "VO020",
-                "Algorithm and model PRs do not register engine classes: extend the existing engine through "
-                "DiffusionModelBase / OmniModelBase hooks. A new engine is an infrastructure change with its own RFC; "
-                "add its class to ENGINE_CLASSES in check_ast_rules.py in that PR.",
-            )
+        for decorator in node.decorator_list:
+            if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+                continue
+            if decorator.func.attr != "register":
+                continue
+            owner = _qualified(decorator.func.value, aliases).rsplit(".", 1)[-1]
+            if in_engine_directory or owner == "EngineRegistry":
+                yield (
+                    node.lineno,
+                    "VO020",
+                    "Algorithm and model PRs do not register engine classes: extend the existing engine through "
+                    "DiffusionModelBase / OmniModelBase hooks. A new engine is an infrastructure change with its "
+                    "own RFC: add its class to ENGINE_CLASSES in check_ast_rules.py in a prerequisite PR that cites "
+                    "the RFC.",
+                )
+                break
 
 
 def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
@@ -1298,9 +1306,13 @@ def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, st
         1,
         "VO021",
         "Algorithm and model PRs do not add agent loops: extend the shared loop through the pipeline hooks. "
-        "A new loop is an infrastructure change with its own RFC; add its module to SHARED_AGENT_LOOP_MODULES "
-        "in check_ast_rules.py in that PR.",
+        "A new loop is an infrastructure change with its own RFC: add its module to SHARED_AGENT_LOOP_MODULES "
+        "in check_ast_rules.py in a prerequisite PR that cites the RFC.",
     )
+
+
+def _is_trainer_name(name: str) -> bool:
+    return re.search(r"Trainer(?:V\d+)?$", name) is not None
 
 
 def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
@@ -1310,13 +1322,13 @@ def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Itera
         if not isinstance(node, ast.ClassDef) or node.name in TRAINER_CLASSES:
             continue
         bases = {aliases.get(_reference_name(base), _reference_name(base)).rsplit(".", 1)[-1] for base in node.bases}
-        if node.name.endswith("Trainer") or any(base.endswith("Trainer") or base in TRAINER_CLASSES for base in bases):
+        if _is_trainer_name(node.name) or any(_is_trainer_name(base) or base in TRAINER_CLASSES for base in bases):
             yield (
                 node.lineno,
                 "VO022",
                 "Algorithm and model PRs do not add trainer classes: register a loss / advantage estimator and "
-                "ride the existing trainers. A new trainer is an infrastructure change with its own RFC; "
-                "add its class to TRAINER_CLASSES in check_ast_rules.py in that PR.",
+                "ride the existing trainers. A new trainer is an infrastructure change with its own RFC: add its "
+                "class to TRAINER_CLASSES in check_ast_rules.py in a prerequisite PR that cites the RFC.",
             )
 
 
@@ -1331,25 +1343,37 @@ def _docstrings(tree: ast.AST) -> set[ast.Constant]:
     return docstrings
 
 
-def _mentions_algorithm(
+def _own_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    """Yield the descendants of a definition, excluding its nested definitions."""
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        child = stack.pop()
+        if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            continue
+        yield child
+        stack.extend(ast.iter_child_nodes(child))
+
+
+def _algorithm_references(
     node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, docstrings: set[ast.Constant]
-) -> bool:
-    names = [node.name]
-    literals = []
-    for sub in ast.walk(node):
+) -> Iterator[tuple[int, str]]:
+    """Yield the line and matched text of each algorithm name in a definition's own name and body."""
+    candidates = [(node.lineno, node.name)]
+    for sub in _own_nodes(node):
         if isinstance(sub, ast.Name):
-            names.append(sub.id)
+            candidates.append((sub.lineno, sub.id))
         elif isinstance(sub, ast.Attribute):
-            names.append(sub.attr)
+            candidates.append((sub.lineno, sub.attr))
         elif isinstance(sub, ast.arg):
-            names.append(sub.arg)
+            candidates.append((sub.lineno, sub.arg))
         elif isinstance(sub, ast.keyword) and sub.arg is not None:
-            names.append(sub.arg)
+            candidates.append((sub.lineno, sub.arg))
         elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub not in docstrings:
-            literals.append(sub.value)
-    identifiers_match = any(ALGORITHM_NAME.search(name) or ALGORITHM_CAMEL_NAME.search(name) for name in names)
-    literals_match = any(ALGORITHM_NAME.search(literal) or ALGORITHM_CAMEL_NAME.search(literal) for literal in literals)
-    return identifiers_match or literals_match
+            candidates.append((sub.lineno, sub.value))
+    for line, text in candidates:
+        match = ALGORITHM_NAME.search(text) or ALGORITHM_CAMEL_NAME.search(text)
+        if match:
+            yield line, match.group(0)
 
 
 def _worker_algorithm_names(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
@@ -1359,12 +1383,12 @@ def _worker_algorithm_names(path: str, tree: ast.AST) -> Iterator[tuple[int, str
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             continue
-        if _mentions_algorithm(node, docstrings):
+        for line, term in sorted(_algorithm_references(node, docstrings)):
             yield (
-                node.lineno,
+                line,
                 "VO024",
-                "The shared engine worker stays algorithm-agnostic: move algorithm-specific logic to the trainer, "
-                "the loss utility, the engine implementation or the pipeline adapter.",
+                f"The shared engine worker stays algorithm-agnostic ({term!r}): move algorithm-specific logic to "
+                "the trainer, the loss utility, the engine implementation or the pipeline adapter.",
             )
 
 
@@ -1386,7 +1410,7 @@ def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
         yield from _training_adapters(tree, aliases)
     if path.startswith(("verl_omni/trainer/config/", "verl_omni/workers/config/")):
         yield from _config_dataclasses(tree, aliases)
-    yield from _engine_registrations(path, tree)
+    yield from _engine_registrations(path, tree, aliases)
     yield from _agent_loop_modules(path, tree)
     yield from _trainer_classes(path, tree, aliases)
     yield from _worker_algorithm_names(path, tree)

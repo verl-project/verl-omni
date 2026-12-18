@@ -21,7 +21,7 @@ import tomllib
 from argparse import ArgumentParser
 from pathlib import PurePosixPath
 
-from check_pr_lint import is_pin_bump
+from check_pr_lint import PR_TITLE_ENV, is_pin_bump, is_refactor
 
 STRICT_PROTECTED_DIRECTORIES = (".github/workflows/", ".github/actions/")
 SANITY_DIRECTORY = "tests/special_sanity/"
@@ -52,7 +52,7 @@ def _git(*args: str) -> bytes:
 def _lint_config(revision: str) -> tuple[dict | None, dict | None, dict | None] | object:
     try:
         tools = tomllib.loads(_git("show", f"{revision}:pyproject.toml").decode("utf-8")).get("tool", {})
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, subprocess.CalledProcessError):
         return object()
     return tools.get("ruff"), tools.get("mypy"), tools.get("pytest")
 
@@ -110,8 +110,12 @@ def main() -> int:
     parser.add_argument("head")
     args = parser.parse_args()
     ancestor = _git("merge-base", args.base, args.head).decode("ascii").strip()
-    if is_pin_bump(ancestor, args.head) and not _lint_config_changed(ancestor, args.head):
+    lint_config_changed = _lint_config_changed(ancestor, args.head)
+    if is_pin_bump(ancestor, args.head) and not lint_config_changed:
         print("Pin bump: check and implementation changes may land together.")
+        return 0
+    if is_refactor(os.environ.get(PR_TITLE_ENV)) and not lint_config_changed:
+        print("Refactor PR: check and implementation changes may land together.")
         return 0
     checks, implementation = mixed_changes(args.base, args.head)
     if checks:

@@ -45,8 +45,10 @@ PIN_FILE_PATTERNS = (
     "docker/Dockerfile.*",
     "uv.lock",
     "requirements*.txt",
-    "*/requirements*.txt",
+    "docker/requirements*.txt",
+    "tests/*/requirements*.txt",
 )
+PR_TITLE_ENV = "PR_TITLE"
 PYPROJECT = "pyproject.toml"
 DEPENDENCY_TABLES = (
     ("project", "dependencies"),
@@ -467,12 +469,37 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
 
 
 def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
-    """True when the dependency tables differ; lint and tool configuration changes do not count."""
+    """True when a dependency table differs; lint and tool configuration changes do not count.
+
+    A new or removed optional-dependency extra is a feature's own dependency group, not a pin
+    bump: when the set of extras changes, that table is left out of the comparison.
+    """
     before = _dependency_tables(ancestor, root)
     if before is None:
         return True
     after = _dependency_tables(head, root)
-    return after is not None and before != after
+    if after is None:
+        return False
+    before_extras = before[1] if isinstance(before[1], dict) else {}
+    after_extras = after[1] if isinstance(after[1], dict) else {}
+    if set(before_extras) != set(after_extras):
+        before = (*before[:1], None, *before[2:])
+        after = (*after[:1], None, *after[2:])
+    return before != after
+
+
+def is_refactor(title: str | None) -> bool:
+    """True when a PR title's type is ``refactor``; such a PR lands atomically like a pin bump."""
+    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", title or "", count=1, flags=re.IGNORECASE)
+    core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
+    return re.match(r"^\[[a-z_,\s]+\]\s+refactor\s*:", core, flags=re.IGNORECASE) is not None
+
+
+def is_exempt_pr(ancestor: str, head: str, root: str | None = None, title: str | None = None) -> bool:
+    """True for a pin bump or a ``refactor`` PR: the split and scope rules do not apply to it."""
+    if is_pin_bump(ancestor, head, root=root):
+        return True
+    return is_refactor(title if title is not None else os.environ.get(PR_TITLE_ENV))
 
 
 def is_pin_bump(ancestor: str, head: str, root: str | None = None) -> bool:
@@ -525,7 +552,10 @@ def _worker_scope_findings(
     touched = [path for path in paths if path in WORKER_FILES]
     if not touched:
         return
-    bundled = any(path.startswith("verl_omni/") and path not in WORKER_FILES for path in paths)
+    renamed_workers = {path for previous, path in changed if previous in WORKER_FILES and path not in WORKER_FILES}
+    bundled = any(
+        path.startswith("verl_omni/") and path not in WORKER_FILES and path not in renamed_workers for path in paths
+    )
     algorithm_pipelines = {
         PurePosixPath(path).parts[2]
         for path in paths
@@ -670,7 +700,7 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
     paths = _changed_paths(ancestor, head, root=root)
-    if any(path in WORKER_FILES for path in paths) and not is_pin_bump(ancestor, head, root=root):
+    if any(path in WORKER_FILES for path in paths) and not is_exempt_pr(ancestor, head, root=root):
         yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
 
 

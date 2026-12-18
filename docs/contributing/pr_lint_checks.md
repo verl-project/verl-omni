@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/17/2026.
+Last updated: 12/18/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -16,12 +16,13 @@ fast sanity hooks (`check-license`, `validate-structure`,
 
 The CI-policy check fails a PR that changes both protected checks (`.github/workflows/`,
 `.github/actions/`, `tests/special_sanity/`, lint configuration) and implementation
-(`verl_omni/`, `examples/`). A pin bump is exempt: a PR that touches a dependency pin
-(`.github/*_pin.txt`, the dependency tables of `pyproject.toml`, `docker/Dockerfile.*`, lock or
-requirements files)
-lands its CI, docker, configuration and code adaptations together, provided its Ruff,
-mypy and pytest configuration stay unchanged. The scope rules `VO023`, `VO025` and
-`VO026` apply the same pin detection without that restriction.
+(`verl_omni/`, `examples/`). Two PR kinds are exempt, provided their Ruff, mypy and pytest
+configuration stay unchanged: a pin bump, and a PR whose title type is `refactor` (the workflow
+passes the PR title to the check; a local run without `PR_TITLE` set applies no refactor exemption).
+A pin bump is a PR that touches a dependency pin (`.github/*_pin.txt`, the dependency tables of
+`pyproject.toml` — a new or removed optional-dependency extra does not count — `docker/Dockerfile.*`,
+`uv.lock`, or a `requirements*.txt` at the root, under `docker/` or under `tests/`). The scope rules
+`VO023`, `VO025` and `VO026` apply the same two exemptions without the lint-configuration restriction.
 
 The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
 branch regardless of labels. Review the changes going into each commit with
@@ -70,9 +71,9 @@ The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
 | `VO014` | `verl_omni/`, `tests/`, `examples/` | Pass local model and data paths via configuration or test fixtures instead of hardcoded `/home/`, `/Users/`, `/user/`, `/nfs/`, `/mnt/`, or `/root/` literals. |
 | `VO015`, `VO018` | Public APIs (`__all__`, registered classes, shared pipeline contracts, `compute_score*`) | Require concise contract docstrings (`VO015`) and explicit parameter/return type annotations (`VO018`). |
 | `VO019` | Changed `verl_omni/` modules | Remove unused private or unexported top-level functions, wire a caller, or export them in `__all__`. |
-| `VO020`, `VO021`, `VO022` | Engine, agent-loop and trainer registration | Algorithm and model PRs extend the existing engine, agent loop and trainer through registered adapters and hooks; a new engine class, agent-loop module or trainer class is an infrastructure change with its own RFC and joins the allowlist in `check_ast_rules.py`. |
-| `VO023`, `VO024` | `verl_omni/workers/engine_workers.py`, `omni_engine_workers.py` | An algorithm or model PR does not edit the shared engine worker: a generic, opt-in worker interface lands first in its own PR (`VO023`), and worker functions and classes outside the existing distillation scopes stay free of algorithm names (`VO024`). |
-| `VO025`, `VO026` | Shared engine worker diffs | A mostly-moved (re-indentation excluded) or large (over 60 changed lines) worker diff does not travel with other `verl_omni/` changes: it lands in its own PR, separate from the mechanism that uses it. Pin bumps are exempt from `VO023`, `VO025` and `VO026`. |
+| `VO020`, `VO021`, `VO022` | Engine, agent-loop and trainer registration | Algorithm and model PRs extend the existing engine, agent loop and trainer through registered adapters and hooks; a new engine class, agent-loop module or trainer class is an infrastructure change with its own RFC, and joins the allowlist in `check_ast_rules.py` in a prerequisite PR that cites it. `VO020` sees `EngineRegistry.register` anywhere under `verl_omni/`; `VO022` sees `Trainer` and `TrainerV<n>` names and subclasses of the listed trainers. |
+| `VO023`, `VO024` | `verl_omni/workers/engine_workers.py`, `omni_engine_workers.py` | An algorithm or model PR does not edit the shared engine worker: a generic, opt-in worker interface lands first in its own PR (`VO023`), and worker code stays free of algorithm names (`VO024`, one finding per reference; the references already on `main` are frozen by the baseline). |
+| `VO025`, `VO026` | Shared engine worker diffs | A mostly-moved (re-indentation excluded) or large (over 60 changed lines) worker diff does not travel with other `verl_omni/` changes: it lands in its own PR, separate from the mechanism that uses it. Pin bumps and `refactor` PRs are exempt from `VO023`, `VO025` and `VO026`. |
 
 ### Isolated Ruff Rules
 

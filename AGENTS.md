@@ -31,7 +31,7 @@ Do not open one-off PRs for tiny edits (single typo, isolated style change, one 
   - Why this is not duplicating an existing PR.
   - Test commands run and results.
   - Clear statement that AI assistance was used.
-- Adding an algorithm or integrating a model never adds an engine class, an agent loop or a trainer, and never edits the shared engine worker (`workers/engine_workers.py`, `workers/omni_engine_workers.py`): it registers a loss or adapter and rides the existing ones through hooks. A new engine, agent loop or trainer is an infrastructure change with its own RFC, never part of an algorithm or model PR. `check-pr-lint` rejects all four.
+- Adding an algorithm or integrating a model never adds an engine class, an agent loop or a trainer, and never edits the shared engine worker (`workers/engine_workers.py`, `workers/omni_engine_workers.py`): it registers a loss or adapter and rides the existing ones through hooks. A new engine, agent loop or trainer is an infrastructure change with its own RFC, never part of an algorithm or model PR. `check-pr-lint` rejects all four outside pin bumps and `refactor` PRs.
 - A worker interface an algorithm needs lands first as its own generic, default-off change (opt-in flag, capability declared by the engine, default path unchanged), and the algorithm builds on it in a second PR.
 - A PR that touches the shared training core (`verl_omni/trainer/`, `verl_omni/workers/`, `verl_omni/agent_loop/`) states in its description which models **and** algorithms exercise it.
 
@@ -42,8 +42,8 @@ Never edit CI or repository infrastructure — `.github/workflows/`,
 user explicitly asks for that exact change in the current session. If a task seems
 to require it, stop and ask instead. The Lint workflow also rejects a PR that mixes changes
 to the checks (`tests/special_sanity/`, workflows, pre-commit and lint configuration) with
-implementation changes under `verl_omni/` or `examples/`; a pin bump is the one exception,
-provided its Ruff, mypy and pytest configuration stay unchanged
+implementation changes under `verl_omni/` or `examples/`; a pin bump or a PR titled `refactor` is the
+exception, provided its Ruff, mypy and pytest configuration stay unchanged
 ([PR lint checks](docs/contributing/pr_lint_checks.md)).
 
 The agent-instruction layer itself — `AGENTS.md`/`CLAUDE.md` and `.agents/`
