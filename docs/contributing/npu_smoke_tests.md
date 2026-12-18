@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/14/2026.
+Last updated: 12/18/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -306,7 +306,7 @@ runs both groups.
 
 ## Runtime Environment
 
-Each job reserves eight NPUs on `linux-aarch64-a2b4-omni-karc-fed-8`, a 120 minute timeout,
+Each job reserves eight NPUs on `linux-aarch64-a2b4-8`, a 120 minute timeout,
 16 GiB shared memory, and this image:
 
 ```text
