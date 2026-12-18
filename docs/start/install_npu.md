@@ -1,6 +1,6 @@
 # Installation (NPU)
 
-Last updated: 11/10/2026
+Last updated: 12/18/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -131,6 +131,45 @@ python -c "import os, vllm_ascend; p = os.path.join(os.path.dirname(vllm_ascend.
 python -c "from importlib.metadata import version; import vllm_omni; print('vllm-omni', version('vllm-omni'))"
 python -c "import verl; print('verl', verl.__version__)"
 python -c "import verl_omni; print('VeRL-Omni ready')"
+```
+
+## MiniMax H3 VeOmni on A5
+
+Start with the NPU environment above and the A5 build of
+`flash-linear-attention-npu`. From the repository root, install the
+VeOmni wheel without replacing the Ascend PyTorch stack. Install
+[ImageBind](../examples/minimax_h3/flowgrpo_trainer_minimax_h3.md#install-reward-dependencies)
+separately for the H3 reward.
+
+```bash
+uv pip install diffusers==0.43.0 'peft>=0.22.0' 'blobfile>=3.0.0' timm
+uv pip install --no-deps veomni==0.1.14
+uv pip install --group imagebind-reward
+```
+
+Follow the [H3 recipe](../examples/minimax_h3/flowgrpo_trainer_minimax_h3.md)
+to prepare the model, CLAP and ImageBind checkpoints, and `train.parquet` and
+`test.parquet`. Adjust the paths below and use a trusted H3 checkpoint because
+the rollout loads Python code from its VAE.
+
+This example runs two synchronous V1 steps on six A5 NPUs. Each step samples
+four responses per prompt for six prompts. At TP=2, `free_cache_engine=True`
+releases rollout memory before the actor recomputes log probabilities.
+
+```bash
+MODEL_PATH=/inputs/MiniMax-H3/FL2VA DATA_DIR=/inputs/data \
+CLAP_MODEL_PATH=/inputs/clap IMAGEBIND_MODEL_PATH=/inputs/imagebind_huge.pth \
+OUTPUT_DIR=/outputs TRAIN_ENGINE=veomni NUM_GPUS=6 ACTOR_SP=1 \
+ROLLOUT_TP=2 TEXT_ENCODER_TP=2 INFER_STEPS=4 TOTAL_TRAINING_STEPS=2 \
+bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh \
+  data.train_batch_size=6 actor_rollout_ref.rollout.n=4 \
+  actor_rollout_ref.actor.ppo_mini_batch_size=6 \
+  actor_rollout_ref.rollout.algo.sde_window_size=1 \
+  'actor_rollout_ref.rollout.algo.sde_window_range=[1,3]' \
+  +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True \
+  actor_rollout_ref.rollout.free_cache_engine=True \
+  trainer.val_before_train=False trainer.test_freq=-1 trainer.save_freq=1 \
+  trainer.max_actor_ckpt_to_keep=2 trainer.resume_mode=disable 'trainer.logger=[console]'
 ```
 
 ## Docker

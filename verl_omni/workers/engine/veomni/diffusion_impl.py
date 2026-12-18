@@ -17,6 +17,7 @@ import gc
 import logging
 import os
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import fields
 from typing import Callable, Optional
 
@@ -75,7 +76,7 @@ def _in_engine_parallel_state(method):
     return wrapper
 
 
-@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda"])
+@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
 
@@ -92,7 +93,10 @@ class VeOmniDiffusionEngine(BaseEngine):
         if is_lora:
             _validate_veomni_lora_support(model_config)
 
-        self.model_config = model_config
+        self.model_config = copy(model_config)
+        self.model_config.training_backend = engine_config.strategy
+        if is_lora and model_config.training_backend not in (None, engine_config.strategy):
+            DiffusionModelBase.get_class(self.model_config).validate_lora_config(self.model_config)
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
@@ -121,7 +125,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         from veomni.distributed import parallel_state
 
         if self.engine_config.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
+            raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
 
         world_size = torch.distributed.get_world_size()
         dp_size = world_size // self.engine_config.ulysses_parallel_size
@@ -252,6 +256,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             ops_implementation=ops_implementation,
         )
 
+        adapter = DiffusionModelBase.get_class(self.model_config)
         parallelize_kwargs = {}
         if lora_config:
             from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
@@ -272,11 +277,25 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
-            DiffusionModelBase.get_class(self.model_config).configure_veomni_lora(module.get_base_model())
+            adapter.configure_veomni_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)
             parallelize_kwargs = {"adapter_path": adapter_path, "is_peft_model": True}
+
+        self._fp32_modules = getattr(adapter, "veomni_fp32_modules", ())
+        if self._fp32_modules:
+            from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+            # Shard these projections before their parent so its mixed precision policy cannot downcast them.
+            base = module.get_base_model() if lora_config else module
+            for path in self._fp32_modules:
+                fully_shard(
+                    base.get_submodule(path),
+                    mesh=self._parallel_state.fsdp_mesh,
+                    mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32, cast_forward_inputs=True),
+                    reshard_after_forward=self.engine_config.reshard_after_forward,
+                )
 
         index_path = os.path.join(weights_path, "model.safetensors.index.json")
         if os.path.exists(index_path):
@@ -306,6 +325,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             optim = OptimizerConfig(
                 type=self.optimizer_config.optimizer,
                 lr=self.optimizer_config.lr,
+                betas=tuple(self.optimizer_config.betas),
                 lr_min=self.optimizer_config.lr_min,
                 lr_start=self.optimizer_config.lr_start,
                 lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
@@ -319,7 +339,8 @@ class VeOmniDiffusionEngine(BaseEngine):
                 lr=optim.lr,
                 betas=optim.betas,
                 weight_decay=optim.weight_decay,
-                fused=True,
+                eps=self.optimizer_config.eps,
+                fused=self.optimizer_config.fused,
                 optimizer_type=optim.type,
                 no_decay_modules=optim.no_decay_modules,
                 no_decay_params=optim.no_decay_params,
@@ -407,8 +428,8 @@ class VeOmniDiffusionEngine(BaseEngine):
         timesteps = micro_batch["all_timesteps"]
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
-        negative_prompt_embeds = micro_batch["negative_prompt_embeds"]
-        negative_prompt_embeds_mask = micro_batch["negative_prompt_embeds_mask"]
+        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds")
+        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask")
         sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
 
         if prompt_embeds.is_nested:
@@ -701,7 +722,7 @@ class VeOmniDiffusionEngine(BaseEngine):
                 if "lora_" not in name
             }
 
-        return convert_weight_keys(params, peft_model), lora_config.to_peft_dict()
+        return params, lora_config.to_peft_dict()
 
     def get_per_tensor_param(self, **kwargs):
         load_model_to_gpu(self.module, get_device_id())
@@ -714,7 +735,15 @@ class VeOmniDiffusionEngine(BaseEngine):
             )
         else:
             params = self.module.state_dict()
-            params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+
+        module = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        adapter = DiffusionModelBase.get_class(self.model_config)
+        export_keys = getattr(adapter, "veomni_export_weight_keys", convert_weight_keys)
+        fp32_keys = set()
+        if self._fp32_modules:
+            projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
+            fp32_keys.update(export_keys(projections, module))
+        params = export_keys(params, module)
 
         if self._is_offload_param:
             offload_model_to_cpu(self.module)
@@ -724,10 +753,13 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         def param_generator():
             for name, param in params.items():
-                tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                tensor = tensor.to(device, non_blocking=True)
-                if tensor.is_floating_point() and tensor.dtype != export_dtype:
-                    tensor = tensor.to(export_dtype, non_blocking=True)
+                # An offloaded shard must be back on the collective device before gathering.
+                tensor = param.to(device, non_blocking=True)
+                if isinstance(tensor, DTensor):
+                    tensor = tensor.full_tensor()
+                dtype = torch.float32 if name in fp32_keys else export_dtype
+                if tensor.is_floating_point() and tensor.dtype != dtype:
+                    tensor = tensor.to(dtype, non_blocking=True)
                 yield f"transformer.{name}", tensor
 
         return param_generator(), peft_config_dict

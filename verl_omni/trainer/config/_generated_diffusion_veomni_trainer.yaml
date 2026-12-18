@@ -16,12 +16,12 @@ actor_rollout_ref:
       weight_decay: 0.01
       betas:
       - 0.9
-      - 0.999
+      - 0.95
       eps: 1.0e-08
       clip_grad: 1.0
       lr_scheduler_type: constant
       lr_decay_ratio: 1.0
-      fused: false
+      fused: true
       lr_warmup_steps: -1
     veomni_config:
       _target_: verl_omni.workers.config.diffusion.VeOmniDiffusionEngineConfig
@@ -202,12 +202,12 @@ actor_rollout_ref:
       weight_decay: 0.01
       betas:
       - 0.9
-      - 0.999
+      - 0.95
       eps: 1.0e-08
       clip_grad: 1.0
       lr_scheduler_type: constant
       lr_decay_ratio: 1.0
-      fused: false
+      fused: true
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
       tool: torch
@@ -425,6 +425,7 @@ actor_rollout_ref:
     _target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
     path: ~/models/Qwen/Qwen-Image
     algorithm: flow_grpo
+    training_backend: ${oc.select:actor_rollout_ref.actor.strategy,null}
     tokenizer_path: null
     extra_tokenizers: null
     use_shm: false

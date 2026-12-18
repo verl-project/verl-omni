@@ -1,12 +1,15 @@
 # Optional Engine Backends
 
-Last updated: 12/17/2026
+Last updated: 12/18/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
 reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alternatively use [**VeOmni**](https://github.com/ByteDance-Seed/VeOmni). The engine is selected at the Hydra command line — see [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) for a complete recipe.
 
 ## Installing VeOmni alongside vLLM
+
+For MiniMax H3 T2VA on Ascend, use the [A5 setup and launch example](install_npu.md#minimax-h3-veomni-on-a5).
+The installation commands below target NVIDIA GPUs.
 
 `vllm==0.33.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.14` requires
 `torch==2.11.0+cu130`. A single `uv pip install` command cannot satisfy both

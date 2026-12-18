@@ -10,10 +10,10 @@ optimizer_offload: false
 # FSDP shard group size. -1 means use all data-parallel ranks.
 fsdp_size: -1
 
-# Qwen-Image VeOmni backend does not support Ulysses SP yet.
+# The VeOmni diffusion engine requires a Ulysses sequence parallel size of 1.
 ulysses_parallel_size: 1
 
-# Expert parallel size. Kept for config compatibility; Qwen-Image uses 1.
+# Expert parallel size passed to VeOmni.
 expert_parallel_size: 1
 
 # Initialize the model on meta before FSDP2 weight loading.
@@ -25,8 +25,7 @@ reshard_after_forward: true
 # Enable FSDP2 manual prefetching.
 forward_prefetch: true
 
-# Model dtype used while loading VeOmni weights. Match the working FSDP
-# Qwen-Image recipe to avoid keeping fp32 actor weights in colocated runs.
+# Load VeOmni weights in bfloat16 to avoid keeping FP32 actor weights in colocated runs.
 model_dtype: bfloat16
 
 # Whether to use mixed precision in FSDP2.
@@ -50,7 +49,7 @@ enable_reentrant: false
 # Whether to offload activations to CPU.
 enable_activation_offload: false
 
-# Activation GPU memory limit in GB when activation offload is enabled.
+# Device memory limit for activations in GB when activation offload is enabled.
 activation_gpu_limit: 0.0
 
 # The backend strategy registered in EngineRegistry.
