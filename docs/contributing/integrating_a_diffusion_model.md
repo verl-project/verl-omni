@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/15/2026.
+Last updated: 12/18/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -630,8 +630,9 @@ class MyModelPipelineWithLogProb(MyModelPipeline):
 - Subclasses inherit the declaration when they use the same output contract.
 
 Every registered diffusion adapter declares named artifacts; see
-[`rollout_media.py`](../../verl_omni/pipelines/rollout_media.py) and the
-`test_diffusion_io_spec_on_cpu.py` completeness test.
+[`rollout_media.py`](../../verl_omni/pipelines/rollout_media.py) and
+`test_every_registered_vllm_rollout_adapter_declares_or_inherits_io_spec` in
+`test_pipeline_registry_contracts_on_cpu.py`.
 
 (request-level-batching)=
 ### 4.3 Request-level batching (optional)

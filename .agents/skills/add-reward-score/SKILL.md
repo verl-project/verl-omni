@@ -8,8 +8,9 @@ description: Guide for adding a new reward scorer to verl-omni and wiring it int
 One new file under `verl_omni/utils/reward_score/`, then select it from the run
 config — there is no code registration step for the flat free-function scorers.
 The class-based `scorers/` package (`pkg://...scorers.<name>`) is the exception:
-importing a module registers it, so a new `Scorer` class also needs one import
-line in `scorers/__init__.py`.
+a new `RewardScorer` subclass carries `@register_scorer("<name>")`, which runs
+when `scorers/__init__.py` imports its module, so it also needs one import line
+there; the import alone registers nothing.
 
 The signature, return, failure, and caching contracts live in the
 [reward rule](../../rules/reward.md); read it first, this skill does not repeat it.

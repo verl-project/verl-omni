@@ -47,7 +47,8 @@ the remote scorer protocol in `docs/start/http_scorer.md`.
 
 ## Scorer signature
 
-Managers call scorers **by keyword**, so parameter names are the contract:
+Managers call scorers **by keyword**, so parameter names are the contract. The
+visual managers (`VisualRewardManager`, `MultiVisualRewardManager`) pass:
 
 ```python
 async def compute_score_<name>(
@@ -58,6 +59,14 @@ async def compute_score_<name>(
     **kwargs,             # forwarded config keys: server_url, model_name, ...
 ) -> dict:                # {"score": float, "<name>_raw": ...}
 ```
+
+The audio managers pass no `solution_image`. Both supply `data_source`,
+`ground_truth` and `extra_info`; `AudioRewardManager` always adds
+`solution_audio=(waveform, sample_rate)` — mono float32 NumPy samples and the
+integer rate — and `MultiAudioRewardManager` adds it only to a term whose
+signature declares that parameter. A scorer that requires `solution_image`
+raises `TypeError` under either; an optional `MultiAudioRewardManager` term
+then contributes `0.0`.
 
 - **`async` is optional.** Managers detect it with `inspect.iscoroutinefunction` and
   push sync scorers to an executor. Write whichever fits.

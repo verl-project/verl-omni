@@ -67,9 +67,13 @@ A 4-card collocated training script is provided on the V1 trainer:
 bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
-It reuses the Flow-GRPO Qwen-Image OCR setup and only flips the actor loss
-mode, the clip ratio, and the experiment name. Dataset and model preparation
-follow the same instructions as the [Flow-GRPO quick-start](../start/flowgrpo_quickstart.md).
+It reuses the Flow-GRPO Qwen-Image OCR setup and flips the actor loss mode,
+the clip ratio and the experiment name. The Flow-GRPO V1 launcher also passes
+`engine_kwargs.vllm_omni.max_num_seqs=8` and `request_batch_max_wait_ms=10`
+(overridable), which this launcher does not set. Dataset and model preparation
+follow the [GRPO-Guard recipe](../examples/grpoguard_trainer.md): its
+preprocessing writes the parquet files under `data/ocr/qwen_image`, where this
+launcher reads them.
 
 The legacy v0 script `run_qwen_image_ocr_lora.sh` is **deprecated** and emits
 a `DeprecationWarning` at launch; it remains only until the v0 trainer is

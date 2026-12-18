@@ -335,8 +335,9 @@ Key considerations for non-diffusers models:
 `with_visual_artifacts` (or `with_media_artifacts` for audio and video), exactly
 as the diffusers guide's
 [media output contract](integrating_a_diffusion_model.md#diffusion-io-spec)
-requires. `test_diffusion_io_spec_on_cpu.py` rejects every registered pipeline
-that lacks the declaration; the BAGEL adapter is a worked example.
+requires. `test_every_registered_vllm_rollout_adapter_declares_or_inherits_io_spec`
+in `test_pipeline_registry_contracts_on_cpu.py` rejects every registered
+pipeline that lacks the declaration; the BAGEL adapter is a worked example.
 
 **Prompt format.** The verl-omni agent loop ships token IDs in
 ``req.prompts[0]["prompt_ids"]``. Read them with

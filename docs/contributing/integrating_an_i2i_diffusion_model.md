@@ -309,8 +309,10 @@ class MyEditPipelineWithLogProb(MyUpstreamEditPipeline):
 ```
 
 The declaration is mandatory: the strategy validates returned artifact names,
-modality, representation and layout against it, and `test_diffusion_io_spec_on_cpu.py`
-rejects a registered pipeline without one. See the
+modality, representation and layout against it, and
+`test_every_registered_vllm_rollout_adapter_declares_or_inherits_io_spec`
+(`test_pipeline_registry_contracts_on_cpu.py`) rejects a registered pipeline
+without one. See the
 [media output contract](integrating_a_diffusion_model.md#diffusion-io-spec) in
 the diffusers guide for selectors and the full `MediaSpec` surface.
 

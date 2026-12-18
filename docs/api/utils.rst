@@ -29,7 +29,8 @@ skipped) so adapter-declared frozen subtrees stay unsharded.
 ``export_fsdp_lora_adapter`` and ``fsdp_summon_full_params`` are local
 helpers: the first exports a PEFT adapter from a sharded FSDP checkpoint
 without instantiating the model, the second summons unsharded parameters on
-FSDP1 and FSDP2 alike.
+FSDP1 and FSDP2 alike; on FSDP2 it summons each nested ``fully_shard``
+submodule, so a module that is itself the only FSDP2 root stays sharded.
 
 .. autofunction:: verl_omni.utils.fsdp_utils.apply_fsdp2
 .. autofunction:: verl_omni.utils.fsdp_utils.collect_lora_params

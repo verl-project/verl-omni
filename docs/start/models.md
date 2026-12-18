@@ -52,7 +52,10 @@ requirements.
 | [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
 | [DualGRPO](../algo/dualgrpo.md) (LoRA, v0 trainer; manual GPU smoke) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh` | 4×GPU (actor, rollout and reward colocated) |
 
-**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
+**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated). The
+DualGRPO recipe instead scores the DiT with
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-2b` and reads PickScore for the text
+encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
 
 ### Qwen-Image-Edit
 

@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 12/17/2026.
+Last updated: 12/18/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -64,7 +64,7 @@ A new direct-preference algorithm usually needs **five pieces**:
 4. **No new engine**: the algorithm runs on an existing direct-preference
    engine and carries what differs in the training adapter's `DiffusionModelBase`
    hooks the engine dispatches (all four on `NFTDiffusersFSDPEngine`, only
-   `prepare_model_inputs` on offline DPO's `DPODiffusersFSDPEngine`). A new
+   `prepare_model_inputs` on `DPODiffusersFSDPEngine`). A new
    engine class is for a new actor-batch and forward-pass contract or a new
    model topology only.
 5. **Model and rollout adapters** only when the algorithm changes the
@@ -194,7 +194,7 @@ DGPO, AWM and DiffusionART use `NFTDiffusersFSDPEngine`
 (`model_type=diffusion_nft_model`), which dispatches the training adapter's
 `DiffusionModelBase` hooks `prepare_training_inputs`, `prepare_model_inputs`,
 `prepare_model_outputs` and `prepare_loss_inputs`; each carries what differs
-there. Offline DPO uses `DPODiffusersFSDPEngine`
+there. Offline and online DPO use `DPODiffusersFSDPEngine`
 (`model_type=diffusion_dpo_model`), which builds its pair inputs and outputs in
 the engine and dispatches only the adapter's `prepare_model_inputs`, so an
 override of the other three hooks has no effect there. Do not register an engine

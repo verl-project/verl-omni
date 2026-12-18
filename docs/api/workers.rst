@@ -82,8 +82,10 @@ Direct-Preference FSDP Engines
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :class:`~verl_omni.workers.engine.fsdp.diffusers_impl.DPODiffusersFSDPEngine`
-serves diffusion DPO. Unlike the engines above it dispatches no
-``DiffusionModelBase`` adapter hooks; its differences live inside the subclass.
+serves offline and online diffusion DPO. Like the engines above it dispatches
+the adapter's ``prepare_model_inputs`` hook and the model's ``forward``; it
+builds its pair inputs and outputs inside the subclass and dispatches none
+of the four hooks listed below.
 :class:`~verl_omni.workers.engine.fsdp.diffusers_impl.NFTDiffusersFSDPEngine`
 serves forward-process direct-preference objectives (DiffusionNFT, DGPO, CRD,
 AWM, DiffusionART) and dispatches the four adapter hooks

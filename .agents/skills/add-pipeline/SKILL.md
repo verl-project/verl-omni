@@ -27,8 +27,9 @@ maps each family to its trainer (`PolicyGradientRayTrainer` /
 `DirectPreferenceRayTrainer`) and FSDP engine. A new algorithm's differences live
 in the training adapter's `DiffusionModelBase` hooks the engine dispatches, not
 in a new engine: `NFTDiffusersFSDPEngine` dispatches all four
-`DiffusionModelBase` hooks, while offline DPO's `DPODiffusersFSDPEngine`
-dispatches none and implements its differences inside the subclass
+`DiffusionModelBase` hooks, while `DPODiffusersFSDPEngine` (offline and online
+diffusion DPO) dispatches only `prepare_model_inputs` and builds its pair
+inputs and outputs in the engine
 ([trainer](../../rules/trainer.md) says when a new engine class is warranted).
 That decides
 `algorithm.trainer_type` and `algorithm.sample_source`, which nothing else in the

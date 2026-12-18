@@ -133,7 +133,6 @@ def compute_flow_grpo_outcome_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: DiffusionAlgoConfig | None = None,
-    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group-normalised outcome advantage used by FlowGRPO."""
     ...
@@ -147,12 +146,17 @@ as full-batch tensors.
 If your new algorithm reuses an existing estimator verbatim, just set
 `algorithm.adv_estimator=<existing_name>` in your launch script.
 
-If your estimator needs additional kwargs that are not already wired by
-[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py),
-add them to its `adv_kwargs` mapping next to the existing `index` and
-`reward_baselines` entries, or carry them on the algorithm's `DiffusionAlgoConfig`,
-which `compute_advantage` already forwards as `config`. Dispatch is by registry
-lookup (`get_diffusion_adv_estimator_fn`); there is no per-estimator branch.
+If your estimator needs additional settings, carry them on the algorithm's
+`DiffusionAlgoConfig`, which
+[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py)
+already forwards as `config`. Its `adv_kwargs` mapping (`sample_level_rewards`,
+`index`, `reward_baselines`, `config`) is passed to every registered estimator,
+and `compute_flow_grpo_outcome_advantage` accepts no `**kwargs`, so a key added
+there unconditionally breaks existing FlowGRPO and DanceGRPO runs with a
+`TypeError`; a new kwarg needs an estimator-specific branch like the one that
+passes `norm_adv_by_std_in_grpo` and `global_std` to
+`compute_flow_grpo_outcome_advantage`. Dispatch is by registry lookup
+(`get_diffusion_adv_estimator_fn`).
 
 ---
 
