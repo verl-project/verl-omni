@@ -419,18 +419,24 @@ class OmniRewardLoopManager(RewardLoopManager):
         workers = []
         try:
             for indices in model.placement.replica_groups:
-                replica = build_replica(
-                    self.multi_reward_model_manager.resource_pool,
-                    model.model_path,
-                    processor_path,
-                    timeout=model.fsdp.timeout,
-                    collective_timeout=model.fsdp.collective_timeout,
-                    bundle_indices=indices,
-                    executor_model=model.executor.model,
-                )
-                owner.bind_rank_workers(replica.worker_group.workers)
+                if model.placement.is_cpu:
+                    from .native_fsdp_cpu import build_cpu_ranks
+
+                    ranks = build_cpu_ranks(model)
+                else:
+                    replica = build_replica(
+                        self.multi_reward_model_manager.resource_pool,
+                        model.model_path,
+                        processor_path,
+                        timeout=model.fsdp.timeout,
+                        collective_timeout=model.fsdp.collective_timeout,
+                        bundle_indices=indices,
+                        executor_model=model.executor.model,
+                    )
+                    ranks = replica.worker_group.workers
+                owner.bind_rank_workers(ranks)
                 worker = ray.remote(OmniFSDPRewardLoopWorker).remote(
-                    config, {model.name: spec}, replica.worker_group.workers, processor_path, model.fsdp.timeout
+                    config, {model.name: spec}, ranks, processor_path, model.fsdp.timeout
                 )
                 workers.append(worker)
                 owner.bind_workers(workers)

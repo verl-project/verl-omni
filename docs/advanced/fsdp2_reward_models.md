@@ -4,13 +4,13 @@ Last updated: 12/18/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
-It explains how a frozen reward model spans two GPUs within the existing named native reward interface.
+It explains how a frozen reward model spans two ranks within the existing named native reward interface.
 For scorer configuration and the inference/scoring contract, see [Named Reward Models](../algo/named_reward_models.md).
 
 ## Supported deployment
 
-The adapters support frozen PickScore and CLIPScore with float32 inference, one node and one dedicated GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
+Frozen PickScore and CLIPScore use float32 inference with synchronous V1 diffusion training,
+one scoring facade per replica and required reward terms. GPU ranks require a dedicated single-node reward pool.
 Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
@@ -59,6 +59,11 @@ For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` 
 `pkg://verl_omni.utils.reward_score.scorers.clipscore` and `compute_score_clipscore_batched` for the required term.
 The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
 `scale_factor * max(cosine, 0)`, with a default scale of 2.5.
+
+For CPU reward inference, set `placement.resource: cpu`, keep `replica_groups` and omit `num_replicas`.
+Each pair starts two Gloo ranks on the controller node. The integers label ranks and do not pin CPU cores.
+Reserve `cpus_per_worker` CPUs per rank (default 1). No reward GPU pool is needed.
+The trainer itself still needs its usual resources.
 
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or

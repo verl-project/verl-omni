@@ -129,6 +129,7 @@ def test_mapping_and_direct_fsdp_defaults_agree(group, fields, valid):
         {"replica_groups": [[0]]},
         {"replica_groups": [[0, 1], [2, 1]]},
         {"replica_groups": [[0, 1], [2]]},
+        {"resource": "cpu", "num_replicas": 1, "replica_groups": [[0, 1]]},
     ],
 )
 def test_invalid_placement_is_rejected(placement):
@@ -136,6 +137,22 @@ def test_invalid_placement_is_rejected(placement):
     model["placement"] = placement
     with pytest.raises(ValueError):
         parse_reward_model_config("pickscore", model)
+
+
+def test_cpu_groups_reach_sync_trainer_without_accelerator_pool(monkeypatch):
+    cfg = config()
+    cfg.reward.reward_model.enable_resource_pool = False
+    cfg.reward.models.pickscore.placement = {"resource": "cpu", "replica_groups": [[3, 0], [1, 2]]}
+    monkeypatch.setattr(main_module, "auto_set_device", lambda config: None)
+    monkeypatch.setattr(main_module, "validate_config", lambda config: None)
+    monkeypatch.setattr(main_module, "validate_attention_consistency", lambda config: None)
+    monkeypatch.setattr(main_module, "is_cuda_available", False)
+    selected = []
+    monkeypatch.setattr(main_module, "run_diffusion_v1", selected.append)
+    main_module.main.__wrapped__(cfg)
+    manager = MultiRewardModelManager(selected[0])
+    assert manager.native_resource_pools == {}
+    assert manager.models["pickscore"].placement.bundle_indices == [3, 0, 1, 2]
 
 
 def test_optional_terms_are_rejected_before_resource_allocation():
