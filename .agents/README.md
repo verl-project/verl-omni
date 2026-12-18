@@ -48,6 +48,7 @@ thing, the guide wins and the file links to it.
 | [perf-tuning](skills/perf-tuning/SKILL.md)          | measured, regression-safe workflow for speeding up a Python/PyTorch hot path |
 | [rl-insight-tune](skills/rl-insight-tune/SKILL.md)   | tune verl-omni configuration using RL-Insight metrics and timelines |
 | [train-infer-consistency](skills/train-infer-consistency/SKILL.md) | rollout / actor consistency collection and analysis using MindStudio skills |
+| [experiment-campaign](skills/experiment-campaign/SKILL.md) | bounded optimisation sessions: PRELUDE→ENABLEMENT→FRAMEWORK→KERNEL→SWEEP→CLOSE, keep/revert on re-measured evidence, append-only round log, recipe KB |
 
 `commit-and-pr` holds the authoritative module list; other files link to it rather
 than duplicating it.
