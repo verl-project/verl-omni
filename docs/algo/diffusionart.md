@@ -343,8 +343,11 @@ changing only what the algorithm requires.
 
 [`examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh)
 post-trains MiniMax-H3 text-to-audio-video with LoRA on the DiffusionNFT
-MiniMax-H3 recipe's data, CLAP and ImageBind rewards, LoRA and sampler
-settings, changing only what the algorithm requires.
+MiniMax-H3 recipe's data, LoRA and sampler settings, with the five rewards and
+routing weights of the LTX-2.3 recipe instead of CLAP and ImageBind: an earlier
+implementation drove the CLAP + ImageBind score up with near-black, static
+video (numbers in the
+[example README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/README.md#why-not-clap-and-imagebind)).
 
 ## Validation status
 

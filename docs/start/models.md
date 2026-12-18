@@ -332,6 +332,8 @@ default to FSDP2. The synchronous V1 launcher supports VeOmni on Ascend with
 | [DiffusionART](../algo/diffusionart.md) (T2VA LoRA, V1 sync) | `examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh` | 8×GPU (TP=2, planned) |
 
 **Reward models:** CLAP and ImageBind (audio-video alignment), same pair as LTX-2.3.
+The DiffusionART recipe uses the five OmniNFT rewards of LTX-2.3 instead
+(VideoAlign, HPSv3, AudioBox Aesthetics, CLAP-unfused, Synchformer DeSync).
 
 ---
 

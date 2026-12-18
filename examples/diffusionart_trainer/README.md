@@ -146,22 +146,30 @@ memory (the per-rank mini batch of `16` samples must stay divisible by it).
 [`minimax_h3/run_minimax_h3_t2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh)
 is the
 [MiniMax-H3 DiffusionNFT T2VA recipe](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md)
-with the algorithm changed: same prompts, CLAP and ImageBind rewards, LoRA
-r64 / alpha 128 on the same targets, lr `3e-4`, 32 prompts x 16 samples,
-256x384x121 frames, 10 rollout steps, validation at 512x768 with 40 steps. It is
-configured for a single node with `8` GPUs and runs on the V1 trainer.
+with the algorithm and the rewards changed: same prompts, LoRA r64 / alpha 128
+on the same targets, lr `3e-4`, 32 prompts x 16 samples, 256x384x121 frames,
+10 rollout steps, validation at 512x768 with 40 steps. The rewards are the five
+of the LTX-2.3 recipe above (VideoAlign and HPSv3 to video, AudioBox and CLAP
+to audio, DeSync to both) instead of CLAP and ImageBind;
+[Why not CLAP and ImageBind](#why-not-clap-and-imagebind) gives the reason. It
+is configured for a single node with `8` GPUs and runs on the V1 trainer.
 
-Prepare the data, the MiniMax-H3 checkpoint and the reward checkpoints exactly
-as the
+Prepare the data and the MiniMax-H3 checkpoint as the
 [DiffusionNFT README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md)
+describes and the five reward checkpoints as the
+[OmniNFT README](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/README.md)
 describes, then launch:
 
 ```bash
-MODEL_PATH=/path/to/MiniMax-H3 bash examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh
+MODEL_PATH=/path/to/MiniMax-H3 REWARD_ROOT=/path/to/omninft-rewards \
+  bash examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh
 ```
 
 The launcher takes the same environment overrides as the DiffusionNFT one
-(`DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`, `ROLLOUT_N`, `ACTOR_SP`, ...).
+(`DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`, `ROLLOUT_N`, `ACTOR_SP`, ...)
+and the reward ones of the LTX-2.3 launcher (`REWARD_ROOT`,
+`DESYNC_SOURCE_ROOT`, `VIDEOALIGN_DEVICES`, `HPSV3_DEVICES`, `AUDIOBOX_DEVICES`,
+`CLAP_DEVICES`, `DESYNC_DEVICES`).
 
 What differs from the DiffusionNFT launcher, and why:
 
@@ -171,7 +179,7 @@ What differs from the DiffusionNFT launcher, and why:
 | `algorithm.adv_mode`, `diffusion_loss.clip_ratio`, `mix_beta`, `ref_kl_coef`, `adv_clip_max` | set | not set | DiffusionNFT's loss settings; DiffusionART has no reward probability and no KL term. |
 | `rollout.algo.noise_level`, `rollout.val_kwargs.algo.noise_level` | unset | `0.0` | The trainer requires an explicit ODE rollout. The H3 sampler is the same Euler ODE in both recipes. |
 | `rollout.val_kwargs.algo.sde_window_size` | unset | `0` | Training requests record every visited state; validation requests record none. |
-| `reward.reward_functions.*.routing_weights` | none | CLAP to audio; ImageBind to video and audio | Guidance is computed per modality from the routed `reward/<name>` scores. |
+| `reward.models.*`, `reward.reward_functions.*` | CLAP (`laion/larger_clap_general`) and ImageBind, no routing | VideoAlign, HPSv3, AudioBox, CLAP (HTSAT-unfused) and DeSync with the keys, weights and `routing_weights` of the LTX-2.3 recipe, without its `prompt_key` | Guidance is computed per modality from the routed `reward/<name>` scores, and the video needs a reward that scores the picture (below). MiniMax-H3 prompts carry no per-modality reward text, so every scorer reads the full prompt. |
 | Trainer | `main_diffusion` (`trainer.use_v1=false`) | `main_diffusion_v1` (sync, `drop_incomplete_groups`) | DiffusionART runs on the V1 trainer only. |
 
 `ppo_mini_batch_size=16` of 32 prompts already gives the two updates per rollout
@@ -182,16 +190,29 @@ publishes both schedules and the loss uses each modality's own flow time (see
 *Per-modality flow times* on the [algorithm page](../../docs/algo/diffusionart.md)).
 Metrics appear as `actor/video/*` and `actor/audio/*`.
 
-Two things to know before a long run:
+Memory: a training rollout keeps its 11 states of about 1.2 MiB each
+(256x384x121 frames), 12.9 MiB per sample and about 6.6 GiB for the 512 samples
+of one step, where DiffusionNFT keeps one state per sample. These sizes are
+computed from the latent shape, not measured in a run. The five reward models
+share the 8 GPUs with the rollout and the trainer (`offload=true`, devices as
+in the LTX-2.3 launcher); that placement has not been run with MiniMax-H3.
 
-- Memory. A training rollout keeps its 11 states of about 1.2 MiB each
-  (256x384x121 frames), 12.9 MiB per sample and about 6.6 GiB for the 512 samples
-  of one step, where DiffusionNFT keeps one state per sample. These sizes are
-  computed from the latent shape, not measured in a run.
-- Rewards. CLAP scores the audio and ImageBind the audio-video agreement;
-  neither scores the video on its own, so the video guidance comes from
-  ImageBind alone. Add a video-quality reward (routed to video) if the video
-  degrades.
+### Why not CLAP and ImageBind
+
+CLAP scores the audio and ImageBind the audio-video agreement; neither scores
+the picture. In October 2026 an earlier implementation of DiffusionART (one
+scalar reward for both modalities, the legacy trainer) was run with these two
+rewards next to DiffusionNFT, on the same prompts and seeds. At step 10, on 128
+fixed-seed validation prompts, the combined score had risen from .302 to .532
+with DiffusionART and from .300 to .381 with DiffusionNFT, while the
+DiffusionART clips had become near-black and static: against step 0, on 16
+clips, luma x0.20, contrast x0.40 and motion x0.38 (DiffusionNFT: luma x1.02,
+motion x0.76). With the five rewards the same implementation ran 60 steps
+without black-out; its validation score rose from 9.63 to 14.25 and motion fell
+to x0.49 of step 0.
+
+These numbers are the reason for the reward choice. They come from an earlier
+implementation and do not validate this recipe.
 
 ## Validation status
 
