@@ -103,6 +103,12 @@ def test_veomni_launcher_defaults_and_settings(tmp_path):
     assert veomni["actor_rollout_ref.actor.veomni.expert_parallel_size"] == 1
     assert veomni["actor_rollout_ref.actor.veomni.attn_implementation"] == "flash_attention_2"
     assert veomni["actor_rollout_ref.actor.veomni.moe_implementation"] == "fused_npu"
+    assert veomni["actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation"] == "chunk_loss"
+    assert veomni["actor_rollout_ref.actor.veomni.rms_norm_implementation"] == "torch_npu"
+    assert veomni["actor_rollout_ref.actor.veomni.gated_mlp_implementation"] == "eager"
+    assert veomni["actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation"] == "torch_npu"
+    assert veomni["actor_rollout_ref.actor.veomni.rotary_pos_emb_vision_implementation"] == "torch_npu"
+    assert "actor_rollout_ref.actor.veomni.swiglu_mlp_implementation" not in veomni
     assert veomni["actor_rollout_ref.rollout.engine_kwargs.vllm_omni.compilation_config.cudagraph_mode"] == "PIECEWISE"
     assert veomni["actor_rollout_ref.rollout.engine_kwargs.vllm_omni.additional_config.weight_nz_mode"] == 0
     assert veomni["actor_rollout_ref.model.override_config.freeze_vision_tower"] is False
@@ -164,6 +170,11 @@ def test_veomni_launcher_composes_with_production_yaml(tmp_path, monkeypatch):
     assert config.actor_rollout_ref.actor.strategy == "veomni"
     assert "fsdp_config" not in config.actor_rollout_ref.actor
     assert config.actor_rollout_ref.ref.veomni.moe_implementation == "fused_npu"
+    assert config.actor_rollout_ref.ref.veomni.cross_entropy_loss_implementation == "chunk_loss"
+    assert config.actor_rollout_ref.ref.veomni.rms_norm_implementation == "torch_npu"
+    assert config.actor_rollout_ref.ref.veomni.gated_mlp_implementation == "eager"
+    assert config.actor_rollout_ref.ref.veomni.rotary_pos_emb_implementation == "torch_npu"
+    assert config.actor_rollout_ref.ref.veomni.rotary_pos_emb_vision_implementation == "torch_npu"
     env = OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True)
     assert env["VERL_USE_EXTERNAL_MODULES"] == "verl_omni"
     assert env["MULTI_STREAM_MEMORY_REUSE"] == "2"

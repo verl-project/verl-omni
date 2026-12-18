@@ -54,7 +54,8 @@ Prompt/response limits are 8192/1024. Override topology with `N_GPUS_PER_NODE`, 
 `ROLLOUT_TP` and `ACTOR_EP`; trailing Hydra arguments take precedence.
 
 The launcher selects packed FlashAttention (`flash_attention_2`), fused NPU MoE
-(`fused_npu`), and NPU CE/RMSNorm/RoPE kernels. Reference operators inherit
+(`fused_npu`), chunked CE (`chunk_loss`), and `torch_npu` RMSNorm and text/vision
+RoPE kernels. Reference operators inherit
 actor settings through Hydra interpolation. `MULTI_STREAM_MEMORY_REUSE=2` and
 `VERL_USE_EXTERNAL_MODULES` (preserving any preset hardware plugin prefix) are
 forwarded to Ray workers as strings. Rollout uses `PIECEWISE` graphs and
@@ -69,13 +70,22 @@ step 120 (`val-core/nextqa/reward/mean@1`, performance averaged over steps
 5–120 with fixed micro-batch 1 on both backends for an apples-to-apples
 comparison):
 
-| Metric | FSDP2 FP32 | VeOmni |
+| Metric | FSDP2 FP32 | VeOmni (mbs=1) |
 | --- | ---: | ---: |
 | Validation reward at step 120 | 0.8377 | 0.8397 |
 | Best validation reward (step 100) | 0.8391 | 0.8401 |
 | Mean step time (s) | 333.44 | 236.02 |
 | Mean actor update time (s) | 169.63 | 95.37 |
 | Max logged actor reserved memory (GB) | 55.01 | 44.46 |
+
+With the launcher's shipped `use_dynamic_bsz=true` defaults (12288 actor /
+16384 log-prob tokens per NPU) over the same steps 5–120 on 16 NPUs, VeOmni
+reduces mean step time to 144.63 s (-56.62% vs. FSDP2 FP32, 2.31× speedup;
+median 146.36 s vs. 320.38 s), mean actor update time to 46.71 s (-72.46%),
+and mean old-log-prob time to 16.67 s (vs. 56.94 s), while maintaining
+comparable actor-rollout probability agreement
+(`training/rollout_probs_diff_mean` 0.010896 vs. 0.011239;
+`training/rollout_actor_probs_pearson_corr` 0.998422 vs. 0.998273).
 
 Validation limits: this recipe keeps `use_audio_in_video=false` (explicit
 separate video and audio items) and does not establish joint audio/video

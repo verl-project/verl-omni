@@ -131,10 +131,11 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.actor.veomni.ulysses_parallel_size=1 \
     actor_rollout_ref.actor.veomni.attn_implementation=flash_attention_2 \
     actor_rollout_ref.actor.veomni.moe_implementation=fused_npu \
-    actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=npu \
-    actor_rollout_ref.actor.veomni.rms_norm_implementation=npu \
-    actor_rollout_ref.actor.veomni.swiglu_mlp_implementation=eager \
-    actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=npu \
+    actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=chunk_loss \
+    actor_rollout_ref.actor.veomni.rms_norm_implementation=torch_npu \
+    actor_rollout_ref.actor.veomni.gated_mlp_implementation=eager \
+    actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=torch_npu \
+    actor_rollout_ref.actor.veomni.rotary_pos_emb_vision_implementation=torch_npu \
     actor_rollout_ref.actor.veomni.load_balancing_loss_implementation=eager \
     actor_rollout_ref.actor.veomni.param_offload=true \
     actor_rollout_ref.actor.veomni.optimizer_offload=true \
@@ -151,8 +152,9 @@ python3 -m verl_omni.trainer.main_omni \
     'actor_rollout_ref.ref.veomni.moe_implementation=${actor_rollout_ref.actor.veomni.moe_implementation}' \
     'actor_rollout_ref.ref.veomni.cross_entropy_loss_implementation=${actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation}' \
     'actor_rollout_ref.ref.veomni.rms_norm_implementation=${actor_rollout_ref.actor.veomni.rms_norm_implementation}' \
-    'actor_rollout_ref.ref.veomni.swiglu_mlp_implementation=${actor_rollout_ref.actor.veomni.swiglu_mlp_implementation}' \
+    'actor_rollout_ref.ref.veomni.gated_mlp_implementation=${actor_rollout_ref.actor.veomni.gated_mlp_implementation}' \
     'actor_rollout_ref.ref.veomni.rotary_pos_emb_implementation=${actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation}' \
+    'actor_rollout_ref.ref.veomni.rotary_pos_emb_vision_implementation=${actor_rollout_ref.actor.veomni.rotary_pos_emb_vision_implementation}' \
     'actor_rollout_ref.ref.veomni.load_balancing_loss_implementation=${actor_rollout_ref.actor.veomni.load_balancing_loss_implementation}' \
     actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP}" \
     actor_rollout_ref.rollout.agent.num_workers=$((WORLD_SIZE_NPU / ROLLOUT_TP)) \
