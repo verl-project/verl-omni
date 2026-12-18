@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/03/2026.
+Last updated: 12/18/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -134,7 +134,7 @@ The reward router (verl's `NaiveRouter`) is least-loaded; under `VERL_FULL_DETER
 
 `VisualRewardManager` injects `seed = reward_model.rollout.seed` into each GRM request's `sampling_params`. vLLM's OpenAI-compatible endpoint honors the `seed` field, so the same image + same sampling params + same seed yields the same transcription, and therefore the same reward score. This is **controlled pseudorandom** sampling, not greedy — `temperature`/`top_k`/`top_p` are respected, and the seed makes the randomness reproducible.
 
-`do_sample` is **not** a valid vLLM `SamplingParams` key (silently ignored), so it is not passed. `max_tokens` is always supplied (default `4096`) so generation length is stable.
+`do_sample` is **not** a valid vLLM `SamplingParams` key (silently ignored), so it is not passed. `max_tokens` is forwarded from `reward.reward_model.rollout.response_length` (default `2048`) when set, so generation length is stable; unset, the scorer's own output budget applies.
 
 ### 5. Canonical TransferQueue row order (V1 diffusion)
 

@@ -1,6 +1,6 @@
 # How to Integrate an Image-to-Image Diffusion Model
 
-Last updated: 09/08/2026.
+Last updated: 12/18/2026.
 
 This guide explains the image-to-image (I2I) contracts required to add a new
 image-edit diffusion model to VeRL-Omni. It builds on
@@ -296,10 +296,23 @@ Subclass the upstream vLLM-Omni I2I pipeline and register the same
 architecture/algorithm pair:
 
 ```python
+from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+
+
 @VllmOmniPipelineBase.register("MyEditPipeline", algorithm="flow_grpo")
 class MyEditPipelineWithLogProb(MyUpstreamEditPipeline):
+    diffusion_io_spec = DiffusionIOSpec(artifacts={
+        "image_preview": MediaSpec("image", "decoded", "CHW"),
+        "image_latent": MediaSpec("image", "latent", "LC"),
+    })
     ...
 ```
+
+The declaration is mandatory: the strategy validates returned artifact names,
+modality, representation and layout against it, and `test_diffusion_io_spec_on_cpu.py`
+rejects a registered pipeline without one. See the
+[media output contract](integrating_a_diffusion_model.md#diffusion-io-spec) in
+the diffusers guide for selectors and the full `MediaSpec` surface.
 
 The rollout adapter has five I2I-specific responsibilities.
 
@@ -407,7 +420,7 @@ a null-safe CPU conversion because log-probabilities and negative prompt
 embeddings can be absent during validation or when CFG is disabled:
 
 ```python
-from verl_omni.pipelines.diffusion_rollout_output import rollout_output
+from verl_omni.pipelines.diffusion_rollout_output import rollout_output, with_visual_artifacts
 
 
 def _maybe_to_cpu(value):
@@ -416,7 +429,7 @@ def _maybe_to_cpu(value):
     return value
 
 
-return rollout_output(
+output = rollout_output(
     media=_maybe_to_cpu(image),
     trajectory_latents=_maybe_to_cpu(all_latents),
     trajectory_log_probs=_maybe_to_cpu(all_log_probs),
@@ -432,6 +445,15 @@ return rollout_output(
         "img_shapes": img_shapes,
     },
     to_cpu=False,
+)
+return with_visual_artifacts(
+    output,
+    decoded=_maybe_to_cpu(image),
+    latents=_maybe_to_cpu(native_latents),
+    latent_layout="LC",
+    output_type=output_type,
+    context=f"pipeline={type(self).__name__}, request_id={req.request_id}",
+    requested=(sampling_params.extra_args or {}).get("requested_outputs"),
 )
 ```
 
@@ -479,9 +501,12 @@ Add a direct special E2E script under `tests/special_e2e/` that runs at least
 one training step with a tiny checkpoint and synthetic condition images. It
 must exercise rollout and training, not only upstream inference.
 
-Follow the repository's current GPU-smoke selection policy. If the new E2E is
-added to `tests/gpu_smoke/run_gpu_smoke_tests.sh`, add both its
-`run_selected_test` call and selection-map entry. Do not add an unused test ID.
+Then register the script in
+[`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh)
+as a new numbered `run_test` entry, as in the diffusers guide's Step 6. Smoke
+runs select whole groups through
+[`select_gpu_smoke_groups.py`](../../tests/gpu_smoke/select_gpu_smoke_groups.py);
+there is no per-test registration.
 
 ## Final Checklist
 
@@ -499,4 +524,6 @@ added to `tests/gpu_smoke/run_gpu_smoke_tests.sh`, add both its
 - [ ] Spatial/position metadata includes all target and condition tokens.
 - [ ] The data converter keeps prompt placeholders and condition-image count aligned.
 - [ ] The example launcher documents model, data, GPU, reward, and resolution overrides.
+- [ ] The registered pipeline declares `diffusion_io_spec.artifacts` and returns
+      `rollout_output(...)` through `with_visual_artifacts`.
 - [ ] CPU contract tests and a one-step E2E test pass.

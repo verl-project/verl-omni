@@ -6,7 +6,10 @@ description: Guide for adding a new reward scorer to verl-omni and wiring it int
 # Add a Reward Scorer
 
 One new file under `verl_omni/utils/reward_score/`, then select it from the run
-config — there is no code registration step.
+config — there is no code registration step for the flat free-function scorers.
+The class-based `scorers/` package (`pkg://...scorers.<name>`) is the exception:
+importing a module registers it, so a new `Scorer` class also needs one import
+line in `scorers/__init__.py`.
 
 The signature, return, failure, and caching contracts live in the
 [reward rule](../../rules/reward.md); read it first, this skill does not repeat it.
@@ -20,8 +23,10 @@ request/response protocol for a remote scorer service).
 grep -rn "^async def compute_score\|^def compute_score" verl_omni/utils/reward_score/*.py
 ```
 
-`genrm_ocr.py::compute_score_ocr` is the most-copied remote pattern and the one most
-`examples/` scripts use; `jpeg_compressibility.py` is the minimal rule-based one;
+`genrm_ocr.py::compute_score_ocr` is the remote pattern most `examples/` scripts
+select. It is a compatibility wrapper that re-exports
+`vlm_as_a_judge.py::compute_score_ocr`, where the VLM-as-a-judge scorers live and
+which new code should import; `jpeg_compressibility.py` is the minimal rule-based one;
 `hpsv3_reward.py` is the reference for a locally-loaded preference model.
 `reward_utils.py` holds the tensor/PIL conversion helpers — use them rather than
 re-deriving the conversion.

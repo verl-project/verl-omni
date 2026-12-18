@@ -8,9 +8,10 @@ paths:
 
 - `verl_omni/utils/reward_score/` — the **scorers**, one reward per file plus shared
   `reward_utils.py`. Scorers own their own I/O, including HTTP and model loading.
-- `verl_omni/reward_loop/reward_manager/{visual,multi}.py` — the **managers**, which
+- `verl_omni/reward_loop/reward_manager/{visual,multi,audio}.py` — the **managers**, which
   resolve the configured scorer, feed it one sample at a time, and turn its return
-  value into `rm_scores` + metrics.
+  value into `rm_scores` + metrics. `AudioRewardManager` is deprecated since v0.4.0
+  in favour of `MultiAudioRewardManager` with `reward.reward_functions`.
 
 ## Scorers are selected by config, not by a dispatcher
 

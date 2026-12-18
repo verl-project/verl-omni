@@ -1,6 +1,6 @@
 # FlowGRPO Trainer
 
-Last updated: 08/26/2026
+Last updated: 12/18/2026
 
 This example shows how to post-train `Qwen-Image` with FlowGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
@@ -139,6 +139,12 @@ All example scripts in this directory:
 | Variant | Script | GPUs | Notes |
 |---------|--------|------|-------|
 | LoRA | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora.sh` | 3×GPU | 2 actor+rollout, 1 reward pool |
+| LoRA (V1 sync — default) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU | V1 trainer, 2 actor+rollout, 1 reward pool |
+| LoRA (V1 colocate_async) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_colocate_async.sh` | 3×GPU | Delegates to the V1 sync script with `trainer_mode=colocate_async` and FSDP offload |
+| LoRA (V1 separate_async) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_separate_async.sh` | 5×GPU | 2 actor+rollout, 2 standalone rollout, 1 reward |
+| Full (V1 separate_async, delta shards) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_v1_separate_async_delta.sh` | 5×GPU | Full weight with the `omni_delta_sharded` checkpoint engine; not yet GPU-verified, covered by CPU tests only |
+| LoRA with DiNa-LRM | `examples/flowgrpo_trainer/sd35/run_sd35_medium_drm_lora.sh` | 8×GPU | 7 actor+rollout, 1 latent-reward server; v0 trainer — see [SD3.5 FlowGRPO with a latent reward model](../../docs/examples/flowgrpo_trainer_sd35_drm.md) |
+| Profiling (V1 sync) | `examples/flowgrpo_trainer/sd35/profile_sd35_medium_ocr_lora_v1.sh` | 3×GPU | Runs the V1 sync recipe under the profiler — see [Profiling](../../docs/perf/profiler.md) |
 
 ### LTX-2.3
 
@@ -146,7 +152,9 @@ All example scripts in this directory:
 |---------|--------|------|-------|
 | T2AV LoRA (V1 Sync) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh` | 8×GPU | V1 sync trainer with TransferQueue + ReplayBuffer |
 | T2AV LoRA | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | 8×GPU | Joint audio-video CPS, CLAP + ImageBind rewards |
+| T2AV LoRA (NPU) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_npu.sh` | 16×NPU | Ascend NPU, rollout TP 4 |
 | TI2VA LoRA (V1 sync) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_ti2va_lora_v1.sh` | 8×GPU | First-frame-conditioned joint audio-video CPS with TransferQueue + ReplayBuffer |
+| TI2VA LoRA | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_ti2va_lora.sh` | 8×GPU | First-frame-conditioned joint audio-video CPS |
 
 ### BAGEL
 
@@ -156,6 +164,13 @@ All example scripts in this directory:
 | LoRA (PickScore) | `examples/flowgrpo_trainer/bagel/run_bagel_pickscore_lora.sh` | 4×GPU | CLIP-based image-text alignment |
 
 ### Engine backends
+
+Sibling directories with their own READMEs:
+
+- [`boogu_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/boogu_image/README.md) — Boogu-Image text-to-image and editing
+- [`minimax_h3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/README.md) — MiniMax-H3 T2VA, FL2VA and Ref2VA audio-video on GPU, NPU and MLU
+- [`minimax_h3_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3_image/README.md) — MiniMax-H3-Image text-to-image
+- [`qwen_image_edit/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/README.md) — Qwen-Image-Edit-2511 instruction editing
 
 The diffusion trainer defaults to **FSDP2**. To use [VeOmni](https://github.com/ByteDance-Seed/VeOmni) instead, follow the [VeOmni install instructions](../../docs/start/install.md#optional-engine-backends), then run the VeOmni counterpart:
 

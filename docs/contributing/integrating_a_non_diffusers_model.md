@@ -1,7 +1,7 @@
 (integrating_a_non_diffusers_model)=
 # How to Integrate a Non-Diffusers Model for FlowGRPO Training
 
-Last updated: 07/29/2026.
+Last updated: 12/18/2026.
 
 This guide walks you through integrating a **non-diffusers model** — a
 standalone `nn.Module` that does **not** inherit from `diffusers.ModelMixin`
@@ -330,11 +330,23 @@ vllm-omni pipeline and wrap with the SDE scheduler.
 
 Key considerations for non-diffusers models:
 
+**Media artifacts.** Declare the named outputs the adapter can produce in
+`diffusion_io_spec` and return `rollout_output(...)` wrapped in
+`with_visual_artifacts` (or `with_media_artifacts` for audio and video), exactly
+as the diffusers guide's
+[media output contract](integrating_a_diffusion_model.md#diffusion-io-spec)
+requires. `test_diffusion_io_spec_on_cpu.py` rejects every registered pipeline
+that lacks the declaration; the BAGEL adapter is a worked example.
+
 **Prompt format.** The verl-omni agent loop ships token IDs in
-``req.prompts[0]["prompt_token_ids"]``, but the upstream vllm-omni
-pipeline may expect text strings. If needed, add a decode workaround
-in your adapter's ``forward()`` (see the BAGEL integration's
-``_ensure_bagel_prompt_text`` for an example).
+``req.prompts[0]["prompt_ids"]``. Read them with
+[`prompt_ids_from_payload`](../../verl_omni/pipelines/rollout_request.py), the
+only adapter bridge that also accepts the AR spelling ``prompt_token_ids``,
+and keep ``encode_prompt`` token-native as the target contract. Where the
+upstream vllm-omni pipeline still expects text, decoding the ids and calling
+``encode_prompt(text=...)`` inside ``forward()`` is a transitional bridge, not
+for merged integrations (see the BAGEL integration's
+``_ensure_bagel_prompt_text``).
 
 **Scheduler adapter.** Some upstream pipelines use non-standard
 ``step()`` argument conventions. If the standard
@@ -449,7 +461,8 @@ checklist to verify your implementation against it:
 - [ ] Subclasses `BagelPipeline` from vllm-omni
 - [ ] Wraps scheduler in `_BagelSchedulerAdapter` for 4-arg `step()` convention
 - [ ] SDE `step()` passes batched `(1, tokens, C)` tensors so log-probs match training
-- [ ] `_ensure_bagel_prompt_text()` workaround for text-prompt requirement
+- [ ] `_ensure_bagel_prompt_text()` transitional bridge for the upstream text-prompt requirement
+- [ ] `diffusion_io_spec` declares the named artifacts and `forward()` returns `with_visual_artifacts(...)`
 - [ ] `forward()` sets up the SDE window and returns the sliced trajectory
 
 ### Shared utilities (`common.py`)

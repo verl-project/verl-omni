@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 12/01/2026
+Last updated: 12/18/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -470,8 +470,9 @@ and returns a binary exact-match score against the tagged dataset label.
 
 ### Run NPU training
 
-Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload, a
-16-NPU topology, rollout TP=4, and four rollout workers without changing the
+Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload and a
+16-NPU topology, rollout TP=2 with eight rollout workers by default
+(`ROLLOUT_TP=4`, four workers, is the validated override), without changing the
 existing generic NPU script.
 
 ```bash
@@ -865,6 +866,8 @@ examples/gspo_trainer/
 │   ├── run_qwen3_omni_thinker_gspo_avqa_v1.sh    ← V1 launch script (NPU, AVQA)
 │   ├── run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh  ← V1 launch script (NPU, NExT-QA)
 │   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_separate_async_npu_v1.sh  ← V1 launch script (NPU, separate-async, math_dapo)
+│   ├── run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh  ← V1 self-distillation script (GPU, LoRA, MMK12; SDPO_MODE=sdpo|opsd)
+│   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh  ← V1 OPD script (NPU, separate-async, math_dapo, full-vocabulary Nitrobrew)
 ├── data_process/
 │   ├── mmk12.py                                      ← MMK12 → verl RL parquet converter
 │   ├── avqa.py                                       ← AVQA → verl RL parquet converter
@@ -876,3 +879,18 @@ examples/gspo_trainer/
 ```
 
 For the GPU Megatron Geo3K image-conditioned recipe, see the [Qwen3-Omni guide](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#geo3k-image-conditioned-megatron-separate-async).
+
+Two launchers the sections above do not cover:
+
+- `run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh` runs multimodal on-policy
+  self-distillation with LoRA on MMK12 (`distillation.self_teacher.enabled=true`),
+  reusing the student's own rollout servers instead of a teacher pool.
+  `SDPO_MODE=sdpo` (default) distills from winning sibling rollouts plus verifier
+  feedback, falling back to GSPO on all-fail groups; `SDPO_MODE=opsd` distills
+  from the ground-truth reference solutions. Every Ray worker needs
+  `math-verify` and `qwen-vl-utils`.
+- `run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh`
+  runs GSPO with the `dapo` reward manager on the `omni_separate_async` V1 trainer
+  across 16 NPUs (4 trainer, 8 standalone rollout at TP=2, 4 teacher at TP=2),
+  adding the full-vocabulary Nitrobrew KL on a teacher checkpoint to the task
+  reward (`distillation.enabled=true`).

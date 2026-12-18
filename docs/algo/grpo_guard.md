@@ -1,6 +1,6 @@
 # GRPO-Guard
 
-Last updated: 05/08/2026.
+Last updated: 12/18/2026.
 
 GRPO-Guard ([paper](https://arxiv.org/abs/2510.22319)) is an extension of
 [Flow-GRPO](flowgrpo.md) that stabilizes the importance-ratio estimate used in
@@ -61,15 +61,19 @@ as Flow-GRPO (`actor_rollout_ref.actor.use_kl_loss=True`,
 
 ## Example script
 
-A 4-card collocated training script is provided:
+A 4-card collocated training script is provided on the V1 trainer:
 
 ```bash
-bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
 It reuses the Flow-GRPO Qwen-Image OCR setup and only flips the actor loss
 mode, the clip ratio, and the experiment name. Dataset and model preparation
 follow the same instructions as the [Flow-GRPO quick-start](../start/flowgrpo_quickstart.md).
+
+The legacy v0 script `run_qwen_image_ocr_lora.sh` is **deprecated** and emits
+a `DeprecationWarning` at launch; it remains only until the v0 trainer is
+removed.
 
 ## References
 

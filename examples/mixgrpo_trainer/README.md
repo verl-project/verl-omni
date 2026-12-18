@@ -1,6 +1,6 @@
 # MixGRPO Trainer
 
-Last updated: 06/30/2026
+Last updated: 12/18/2026
 
 This example shows how to post-train `Qwen-Image` with MixGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
@@ -45,7 +45,10 @@ This produces:
 
 ## Run training
 
-Launch the example from the repository root:
+Launch the example from the repository root. Both scripts run on the legacy v0
+trainer (`trainer.use_v1=false`, entrypoint `main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch; no V1 Mix-GRPO recipe
+exists yet.
 
 **GPU (4 GPUs):**
 

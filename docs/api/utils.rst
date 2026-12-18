@@ -18,11 +18,23 @@ File System Utilities
 FSDP Utilities
 ----------------
 
-VeRL-Omni reuses :mod:`verl.utils.fsdp_utils` verbatim and only overrides a
-single helper to support layered LoRA collection on diffusers transformer-block
-models (e.g. Qwen-Image).
+VeRL-Omni's :mod:`verl_omni.utils.fsdp_utils` builds on
+:mod:`verl.utils.fsdp_utils` rather than reusing it verbatim.
+``apply_fsdp2`` is adapted from upstream (the deltas are DIFF-marked: trainable
+ignored parameters fail fast, and wrap targets nested in ignored subtrees are
+skipped) so adapter-declared frozen subtrees stay unsharded.
+``collect_lora_params`` wraps the upstream collector with an explicit
+``adapter_name`` (named policy adapters), the diffusers layered walker with
+``layer_prefixes``, and FSDP wrapper-token name cleaning.
+``export_fsdp_lora_adapter`` and ``fsdp_summon_full_params`` are local
+helpers: the first exports a PEFT adapter from a sharded FSDP checkpoint
+without instantiating the model, the second summons unsharded parameters on
+FSDP1 and FSDP2 alike.
 
+.. autofunction:: verl_omni.utils.fsdp_utils.apply_fsdp2
 .. autofunction:: verl_omni.utils.fsdp_utils.collect_lora_params
+.. autofunction:: verl_omni.utils.fsdp_utils.export_fsdp_lora_adapter
+.. autofunction:: verl_omni.utils.fsdp_utils.fsdp_summon_full_params
 
 Dataset Utilities
 ------------------

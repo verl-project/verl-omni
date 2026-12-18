@@ -1,6 +1,6 @@
 # GRPO-Guard Trainer
 
-Last updated: 10/12/2026
+Last updated: 12/18/2026
 
 This example shows how to post-train `Qwen-Image` with GRPO-Guard on an OCR-style image generation task. GRPO-Guard extends Flow-GRPO with a reverse-SDE proposal-mean drift correction and per-step loss rescaling for improved training stability.
 
@@ -45,7 +45,7 @@ This produces:
 
 Launch the example from the repository root:
 
-**GPU (4 GPUs):**
+**GPU (4 GPUs, legacy v0 — deprecated, emits a `DeprecationWarning`; use the V1 recipe below):**
 
 ```bash
 bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora.sh
@@ -57,7 +57,7 @@ bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora.sh
 bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
-The V1 recipe keeps the V0 GRPO-Guard loss, SDE, LoRA, reward, and batch settings. It uses `main_diffusion_v1`, `model.algorithm=flow_grpo`, and `trainer.v1.trainer_mode=sync`. Set `NUM_GPUS_ACTOR_ROLLOUT_REWARD`, `ROLLOUT_TP`, and `REWARD_TP` for a different GPU layout; for example, `8`, `2`, and `4` respectively.
+The V1 recipe keeps the V0 GRPO-Guard loss, SDE, LoRA, OCR reward model, and batch settings. It uses `main_diffusion_v1`, `model.algorithm=flow_grpo`, and `trainer.v1.trainer_mode=sync`, and wires the reward through the named-model path instead of `reward.custom_reward_function.*`: `reward.reward_model.enable=False`, `reward.reward_manager.name=MultiVisualRewardManager`, `+reward.models.ocr.*` for the engine deployment and `+reward.reward_functions.ocr.*` for the score term. Set `NUM_GPUS_ACTOR_ROLLOUT_REWARD`, `ROLLOUT_TP`, and `REWARD_TP` for a different GPU layout; for example, `8`, `2`, and `4` respectively.
 
 Tested with three RTX 5090 GPUs, a separate candidate recipe uses two actor/rollout GPUs and one OCR reward GPU, with FSDP2 and rollout CPU offload:
 
@@ -86,7 +86,7 @@ The recipes use these settings:
 - `actor_rollout_ref.actor.diffusion_loss.loss_mode=grpo_guard`
 - `actor_rollout_ref.actor.diffusion_loss.clip_ratio=2e-6`
 - `actor_rollout_ref.rollout.algo.sde_type=sde`
-- `reward.custom_reward_function.name=compute_score_ocr`
+- `reward.custom_reward_function.name=compute_score_ocr` (V0 and NPU; the V1 recipe uses `+reward.reward_functions.ocr.name=compute_score_ocr` instead)
 
 Due to differences in memory capacity, the NPU and GPU configurations differ as follows:
 

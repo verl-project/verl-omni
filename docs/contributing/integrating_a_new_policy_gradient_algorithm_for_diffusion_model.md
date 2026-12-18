@@ -1,6 +1,6 @@
 # How to Integrate a New Policy-Gradient Algorithm for Diffusion Model
 
-Last updated: 10/27/2026.
+Last updated: 12/18/2026.
 
 This guide explains how to add a new PPO-like policy-gradient algorithm to
 VeRL-Omni's diffusion trainer. Policy-gradient diffusion algorithms operate on
@@ -149,8 +149,10 @@ If your new algorithm reuses an existing estimator verbatim, just set
 
 If your estimator needs additional kwargs that are not already wired by
 [`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py),
-extend the `if adv_estimator == DiffusionAdvantageEstimator.<NAME>:` branch in
-`ray_diffusion_trainer.compute_advantage` to forward them.
+add them to its `adv_kwargs` mapping next to the existing `index` and
+`reward_baselines` entries, or carry them on the algorithm's `DiffusionAlgoConfig`,
+which `compute_advantage` already forwards as `config`. Dispatch is by registry
+lookup (`get_diffusion_adv_estimator_fn`); there is no per-estimator branch.
 
 ---
 
