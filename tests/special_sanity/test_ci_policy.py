@@ -440,7 +440,8 @@ def test_lint_uses_persistent_auto_lint_label() -> None:
         ("opened", (READY_FOR_CI_LABEL,), "", None, False),
         ("opened", (), "", None, False),
         ("edited", (AUTO_LINT_LABEL,), "", None, True),
-        ("edited", (READY_FOR_CI_LABEL,), "", None, False),
+        ("edited", (READY_FOR_CI_LABEL,), "", None, True),
+        ("edited", (), "", None, True),
     ]
     for action, labels, event_label, bypass, expected in lint_cases:
         assert (

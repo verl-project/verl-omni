@@ -1348,6 +1348,12 @@ def test_a_new_optional_dependency_extra_is_not_a_pin_bump(tmp_path: Path) -> No
     )
     bumped = _commit(tmp_path)
     assert is_pin_bump(extra, bumped, root=str(tmp_path)) is True
+    pyproject.write_bytes(
+        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
+        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.16"]\nsquim = ["torchaudio"]\nnpu = ["torch-npu"]\n'
+    )
+    with_new_extra = _commit(tmp_path)
+    assert is_pin_bump(bumped, with_new_extra, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")

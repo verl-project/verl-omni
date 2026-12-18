@@ -472,7 +472,8 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     """True when a dependency table differs; lint and tool configuration changes do not count.
 
     A new or removed optional-dependency extra is a feature's own dependency group, not a pin
-    bump: when the set of extras changes, that table is left out of the comparison.
+    bump: the table is compared over the extras present in both revisions, so a version change
+    inside an existing extra still counts next to an added or removed one.
     """
     before = _dependency_tables(ancestor, root)
     if before is None:
@@ -482,9 +483,11 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
         return False
     before_extras = before[1] if isinstance(before[1], dict) else {}
     after_extras = after[1] if isinstance(after[1], dict) else {}
-    if set(before_extras) != set(after_extras):
-        before = (*before[:1], None, *before[2:])
-        after = (*after[:1], None, *after[2:])
+    common = sorted(set(before_extras) & set(after_extras))
+    if any(before_extras[name] != after_extras[name] for name in common):
+        return True
+    before = (*before[:1], None, *before[2:])
+    after = (*after[:1], None, *after[2:])
     return before != after
 
 

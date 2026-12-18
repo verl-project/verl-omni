@@ -33,6 +33,7 @@ jobs:
   lint:
     if: >-
       inputs.bypass_label_gate == true ||
+      github.event.action == 'edited' ||
       (github.event.action == 'labeled' &&
        (github.event.label.name == 'auto-lint' ||
         github.event.label.name == 'ready-for-ci')) ||
