@@ -27,7 +27,7 @@ import subprocess
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 def _keys(value: Any, expected: set[str]) -> dict[str, Any]:
@@ -58,8 +58,16 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _private_file(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
+def _open_artifact(path: Path) -> TextIO:
+    return open(path, "x", encoding="utf-8", opener=_private_file)
+
+
 def _write(path: Path, value: Any) -> None:
-    with path.open("x", encoding="utf-8") as stream:
+    with _open_artifact(path) as stream:
         stream.write(_json(value) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
@@ -311,7 +319,7 @@ def run(plan: SearchPlan, workload: WorkloadIdentity, argv: list[str], output: P
         raise ValueError("noncanonical or invalid plan or workload")
     if not argv or any(type(arg) is not str or not arg for arg in argv):
         raise ValueError("worker argv must be a nonempty string list")
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
     source = {"plan": source_plan, "workload": workload.mapping(), "workload_digest": workload.digest(), "argv": argv}
     _write(output / "source.json", source)
     ordered = plan.ordered()
@@ -321,7 +329,7 @@ def run(plan: SearchPlan, workload: WorkloadIdentity, argv: list[str], output: P
     best: tuple[float, int, int] | None = None
     for index, candidate in enumerate(ordered[: plan.max_trials]):
         trial_dir = output / f"trial-{index:03d}"
-        trial_dir.mkdir()
+        trial_dir.mkdir(mode=0o700)
         candidate_field = {"token_budget" if token_mode else "microbatch": candidate}
         request = {
             "trial_id": index,
@@ -335,12 +343,13 @@ def run(plan: SearchPlan, workload: WorkloadIdentity, argv: list[str], output: P
             request["accumulation"] = plan.effective_batch // candidate
         _write(trial_dir / "request.json", request)
         launch_error = ""
-        with (trial_dir / "stdout.txt").open("x") as stdout, (trial_dir / "stderr.txt").open("x") as stderr:
+        with _open_artifact(trial_dir / "stdout.txt") as stdout, _open_artifact(trial_dir / "stderr.txt") as stderr:
             try:
                 child = subprocess.Popen(
                     [*argv, "--request", str(trial_dir / "request.json"), "--result", str(trial_dir / "result.json")],
                     stdout=stdout,
                     stderr=stderr,
+                    umask=0o077 if os.name == "posix" else -1,
                 )
             except OSError as error:
                 launch_error = f"worker launch failed: {error}"

@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -110,6 +111,85 @@ class PlanTests(unittest.TestCase):
 
 class WorkerTests(unittest.TestCase):
     """Validate fresh workers, numerical alignment and failure exclusion."""
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
+    def test_token_budget_artifacts_are_owner_only_with_permissive_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = root / "plan.json"
+            workload = root / "workload.json"
+            output = root / "search"
+            plan.write_text(
+                json.dumps(
+                    dict(
+                        candidate_kind="token_budget",
+                        effective_batch=8,
+                        candidates=[16, 9],
+                        baseline=16,
+                        max_trials=2,
+                        steps=1,
+                        atol=1e-10,
+                        rtol=1e-10,
+                    )
+                )
+            )
+            workload.write_text(json.dumps({"mode": "ok,param_mismatch"}))
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--plan",
+                    str(plan),
+                    "--workload",
+                    str(workload),
+                    "--output",
+                    str(output),
+                    "--",
+                    sys.executable,
+                    str(WORKER),
+                ],
+                umask=0,
+                check=True,
+                capture_output=True,
+            )
+            aggregate = json.loads((output / "aggregate.json").read_text())
+            self.assertEqual([row["status"] for row in aggregate["trials"]], ["valid", "excluded"])
+            for index in range(2):
+                trial = output / f"trial-{index:03d}"
+                self.assertEqual(
+                    {path.name for path in trial.iterdir()},
+                    {"request.json", "result.json", "evaluation.json", "stdout.txt", "stderr.txt"},
+                )
+            for path in [output, *output.rglob("*")]:
+                with self.subTest(path=path.relative_to(output)):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o777, 0o700 if path.is_dir() else 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
+    def test_standalone_ar_worker_output_is_private_and_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "identity.json"
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv.pop(1)); import ar_token_budget_worker as worker; "
+                "worker._identity = lambda *_: worker.WorkloadIdentity.parse({'batch': 'fixture'}); worker.main()",
+                str(SCRIPT.parent),
+                "--mode",
+                "identity",
+                "--model",
+                "unused",
+                "--batch",
+                "unused",
+                "--result",
+                str(result),
+            ]
+            subprocess.run(command, umask=0, check=True, capture_output=True)
+            self.assertEqual(stat.S_IMODE(result.stat().st_mode) & 0o777, 0o600)
+            self.assertEqual(json.loads(result.read_text()), {"batch": "fixture"})
+            repeat = subprocess.run(command, umask=0, capture_output=True)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertIn(b"FileExistsError", repeat.stderr)
+            self.assertEqual(json.loads(result.read_text()), {"batch": "fixture"})
 
     def execute(
         self,

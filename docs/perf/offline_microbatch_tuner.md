@@ -1,6 +1,6 @@
 # Offline microbatch tuner
 
-Last updated: 12/17/2026
+Last updated: 12/18/2026
 
 `scripts/tune_microbatch.py` compares a finite list of microbatch sizes for one **offline, trusted, single-process worker**. It does not change an active trainer, choose a model, construct a batch, launch Ray or distributed jobs, or perform a warmup itself. The worker owns model setup, any warmup and restore, measured updates, and the numerical witnesses. Use the same frozen workload, initial trainable state, optimizer state and random state for every candidate.
 
@@ -31,6 +31,8 @@ python scripts/tune_microbatch.py \
 ```
 
 The controller creates the output directory exclusively and starts one fresh direct child per candidate. It appends `--request` and `--result` to the worker command. Each trial has `request.json`, `result.json` when written by the worker, `evaluation.json`, `stdout.txt` and `stderr.txt`. `source.json` records the plan, workload, workload digest and worker argv; `aggregate.json` records trial verdicts, excluded budget and recommendation. Existing output paths fail. The controller does not retry a trial. When interrupted, it settles only its owned **direct child**; it does not claim to stop descendants or distributed work. Use a worker whose runtime is already controlled by its caller; the controller adds no arbitrary workload timeout.
+
+On POSIX, the controller creates the output and trial directories with permissions at most `0700` and its files with permissions at most `0600`. It sets `umask 077` for each child without changing the launcher's umask. Run under a trusted parent directory and check filesystem access controls when sharing or copying artifacts. Existing runs are not re-permissioned or deleted.
 
 ## Worker protocol
 
@@ -122,3 +124,5 @@ python scripts/tune_microbatch.py --plan /tmp/ar-plan.json --workload /tmp/ar-wo
 The optional token-budget protocol replaces request `microbatch`/`accumulation` with `token_budget` (and echoes `effective_batch` in the result). It adds `evidence`: `packed_token_counts`, `action_tokens`, `batch_digest`, and `peak_memory_bytes` on success, or `null` on failure. Each candidate must respect its own budget. Pack counts are **nonpadding prompt plus response tokens**; the SDPA forward still uses a rectangular padded tensor, so a token budget is not a hard device-memory cap. Every pack is checked before entering the model for overflow and checked afterwards for exact row coverage, per-row values, and action masks. The actor uses the full mini-batch action-token denominator in every microbatch, not the pack's local count.
 
 The result includes summed PPO loss, full accumulated gradients and updated parameters. The controller excludes OOM, bad packing, a changed replay batch, a changed initial-state digest, or numerical mismatches against the baseline. Valid candidates rank by synchronized update time, then peak allocated CUDA bytes for ties. Timing includes the engine train context, the single update and the scheduler step; it excludes model loading and writing witnesses. Peak allocated memory is measured over that boundary, not reserved memory or NVML process memory. Treat timings as exploratory, not steady-state throughput. Before using the recommendation, require `aggregate.json` to show at least two valid trials with different observed partitions. CPU tests cover the admission and pinned pack/loss contracts; they do not qualify the real FSDP2 CUDA run.
+
+The standalone AR worker creates its identity or result file exclusively with permissions at most `0600` on POSIX. Apply the same access and retention controls to captures, all replay artifacts and any redirected console output. Rejected trials can retain their raw `result.json`, including gradients and updated parameters. Audit permissions and retention for runs made before these defaults were in place.
