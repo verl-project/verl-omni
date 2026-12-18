@@ -2933,14 +2933,22 @@ class DiffusionARTLoss(DiffusionLossFn):
             return reward_tensor.detach().float().cpu()[:, None]
         reward_functions = config.reward.reward_functions
         names = sorted(reward_functions)
-        missing = [name for name in names if f"reward/{name}" not in batch.non_tensor_batch]
+        # Trainer-side scoring attaches one `reward/<name>` column per function; rewards scored in the agent
+        # loop arrive as each row's `reward_extra_info` dict instead.
+        columns = dict(batch.non_tensor_batch)
+        row_infos = columns.get("reward_extra_info")
+        if row_infos is not None and all(isinstance(info, dict) for info in row_infos):
+            for name in names:
+                if f"reward/{name}" not in columns and all(f"reward/{name}" in info for info in row_infos):
+                    columns[f"reward/{name}"] = [info[f"reward/{name}"] for info in row_infos]
+        missing = [name for name in names if f"reward/{name}" not in columns]
         if missing:
             raise ValueError(
                 f"DiffusionART routes rewards to the video and audio latents and needs the `reward/<name>` scores "
                 f"of {missing} in the batch (reward.aggregation=weighted_sum attaches them)."
             )
         scores = torch.as_tensor(
-            np.stack([np.asarray(batch.non_tensor_batch[f"reward/{name}"], dtype=np.float32) for name in names], axis=1)
+            np.stack([np.asarray(columns[f"reward/{name}"], dtype=np.float32) for name in names], axis=1)
         )
         if not bool(torch.isfinite(scores).all()):
             raise ValueError("DiffusionART needs a finite score from every routed reward function.")
