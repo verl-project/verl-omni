@@ -15,6 +15,27 @@
 
 import torch
 from tensordict import TensorDict
+from verl.utils import tensordict_utils as tu
+
+
+def normalize_position_ids(data: TensorDict) -> None:
+    """Keep each token's RoPE coordinates together before the worker slices the batch."""
+    positions = data.get("position_ids")
+    if positions is None or positions.ndim != 3 or positions.layout != torch.jagged:
+        return
+    if positions._ragged_idx == 2:
+        return
+    tokens = data.get("input_ids")
+    if tokens is None or tokens.layout != torch.jagged:
+        tu.maybe_fix_3d_position_ids(data)
+        return
+
+    values = positions.values()
+    if values.size(-1) != tokens.values().numel():
+        # TransferQueue can pack equal-length rows along the coordinate axis.
+        values = torch.cat(positions.unbind(0), dim=-1)
+    # Deserialization can also lose just the axis tag on an already token-packed buffer.
+    data["position_ids"] = torch.nested.nested_tensor_from_jagged(values, tokens.offsets(), jagged_dim=2)
 
 
 def diffusion_sequence_fields(data: TensorDict) -> set[str]:

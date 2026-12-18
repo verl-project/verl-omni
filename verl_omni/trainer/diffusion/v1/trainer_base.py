@@ -15,7 +15,6 @@
 import logging
 import math
 import os
-import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
@@ -24,7 +23,7 @@ from dataclasses import replace
 from functools import cached_property
 from numbers import Integral
 from pprint import pprint
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import ray
@@ -48,7 +47,6 @@ from verl.single_controller.ray import (
 from verl.single_controller.ray.base import split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
-from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import Role, need_reference_policy
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator
@@ -78,6 +76,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+    extract_reward,
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
@@ -101,7 +100,6 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
@@ -112,9 +110,10 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import init_skip_manager, log_skip_summary
+from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
@@ -134,6 +133,8 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_RATIO_LOSS_MODES = frozenset({"flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"})
 
 
 def _tq_supports_checkpoint() -> bool:
@@ -273,11 +274,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.timing_raw = {}
         self.curr_step_profile = False
         self._init_profile_state()
-        watchdog_config = dict(config.trainer.v1.get("watchdog", {}))
-        watchdog_enabled = watchdog_config.pop("enabled", False)
-        if not isinstance(watchdog_enabled, bool):
-            raise ValueError("trainer.v1.watchdog.enabled must be a boolean")
-        self._training_watchdog = TrainingWatchdog(loss_mode=loss_mode, **watchdog_config) if watchdog_enabled else None
+        default_ratio_rules = loss_mode in _RATIO_LOSS_MODES
+        self._training_watchdog = build_training_watchdog(
+            config,
+            defaults={
+                "enable_reward_zero_grad": default_ratio_rules,
+                "enable_ratio_out_of_bounds": default_ratio_rules,
+            },
+        )
 
     def _build_replay_buffer(self) -> ReplayBuffer:
         sampler_config = self.config.trainer.v1.sampler
@@ -647,23 +651,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 sidecar.clear()
             self._cleanup_active_profiling()
 
-    def _report_training_watchdog(self, metrics: dict) -> None:
+    def _report_training_watchdog(self, metrics: dict[str, Any]) -> None:
         if self._training_watchdog is None:
             return
-        started = time.perf_counter()
-        alerts, diagnostics = self._training_watchdog.observe(self.global_steps, metrics)
-        for alert in alerts:
-            logger.warning(
-                "Training watchdog rule=%s step=%d window=[%d,%d] observations=%d evidence=%s",
-                alert.rule,
-                alert.step,
-                alert.first_step,
-                alert.last_step,
-                alert.observations,
-                alert.evidence,
-            )
-        metrics.update(diagnostics)
-        metrics["watchdog/processing_time_s"] = time.perf_counter() - started
+        report_training_watchdog(self._training_watchdog, self.global_steps, metrics, logger)
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         """Feed one train batch and run ``parameter_sync_step`` local updates."""
@@ -876,7 +867,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
         return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
         """Reference transformer output and shared flow tensors for DPO."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1593,7 +1584,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             self.checkpoint_manager.update_weights(self.global_steps)
         return reward
 
-    @SkipManager.annotate(role="reward")
+    @annotate_stage("reward")
     def _compute_reward_colocate(self, data: DataProto, *, on_release=None) -> DataProto:
         """Compute reward score with a colocated reward model on a DataProto batch."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
@@ -1604,15 +1595,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @cached_property
     def _actor_dp_size(self) -> int:
         """Actor DP size, queried once: the dispatch mapping is fixed for the worker group's lifetime."""
-        if not hasattr(self.actor_rollout_wg, "_query_dispatch_info"):
-            return 1
-        info = self.actor_rollout_wg._query_dispatch_info("actor")
-        if isinstance(info, dict):
-            return max(info.values()) + 1 if info else 1
-        if isinstance(info, list | tuple | set):
-            return max(info) + 1 if info else 1
-        # ONE_TO_ALL dispatch may return a scalar dp rank per worker.
-        return int(info) + 1 if info is not None else 1
+        dispatch = self.actor_rollout_wg._query_dispatch_info("actor")
+        return max(info.dp_rank for info in dispatch) + 1
 
     def _balance_batch(self, data: DataProto, metrics: dict, *, samples_per_prompt: int | None = None) -> DataProto:
         dp_size = self._actor_dp_size
@@ -1645,7 +1629,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.non_tensor_batch["_balance_is_pad"] = is_pad
         return data
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1674,7 +1658,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             old_log_prob.meta_info["metrics"] = {"perf/mfu/actor_infer": mfu}
         return old_log_prob
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_log_prob(self, data: DataProto) -> DataProto:
         """Compute reference log-probs over diffusion latents."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1742,7 +1726,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         return data
 
-    @SkipManager.annotate(role="advantage")
+    @annotate_stage("advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
         """Compute diffusion (Flow-GRPO) advantages on the driver.
 
@@ -1781,7 +1765,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.batch[key] = values
         return data
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout

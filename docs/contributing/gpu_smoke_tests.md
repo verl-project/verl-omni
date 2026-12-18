@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/11/2026.
+Last updated: 12/17/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -89,6 +89,20 @@ Shared helpers live in [`lib_gpu_smoke.sh`](../../tests/gpu_smoke/lib_gpu_smoke.
    launcher) will not start GPU smoke at all, even when a selector pattern
    matches it. In that case ask a maintainer to extend the filters — that file
    is CI infrastructure.
+
+### Swallowed rollout errors fail the test
+
+A `run_test` command that exits `0` can still hide a broken rollout: the V1
+agent loops log a session error (`Session failed for uid=...` or
+`Error in _run_prompt ...`), tag the prompt group `failure`, and let the replay
+buffer pad or refill it, so the trainer finishes normally. `run_test` therefore
+scans each test log with
+[`check_gpu_smoke_log.py`](../../tests/gpu_smoke/check_gpu_smoke_log.py) and
+reports `FAIL ... exit=0 log_guard=1` when it finds such a line (`log_guard=2`
+when the log cannot be read); the traceback follows the matched line in the log.
+Aborted requests retried during weight sync do not raise and do not trip the
+guard. To cover another swallow site, add its log signature to
+`SWALLOWED_ERROR_PATTERNS` in that script.
 
 ## Run Locally
 
