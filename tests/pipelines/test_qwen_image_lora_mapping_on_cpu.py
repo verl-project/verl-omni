@@ -130,7 +130,12 @@ def _export_qwen_actor(monkeypatch, backend, architecture):
     params=[("fsdp2", "qwen"), ("veomni", "qwen"), ("fsdp2", "qwen21")],
     ids=["qwen-fsdp2", "qwen-veomni", "qwen21-nft-fsdp2"],
 )
-def runtime_manager(monkeypatch, request):
+def qwen_variant(request):
+    return request.param
+
+
+@pytest.fixture
+def runtime_manager(monkeypatch, qwen_variant):
     import vllm.distributed.parallel_state as parallel_state
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -140,7 +145,7 @@ def runtime_manager(monkeypatch, request):
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
     from verl_omni.utils.vllm_omni.utils import VLLMOmniHijack
 
-    backend, architecture = request.param
+    backend, architecture = qwen_variant
     model_kwargs = {"joint_attention_dim": 32}
     transformer_class = qwen.QwenImageTransformer2DModel
     pipeline_class = QwenImagePipelineWithLogProb
@@ -181,10 +186,11 @@ def runtime_manager(monkeypatch, request):
         yield manager, params, config
 
 
-@pytest.mark.parametrize("case", ["native_alias", "unknown_projection", "full", "zero_init", "output_only"])
-def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
+@pytest.mark.parametrize("case", ["unmapped", "unknown_projection", "full", "zero_init", "output_only"])
+def test_export_load_bind_activate_contract(runtime_manager, qwen_variant, monkeypatch, case):
     from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
 
+    _, architecture = qwen_variant
     manager, params, config = runtime_manager
     if case == "unknown_projection":
         params = {name.replace(".to_out.0.", ".unknown_out."): tensor for name, tensor in params.items()}
@@ -197,7 +203,7 @@ def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     mapped, _ = manager.pipeline.map_lora_update_to_engine(
         {name: tensor.clone() for name, tensor in params.items()}, config
     )
-    if case == "native_alias":
+    if case == "unmapped":
         params = {name.replace("transformer.base_model.model.", "transformer.", 1): t for name, t in params.items()}
         monkeypatch.setattr(manager.pipeline, "map_lora_update_to_engine", lambda tensors, config: (tensors, config))
     request = OmniTensorLoRARequest(
@@ -205,6 +211,11 @@ def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     )
     if case == "unknown_projection":
         with pytest.raises(ValueError, match="binding is incomplete.*unknown_out"):
+            manager.set_active_adapter(request)
+        return
+    # The pinned engine aliases ``to_out.0`` only for the Qwen-Image pipeline; 2.1 must arrive pre-mapped.
+    if case == "unmapped" and architecture == "qwen21":
+        with pytest.raises(ValueError, match=r"binding is incomplete.*to_out\.0"):
             manager.set_active_adapter(request)
         return
 
