@@ -419,9 +419,7 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         detach_from_diffusion = all(AR_REWARD_KEY in info for info in reward_extra_infos)
         reward_key = AR_REWARD_KEY if detach_from_diffusion else COMBINED_REWARD_KEY
         if not all(reward_key in info for info in reward_extra_infos):
-            raise AssertionError(
-                "`ar` must be used as reward function name for ar reward computation when joint training is enabled."
-            )
+            raise AssertionError("AR reward needs reward/ar, or reward/combined when no separate AR term is configured")
 
         avg_size = len(diffusion_internals)
         per_image_scores = np.array([float(info[reward_key]) for info in reward_extra_infos], dtype=np.float32)

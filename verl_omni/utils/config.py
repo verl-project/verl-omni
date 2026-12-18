@@ -379,7 +379,8 @@ def _validate_composite_policy_gradient_config(config: Any) -> None:
     ``model.model_type=diffusion_composite_model``. ``train_ar=true`` and
     ``model.model_type=diffusion_composite_model`` require that trainer type.
     ``freeze_diffusion`` is composite-only and, when set, requires a non-dummy
-    ``actor_rollout_ref.rollout.load_format``. ``freeze_diffusion=false`` with a
+    ``actor_rollout_ref.rollout.load_format``. ``freeze_diffusion=false`` requires a
+    multi-reward manager that emits ``reward/combined`` (or ``reward/ar``), and a
     non-zero ``reward.reward_functions.ar`` weight is rejected. Omitting that term
     trains AR on the mean of ``reward/combined``. ``freeze_diffusion`` requiring
     ``train_ar`` is checked on ``DiffusionModelConfig`` before the checkpoint load.
@@ -414,6 +415,16 @@ def _validate_composite_policy_gradient_config(config: Any) -> None:
             f"handles AR packed-token tensors; got {model_type!r}."
         )
     if not freeze_diffusion:
+        # Joint AR reward is taken from diffusion extras (reward/ar, else mean of
+        # reward/combined).
+        manager_name = _select(config, "reward.reward_manager.name", None)
+        if manager_name not in {"MultiVisualRewardManager", "MultiAudioRewardManager"}:
+            raise ValueError(
+                "Composite joint training (actor_rollout_ref.model.freeze_diffusion=false) requires "
+                "reward.reward_manager.name=MultiVisualRewardManager or MultiAudioRewardManager so "
+                "diffusion scores expose reward/combined (or reward/ar). The default single-scorer "
+                f"managers only return reward_score/acc; got {manager_name!r}."
+            )
         ar_cfg = _select(config, "reward.reward_functions.ar", None)
         if ar_cfg is not None:
             weight = float(ar_cfg.get("weight", 1.0))
@@ -443,7 +454,9 @@ def validate_composite_v1_config(config: Any) -> None:
     actor update. v1 therefore runs one AR infer, one DiT infer, one AR update,
     and one DiT update, in that order, and only on the synchronous trainer.
     Shared composite constraints live in ``_validate_composite_policy_gradient_config``;
-    this covers the v1-only topology and agent-loop requirements.
+    this covers the v1-only topology and agent-loop requirements. Joint training
+    also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
+    stage replay can preserve engine state; ``freeze_diffusion`` is unchanged.
     """
     from verl.trainer.distillation import is_distillation_enabled
     from verl.trainer.ppo.utils import need_reference_policy
@@ -481,6 +494,20 @@ def validate_composite_v1_config(config: Any) -> None:
             "Composite joint training cannot skip the DiT old_log_prob stage. "
             "The composite engine advances stage on every infer call."
         )
+    # Joint V1 runs AR then DiT under the same SkipManager role. Until replay can
+    # restore composite engine state, caching either role can replay only one call
+    # of the pair and leave the engine on the wrong stage. freeze_diffusion keeps
+    # a single AR call per role, so those cache modes remain valid there.
+    if not freeze_diffusion:
+        for role in ("old_log_prob", "actor_update"):
+            if bool(_select(config, f"omni_skip.{role}.enable", False)):
+                raise ValueError(
+                    f"Composite joint V1 training cannot enable omni_skip.{role}: "
+                    "AR and DiT share that stage role, so cache/replay can skip only one "
+                    "call of the pair and leave the composite engine on the wrong stage. "
+                    "Disable the role until replay preserves engine state, or set "
+                    "actor_rollout_ref.model.freeze_diffusion=true for AR-only updates."
+                )
 
     lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
     if lora_settings.enabled and not lora_settings.merge:

@@ -2082,12 +2082,14 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             raise AssertionError(f'"old_log_probs" not in {data.batch.keys()=}')
 
         if not self.freeze_diffusion:
-            metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
             rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-            if rollout_correction_enabled(rollout_corr_config):
-                with marked_timer("rollout_corr", timing_raw, color="cyan"):
-                    data, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(data, rollout_corr_config)
-                    metrics.update(rollout_corr_metrics)
+            data = self._apply_rollout_correction(
+                data,
+                metrics=metrics,
+                timing_raw=timing_raw,
+                rollout_corr_config=rollout_corr_config,
+                bypass_mode=False,
+            )
 
         with marked_timer("adv", timing_raw, color="brown"):
             if self.freeze_diffusion:

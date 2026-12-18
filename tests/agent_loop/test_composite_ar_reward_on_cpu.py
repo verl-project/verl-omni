@@ -47,5 +47,5 @@ def test_missing_combined_reward_names_reward_combined():
     ar_internal = SimpleNamespace(ar_reward_score=None, extra_fields={})
     diffusion = [SimpleNamespace(extra_fields={"reward_extra_info": {"reward/clap": 0.25}})]
 
-    with pytest.raises(AssertionError, match="`ar` must be used as reward function name"):
+    with pytest.raises(AssertionError, match="AR reward needs reward/ar, or reward/combined"):
         worker._apply_ar_reward_from_diffusion_internals(output, ar_internal, diffusion)

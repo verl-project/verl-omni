@@ -43,6 +43,7 @@ def composite_overrides(*, freeze=False, **extra):
         "algorithm.trainer_type=composite_policy_gradient",
         "algorithm.adv_estimator=flow_grpo",
         "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
         "actor_rollout_ref.rollout.m=2",
         "actor_rollout_ref.rollout.n=2",
         f"+actor_rollout_ref.rollout.agent.agent_loop_manager_class={COMPOSITE_V1_AGENT_LOOP_MANAGER}",
@@ -53,6 +54,15 @@ def composite_overrides(*, freeze=False, **extra):
             [
                 "actor_rollout_ref.model.freeze_diffusion=true",
                 "actor_rollout_ref.rollout.load_format=safetensors",
+            ]
+        )
+    else:
+        # Joint AR reward reads reward/ar or reward/combined from a multi-reward manager.
+        overrides.extend(
+            [
+                "reward.reward_manager.name=MultiVisualRewardManager",
+                "+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
+                "+reward.reward_functions.quality.name=compute_score",
             ]
         )
     overrides.extend(extra)
@@ -301,6 +311,14 @@ def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
         (["algorithm.rollout_correction.bypass_mode=true"], "bypass_mode"),
         (["actor_rollout_ref.actor.use_kl_loss=true"], "reference model"),
         (["actor_rollout_ref.model.lora_rank=8"], "lora.merge=true"),
+        (
+            ["omni_skip.old_log_prob.enable=true", "omni_skip.old_log_prob.steps=[1]"],
+            "omni_skip.old_log_prob",
+        ),
+        (
+            ["omni_skip.actor_update.enable=true", "omni_skip.actor_update.steps=[1]"],
+            "omni_skip.actor_update",
+        ),
         ([], "CompositeAgentLoopManagerTQ"),
     ],
 )
@@ -308,12 +326,28 @@ def test_composite_v1_config_rejects_unsupported_modes(extra, match):
     overrides = [
         "algorithm.trainer_type=composite_policy_gradient",
         "actor_rollout_ref.model.train_ar=true",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
+        "reward.reward_manager.name=MultiVisualRewardManager",
+        "+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
+        "+reward.reward_functions.quality.name=compute_score",
         *extra,
     ]
     if "CompositeAgentLoopManagerTQ" not in match:
         overrides.append(f"+actor_rollout_ref.rollout.agent.agent_loop_manager_class={COMPOSITE_V1_AGENT_LOOP_MANAGER}")
     with pytest.raises(ValueError, match=match):
         make_trainer(overrides)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["omni_skip.old_log_prob.enable=true", "omni_skip.old_log_prob.steps=[1]"],
+        ["omni_skip.actor_update.enable=true", "omni_skip.actor_update.steps=[1]"],
+    ],
+)
+def test_freeze_diffusion_allows_omni_skip_stage_roles(extra):
+    """AR-only composite keeps one call per SkipManager role, so stage replay stays valid."""
+    make_trainer([*composite_overrides(freeze=True), *extra])
 
 
 def _launch_script(tmp_path, script):
