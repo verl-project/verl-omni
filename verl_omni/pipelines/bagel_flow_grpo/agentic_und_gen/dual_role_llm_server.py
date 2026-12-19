@@ -120,7 +120,11 @@ async def _await_decode(task: asyncio.Task[Any], *, route: str, request_id: Any,
     """Await one decode call, logging heartbeats and enforcing ``timeout_s``."""
     t0 = time.perf_counter()
     while True:
-        done, _ = await asyncio.wait({task}, timeout=_DECODE_HEARTBEAT_S if _DECODE_HEARTBEAT_S > 0 else None)
+        wait_s = _DECODE_HEARTBEAT_S if _DECODE_HEARTBEAT_S > 0 else None
+        if timeout_s > 0:
+            remaining = max(0.0, timeout_s - (time.perf_counter() - t0))
+            wait_s = remaining if wait_s is None else min(wait_s, remaining)
+        done, _ = await asyncio.wait({task}, timeout=wait_s)
         if done:
             return task.result()
         elapsed = time.perf_counter() - t0
