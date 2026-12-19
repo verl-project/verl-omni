@@ -20,7 +20,8 @@ the same packages from .github/vllm_omni_pin.txt and .github/verl_pin.txt.
 A drift between the two sources silently splits the stack; this check makes
 it a failure. Also checks that CI and RTD install the CPU build of the
 project's vllm pin, and that the NPU/ROCm Dockerfiles and NPU sync script
-stay within pyproject's version bounds.
+stay within pyproject's version bounds, and that the vllm, flash-attn and diffusers
+versions restated in Dockerfiles, docs and launcher headers equal pyproject's.
 """
 
 import re
@@ -37,6 +38,30 @@ PIN_FILES = {
     "vllm-omni": ".github/vllm_omni_pin.txt",
     "verl": ".github/verl_pin.txt",
 }
+# pyproject requirement -> (regex whose group 1 is the restated version, files that restate it).
+RESTATED_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "vllm==": (
+        r'(?:vllm==|vllm-openai-(?:rocm|xpu):v|VLLM_REF="v)([0-9.]+)',
+        (
+            "AGENTS.md",
+            "docker/Dockerfile.npu",
+            "docker/Dockerfile.rocm",
+            "docker/Dockerfile.rocm-prebuilt",
+            "docker/Dockerfile.xpu",
+            "docs/contributing/gpu_smoke_tests.md",
+            "docs/start/engine_backends.md",
+            "docs/start/install.md",
+            "docs/start/install_xpu.md",
+        ),
+    ),
+    "flash-attn==": (r"`flash-attn` ([0-9.]+)", ("docs/start/install.md",)),
+}
+DIFFUSERS_PINNED_SURFACES = (
+    "docker/Dockerfile.npu",
+    "docker/Dockerfile.rocm",
+    "docker/Dockerfile.rocm-prebuilt",
+    "tests/npu_smoke/sync_npu_stack.sh",
+)
 
 
 def _toml_git_pins() -> dict[str, str]:
@@ -174,6 +199,13 @@ def test_npu_stack_surfaces_agree() -> None:
         f"tests/npu_smoke/sync_npu_stack.sh versions {sorted(fla_sync)}"
     )
 
+    diffusers_docker = _restated_versions("docker/Dockerfile.npu", r"diffusers==([0-9.]+)")
+    diffusers_sync = _restated_versions("tests/npu_smoke/sync_npu_stack.sh", r"diffusers==([0-9.]+)")
+    assert diffusers_docker == diffusers_sync, (
+        f"docker/Dockerfile.npu pins diffusers=={sorted(diffusers_docker)} but "
+        f"tests/npu_smoke/sync_npu_stack.sh pins diffusers=={sorted(diffusers_sync)}"
+    )
+
     workflow_tag = re.search(r"image:\s*\S*pr-verl-omni-a2:(\S+)", workflow)
     doc_tag = re.search(r"pr-verl-omni-a2:(\S+)", doc)
     assert workflow_tag and doc_tag, "npu smoke image tag missing from workflow or docs"
@@ -181,3 +213,65 @@ def test_npu_stack_surfaces_agree() -> None:
         f".github/workflows/npu_smoke.yml runs pr-verl-omni-a2:{workflow_tag.group(1)} but "
         f"docs/contributing/npu_smoke_tests.md documents pr-verl-omni-a2:{doc_tag.group(1)}"
     )
+
+
+def _pyproject_requirement(prefix: str) -> str:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    reqs: list[str] = list(pyproject["project"]["dependencies"])
+    for deps in pyproject["project"]["optional-dependencies"].values():
+        reqs.extend(deps)
+    return next(r for r in reqs if r.startswith(prefix))
+
+
+def _restated_versions(rel_path: str, pattern: str) -> set[str]:
+    versions = set(re.findall(pattern, (REPO_ROOT / rel_path).read_text()))
+    assert versions, f"{rel_path} no longer restates a version; update the mirror list in test_pin_sync.py"
+    return versions
+
+
+def _pyproject_floor(prefix: str) -> str:
+    return re.search(r">=\s*([0-9.]+)", _pyproject_requirement(prefix)).group(1)
+
+
+def _meets_floor(version: str, floor: str) -> bool:
+    """Order dotted versions of different lengths, so that 0.43 is not below 0.43.0."""
+    v, f = _version(version), _version(floor)
+    width = max(len(v), len(f))
+    return v + (0,) * (width - len(v)) >= f + (0,) * (width - len(f))
+
+
+@pytest.mark.parametrize(
+    ("requirement", "rel_path"),
+    [(requirement, rel_path) for requirement, (_, rel_paths) in RESTATED_PINS.items() for rel_path in rel_paths],
+)
+def test_restated_pin_matches_pyproject(requirement: str, rel_path: str) -> None:
+    """A command, base-image tag or sentence that restates a pin must carry pyproject's version."""
+    pattern = RESTATED_PINS[requirement][0]
+    pinned = _pyproject_requirement(requirement).split("==")[1]
+    restated = _restated_versions(rel_path, pattern)
+    assert restated == {pinned}, (
+        f"{rel_path} restates {requirement}{sorted(restated)} but pyproject pins {requirement}{pinned}"
+    )
+
+
+@pytest.mark.parametrize("rel_path", DIFFUSERS_PINNED_SURFACES)
+def test_diffusers_pin_meets_pyproject_floor(rel_path: str) -> None:
+    """The NPU and ROCm installs pin diffusers exactly; that version must satisfy pyproject's floor."""
+    floor = _pyproject_floor("diffusers")
+    installed = _restated_versions(rel_path, r"diffusers==([0-9.]+)")
+    assert all(_meets_floor(v, floor) for v in installed), (
+        f"{rel_path} pins diffusers {sorted(installed)} below pyproject's diffusers>={floor}"
+    )
+
+
+def test_e2e_launchers_state_the_diffusers_floor() -> None:
+    """The special-e2e launchers' Requires headers name a diffusers floor that pyproject still allows."""
+    floor = _pyproject_floor("diffusers")
+    stated = {
+        (path.name, version)
+        for path in sorted((REPO_ROOT / "tests/special_e2e").glob("run_*.sh"))
+        for version in re.findall(r"diffusers>=([0-9.]+)", path.read_text())
+    }
+    assert stated, "no tests/special_e2e/run_*.sh states a diffusers>=X floor any more; drop this test"
+    below = sorted(entry for entry in stated if not _meets_floor(entry[1], floor))
+    assert not below, f"below pyproject's diffusers>={floor}: {below}"
