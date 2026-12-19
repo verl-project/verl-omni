@@ -284,7 +284,9 @@ class TrajectoryAssessment:
             else None
         )
         reflect = (
-            reflection_score(judge_quality(self._judges), reflection_text(text), reference) if self._judges else 0.0
+            reflection_score(judge_quality(self._judges), reflection_text(text[self._judges[0].end :]), reference)
+            if self._judges
+            else 0.0
         )
         improve, _ = improve_score(
             self._judges,
@@ -643,9 +645,9 @@ def extract_plan_lines(text: str) -> list[str]:
 
 def reflection_text(text: str) -> str:
     """Extract policy reflection prose without its terminal ``Done`` marker."""
-    prose = assistant_prose(text)
-    match = re.search(r"\bReflection\s*:(.*?)(?:\bDone\.?\s*$|$)", prose, re.IGNORECASE | re.DOTALL)
-    return match.group(1).strip() if match else ""
+    prose = re.sub(r"\bDone\.?\s*$", "", assistant_prose(text), flags=re.IGNORECASE)
+    revisions = generate_prompts(extract_tool_calls(text))
+    return REFLECTION_RE.sub(" ", " ".join([prose, *revisions])).strip()
 
 
 def preferred_judge(judges: Sequence[JudgeHit]) -> JudgeHit:

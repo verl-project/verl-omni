@@ -424,3 +424,18 @@ def test_build_rejects_nonfinite_reward_weights(tmp_path, monkeypatch, dim, valu
     monkeypatch.setenv(env_name, value)
     with pytest.raises(ValueError, match=env_name):
         _build(tmp_path, reflection_rows=[_reflection_row("r")], breakdown_rows=[_breakdown_row("b")])
+
+
+def test_snapshot_pair_rejects_mixed_builds(tmp_path):
+    rows = [_reflection_row(f"r{i}", 1) for i in range(20)]
+    first, second, snapshot = (tmp_path / name for name in ("first", "second", "snapshot"))
+    for folder in (first, second, snapshot):
+        folder.mkdir()
+    a = _build(first, reflection_rows=rows, breakdown_rows=[])
+    b = _build(second, reflection_rows=rows, breakdown_rows=[])
+    builder.snapshot_pair(a / "train.parquet", a / "val.parquet", snapshot)
+    pinned = (snapshot / "val.parquet").read_bytes()
+    (b / "val.parquet").replace(a / "val.parquet")
+    assert (snapshot / "val.parquet").read_bytes() == pinned
+    with pytest.raises(ValueError, match="different builds"):
+        builder.snapshot_pair(a / "train.parquet", a / "val.parquet", snapshot)

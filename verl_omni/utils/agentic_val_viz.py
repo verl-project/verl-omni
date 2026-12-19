@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +77,7 @@ class AgenticValVizProvider:
         non_tensor: dict[str, list[Any]] = {
             key: [] for key in ("raw_prompt", "index", "data_source", "reward_model", "extra_info")
         }
+        attempt = uuid.uuid4().hex
         for case in self.cases:
             ground_truth: dict[str, Any] = {
                 "user_request": case.user_request,
@@ -96,6 +98,7 @@ class AgenticValVizProvider:
             non_tensor["extra_info"].append(
                 {
                     "viz_id": case.viz_id,
+                    "holdout_attempt": attempt,
                     "task_type": case.task_type,
                     "expected_num_images": case.expected_num_images,
                     "raw_prompt": case.user_request,

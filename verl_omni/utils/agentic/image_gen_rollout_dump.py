@@ -495,7 +495,12 @@ def dump_raw_rollouts(
             reward_metrics = AgenticRewardMetrics.for_rollout(output, i)
 
             name = Path(relpath).name
-            row_dir = trajectory_dir.parent / "holdout" / step_tag if relpath.startswith("holdout/") else trajectory_dir
+            row_dir = trajectory_dir
+            if relpath.startswith("holdout/"):
+                attempt = Path(relpath).parts[1]
+                if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+                    raise ValueError("Missing holdout attempt ID")
+                row_dir = trajectory_dir.parent / "holdout" / attempt / step_tag
             row_dir.mkdir(parents=True, exist_ok=True)
             write_json_atomic(row_dir / f"{name}.json", payload)
             trajectory_text = _dump_header_lines(

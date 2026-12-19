@@ -45,11 +45,15 @@ import json
 import math
 import os
 import random
+import shutil
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from verl_omni.utils.agentic.plan_protocol import delta_subtasks
 from verl_omni.utils.dataset.visual_reflection import VisualReflectionDataError
@@ -458,6 +462,20 @@ def build_rows(
     return parquet_rows, counts, selection
 
 
+def snapshot_pair(train: str, val: str, directory: str) -> None:
+    """Pin both inputs for one launch and reject incomplete or mismatched builds."""
+    build_ids = set()
+    for split, source in (("train", train), ("val", val)):
+        target = Path(directory) / f"{split}.parquet"
+        shutil.copyfile(source, target)
+        metadata = pq.read_metadata(target).metadata or {}
+        if metadata.get(b"unicot_split") != split.encode() or not metadata.get(b"unicot_build"):
+            raise ValueError(f"Missing or incorrect {split} metadata. Set REBUILD_UNICOT=1")
+        build_ids.add(metadata[b"unicot_build"])
+    if len(build_ids) != 1:
+        raise ValueError("UniCoT splits come from different builds. Set REBUILD_UNICOT=1")
+
+
 def main_cli(
     *,
     reflection_dir: str,
@@ -504,7 +522,9 @@ def main_cli(
     if destinations["train"].resolve() == destinations["val"].resolve():
         raise ValueError("Training and validation output paths must differ")
     output_dir.mkdir(parents=True, exist_ok=True)
+    build_id = uuid.uuid4().hex
     report: dict[str, Any] = {
+        "build_id": build_id,
         "manifest_id": MANIFEST_ID,
         "partition_id": partition_id,
         "seed": seed,
@@ -534,7 +554,18 @@ def main_cli(
         )
         destination = destinations[split]
         destination.parent.mkdir(parents=True, exist_ok=True)
-        dataframe.to_parquet(destination)
+        table = pa.Table.from_pandas(dataframe, preserve_index=False)
+        metadata = {
+            **(table.schema.metadata or {}),
+            b"unicot_build": build_id.encode(),
+            b"unicot_split": split.encode(),
+        }
+        pending = destination.with_name(f".{destination.name}.{build_id}.tmp")
+        try:
+            pq.write_table(table.replace_schema_metadata(metadata), pending)
+            pending.replace(destination)
+        finally:
+            pending.unlink(missing_ok=True)
         report["splits"][split] = {**counts, "total": len(dataframe), **selection}
         print(f"[INFO] {split}: wrote {len(dataframe)} rows ({counts}) to {destination}")
     (output_dir / "build_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

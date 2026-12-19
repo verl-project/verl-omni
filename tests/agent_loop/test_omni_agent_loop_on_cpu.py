@@ -392,6 +392,10 @@ def test_val_viz_provider_reads_config_json_and_builds_1d_raw_prompt_array(tmp_p
     assert provider is not None
     batch = provider.build_batch(step=3, eos_token_id=1, pad_token_id=0)
     raw_prompt = batch.non_tensor_batch["raw_prompt"]
+    retry = provider.build_batch(step=3, eos_token_id=1, pad_token_id=0)
+    attempts = {row["holdout_attempt"] for row in batch.non_tensor_batch["extra_info"]}
+    assert len(attempts) == 1
+    assert retry.non_tensor_batch["extra_info"][0]["holdout_attempt"] not in attempts
     assert raw_prompt.shape == (4,)
     assert all(isinstance(row, list) and len(row) == 2 for row in raw_prompt)
 
@@ -497,6 +501,7 @@ def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
 
     async def publish(self, output, validate, **kwargs):
         seen.append([row.response_mask for row in output])
+        output[1].reward_score = 0.25
 
     monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
     worker = omni_agent_loop.OmniAgentLoopWorkerTQImpl.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
@@ -507,5 +512,6 @@ def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
         rows = [SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": v}) for v in (1, 0)]
         asyncio.run(worker._agent_loop_postprocess(rows, validate, _agentic_trajectory_relpath="sample_7.00"))
     assert len(dumped) == 1
+    assert dumped[0][1].reward_score == 0.25
     assert [row.response_mask for row in dumped[0]] == [[1, 0], [1, 0]]
     assert seen == [[[1, 0], [1, 0]], [[1, 0], [0, 0]]]

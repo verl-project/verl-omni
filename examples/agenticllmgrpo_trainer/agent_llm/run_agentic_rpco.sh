@@ -22,6 +22,16 @@ TOTAL_STEPS="${TOTAL_STEPS:-200}"
 ROLLOUT_N="${ROLLOUT_N:-8}"
 VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-true}"
 
+for count in N_GPUS ROLLOUT_TP TRAIN_BATCH_SIZE PPO_MINI_BATCH_SIZE ROLLOUT_N AGENT_NUM_WORKERS; do
+  if [[ "$count" == AGENT_NUM_WORKERS && ! -v AGENT_NUM_WORKERS ]]; then
+    continue
+  fi
+  if [[ ! "${!count}" =~ ^[1-9][0-9]{0,17}$ ]]; then
+    echo "[ERROR] $count must be a positive integer" >&2
+    exit 2
+  fi
+done
+
 if (( N_GPUS % ROLLOUT_TP != 0 )); then
   echo "[ERROR] N_GPUS=${N_GPUS} must be divisible by ROLLOUT_TP=${ROLLOUT_TP}" >&2
   exit 2
@@ -154,6 +164,17 @@ if [[ "${REBUILD_UNICOT:-1}" == "1" || ! -f "$TRAIN_FILE" || ! -f "$VAL_FILE" ]]
 else
   echo "[INFO] reusing ${TRAIN_FILE} and ${VAL_FILE}; set REBUILD_UNICOT=1 to rebuild"
 fi
+
+PAIR_DIR="$(mktemp -d "$AGENTIC_E2E_RUN_DIR/unicot.XXXXXXXX")"
+trap 'rm -rf -- "$PAIR_DIR"' EXIT
+python3 - "$TRAIN_FILE" "$VAL_FILE" "$PAIR_DIR" <<'SNAPSHOT'
+import sys
+from verl_omni.utils.dataset.visual_reflection.build_unicot_agentic_rl import snapshot_pair
+
+snapshot_pair(*sys.argv[1:])
+SNAPSHOT
+TRAIN_FILE="$PAIR_DIR/train.parquet"
+VAL_FILE="$PAIR_DIR/val.parquet"
 
 python3 -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \

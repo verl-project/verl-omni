@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -236,7 +237,8 @@ class OmniAgentLoopMixin:
             validate=bool(trajectory["validate"]),
         )
         if kwargs.get("data_source") == "agentic_val_viz":
-            relpath = f"holdout/{relpath}"
+            attempt = uuid.UUID(kwargs["extra_info"]["holdout_attempt"]).hex
+            relpath = f"holdout/{attempt}/{relpath}"
         raw_prompt = kwargs.get("raw_prompt")
         user_prompt = last_user_prompt(raw_prompt) if raw_prompt is not None else ""
         kwargs["_agentic_step"] = trajectory["step"]
@@ -335,14 +337,13 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> None:
         """Put outputs into TransferQueue, then dump per-rollout monitoring files."""
-        monitoring_rows = []
+        rows = output if isinstance(output, list) else [output]
+        sampled_masks = {}
         if not validate:
-            for row in output if isinstance(output, list) else [output]:
+            for index, row in enumerate(rows):
                 if row.extra_fields.get("rollout_valid") == 0:
-                    monitoring_rows.append(copy.copy(row))
+                    sampled_masks[index] = row.response_mask
                     row.response_mask = [0] * len(row.response_mask)
-                else:
-                    monitoring_rows.append(row)
         await super()._agent_loop_postprocess(output, validate, **kwargs)
         if validate:
             return
@@ -353,6 +354,10 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
             step = kwargs.get("_agentic_step")
             if step is None:
                 step = kwargs.get("global_steps")
+            monitoring_rows = list(rows)
+            for index, mask in sampled_masks.items():
+                monitoring_rows[index] = copy.copy(rows[index])
+                monitoring_rows[index].response_mask = mask
             dump_rollout_artifacts(
                 tokenizer=self.tokenizer,
                 step=step,

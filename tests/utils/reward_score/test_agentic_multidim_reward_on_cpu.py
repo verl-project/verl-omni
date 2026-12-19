@@ -905,3 +905,22 @@ def test_sandbagging_pass_one_does_not_outscore_first_pass_yes():
     sandbag_out = _score_fixture(solution_str=sandbagged, ground_truth=_ground_truth(**weights))
     assert sandbag_out["reward_improve"] > 0.0
     assert clean_out["score"] > sandbag_out["score"]
+
+
+@pytest.mark.parametrize("label", ["", "Reflection: "])
+def test_revision_coverage_with_exact_done(label):
+    reference = "Enlarge the gold headline"
+    text = "\n".join(
+        (
+            _generate("Poster", "/tmp/a.png"),
+            _judge("/tmp/a.png", accepted=False),
+            _generate(label + reference, "/tmp/b.png"),
+            _judge("/tmp/b.png"),
+            "Done.",
+        )
+    )
+    result = _score_fixture(
+        solution_str=text, ground_truth=_ground_truth(reference_steps=[{"reflection": reference, "action": "stop"}])
+    )
+    assert result["reward_reflect"] == pytest.approx(0.9)
+    assert result["terminal_done"] == 1

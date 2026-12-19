@@ -73,7 +73,7 @@ Useful controls:
   to disable holdout visualization dumps).
 - `TEST_FREQ` and `VAL_BEFORE_TRAIN`: periodic validation.
 - `VAL_ROLLOUT_N`: greedy validation rollout count; defaults to 1.
-- `REBUILD_UNICOT=0`: reuse existing train/val parquet.
+- `REBUILD_UNICOT=0`: reuse train and validation files from the same build. The launcher verifies a private copy of both files. Rebuild once for files created before build IDs were added.
 - `MLFLOW_TRACE_BACKEND`, `MLFLOW_TRACKING_URI`, `MLFLOW_TRACE_EXPERIMENT`,
   `TRACE_MAX_SAMPLES_PER_STEP_PER_WORKER`: optional MLflow rollout traces (requires
   `mlflow` installed in the environment; set `MLFLOW_TRACE_BACKEND=""` to disable
@@ -111,6 +111,8 @@ The training mix was 87.8% reflect and 12.2% plan. The builder applies
 `UNICOT_MIX_RATIO` only to splits capped with `UNICOT_TRAIN_SIZE` or `UNICOT_VAL_SIZE`.
 
 ## Validation holdouts
+
+New runs store each attempt under `rollout_trajectories/holdout/<attempt>/step_*/` so retries cannot mix images and transcripts.
 
 Validation ran before training and every ten steps. The holdout traces in
 `rollout_trajectories/step_*/sample_90xx.json` record images and tool calls
