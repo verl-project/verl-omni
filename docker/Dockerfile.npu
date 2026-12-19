@@ -1,7 +1,7 @@
 # One base image per build. Defaults are the A3 row in
 # docs/start/install_npu.md. Pass BASE_IMAGE and SOC_VERSION together.
 ARG BASE_IMAGE=quay.io/ascend/cann:9.1.0-a3-ubuntu22.04-py3.12
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS base
 
 ARG SOC_VERSION=ascend910_9391
 ENV SOC_VERSION=${SOC_VERSION}
@@ -204,11 +204,28 @@ RUN python3 -m pip install --force-reinstall \
 
 RUN echo "export VLLM_WORKER_MULTIPROC_METHOD=spawn" \
         >> /root/.bashrc && \
-    echo 'export LD_PRELOAD=/usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2:$LD_PRELOAD' \
-        >> /root/.bashrc && \
     echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' \
         >> /root/.bashrc
+
+# Non-interactive trainers and their workers do not source /root/.bashrc.
+ENV LD_PRELOAD=libjemalloc.so.2${LD_PRELOAD:+:${LD_PRELOAD}}
 
 WORKDIR /workspace
 
 CMD ["/bin/bash"]
+
+FROM base AS veomni
+# The base installs the project without dependencies to preserve the Ascend stack.
+RUN cd /workspace/src/verl-omni && \
+    python3 -c 'import tomllib; from packaging.requirements import Requirement; \
+        project = tomllib.load(open("pyproject.toml", "rb"))["project"]; \
+        deps = [r for r in project["dependencies"] if Requirement(r).name in ("diffusers", "peft")]; \
+        print(*project["optional-dependencies"]["veomni"], *deps, sep="\n")' > /tmp/veomni-requirements.txt && \
+    python3 -m pip list --format=freeze | \
+    grep -Ei -e '^(torch|torchvision|torchaudio|torch[-_]npu|triton[-_]ascend|transformers)==' \
+        -e '^(vllm|vllm[-_]ascend|vllm[-_]omni|verl|ray|transferqueue|flash-linear-attention-npu-.*)==' \
+        > /tmp/npu-constraints.txt && \
+    python3 -m pip install -c /tmp/npu-constraints.txt -r /tmp/veomni-requirements.txt && \
+    rm /tmp/npu-constraints.txt /tmp/veomni-requirements.txt
+
+FROM base AS runtime
