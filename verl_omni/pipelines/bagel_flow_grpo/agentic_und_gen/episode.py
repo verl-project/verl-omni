@@ -100,8 +100,8 @@ class _SerialEpisode:
         self.serving.observe_und(step, response_start=len(self.t.response_ids))
         return step
 
-    def _env_turn(self, body: str, step: dict[str, Any], text: str, default_ids: list[int] | None = None) -> None:
-        self.t.append_env_turn(body, text, list(step.get("obs_token_ids") or default_ids or []), turn=self.turns)
+    def _env_turn(self, body: str, text: str) -> None:
+        self.t.append_env_turn(body, text, turn=self.turns)
 
     def _record_und_turn(self, step: dict[str, Any], kind: str, req_ctx: int, started: float | None) -> None:
         text = str(step.get("text") or "")
@@ -157,14 +157,14 @@ class _SerialEpisode:
         self._record_und_turn(step, kind, req_ctx, started)
         self.t.append_response(list(step["token_ids"]), 1, step.get("log_probs"))
         if kind == "done":
-            return self._on_done(text, step)
+            return self._on_done(text)
         if kind == "judge_image":
-            return await self._on_judge(text, step)
+            return await self._on_judge(text)
         if kind == "generate_image":
-            return await self._on_generate(text, step)
+            return await self._on_generate(text)
         return False
 
-    def _on_done(self, text: str, step: dict[str, Any]) -> bool:
+    def _on_done(self, text: str) -> bool:
         """``Done.`` is accepted after good_enough=YES or the final GEN call; earlier it is declined."""
         tool = self.spec.generate_tool
         remaining = tool.remaining_passes()
@@ -179,20 +179,18 @@ class _SerialEpisode:
                 f"good_enough=YES has not been reached and {remaining} of "
                 f"{tool.max_generate_passes} generate_image calls remain: {next_step}. "
                 "Done. is accepted after good_enough=YES or the final generate_image call.",
-                step,
                 text,
             )
             return False
         self.autonomous_done = not self.forced
         return True
 
-    async def _on_judge(self, text: str, step: dict[str, Any]) -> bool:
+    async def _on_judge(self, text: str) -> bool:
         """Answer ``judge_image`` with the held RM verdict (declined once before the plan is rendered)."""
         if self.pending_judge is None:
             self._env_turn(
                 "agentic_judge ok=0 parse_ok=0 stub=0 backend=reward_loop\n"
                 "No new image to judge: call generate_image first.",
-                step,
                 text,
             )
             return False
@@ -206,16 +204,15 @@ class _SerialEpisode:
                 "agentic_judge ok=0 parse_ok=1 stub=0 backend=reward_loop\n"
                 f"Plan step {self.images_rendered}/{self.spec.planned_images}: call generate_image for subtask "
                 f"{self.images_rendered + 1} first. judge_image runs once, after the final subtask image.",
-                step,
                 text,
             )
             return False
         judged_text, judged_path, judged_samples = self.pending_judge
         self.pending_judge = None
-        self._env_turn(f"VL judge on the last generated image:\n  path={judged_path}\n{judged_text}", step, text)
-        return await self._reflect_on_judge(judged_text, judged_samples, step)
+        self._env_turn(f"VL judge on the last generated image:\n  path={judged_path}\n{judged_text}", text)
+        return await self._reflect_on_judge(judged_text, judged_samples)
 
-    async def _on_generate(self, text: str, step: dict[str, Any]) -> bool:
+    async def _on_generate(self, text: str) -> bool:
         """Run one ``generate_image`` call: render S seeds, score, and hold the judge verdict."""
         tool = self.spec.generate_tool
         if get_good_enough_yes_reached():
@@ -224,7 +221,6 @@ class _SerialEpisode:
             self._env_turn(
                 f"agentic_tool ok=0 images=0 backend=vllm_omni\n"
                 f"generate_image pass cap ({tool.max_generate_passes}) reached; reply Done.",
-                step,
                 text,
             )
             return False
@@ -267,25 +263,18 @@ class _SerialEpisode:
                 "image_paths": valid_paths,
             }
         )
-        if self.spec.score_fn is not None:
-            scored = self.spec.score_fn(call_samples)
-            call_samples = await scored if asyncio.iscoroutine(scored) else scored
-            self.serving.check_gen(call_samples)
+        scored = self.spec.score_fn(call_samples)
+        call_samples = await scored if asyncio.iscoroutine(scored) else scored
+        self.serving.check_gen(call_samples)
         self.gen_samples.extend(call_samples)
         observation = self._gen_observation(valid_paths)
-        call_judge_text = await self._judge_text(call_samples)
+        call_judge_text = judge_text_from_gen_samples(call_samples, threshold=self.spec.good_enough_threshold)
         if valid_paths or call_judge_text:
-            self._env_turn(observation, step, text, default_ids=[0])
+            self._env_turn(observation, text)
         if call_judge_text:
             self.judge_text = call_judge_text
             self.pending_judge = (call_judge_text, valid_paths[0] if valid_paths else "", call_samples)
             return False
-        forced_ids = list(step.get("forced_token_ids") or [])
-        if forced_ids:
-            self.forced = True
-            self.t.append_response(forced_ids, 0)
-        elif step.get("done_token_ids"):
-            self.t.append_response(list(step["done_token_ids"]), 1)
         return True
 
     def _gen_observation(self, valid_paths: list[str]) -> str:
@@ -307,19 +296,7 @@ class _SerialEpisode:
             )
         return observation
 
-    async def _judge_text(self, call_samples: list[GenSample]) -> str | None:
-        text = None
-        if self.spec.build_judge_text_fn is not None:
-            maybe = self.spec.build_judge_text_fn(call_samples)
-            text = await maybe if asyncio.iscoroutine(maybe) else maybe
-        if text:
-            return text
-        return judge_text_from_gen_samples(
-            call_samples,
-            threshold=self.spec.good_enough_threshold,
-        )
-
-    async def _reflect_on_judge(self, verdict: str, judged: list[GenSample], judged_step: dict[str, Any]) -> bool:
+    async def _reflect_on_judge(self, verdict: str, judged: list[GenSample]) -> bool:
         """Inject the Mode-2a reflection after a judge response; True ends the episode."""
         tool = self.spec.generate_tool
         remaining = tool.remaining_passes()
@@ -332,7 +309,7 @@ class _SerialEpisode:
         if reflection is None:
             return False
         reflection_text, self.stop_required = reflection
-        forced_ids = self.t.encode(reflection_text + "\n", fallback_ids=list(judged_step.get("forced_token_ids") or []))
+        forced_ids = self.t.encode(reflection_text + "\n")
         if forced_ids:
             self.forced = True
             self.t.append_response(forced_ids, 0)
@@ -346,10 +323,10 @@ class _SerialEpisode:
             set_good_enough_yes_reached(True)
         if not self.stop_required:
             return False
-        await self._closing_done(judged_step)
+        await self._closing_done()
         return True
 
-    async def _closing_done(self, judged_step: dict[str, Any]) -> None:
+    async def _closing_done(self) -> None:
         """Let the policy write its own ``Done.`` after a stop reflection, else append the literal."""
         done_step: dict[str, Any] = {} if self.t.budget_spent() else await self._decode()
         done_text = str(done_step.get("text") or "")
@@ -364,11 +341,7 @@ class _SerialEpisode:
         if done_ids and done_kind == "done":
             self.t.append_response(done_ids, 1, done_step.get("log_probs"))
             return
-        fallback = self.t.encode(
-            "Done.", fallback_ids=list(done_step.get("done_token_ids") or judged_step.get("done_token_ids") or [])
-        )
-        if fallback:
-            self.t.append_response(fallback, 0)
+        self.t.append_response(self.t.encode("Done."), 0)
 
     def _finish(self) -> EpisodeRollout:
         trusted_fields = trusted_image_reward_fields(
@@ -378,12 +351,7 @@ class _SerialEpisode:
             forced_reflection=self.forced,
         )
         image_credit = trusted_fields["image_reward_objective"]
-        if image_credit is not None:
-            und_reward = image_credit
-        elif self.spec.non_image_reward is not None:
-            und_reward = float(self.spec.non_image_reward)
-        else:
-            und_reward = 0.0
+        und_reward = image_credit if image_credit is not None else 0.0
         if _BAGEL_CORL_TURN_DEBUG:
             logger.info(
                 "bagel_corl_episode episode=%s turns=%d K=%d resp_tokens=%d forced=%s stop_required=%s reward=%.3f",
@@ -429,16 +397,13 @@ async def run_serial_episode(
     prompt_ids: list[int],
     und_decode: Callable[..., Any],
     generate_tool: BagelGenerateImageTool,
-    score_fn: Callable[[list[GenSample]], Any] | None = None,
-    build_judge_text_fn: Callable[[list[GenSample]], str | None] | None = None,
-    tokenizer: Any | None = None,
+    score_fn: Callable[[list[GenSample]], Any],
+    tokenizer: Any,
     user_prompt: str = "",
     max_und_turns: int = 8,
     max_context_tokens: int | None = None,
     max_response_tokens: int | None = None,
-    forced_reflection_text: str = "Done.",
     episode_uid: str | None = None,
-    non_image_reward: float | None = None,
     good_enough_threshold: float | None = None,
     task_type: str | None = None,
     expected_num_images: int = 1,
@@ -453,9 +418,7 @@ async def run_serial_episode(
             und_decode=und_decode,
             generate_tool=generate_tool,
             score_fn=score_fn,
-            build_judge_text_fn=build_judge_text_fn,
             max_und_turns=max_und_turns,
-            non_image_reward=non_image_reward,
             good_enough_threshold=good_enough_threshold,
             planned_images=max(1, int(expected_num_images)) if str(task_type or "").strip().lower() == "plan" else 1,
             active_user_prompt=user_prompt or get_active_user_prompt() or "",
