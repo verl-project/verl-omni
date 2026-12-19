@@ -1,20 +1,22 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 11/13/2026.
+Last updated: 12/18/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
-It explains how a frozen reward model spans two GPUs within the existing named native reward interface.
+It explains how a frozen reward model spans two ranks within the existing named native reward interface.
 For scorer configuration and the inference/scoring contract, see [Named Reward Models](../algo/named_reward_models.md).
 
 ## Supported deployment
 
-The initial adapter supports pretrained PickScore with float32 inference, one node and one dedicated two-GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade and required reward terms.
-Streaming, shared-GPU phase scheduling, additional adapters and trainable reward parameters are separate integrations.
+Frozen PickScore and CLIPScore use float32 inference with synchronous V1 diffusion training,
+one scoring facade per replica and required reward terms. GPU ranks require a dedicated single-node reward pool.
+Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
-Both indices must identify distinct GPU bundles. Flat `placement.devices` continues to select complete model replicas.
+For two replicas, set `n_gpus_per_node: 4` and `replica_groups: [[3, 1], [0, 2]]`. Each pair runs an independent
+process group. All indices must be distinct across groups. The dispatcher restores sample order across replicas.
+Flat `placement.devices` continues to select complete model replicas.
 An omitted or null `fsdp` uses default deadlines for replica groups and leaves flat placement unchanged.
 
 ```yaml
@@ -52,6 +54,17 @@ reward:
       required: true
 ```
 
+For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` to
+`verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer`. Use
+`pkg://verl_omni.utils.reward_score.scorers.clipscore` and `compute_score_clipscore_batched` for the required term.
+The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
+`scale_factor * max(cosine, 0)`, with a default scale of 2.5.
+
+For CPU reward inference, set `placement.resource: cpu`, keep `replica_groups` and omit `num_replicas`.
+Each pair starts two Gloo ranks on the controller node. The integers label ranks and do not pin CPU cores.
+Reserve `cpus_per_worker` CPUs per rank (default 1). No reward GPU pool is needed.
+The trainer itself still needs its usual resources.
+
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or
 legacy trainer and before allocating actors.
@@ -79,8 +92,8 @@ rollback terminate actors even when the facade constructor or readiness check fa
 
 ## Failure and shutdown contract
 
-A rank error, timeout, partial submission or facade failure invalidates the whole replica. Cleanup attempts the
-facade and both ranks even if one termination fails. A definite actor-death response is required for success;
+A rank error, timeout, partial submission or facade failure invalidates the whole deployment. Cleanup attempts every
+facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.
 The failed replica is not retried or reused.
@@ -93,7 +106,12 @@ Trainer finalization closes reward resources and the transfer queue on both succ
 
 The CPU regressions in `tests/reward_loop/test_native_fsdp_integration_on_cpu.py` cover configuration,
 construction rollback, cancellation and shutdown without starting Ray or loading model weights.
-GPU parity, fault-injection and end-to-end training evidence are recorded in
+The opt-in `tests/reward_loop/test_native_fsdp.py` compares raw features and scores against an unsharded model,
+checks reload and verifies cleanup after rank loss. Set `FSDP_CLIPSCORE_MODEL` to a local CLIP checkpoint,
+or set both `FSDP_PICKSCORE_MODEL` and `FSDP_PICKSCORE_PROCESSOR`. Expose two or four GPUs and run
+`python -m pytest tests/reward_loop/test_native_fsdp.py -k accelerator`. Hide GPUs and use `-k cpu` for two Gloo pairs.
+
+The original PickScore training and fault-injection results are recorded in
 [PR #855](https://github.com/verl-project/verl-omni/pull/855).
 
 Run the CPU regressions from the repository root:

@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/16/2026
+Last updated: 12/18/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -552,9 +552,10 @@ Each native model entry is one deployment. Different checkpoints or lifecycle
 policies require different named deployments; multiple reward functions may
 share one deployment through their `model` field. For accelerator placement, every
 `placement.devices` entry creates one complete replica of that deployment.
-Experimental FSDP2 PickScore support uses `placement.replica_groups: [[0, 1]]`
-for one sharded replica across two GPUs. It requires a dedicated single-node
-reward pool and synchronous V1 diffusion training. See the
+Experimental FSDP2 PickScore and CLIPScore support uses `placement.replica_groups: [[0, 1]]`
+for one sharded replica across two GPUs. Each additional pair uses two other GPU bundles.
+GPU groups need a dedicated single-node pool. CPU groups use Gloo on the controller node.
+Both require synchronous V1 diffusion training. See the
 [FSDP2 reward model design](../advanced/fsdp2_reward_models.md) for configuration,
 lifecycle guarantees and the supported scope.
 
@@ -634,6 +635,12 @@ namespace; replacing only the entry-file import would not isolate that package.
 
 ## Use native on CPU
 
+For experimental CPU FSDP2, set `resource: cpu` with `replica_groups` and omit `num_replicas`.
+Each rank reserves `cpus_per_worker` CPUs. The [FSDP2 lifecycle](../advanced/fsdp2_reward_models.md)
+applies, including termination of the whole deployment on failure.
+
+### Complete CPU replicas
+
 Small native reward executors can run as ordinary Ray CPU actors without
 allocating a trainer GPU pool. Set `placement.resource=cpu`, use
 `num_replicas` for the number of complete replicas, and reserve CPU capacity
@@ -661,7 +668,7 @@ CPU native executors default to `torch.device("cpu")`. An explicit
 `executor.kwargs.device` must use CPU for CPU placement, or the current
 accelerator type for accelerator placement. A mismatch is rejected before
 workers are created. `placement.devices` is reserved for accelerator bundle
-indices; CPU placement requires a positive `num_replicas`. CPU deployments do not consume or split
+indices. Complete CPU replicas require a positive `num_replicas`. CPU deployments do not consume or split
 the trainer-selected accelerator reward pool, so they can be used alone or
 alongside engine and accelerator-native deployments.
 
@@ -953,7 +960,7 @@ workload benefits.
 ## Current limitations
 
 - Flat native placement creates full replicas. Experimental FSDP2 support is
-  limited to one frozen PickScore deployment with two GPU ranks; see the
+  limited to one frozen PickScore or CLIPScore deployment with two ranks per replica; see the
   [design document](../advanced/fsdp2_reward_models.md). Tensor parallelism is
   not supported.
 - Native routing defaults to a static even split; optional microbatch dispatch
