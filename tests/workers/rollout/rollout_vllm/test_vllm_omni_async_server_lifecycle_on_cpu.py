@@ -1567,3 +1567,28 @@ async def test_enabled_prompt_embed_cache_still_issues_the_flush_rpc():
     await server._invalidate_policy_caches()
 
     assert engine.rpc_calls == ["clear_prompt_embed_cache"]
+
+
+@pytest.mark.asyncio
+async def test_failed_publication_blocks_admission_until_retry(request_level_server):
+    from unittest.mock import AsyncMock
+
+    server = request_level_server
+    server._active_generations = 0
+    server.collective_rpc = AsyncMock(side_effect=[RuntimeError("partial"), None])
+    server.clear_kv_cache = AsyncMock()
+    server.set_global_steps = AsyncMock()
+    args = dict(use_shm=True, zmq_update_id="first", timeout_s=1)
+    with pytest.raises(RuntimeError, match="partial"):
+        await server.publish_ipc_weights(**args)
+    server.set_global_steps.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="Weights unavailable"):
+        await server.generate(prompt_ids=[1], sampling_params={}, request_id="probe")
+    await server.publish_ipc_weights(**dict(args, zmq_update_id="retry"))
+    assert server._weights_unavailable
+    with pytest.raises(RuntimeError, match="No matching"):
+        await server.commit_ipc_weights("first", 7)
+    await server.commit_ipc_weights("retry", 7)
+    server.clear_kv_cache.assert_awaited_once()
+    server.set_global_steps.assert_awaited_once_with(7)
+    assert not server._weights_unavailable

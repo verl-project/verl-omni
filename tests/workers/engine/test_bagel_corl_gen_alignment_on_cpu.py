@@ -385,7 +385,9 @@ def test_composite_engine_selects_gen_rows_for_current_und_minibatch(losses, mon
         },
         batch_size=[1],
     )
-    tu.assign_non_tensor(data, bagel_corl_gen=gen, has_complete_gen_groups=True, skip_gen=False)
+    tu.assign_non_tensor(
+        data, bagel_corl_gen=gen, has_complete_gen_groups=True, skip_gen=False, micro_batch_size_per_gpu=1
+    )
     captured = []
 
     def run(batch, *args, **kwargs):
@@ -395,11 +397,12 @@ def test_composite_engine_selects_gen_rows_for_current_und_minibatch(losses, mon
     engine = SimpleNamespace(
         model_config={"composite_mode": "bagel_corl"},
         module=torch.nn.Linear(1, 1),
-        engine_config=SimpleNamespace(micro_batch_size_per_gpu=1),
+        engine_config=SimpleNamespace(micro_batch_size_per_gpu=2),
         get_data_parallel_group=lambda: None,
         _run_forward_backward_batch=run,
     )
     losses["forward_backward_batch"](engine, data, lambda **k: None, False)
+    assert tu.get_non_tensor_data(captured[0], "micro_batch_size_per_gpu", None) == 1
     assert captured[0]["gen_row_id"].tolist() == [1, 2]
     assert tu.get_non_tensor_data(captured[0], "loss_normalizer", None) == 4
 
@@ -438,7 +441,7 @@ def test_und_episode_mean_independent_of_response_lengths(losses, monkeypatch, m
 
 
 def test_gen_metrics_exclude_padding_and_use_global_unit_count(losses):
-    total = 0.0
+    total = square = 0.0
     for ratio, valid in [(1.01, 1.0), (0.99, 1.0), (1.005, 1.0), (50.0, 0.0)]:
         data = TensorDict(
             {"old_log_probs": torch.zeros(1), "advantages": torch.ones(1), "loss_unit_weight": torch.tensor([valid])},
@@ -447,6 +450,9 @@ def test_gen_metrics_exclude_padding_and_use_global_unit_count(losses):
         tag_gen(data, corl_loss_normalized=True, loss_normalizer=3.0, corl_dp_size=1, gradient_accumulation_steps=999)
         loss, metrics = losses["bagel_composite_loss"](config(), {"log_probs": torch.tensor([math.log(ratio)])}, data)
         total += float(metrics["actor/gen/ratio_mean"].aggregate())
+        square += float(metrics["actor/gen/ratio_square_mean"].aggregate())
+        assert "actor/gen/ratio_std" not in metrics
+    assert (square - total**2) ** 0.5 == pytest.approx(np.std([1.01, 0.99, 1.005]), abs=1e-5)
     assert total == pytest.approx((1.01 + 0.99 + 1.005) / 3)
 
 
@@ -636,3 +642,22 @@ def test_corl_cfg_gates_each_rows_timestep_with_equal_forward_counts(losses):
         result = fn(Adapter, model, scheduler, cfg, {"cond": True}, {"cond": False}, inputs, 0)
         assert result[0].flatten().tolist() == expected
     assert calls == [True, False, True, False]
+
+
+def test_gen_rejects_incomplete_replay(losses):
+    build = losses["build_gen_flowgrpo_proto"]
+    assert build([]) is None
+    row = dict(all_latents=torch.zeros(2, 1), timesteps=torch.ones(1), gen_group_uid="g", rm_score=1.0)
+    with pytest.raises(ValueError, match="rollout_log_probs"):
+        build([dict(row, rollout_log_probs=torch.ones(1)), row])
+
+
+def test_direct_gen_alias_and_incomplete_view(losses, monkeypatch):
+    run = composite_dispatch(losses, monkeypatch).run_composite_forward_backward
+    engine = SimpleNamespace(model_config={}, _run_forward_backward_batch=lambda batch, *args, **kw: batch)
+    data = TensorDict({"all_latents": torch.zeros(1, 2), "timesteps": torch.ones(1, 1)}, batch_size=[1])
+    assert torch.equal(run(engine, data, None, False)["all_timesteps"], data["timesteps"])
+    incomplete = TensorDict({"advantages": torch.ones(1)}, batch_size=[1])
+    tu.assign_non_tensor(incomplete, has_complete_gen_groups=True, skip_gen=False)
+    with pytest.raises(RuntimeError, match="lacks all_latents"):
+        run(engine, incomplete, None, False)

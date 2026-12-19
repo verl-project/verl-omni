@@ -21,7 +21,9 @@ and bound ``PolicyGradientDiffusionTrainerV1`` hooks, not ``fit()``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any, Callable
 
 import torch
@@ -580,12 +582,10 @@ def run_composite_forward_backward(
 
     mode = composite_forward_mode(data, forward_only=forward_only)
     if mode == "gen_only_diffusion":
+        if "all_timesteps" not in data.keys():
+            data = data.clone(recurse=False)
+            data["all_timesteps"] = data["timesteps"]
         return engine._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="all_timesteps")
-    if mode == "und_infer":
-        return run_und_token_forward_backward(engine, data, loss_function, forward_only=True)
-    if mode == "empty":
-        return {"model_output": {}, "loss": [], "metrics": {"gen/skipped_no_groups": [1.0]}}
-
     parts: list[dict] = []
     before_gen = {}
     has_und = "input_ids" in data.keys()
@@ -594,6 +594,16 @@ def run_composite_forward_backward(
     skip_gen = bool(tu.get_non_tensor_data(data, "skip_gen", default=not has_complete))
     freeze_gen = bool(engine.model_config.get("corl_freeze_gen", False))
     run_gen = (not skip_gen) and (not freeze_gen) and has_complete and gen_view_has_traj(gen_view)
+
+    if has_complete and not skip_gen and not freeze_gen and not gen_view_has_traj(gen_view):
+        raise RuntimeError(
+            "bagel_corl: has_complete_gen_groups but bagel_corl_gen lacks all_latents/timesteps; "
+            "refuse soft-skip of GEN diffusion_loss — fix live GEN traj stash from vLLM-Omni."
+        )
+    if mode == "und_infer":
+        return run_und_token_forward_backward(engine, data, loss_function, forward_only=True)
+    if mode == "empty":
+        return {"model_output": {}, "loss": [], "metrics": {"gen/skipped_no_groups": [1.0]}}
 
     if has_und and (forward_only or ("old_log_probs" in data.keys() and "advantages" in data.keys())):
         parts.append(run_und_token_forward_backward(engine, data, loss_function, forward_only))
@@ -631,14 +641,10 @@ def run_composite_forward_backward(
         )
         if owned is None:
             return merge_composite_outputs(parts)
+        flags["micro_batch_size_per_gpu"] = micro_size
         gen_data = materialize_gen_train_batch(owned, flags)
         parts.append(
             engine._run_forward_backward_batch(gen_data, loss_function, forward_only, timesteps_key="all_timesteps")
-        )
-    elif has_complete and not skip_gen and not freeze_gen and not gen_view_has_traj(gen_view):
-        raise RuntimeError(
-            "bagel_corl: has_complete_gen_groups but bagel_corl_gen lacks all_latents/timesteps; "
-            "refuse soft-skip of GEN diffusion_loss — fix live GEN traj stash from vLLM-Omni."
         )
 
     if not parts:
@@ -704,6 +710,26 @@ def _route_bagel_weight_hook(name: str) -> str:
     return route_actor_weight_for_und_ar(name)
 
 
+async def _finish_weight_transfer(weights, transfer):
+    failed = torch.ones((), dtype=torch.int32, device=get_device_id())
+    try:
+        if transfer is not None:
+            await transfer()
+        else:
+            for _ in weights:
+                pass
+        failed.zero_()
+    finally:
+        # All ranks must finish the FSDP gather even if a sender lost its receiver.
+        try:
+            for _ in weights:
+                pass
+        finally:
+            torch.distributed.all_reduce(failed)
+    if failed.item():
+        raise RuntimeError("UND weight publication failed on another rank")
+
+
 async def update_bagel_und_ar_weights(
     self,
     server_handle,
@@ -741,6 +767,22 @@ async def update_bagel_und_ar_weights(
         make_update_zmq_id,
     )
 
+    timeout_s = 300
+    deadline = time.monotonic() + timeout_s
+
+    class BoundedSender(BucketedWeightSender):
+        def _init_socket(self):
+            super()._init_socket()
+            self.socket.linger = 0
+
+        def _request(self, message, *, is_last=False):
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise TimeoutError("UND weight transfer deadline exceeded")
+            self.socket.sndtimeo = remaining_ms
+            self.socket.rcvtimeo = remaining_ms
+            super()._request(message, is_last=is_last)
+
     route_weight = _route_bagel_weight_hook
 
     set_expandable_segments(False)
@@ -772,39 +814,40 @@ async def update_bagel_und_ar_weights(
                 stats["num_tensors"] += 1
                 yield routed, tensor
 
-        if rank not in receiver_ranks:
-            for _ in _routed():
-                pass
-            return None
-
-        import ray
-
-        use_shm = not is_support_ipc()
-        local_rank = receiver_ranks.index(rank)
-        is_lead = local_rank == 0
+        is_lead = rank == receiver_ranks[0]
         self._und_ar_update_seq = getattr(self, "_und_ar_update_seq", 0) + 1
         zmq_update_id = "und-ar-" + make_update_zmq_id(global_steps, self._und_ar_update_seq)
-        future = None
-        if is_lead:
-            future = server_handle.collective_rpc.remote(
-                "update_weights_from_ipc",
-                kwargs={"use_shm": use_shm, "zmq_update_id": zmq_update_id},
-                require_ack=True,
+        weights = _routed()
+
+        async def transfer():
+            import ray
+
+            use_shm = not is_support_ipc()
+            local_rank = receiver_ranks.index(rank)
+            future = None
+            if is_lead:
+                future = server_handle.publish_ipc_weights.remote(
+                    use_shm=use_shm, zmq_update_id=zmq_update_id, timeout_s=timeout_s
+                )
+            job_id = ray.get_runtime_context().get_job_id()
+            sender = BoundedSender(
+                zmq_handle=make_update_zmq_handle(
+                    colocate_zmq_handle(job_id, und_replica_rank, local_rank), zmq_update_id
+                ),
+                bucket_size_mb=self.config.rollout.checkpoint_engine.update_weights_bucket_megabytes,
+                use_shm=use_shm,
             )
-        job_id = ray.get_runtime_context().get_job_id()
-        sender = BucketedWeightSender(
-            zmq_handle=make_update_zmq_handle(colocate_zmq_handle(job_id, und_replica_rank, local_rank), zmq_update_id),
-            bucket_size_mb=self.config.rollout.checkpoint_engine.update_weights_bucket_megabytes,
-            use_shm=use_shm,
-        )
-        with RLInsightLogger.trace_state("update_und_ar_weights", state_lane_id=f"rank_{self.rank}"):
-            await sender.async_send_weights(_routed())
-            if future is not None:
-                await future
+            with RLInsightLogger.trace_state("update_und_ar_weights", state_lane_id=f"rank_{self.rank}"):
+                await sender.async_send_weights(weights)
+                if future is not None:
+                    await asyncio.wait_for(future, timeout=max(0.0, deadline - time.monotonic()))
+
+        await _finish_weight_transfer(weights, transfer if rank in receiver_ranks else None)
         if is_lead:
-            await server_handle.clear_kv_cache.remote()
-            if global_steps is not None:
-                await server_handle.set_global_steps.remote(global_steps)
+            await asyncio.wait_for(
+                server_handle.commit_ipc_weights.remote(zmq_update_id, global_steps),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
         return stats if is_lead else None
 
     finally:

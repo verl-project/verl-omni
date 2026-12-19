@@ -21,7 +21,6 @@ task (``und_group_uid``: every image the N sibling episodes drew) when S == 1.
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Mapping
 
 import numpy as np
@@ -30,8 +29,6 @@ from tensordict import TensorDict
 from verl import DataProto
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import compute_advantage
-
-logger = logging.getLogger(__name__)
 
 __all__ = ["apply_gen_flowgrpo_advantage", "build_gen_flowgrpo_proto", "select_gen_advantages_for_step"]
 
@@ -112,10 +109,9 @@ def _collect_usable_gen_rows(
     gen_batch: list[Mapping[str, Any]],
 ) -> tuple[list[tuple[Mapping[str, Any], torch.Tensor, float, str, torch.Tensor, torch.Tensor]], dict[str, int]]:
     usable: list[tuple[Mapping[str, Any], torch.Tensor, float, str, torch.Tensor, torch.Tensor]] = []
-    counts = {"traj": 0, "score": 0, "logprob": 0, "logprob_absent": 0, "logprob_empty": 0, "uid": 0}
+    counts = {"traj": 0, "score": 0, "logprob": 0, "uid": 0}
     for row in gen_batch:
-        raw_logprob = row.get("rollout_log_probs")
-        logprob = _logprob_1d(raw_logprob)
+        logprob = _logprob_1d(row.get("rollout_log_probs"))
         score = row.get("rm_score")
         uid = row.get("gen_group_uid")
         latents = _as_tensor(row.get("all_latents"))
@@ -123,14 +119,11 @@ def _collect_usable_gen_rows(
             row.get("all_timesteps") if row.get("all_timesteps") is not None else row.get("timesteps")
         )
         if latents is None or timesteps is None:
-            if uid is not None or logprob is not None:
-                counts["traj"] += 1
+            counts["traj"] += 1
             continue
         if logprob is None or score is None or uid is None:
             counts["score"] += int(score is None)
-            if logprob is None:
-                counts["logprob"] += 1
-                counts["logprob_absent" if raw_logprob is None else "logprob_empty"] += 1
+            counts["logprob"] += int(logprob is None)
             counts["uid"] += int(uid is None)
             continue
         usable.append((row, logprob, float(score), str(uid), latents, timesteps))
@@ -150,19 +143,12 @@ def build_gen_flowgrpo_proto(
             f"({counts['traj']} row(s)); refuse soft-fallback to rollout_log_probs / skip GEN loss. "
             "Fix live GEN traj stash (calculate_log_probs + algo.noise_level>0)."
         )
+    if len(usable) != len(gen_batch):
+        raise ValueError(
+            f"Incomplete GEN replay: {len(gen_batch) - len(usable)} rows lack required fields "
+            f"(rm_score={counts['score']}, rollout_log_probs={counts['logprob']}, gen_group_uid={counts['uid']})"
+        )
     if not usable:
-        if gen_batch:
-            logger.warning(
-                "bagel_corl: %d GEN row(s) arrived but none are trainable "
-                "(rm_score missing=%d, rollout_log_probs missing=%d [absent=%d empty=%d], "
-                "gen_group_uid missing=%d).",
-                len(gen_batch),
-                counts["score"],
-                counts["logprob"],
-                counts["logprob_absent"],
-                counts["logprob_empty"],
-                counts["uid"],
-            )
         return None
 
     from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.batch import episode_numeric_id

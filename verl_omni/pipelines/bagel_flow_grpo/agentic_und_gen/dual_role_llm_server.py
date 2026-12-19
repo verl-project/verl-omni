@@ -148,17 +148,15 @@ class BagelDualRoleLLMServerClient:
     def __init__(
         self,
         config: DictConfig,
-        gen_server_handles: list[Any],
-        und_server_handles: list[Any],
-        max_cache_size: int = 10000,
+        *,
+        gen_client: LLMServerClient,
+        und_client: LLMServerClient,
     ) -> None:
         self.config = config
-        self.gen_server_handles = list(gen_server_handles)
-        self.und_server_handles = list(und_server_handles)
-        self.gen_client = LLMServerClient(config, self.gen_server_handles, max_cache_size=max_cache_size)
-        self.und_client = LLMServerClient(config, self.und_server_handles, max_cache_size=max_cache_size)
+        self.gen_client = gen_client
+        self.und_client = und_client
         if _BAGEL_DUAL_ROLE_DEBUG:
-            _force_info_logging(logger)
+            _force_info_logging()
 
     async def generate(
         self,
@@ -213,6 +211,8 @@ class BagelDualRoleLLMServerClient:
                 break
             except BaseException as exc:  # noqa: BLE001 — only stall shapes are recovered below
                 if isinstance(exc, asyncio.CancelledError):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
                     raise
                 recoverable = isinstance(exc, asyncio.TimeoutError) or _is_stall_error(exc)
                 if not recoverable:

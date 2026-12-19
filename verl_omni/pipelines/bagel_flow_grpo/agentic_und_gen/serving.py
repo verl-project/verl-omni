@@ -327,7 +327,7 @@ def save_diffusion_image(artifact_or_image: Any, *, seed: int, root: Optional[st
             arr = arr.permute(1, 2, 0)
         elif artifact_or_image.spec.layout != "HWC":
             raise ValueError(f"Unsupported image artifact layout: {artifact_or_image.spec.layout!r}")
-        pil = Image.fromarray(arr.numpy())
+        pil = Image.fromarray(arr.squeeze(-1).numpy())
     elif hasattr(artifact_or_image, "save"):
         pil = artifact_or_image
     else:

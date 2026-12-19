@@ -389,12 +389,13 @@ class BagelPipelineWithLogProb(BagelPipeline):
         loaded: set[str] = set()
         if checkpoint_weights:
             loaded |= super().load_weights(checkpoint_weights)
-        if actor_weights:
-            acc = self.language_model.load_weights(actor_weights)
-            loaded |= acc
-            self._audit_und_sync(actor_weights, acc)
-        if und_head_weights:
-            loaded |= self.language_model.load_weights(und_head_weights)
+        accepted = set()
+        for group in (actor_weights, und_head_weights):
+            if group:
+                accepted.update(self.language_model.load_weights(group))
+        if actor_weights or und_head_weights:
+            loaded.update(accepted)
+            self._audit_und_sync(actor_weights + und_head_weights, accepted)
         return loaded
 
     def _audit_und_sync(

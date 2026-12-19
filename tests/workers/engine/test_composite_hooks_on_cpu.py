@@ -27,8 +27,7 @@ from verl_omni.workers.utils import composite_hooks
 async def test_weight_publication_requires_registered_capability(monkeypatch):
     monkeypatch.setattr(composite_hooks, "_COMPOSITE_MODE_HOOKS", {})
     model = {}
-    actor = SimpleNamespace(model_config=model)
-    worker = SimpleNamespace(config=SimpleNamespace(actor=actor))
+    worker = SimpleNamespace(config=SimpleNamespace(model=model, actor=SimpleNamespace()))
     publish = ActorRolloutRefWorker.publish_composite_weights
     assert composite_hooks.get_composite_mode_hooks(model) is None
     with pytest.raises(RuntimeError, match="does not support"):
@@ -56,3 +55,21 @@ def test_composite_loss_preserves_default_and_binds_actor_config(monkeypatch):
         "test", composite_hooks.CompositeModeHooks(loss_fn=lambda config: config)
     )
     assert resolve(config, default)() is config
+
+
+def test_unregistered_mode_is_not_an_opt_out():
+    assert composite_hooks.get_composite_mode_hooks({}) is None
+    with pytest.raises(ValueError, match="bagel_cor"):
+        composite_hooks.get_composite_mode_hooks({"composite_mode": "bagel_cor"})
+
+
+@pytest.mark.parametrize("strategy", ["fsdp", "veomni"])
+def test_actor_diffusion_config_is_normalized_at_construction(strategy):
+    from verl_omni.workers.config.omni.actor import DiffusionLossConfig, OmniActorConfig, OmniVeOmniActorConfig
+
+    cls = OmniActorConfig if strategy == "fsdp" else OmniVeOmniActorConfig
+    args = dict(strategy=strategy, rollout_n=2, ppo_micro_batch_size_per_gpu=1)
+    assert cls(**args).diffusion_loss is None
+    actor = cls(**args, diffusion_loss={"clip_ratio": 0.02})
+    assert isinstance(actor.diffusion_loss, DiffusionLossConfig)
+    assert actor.diffusion_loss.clip_ratio == 0.02

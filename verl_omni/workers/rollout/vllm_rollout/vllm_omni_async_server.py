@@ -332,7 +332,7 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
         engine_args["compilation_config"] = raw_compilation_config
 
 
-def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None) -> dict:
+def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *, explicit_keys=()) -> dict:
     """Keep only explicitly-set engine arguments, dropping upstream defaults.
 
     ``deploy_config`` is the vLLM-Omni deploy yaml this server is about to launch.
@@ -353,6 +353,8 @@ def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None) ->
     pinned_by_every_stage = _deploy_stage_pinned_keys(deploy_config)
 
     def _is_default(key: str, value: Any) -> bool:
+        if key in explicit_keys:
+            return False
         if _is_defaulted_value(key, value, defaults[key]):
             return True
         # A source-schema default is the caller saying "I never set this". It must
@@ -553,7 +555,11 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         # The stage-config boundary rejects asdict-expanded compilation configs,
         # so restore the raw user mapping before dropping unowned defaults.
         _restore_raw_compilation_config(engine_args, args)
-        engine_args = _drop_defaulted_engine_args(engine_args, deploy_config=getattr(args, "deploy_config", None))
+        engine_args = _drop_defaulted_engine_args(
+            engine_args,
+            deploy_config=getattr(args, "deploy_config", None),
+            explicit_keys=getattr(args, "explicit_keys", ()),
+        )
         # This rollout setting is explicit even when its value matches the
         # OmniEngineArgs default, so restore it after default filtering.
         engine_args["log_stats"] = not self.config.disable_log_stats
@@ -738,6 +744,41 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 await self.engine.resume_generation()
             await self._invalidate_policy_caches()
 
+    async def publish_ipc_weights(self, *, use_shm, zmq_update_id, timeout_s):
+        """Keep admission closed after a failed update until a full retry succeeds."""
+        if getattr(self, "_publishing_weights", False):
+            raise RuntimeError("Weight publication already in progress")
+        self._publishing_weights = True
+        self._weights_unavailable = True
+        self._pending_weight_id = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                while self._active_generations:
+                    await asyncio.sleep(0.01)
+                await self.collective_rpc(
+                    "update_weights_from_ipc",
+                    timeout=timeout_s,
+                    kwargs={"use_shm": use_shm, "zmq_update_id": zmq_update_id},
+                    require_ack=True,
+                )
+                self._pending_weight_id = zmq_update_id
+        finally:
+            self._publishing_weights = False
+
+    async def commit_ipc_weights(self, zmq_update_id, global_steps):
+        """Reopen admission only for the acknowledged transfer after all senders succeed."""
+        if not zmq_update_id or getattr(self, "_pending_weight_id", None) != zmq_update_id:
+            raise RuntimeError("No matching acknowledged weight transfer")
+        self._publishing_weights = True
+        self._pending_weight_id = None
+        try:
+            await self.clear_kv_cache()
+            if global_steps is not None:
+                await self.set_global_steps(global_steps)
+            self._weights_unavailable = False
+        finally:
+            self._publishing_weights = False
+
     async def set_global_steps(self, global_steps: int):
         if global_steps != self.global_steps:
             await self._invalidate_policy_caches()
@@ -892,6 +933,8 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                     )
                 await self._resume_event.wait()
 
+        if getattr(self, "_weights_unavailable", False):
+            raise RuntimeError("Weights unavailable until publication succeeds")
         self._active_generations += 1
         self._inflight_generations = getattr(self, "_inflight_generations", 0) + 1
         try:

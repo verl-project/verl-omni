@@ -47,3 +47,16 @@ def test_a_request_step_cannot_stand_in_for_observed_serving_identity():
     assert not serving_rollout_provenance({"global_steps": 7})["serving_provenance_verified"]
     with pytest.raises(ValueError, match="observed serving version"):
         serving_rollout_provenance({"global_steps": 7}, required=True)
+
+
+@pytest.mark.parametrize("layout,shape", [("CHW", (1, 2, 2)), ("HWC", (2, 2, 1))])
+def test_single_channel_preview(tmp_path, layout, shape):
+    import torch
+    from PIL import Image
+
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import save_diffusion_image
+    from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+
+    artifact = MediaArtifact(MediaSpec("image", "decoded", layout), torch.full(shape, 37, dtype=torch.uint8))
+    with Image.open(save_diffusion_image(artifact, seed=0, root=str(tmp_path))) as image:
+        assert image.getpixel((0, 0)) == (37, 37, 37)

@@ -50,4 +50,6 @@ def get_composite_mode_hooks(model_config: Any) -> CompositeModeHooks | None:
     )
     if not mode:
         return None
-    return _COMPOSITE_MODE_HOOKS.get(mode)
+    if mode not in _COMPOSITE_MODE_HOOKS:
+        raise ValueError(f"Unregistered composite_mode {mode!r}. Import its pipeline before configuring the worker.")
+    return _COMPOSITE_MODE_HOOKS[mode]

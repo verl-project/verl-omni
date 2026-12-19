@@ -206,7 +206,6 @@ def _record_gen_lane_metrics(metrics: dict, gen_metrics: dict, data: TensorDict,
         leaf = {
             "actor/loss": "pg_loss",
             "actor/pg_clipfrac": "clipfrac",
-            "actor/ratio_std": "ratio_std",
             "actor/ratio_mean": "ratio_mean",
             "actor/ratio_square_mean": "ratio_square_mean",
             "actor/ppo_kl": "update_kl",

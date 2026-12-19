@@ -108,7 +108,7 @@ class OmniActorConfig(FSDPActorConfig):
     def __post_init__(self):
         super().__post_init__()
         if isinstance(self.diffusion_loss, dict):
-            self.diffusion_loss = DiffusionLossConfig(**self.diffusion_loss)
+            object.__setattr__(self, "diffusion_loss", DiffusionLossConfig(**self.diffusion_loss))
         _validate_omni_actor(self)
 
 
@@ -124,9 +124,10 @@ class OmniVeOmniActorConfig(VeOmniActorConfig):
 
     trainer_type: str = "direct_preference"  # "direct_preference" or "policy_gradient"
     omni_loss: OmniLossConfig = field(default_factory=OmniLossConfig)
+    diffusion_loss: Optional[DiffusionLossConfig] = None
 
     def __post_init__(self):
         super().__post_init__()
         if isinstance(self.diffusion_loss, dict):
-            self.diffusion_loss = DiffusionLossConfig(**self.diffusion_loss)
+            object.__setattr__(self, "diffusion_loss", DiffusionLossConfig(**self.diffusion_loss))
         _validate_omni_actor(self)

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import asyncio
-import types
 
 import pytest
 from omegaconf import OmegaConf
@@ -170,12 +169,12 @@ class _RecordingClient:
 def _route(sampling_params: dict, config=None) -> tuple[_RecordingClient, _RecordingClient]:
     client_cls = _dual_role_client_cls()
     und, gen = _RecordingClient(), _RecordingClient()
-    fake_self = types.SimpleNamespace(
+    client = client_cls(
         und_client=und,
         gen_client=gen,
         config=OmegaConf.create({} if config is None else config),
     )
-    asyncio.run(client_cls.generate(fake_self, "req-1", prompt_ids=[1, 2, 3], sampling_params=sampling_params))
+    asyncio.run(client.generate("req-1", prompt_ids=[1, 2, 3], sampling_params=sampling_params))
     return und, gen
 
 

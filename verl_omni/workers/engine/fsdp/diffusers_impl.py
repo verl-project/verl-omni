@@ -483,6 +483,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         param_groups = None
         if hasattr(adapter_cls, "get_optimizer_param_groups"):
             param_groups = adapter_cls.get_optimizer_param_groups(module, self.model_config)
+            if (
+                param_groups is not None
+                and self.engine_config.strategy == "fsdp"
+                and not self.engine_config.use_orig_params
+            ):
+                raise ValueError("Named optimizer groups require use_orig_params=True under FSDP1 or use FSDP2")
         optimizer = build_optimizer(
             param_groups if param_groups is not None else module.parameters(),
             self.optimizer_config,
@@ -1260,7 +1266,8 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             if composite_hooks is not None and composite_hooks.prepare_step_loss_inputs is not None:
                 data = composite_hooks.prepare_step_loss_inputs(self, micro_batch, step)
             else:
-                loss_inputs = {"advantages": micro_batch["advantages"]}
+                advantages = micro_batch["advantages"]
+                loss_inputs = {"advantages": advantages[:, step] if advantages.ndim == 2 else advantages}
                 if micro_batch.get("old_log_probs", None) is not None:
                     loss_inputs["old_log_probs"] = micro_batch["old_log_probs"][:, step]
                 data = tu.get_tensordict(loss_inputs)

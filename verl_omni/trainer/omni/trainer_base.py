@@ -981,5 +981,8 @@ class OmniPPOTrainer(PPOTrainer):
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
+        if "actor/gen/ratio_mean" in actor_metrics and "actor/gen/ratio_square_mean" in actor_metrics:
+            variance = actor_metrics["actor/gen/ratio_square_mean"] - actor_metrics["actor/gen/ratio_mean"] ** 2
+            actor_metrics["actor/gen/ratio_std"] = max(0.0, variance) ** 0.5
         metrics.update(actor_metrics)
         return batch
