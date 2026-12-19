@@ -114,6 +114,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
+from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
     DIFFUSION_TQ_DRIVER_REQUIRED,
@@ -124,6 +125,7 @@ from verl_omni.workers.config.reward import (
     reward_is_enabled,
     reward_pool_is_separate,
     reward_role_required,
+    reward_scoring_configured,
     streaming_reward_enabled,
 )
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker, resolve_teacher_infer_micro_batch_size
@@ -197,6 +199,9 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def __init__(self, config):
         self.config = config
+        self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
+        if self._is_distillation:
+            self._configure_tdm_trainer(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -271,6 +276,72 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 "enable_ratio_out_of_bounds": default_ratio_rules,
             },
         )
+
+    def _configure_tdm_trainer(self, config) -> None:
+        self.tdm_config = omega_conf_to_dataclass(config.tdm, DiffusionTDMConfig)
+        with open_dict(config):
+            config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
+            config.actor_rollout_ref.actor.optim.clip_grad = float(self.tdm_config.max_grad_norm)
+        self._configure_reward_workers(config)
+        self._validate_tdm_batch_geometry(config)
+
+    @staticmethod
+    def _configure_reward_workers(config) -> None:
+        if not reward_scoring_configured(config):
+            with open_dict(config):
+                config.reward.num_workers = 0
+
+    @staticmethod
+    def _validate_tdm_batch_geometry(config) -> None:
+        mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
+        world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
+        ulysses = int(config.actor_rollout_ref.actor.fsdp_config.get("ulysses_sequence_parallel_size", 1) or 1)
+        if ulysses <= 0 or world_size % ulysses != 0:
+            raise ValueError(f"Cannot derive the data-parallel size from {world_size} GPUs and ulysses={ulysses}.")
+        dp_size = world_size // ulysses
+        if mini_batch % dp_size != 0:
+            raise ValueError(
+                f"data-parallel size ({dp_size}) must divide ppo_mini_batch_size * rollout.n ({mini_batch}); "
+                "adjust NUM_GPUS or the batch size."
+            )
+
+    def _set_tdm_update_metadata(self, data) -> None:
+        tdm = self.tdm_config
+        data.meta_info.update(
+            {
+                "tdm_fake_score_lr": float(tdm.fake_score_lr),
+                "tdm_fake_score_betas": tuple(tdm.fake_score_betas),
+                "tdm_max_grad_norm": float(tdm.max_grad_norm),
+                "tdm_teacher_guidance_scale": float(tdm.teacher_guidance_scale),
+                "tdm_score_weight": float(tdm.score_weight),
+                "tdm_normalization_epsilon": float(tdm.normalization_epsilon),
+                "tdm_objective_variant": tdm.objective_variant,
+                "tdm_seed": int(self.config.actor_rollout_ref.actor.data_loader_seed),
+                "tdm_update_index": int(self.global_steps),
+            }
+        )
+        if tdm.huber_c is not None:
+            data.meta_info["tdm_huber_c"] = float(tdm.huber_c)
+        if tdm.ema_decay is not None:
+            data.meta_info["tdm_ema_decay"] = float(tdm.ema_decay)
+
+    def _train_tdm_batch(
+        self,
+        metrics: dict,
+        timing_raw: dict,
+        batch_meta: KVBatchMeta,
+        data: DataProto,
+    ) -> KVBatchMeta:
+        if "sample_level_rewards" not in data.batch:
+            data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
+        if "sample_level_scores" not in data.batch:
+            data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
+        self._set_tdm_update_metadata(data)
+        with marked_timer("update_actor", timing_raw, color="red"):
+            actor_output = self._update_actor(data)
+            metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
+        return batch_meta
 
     def _build_replay_buffer(self) -> ReplayBuffer:
         sampler_config = self.config.trainer.v1.sampler
@@ -773,6 +844,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
         if data is None:
             data = self._read_training_batch(batch_meta)
+        if self._is_distillation:
+            return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
@@ -1368,6 +1441,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def get_reward_handles(self):
         """Borrow the reward manager's per-sample worker handles, or None when disabled."""
+        if self._is_distillation and not reward_scoring_configured(self.config):
+            return None
         return self.reward_loop_manager.reward_loop_worker_handles
 
     def _fetch_one_gen_batch(self):
@@ -2102,6 +2177,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return metric_dict
 
     def _compute_metrics(self, batch_meta: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
+        if self._is_distillation:
+            metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
+            for key, value in timing_raw.items():
+                metrics.setdefault(f"timing/{key}", value)
+            return metrics
         sidecar = getattr(self, "_step_sidecar", None)
         data = sidecar.build_metrics_dataproto(batch_meta) if sidecar is not None else None
         if data is None:
