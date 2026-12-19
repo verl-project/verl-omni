@@ -605,6 +605,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             else any(engine_args.get(key) for key in _DIFFUSION_STEP_EXECUTION_KEYS)
         )
         app = build_app(args)
+        app.add_middleware(self._publication_gate)
         await omni_init_app_state(engine_client, app.state, args)
 
         # Deploy config YAML is consumed by AsyncOmni above; clean up the temp dir.
@@ -744,6 +745,32 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 await self.engine.resume_generation()
             await self._invalidate_policy_caches()
 
+    def _publication_gate(self, app):
+        async def gated(scope, receive, send):
+            if scope["type"] not in {"http", "websocket"}:
+                return await app(scope, receive, send)
+            if getattr(self, "_weights_unavailable", False):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1013})
+                else:
+                    await send({"type": "http.response.start", "status": 503, "headers": []})
+                    await send({"type": "http.response.body", "body": b"Weights unavailable"})
+                return
+            self._active_generations += 1
+            try:
+                await app(scope, receive, send)
+            finally:
+                self._active_generations -= 1
+
+        return gated
+
+    async def _reset_prefix_cache(self):
+        reset = await self.engine.reset_prefix_cache(
+            reset_connector=self.config.external_kv_cache_invalidation == "reset"
+        )
+        if reset is False:
+            raise RuntimeError("Engine refused the prefix cache reset")
+
     async def publish_ipc_weights(self, *, use_shm, zmq_update_id, timeout_s):
         """Keep admission closed after a failed update until a full retry succeeds."""
         if getattr(self, "_publishing_weights", False):
@@ -767,14 +794,15 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
     async def commit_ipc_weights(self, zmq_update_id, global_steps):
         """Reopen admission only for the acknowledged transfer after all senders succeed."""
+        if global_steps is None:
+            raise ValueError("Weight publication requires global_steps")
         if not zmq_update_id or getattr(self, "_pending_weight_id", None) != zmq_update_id:
             raise RuntimeError("No matching acknowledged weight transfer")
         self._publishing_weights = True
         self._pending_weight_id = None
         try:
             await self.clear_kv_cache()
-            if global_steps is not None:
-                await self.set_global_steps(global_steps)
+            await self.set_global_steps(global_steps)
             self._weights_unavailable = False
         finally:
             self._publishing_weights = False
@@ -813,11 +841,16 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             # Never unmap engine memory under a live decode: ``AsyncOmni.sleep`` aborts in-flight
             # requests, and doing that to a request the worker is mid-way through killed a worker
             # outright (see ``wait_for_requests_to_drain``).
-            await self.wait_for_requests_to_drain()
-            acks = await self.engine.sleep(level=self._resolve_sleep_level())
+            acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
             await self._reset_frontend_mm_cache()
             await self._invalidate_policy_caches()
+
+    async def _sleep_quiescent_engine(self):
+        if getattr(self, "_keep_paused", False):
+            return await self.engine.sleep(level=self._resolve_sleep_level(), mode="keep")
+        await self.wait_for_requests_to_drain()
+        return await self.engine.sleep(level=self._resolve_sleep_level())
 
     async def release_kv_cache(self):
         """Free cache around a weight sync without discarding Omni weights.
@@ -834,8 +867,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         with RLInsightLogger.trace_state("vllm_release_kv_cache", state_lane_id=f"replica_{self.replica_rank}"):
             # Same hazard as ``sleep``: this path frees the kv_cache device memory, so it must not
             # run while a request is still reading it.
-            await self.wait_for_requests_to_drain()
-            acks = await self.engine.sleep(level=self._resolve_sleep_level())
+            acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
             await self._reset_frontend_mm_cache()
             await self._invalidate_policy_caches()
@@ -878,8 +910,14 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         self._rejecting = False
         self._resume_event.clear()
         await engine.pause_generation(mode="keep", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+        self._keep_paused = True
+        self._keep_epoch = getattr(self, "_keep_epoch", 0) + 1
         logger.info("Paused generation in keep mode")
         return {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
+
+    async def resume_engine_generation(self):
+        self._keep_paused = False
+        await super().resume_engine_generation()
 
     def _validate_acks(self, method: str, acks: Any) -> None:
         """Fail closed on any non-success sleep/wake handshake.
@@ -938,7 +976,9 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         self._active_generations += 1
         self._inflight_generations = getattr(self, "_inflight_generations", 0) + 1
         try:
-            return await self._generate_strategy.generate(
+            admitted_step = self.global_steps
+            epoch = getattr(self, "_keep_epoch", 0)
+            output = await self._generate_strategy.generate(
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
                 request_id=request_id,
@@ -953,6 +993,12 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 priority=priority,
                 **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
             )
+            if admitted_step != self.global_steps or epoch != getattr(self, "_keep_epoch", 0):
+                fields = getattr(output, "extra_fields", None)
+                if fields is not None:
+                    fields.pop("rollout_policy_version", None)
+                    fields["serving_provenance_verified"] = False
+            return output
         finally:
             self._active_generations -= 1
             self._inflight_generations = max(0, getattr(self, "_inflight_generations", 1) - 1)

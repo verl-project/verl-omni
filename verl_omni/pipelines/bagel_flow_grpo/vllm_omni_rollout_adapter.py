@@ -299,7 +299,7 @@ def _pick_sde_window(
     if window_range is None:
         low, high = 0, size
     else:
-        low, high = int(window_range[0]), int(window_range[1])
+        low, high = max(0, int(window_range[0])), max(0, int(window_range[1]))
 
     high_inclusive = high - size
     if num_denoise_steps is not None:
@@ -507,7 +507,9 @@ class BagelPipelineWithLogProb(BagelPipeline):
         setup_bagel_sigmas(self.scheduler._inner, int(req.sampling_params.num_inference_steps))
         num_denoise_steps = len(self.scheduler._inner.timesteps)
         sde_window: Optional[tuple[int, int]] = None
-        if sde_window_size and noise_level > 0.0:
+        if sde_window_size is not None and int(sde_window_size) <= 0:
+            raise ValueError("sde_window_size must be positive")
+        if sde_window_size is not None and noise_level > 0.0:
             sde_window = _tp_shared_sde_window(
                 _pick_sde_window(
                     window_size=int(sde_window_size),

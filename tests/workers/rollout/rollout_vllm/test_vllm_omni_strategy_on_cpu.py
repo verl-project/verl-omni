@@ -76,6 +76,7 @@ async def test_server_generate_delegates_without_changing_rpc_arguments(prompt_e
     server._resume_event = asyncio.Event()
     server._resume_event.set()
     server._submission_paused = server._rejecting = False
+    server.global_steps = 0
     server._generate_strategy = SimpleNamespace(generate=AsyncMock(return_value="result"))
     prompt_mask = torch.tensor([True, True])
 
@@ -2017,3 +2018,18 @@ def test_rollout_logging_level_canonicalized_for_diffusion_workers(monkeypatch):
 
     assert os.environ["VLLM_LOGGING_LEVEL"] == "WARNING"
     LoggingConfig(log_level=os.environ["VLLM_LOGGING_LEVEL"])
+
+
+@pytest.mark.parametrize("bad", [[], [0.9], "10", [True], [-1], ["0.1"]])
+def test_explicit_stage_ids_are_validated_before_conversion(monkeypatch, bad):
+    monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: None)
+    strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
+    with pytest.raises(ValueError, match="weight_sync_stage_ids"):
+        strategy.preprocess_engine_kwargs({"output_mode": "ar", "weight_sync_stage_ids": bad})
+
+
+def test_missing_engine_result_cannot_verify_policy():
+    strategy = DiffusionStrategy(SimpleNamespace(global_steps=8, replica_rank=1, model_config=None))
+    output = strategy.process_output(None, None, {})
+    assert output.stop_reason == "aborted"
+    assert output.extra_fields == {"global_steps": 8}

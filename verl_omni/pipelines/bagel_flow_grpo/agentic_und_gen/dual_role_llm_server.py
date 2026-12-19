@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import time
@@ -116,6 +115,21 @@ def _is_stall_error(exc: BaseException) -> bool:
     return any(marker in str(exc) for marker in _STALL_ERROR_MARKERS)
 
 
+_cancelled_decodes: set[asyncio.Task] = set()
+
+
+async def _cancel_decode(task):
+    def settled(done):
+        _cancelled_decodes.discard(done)
+        if not done.cancelled():
+            done.exception()
+
+    _cancelled_decodes.add(task)
+    task.add_done_callback(settled)
+    task.cancel()
+    await asyncio.wait({task}, timeout=1.0)
+
+
 async def _await_decode(task: asyncio.Task[Any], *, route: str, request_id: Any, timeout_s: float) -> Any:
     """Await one decode call, logging heartbeats and enforcing ``timeout_s``."""
     t0 = time.perf_counter()
@@ -129,9 +143,7 @@ async def _await_decode(task: asyncio.Task[Any], *, route: str, request_id: Any,
             return task.result()
         elapsed = time.perf_counter() - t0
         if timeout_s > 0 and elapsed >= timeout_s:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await _cancel_decode(task)
             raise TimeoutError(f"decode exceeded {timeout_s:.0f}s")
         logger.warning(
             "bagel_dual_role_waiting route=%s request_id=%s elapsed_s=%.0f timeout_s=%.0f",
@@ -211,8 +223,7 @@ class BagelDualRoleLLMServerClient:
                 break
             except BaseException as exc:  # noqa: BLE001 — only stall shapes are recovered below
                 if isinstance(exc, asyncio.CancelledError):
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                    await _cancel_decode(task)
                     raise
                 recoverable = isinstance(exc, asyncio.TimeoutError) or _is_stall_error(exc)
                 if not recoverable:
@@ -261,5 +272,5 @@ class BagelDualRoleLLMServerClient:
             logger.warning("prompt-embed cache stats probe failed on the GEN engine: %s", exc)
             return None
         finally:
-            self.gen_client._release_server(server_id)
+            self.gen_client._release_server(server_id, request_id=routing_key)
         return summarize_prompt_embed_cache_counters(results)

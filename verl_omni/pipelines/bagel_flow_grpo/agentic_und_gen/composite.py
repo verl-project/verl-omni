@@ -710,6 +710,35 @@ def _route_bagel_weight_hook(name: str) -> str:
     return route_actor_weight_for_und_ar(name)
 
 
+def _bounded_sender(deadline, **kwargs):
+    import uuid
+
+    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender, create_shared_memory
+
+    class BoundedSender(BucketedWeightSender):
+        def _init_buffer(self):
+            if not self.use_shm:
+                return super()._init_buffer()
+            name = f"verl_weights_{uuid.uuid4().hex}"
+            self.shm = create_shared_memory(self.bucket_size, name)
+            self.buffer = torch.frombuffer(self.shm.buf, dtype=torch.uint8)
+            self._request({"name": name, "size": self.bucket_size})
+
+        def _init_socket(self):
+            super()._init_socket()
+            self.socket.linger = 0
+
+        def _request(self, message, *, is_last=False):
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise TimeoutError("UND weight transfer deadline exceeded")
+            self.socket.sndtimeo = remaining_ms
+            self.socket.rcvtimeo = remaining_ms
+            super()._request(message, is_last=is_last)
+
+    return BoundedSender(**kwargs)
+
+
 async def _finish_weight_transfer(weights, transfer):
     failed = torch.ones((), dtype=torch.int32, device=get_device_id())
     try:
@@ -758,7 +787,6 @@ async def update_bagel_und_ar_weights(
     """
     from verl.utils.device import is_support_ipc, set_expandable_segments
     from verl.utils.tracking import RLInsightLogger
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
 
     from verl_omni.workers.rollout.vllm_rollout.weight_fingerprint import weight_fingerprint
     from verl_omni.workers.rollout.vllm_rollout.zmq_utils import (
@@ -767,21 +795,10 @@ async def update_bagel_und_ar_weights(
         make_update_zmq_id,
     )
 
+    if global_steps is None:
+        raise ValueError("UND weight publication requires global_steps")
     timeout_s = 300
     deadline = time.monotonic() + timeout_s
-
-    class BoundedSender(BucketedWeightSender):
-        def _init_socket(self):
-            super()._init_socket()
-            self.socket.linger = 0
-
-        def _request(self, message, *, is_last=False):
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
-            if remaining_ms <= 0:
-                raise TimeoutError("UND weight transfer deadline exceeded")
-            self.socket.sndtimeo = remaining_ms
-            self.socket.rcvtimeo = remaining_ms
-            super()._request(message, is_last=is_last)
 
     route_weight = _route_bagel_weight_hook
 
@@ -830,7 +847,8 @@ async def update_bagel_und_ar_weights(
                     use_shm=use_shm, zmq_update_id=zmq_update_id, timeout_s=timeout_s
                 )
             job_id = ray.get_runtime_context().get_job_id()
-            sender = BoundedSender(
+            sender = _bounded_sender(
+                deadline,
                 zmq_handle=make_update_zmq_handle(
                     colocate_zmq_handle(job_id, und_replica_rank, local_rank), zmq_update_id
                 ),

@@ -60,3 +60,17 @@ def test_single_channel_preview(tmp_path, layout, shape):
     artifact = MediaArtifact(MediaSpec("image", "decoded", layout), torch.full(shape, 37, dtype=torch.uint8))
     with Image.open(save_diffusion_image(artifact, seed=0, root=str(tmp_path))) as image:
         assert image.getpixel((0, 0)) == (37, 37, 37)
+
+
+@pytest.mark.parametrize("size", [-1, 0])
+def test_reject_invalid_gen_window(size, monkeypatch):
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import build_gen_sampling_params
+
+    monkeypatch.setenv("BAGEL_CORL_GEN_DECODE", "sde")
+    config = {
+        "calculate_log_probs": True,
+        "pipeline": {"num_inference_steps": 4},
+        "algo": {"noise_level": 0.5, "sde_window_size": size},
+    }
+    with pytest.raises(ValueError, match="sde_window_size"):
+        build_gen_sampling_params(config)

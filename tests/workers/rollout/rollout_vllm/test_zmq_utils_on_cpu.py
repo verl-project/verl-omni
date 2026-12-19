@@ -285,3 +285,15 @@ def test_device_uuid_is_remapped_by_position_in_replica_list():
     )
 
     assert handle == colocate_zmq_handle("job", "0", 2)
+
+
+def test_fingerprint_strided_chunks_and_nonfinite_tail():
+    import torch
+
+    from verl_omni.workers.rollout.vllm_rollout.weight_fingerprint import weight_fingerprint
+
+    data = torch.arange(66000, dtype=torch.float32).reshape(2, -1).T
+    assert weight_fingerprint(data) == weight_fingerprint(data.contiguous())
+    data[-1, -1] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        weight_fingerprint(data)

@@ -926,6 +926,12 @@ class OmniPPOTrainer(PPOTrainer):
 
         return batch
 
+    @staticmethod
+    def _finalize_gen_metrics(metrics):
+        if "actor/gen/ratio_mean" in metrics and "actor/gen/ratio_square_mean" in metrics:
+            variance = metrics["actor/gen/ratio_square_mean"] - metrics["actor/gen/ratio_mean"] ** 2
+            metrics["actor/gen/ratio_std"] = max(0.0, variance) ** 0.5
+
     def _update_actor(self, batch, metrics):
         """Mark the logits processor as needed for hidden-state and self-distillation paths.
 
@@ -935,7 +941,9 @@ class OmniPPOTrainer(PPOTrainer):
         processor, so expand the trigger to ``use_topk or use_hidden_states``.
         """
         if not is_distillation_enabled(self.config.get("distillation")):
-            return super()._update_actor(batch, metrics)
+            updated = super()._update_actor(batch, metrics)
+            self._finalize_gen_metrics(metrics)
+            return updated
 
         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
             self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
@@ -981,8 +989,6 @@ class OmniPPOTrainer(PPOTrainer):
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
-        if "actor/gen/ratio_mean" in actor_metrics and "actor/gen/ratio_square_mean" in actor_metrics:
-            variance = actor_metrics["actor/gen/ratio_square_mean"] - actor_metrics["actor/gen/ratio_mean"] ** 2
-            actor_metrics["actor/gen/ratio_std"] = max(0.0, variance) ** 0.5
         metrics.update(actor_metrics)
+        self._finalize_gen_metrics(metrics)
         return batch

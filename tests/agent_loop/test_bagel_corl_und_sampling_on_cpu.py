@@ -243,3 +243,44 @@ async def test_decode_timeout_is_independent_of_heartbeat(monkeypatch, heartbeat
     with pytest.raises(TimeoutError, match="decode exceeded"):
         await serving_client._await_decode(task, route="UND", request_id="slow", timeout_s=0.01)
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_dual_role_balancer_acquisition_and_cancellation():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from verl.workers.rollout.llm_server import LLMServerClient
+
+    config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm_omni"}}})
+
+    def pool(name):
+        server = Mock()
+        server.generate.remote = AsyncMock(return_value=SimpleNamespace(extra_fields={}))
+        server.prompt_embed_cache_stats.remote = AsyncMock(return_value={"hits": 2})
+        lb = Mock()
+        lb.require_acquire_fields.remote = AsyncMock(return_value=[])
+        lb.require_release_fields.remote = AsyncMock(return_value=["request_id"])
+        lb.acquire_server.remote = AsyncMock(return_value=(name, server))
+        return LLMServerClient(config, lb), lb, server
+
+    gen, gen_lb, _ = pool("gen")
+    und, und_lb, server = pool("und")
+    client = _dual_role_client_cls()(config, gen_client=gen, und_client=und)
+    await client.generate("image", prompt_ids=[1], sampling_params={"noise_level": 0.1})
+    assert (await client.prompt_embed_cache_stats("probe"))["hits"] == 2
+    assert gen_lb.release_server.remote.call_count == 2
+    started = asyncio.Event()
+
+    async def block(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    server.generate.remote.side_effect = block
+    task = asyncio.create_task(client.generate("text", prompt_ids=[1], sampling_params={}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    und_lb.release_server.remote.assert_called_once_with(server_id="und", request_id="text")
+    server.generate.remote.assert_awaited_once()

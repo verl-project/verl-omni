@@ -1592,3 +1592,64 @@ async def test_failed_publication_blocks_admission_until_retry(request_level_ser
     server.clear_kv_cache.assert_awaited_once()
     server.set_global_steps.assert_awaited_once_with(7)
     assert not server._weights_unavailable
+
+
+@pytest.mark.parametrize("method", ["sleep", "release_kv_cache"])
+async def test_keep_paused_requests_survive_memory_release(request_level_server, method):
+    server = request_level_server
+    await server.pause_generation(mode="keep")
+    server.wait_for_requests_to_drain = AsyncMock()
+    await getattr(server, method)()
+    server.wait_for_requests_to_drain.assert_not_awaited()
+    assert server.engine.sleep_calls[-1]["mode"] == "keep"
+    assert server.engine.request_states
+    await server.resume_generation()
+    assert not server._keep_paused
+
+
+async def test_decode_across_keep_pause_is_unverified(request_level_server):
+    server = request_level_server
+
+    async def decode(**kwargs):
+        await server.pause_generation(mode="keep")
+        server.global_steps = 2
+        await server.resume_generation()
+        return SimpleNamespace(extra_fields={"rollout_policy_version": 2, "serving_provenance_verified": True})
+
+    server._generate_strategy = SimpleNamespace(generate=decode)
+    result = await server.generate(prompt_ids=[1], sampling_params={}, request_id="late")
+    assert result.extra_fields == {"serving_provenance_verified": False}
+
+
+async def test_http_drains_and_stays_closed_after_reset_refusal(request_level_server):
+    server = request_level_server
+    server.config.external_kv_cache_invalidation = "reset"
+    server.engine.reset_prefix_cache = AsyncMock(return_value=False)
+    server.collective_rpc = AsyncMock()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(scope, receive, send):
+        entered.set()
+        await release.wait()
+
+    gate = server._publication_gate(stream)
+    send = AsyncMock()
+    request = asyncio.create_task(gate({"type": "http"}, None, send))
+    await asyncio.wait_for(entered.wait(), 1)
+    publication = asyncio.create_task(server.publish_ipc_weights(use_shm=True, zmq_update_id="abc", timeout_s=2))
+    await asyncio.sleep(0)
+    server.collective_rpc.assert_not_awaited()
+    assert server._weights_unavailable
+    release.set()
+    await asyncio.gather(request, publication)
+    with pytest.raises(ValueError, match="global_steps"):
+        await server.commit_ipc_weights("abc", None)
+    server.clear_kv_cache = server._reset_prefix_cache
+    with pytest.raises(RuntimeError, match="refused"):
+        await server.commit_ipc_weights("abc", 8)
+    server.engine.reset_prefix_cache.assert_awaited_once_with(reset_connector=True)
+    assert server.global_steps == 0
+    await gate({"type": "http"}, None, send)
+    assert send.await_args_list[0].args[0]["status"] == 503
+    await gate({"type": "websocket"}, None, send)
+    assert send.await_args.args[0]["type"] == "websocket.close"

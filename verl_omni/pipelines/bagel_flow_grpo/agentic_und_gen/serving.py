@@ -255,7 +255,8 @@ def build_gen_sampling_params(
         )
     if wants_logprobs and params.get("num_inference_steps") is None:
         raise ValueError("bagel_corl GEN requires rollout.pipeline.num_inference_steps")
-    if wants_logprobs and not params.get("sde_window_size"):
+    window = params.get("sde_window_size")
+    if (wants_logprobs and window is None) or (window is not None and int(window) <= 0):
         # No window => the adapter's fallback applies noise on every step, the
         # terminal one included, and that noise is never removed. Fail loud instead
         # of training on -- and rewarding -- grainy images.

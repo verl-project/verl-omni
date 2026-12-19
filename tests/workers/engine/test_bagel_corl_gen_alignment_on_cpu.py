@@ -661,3 +661,24 @@ def test_direct_gen_alias_and_incomplete_view(losses, monkeypatch):
     tu.assign_non_tensor(incomplete, has_complete_gen_groups=True, skip_gen=False)
     with pytest.raises(RuntimeError, match="lacks all_latents"):
         run(engine, incomplete, None, False)
+
+
+def test_failed_buffer_handshake_unlinks_segment(monkeypatch):
+    import time
+    from multiprocessing.shared_memory import SharedMemory
+    from unittest.mock import Mock
+
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
+
+    ns = {"time": time, "torch": torch}
+    load_nodes("verl_omni/pipelines/bagel_flow_grpo/agentic_und_gen/composite.py", {"_bounded_sender"}, ns)
+    sender = ns["_bounded_sender"](0, zmq_handle="inproc://test", bucket_size_mb=1, use_shm=True)
+    monkeypatch.setattr(transfer, "get_torch_device", Mock())
+    try:
+        with pytest.raises(TimeoutError):
+            sender._init_buffer()
+        name = sender.shm.name
+    finally:
+        sender._cleanup()
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=name)

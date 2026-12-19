@@ -87,6 +87,8 @@ class OmniStrategyBase(ABC):
         Native stage replica IDs are separate diagnostics: they are not the
         outer physical server replica rank used by the rollout load balancer.
         """
+        if final_res is None:
+            return {}
         version = getattr(self.server, "global_steps", None)
         replica = getattr(self.server, "replica_rank", None)
         if replica is None:

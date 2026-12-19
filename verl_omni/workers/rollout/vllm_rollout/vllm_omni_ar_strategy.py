@@ -18,6 +18,7 @@ import math
 import os
 import tempfile
 from argparse import Namespace
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import yaml
@@ -199,6 +200,16 @@ class ARStrategy(OmniStrategyBase):
                     f"weight_sync_stage_ids is declared by {adapter_cls.__name__}.weight_sync_stage_ids(); "
                     "do not also pass it as an engine kwarg."
                 )
+            if (
+                not isinstance(weight_sync_stage_ids, Sequence)
+                or isinstance(weight_sync_stage_ids, str | bytes | bytearray)
+                or not weight_sync_stage_ids
+                or not all(
+                    (type(stage) is int and stage >= 0) or (isinstance(stage, str) and stage.isdecimal())
+                    for stage in weight_sync_stage_ids
+                )
+            ):
+                raise ValueError("weight_sync_stage_ids must be a nonempty sequence of nonnegative integer IDs")
             self._weight_sync_stage_ids = [int(stage_id) for stage_id in weight_sync_stage_ids]
         if adapter_cls is not None:
             async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk", True))
