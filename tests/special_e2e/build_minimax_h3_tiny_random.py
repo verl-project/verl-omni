@@ -97,7 +97,7 @@ _SEED = 42
 _VIDEO_LATENT_CHANNELS = 24
 _AUDIO_LATENT_CHANNELS = 32
 _PATCH_VOLUME = 4  # MiniMax-H3 uses a (1, 2, 2) video patch.
-_CHECKPOINT_FORMAT_VERSION = 6
+_CHECKPOINT_FORMAT_VERSION = 7
 _VLLM_TEXT_VOCAB_SIZE = 512
 _VLLM_TEXT_NUM_LAYERS = 1
 
@@ -585,6 +585,11 @@ def _write_expanded_transformer(source_dir: Path, target_dir: Path, *, config: d
                 resized_tensors.get(name, tuple(tensor.shape)),
                 generator,
             )
+    if config.get("_class_name") == "MiniMaxH3DiTModel" and "rope.inv_freq" not in tensors:
+        from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
+
+        rope = MiniMaxH3RotaryPosEmbed(config["rope_inv_freq_len"], config.get("rope_theta", 10000.0))
+        tensors["rope.inv_freq"] = rope.inv_freq
     save_file(tensors, target_dir / "diffusion_pytorch_model.safetensors")
     (target_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 

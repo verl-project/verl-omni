@@ -55,6 +55,9 @@ class _FakeBranch:
         self.audio_update_mask = torch.ones(AUDIO_ROWS, dtype=torch.bool)
         self.audio_update_mask_dev = self.audio_update_mask
         self.locked_audio_rows = None
+        # vllm-omni 631f273e: the loop's cleanup pops per-branch static kwargs
+        # (reference KV state) in its finally block.
+        self.static_kwargs = {}
 
     def forward_kwargs(self, *, video_rows, audio_rows, **kwargs):
         del kwargs

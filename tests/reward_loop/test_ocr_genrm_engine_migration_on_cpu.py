@@ -388,6 +388,9 @@ def _run_capture_env(
         "L3_REFRESH_BASELINE": "1",
         # OPD recipes require explicit teacher checkpoints at shell level.
         "TEACHER_PATH": str(tmp_path / "teacher"),
+        # The recipes read the determinism switch from the environment since
+        # #1043; the case declares the value the contract expects.
+        "NIGHTLY_REWARD_FULL_DETERMINISM": str(case.full_determinism),
         "OCR_TEACHER_PATH": str(tmp_path / "ocr-teacher"),
         "AES_TEACHER_PATH": str(tmp_path / "aes-teacher"),
         "GENEVAL_TEACHER_PATH": str(tmp_path / "geneval-teacher"),

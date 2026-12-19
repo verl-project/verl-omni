@@ -1,6 +1,6 @@
 # Installation (NPU)
 
-Last updated: 11/10/2026
+Last updated: 12/11/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -51,7 +51,7 @@ source "${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/set_env.sh"
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 cd ..
-git clone --depth 1 -b v0.33.0 https://github.com/vllm-project/vllm.git
+git clone --depth 1 -b v0.34.0 https://github.com/vllm-project/vllm.git
 cd vllm
 VLLM_TARGET_DEVICE=empty uv pip install -e ".[audio]"
 uv pip uninstall -y triton || true
@@ -60,7 +60,8 @@ cd ..
 # Clone instead of `git+https`: that path is under ~/.cache, which CANN's linker skips.
 git clone https://github.com/vllm-project/vllm-ascend.git vllm-ascend
 cd vllm-ascend
-git checkout $(tr -d '[:space:]' < ../verl-omni/.github/vllm_ascend_pin.txt)
+git fetch origin "$(cat ../verl-omni/.github/vllm_ascend_pin.txt)"
+git checkout --detach FETCH_HEAD
 git submodule update --init --recursive
 uv pip install -e . \
     --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
@@ -105,7 +106,8 @@ vLLM-Ascend wheels ship both artifacts.
 
 ```bash
 VLLM_OMNI_TARGET_DEVICE=npu \
-    uv pip install "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@$(cat .github/vllm_omni_pin.txt)"
+    uv pip install "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@$(cat .github/vllm_omni_pin.txt)" \
+    --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
 uv pip install -e .
 uv pip install --upgrade onnxruntime
 ```

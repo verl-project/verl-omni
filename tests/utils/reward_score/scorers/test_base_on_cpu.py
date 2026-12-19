@@ -161,6 +161,7 @@ def test_custom_scorer_package_and_file_orders_execute_once(scorer_package, file
     assert importlib.import_module(package.name + ".state").loads == 1
     other = package.folder / "different.py"
     other.write_text(package.source.read_text())
+    importlib.invalidate_caches()
     with pytest.raises(ValueError, match="already been registered"):
         import_from_spec(f"{other}:CustomScorer")
 
@@ -471,6 +472,7 @@ def test_concurrent_same_class_claims_survive_one_import_failure(tmp_path, monke
         "assert state.release_failure.wait(5)\nraise RuntimeError('first plugin failed')\n"
     )
     second.write_text(registration + "state.second_entered.set()\nassert state.release_success.wait(5)\n")
+    importlib.invalidate_caches()
     first_ref = f"{name}.first:Shared" if package_import else f"{first}:Shared"
     second_ref = f"{name}.second:Shared" if package_import else f"{second}:Shared"
     try:

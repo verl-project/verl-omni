@@ -413,6 +413,7 @@ def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
                 types.SimpleNamespace(
                     stage_id=1,
                     execution_type=StageExecutionType.LLM_AR,
+                    input_sources=(0,),
                     final_output=False,
                     final_output_type=None,
                     sampling_constraints={},
@@ -431,6 +432,16 @@ def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
     strategy._write_deploy_config(engine_kwargs, "qwen3_omni_moe", Adapter, "thinker_only")
     with open(engine_kwargs["deploy_config"]) as f:
         return yaml.safe_load(f)
+
+
+def test_deploy_config_shares_transport_scope_between_stages(monkeypatch):
+    from vllm_omni.distributed.omni_connectors import load_omni_transfer_config
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
+
+    deploy = _run_ar_write_deploy_config(monkeypatch, expert_parallel_stage_ids=frozenset())
+    config = load_omni_transfer_config(config_dict=deploy)
+    sender, receiver = [get_stage_connector_spec(config, stage, async_chunk=False) for stage in (0, 1)]
+    assert sender["extra"]["wakeup_scope"] == receiver["extra"]["wakeup_scope"]
 
 
 def test_deploy_config_marks_only_opted_in_stages_with_expert_parallel(monkeypatch):
