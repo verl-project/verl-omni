@@ -194,6 +194,7 @@ def test_tq_read_and_write_preserve_canonical_order_over_random_uid(monkeypatch)
     trainer = SimpleNamespace(
         tokenizer=SimpleNamespace(pad_token_id=0),
         worker_side_trajectory=True,
+        trajectory_cache_max_bytes=0,
     )
     projected = trainer_base_module.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, ordered)
     assert projected.non_tensor_batch[trainer_base_module.DIFFUSION_TQ_KEYS].tolist() == expected_keys

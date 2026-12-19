@@ -115,6 +115,7 @@ from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (
+    DIFFUSION_TQ_CACHE_SCOPE,
     DIFFUSION_TQ_DRIVER_FIELDS,
     DIFFUSION_TQ_DRIVER_REQUIRED,
     DIFFUSION_TQ_KEYS,
@@ -222,6 +223,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.worker_side_trajectory = config.trainer.v1.get("worker_side_trajectory", False)
         if not isinstance(self.worker_side_trajectory, bool):
             raise ValueError("trainer.v1.worker_side_trajectory must be a boolean")
+        self.trajectory_cache_max_bytes = config.trainer.v1.get("trajectory_cache_max_bytes", 0)
+        if type(self.trajectory_cache_max_bytes) is not int or self.trajectory_cache_max_bytes < 0:
+            raise ValueError("trainer.v1.trajectory_cache_max_bytes must be a non-negative integer")
+        if self.trajectory_cache_max_bytes and not self.worker_side_trajectory:
+            raise ValueError("trainer.v1.trajectory_cache_max_bytes requires worker_side_trajectory=true")
         if self.worker_side_trajectory and self.trainer_mode != "sync":
             raise ValueError("worker_side_trajectory currently requires trainer.v1.trainer_mode=sync")
         if self.worker_side_trajectory and (
@@ -745,6 +751,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
         order = sort_diffusion_tq_meta_keys(batch_meta)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
+        if self.trajectory_cache_max_bytes:
+            batch.meta_info[DIFFUSION_TQ_CACHE_SCOPE] = (uuid.uuid4().hex, self.trajectory_cache_max_bytes)
         return batch
 
     def _convert_and_dispatch(self, batch_meta: KVBatchMeta):
