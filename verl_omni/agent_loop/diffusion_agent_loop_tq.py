@@ -38,6 +38,7 @@ from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_se
 from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.diffusion_trajectory import pack_trajectory_endpoints
 from verl_omni.workers.config.reward import named_streaming_enabled
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,8 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 sampling_params["global_steps"] = global_steps
         else:
             sampling_params["global_steps"] = global_steps
+            if self.config.trainer.v1.get("index_trajectory_endpoints", False):
+                sampling_params["index_trajectory_endpoints"] = True
             rollout_seed_meta = batch.get("rollout_seed")
             if rollout_seed_meta is not None:
                 rollout_base_seed = int(
@@ -320,6 +323,8 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                     field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
                 elif extra_key == "audio_sample_rate":
                     field[extra_key] = value
+
+            pack_trajectory_endpoints(field)
 
             # Non-tensor dataset fields forwarded as-is.
             for non_tensor_key in ["reward_model", "reward_inputs", "data_source", "extra_info", "raw_prompt"]:

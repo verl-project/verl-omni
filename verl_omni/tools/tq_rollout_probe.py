@@ -26,6 +26,8 @@ from typing import Any
 import torch
 from tensordict import TensorDict
 
+from verl_omni.utils.diffusion_trajectory import restore_trajectory_endpoints
+
 CAPTURE_DIR_ENV = "VERL_OMNI_TQ_ROLLOUT_CAPTURE_DIR"
 TENSOR_FIELDS = ("all_latents", "all_timesteps", "rollout_log_probs")
 _PUT_SEQUENCE = count()
@@ -44,7 +46,9 @@ def _tensor_receipt(value: torch.Tensor) -> dict[str, Any]:
 
 
 def snapshot_rollout_put(keys: list[str], fields: TensorDict, tags: list[dict[str, Any]]) -> dict[str, Any]:
-    """Observe the stacked payload in submission order, without sorting or changing it."""
+    """Observe the replay tensors and submission order without modifying the stored layout."""
+    fields = fields.clone(recurse=False)
+    restore_trajectory_endpoints(fields, list(TENSOR_FIELDS))
     sequence = next(_PUT_SEQUENCE)
     rows = []
     for index, (key, tag) in enumerate(zip(keys, tags, strict=True)):

@@ -1020,7 +1020,8 @@ def test_ltx2_ti2va_rollout_rejects_missing_image() -> None:
         )
 
 
-def test_ltx2_rollout_forward_attaches_trajectory_and_metadata() -> None:
+@pytest.mark.parametrize("indexed", [False, True])
+def test_ltx2_rollout_forward_attaches_trajectory_and_metadata(indexed) -> None:
     pipeline = object.__new__(LTX23PipelineWithLogProb)
     pipeline._configure_flow_grpo = MagicMock()
     pipeline._inject_precomputed_prompt_embeds = MagicMock()
@@ -1039,6 +1040,7 @@ def test_ltx2_rollout_forward_attaches_trajectory_and_metadata() -> None:
         negative_connector_attention_mask=torch.ones(1, 10),
     )
     pipeline._flow_grpo_prompt_context = prompt_context
+    pipeline._selected_sde_steps = {2, 3, 6}
     pipeline._flow_grpo_trajectory = {
         "all_latents": torch.randn(1, 3, 12, 32),
         "all_next_latents": torch.randn(1, 3, 12, 32),
@@ -1053,7 +1055,9 @@ def test_ltx2_rollout_forward_attaches_trajectory_and_metadata() -> None:
     req.requests = [
         SimpleNamespace(
             request_id="ltx",
-            sampling_params=OmniDiffusionSamplingParams(output_type="pt", extra_args={}, frame_rate=24),
+            sampling_params=OmniDiffusionSamplingParams(
+                output_type="pt", extra_args={"index_trajectory_endpoints": indexed}, frame_rate=24
+            ),
         )
     ]
     pipeline.distributed_video_decode = False
@@ -1083,6 +1087,10 @@ def test_ltx2_rollout_forward_attaches_trajectory_and_metadata() -> None:
     assert metadata["rl"]["video_seq_len"].item() == 5
     assert metadata["rl"]["condition_image_latents"].shape == (1, 2, 32)
     assert metadata["rl"]["audio_sample_rate"] == 24000
+    if indexed:
+        assert metadata["rl"]["trajectory_step_ids"].tolist() == [[2, 3, 6]]
+    else:
+        assert "trajectory_step_ids" not in metadata["rl"]
     assert metadata["media_artifacts"]["specs"]["audio"]["sample_rate"] == 24000
     assert metadata["media_artifacts"]["specs"]["audio_latent"]["layout"] == "CTF"
     assert "audio_prompt_embeds" in metadata["prompt_embeddings"]

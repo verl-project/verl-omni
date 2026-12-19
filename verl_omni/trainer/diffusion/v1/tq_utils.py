@@ -28,6 +28,7 @@ from verl.protocol import DataProto
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_FIELD_PREFIX
+from verl_omni.utils.diffusion_trajectory import restore_trajectory_endpoints, trajectory_endpoint_projection
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
 
 logger = logging.getLogger(__name__)
@@ -196,8 +197,9 @@ def diffusion_tq_batch_to_dataproto(
     data = tq.kv_batch_get(
         keys=keys,
         partition_id=partition_id,
-        select_fields=select_fields,
+        select_fields=trajectory_endpoint_projection(select_fields),
     )
+    restore_trajectory_endpoints(data, select_fields)
 
     batch_dict: dict[str, torch.Tensor] = {}
     non_tensor_batch: dict[str, Any] = {}

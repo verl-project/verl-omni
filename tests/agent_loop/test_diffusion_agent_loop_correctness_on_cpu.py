@@ -646,6 +646,7 @@ def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
     """TQ agent loop worker (rollout.n=2) that records the request seed per (uid, session)."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.config = SimpleNamespace(trainer=SimpleNamespace(v1={}))
     worker.background_tasks = set()
     worker._fatal_reward_error = None
     worker.async_reward_client = None
