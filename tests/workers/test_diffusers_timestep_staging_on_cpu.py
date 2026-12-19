@@ -64,6 +64,7 @@ def _batch(algorithm, steps=4, noise_mode="per_step"):
             all_timesteps=timesteps,
             old_log_probs=values(4, steps),
             advantages=values(4, steps),
+            valid_trajectory=torch.tensor([True, True, True, False]),
         )
         for key in PPO_OPTIONAL:
             tensors[key] = values(4, steps, 3, 2) if key.endswith("sample_mean") else values(4, steps)
@@ -206,6 +207,8 @@ def test_staging_matches_updates_and_preserves_inputs(transfer_spy, algorithm, n
     staged_copies = [keys for keys in transfer_spy.shared if "unused_trajectory" not in keys]
     assert len(staged_copies) == 4
     assert all("prompt_embeds" in keys for keys in staged_copies)
+    if algorithm == "ppo":
+        assert all("valid_trajectory" in keys for keys in staged_copies)
     assert all("all_latents" not in keys and "train_timesteps" not in keys for keys in staged_copies)
     assert all(ref() is None for _, _, ref in transfer_spy.steps)
     assert all(shape[1] <= 2 for shape, _, _ in transfer_spy.steps)
