@@ -16,7 +16,7 @@ import dataclasses
 import logging
 import os
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any, Literal
 
 import numpy as np
@@ -176,6 +176,7 @@ def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
     select_fields: list[str] | None = None,
+    required_fields: Collection[str] = (),
 ) -> DataProto:
     """Read TQ rows and assemble a diffusion ``DataProto``.
 
@@ -184,6 +185,8 @@ def diffusion_tq_batch_to_dataproto(
         pad_token_id: Padding token id for variable-length prompt token tensors.
         select_fields: Optional TQ fields to retrieve. ``None`` preserves the
             full-payload behavior required by training and validation.
+        required_fields: Columns that must come directly from storage. Embedded
+            rollout metadata cannot supply or replace them.
 
     Returns:
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
@@ -198,6 +201,10 @@ def diffusion_tq_batch_to_dataproto(
         partition_id=partition_id,
         select_fields=select_fields,
     )
+    if isinstance(data, TensorDict) and len(data) != len(keys):
+        raise ValueError(f"Diffusion driver row count mismatch: expected {len(keys)}, got {len(data)}")
+    if missing := set(required_fields).difference(data.keys()):
+        raise ValueError(f"Projected training read is missing required driver fields: {sorted(missing)}")
 
     batch_dict: dict[str, torch.Tensor] = {}
     non_tensor_batch: dict[str, Any] = {}
@@ -223,6 +230,8 @@ def diffusion_tq_batch_to_dataproto(
             if not isinstance(extra, dict):
                 continue
             for k, v in extra.items():
+                if k in data.keys():
+                    continue
                 if k not in non_tensor_batch:
                     non_tensor_batch[k] = np.full(len(extra_fields_arr), None, dtype=object)
                 non_tensor_batch[k][i] = v

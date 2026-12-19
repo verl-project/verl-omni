@@ -29,3 +29,8 @@ import verl_omni.trainer  # noqa: E402, F401
 import verl_omni.workers.checkpoint_engine  # noqa: E402, F401 -- omni_delta_sharded backend registration
 import verl_omni.workers.engine  # noqa: E402, F401
 import verl_omni.workers.rollout  # noqa: E402, F401
+
+if os.environ.get("VERL_OMNI_TQ_TRACE_DIR"):
+    from verl_omni.tools.tq_trace import install_tq_trace
+
+    install_tq_trace()

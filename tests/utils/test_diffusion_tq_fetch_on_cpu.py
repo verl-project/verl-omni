@@ -130,7 +130,7 @@ def test_configured_worker_fields_and_training_artifact_follow_reordered_rows(st
     data["advantages"] = torch.ones(3, 2)
 
     result = materialize_diffusion_trajectory(data, fields)
-    assert storage.reads[1] == (["b_0_0", "a_0_0"], fields.required + fields.optional)
+    assert storage.reads[1] == (["b_0_0", "a_0_0"], [*fields.required, "unused_field"])
     assert len(storage.reads) == 2
     assert DIFFUSION_TQ_KEYS not in result
     assert "media_artifact__image_preview" not in result
@@ -156,6 +156,29 @@ def test_worker_reports_row_dropped_by_tq(storage):
     storage.missing_keys.add("b_0_0")
     with pytest.raises(ValueError, match="row count mismatch: expected 2, got 1"):
         materialize_diffusion_trajectory(data, FIELDS)
+
+
+def test_required_group_identity_comes_from_the_stored_column(storage):
+    storage.payload["extra_fields"] = NonTensorStack({"uid": "wrong"}, {"uid": "wrong"})
+    for projected in (False, True):
+        assert read_training_batch(projected).non_tensor_batch["uid"].tolist() == ["a", "b"]
+    storage.payload = storage.payload.exclude("uid")
+    with pytest.raises(ValueError, match="missing required driver fields.*uid"):
+        read_training_batch()
+
+
+@pytest.mark.parametrize("projected", [True, False])
+def test_driver_reports_row_dropped_by_tq(storage, projected):
+    storage.missing_keys.add("b_0_0")
+    with pytest.raises(ValueError, match="driver row count mismatch: expected 2, got 1"):
+        read_training_batch(projected)
+
+
+def test_worker_rejects_empty_contract_before_read(storage):
+    data = read_training_batch().to_tensordict()
+    with pytest.raises(ValueError, match="at least one required trajectory field"):
+        materialize_diffusion_trajectory(data, DiffusionTrajectoryFieldsConfig())
+    assert len(storage.reads) == 1
 
 
 def test_data_parallel_dispatch_keeps_keys_aligned(storage):
