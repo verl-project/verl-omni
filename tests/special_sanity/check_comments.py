@@ -377,7 +377,7 @@ def findings(path: str, source: bytes, tree: ast.AST | None = None) -> Iterator[
     if _is_checked_doc(path):
         yield from _doc_tracker_findings(source, is_markdown=path.endswith(".md"))
         return
-    if not path.startswith(("verl_omni/", "tests/", "examples/")) or not path.endswith(".py"):
+    if not path.startswith(("verl_omni/", "tests/", "examples/", "scripts/", "tools/")) or not path.endswith(".py"):
         return
     try:
         tokens = list(tokenize.tokenize(io.BytesIO(source).readline))
@@ -438,7 +438,7 @@ def findings(path: str, source: bytes, tree: ast.AST | None = None) -> Iterator[
                     "Remove redundant comment repeating the next line; only keep non-obvious rationale.",
                 )
 
-    if path.startswith(("verl_omni/", "tests/", "examples/")):
+    if path.startswith(("verl_omni/", "tests/", "examples/", "scripts/", "tools/")):
         if tree is None:
             try:
                 tree = ast.parse(source)

@@ -1,0 +1,30 @@
+# DualGRPO
+
+Last updated: 12/18/2026.
+
+DualGRPO is the reinforcement-learning stage of
+[Think-Then-Generate](https://arxiv.org/abs/2601.10332): an LLM text encoder
+reasons about a raw user prompt and rewrites it, and embeddings of the rewritten
+prompt condition the diffusion transformer (DiT). The encoder and the DiT are
+updated together from image-grounded rewards. Per prompt the trainer samples
+`rollout.m` reasoning traces and `rollout.n` images per trace; the `ar`
+sub-reward, averaged over a trace's images, is the encoder outcome reward, and
+the weighted sum of `reward.reward_functions.*.weight` is the DiT's.
+
+## Registration
+
+- Loss: `register_diffusion_loss("dual_grpo")` → `DualGRPOLoss` (token PPO for
+  the AR encoder, the [Flow-GRPO](flowgrpo.md) loss for the DiT) in
+  [`diffusion_algos.py`](../../verl_omni/trainer/diffusion/diffusion_algos.py).
+- Trainer: `trainer.train_ar=True` selects `CompositePolicyGradientRayTrainer`;
+  advantages come from `algorithm.adv_estimator=flow_grpo`.
+
+## Configuration
+
+- `trainer.train_ar=True`,
+  `actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent`,
+  `actor_rollout_ref.rollout.m=4`, `actor_rollout_ref.rollout.n=4`,
+  `actor_rollout_ref.actor.diffusion_loss.loss_mode=dual_grpo`.
+- The {doc}`Qwen-Image R2I-Bench recipe <../examples/dualgrpo_trainer>` covers the
+  data converter, UnifiedReward setup and launchers; the composite engine and AR
+  adapter hooks: [Integrating a Diffusion Model](../contributing/integrating_a_diffusion_model.md#composite-ar-training-adapter).

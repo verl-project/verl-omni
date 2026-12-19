@@ -8,9 +8,10 @@ paths:
 
 - `verl_omni/utils/reward_score/` — the **scorers**, one reward per file plus shared
   `reward_utils.py`. Scorers own their own I/O, including HTTP and model loading.
-- `verl_omni/reward_loop/reward_manager/{visual,multi}.py` — the **managers**, which
+- `verl_omni/reward_loop/reward_manager/{visual,multi,audio}.py` — the **managers**, which
   resolve the configured scorer, feed it one sample at a time, and turn its return
-  value into `rm_scores` + metrics.
+  value into `rm_scores` + metrics. `AudioRewardManager` is deprecated since v0.4.0
+  in favour of `MultiAudioRewardManager` with `reward.reward_functions`.
 
 ## Scorers are selected by config, not by a dispatcher
 
@@ -46,7 +47,8 @@ the remote scorer protocol in `docs/start/http_scorer.md`.
 
 ## Scorer signature
 
-Managers call scorers **by keyword**, so parameter names are the contract:
+Managers call scorers **by keyword**, so parameter names are the contract. The
+visual managers (`VisualRewardManager`, `MultiVisualRewardManager`) pass:
 
 ```python
 async def compute_score_<name>(
@@ -57,6 +59,16 @@ async def compute_score_<name>(
     **kwargs,             # forwarded config keys: server_url, model_name, ...
 ) -> dict:                # {"score": float, "<name>_raw": ...}
 ```
+
+The audio managers pass no `solution_image`. Both supply `data_source`,
+`ground_truth` and `extra_info`; `AudioRewardManager` always adds
+`solution_audio=(waveform, sample_rate)` — mono float32 NumPy samples and the
+integer rate — and `MultiAudioRewardManager` adds it only to a term whose
+signature declares that parameter. A scorer that requires `solution_image`
+raises `TypeError` under either; an optional `MultiAudioRewardManager` term
+then contributes `0.0`. A native scorer that also requires `reward_model`
+is the exception: its arguments are bound before the term runs, so a missing
+`solution_image` raises `ValueError` and the run fails.
 
 - **`async` is optional.** Managers detect it with `inspect.iscoroutinefunction` and
   push sync scorers to an executor. Write whichever fits.

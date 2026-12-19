@@ -159,7 +159,11 @@ def apply_fsdp2(model, fsdp_kwargs, config, ignored_names: Sequence[str] = ()):
 
 @contextmanager
 def fsdp_summon_full_params(module, *, writeback: bool = False, with_grads: bool = False, recurse: bool = True):
-    """Summon unsharded params for FSDP1/FSDP2, matching verl's fsdp_merge_unmerge pattern."""
+    """Yield with an FSDP1 module's parameters unsharded, matching verl's fsdp_merge_unmerge pattern.
+
+    On an FSDP2 (``fully_shard``) module this enters the FSDP1 context for each nested
+    ``fully_shard`` submodule and skips the root; that context leaves FSDP2 parameters sharded.
+    """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
     version = fsdp_version(module)

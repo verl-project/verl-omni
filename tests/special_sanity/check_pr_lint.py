@@ -108,6 +108,8 @@ def _changed_files(ancestor: str, head: str, root: str | None = None) -> Iterato
         ":(top)tests/",
         ":(top)examples/",
         ":(top)docs/",
+        ":(top)scripts/",
+        ":(top)tools/",
         ":(glob,top)*.md",
         root=root,
     )
