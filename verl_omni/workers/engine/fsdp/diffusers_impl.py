@@ -23,6 +23,7 @@ from abc import ABC, abstractmethod
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
 
+import numpy as np
 import torch
 import torch.distributed
 from accelerate import init_empty_weights
@@ -478,7 +479,20 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
+        adapter_cls = DiffusionModelBase.get_class(self.model_config)
+        param_groups = None
+        if hasattr(adapter_cls, "get_optimizer_param_groups"):
+            param_groups = adapter_cls.get_optimizer_param_groups(module, self.model_config)
+            if (
+                param_groups is not None
+                and self.engine_config.strategy == "fsdp"
+                and not self.engine_config.use_orig_params
+            ):
+                raise ValueError("Named optimizer groups require use_orig_params=True under FSDP1 or use FSDP2")
+        optimizer = build_optimizer(
+            param_groups if param_groups is not None else module.parameters(),
+            self.optimizer_config,
+        )
 
         return optimizer
 
@@ -527,6 +541,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         else:
             # configure trainable parameters for non-lora training
             DiffusionModelBase.get_class(self.model_config).configure_trainable_params(module, self.model_config)
+
+        from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+        composite_hooks = get_composite_mode_hooks(self.model_config)
+        if composite_hooks is not None and composite_hooks.configure_trainability is not None:
+            composite_hooks.configure_trainability(module, self.model_config)
 
         if self.use_ulysses_sp:
             sp_size = self.ulysses_sequence_parallel_size
@@ -700,6 +720,41 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         """Run forward/backward over a batch; implemented by algorithm-specific subclasses."""
         pass
 
+    @staticmethod
+    def _reslice_per_row_non_tensors(data: TensorDict, micro_batches: list[TensorDict]) -> None:
+        """Re-attach the correct per-row slice of each row-aligned non-tensor key.
+
+        ``prepare_micro_batches`` → ``chunk_tensordict`` rebuilds every micro-batch from
+        ``td.items()`` and copies non-tensor entries through **verbatim**, so a *per-row* non-tensor
+        key (one whose length equals ``len(data)``) is replicated **unsliced** into every
+        micro-batch. Scalars (``sp_size``, ``micro_batch_size_per_gpu``, ``skip_gen``) are
+        unaffected. The Bagel adapter reads per-row ids
+        (``bagel_flow_grpo/diffusers_training_adapter.py``), so an unsliced batch makes
+        ``bagel_model`` concatenate the full text rows against one latent row and fail.
+
+        Only list-like values are re-sliced. A ``TensorDict`` stash such as ``bagel_corl_gen`` also
+        reports a length, but it is a single blob the caller consumes as a whole, not a column.
+        """
+        chunks = len(micro_batches)
+        rows = len(data)
+        if chunks <= 1 or not rows:
+            return
+        chunk_size = rows // chunks
+        if chunk_size * chunks != rows:
+            # ``prepare_micro_batches`` refuses a ragged split on the non-dynamic path, so this is
+            # unreachable today; refuse rather than mis-slice if that ever changes.
+            return
+        for key in list(data.keys()):
+            if isinstance(data.get(key), torch.Tensor):
+                continue
+            values = tu.get_non_tensor_data(data, key, default=None)
+            if not isinstance(values, np.ndarray | list | tuple):
+                continue
+            if len(values) != rows:
+                continue
+            for index, micro_batch in enumerate(micro_batches):
+                tu.assign_non_tensor(micro_batch, **{key: values[index * chunk_size : (index + 1) * chunk_size]})
+
     @abstractmethod
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
         """Build model inputs for one diffusion step; implemented by algorithm-specific subclasses."""
@@ -728,6 +783,16 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         Returns:
             grad_norm (float): Norm of gradients before clipping.
         """
+        from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+        composite_hooks = get_composite_mode_hooks(self.model_config)
+        if (
+            composite_hooks is not None
+            and composite_hooks.skip_optimizer_step is not None
+            and composite_hooks.skip_optimizer_step(self.model_config)
+        ):
+            self.optimizer.zero_grad(set_to_none=True)
+            return 0.0
         assert self.optimizer_config.clip_grad is not None
 
         if isinstance(self.module, FSDP):
@@ -754,7 +819,15 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         """
         Advance FSDP scheduler and return updated learning rate.
         """
-        self.lr_scheduler.step()
+        from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+        composite_hooks = get_composite_mode_hooks(self.model_config)
+        if not (
+            composite_hooks is not None
+            and composite_hooks.skip_optimizer_step is not None
+            and composite_hooks.skip_optimizer_step(self.model_config)
+        ):
+            self.lr_scheduler.step()
         lr = self.lr_scheduler.get_last_lr()[0]  # only return the first group
         return lr
 
@@ -1023,9 +1096,30 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
+        # Forcing ``use_dynamic_bsz=False`` above makes ``prepare_micro_batches`` read
+        # ``micro_batch_size_per_gpu`` straight off the batch, so the key must be present here.
+        # The Bagel Co-RL GEN sub-batch is **materialized** from the trajectory view
+        # (``materialize_gen_train_batch``, see ``forward_backward_batch`` below) rather than
+        # selected out of the parent, so nothing propagates the key. Fallback order matches the
+        # UND pass (``bagel_corl_composite.py``): batch first, then the engine's train/infer knob.
+        micro_batch_size_per_gpu = tu.get_non_tensor_data(data=data, key="micro_batch_size_per_gpu", default=None)
+        if micro_batch_size_per_gpu is None:
+            config_key = "infer_micro_batch_size_per_gpu" if forward_only else "micro_batch_size_per_gpu"
+            micro_batch_size_per_gpu = getattr(getattr(self, "engine_config", None), config_key, None)
+        if micro_batch_size_per_gpu is None:
+            raise KeyError(
+                "Bagel Co-RL (Joint-Training) GEN pass requires micro_batch_size_per_gpu: this "
+                "engine forces use_dynamic_bsz=False, so prepare_micro_batches reads it from the "
+                "batch. Set actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu for the train "
+                "pass, and actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu (or "
+                "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu) for the infer pass."
+            )
+        tu.assign_non_tensor(data, micro_batch_size_per_gpu=int(micro_batch_size_per_gpu))
+
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
+        self._reslice_per_row_non_tensors(data, micro_batches)
 
         gradient_accumulation_steps = len(micro_batches) * num_timesteps
         output_lst = []
@@ -1083,6 +1177,18 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        """Default: diffusion timestep loop. Bagel Co-RL (Joint-Training): UND token then GEN diffusion.
+
+        Co-RL (Joint-Training) composition (RFC): one FSDP module, sequential branch backwards, then the
+        shared ``BaseEngine.train_batch`` issues a single ``optimizer.step``. This is
+        library reuse of the diffusion V1 engine under the AR V1 outer trainer — not
+        ``PolicyGradientDiffusionTrainerV1Sync``.
+        """
+        from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+        composite_hooks = get_composite_mode_hooks(self.model_config)
+        if composite_hooks is not None and composite_hooks.forward_backward_batch is not None:
+            return composite_hooks.forward_backward_batch(self, data, loss_function, forward_only)
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="all_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1154,20 +1260,24 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
+            from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+            composite_hooks = get_composite_mode_hooks(self.model_config)
+            if composite_hooks is not None and composite_hooks.prepare_step_loss_inputs is not None:
+                data = composite_hooks.prepare_step_loss_inputs(self, micro_batch, step)
+            else:
+                advantages = micro_batch["advantages"]
+                loss_inputs = {"advantages": advantages[:, step] if advantages.ndim == 2 else advantages}
+                if micro_batch.get("old_log_probs", None) is not None:
+                    loss_inputs["old_log_probs"] = micro_batch["old_log_probs"][:, step]
+                data = tu.get_tensordict(loss_inputs)
+                tu.assign_non_tensor(
+                    data,
+                    gradient_accumulation_steps=tu.get_non_tensor_data(
+                        micro_batch, "gradient_accumulation_steps", default=None
+                    ),
+                    sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
+                )
 
             # TODO (mike): refactor the data preparation logic here
             if micro_batch.get("ref_log_prob", None) is not None:
