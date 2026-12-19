@@ -27,8 +27,7 @@ from verl_omni.workers.utils import composite_hooks
 async def test_weight_publication_requires_registered_capability(monkeypatch):
     monkeypatch.setattr(composite_hooks, "_COMPOSITE_MODE_HOOKS", {})
     model = {}
-    actor = SimpleNamespace(model_config=model)
-    worker = SimpleNamespace(config=SimpleNamespace(actor=actor))
+    worker = SimpleNamespace(config=SimpleNamespace(model=model, actor=SimpleNamespace()))
     publish = ActorRolloutRefWorker.publish_composite_weights
     assert composite_hooks.get_composite_mode_hooks(model) is None
     with pytest.raises(RuntimeError, match="does not support"):
