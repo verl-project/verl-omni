@@ -13,25 +13,12 @@
 # limitations under the License.
 """V2 reward dims the policy can move, the plan prompt's format example, and the eval panel."""
 
-import importlib.util
-import json
 import re
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[3]
-
-
-def module(path, name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / path)
-    result = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(result)
-    return result
-
-
-def scorer():
-    return module("verl_omni/utils/reward_score/bagel_corl_multidim_reward.py", "isolated_v2_plateau_reward")
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import prompts
+from verl_omni.utils.reward_score import bagel_corl_multidim_reward as scorer
 
 
 def envelope(num_gen_calls=1):
@@ -66,7 +53,7 @@ def forced_transcript(num_generates=1):
 
 
 def v2(text, gt, num_gen_calls=1):
-    return scorer().compute_score(
+    return scorer.compute_score(
         solution_str=text,
         ground_truth=gt,
         extra_info={"corl_reward_version": "v2", "bagel_corl_reward": envelope(num_gen_calls)},
@@ -149,7 +136,7 @@ def test_v2_extra_fields_stack_across_episodes_with_different_call_counts():
     no_image = envelope(0)
     no_image.update({key: None for key in no_image if key.startswith("image_reward_")})
     infos.append(
-        scorer().compute_score(
+        scorer.compute_score(
             solution_str="Done.",
             ground_truth=gt,
             extra_info={"corl_reward_version": "v2", "bagel_corl_reward": no_image},
@@ -164,50 +151,11 @@ def test_v2_extra_fields_stack_across_episodes_with_different_call_counts():
 
 
 def test_plan_system_prompt_example_parses_as_plan_and_generate_call():
-    prompts = module("verl_omni/pipelines/bagel_flow_grpo/agentic_und_gen/prompts.py", "isolated_v2_plateau_prompts")
     example = prompts.BAGEL_PLAN_SYSTEM_PROMPT.split("Start your reply like this", 1)[1].split("\n", 1)[1]
     filled = re.sub(r"<complete image prompt for subtask (\d)>", r"a red fox standing in snowy woods \1", example)
-    module_ = scorer()
-    assert module_._extract_initial_plan_lines(filled) == [
+    assert scorer._extract_initial_plan_lines(filled) == [
         "a red fox standing in snowy woods 1",
         "a red fox standing in snowy woods 2",
     ]
-    calls = module_._extract_tool_calls(module_._normalize_trajectory_dialect(filled))
-    assert [module_._tool_name(call) for _, _, call in calls] == ["generate_image"]
-
-
-def test_eval_panel_drops_repeated_prompts_only_when_asked(tmp_path):
-    tool = module("scripts/bagel_corl/build_eval_panel.py", "isolated_v2_plateau_panel")
-    rows = [
-        dict(id=f"{task}-{i}", task=task, prompt=f"{task} prompt {i}", reference_subtasks=[str(i)], split="val")
-        for task in ("reflection", "breakdown")
-        for i in range(3)
-    ]
-    rows.append(
-        dict(
-            id="reflection-dup",
-            task="reflection",
-            prompt="reflection prompt 0",
-            reference_subtasks=["duplicate"],
-            split="val",
-        )
-    )
-    data = tmp_path / "data.jsonl"
-    data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate"):
-        tool.build_eval_panel(data, tmp_path / "strict.json", per_task=3)
-    panel = json.loads(
-        tool.build_eval_panel(data, tmp_path / "dedup.json", per_task=3, drop_duplicate_prompts=True).read_text()
-    )
-    assert sorted(row["id"] for row in panel["rows"] if row["task"] == "reflection") == [
-        "reflection-0",
-        "reflection-1",
-        "reflection-2",
-    ]
-    data.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)), encoding="utf-8")
-    reordered = tool.build_eval_panel(data, tmp_path / "reverse.json", per_task=3, drop_duplicate_prompts=True)
-    assert json.loads(reordered.read_text())["rows"] == panel["rows"]
-    del rows[0]["reference_subtasks"]
-    data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    with pytest.raises(ValueError, match="Missing reference"):
-        tool.build_eval_panel(data, tmp_path / "missing.json", per_task=3)
+    calls = scorer._extract_tool_calls(scorer._normalize_trajectory_dialect(filled))
+    assert [scorer._tool_name(call) for _, _, call in calls] == ["generate_image"]

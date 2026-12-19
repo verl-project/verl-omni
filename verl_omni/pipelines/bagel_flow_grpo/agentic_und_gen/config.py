@@ -26,6 +26,8 @@ from verl_omni.utils.agentic.config import agentic_scorer_knobs_from_config, yam
 __all__ = ["BagelCorlAgentLoopConfig", "bagel_scorer_knobs_from_config"]
 
 
+BAGEL_AGENT_REQUIRED_KNOBS = ("gen_samples_per_call", "max_generate_passes", "max_und_turns")
+
 BAGEL_SCORER_KNOB_DEFAULTS: dict[str, Any] = {
     "score_backend": "unified_reward_rubric",
     "corl_reward_version": "v2",

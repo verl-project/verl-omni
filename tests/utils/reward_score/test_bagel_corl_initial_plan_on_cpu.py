@@ -13,20 +13,12 @@
 # limitations under the License.
 """V2 planning regression from real-run feedback; synthetic tool framing is explicit."""
 
-import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[3]
-
-
-def module(path):
-    spec = importlib.util.spec_from_file_location("isolated_initial_plan", ROOT / path)
-    result = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(result)
-    return result
+from verl_omni.utils.reward_score import bagel_corl_multidim_reward as scorer
 
 
 def real_feedback():
@@ -74,7 +66,6 @@ def transcript(prefix=""):
 
 
 def test_post_call_feedback_cannot_earn_initial_plan_credit():
-    scorer = module("verl_omni/utils/reward_score/bagel_corl_multidim_reward.py")
     gt = {"task_type": "plan", "reference_subtasks": real_feedback()["reference_subtasks"]}
     updated = scorer.compute_score(
         solution_str=transcript(),
@@ -86,7 +77,6 @@ def test_post_call_feedback_cannot_earn_initial_plan_credit():
 
 
 def test_v2_valid_initial_plan_retains_full_plan_and_format_credit():
-    scorer = module("verl_omni/utils/reward_score/bagel_corl_multidim_reward.py")
     text = transcript("Plan:\n1. Draw a red fox outdoors")
     result = scorer.compute_score(
         solution_str=text,
@@ -107,7 +97,36 @@ def test_v2_valid_initial_plan_retains_full_plan_and_format_credit():
     ],
 )
 def test_initial_plan_still_matches_and_later_reflection_is_excluded_across_call_dialects(call):
-    scorer = module("verl_omni/utils/reward_score/bagel_corl_multidim_reward.py")
     text = "Plan:\n1. Draw a red fox outdoors\n" + call + "\nReflection:\n- Paint blue ocean waves"
     assert hasattr(scorer, "_extract_initial_plan_lines"), "V2 must select only pre-call plan prose"
     assert scorer._extract_initial_plan_lines(text) == ["Draw a red fox outdoors"]
+
+
+def test_plan_reference_roundtrip_from_breakdown_builder_to_reward():
+    from verl_omni.utils.dataset.visual_reflection import build_unicot_agentic_rl as builder
+
+    reference = "Draw a red fox outdoors"
+    default_weights = {dim: 1.0 for dim in ("reflect", "plan", "format", "tool", "result")}
+    rows, rejected = builder._parse_breakdown_rows(
+        [
+            {
+                "data_id": "synthetic-plan",
+                "prompt": "Create a fox scene.",
+                "subtasks": [reference, None, None],
+                "subtask_images": ["fixture.png", None, None],
+            }
+        ],
+        weights=default_weights,
+    )
+    assert rejected == []
+    exported = builder._build_parquet_row(rows[0], split="validation", index=0)
+    restored = json.loads(json.dumps(exported))
+    gt = restored["reward_model"]["ground_truth"]
+    assert gt["task_type"] == "plan"
+    assert gt["reference_subtasks"] == [reference]
+    assert restored["extra_info"]["plan_expected"] is True
+    assert all(reference not in message["content"] for message in restored["prompt"])
+    text = "Plan:\n1. Draw a red fox outdoors\n"
+    assert scorer._plan_reward(text, gt) == 1.0
+    assert scorer._plan_reward("Done.", gt) == 0.0
+    assert scorer._plan_reward(text, {"task_type": "plan"}) == 0.0

@@ -24,21 +24,14 @@ validation steps of ``bagel_corl_rm1_0123_20261012_084724``) while letting ``R_f
 forced-context check be satisfied by the harness's own ``Reflection:`` line.
 """
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 
-_SRC = Path(__file__).resolve().parents[3] / "verl_omni" / "utils" / "reward_score" / "bagel_corl_multidim_reward.py"
-_SPEC = importlib.util.spec_from_file_location("bagel_corl_multidim_reward_under_test", _SRC)
-assert _SPEC is not None
-assert _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
-
-compute_score = _MODULE.compute_score
-_normalize_trajectory_dialect = _MODULE._normalize_trajectory_dialect
-_terminal_decision = _MODULE._terminal_decision
+from verl_omni.utils.reward_score.bagel_corl_multidim_reward import (
+    _normalize_trajectory_dialect,
+    _protocol_reward,
+    _terminal_decision,
+    compute_score,
+)
 
 # The Bagel Co-RL loop renders calls in the <tools> schema dialect, announces the accepted
 # image as a bare absolute path, and paraphrases the in-loop RM verdict into the forced
@@ -168,33 +161,13 @@ def test_no_verdict_means_no_terminal_decision(task_type):
     assert result["forced_reflection_context"] == 0
 
 
-def _json_done_transcript(*, glued: bool = True) -> str:
-    forced = f"{_FORCED_REFLECTION} {_STOP_CUE}"
-    return "\n".join([_GENERATE_CALL, _PNG_OBSERVATION, forced + '{"name": "Done"}' if glued else ""]) + (
-        "" if glued else f"\n{forced}\n" + '{"name": "Done"}'
-    )
-
-
-def test_json_done_is_a_termination_in_this_grammar():
-    transcript = _json_done_transcript()
-    terminal_done, policy_reflection, forced_context = _terminal_decision(_normalize_trajectory_dialect(transcript))
-    assert terminal_done is True
-    assert forced_context is True
-    assert policy_reflection is False
-
+@pytest.mark.parametrize("separator", ["", "\n"])
+def test_json_done_after_verdict(separator):
+    transcript = _bagel_transcript(trailing="").rstrip() + separator + '{"name": "Done"}'
+    assert _terminal_decision(_normalize_trajectory_dialect(transcript)) == (True, False, True)
     result = _score(transcript)
     assert result["reward_done"] == 0.0
     assert result["terminal_done"] == 1
-
-
-def test_json_done_on_its_own_line_is_a_termination_too():
-    """On its own line the object is wrapped in ``<tool_call>`` and ``_assistant_prose`` drops it.
-
-    So the marker has to be read from the post-verdict region rather than from the
-    cleaned prose suffix.
-    """
-    transcript = _json_done_transcript(glued=False)
-    assert _score(transcript)["reward_done"] == 0.0
 
 
 def test_json_done_before_the_verdict_does_not_close_the_episode():
@@ -229,7 +202,7 @@ def test_protocol_ok_is_parse_level_not_structural_completeness():
 
 def test_protocol_dim_costs_an_unparsed_block_or_a_failed_verdict():
     """``R_protocol`` is four independent parses; any one of them failing costs a quarter."""
-    protocol = _MODULE._protocol_reward
+    protocol = _protocol_reward
     assert protocol(raw_blocks=1, parsed_calls=1, judge_ok=1, judge_failed=0, blocked=False) == 1.0
     # An unparsed ``<tool_call>`` block.
     assert protocol(raw_blocks=2, parsed_calls=1, judge_ok=1, judge_failed=0, blocked=False) == pytest.approx(0.75)
