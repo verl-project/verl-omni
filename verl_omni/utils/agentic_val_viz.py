@@ -122,19 +122,34 @@ def _default_system_prompt(task_type: str) -> str:
 
 
 def _coerce_case(raw: Mapping[str, Any]) -> ValVizCase:
-    task_type = str(raw["task_type"]).strip().lower()
+    for key in ("task_type", "user_request", "viz_id"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise ValueError(f"Holdout {key} must be a nonempty string")
+    if type(raw.get("sample_index")) is not int:
+        raise ValueError("Holdout sample_index must be an integer")
+    task_type = raw["task_type"].strip().lower()
+    if task_type not in ("reflect", "plan"):
+        raise ValueError(f"Unknown holdout task_type {task_type!r}")
+    if raw.get("system_prompt") is not None and not isinstance(raw["system_prompt"], str):
+        raise ValueError("Holdout system_prompt must be a string")
     system_prompt = str(raw.get("system_prompt") or _default_system_prompt(task_type))
     subtasks_raw = raw.get("reference_subtasks")
     reference_subtasks: tuple[str, ...] | None = None
+    if subtasks_raw is not None and (
+        not isinstance(subtasks_raw, list) or not all(isinstance(task, str) and task.strip() for task in subtasks_raw)
+    ):
+        raise ValueError("reference_subtasks must be a list of nonempty strings")
     if subtasks_raw:
         from verl_omni.utils.agentic.plan_protocol import delta_subtasks
 
         reference_subtasks = delta_subtasks([str(item) for item in subtasks_raw]) or None
     expected_raw = raw.get("expected_num_images")
     if expected_raw is None:
-        expected_num_images = len(reference_subtasks) if reference_subtasks else 1
+        expected_num_images = 1
     else:
-        expected_num_images = int(expected_raw)
+        if type(expected_raw) is not int or expected_raw < 1:
+            raise ValueError("expected_num_images must be a positive integer")
+        expected_num_images = expected_raw
     return ValVizCase(
         sample_index=int(raw["sample_index"]),
         viz_id=str(raw["viz_id"]),
@@ -163,7 +178,10 @@ def load_val_viz_cases(path: str | Path) -> list[ValVizCase]:
     payload = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(payload, list) or not payload or not all(isinstance(item, Mapping) for item in payload):
         raise ValueError(f"val_viz_cases_path must contain a non-empty JSON list of objects: {source}")
-    return [_coerce_case(item) for item in payload]
+    cases = [_coerce_case(item) for item in payload]
+    if len({case.sample_index for case in cases}) != len(cases):
+        raise ValueError("Duplicate holdout sample_index")
+    return cases
 
 
 def resolve_agentic_val_viz_provider(config: Any = None) -> AgenticValVizProvider | None:

@@ -569,7 +569,7 @@ async def test_refuse_and_dropped_notices_check_budget_before_mutating_messages(
     async def _over_budget(*_args, **_kwargs):
         return SimpleNamespace(token_ids=[1, 2, 3, 4, 5]), [0, 0, 0, 0, 0], None
 
-    loop.ct_merge_non_assistant_msg = _over_budget
+    loop.ct_merge_context_msg = _over_budget
 
     agent_data = _agent_data([{"role": "user", "content": "a poster"}])
     agent_data.tool_calls = [SimpleNamespace(name="judge_image", tool_call_id="c1")]
@@ -595,12 +595,10 @@ async def test_dropped_tool_notice_accumulates_across_turns():
     async def _fits(_prev, _curr, prompt_ids, response_mask, _logprobs, **_kwargs):
         return SimpleNamespace(token_ids=list(prompt_ids) + [9]), list(response_mask) + [0], None
 
-    loop.ct_merge_non_assistant_msg = _fits
+    loop.ct_merge_context_msg = _fits
     agent_data = _agent_data([{"role": "user", "content": "a poster"}])
-    await loop._agentic_append_dropped_tool_notice(agent_data, [SimpleNamespace(name="judge_image", tool_call_id="c1")])
-    await loop._agentic_append_dropped_tool_notice(
-        agent_data, [SimpleNamespace(name="generate_image", tool_call_id="c2")]
-    )
+    loop._record_dropped_calls(agent_data, [SimpleNamespace(name="judge_image", tool_call_id="c1")])
+    loop._record_dropped_calls(agent_data, [SimpleNamespace(name="generate_image", tool_call_id="c2")])
     assert agent_data.extra_fields["num_dropped_tool_calls"] == 2
     assert agent_data.extra_fields["dropped_tool_names"] == "judge_image,generate_image"
 

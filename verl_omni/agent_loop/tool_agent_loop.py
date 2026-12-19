@@ -159,7 +159,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             candidate_messages.append(message)
 
         schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
-        merge_result, response_mask, response_logprobs = await self.ct_merge_non_assistant_msg(
+        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
             previous_messages,
             candidate_messages,
             agent_data.prompt_ids,
@@ -208,6 +208,15 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         limit = max(1, int(getattr(self, "max_parallel_calls", 1) or 1))
         return list(agent_data.tool_calls[limit:])
 
+    def _record_dropped_calls(self, agent_data, dropped):
+        names = [str(getattr(call, "name", "") or "unknown") for call in dropped]
+        prev_count = int(agent_data.extra_fields.get("num_dropped_tool_calls", 0) or 0)
+        prev_names = str(agent_data.extra_fields.get("dropped_tool_names", "") or "")
+        agent_data.extra_fields["num_dropped_tool_calls"] = prev_count + len(names)
+        agent_data.extra_fields["dropped_tool_names"] = (
+            f"{prev_names},{','.join(names)}" if prev_names else ",".join(names)
+        )
+
     async def _agentic_append_dropped_tool_notice(self, agent_data: AgentData, dropped: list[Any]) -> AgentState:
         """Report dropped same-turn tool calls back to the actor as tool responses."""
         names = [str(getattr(call, "name", "") or "unknown") for call in dropped]
@@ -229,7 +238,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             candidate_messages.append(message)
 
         schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
-        merge_result, response_mask, response_logprobs = await self.ct_merge_non_assistant_msg(
+        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
             previous_messages,
             candidate_messages,
             agent_data.prompt_ids,
@@ -244,12 +253,6 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         agent_data.response_mask = response_mask
         if agent_data.response_logprobs:
             agent_data.response_logprobs = response_logprobs or []
-        prev_count = int(agent_data.extra_fields.get("num_dropped_tool_calls", 0) or 0)
-        prev_names = str(agent_data.extra_fields.get("dropped_tool_names", "") or "")
-        agent_data.extra_fields["num_dropped_tool_calls"] = prev_count + len(names)
-        agent_data.extra_fields["dropped_tool_names"] = (
-            f"{prev_names},{','.join(names)}" if prev_names else ",".join(names)
-        )
         logger.info(
             "Ignored %d extra tool call(s) beyond max_parallel_calls=%s at global_step=%s: %s",
             len(names),
@@ -360,7 +363,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             return None
         if count_successful_generates(agent_data.messages) > 0:
             return None
-        if not plan_lines_from_prose(_assistant_content_text(agent_data.messages[-1])):
+        if not plan_lines_from_prose(_assistant_content_text(agent_data.messages[-1]), min_tokens=1):
             return None
         agent_data.extra_fields["plan_turn_seen"] = True
         logger.info(
@@ -380,6 +383,24 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         state = await super()._handle_generating_state(agent_data, sampling_params, ignore_termination)
         plan_state = self._agentic_continue_after_plan_turn(agent_data, state, messages_before=n_messages)
         if plan_state is not None:
+            messages = [
+                *agent_data.messages,
+                {"role": "user", "content": "Generate the image using the complete plan."},
+            ]
+            merged, mask, logprobs = await self.ct_merge_context_msg(
+                agent_data.messages,
+                messages,
+                agent_data.prompt_ids,
+                agent_data.response_mask,
+                agent_data.response_logprobs or None,
+                tools=getattr(agent_data, "_active_tool_schemas", self.tool_schemas),
+            )
+            if len(mask) >= self.response_length:
+                return AgentState.TERMINATED
+            agent_data.messages = messages
+            agent_data.prompt_ids = merged.token_ids
+            agent_data.response_mask = mask
+            agent_data.response_logprobs = logprobs or []
             return plan_state
         if state == AgentState.TERMINATED and len(agent_data.messages) == n_messages and agent_data.response_ids:
             # The parent stops on a length / turn budget before recording the turn; the
@@ -491,6 +512,8 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         agent_data.extra_fields.setdefault("force_stop_max_passes", False)
         agent_data.extra_fields.setdefault("stop_decision_required", False)
         dropped = self._agentic_dropped_tool_calls(agent_data)
+        if dropped:
+            self._record_dropped_calls(agent_data, dropped)
         state = await super()._handle_processing_tools_state(agent_data)
         # Stamp generate-count after every tool turn so discard_invalid_rollouts
         # can run in generate_sequences before the reward manager writes keys.

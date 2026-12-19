@@ -49,7 +49,7 @@ _TOOL_CALL_PAT = (
 )
 _EXECUTED_TOOL_RESPONSE_PAT = r"\bagentic_(?:tool|reflect|judge)\s+ok=[01]\b"
 _IMAGE_PATH_IN_OBS_PAT = r"path=((?:/|[A-Za-z]:\\)[^\s\"']+\.(?:png|jpg|jpeg|webp))"
-_SAMPLE_RELPATH_RE = re.compile(r"sample_(-?\d+)(?:\.(\d+))?$")
+_SAMPLE_RELPATH_RE = re.compile(r"sample_(.+?)(?:\.(\d+))?$")
 
 
 def materialize_rollout_images(
@@ -173,7 +173,7 @@ def _row_has_generate(*, valid: Any, has_gen: Any, n_gen: Any, index: int) -> bo
 
 def _sample_index_from_relpath(relpath: str) -> int | None:
     match = _SAMPLE_RELPATH_RE.fullmatch(Path(relpath).name)
-    return int(match.group(1)) if match else None
+    return int(match.group(1)) if match and match.group(1).lstrip("-").isdigit() else None
 
 
 def _row_task_type(values: Any, index: int) -> str:
@@ -209,7 +209,7 @@ def _resolve_sample_relpath(
         match = _SAMPLE_RELPATH_RE.fullmatch(Path(relpath).name)
         if match:
             sample_key = match.group(1)
-            rollout_n = int(match.group(2)) if match.group(2) is not None else rollout_counts.get(sample_key, 0)
+            rollout_n = int(match.group(2)) if match.group(2) is not None else 0
         else:
             rollout_n = rollout_counts.get(sample_key, 0)
     else:
@@ -454,14 +454,17 @@ def dump_raw_rollouts(
                     output.batch["prompts"][i],
                     getattr(tokenizer, "pad_token_id", None),
                 )
+            length = len(responses[i])
+            if length and "attention_mask" in output.batch:
+                length = int(output.batch["attention_mask"][i][-length:].sum().item())
             rollout_turns = split_rollout_turns(
-                responses[i],
-                response_masks[i],
+                responses[i][:length],
+                response_masks[i][:length],
                 tokenizer,
                 prompt_ids=prompt_ids,
             )
             decoded_response = tokenizer.decode(
-                responses[i].tolist(),
+                responses[i][:length].tolist(),
                 skip_special_tokens=False,
             )
             image_paths = materialize_rollout_images(
@@ -490,7 +493,9 @@ def dump_raw_rollouts(
             reward_metrics = AgenticRewardMetrics.for_rollout(output, i)
 
             name = Path(relpath).name
-            write_json_atomic(trajectory_dir / f"{name}.json", payload)
+            row_dir = trajectory_dir.parent / "holdout" / step_tag if relpath.startswith("holdout/") else trajectory_dir
+            row_dir.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(row_dir / f"{name}.json", payload)
             trajectory_text = _dump_header_lines(
                 relpath=relpath,
                 sample_index=sample_index,
@@ -516,7 +521,7 @@ def dump_raw_rollouts(
                 step_text.extend(block)
             trajectory_text.append("")
             step_text.append("")
-            (trajectory_dir / f"{name}.txt").write_text("\n".join(trajectory_text) + "\n", encoding="utf-8")
+            (row_dir / f"{name}.txt").write_text("\n".join(trajectory_text) + "\n", encoding="utf-8")
             monitor_payload = {
                 **payload,
                 "rollout_turns": [_compact_turn_record(turn) for turn in ordered_turns],

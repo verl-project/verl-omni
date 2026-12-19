@@ -235,6 +235,8 @@ class OmniAgentLoopMixin:
             rollout_n=self._agentic_rollout_n(trajectory, kwargs),
             validate=bool(trajectory["validate"]),
         )
+        if kwargs.get("data_source") == "agentic_val_viz":
+            relpath = f"holdout/{relpath}"
         raw_prompt = kwargs.get("raw_prompt")
         user_prompt = last_user_prompt(raw_prompt) if raw_prompt is not None else ""
         kwargs["_agentic_step"] = trajectory["step"]
@@ -333,6 +335,10 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> None:
         """Put outputs into TransferQueue, then dump per-rollout monitoring files."""
+        if not validate:
+            for row in output if isinstance(output, list) else [output]:
+                if row.extra_fields.get("rollout_valid") == 0:
+                    row.response_mask = [0] * len(row.response_mask)
         await super()._agent_loop_postprocess(output, validate, **kwargs)
         if validate:
             return
@@ -424,7 +430,7 @@ class OmniAgentLoopManager(AgentLoopManager):
                 pad_token_id=getattr(self._monitor_tokenizer, "pad_token_id", None),
             )
             _stamp_reward_context(batch, self.config)
-            if dedicated_manager:
+            if dedicated_manager or len(batch) % len(self.agent_loop_workers):
                 output = self._run_val_viz_with_dedicated_manager(batch)
             else:
                 output = super().generate_sequences(batch)

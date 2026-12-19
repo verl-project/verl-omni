@@ -135,12 +135,17 @@ def write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:
         None.
     """
     path = Path(path)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        tmp_path.write_text(
-            json.dumps(payload, indent=indent, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o600
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    tmp_path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=indent, ensure_ascii=False)
+            stream.write("\n")
+            os.fchmod(stream.fileno(), mode)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

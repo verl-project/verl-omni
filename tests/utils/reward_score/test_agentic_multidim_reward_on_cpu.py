@@ -327,8 +327,8 @@ def test_reflect_result_survives_the_rewrite_a_no_verdict_requests(reuse_ids):
     assert output["reward_result"] == 1.0
 
 
-@pytest.mark.parametrize("task_type,expected,result", [("reflect", 1, 1.0), ("plan", 1, 0.0), ("plan", 2, 1.0)])
-def test_assessment_keeps_reflect_rewrites_and_plan_exact_count_distinct(task_type, expected, result):
+@pytest.mark.parametrize("task_type,expected,result", [("reflect", 1, 1.0), ("plan", 1, 1.0), ("plan", 2, 0.0)])
+def test_assessment_counts_initial_submission_before_rewrites(task_type, expected, result):
     from verl_omni.utils.reward_score.agentic_multidim_reward import TrajectoryAssessment
 
     text = "\n".join(

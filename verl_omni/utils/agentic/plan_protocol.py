@@ -30,7 +30,7 @@ MIN_PLAN_LINE_TOKENS = 4
 
 # ASCII words plus CJK characters so Chinese/Japanese/Korean plans satisfy the token floor.
 _TOKEN_RE = re.compile(r"[a-z0-9_']+|[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-_PLAN_HEADER_RE = re.compile(r"\bPlan\s*:", re.IGNORECASE)
+_PLAN_HEADER_RE = re.compile(r"^[ \t]*Plan[ \t]*:[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _PLAN_LINE_RE = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d+[.)])\s+(.+)$")
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*.*?\s*</tool_call>", re.IGNORECASE | re.DOTALL)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>|</?think>", re.IGNORECASE | re.DOTALL)
@@ -55,7 +55,7 @@ def blank_tool_payloads(text: str) -> str:
     return _TOOL_CALL_BLOCK_RE.sub(_spaces_for_match, without_think)
 
 
-def plan_lines_from_prose(prose: str) -> list[str]:
+def plan_lines_from_prose(prose: str, *, min_tokens: int = MIN_PLAN_LINE_TOKENS) -> list[str]:
     """Extract numbered or bulleted subtask prompts from assistant prose.
 
     ``<think>...</think>`` and ``<tool_call>...</tool_call>`` blocks are blanked
@@ -64,6 +64,7 @@ def plan_lines_from_prose(prose: str) -> list[str]:
 
     Args:
         prose: Assistant text with line breaks intact.
+        min_tokens: Minimum distinct token count for each item.
 
     Returns:
         Plan item texts in order, each containing at least :data:`MIN_PLAN_LINE_TOKENS`
@@ -83,7 +84,7 @@ def plan_lines_from_prose(prose: str) -> list[str]:
         if any(tc_end > line_start and tc_start < item_start for tc_start, tc_end in tool_spans):
             continue
         line = match.group(1).strip()
-        if len(set(_TOKEN_RE.findall(line.lower()))) >= MIN_PLAN_LINE_TOKENS:
+        if len(set(_TOKEN_RE.findall(line.lower()))) >= min_tokens:
             lines.append(line)
     return lines
 

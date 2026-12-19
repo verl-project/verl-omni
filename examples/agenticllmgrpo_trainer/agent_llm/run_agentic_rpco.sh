@@ -6,7 +6,7 @@
 #   CUDA_VISIBLE_DEVICES=2,3 N_GPUS=2 \
 #     bash examples/agenticllmgrpo_trainer/agent_llm/run_agentic_rpco.sh
 set -euo pipefail
-set -x
+set +x
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
@@ -48,9 +48,6 @@ UNICOT_REFLECTION_DIR="${UNICOT_REFLECTION_DIR:-${HF_HUB_CACHE}/datasets--Fr0zen
 UNICOT_MIX_RATIO="${UNICOT_MIX_RATIO:-0.5}"
 UNICOT_VAL_RATIO="${UNICOT_VAL_RATIO:-0.05}"
 UNICOT_SPLIT_SEED="${UNICOT_SPLIT_SEED:-42}"
-TRAIN_FILE="${TRAIN_FILE:-${REPO_ROOT}/outputs/data/agentic_unicot/train.parquet}"
-VAL_FILE="${VAL_FILE:-${REPO_ROOT}/outputs/data/agentic_unicot/val.parquet}"
-
 RUN_TS="${RUN_TS:-$(date +%Y%m%d_%H%M%S)}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-agentic_rpco_${RUN_TS}}"
 CKPT_DIR="${CKPT_DIR:-${REPO_ROOT}/checkpoints/verl_omni_agentic/${EXPERIMENT_NAME}}"
@@ -67,6 +64,8 @@ AGENTIC_VLLM_OMNI_URL="${AGENTIC_VLLM_OMNI_URL:-http://127.0.0.1:8092}"
 AGENTIC_VLLM_URL="${AGENTIC_VLLM_URL:-http://127.0.0.1:8093}"
 VAL_VIZ_CASES_PATH="${VAL_VIZ_CASES_PATH-${SCRIPT_DIR}/val_viz_holdout.json}"
 mkdir -p "${AGENTIC_E2E_RUN_DIR}"
+TRAIN_FILE="${TRAIN_FILE:-${AGENTIC_E2E_RUN_DIR}/data/train.parquet}"
+VAL_FILE="${VAL_FILE:-${AGENTIC_E2E_RUN_DIR}/data/val.parquet}"
 
 # Set MLFLOW_TRACE_BACKEND="" to disable MLflow tracing and omit "mlflow" from trainer.logger.
 MLFLOW_TRACE_BACKEND="${MLFLOW_TRACE_BACKEND-mlflow}"
@@ -81,19 +80,18 @@ if [[ "${MLFLOW_TRACE_BACKEND}" == "mlflow" ]]; then
     MLFLOW_DB_PATH="${MLFLOW_TRACKING_URI#sqlite:///}"
     mkdir -p "$(dirname "${MLFLOW_DB_PATH}")"
   fi
-  python3 - "${MLFLOW_TRACKING_URI}" "${MLFLOW_TRACE_EXPERIMENT}" <<'PY'
+  python3 - "${MLFLOW_TRACE_EXPERIMENT}" <<'PY'
 """Create the MLflow tracking store and experiment once before rollout workers start."""
 import sys
 
 import mlflow
 
-tracking_uri, experiment = sys.argv[1], sys.argv[2]
-mlflow.set_tracking_uri(tracking_uri)
+experiment = sys.argv[1]
 mlflow.set_experiment(experiment)
-print(f"[INFO] MLflow trace store ready: {tracking_uri} (experiment={experiment})", flush=True)
+print(f"[INFO] MLflow trace store ready (experiment={experiment})", flush=True)
 PY
   echo "[INFO] View traces with:"
-  echo "       mlflow ui --backend-store-uri \"${MLFLOW_TRACKING_URI}\""
+  echo '       mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"'
   echo "       then open the '${MLFLOW_TRACE_EXPERIMENT}' experiment's Traces tab"
   TRAINER_LOGGER='["console","wandb","mlflow"]'
   TRACE_ARGS+=(
@@ -133,7 +131,8 @@ done
 DATA_ARGS=(
   --breakdown_dir "$UNICOT_BREAKDOWN_DIR"
   --reflection_dir "$UNICOT_REFLECTION_DIR"
-  --local_save_dir "$(dirname "$TRAIN_FILE")"
+  --local_save_dir "$AGENTIC_E2E_RUN_DIR/data"
+  --train_output "$TRAIN_FILE" --val_output "$VAL_FILE"
   --mix_ratio "$UNICOT_MIX_RATIO"
   --val_ratio "$UNICOT_VAL_RATIO"
   --seed "$UNICOT_SPLIT_SEED"

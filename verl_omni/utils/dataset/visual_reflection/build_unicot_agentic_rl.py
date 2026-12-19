@@ -320,7 +320,7 @@ def _parse_breakdown_rows(
         ground_truth: dict[str, Any] = {
             "user_request": parsed.prompt,
             "task_type": parsed.task_type,
-            "expected_num_images": parsed.expected_num_images,
+            "expected_num_images": 1 if parsed.plan_expected else parsed.expected_num_images,
             "plan_expected": parsed.plan_expected,
             **weights,
         }
@@ -331,7 +331,7 @@ def _parse_breakdown_rows(
                 "data_id": parsed.data_id,
                 "task_type": parsed.task_type,
                 "prompt_text": parsed.prompt,
-                "expected_num_images": parsed.expected_num_images,
+                "expected_num_images": 1 if parsed.plan_expected else parsed.expected_num_images,
                 "ground_truth": ground_truth,
                 "source_dataset": UNICOT_BREAKDOWN_DATASET_ID,
                 "split_record": _split_record(
@@ -463,6 +463,8 @@ def main_cli(
     reflection_dir: str,
     breakdown_dir: str,
     local_save_dir: str,
+    train_output: str | None = None,
+    val_output: str | None = None,
     train_size: int | None,
     val_size: int | None,
     mix_ratio: float,
@@ -495,6 +497,12 @@ def main_cli(
 
     split_by_identity, partition_id = _assign_splits(rows, seed=seed, val_ratio=val_ratio)
     output_dir = Path(local_save_dir)
+    destinations = {
+        "train": Path(train_output or output_dir / "train.parquet"),
+        "val": Path(val_output or output_dir / "val.parquet"),
+    }
+    if destinations["train"].resolve() == destinations["val"].resolve():
+        raise ValueError("Training and validation output paths must differ")
     output_dir.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "manifest_id": MANIFEST_ID,
@@ -524,7 +532,8 @@ def main_cli(
             parquet_rows,
             columns=["data_source", "prompt", "ability", "reward_model", "extra_info"],
         )
-        destination = output_dir / f"{split}.parquet"
+        destination = destinations[split]
+        destination.parent.mkdir(parents=True, exist_ok=True)
         dataframe.to_parquet(destination)
         report["splits"][split] = {**counts, "total": len(dataframe), **selection}
         print(f"[INFO] {split}: wrote {len(dataframe)} rows ({counts}) to {destination}")
@@ -544,6 +553,8 @@ def main() -> None:
     )
     parser.add_argument("--breakdown_dir", default=os.environ.get("UNICOT_BREAKDOWN_DIR", ""))
     parser.add_argument("--reflection_dir", default=os.environ.get("UNICOT_REFLECTION_DIR", ""))
+    parser.add_argument("--train_output")
+    parser.add_argument("--val_output")
     parser.add_argument("--local_save_dir", default=os.path.expanduser("~/data/agentic_unicot"))
     parser.add_argument("--train_size", type=int, default=None, help="None uses the full train split")
     parser.add_argument("--val_size", type=int, default=None, help="None uses the full validation split")
@@ -566,6 +577,8 @@ def main() -> None:
         reflection_dir=args.reflection_dir,
         breakdown_dir=args.breakdown_dir,
         local_save_dir=args.local_save_dir,
+        train_output=args.train_output,
+        val_output=args.val_output,
         train_size=args.train_size,
         val_size=args.val_size,
         mix_ratio=args.mix_ratio,

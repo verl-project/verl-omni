@@ -22,7 +22,6 @@ from typing import Any
 
 from verl_omni.utils.agentic.plan_protocol import plan_lines_from_prose
 
-_HERMES_TOOL_CALL_PAT = r"<tool_call>\s*(\{.*?\})\s*</tool_call>"
 _QWEN_TOOL_CALL_PAT = r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function>\s*</tool_call>"
 _QWEN_PARAM_PAT = r"<parameter=([^>\s]+)\s*>\s*(.*?)\s*</parameter>"
 
@@ -79,23 +78,31 @@ def extract_tool_calls(decoded_response: str) -> list[dict[str, Any]]:
     Returns:
         ``[{"name": str, "arguments": dict}, ...]`` ordered by position.
     """
-    found: list[tuple[int, dict[str, Any]]] = []
-    for match in re.finditer(_HERMES_TOOL_CALL_PAT, decoded_response or "", re.IGNORECASE | re.DOTALL):
-        call = _parse_hermes_call(match.group(1))
-        if call is not None:
-            found.append((match.start(), call))
-    for match in re.finditer(_QWEN_TOOL_CALL_PAT, decoded_response or "", re.IGNORECASE | re.DOTALL):
-        params = re.findall(_QWEN_PARAM_PAT, match.group(2), re.IGNORECASE | re.DOTALL)
-        found.append(
-            (
-                match.start(),
-                {
-                    "name": match.group(1).strip(),
-                    "arguments": {key.strip(): value.strip() for key, value in params},
-                },
+    calls = []
+    text = decoded_response or ""
+    decoder = json.JSONDecoder()
+    pos = 0
+    opening = re.compile(r"<tool_call>\s*", re.IGNORECASE)
+    while match := opening.search(text, pos):
+        pos = match.end()
+        if text.startswith("{", pos):
+            try:
+                _, end = decoder.raw_decode(text, pos)
+            except ValueError:
+                continue
+            close = re.compile(r"\s*</tool_call>", re.IGNORECASE).match(text, end)
+            if close:
+                call = _parse_hermes_call(text[pos:end])
+                if call is not None:
+                    calls.append(call)
+                pos = close.end()
+        elif qwen := re.compile(_QWEN_TOOL_CALL_PAT, re.IGNORECASE | re.DOTALL).match(text, match.start()):
+            params = re.findall(_QWEN_PARAM_PAT, qwen.group(2), re.IGNORECASE | re.DOTALL)
+            calls.append(
+                {"name": qwen.group(1).strip(), "arguments": {key.strip(): value.strip() for key, value in params}}
             )
-        )
-    return [call for _, call in sorted(found, key=lambda item: item[0])]
+            pos = qwen.end()
+    return calls
 
 
 def tool_call_order(decode: str) -> list[str]:

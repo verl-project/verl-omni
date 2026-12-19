@@ -47,8 +47,9 @@ By default the builder uses Hugging Face cache directories for:
 - `Fr0zencr4nE/UniCoT-Self-Reflection-6K`
 - `Fr0zencr4nE/UniCoT-Breakdown-3K`
 
-Set `UNICOT_REFLECTION_DIR` and `UNICOT_BREAKDOWN_DIR` to explicit snapshot
-directories when needed. The full parsed dataset is used unless
+Set `UNICOT_REFLECTION_DIR` and `UNICOT_BREAKDOWN_DIR` to the dataset cache roots
+containing `snapshots/` and `refs/`. Rebuilt files default to the experiment’s
+`data/` directory. Set `TRAIN_FILE` and `VAL_FILE` to reuse specific paths. The full parsed dataset is used unless
 `UNICOT_TRAIN_SIZE` / `UNICOT_VAL_SIZE` is set for a smoke run (capped sizes
 fail closed if the mix cannot be met).
 

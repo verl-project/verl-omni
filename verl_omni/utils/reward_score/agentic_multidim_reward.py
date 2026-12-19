@@ -109,13 +109,12 @@ def compute_score(
         return result
 
     rewards = assessment.dimension_scores(task_type=task_type, expected=expected, ground_truth=gt)
-    effective_weights = dict(weights)
-    # Exclude ``improve`` from the denominator when pass 1 already satisfied the judge so
-    # sandbagging pass 1 to farm a rewrite delta can never outscore a first-pass YES.
-    if "improve" in effective_weights and not assessment.needs_improvement:
-        effective_weights.pop("improve", None)
+    without_improve = {key: value for key, value in weights.items() if key != "improve"}
+    score = weighted_score(rewards, without_improve)
+    if assessment.needs_improvement and "improve" in weights:
+        score = min(score, weighted_score(rewards, weights))
     result.update(
-        score=weighted_score(rewards, effective_weights),
+        score=score,
         **{f"reward_{dim}": float(rewards[dim]) for dim in DIMS},
         reward_done=float(assessment.closed),
         protocol_ok=int(rewards["format"] == 1.0),
@@ -281,7 +280,7 @@ class TrajectoryAssessment:
         plan_lines = extract_plan_lines(text[:first_call_start])
         submission_images = (
             sum(obs.name == "generate_image" and obs.end < self._judges[0].end for obs in self._trajectory.observations)
-            if task_type == "reflect" and self._judges
+            if self._judges
             else None
         )
         reflect = (
@@ -293,7 +292,6 @@ class TrajectoryAssessment:
             blocked=self._blocked,
             rewrite_after_yes=self._rewrites_after_yes,
         )
-        # Bound lift by the achieved reflect score so sandbagging pass 1 can never outscore pass-1 YES.
         improve = min(improve, reflect)
         return {
             "reflect": reflect,
@@ -768,7 +766,7 @@ def result_score(
     if blocked or not terminal_done or successful_generates < 1 or rewrite_after_yes > 0:
         return 0.0
     if task_type == "plan":
-        return float(successful_generates == expected)
+        return float((submission_images if submission_images is not None else successful_generates) == expected)
     counted = successful_generates if submission_images is None else submission_images
     final_yes = bool(judges) and judges[-1].good_enough is True
     # Fail closed on a terminal NO: early-stop alone is not a free result point.

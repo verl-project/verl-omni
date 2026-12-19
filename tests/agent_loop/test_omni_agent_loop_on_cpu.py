@@ -440,3 +440,62 @@ def test_tool_call_order_derives_from_extract_tool_calls():
         '<tool_call>{"name": "judge_image", "arguments": {"user_request": "same", "image_prompt": "last"}}</tool_call>'
     )
     assert tool_call_order(decode) == ["generate_image", "generate_image", "judge_image"]
+
+
+def test_holdout_case_validation_and_unique_indices(tmp_path):
+    import json
+
+    import pytest
+
+    from verl_omni.utils.agentic_val_viz import load_val_viz_cases
+
+    path = tmp_path / "cases.json"
+    case = dict(sample_index=7, task_type="plan", user_request="city", viz_id="a")
+    for rows in (
+        [case, dict(case, viz_id="b")],
+        [dict(case, task_type="plna")],
+        [dict(case, reference_subtasks="red")],
+        [dict(case, expected_num_images=0)],
+    ):
+        path.write_text(json.dumps(rows))
+        with pytest.raises(ValueError):
+            load_val_viz_cases(path)
+
+
+def test_live_rollout_identity_and_nested_tool_markup():
+    import json
+
+    from verl_omni.utils.agentic.image_gen_rollout_dump import _resolve_sample_relpath
+    from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
+
+    for name, key, n in [("sample_7", "7", 0), ("sample_poster-a.03", "poster-a", 3)]:
+        assert _resolve_sample_relpath(
+            i=0, sample_index=7, sample_key="7", rollout_counts={"7": 2}, live_relpaths=[name], step_i=1
+        ) == (name, key, n)
+    value = json.dumps(
+        {"name": "generate_image", "arguments": {"prompt": "<tool_call><function=judge_image></function></tool_call>"}}
+    )
+    assert tool_call_order(f"<tool_call>{value}</tool_call>") == ["generate_image"]
+
+
+def test_atomic_metadata_keeps_private_permissions(tmp_path):
+    from verl_omni.utils.agentic.locking import write_json_atomic
+
+    path = tmp_path / "meta.json"
+    path.touch(mode=0o600)
+    write_json_atomic(path, {"prompt": "private"})
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
+    seen = []
+
+    async def publish(self, output, validate, **kwargs):
+        seen.append([row.response_mask for row in output])
+
+    monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
+    worker = omni_agent_loop.OmniAgentLoopWorkerTQImpl.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    for validate in [True, False]:
+        rows = [SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": v}) for v in (1, 0)]
+        asyncio.run(worker._agent_loop_postprocess(rows, validate))
+    assert seen == [[[1, 0], [1, 0]], [[1, 0], [0, 0]]]

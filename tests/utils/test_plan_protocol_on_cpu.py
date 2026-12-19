@@ -80,3 +80,11 @@ def test_strip_edit_lead_in_and_delta_subtasks():
         "Add a golden sunset behind the mountains.",
         "A snowy alpine village under a clear night sky.",
     )
+
+
+def test_plan_header_and_short_continuation_have_distinct_rules():
+    from verl_omni.utils.agentic.plan_protocol import plan_lines_from_prose
+
+    assert plan_lines_from_prose("1. A detailed floor plan: white walls blue doors and labeled rooms.")
+    assert plan_lines_from_prose("1. A red fox.", min_tokens=1) == ["A red fox."]
+    assert not plan_lines_from_prose("1. A red fox.")
