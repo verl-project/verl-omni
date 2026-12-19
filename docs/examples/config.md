@@ -431,7 +431,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.algo.noise_level`: Magnitude of SDE noise inside the active window (larger → more diversity, often lower quality).
 - `actor_rollout_ref.rollout.algo.sde_type`: SDE variant: `sde` or `cps`.
 - `actor_rollout_ref.rollout.algo.sde_window_size`: Active SDE window length in denoising steps; `null` = all steps.
-- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory.
+- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory. Keep `end` below `num_inference_steps` so the final denoising step is not a training timestep; with `sde_type=cps` that step adds no noise and a window reaching it is rejected.
 - `actor_rollout_ref.rollout.algo.sample_strategy`: MixGRPO sliding-window scheduler: `random` (fresh window each step) or `progressive` (advance by `sde_window_size` every `iters_per_group` iterations).
 - `actor_rollout_ref.rollout.algo.iters_per_group`: Training iterations spent at each progressive window position (must be `> 0` when `sample_strategy=progressive`).
 - `actor_rollout_ref.rollout.algo.sde_window_seed`: Base seed for random window draws (`sample_strategy=random`).
