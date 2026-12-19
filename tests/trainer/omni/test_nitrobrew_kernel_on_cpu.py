@@ -221,3 +221,31 @@ class TestUlyssesSharding:
         kl = out["distillation_losses"][0]
         expected = _naive_clamped_forward_kl(z[:2], w, s[:2], clamp=_LossConfig().log_prob_min_clamp)
         assert torch.allclose(kl, expected, atol=1e-5, rtol=1e-4)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_shards_response_rows_with_padding(self, monkeypatch, rank):
+        import verl_omni.trainer.distillation.nitrobrew_loss as nl
+
+        def shard(tensor, dim):
+            return torch.cat([tensor, torch.zeros_like(tensor.narrow(dim, 0, 1))], dim=dim).chunk(2, dim=dim)[rank]
+
+        monkeypatch.setattr(nl, "get_ulysses_sequence_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(nl, "slice_input_tensor", shard)
+        z, w, s = _make_inputs(seed=7, n=5)
+        logits = shard(s[None], 1).requires_grad_()
+        cfg = type("C", (), {"distillation_loss": _LossConfig(log_prob_min_clamp=None)})()
+        result = nl.compute_nitrobrew_multi_kl(
+            logits,
+            z[None],
+            torch.zeros(5, dtype=torch.long),
+            {0: w},
+            cfg,
+            "thd",
+            response_rows=torch.tensor([False, False, False, True, False]),
+        )["distillation_losses"]
+        expected = torch.zeros_like(result)
+        if rank == 1:
+            expected[0, 0] = _naive_forward_kl(z[3:4], w, logits[0, :1])[0]
+        torch.testing.assert_close(result, expected, atol=1e-5, rtol=1e-4)
+        result.sum().backward()
+        assert torch.count_nonzero(logits.grad[0, rank:]) == 0
