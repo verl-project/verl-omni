@@ -52,6 +52,12 @@ class DiffusionLossConfig(BaseConfig):
     crd_beta: float = 1.0
     # Minimum reward-adaptive coefficient for the pretrained-reference penalty.
     crd_kl_min: float = 0.0
+    # Bagel Co-RL (Joint-Training) dual-lane weighting (RFC §4.4): composite loss =
+    # loss_weight_und * ppo_loss(UND) + loss_weight_gen * diffusion_loss(GEN).
+    loss_weight_und: float = 1.0
+    loss_weight_gen: float = 1.0
+    # GEN regularizer: "latent_kl" or "velocity_mse".
+    gen_regularizer: str = "latent_kl"
     dgpo_beta: float = 100.0
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
@@ -65,8 +71,19 @@ class DiffusionLossConfig(BaseConfig):
     video_ref_kl_coef: float = 0.0
     audio_ref_kl_coef: float = 0.0
 
+    # Co-RL GEN reference KL is independent of the UND actor's use_kl_loss.
+    # Requires explicit per-transition reference reverse-SDE means.
+    use_gen_kl_loss: bool = False
+
     def __post_init__(self):
         """Validate diffusion loss configuration."""
+        if self.loss_weight_und < 0 or self.loss_weight_gen < 0:
+            raise ValueError(
+                "loss_weight_und/loss_weight_gen must be non-negative, got "
+                f"{self.loss_weight_und}/{self.loss_weight_gen}"
+            )
+        if self.gen_regularizer not in ("latent_kl", "velocity_mse"):
+            raise ValueError(f"gen_regularizer must be 'latent_kl' or 'velocity_mse', got {self.gen_regularizer!r}")
         valid_modes = [
             "flow_grpo",
             "flow_dppo",

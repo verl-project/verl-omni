@@ -80,7 +80,7 @@ def _apply_bypass_rc(
         metrics[k] = Metric(value=float(v), aggregation=AggregationType.MEAN)
 
 
-def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict, dp_group=None):
+def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict, dp_group=None, use_kl_loss=None):
     """Compute loss for diffusion model"""
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
 
@@ -102,10 +102,15 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
 
         log_prob = model_output["log_probs"]
         old_log_prob = data["old_log_probs"]
-        rc_cfg = config.rollout_correction
+        # Read it optionally: Rollout Correction is an AR-era node of the *diffusion* actor config,
+        # but the Bagel Co-RL (Joint-Training) composite hands the GEN branch the outer AR trainer's
+        # ``OmniActorConfig`` instead (``_rewrite_bagel_corl_configs``), which declares no
+        # ``rollout_correction`` at all. Absent means "not configured", i.e. the same thing
+        # ``bypass_mode=False`` means.
+        rc_cfg = getattr(config, "rollout_correction", None)
         # Rollout Correction bypass mode: compute IS/RS weights per-step and
         # stash ``rollout_is_weights`` into ``data`` before loss dispatch.
-        if rc_cfg.bypass_mode:
+        if rc_cfg is not None and rc_cfg.bypass_mode:
             _apply_bypass_rc(log_prob, old_log_prob, rc_cfg, data, metrics)
 
     loss_result = loss_func(config=config, model_output=model_output, data=data)
@@ -115,10 +120,13 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
     metrics_values = Metric.from_dict(metrics_values, aggregation=AggregationType.MEAN)
 
     metrics.update(metrics_values)
+    pg_loss_metric_key = tu.get_non_tensor_data(data, "pg_loss_metric_key", default=None)
+    if pg_loss_metric_key:
+        metrics[pg_loss_metric_key] = Metric(value=loss_value.detach().item(), aggregation=AggregationType.SUM)
     if loss_result.add_loss_metric:
         metrics["actor/loss"] = Metric(value=loss_value, aggregation=AggregationType.MEAN)
 
-    if config.use_kl_loss:
+    if config.use_kl_loss if use_kl_loss is None else use_kl_loss:
         loss_func = get_diffusion_loss_fn("kl")
         loss_func.validate_inputs(loss_name="kl", model_output=model_output, data=data)
         kl_result = loss_func(config=config, model_output=model_output, data=data)
@@ -131,16 +139,18 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
                 aggregation=AggregationType.MEAN,
             )
 
-    if config.use_distill_loss:
-        loss_func = get_diffusion_loss_fn(config.distill_loss_mode)
-        loss_func.validate_inputs(loss_name=config.distill_loss_mode, model_output=model_output, data=data)
+    if bool(getattr(config, "use_distill_loss", False)):
+        distill_mode = getattr(config, "distill_loss_mode", None) or "distill_kl"
+        distill_coef = float(getattr(config, "distill_loss_coef", 1.0))
+        loss_func = get_diffusion_loss_fn(distill_mode)
+        loss_func.validate_inputs(loss_name=distill_mode, model_output=model_output, data=data)
         distill_result = loss_func(config=config, model_output=model_output, data=data)
-        loss_value += distill_result.loss * config.distill_loss_coef
+        loss_value += distill_result.loss * distill_coef
         metrics.update(Metric.from_dict(distill_result.metrics, aggregation=AggregationType.MEAN))
-        metrics["distill_coef"] = config.distill_loss_coef
+        metrics["distill_coef"] = distill_coef
 
     gradient_accumulation_steps = tu.get_non_tensor_data(data, "gradient_accumulation_steps", default=None)
-    if gradient_accumulation_steps:  # diffusion only
+    if gradient_accumulation_steps and not tu.get_non_tensor_data(data, "corl_loss_normalized", default=False):
         loss_value = loss_value / gradient_accumulation_steps
 
     sp_size = tu.get_non_tensor_data(data, "sp_size", default=None)
