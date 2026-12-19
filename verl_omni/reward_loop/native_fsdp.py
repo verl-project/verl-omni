@@ -11,11 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Synchronous two-rank FSDP2 inference for a named PickScore deployment.
+"""Synchronous two-rank FSDP2 inference for PickScore and CLIPScore.
 
 One verl RayWorkerGroup is one logical replica, with one process per shard.
-The controller owns ordering and group termination. PickScore owns its forward;
-the existing score function still owns score interpretation. The unsharded native executor contract remains unchanged.
+The controller owns ordering and group termination. Scorers interpret raw features.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ import os
 import threading
 import time
 import uuid
+from functools import partial
 
 import ray
 import torch
@@ -44,11 +44,16 @@ from verl.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
 
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.image_preference_utils import clip_feature_tensor
+from verl_omni.workers.config.reward import NativeRewardModelConfig
 
 from .accelerator_reward_workers import _IndexedResourcePool
 from .reward_model import NativeManagedRewardModel
 
 logger = logging.getLogger(__name__)
+
+
+_PICKSCORE = "verl_omni.utils.reward_score.pickscore_reward:PickScoreNativeModel"
+_CLIPSCORE = "verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer"
 
 
 class NativeFSDPGroupError(RuntimeError):
@@ -57,10 +62,18 @@ class NativeFSDPGroupError(RuntimeError):
 
 def validate_executor_config(executor):
     """Validate the model-specific FSDP adapter outside shared worker config."""
-    if executor.model != "verl_omni.utils.reward_score.pickscore_reward:PickScoreNativeModel":
-        raise ValueError("The initial native FSDP adapter supports PickScoreNativeModel only")
+    if executor.model not in {_PICKSCORE, _CLIPSCORE}:
+        raise ValueError(f"Native FSDP executor.model must be {_PICKSCORE} or {_CLIPSCORE}")
     if set(executor.kwargs) - {"processor_path"}:
         raise ValueError("Native FSDP executor.kwargs supports processor_path only (float32 inference)")
+
+
+def resolve_processor_path(model: NativeRewardModelConfig) -> str | None:
+    """CLIPScore uses its own checkpoint by default. PickScore has a separate processor."""
+    path = model.executor.kwargs.get("processor_path")
+    if path is None and model.executor.model == _CLIPSCORE:
+        return model.model_path
+    return path
 
 
 def _load_processor(processor_path):
@@ -107,9 +120,15 @@ def terminate_ranks(workers, timeout, status_method="__ray_ready__"):
 class PickScoreForward(torch.nn.Module):
     """Put CLIP's feature methods behind one FSDP-managed forward boundary."""
 
-    def __init__(self, clip):
+    def __init__(self, clip, *, include_logit_scale: bool = True):
         super().__init__()
         self.clip = clip.eval().requires_grad_(False)
+        self.include_logit_scale = include_logit_scale
+        # OpenAI CLIP checkpoints can load transposed projection weights that FSDP2 cannot shard.
+        if not include_logit_scale:
+            for projection in (clip.visual_projection, clip.text_projection):
+                if not projection.weight.is_contiguous():
+                    projection.weight = torch.nn.Parameter(projection.weight.contiguous(), requires_grad=False)
         # FSDP2 rejects scalar parameters. Preserve the value in a length-one tensor.
         self.clip.logit_scale = torch.nn.Parameter(clip.logit_scale.detach().reshape(1), requires_grad=False)
         # verl's FSDP2 wrap-target selection reads model.config.
@@ -117,26 +136,42 @@ class PickScoreForward(torch.nn.Module):
 
     def forward(self, image_inputs, text_inputs):
         """Return raw paired features, retaining the existing native infer contract."""
-        return {
+        outputs = {
             "image_embeddings": clip_feature_tensor(self.clip.get_image_features(**image_inputs)),
             "text_embeddings": clip_feature_tensor(self.clip.get_text_features(**text_inputs)),
-            "logit_scale": self.clip.logit_scale.exp().squeeze(0),
         }
+        if self.include_logit_scale:
+            outputs["logit_scale"] = self.clip.logit_scale.exp().squeeze(0)
+        return outputs
 
 
 class PickScoreFSDPRank(Worker):
     """One shard process; every rank receives every command in the same order."""
 
-    def __init__(self, model_path: str, collective_timeout: int = 30):
+    def __init__(
+        self,
+        model_path: str,
+        collective_timeout: int = 30,
+        executor_model: str = _PICKSCORE,
+        device_type: str = "accelerator",
+        cpu_threads: int = 1,
+    ):
         super().__init__()
-        torch.set_num_threads(4)
+        if device_type not in {"accelerator", "cpu"}:
+            raise ValueError("FSDP rank device_type must be accelerator or cpu")
+        torch.set_num_threads(cpu_threads if device_type == "cpu" else 4)
         torch.set_float32_matmul_precision("highest")
         torch.backends.cudnn.allow_tf32 = False
         self.model_path = model_path
+        self.executor_model = executor_model
         self.model = None
-        get_torch_device().set_device(0)
-        initialize_global_process_group_ray(timeout_second=collective_timeout)
-        self.mesh = init_device_mesh(get_device_name(), (dist.get_world_size(),))
+        self.device = torch.device("cpu") if device_type == "cpu" else torch.device(get_device_name(), 0)
+        if self.device.type != "cpu":
+            get_torch_device().set_device(0)
+        initialize_global_process_group_ray(
+            timeout_second=collective_timeout, backend="gloo" if self.device.type == "cpu" else None
+        )
+        self.mesh = init_device_mesh(self.device.type, (dist.get_world_size(),))
         self.sequence = 0
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
@@ -149,14 +184,19 @@ class PickScoreFSDPRank(Worker):
                 config = CLIPConfig.from_pretrained(self.model_path)
                 with torch.device("meta"):
                     clip = CLIPModel(config)
-            model = PickScoreForward(clip)
+            model = PickScoreForward(clip, include_logit_scale=self.executor_model == _PICKSCORE)
             full_state = model.state_dict() if dist.get_rank() == 0 else {}
             apply_fsdp2(
                 model,
                 {"mesh": self.mesh, "reshard_after_forward": True},
                 {"wrap_policy": {"transformer_layer_cls_to_wrap": ["CLIPEncoderLayer"]}},
             )
-            fsdp2_load_full_state_dict(model, full_state, device_mesh=self.mesh)
+            if self.device.type == "cpu":
+                from .native_fsdp_cpu import load_cpu_state_dict
+
+                load_cpu_state_dict(model, full_state)
+            else:
+                fsdp2_load_full_state_dict(model, full_state, device_mesh=self.mesh)
             self.model = model
         return self.status()
 
@@ -168,14 +208,16 @@ class PickScoreFSDPRank(Worker):
         if sequence != self.sequence:
             raise RuntimeError(f"Out-of-order request: expected {self.sequence}, got {sequence}")
         self.sequence += 1
-        device = torch.device(get_device_name(), 0)
-        inputs = {key: {name: tensor.to(device) for name, tensor in value.items()} for key, value in inputs.items()}
+        inputs = {
+            key: {name: tensor.to(self.device) for name, tensor in value.items()} for key, value in inputs.items()
+        }
         # Use no_grad: inference_mode disables version tracking needed by some FSDP versions.
         with torch.no_grad():
             output = self.model(**inputs)
         # Explicitly release the root's gathered parameters in forward-only mode too.
         self.model.reshard()
-        get_torch_device().synchronize()
+        if self.device.type != "cpu":
+            get_torch_device().synchronize()
         return {key: value.detach().cpu() for key, value in output.items()} if dist.get_rank() == 0 else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
@@ -183,7 +225,8 @@ class PickScoreFSDPRank(Worker):
         """Drop weights on every rank; wake reloads the immutable checkpoint."""
         self.model = None
         gc.collect()
-        get_torch_device().empty_cache()
+        if self.device.type != "cpu":
+            get_torch_device().empty_cache()
         return self.status()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
@@ -193,14 +236,15 @@ class PickScoreFSDPRank(Worker):
         return {
             "rank": dist.get_rank(),
             "pid": os.getpid(),
-            "gpu_uuid": str(get_torch_device().get_device_properties(0).uuid),
+            "gpu_uuid": str(get_torch_device().get_device_properties(0).uuid) if self.device.type != "cpu" else None,
+            "device_type": self.device.type,
             "world_size": dist.get_world_size(),
             "sequence": self.sequence,
             "awake": self.model is not None,
             "all_parameters_sharded": bool(parameters) and all(isinstance(p, DTensor) for p in parameters),
             "local_numel": sum(p.to_local().numel() for p in parameters),
             "global_numel": sum(p.numel() for p in parameters),
-            "allocated_bytes": get_torch_device().memory_allocated(),
+            "allocated_bytes": get_torch_device().memory_allocated() if self.device.type != "cpu" else None,
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
@@ -211,7 +255,7 @@ class PickScoreFSDPRank(Worker):
 
 
 class FSDPRewardReplica:
-    """Serialize synchronous operations on one dedicated two-rank worker group.
+    """Serialize synchronous operations within one two-rank worker group.
 
     A rank failure, timeout, or partial submission invalidates the whole replica.
     All owned actors are terminated; this object never retries a collective or
@@ -313,8 +357,26 @@ class FSDPRewardReplica:
 class NativeFSDPExecutor:
     """Adapt one ordered group to the existing native scorer/lifecycle interface."""
 
-    def __init__(self, replica):
+    def __init__(self, replica, executor_model: str = _PICKSCORE):
         self.replica = replica
+        self._batcher = None
+        if executor_model == _CLIPSCORE:
+            from verl_omni.utils.reward_score.scorers.clipscore import CLIPScoreScorer
+
+            from .reward_model_executor import ScorerMicrobatcher
+
+            scorer = CLIPScoreScorer()
+            self._batcher = ScorerMicrobatcher(
+                partial(scorer.score_with_encoder, infer=replica.infer),
+                max_batch_size=scorer.max_batch_size,
+                name="clipscore",
+            )
+
+    async def score(self, request: dict) -> dict:
+        """Submit a single request to the replica's shared scorer microbatcher."""
+        if self._batcher is None:
+            raise ValueError("PickScoreNativeModel expects infer()")
+        return await self._batcher.submit(request)
 
     def reward_kwargs(self):
         """Keep score interpretation in the configured reward function."""
@@ -324,24 +386,27 @@ class NativeFSDPExecutor:
         """Retain ownership through caller cancellation and return per-sample outputs."""
         output = await await_owned(asyncio.to_thread(self.replica.infer, prompts, images))
         return [
-            {
-                "text_embeddings": output["text_embeddings"][index],
-                "image_embeddings": output["image_embeddings"][index],
-                "logit_scale": output["logit_scale"],
-            }
+            {key: value if value.ndim == 0 else value[index] for key, value in output.items()}
             for index in range(len(prompts))
         ]
 
     async def wake_up(self):
         """Wake every rank before returning to the lifecycle owner."""
-        return await await_owned(asyncio.to_thread(self.replica.wake_up))
+        states = await await_owned(asyncio.to_thread(self.replica.wake_up))
+        if self._batcher is not None:
+            await self._batcher.start()
+        return states
 
     async def sleep(self):
         """Drain and unload every rank before returning."""
+        if self._batcher is not None:
+            await self._batcher.pause()
         return await await_owned(asyncio.to_thread(self.replica.sleep))
 
     async def close(self):
         """Drain, close, and confirm rank termination."""
+        if self._batcher is not None:
+            await self._batcher.close()
         return await await_owned(asyncio.to_thread(self.replica.close))
 
 
@@ -357,7 +422,7 @@ class NativeFSDPManagedRewardModel(NativeManagedRewardModel):
 
     def bind_rank_workers(self, workers):
         """Retain rank handles without creating a second collective controller."""
-        self.rank_workers = list(workers)
+        self.rank_workers.extend(workers)
 
     def _terminate_owned(self):
         with self._termination_lock:
@@ -378,20 +443,20 @@ class NativeFSDPManagedRewardModel(NativeManagedRewardModel):
                 self._termination_error = BaseExceptionGroup("FSDP owner cleanup failed", errors)
                 raise self._termination_error
 
-    async def _watch_facade(self):
+    async def _watch_facade(self, replica_index=0):
         while True:
             await asyncio.sleep(min(1, self.timeout))
             # Async scoring leaves the facade event loop available for this health RPC.
-            await asyncio.wait_for(self._workers[0].ready.remote(), timeout=self.timeout)
+            await asyncio.wait_for(self._workers[replica_index].ready.remote(), timeout=self.timeout)
 
-    async def run_rpc(self, method, *args):
+    async def run_rpc(self, method: str, *args: object, replica_index: int = 0) -> object:
         """Bound facade unresponsiveness and settle an accepted RPC after termination."""
         result = health = None
         try:
             if self._closed:
                 raise NativeFSDPGroupError("FSDP deployment is closed")
-            result = asyncio.ensure_future(getattr(self._workers[0], method).remote(*args))
-            health = asyncio.create_task(self._watch_facade())
+            result = asyncio.ensure_future(getattr(self._workers[replica_index], method).remote(*args))
+            health = asyncio.create_task(self._watch_facade(replica_index))
             done, _ = await asyncio.wait((result, health), return_when=asyncio.FIRST_COMPLETED)
             if health in done:
                 health.result()
@@ -411,7 +476,16 @@ class NativeFSDPManagedRewardModel(NativeManagedRewardModel):
     async def _run_worker_lifecycle(self, method):
         if self._workers is None:
             raise RuntimeError(f"Native reward model {self.name!r} has no bound workers")
-        await self.run_rpc(method, self.name)
+        if len(self._workers) == 1:
+            await self.run_rpc(method, self.name)
+        else:
+            results = await asyncio.gather(
+                *(self.run_rpc(method, self.name, replica_index=index) for index in range(len(self._workers))),
+                return_exceptions=True,
+            )
+            errors = [result for result in results if isinstance(result, BaseException)]
+            if errors:
+                raise BaseExceptionGroup("FSDP replica lifecycle failed", errors)
         if method == "close_reward_model":
             await await_owned(asyncio.to_thread(self._terminate_owned))
 
@@ -471,6 +545,7 @@ def build_replica(
     collective_timeout: float = 30,
     bundle_indices=None,
     _rank_class=None,
+    executor_model: str = _PICKSCORE,
 ):
     """Build one two-rank replica; the caller retains ownership of the parent pool."""
     validate_timeout(timeout)
@@ -491,7 +566,7 @@ def build_replica(
     group = _RankWorkerGroup(
         resource_pool=_RankPool(resource_pool, indices),
         ray_cls_with_init=RayClassWithInitArgs(
-            ray.remote(_rank_class or PickScoreFSDPRank), model_path, collective_timeout
+            ray.remote(_rank_class or PickScoreFSDPRank), model_path, collective_timeout, executor_model
         ),
         name_prefix=f"native_fsdp_{uuid.uuid4().hex[:8]}",
         device_name=get_device_name(),
