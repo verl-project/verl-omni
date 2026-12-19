@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/16/2026
+Last updated: 12/18/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -552,9 +552,9 @@ Each native model entry is one deployment. Different checkpoints or lifecycle
 policies require different named deployments; multiple reward functions may
 share one deployment through their `model` field. For accelerator placement, every
 `placement.devices` entry creates one complete replica of that deployment.
-Experimental FSDP2 PickScore support uses `placement.replica_groups: [[0, 1]]`
-for one sharded replica across two GPUs. It requires a dedicated single-node
-reward pool and synchronous V1 diffusion training. See the
+Experimental FSDP2 PickScore and CLIPScore support uses `placement.replica_groups: [[0, 1]]`
+for one sharded replica across two GPUs. Each additional pair uses two other GPU bundles.
+This requires a dedicated single-node reward pool and synchronous V1 diffusion training. See the
 [FSDP2 reward model design](../advanced/fsdp2_reward_models.md) for configuration,
 lifecycle guarantees and the supported scope.
 
@@ -953,7 +953,7 @@ workload benefits.
 ## Current limitations
 
 - Flat native placement creates full replicas. Experimental FSDP2 support is
-  limited to one frozen PickScore deployment with two GPU ranks; see the
+  limited to one frozen PickScore or CLIPScore deployment with two GPU ranks per replica; see the
   [design document](../advanced/fsdp2_reward_models.md). Tensor parallelism is
   not supported.
 - Native routing defaults to a static even split; optional microbatch dispatch

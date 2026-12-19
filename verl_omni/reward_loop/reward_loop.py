@@ -154,7 +154,7 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         self._replica = attach_replica(workers, processor_path, timeout)
         super().__init__(config, reward_model_specs=specs)
         name = next(iter(specs))
-        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica)}
+        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica, specs[name].executor_config["model"])}
         self.reward_manager.set_reward_executors({}, self.native_reward_executors)
 
     def ready(self):
@@ -365,14 +365,14 @@ class OmniRewardLoopManager(RewardLoopManager):
             group_config = self._copy_reward_config(terms)
             with open_dict(group_config.reward):
                 group_config.reward.num_workers = (
-                    1
+                    len(placement.replica_groups)
                     if placement.replica_groups
                     else placement.num_replicas
                     if placement.is_cpu
                     else len(placement.devices)
                 )
             if placement.replica_groups:
-                workers = self._create_fsdp_worker(group_config, specs[name], model)
+                workers = self._create_fsdp_workers(group_config, specs[name], model)
             else:
                 workers = self._create_native_workers(
                     group_config,
@@ -410,27 +410,31 @@ class OmniRewardLoopManager(RewardLoopManager):
             worker_name_prefix=name_prefix,
         )
 
-    def _create_fsdp_worker(self, config, spec, model):
-        from .native_fsdp import build_replica, validate_executor_config
+    def _create_fsdp_workers(self, config, spec, model):
+        from .native_fsdp import build_replica, resolve_processor_path, validate_executor_config
 
         validate_executor_config(model.executor)
-        processor_path = model.executor.kwargs.get("processor_path")
-        replica = build_replica(
-            self.multi_reward_model_manager.resource_pool,
-            model.model_path,
-            processor_path,
-            timeout=model.fsdp.timeout,
-            collective_timeout=model.fsdp.collective_timeout,
-            bundle_indices=model.placement.bundle_indices,
-        )
+        processor_path = resolve_processor_path(model)
         owner = self.multi_reward_model_manager.models[model.name]
+        workers = []
         try:
-            owner.bind_rank_workers(replica.worker_group.workers)
-            worker = ray.remote(OmniFSDPRewardLoopWorker).remote(
-                config, {model.name: spec}, replica.worker_group.workers, processor_path, model.fsdp.timeout
-            )
-            owner.bind_workers([worker])
-            ray.get(worker.ready.remote(), timeout=model.fsdp.timeout)
+            for indices in model.placement.replica_groups:
+                replica = build_replica(
+                    self.multi_reward_model_manager.resource_pool,
+                    model.model_path,
+                    processor_path,
+                    timeout=model.fsdp.timeout,
+                    collective_timeout=model.fsdp.collective_timeout,
+                    bundle_indices=indices,
+                    executor_model=model.executor.model,
+                )
+                owner.bind_rank_workers(replica.worker_group.workers)
+                worker = ray.remote(OmniFSDPRewardLoopWorker).remote(
+                    config, {model.name: spec}, replica.worker_group.workers, processor_path, model.fsdp.timeout
+                )
+                workers.append(worker)
+                owner.bind_workers(workers)
+                ray.get(worker.ready.remote(), timeout=model.fsdp.timeout)
         except BaseException as exc:
             errors = [exc]
             try:
@@ -438,7 +442,7 @@ class OmniRewardLoopManager(RewardLoopManager):
             except BaseException as cleanup:
                 errors.append(cleanup)
             raise BaseExceptionGroup("FSDP scoring worker construction failed", errors) from None
-        return [worker]
+        return workers
 
     def compute_rm_score(self, data, *, on_release: Callable[[], None] | None = None):
         """Score a batch synchronously. See `async_compute_rm_score` for release confirmation."""
