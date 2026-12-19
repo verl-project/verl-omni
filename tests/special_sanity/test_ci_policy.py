@@ -553,3 +553,41 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
     cpu_tests = _workflow("cpu_unit_tests.yml")
     for event_name in ("push", "pull_request"):
         assert "tests/special_e2e/check_diffusion_numerical_health.py" in cpu_tests["on"][event_name]["paths"]
+
+
+@pytest.mark.parametrize(
+    ("workflow", "auth_job", "runner_job"),
+    [
+        ("gpu_smoke.yml", "authorize", "gpu_smoke"),
+        ("l3_nightly.yml", "setup", "l3_nightly_tests"),
+    ],
+)
+def test_gpu_workflows_gate_pr_triggers_on_approver_allowlist(
+    workflow: str, auth_job: str, runner_job: str
+) -> None:
+    wf = _workflow(workflow)
+    assert "pull_request_target" in wf["on"]
+    assert "pull_request" not in wf["on"]
+    assert wf["on"]["pull_request_target"]["types"] == ["labeled"]
+
+    for perm_value in wf["permissions"].values():
+        assert perm_value == "read"
+
+    first_step = wf["jobs"][auth_job]["steps"][0]
+    assert first_step["name"] == "Authorize GPU CI trigger"
+    assert first_step["env"]["ACTOR"] == "${{ github.actor }}"
+    assert first_step["env"]["APPROVERS"] == "${{ vars.GPU_CI_APPROVERS }}"
+
+    checkout_step = wf["jobs"][runner_job]["steps"][0]
+    assert checkout_step["uses"].startswith("actions/checkout@")
+    assert "github.event.pull_request.head.repo.full_name" in checkout_step["with"]["repository"]
+    assert "github.event.pull_request.head.sha" in checkout_step["with"]["ref"]
+
+    if workflow == "gpu_smoke.yml":
+        auth_steps = wf["jobs"]["authorize"]["steps"]
+        assert all(not step.get("uses", "").startswith("actions/checkout@") for step in auth_steps)
+        assert "authorize" in wf["jobs"]["pr_lint"]["needs"]
+        assert "needs.authorize.result == 'success'" in wf["jobs"]["pr_lint"]["if"]
+        assert "authorize" in wf["jobs"]["setup_runner"]["needs"]
+        assert "needs.authorize.result == 'success'" in wf["jobs"]["setup_runner"]["if"]
+        assert "github.event.pull_request.number" in wf["concurrency"]["group"]
