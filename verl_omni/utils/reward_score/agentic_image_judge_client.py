@@ -93,9 +93,6 @@ def _call_vllm_openai(
 
     base_tokens = int(reflect_max_new_tokens)
     max_retries = max(0, int(judge_parse_retries))
-    if judge_enable_thinking:
-        logger.warning("reflect VLM: forcing enable_thinking=False so the judge emits JSON instead of prose CoT")
-
     for attempt in range(max_retries + 1):
         strict = attempt > 0
         tokens = base_tokens if attempt == 0 else max(base_tokens, 1536)
@@ -106,7 +103,7 @@ def _call_vllm_openai(
             max_tokens=tokens,
             model=vllm_model,
             timeout=float(reflect_vlm_timeout),
-            enable_thinking=False,
+            enable_thinking=judge_enable_thinking,
         )
         if err is not None:
             logger.warning("reflect VLM OpenAI call failed (%s); C/A will be zeroed", err)

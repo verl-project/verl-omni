@@ -90,20 +90,30 @@ def build_eval_panel(
         raise ValueError("Training disjointness requires explicit split fields or --training-dataset")
     train_ids = {str(r["id"]) for r in train}
     train_prompts = {digest(r["overlap_prompt"]) for r in train}
-    candidates = [r for r in rows if r.get("split") != "train"]
+    candidates = sorted(
+        ((row, raw) for row, raw in zip(rows, raw_rows, strict=True) if row.get("split") != "train"),
+        key=lambda pair: str(pair[0]["id"]),
+    )
+    original_by_id = {}
     seen_ids, seen_prompts = set(), set()
     grouped = {task: [] for task in tasks}
-    for row in candidates:
+    for row, raw in candidates:
         identity, prompt_hash = str(row["id"]), digest(row["prompt"])
+        reference = row["reference"]
+        if reference is None or (isinstance(reference, list | dict | str) and not reference):
+            raise ValueError(f"Missing reference for {identity}")
+        if identity in seen_ids:
+            raise ValueError(f"Duplicate example ID: {identity}")
+        seen_ids.add(identity)
         overlap_hash = digest(row["overlap_prompt"])
-        if drop_duplicate_prompts and identity not in seen_ids and overlap_hash in seen_prompts:
+        if drop_duplicate_prompts and overlap_hash in seen_prompts:
             # UniCoT repeats some prompts under distinct IDs; keep the first such row.
             continue
-        if identity in seen_ids or overlap_hash in seen_prompts:
+        if overlap_hash in seen_prompts:
             raise ValueError(f"Duplicate example ID or prompt: {identity}")
         if identity in train_ids or overlap_hash in train_prompts:
             raise ValueError(f"Training overlap: {identity}")
-        seen_ids.add(identity)
+        original_by_id[identity] = raw
         seen_prompts.add(overlap_hash)
         if row["task"] not in grouped:
             raise ValueError(f"Unknown task: {row['task']}")
@@ -142,7 +152,6 @@ def build_eval_panel(
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        original_by_id = {str(row["id"]): raw for row, raw in zip(rows, raw_rows, strict=True)}
         parquet_rows = []
         for row in selected:
             raw = dict(original_by_id[row["id"]])

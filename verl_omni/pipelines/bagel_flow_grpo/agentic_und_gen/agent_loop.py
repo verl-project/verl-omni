@@ -181,7 +181,7 @@ def episode_to_agent_output(
         response_mask=episode.response_mask,
         # ``None`` when the episode sampled nothing (replay/stub): the trainer then gets no
         # rollout distribution for that row instead of an all-zero one it would trust.
-        response_logprobs=list(episode.rollout_log_probs) or None,
+        response_logprobs=list(episode.rollout_log_probs or []) or None,
         num_turns=episode.turns,
         metrics=AgentLoopMetrics(),
         reward_score=None,

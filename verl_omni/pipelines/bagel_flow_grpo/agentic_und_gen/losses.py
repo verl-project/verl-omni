@@ -240,6 +240,8 @@ def bagel_composite_loss(config, model_output, data, dp_group=None):
         raise ValueError("GEN timestep loss requires row-aligned tagged data, not the full bagel_corl_gen view")
     _align_view_to_device(gen_data, lane_device)
     _inherit_micro_batch_scalars(data, gen_data)
+    if skip_gen and und_output is not None:
+        return loss_value, metrics
     if skip_gen or not has_complete or int(num_gen_rows) <= 0 or gen_data is None:
         metrics["gen/skipped_no_groups"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
         if gen_data is None and has_complete and not skip_gen and int(num_gen_rows) > 0:

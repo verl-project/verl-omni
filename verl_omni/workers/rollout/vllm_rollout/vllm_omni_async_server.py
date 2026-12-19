@@ -332,7 +332,7 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
         engine_args["compilation_config"] = raw_compilation_config
 
 
-def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None) -> dict:
+def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *, explicit_keys=()) -> dict:
     """Keep only explicitly-set engine arguments, dropping upstream defaults.
 
     ``deploy_config`` is the vLLM-Omni deploy yaml this server is about to launch.
@@ -353,6 +353,8 @@ def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None) ->
     pinned_by_every_stage = _deploy_stage_pinned_keys(deploy_config)
 
     def _is_default(key: str, value: Any) -> bool:
+        if key in explicit_keys:
+            return False
         if _is_defaulted_value(key, value, defaults[key]):
             return True
         # A source-schema default is the caller saying "I never set this". It must
@@ -553,7 +555,11 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         # The stage-config boundary rejects asdict-expanded compilation configs,
         # so restore the raw user mapping before dropping unowned defaults.
         _restore_raw_compilation_config(engine_args, args)
-        engine_args = _drop_defaulted_engine_args(engine_args, deploy_config=getattr(args, "deploy_config", None))
+        engine_args = _drop_defaulted_engine_args(
+            engine_args,
+            deploy_config=getattr(args, "deploy_config", None),
+            explicit_keys=getattr(args, "explicit_keys", ()),
+        )
         # This rollout setting is explicit even when its value matches the
         # OmniEngineArgs default, so restore it after default filtering.
         engine_args["log_stats"] = not self.config.disable_log_stats

@@ -65,19 +65,19 @@ def judge_text_from_gen_samples(samples: list[GenSample], *, threshold: float | 
     if not scores:
         return None
     mean = float(sum(scores) / len(scores))
-    explicit = [bool(s.good_enough) for s in samples if s.valid and s.good_enough is not None]
-    if explicit:
-        good_enough = all(explicit)
-    else:
-        good_enough = derive_good_enough_from_scores(
-            correctness=mean,
-            aesthetics=mean,
-            similarity=None,
-            **({"threshold": float(threshold)} if threshold is not None else {}),
-        )
+    flags = []
     for sample in samples:
+        if not sample.valid or sample.rm_score is None:
+            continue
         if sample.good_enough is None:
-            sample.good_enough = good_enough
+            sample.good_enough = derive_good_enough_from_scores(
+                correctness=float(sample.rm_score),
+                aesthetics=float(sample.rm_score),
+                similarity=None,
+                **({"threshold": float(threshold)} if threshold is not None else {}),
+            )
+        flags.append(sample.good_enough)
+    good_enough = all(flags)
     correctness, aesthetics = mean, mean
     findings, fixes = "", ""
     rubber_stamp = False

@@ -149,6 +149,8 @@ def gen_sample_from_row(item: Any) -> GenSample | None:
         rollout_log_probs=item.get("rollout_log_probs"),
         rm_score=item.get("rm_score"),
         rm_score_source=item.get("rm_score_source"),
+        rm_axes=item.get("rm_axes"),
+        rm_judge=item.get("rm_judge"),
         image_path=item.get("image_path"),
         call_role=str(item.get("call_role", "initial")),
         gen_call_index=item.get("gen_call_index"),

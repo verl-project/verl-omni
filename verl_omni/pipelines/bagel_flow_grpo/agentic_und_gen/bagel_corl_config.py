@@ -115,7 +115,7 @@ def _diffusion_model_dict(model_cfg: DictConfig) -> dict:
     filtered.setdefault("algorithm", "flow_grpo")
     filtered["model_type"] = "diffusion_model"
     filtered.setdefault("architecture", "OmniBagelForConditionalGeneration")
-    filtered.setdefault("composite_mode", "bagel_corl")
+    filtered["composite_mode"] = filtered.get("composite_mode") or "bagel_corl"
     filtered.setdefault("lr_gen", 3e-5)
     filtered.setdefault("trust_remote_code", True)
     lora_targets = filtered.get("target_modules")
@@ -184,6 +184,8 @@ def _ensure_actor_diffusion_loss(actor: DictConfig, loss_mode: str) -> None:
     if actor.get("diffusion_loss") is None:
         actor.diffusion_loss = OmegaConf.create({"_target_": target, "loss_mode": loss_mode})
         return
+    if actor.diffusion_loss.get("use_gen_kl_loss", False):
+        raise ValueError("Live BAGEL GEN KL requires reference means and is unsupported")
     if actor.diffusion_loss.get("loss_mode") is None:
         actor.diffusion_loss.loss_mode = loss_mode
     if actor.diffusion_loss.get("_target_") is None:

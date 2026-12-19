@@ -279,6 +279,8 @@ def _first_named_object(raw: str) -> dict[str, Any] | None:
             payload = json.loads(raw[start:end])
         except (json.JSONDecodeError, TypeError):
             payload = None
+        if isinstance(payload, dict) and "name" not in payload and isinstance(payload.get("function"), dict):
+            payload = payload["function"]
         if isinstance(payload, dict) and payload.get("name"):
             return payload
         cursor = end
@@ -625,20 +627,14 @@ def _active_weights(
     return weights
 
 
-def _ca_reward(text: str) -> float:
-    """``(correctness + aesthetics) / 2`` from the last trusted judge verdict; 0 when none parsed."""
-    judges = _successful_judges(text)
-    if not judges:
-        return 0.0
-    correctness, aesthetics, _, _ = judges[-1]
-    return 0.5 * (correctness + aesthetics)
-
-
 def _trusted_v2_reward(metadata):
     """Validate structured harness metadata; policy-written numbers are never parsed."""
     row = metadata.get("bagel_corl_reward")
     if not isinstance(row, dict) or row.get("origin") != "bagel_corl_tool_rm" or row.get("version") != "v2":
         raise ValueError("V2 requires trusted bagel_corl_reward envelope")
+    ca = row.get("judge_ca")
+    if ca is not None and (type(ca) not in (int, float) or not 0 <= ca <= 1):
+        raise ValueError("Invalid trusted rubric score")
     calls = row.get("call_seed_scores")
     count = row.get("num_gen_calls")
     if (
@@ -812,16 +808,14 @@ def compute_score(
             rewrite_after_yes=rewrites_after_yes,
         ),
         "image": float(trusted["image_reward_objective"]),
-        "ca": _ca_reward(text),
+        "ca": float(trusted.get("judge_ca") or 0.0),
         "done": float(trusted["autonomous_done"]),
     }
     if task_type == "plan":
         count = trusted["num_gen_calls"]
         rewards["image"] = float(trusted["image_reward_final"]) - 0.01 * max(0, count - expected)
-    if trusted.get("judge_ca") is not None:
-        rewards["ca"] = float(trusted["judge_ca"])
-    elif trusted.get("ca") is not None:
-        rewards["ca"] = float(trusted["ca"])
+    if trusted.get("judge_ca") is None:
+        weights.pop("ca", None)
     result.update(_scalar_reward_fields(trusted))
     result["method"] = "agentic_multidim_corl_v2"
     if forced_context and not policy_reflection:

@@ -1489,7 +1489,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def publish_composite_weights(self, **kwargs):
         """Publish merged weights through the configured composite mode."""
-        hooks = get_composite_mode_hooks(self.config.actor.model_config) or get_composite_mode_hooks(self.config.actor)
+        hooks = get_composite_mode_hooks(self.config.model)
         if hooks is None or hooks.publish_weights is None:
             raise RuntimeError("The configured composite mode does not support weight publication")
         return await hooks.publish_weights(self, **kwargs)

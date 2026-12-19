@@ -156,6 +156,10 @@ def _score_one_image(
     )
     if not judged or not judged.get("ok"):
         return None
+    from verl_omni.utils.agentic_image_judge_parse import has_complete_rubric
+
+    if not has_complete_rubric(judged):
+        return None
     judge_row = _rubric_row(judged)
     if stop_requires_rubric:
         good_enough = good_enough and bool(judged.get("good_enough"))

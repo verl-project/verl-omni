@@ -81,7 +81,8 @@ def launch_und_ar_replica(und_cfg, *, actor_pool, replica_rank: int, und_n_gpus:
 
 def build_dual_role_client(config, und_cfg, und_replica, gen_manager):
     """Wrap the UND AR replica and the GEN hybrid behind one ``BagelDualRoleLLMServerClient``."""
-    from verl.workers.rollout.llm_server import DEFAULT_ROUTING_CACHE_SIZE, GlobalRequestLoadBalancer, LLMServerClient
+    from verl.workers.rollout.llm_server import LLMServerClient
+    from verl.workers.rollout.router import DEFAULT_ROUTING_CACHE_SIZE, GlobalRequestLoadBalancer
 
     from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server import BagelDualRoleLLMServerClient
 

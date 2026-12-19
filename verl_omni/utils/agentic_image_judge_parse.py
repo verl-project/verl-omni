@@ -39,6 +39,20 @@ _AESTHETICS_KEYS = (
     "appeal",
 )
 
+
+def has_complete_rubric(data: dict) -> bool:
+    """Require both complete facet grids before using a BAGEL reward."""
+    for axis, keys in (("correctness", _CORRECTNESS_KEYS), ("aesthetics", _AESTHETICS_KEYS)):
+        scores = data.get(f"{axis}_scores")
+        if not isinstance(scores, dict) or not all(
+            scores.get(k) in _SCORE_GRID and type(scores[k]) in (float, int) for k in keys
+        ):
+            return False
+        if type(data.get(axis)) not in (int, float) or not 0 <= data[axis] <= 1:
+            return False
+    return True
+
+
 _AGENTIC_DATA_DIR = Path(__file__).resolve().parent / "agentic"
 
 

@@ -61,7 +61,9 @@ def _as_token_id_list(ids: Any, *, index: int) -> list[int]:
     one over-long sequence.
     """
     if isinstance(ids, torch.Tensor):
-        ids = ids.reshape(-1).tolist()
+        if ids.ndim != 1:
+            raise ValueError(f"prompt_token_ids row {index} has shape {ids.shape}; expected one flat sequence")
+        ids = ids.tolist()
     elif isinstance(ids, np.ndarray):
         if ids.ndim != 1:
             raise ValueError(

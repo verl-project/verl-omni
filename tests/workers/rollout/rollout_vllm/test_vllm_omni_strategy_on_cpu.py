@@ -1810,6 +1810,10 @@ def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
 
     # An *explicit* request still rides in and overrides the pin, as documented for
     # every plain engine arg; only a value indistinguishable from "unset" is dropped.
+    explicit = server_module._drop_defaulted_engine_args(
+        engine_args, deploy_config=deploy_config, explicit_keys={"max_num_seqs"}
+    )
+    assert explicit["max_num_seqs"] == source_default
     engine_args["max_num_seqs"] = 4
     assert server_module._drop_defaulted_engine_args(engine_args, deploy_config=deploy_config)["max_num_seqs"] == 4
 

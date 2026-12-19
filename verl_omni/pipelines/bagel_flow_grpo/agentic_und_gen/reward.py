@@ -216,7 +216,7 @@ def make_rm_score_fn(
             result = method.remote(data)
         else:
             result = method(data)
-        result = await result if asyncio.iscoroutine(result) else result
+        result = await asyncio.wait_for(result, timeout=timeout_s) if asyncio.iscoroutine(result) else result
         # A Ray actor call hands back an ObjectRef, and the ref is not a score: if it is returned unresolved,
         # ``parse_rm_result`` dies on ``missing 'reward_score': <class 'ray.ObjectRef'>``, which aborts the episode
         # and can starve the sync replay buffer until the whole run fails with "no materializable trajectories".

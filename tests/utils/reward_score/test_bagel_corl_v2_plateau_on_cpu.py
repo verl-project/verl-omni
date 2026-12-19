@@ -41,6 +41,7 @@ def envelope(num_gen_calls=1):
         "version": "v2",
         "num_gen_calls": num_gen_calls,
         "call_seed_scores": scores,
+        "judge_ca": 0.8,
         "autonomous_done": False,
         "forced_reflection": True,
         "image_reward_first": 0.7,
@@ -182,7 +183,15 @@ def test_eval_panel_drops_repeated_prompts_only_when_asked(tmp_path):
         for task in ("reflection", "breakdown")
         for i in range(3)
     ]
-    rows.append(dict(id="reflection-dup", task="reflection", prompt="reflection prompt 0", split="val"))
+    rows.append(
+        dict(
+            id="reflection-dup",
+            task="reflection",
+            prompt="reflection prompt 0",
+            reference_subtasks=["duplicate"],
+            split="val",
+        )
+    )
     data = tmp_path / "data.jsonl"
     data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
@@ -195,3 +204,10 @@ def test_eval_panel_drops_repeated_prompts_only_when_asked(tmp_path):
         "reflection-1",
         "reflection-2",
     ]
+    data.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)), encoding="utf-8")
+    reordered = tool.build_eval_panel(data, tmp_path / "reverse.json", per_task=3, drop_duplicate_prompts=True)
+    assert json.loads(reordered.read_text())["rows"] == panel["rows"]
+    del rows[0]["reference_subtasks"]
+    data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing reference"):
+        tool.build_eval_panel(data, tmp_path / "missing.json", per_task=3)

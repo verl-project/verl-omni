@@ -32,8 +32,8 @@ The launcher uses `PYTHON` (defaulting to `python3` on PATH) and respects explic
 The launcher rebuilds UniCoT parquet by default. `REBUILD_UNICOT=0` reuses
 existing `UNICOT_TRAIN` / `UNICOT_TEST`; missing files still trigger a build.
 The default capped split uses 3,000 training rows, reflection mix 0.65, validation
-ratio 0.05, and seed 42. `UNICOT_TRAIN_SIZE=full` removes the cap. Reward weights
-are builder flags (`--w_reflect/--w_plan/--w_format/--w_tool/--w_result`).
+ratio 0.05, and seed 42. `UNICOT_TRAIN_SIZE=full` removes the cap. Set reward weights before rebuilding with
+`RPCO_W_REFLECT`, `RPCO_W_PLAN`, `RPCO_W_FORMAT`, `RPCO_W_TOOL` and `RPCO_W_RESULT`.
 A seeded validation panel of 24 prompts per task excludes duplicate training
 prompts; `VAL_PANEL_PER_TASK=0` instead uses the first `VAL_MAX_SAMPLES=32` rows.
 
@@ -57,9 +57,9 @@ file must match `ROLLOUT_TP`.
 | `MAX_PROMPT_LEN` / `MAX_UND_TURNS` / `MAX_GENERATE_PASSES` | `2048` / `8` / `3` |
 | `ROLLOUT_TEMPERATURE` / `ROLLOUT_TOP_P` / `ROLLOUT_TOP_K` / `ROLLOUT_REPETITION_PENALTY` | `0.9` / `0.95` / `50` / `1.05` |
 | `ROLLOUT_GPU_MEM_UTIL` / `UND_GPU_MEM_UTIL` / `REWARD_GPU_MEM_UTIL` | `0.25` / `0.40` / `0.15` |
-| `ACTOR_LR` / `GEN_LR` | `3e-5` / `3e-5` |
+| `ACTOR_LR` / `GEN_LR` | `3e-5` / `1e-4` |
 | `LR_WARMUP_RATIO` / `LR_SCHEDULER` / `MIN_LR_RATIO` | `0.05` / `cosine` / `0.1` |
-| `NORM_ADV_BY_STD` / `GEN_NORM_ADV_BY_STD` | `False` (raw centered UND) / `True` (batch-wide GEN std) |
+| `NORM_ADV_BY_STD` / `GEN_NORM_ADV_BY_STD` | `False` (the default `grpo_std_floor` still divides by group standard deviation floored at 0.05) / `True` (batch-wide GEN std) |
 | `USE_KL_LOSS` / `KL_LOSS_COEF` / `KL_LOSS_TYPE` | `True` / `0.001` / `low_var_kl`; UND reference is LoRA-off base |
 | `ROLLOUT_RS` / `ROLLOUT_RS_THRESHOLD` / `GEN_CLIP_RATIO` | `seq_mean_k1` / `20` / `0.02` |
 | `SAVE_FREQ` / `RESUME_MODE` / `MAX_CKPT_KEEP` | `25` / `auto` / `2` |

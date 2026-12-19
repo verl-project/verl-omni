@@ -41,9 +41,9 @@ from verl.workers.config import ActorConfig
 from verl.workers.engine.base import BaseEngine
 
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import composite
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.losses import bagel_composite_loss, bagel_und_episode_loss
 from verl_omni.trainer.diffusion.diffusion_algos import FlowGRPOLoss
 from verl_omni.workers.engine.fsdp import diffusers_impl as engine_impl
-from verl_omni.workers.utils.losses import bagel_composite_loss, bagel_und_episode_loss
 
 
 def policy_parameter_digest(module) -> dict:

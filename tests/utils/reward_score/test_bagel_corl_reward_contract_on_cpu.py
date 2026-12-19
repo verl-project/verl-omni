@@ -94,11 +94,26 @@ def load_module(path):
     return module
 
 
+def _facets():
+    return {
+        "correctness_scores": dict.fromkeys(
+            ("subject_entities", "attributes", "relations_layout", "scene_context", "completeness"), 0.8
+        ),
+        "aesthetics_scores": dict.fromkeys(("composition", "lighting", "color", "fidelity", "appeal"), 0.6),
+    }
+
+
 def test_v2_rubric_disagreement_keeps_score_stop(monkeypatch):
     import sys
 
     client = SimpleNamespace(
-        call_reflect_vlm=lambda **kw: {"ok": True, "correctness": 1.0, "aesthetics": 1.0, "good_enough": True}
+        call_reflect_vlm=lambda **kw: {
+            **_facets(),
+            "ok": True,
+            "correctness": 1.0,
+            "aesthetics": 1.0,
+            "good_enough": True,
+        }
     )
     monkeypatch.setitem(sys.modules, "verl_omni.utils.reward_score.agentic_image_judge_client", client)
     scorer = load_module("verl_omni/utils/reward_score/bagel_rm_image_scorer.py")
@@ -162,7 +177,7 @@ def _rubric_payload(**knobs):
 
 def test_v2_rubric_no_vetoes_the_unified_reward_yes(monkeypatch):
     """sample_9001: UnifiedReward clears its cut, the judge scores C=0.68 (< 0.8) and says NO."""
-    verdict = {"ok": True, "correctness": 0.68, "aesthetics": 0.76, "good_enough": False}
+    verdict = {**_facets(), "ok": True, "correctness": 0.68, "aesthetics": 0.76, "good_enough": False}
     scorer = _rubric_scorer(monkeypatch, verdict)
 
     result = scorer.compute_score(extra_info={"bagel_corl": _rubric_payload()})
@@ -177,7 +192,7 @@ def test_v2_rubric_no_vetoes_the_unified_reward_yes(monkeypatch):
 
 
 def test_v2_rubric_yes_and_unified_yes_stop(monkeypatch):
-    verdict = {"ok": True, "correctness": 0.84, "aesthetics": 0.8, "good_enough": True}
+    verdict = {**_facets(), "ok": True, "correctness": 0.84, "aesthetics": 0.8, "good_enough": True}
     scorer = _rubric_scorer(monkeypatch, verdict)
     result = scorer.compute_score(extra_info={"bagel_corl": _rubric_payload(gen_rubric_weight=1.0)})
     assert result["sample_good_enough"] == [True]
@@ -191,7 +206,9 @@ def test_v2_rubric_failure_fails_closed(monkeypatch):
 
 
 def test_gen_rubric_weight_out_of_range_fails_loud(monkeypatch):
-    scorer = _rubric_scorer(monkeypatch, {"ok": True, "correctness": 0.8, "aesthetics": 0.8, "good_enough": True})
+    scorer = _rubric_scorer(
+        monkeypatch, {**_facets(), "ok": True, "correctness": 0.8, "aesthetics": 0.8, "good_enough": True}
+    )
     with pytest.raises(ValueError, match="gen_rubric_weight"):
         scorer.compute_score(extra_info={"bagel_corl": _rubric_payload(gen_rubric_weight=1.5)})
 
@@ -203,7 +220,7 @@ def test_unified_and_rubric_share_the_reward_router(monkeypatch):
 
     def fake_rubric(**kw):
         rubric_calls.append(kw["extra_info"])
-        return {"ok": True, "correctness": 0.8, "aesthetics": 0.6, "good_enough": False}
+        return {**_facets(), "ok": True, "correctness": 0.8, "aesthetics": 0.6, "good_enough": False}
 
     client = SimpleNamespace(call_reflect_vlm=fake_rubric)
     monkeypatch.setitem(sys.modules, "verl_omni.utils.reward_score.agentic_image_judge_client", client)
@@ -475,3 +492,17 @@ def test_plan_reference_roundtrip_from_breakdown_builder_to_reward():
         assert scorer._plan_reward(text, {"task_type": "plan"}) == 0.0
     finally:
         sys.modules.pop(name, None)
+
+
+def test_rubric_rejects_partial_facets(monkeypatch):
+    verdict = {**_facets(), "ok": True, "correctness": 0.8, "aesthetics": 0.6}
+    del verdict["aesthetics_scores"]["color"]
+    with pytest.raises(ValueError, match="failed to score"):
+        _rubric_scorer(monkeypatch, verdict).compute_score(extra_info={"bagel_corl": _rubric_payload()})
+
+
+def test_trusted_ca_uses_final_call_in_call_order():
+    first, last = sample("a", 0, 0.4), sample("b", 0, 0.8)
+    first.rm_judge = {"correctness": 0.2, "aesthetics": 0.2}
+    last.rm_judge = {"correctness": 0.8, "aesthetics": 0.6}
+    assert contract([last, first], num_gen_calls=2)["judge_ca"] == pytest.approx(0.7)

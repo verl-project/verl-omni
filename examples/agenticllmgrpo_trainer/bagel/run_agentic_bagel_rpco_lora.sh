@@ -53,6 +53,7 @@ if [[ "${REBUILD_UNICOT:-1}" == "1" || ! -f "$TRAIN_FILE" || ! -f "$VAL_FILE" ]]
   "${_PY}" -m verl_omni.utils.dataset.visual_reflection.build_unicot_agentic_rl \
       --breakdown_dir "$UNICOT_BREAKDOWN_DIR" \
       --reflection_dir "$UNICOT_REFLECTION_DIR" \
+      --train_output "$TRAIN_FILE" --val_output "$VAL_FILE" \
       --local_save_dir "$(dirname "$TRAIN_FILE")" \
       --mix_ratio "$UNICOT_MIX_RATIO" \
       --val_ratio "$UNICOT_VAL_RATIO" \
@@ -201,19 +202,17 @@ VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:-32}
 # A seeded balanced panel replaces the leading validation subset.
 VAL_PANEL_PER_TASK=${VAL_PANEL_PER_TASK:-24}
 if [[ "$VAL_PANEL_PER_TASK" -gt 0 ]]; then
-  VAL_PANEL_FILE="$(dirname "$VAL_FILE")/val_panel_${VAL_PANEL_PER_TASK}.parquet"
-  if [[ ! -f "$VAL_PANEL_FILE" || "$VAL_FILE" -nt "$VAL_PANEL_FILE" ]]; then
-    "${_PY}" "${_REPO_ROOT}/scripts/bagel_corl/build_eval_panel.py" \
-        --dataset "$VAL_FILE" \
-        --training-dataset "$TRAIN_FILE" \
-        --output "$VAL_PANEL_FILE" \
-        --per-task "$VAL_PANEL_PER_TASK" \
-        --seed "${VAL_PANEL_SEED:-42}" \
-        --drop-duplicate-prompts || {
-      echo "[ERROR] validation panel build failed (traceback above); set VAL_PANEL_PER_TASK=0 to skip it." >&2
-      exit 1
-    }
-  fi
+  VAL_PANEL_FILE="${RUN_DIR}/val_panel_${VAL_PANEL_PER_TASK}.parquet"
+  "${_PY}" "${_REPO_ROOT}/scripts/bagel_corl/build_eval_panel.py" \
+      --dataset "$VAL_FILE" \
+      --training-dataset "$TRAIN_FILE" \
+      --output "$VAL_PANEL_FILE" \
+      --per-task "$VAL_PANEL_PER_TASK" \
+      --seed "${VAL_PANEL_SEED:-42}" \
+      --drop-duplicate-prompts || {
+    echo "[ERROR] validation panel build failed (traceback above); set VAL_PANEL_PER_TASK=0 to skip it." >&2
+    exit 1
+  }
   VAL_FILE="$VAL_PANEL_FILE"
   VAL_MAX_SAMPLES=-1
 fi

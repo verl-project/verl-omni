@@ -72,7 +72,7 @@ _NATIVE_CALL_RE = re.compile(
     re.DOTALL,
 )
 _NAMED_OBJECT_START_RE = re.compile(r'\{\s*"(?:name|function)"\s*:')
-_TRAILING_JUNK_RE = re.compile(r"(?:<\|[^|]*?\|>|[^\w])*")
+_TRAILING_JUNK_RE = re.compile(r"(?:<\|[^|]*\|>|(?!<\|[^|]*\|>)[^\w])*")
 #: An in-turn "Short reflection: ..." tail the checkpoint appends to the diffusion prompt itself.
 _REFLECTION_TAIL_RE = re.compile(
     r"(?:^|(?<=[.!?\n]))\s*"

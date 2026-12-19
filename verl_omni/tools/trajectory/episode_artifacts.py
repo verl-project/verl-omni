@@ -74,7 +74,7 @@ def clear_latest_tool_image_for_active_rollout() -> None:
     """Clear the latest image lookup for the current owner."""
     state = current_episode()
     if state:
-        state.latest_image = None
+        state.set_latest_image(None)
 
 
 def count_live_generate_artifacts_for_active_rollout() -> int:

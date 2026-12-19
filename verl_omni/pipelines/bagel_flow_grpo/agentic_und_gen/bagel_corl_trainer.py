@@ -142,7 +142,6 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
 
     def _compute_old_log_prob(self, batch, metrics: dict):
         """UND: PPO V1 token old-logprob. GEN: diffusion V1 ``infer_actor_batch`` (required when K>0)."""
-        extra = self._extra_info(batch)
         gen_rows = self._gen_batch_from_step(batch)
         logger.info(
             "bagel_corl old_log_prob batch_rows=%d roles=%s gen_rows=%d",
@@ -161,9 +160,10 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
             metrics["gen/old_log_prob_recomputed"] = 0.0
             return super()._compute_old_log_prob(batch, metrics)
         old = gen_lane.gen_old_log_prob(proto, self._diffusion_v1_gen_lane(), self._gen_dispatch_divisor())
-        extra["bagel_corl_gen_old"] = old.batch
+        result = super()._compute_old_log_prob(batch, metrics)
+        self._extra_info(result)["bagel_corl_gen_old"] = old.batch
         metrics["gen/old_log_prob_recomputed"] = 1.0
-        return super()._compute_old_log_prob(batch, metrics)
+        return result
 
     def _compute_advantage(self, batch, metrics: dict):
         """Same step, separate tensors: GEN FlowGRPO -> ``extra['bagel_corl_gen']``; UND token GRPO via ``super``."""

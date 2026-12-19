@@ -30,6 +30,7 @@ def trusted_image_reward_fields(samples, *, num_gen_calls, autonomous_done=False
     Group first appearance is call chronology; seed order is explicit and stable.
     A failed/missing image score rejects the episode instead of fabricating signal.
     """
+    samples = list(samples)
     calls: dict[str, dict[int, float]] = {}
     call_indices: dict[str, Any] = {}
     for sample in samples:
@@ -55,6 +56,12 @@ def trusted_image_reward_fields(samples, *, num_gen_calls, autonomous_done=False
         if sorted(call_indices.values()) != list(range(num_gen_calls)):
             raise ValueError("V2 call indices must be unique and contiguous")
         calls = dict(sorted(calls.items(), key=lambda pair: call_indices[pair[0]]))
+    judge_ca = None
+    if calls:
+        final_uid = next(reversed(calls))
+        judges = [getattr(s, "rm_judge", None) for s in samples if str(s.gen_group_uid) == final_uid]
+        if all(judges):
+            judge_ca = sum((j["correctness"] + j["aesthetics"]) / 2 for j in judges) / len(judges)
     seed_scores = [[row[i] for i in sorted(row)] for row in calls.values()]
     means = [sum(row) / len(row) for row in seed_scores]
     first, final, best = (means[0], means[-1], max(means)) if means else (None, None, None)
@@ -62,6 +69,7 @@ def trusted_image_reward_fields(samples, *, num_gen_calls, autonomous_done=False
         "origin": TRUSTED_RM_SOURCE,
         "version": "v2",
         "call_means": means,
+        "judge_ca": judge_ca,
         "call_seed_scores": seed_scores,
         "image_reward_first": first,
         "image_reward_final": final,
