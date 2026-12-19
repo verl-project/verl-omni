@@ -235,6 +235,18 @@ def test_compute_policy_loss_flow_grpo() -> None:
         assert "actor/pg_clipfrac_higher" in pg_metrics
         assert "actor/pg_clipfrac_lower" in pg_metrics
 
+        deferred_loss, deferred_metrics = flow_grpo_loss.compute_loss(
+            old_log_prob=rollout_log_probs[:, step],
+            log_prob=current_log_probs[:, step].requires_grad_(),
+            advantages=advantages[:, step],
+            config=actor_config,
+            defer_metrics=True,
+        )
+        torch.testing.assert_close(deferred_loss, pg_loss, rtol=0, atol=0)
+        assert deferred_metrics.keys() == pg_metrics.keys()
+        assert all(value.ndim == 0 and not value.requires_grad for value in deferred_metrics.values())
+        assert {key: value.item() for key, value in deferred_metrics.items()} == pg_metrics
+
 
 def _dual_grpo_actor_config():
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
