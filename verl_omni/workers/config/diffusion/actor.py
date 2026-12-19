@@ -265,8 +265,10 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     strategy: str = "fsdp"
     grad_clip: float = 1.0
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
-    # Stage training inputs from CPU one timestep at a time.
+    # Stage training inputs from CPU instead of transferring the full trajectory.
     enable_timestep_staging: bool = False
+    # Maximum number of timesteps transferred together when staging is enabled.
+    timestep_staging_chunk_size: int = 1
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False

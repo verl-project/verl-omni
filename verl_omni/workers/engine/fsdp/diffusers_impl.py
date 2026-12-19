@@ -932,6 +932,38 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 raise ValueError(f"Timestep staging requires CPU inputs without gradients, got {key!r}.")
         return step_fields, shared_keys
 
+    def _iter_staged_steps(
+        self,
+        micro_batch: TensorDict,
+        step_fields: dict[str, int],
+        shared_keys: list[str],
+        num_steps: int,
+        chunk_size: int,
+    ) -> Iterator[TensorDict]:
+        """Yield timestep views whose shared storage must be treated as read-only."""
+        device = get_device_id()
+        shared = micro_batch.select(*shared_keys, strict=False).to(device)
+        trailing_endpoints = {}
+        for start in range(0, num_steps, chunk_size):
+            end = min(start + chunk_size, num_steps)
+            staged = {}
+            for key, width in step_fields.items():
+                previous = trailing_endpoints.pop(key, None)
+                first = start if previous is None else start + 1
+                staged[key] = micro_batch[key][:, first : end + width - 1].to(device)
+                if chunk_size > 1 and width == 2 and end < num_steps:
+                    trailing_endpoints[key] = staged[key][:, -1:].clone()
+                if previous is not None:
+                    staged[key] = torch.cat((previous, staged[key]), dim=1)
+                    del previous
+            for offset in range(end - start):
+                step_batch = shared.clone(recurse=False)
+                for key, width in step_fields.items():
+                    step_batch[key] = staged[key] if chunk_size == 1 else staged[key][:, offset : offset + width]
+                yield step_batch
+                del step_batch
+            del staged
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* shard
         ``(name, local_flat_shard, ShardSpec)`` instead of all-gathering full
@@ -1018,6 +1050,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         stage_inputs = tu.get_non_tensor_data(data, "enable_timestep_staging", default=False) and not forward_only
         if stage_inputs:
             step_fields, shared_keys = self._prepare_timestep_staging(data, timesteps_key)
+            chunk_size = tu.get_non_tensor_data(data, "timestep_staging_chunk_size", default=1)
+            if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+                raise ValueError("timestep_staging_chunk_size must be a positive integer.")
         num_timesteps = int(data[timesteps_key].shape[1])
         return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -1038,21 +1073,17 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         for micro_idx, micro_batch in enumerate(micro_batches):
             tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
             if stage_inputs:
-                shared_batch = micro_batch.select(*shared_keys, strict=False).to(get_device_id())
+                timestep_batches = self._iter_staged_steps(
+                    micro_batch, step_fields, shared_keys, num_timesteps, chunk_size
+                )
             else:
-                micro_batch = micro_batch.to(get_device_id())
+                timestep_batches = itertools.repeat(micro_batch.to(get_device_id()), num_timesteps)
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             # Forward and backward for each timestep
             with ctx:
-                for step in range(num_timesteps):
+                for step, step_batch in enumerate(timestep_batches):
                     is_last = micro_idx == n_micro - 1 and step == num_timesteps - 1
                     sync_ctx = self._gradient_sync_context(is_last_micro_batch=is_last) if defer_sync else nullcontext()
-                    if stage_inputs:
-                        step_batch = shared_batch.clone(recurse=False)
-                        for key, width in step_fields.items():
-                            step_batch[key] = micro_batch[key][:, step : step + width].to(get_device_id())
-                    else:
-                        step_batch = micro_batch
                     with sync_ctx:
                         loss, meta_info = self.forward_step(
                             step_batch,
@@ -1069,8 +1100,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                         meta_info_lst[key].append(val)
                     del step_batch
             output_lst.append(meta_info_lst)
-            if stage_inputs:
-                del shared_batch
+            del timestep_batches
 
         # postprocess and return
         return self.postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
