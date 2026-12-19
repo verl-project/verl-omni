@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import partial
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,8 +28,12 @@ from verl.utils.config import omega_conf_to_dataclass
 import verl_omni
 from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.diffusion.v1 import tq_utils, trainer_base
-from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS, DiffusionTrajectoryFieldsConfig
-from verl_omni.workers.diffusion_tq import materialize_diffusion_trajectory
+from verl_omni.workers.config.diffusion.model import (
+    DIFFUSION_TQ_CACHE_SCOPE,
+    DIFFUSION_TQ_KEYS,
+    DiffusionTrajectoryFieldsConfig,
+)
+from verl_omni.workers.diffusion_tq import DiffusionTrajectoryMaterializer, materialize_diffusion_trajectory
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -81,8 +85,12 @@ def storage(monkeypatch):
     return state
 
 
-def read_training_batch(projected=True):
-    trainer = SimpleNamespace(worker_side_trajectory=projected, tokenizer=SimpleNamespace(pad_token_id=0))
+def read_training_batch(projected=True, cache_bytes=0):
+    trainer = SimpleNamespace(
+        worker_side_trajectory=projected,
+        trajectory_cache_max_bytes=cache_bytes,
+        tokenizer=SimpleNamespace(pad_token_id=0),
+    )
     meta = KVBatchMeta(
         keys=["b_0_0", "a_0_0"],
         tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
@@ -188,7 +196,7 @@ def test_worker_entrypoints_keep_tensor_dict_rpc_contract(storage, method, proje
     worker = SimpleNamespace(
         actor=engine,
         ref=engine,
-        _trajectory_materializer=partial(materialize_diffusion_trajectory, fields=FIELDS),
+        _trajectory_materializer=DiffusionTrajectoryMaterializer(FIELDS),
         enable_routing_replay=True,
         config=SimpleNamespace(actor={}),
     )
@@ -203,9 +211,11 @@ def test_shared_actor_update_accepts_batches_without_diffusion_keys(storage, has
     materialized = batch.clone()
     materialized["deferred_input"] = torch.zeros(2, 3)
 
-    def materialize(data):
+    @contextmanager
+    def materialize(data, *, action):
         assert data is batch
-        return materialized
+        assert action == "update"
+        yield materialized
 
     def compute(data):
         assert data is (materialized if has_materializer else batch)
@@ -213,7 +223,7 @@ def test_shared_actor_update_accepts_batches_without_diffusion_keys(storage, has
 
     worker = SimpleNamespace(
         actor=SimpleNamespace(train_mini_batch=compute),
-        _trajectory_materializer=materialize if has_materializer else None,
+        _trajectory_materializer=SimpleNamespace(materialize=materialize) if has_materializer else None,
         enable_routing_replay=False,
         config=SimpleNamespace(actor={}),
     )
@@ -232,6 +242,117 @@ def ragged_storage(storage):
         [torch.ones(3, dtype=torch.long), torch.ones(2, dtype=torch.long)], layout=torch.jagged
     )
     return storage
+
+
+def _actor_worker(compute):
+    def run(data):
+        return compute(data)
+
+    engine = SimpleNamespace(infer_batch=run, train_mini_batch=run)
+    return SimpleNamespace(
+        actor=engine,
+        ref=engine,
+        _trajectory_materializer=DiffusionTrajectoryMaterializer(FIELDS),
+        enable_routing_replay=False,
+        config=SimpleNamespace(actor={}),
+    )
+
+
+def test_same_shard_reuses_trajectory_through_colocated_reference_and_update(ragged_storage):
+    data = read_training_batch(cache_bytes=4096).select_idxs([1, 0, 1])
+    shard = BatchData(data.to_tensordict()).chunk(chunks=1)[0]
+    consumed = []
+
+    def compute(batch):
+        assert DIFFUSION_TQ_CACHE_SCOPE not in batch.keys()
+        assert DIFFUSION_TQ_KEYS not in batch.keys()
+        consumed.append(batch)
+
+    worker = _actor_worker(compute)
+    ActorRolloutRefWorker.infer_actor_batch(worker, shard.clone(False))
+    ActorRolloutRefWorker.infer_ref_batch(worker, shard.clone(False))
+    update = shard.clone(False)
+    update["advantages"] = torch.full((3, 2), 2.0)
+    ActorRolloutRefWorker.update_actor(worker, update)
+    assert len(ragged_storage.reads) == 2
+    for batch in consumed:
+        torch.testing.assert_close(batch["all_latents"], ragged_storage.payload["all_latents"][[1, 0, 1]])
+        for actual, expected in zip(
+            batch["prompt_embeds"].unbind(),
+            (ragged_storage.payload["prompt_embeds"][i] for i in [1, 0, 1]),
+            strict=True,
+        ):
+            torch.testing.assert_close(actual, expected)
+    assert "advantages" not in consumed[0]
+    torch.testing.assert_close(consumed[2]["advantages"], update["advantages"])
+
+    ActorRolloutRefWorker.update_actor(worker, update)
+    assert len(ragged_storage.reads) == 3
+
+
+def test_different_reference_shard_does_not_displace_actor_trajectory(storage):
+    data = read_training_batch(cache_bytes=4096)
+    worker = _actor_worker(lambda batch: batch.select("all_latents"))
+    actor_shard = data.select_idxs([0]).to_tensordict()
+    ref_shard = data.select_idxs([1]).to_tensordict()
+    ActorRolloutRefWorker.infer_actor_batch(worker, actor_shard)
+    ref = ActorRolloutRefWorker.infer_ref_batch(worker, ref_shard)
+    update = ActorRolloutRefWorker.update_actor(worker, actor_shard)
+    assert len(storage.reads) == 3
+    torch.testing.assert_close(ref["all_latents"], storage.payload["all_latents"][1:])
+    torch.testing.assert_close(update["all_latents"], storage.payload["all_latents"][:1])
+
+
+@pytest.mark.parametrize("change", ["order", "duplicates", "scope", "shadowed", "mutation", "over_budget"])
+def test_actor_cache_refetches_incompatible_or_oversize_trajectory(storage, change):
+    data = read_training_batch(cache_bytes=1 if change == "over_budget" else 4096)
+
+    def infer(batch):
+        if change == "mutation":
+            batch["all_latents"].add_(100)
+
+    worker = _actor_worker(infer)
+    worker.actor.train_mini_batch = lambda data: data.select("all_latents")
+    ActorRolloutRefWorker.infer_actor_batch(worker, data.to_tensordict())
+    expected = storage.payload["all_latents"]
+    if change == "order":
+        data = data.select_idxs([1, 0])
+        expected = expected[[1, 0]]
+    elif change == "duplicates":
+        data = data.select_idxs([0, 0])
+        expected = expected[[0, 0]]
+    elif change == "scope":
+        storage.payload["all_latents"] = expected + 123
+        expected = storage.payload["all_latents"]
+        data = read_training_batch(cache_bytes=4096)
+    elif change == "shadowed":
+        expected = expected + 123
+        data.batch["all_latents"] = expected
+    worker_reads = len(storage.reads)
+    result = ActorRolloutRefWorker.update_actor(worker, data.to_tensordict())
+    assert len(storage.reads) == worker_reads + 1
+    torch.testing.assert_close(result["all_latents"], expected)
+
+
+@pytest.mark.parametrize("failure", ["infer_actor_batch", "update_actor"])
+def test_actor_cache_is_discarded_on_worker_failure(storage, failure):
+    batch = read_training_batch(cache_bytes=4096).to_tensordict()
+    worker = _actor_worker(lambda data: None)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("model failed")
+
+    if failure == "infer_actor_batch":
+        worker.actor.infer_batch = fail
+    else:
+        ActorRolloutRefWorker.infer_actor_batch(worker, batch)
+        worker.actor.train_mini_batch = fail
+    with pytest.raises(RuntimeError, match="model failed"):
+        getattr(ActorRolloutRefWorker, failure)(worker, batch)
+    assert len(storage.reads) == 2
+    worker.actor.train_mini_batch = lambda data: None
+    ActorRolloutRefWorker.update_actor(worker, batch)
+    assert len(storage.reads) == 3
 
 
 @pytest.mark.parametrize(
@@ -264,7 +385,9 @@ def test_invalid_mask_on_ragged_embeds_fails_closed(ragged_storage, mask):
         materialize_diffusion_trajectory(read_training_batch().to_tensordict(), FIELDS)
 
 
-@pytest.mark.parametrize("optional", [["all_latents"], ["all_timesteps"], [DIFFUSION_TQ_KEYS], [""]])
+@pytest.mark.parametrize(
+    "optional", [["all_latents"], ["all_timesteps"], [DIFFUSION_TQ_KEYS], [DIFFUSION_TQ_CACHE_SCOPE], [""]]
+)
 def test_invalid_field_groups_rejected_during_config_construction(optional):
     with pytest.raises(ValueError, match="distinct non-empty names|driver-owned"):
         DiffusionTrajectoryFieldsConfig(required=["all_latents"], optional=optional)
@@ -274,6 +397,9 @@ def test_invalid_field_groups_rejected_during_config_construction(optional):
     "overrides, message",
     [
         (["trainer.v1.worker_side_trajectory=bad"], "must be a boolean"),
+        (["trainer.v1.trajectory_cache_max_bytes=-1"], "must be a non-negative integer"),
+        (["trainer.v1.trajectory_cache_max_bytes=true"], "must be a non-negative integer"),
+        (["trainer.v1.trajectory_cache_max_bytes=1"], "requires worker_side_trajectory=true"),
         (["trainer.v1.worker_side_trajectory=true", "trainer.v1.trainer_mode=separate_async"], "trainer_mode=sync"),
         (["trainer.v1.worker_side_trajectory=true", "reward.reward_model.enable=true"], "rollout-side rewards"),
         (["trainer.v1.worker_side_trajectory=true", "distillation.enabled=true"], "no teacher"),
