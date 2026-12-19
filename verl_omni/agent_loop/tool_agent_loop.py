@@ -91,6 +91,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         )
         self._agent_data: AgentData | None = None
         self._forced_reflection_turns: set[int] = set()
+        self._plan_cue_index: int | None = None
         state = current_episode()
         if state is None or state.artifact_relpath != self._agentic_trajectory_relpath:
             state = EpisodeState(
@@ -104,8 +105,14 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             # The RPCO reward trusts tool outcomes only from these runtime-owned messages.
             if self._agent_data is None:
                 raise RuntimeError("Cannot export runtime trajectory messages: agent data was not initialized")
+            reward_messages = self._agent_data.messages
+            forced_turns = self._forced_reflection_turns
+            cue = self._plan_cue_index
+            if cue is not None:
+                reward_messages = reward_messages[:cue] + reward_messages[cue + 1 :]
+                forced_turns = {turn - 1 if turn > cue else turn for turn in forced_turns}
             output.extra_fields["trajectory_messages"] = runtime_trajectory_messages(
-                self._agent_data.messages, forced_reflection_turns=self._forced_reflection_turns
+                reward_messages, forced_reflection_turns=forced_turns
             )
             output.extra_fields.pop("_forced_generate_prompt", None)
             output.extra_fields.setdefault("forced_reflection", False)
@@ -397,6 +404,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             )
             if len(mask) >= self.response_length:
                 return AgentState.TERMINATED
+            self._plan_cue_index = len(messages) - 1
             agent_data.messages = messages
             agent_data.prompt_ids = merged.token_ids
             agent_data.response_mask = mask

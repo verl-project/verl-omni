@@ -484,10 +484,13 @@ def test_exported_messages_authenticate_a_hermes_rollout_for_the_rpco_reward():
 
 
 @pytest.mark.asyncio
-async def test_run_publishes_runtime_trajectory_messages(monkeypatch):
+@pytest.mark.parametrize("with_plan", [False, True])
+async def test_run_publishes_runtime_trajectory_messages(monkeypatch, with_plan):
     from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 
     messages = _hermes_rollout_messages()[:-1]
+    if with_plan:
+        messages.insert(2, {"role": "assistant", "content": "1. Draw the poster.\n2. Add the title."})
 
     async def fake_pending(self, agent_data, sampling_params):
         return None
@@ -497,6 +500,9 @@ async def test_run_publishes_runtime_trajectory_messages(monkeypatch):
 
     async def fake_run(self, sampling_params, **kwargs):
         agent_data = _agent_data(messages)
+        if with_plan:
+            self._plan_cue_index = 3
+            agent_data.messages.insert(3, {"role": "user", "content": "Generate the image using the complete plan."})
         await self._handle_pending_state(agent_data, sampling_params)
         await self._handle_processing_tools_state(agent_data)
         agent_data.messages.append({"role": "assistant", "content": "Done."})

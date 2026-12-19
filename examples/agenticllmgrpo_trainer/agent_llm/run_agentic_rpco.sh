@@ -70,7 +70,8 @@ VAL_FILE="${VAL_FILE:-${AGENTIC_E2E_RUN_DIR}/data/val.parquet}"
 # Set MLFLOW_TRACE_BACKEND="" to disable MLflow tracing and omit "mlflow" from trainer.logger.
 MLFLOW_TRACE_BACKEND="${MLFLOW_TRACE_BACKEND-mlflow}"
 MLFLOW_TRACE_EXPERIMENT="${MLFLOW_TRACE_EXPERIMENT:-${WANDB_PROJECT:-verl_omni_agentic}}"
-MLFLOW_TRACKING_URI="${MLFLOW_TRACKING_URI:-sqlite:///${AGENTIC_E2E_ROOT}/mlflow/${EXPERIMENT_NAME}.db}"
+DEFAULT_MLFLOW_URI="sqlite:///${AGENTIC_E2E_ROOT}/mlflow/${EXPERIMENT_NAME}.db"
+MLFLOW_TRACKING_URI="${MLFLOW_TRACKING_URI:-$DEFAULT_MLFLOW_URI}"
 TRACE_MAX_SAMPLES_PER_STEP_PER_WORKER="${TRACE_MAX_SAMPLES_PER_STEP_PER_WORKER:-5}"
 export MLFLOW_TRACE_BACKEND MLFLOW_TRACKING_URI
 
@@ -91,7 +92,12 @@ mlflow.set_experiment(experiment)
 print(f"[INFO] MLflow trace store ready (experiment={experiment})", flush=True)
 PY
   echo "[INFO] View traces with:"
-  echo '       mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"'
+  if [[ "$MLFLOW_TRACKING_URI" == "$DEFAULT_MLFLOW_URI" ]]; then
+    printf '       mlflow ui --backend-store-uri %q\n' "$DEFAULT_MLFLOW_URI"
+  else
+    echo '       Set MLFLOW_TRACKING_URI in the UI shell to the same custom URI, then run'
+    echo '       mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"'
+  fi
   echo "       then open the '${MLFLOW_TRACE_EXPERIMENT}' experiment's Traces tab"
   TRAINER_LOGGER='["console","wandb","mlflow"]'
   TRACE_ARGS+=(

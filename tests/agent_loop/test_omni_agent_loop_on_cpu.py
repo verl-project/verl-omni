@@ -468,6 +468,11 @@ def test_live_rollout_identity_and_nested_tool_markup():
     from verl_omni.utils.agentic.image_gen_rollout_dump import _resolve_sample_relpath
     from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
 
+    for suffix, expected in [("", 0), (".02", 2)]:
+        path = f"sample_poster.03{suffix}"
+        assert _resolve_sample_relpath(
+            i=0, sample_index="poster.03", sample_key="poster.03", rollout_counts={}, live_relpaths=[path], step_i=1
+        ) == (path, "poster.03", expected)
     for name, key, n in [("sample_7", "7", 0), ("sample_poster-a.03", "poster-a", 3)]:
         assert _resolve_sample_relpath(
             i=0, sample_index=7, sample_key="7", rollout_counts={"7": 2}, live_relpaths=[name], step_i=1
@@ -495,7 +500,12 @@ def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
 
     monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
     worker = omni_agent_loop.OmniAgentLoopWorkerTQImpl.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    dumped = []
+    worker.tokenizer = None
+    monkeypatch.setattr(omni_agent_loop, "dump_rollout_artifacts", lambda **kw: dumped.append(kw["outputs"]))
     for validate in [True, False]:
         rows = [SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": v}) for v in (1, 0)]
-        asyncio.run(worker._agent_loop_postprocess(rows, validate))
+        asyncio.run(worker._agent_loop_postprocess(rows, validate, _agentic_trajectory_relpath="sample_7.00"))
+    assert len(dumped) == 1
+    assert [row.response_mask for row in dumped[0]] == [[1, 0], [1, 0]]
     assert seen == [[[1, 0], [1, 0]], [[1, 0], [0, 0]]]

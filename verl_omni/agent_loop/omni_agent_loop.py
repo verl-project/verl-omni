@@ -335,10 +335,14 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> None:
         """Put outputs into TransferQueue, then dump per-rollout monitoring files."""
+        monitoring_rows = []
         if not validate:
             for row in output if isinstance(output, list) else [output]:
                 if row.extra_fields.get("rollout_valid") == 0:
+                    monitoring_rows.append(copy.copy(row))
                     row.response_mask = [0] * len(row.response_mask)
+                else:
+                    monitoring_rows.append(row)
         await super()._agent_loop_postprocess(output, validate, **kwargs)
         if validate:
             return
@@ -355,7 +359,7 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
                 relpath=str(relpath),
                 sample_index=kwargs.get("index"),
                 raw_prompt=kwargs.get("raw_prompt"),
-                outputs=output,
+                outputs=monitoring_rows,
             )
         except Exception as exc:  # noqa: BLE001 - monitoring never blocks training
             logger.warning("Failed to dump agentic rollout artifacts: %s", exc)

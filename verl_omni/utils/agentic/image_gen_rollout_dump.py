@@ -171,9 +171,13 @@ def _row_has_generate(*, valid: Any, has_gen: Any, n_gen: Any, index: int) -> bo
     return True
 
 
-def _sample_index_from_relpath(relpath: str) -> int | None:
-    match = _SAMPLE_RELPATH_RE.fullmatch(Path(relpath).name)
-    return int(match.group(1)) if match and match.group(1).lstrip("-").isdigit() else None
+def _sample_identity(relpath: str, sample_index: Any) -> tuple[str, int] | None:
+    name = Path(relpath).name
+    base = build_trajectory_relpath(step=None, sample_index=sample_index, rollout_n=0, validate=True)
+    if name == Path(base).name:
+        return name.removeprefix("sample_"), 0
+    match = _SAMPLE_RELPATH_RE.fullmatch(name)
+    return (match.group(1), int(match.group(2) or 0)) if match else None
 
 
 def _row_task_type(values: Any, index: int) -> str:
@@ -206,10 +210,9 @@ def _resolve_sample_relpath(
             live_relpath = None
     if live_relpath:
         relpath = live_relpath
-        match = _SAMPLE_RELPATH_RE.fullmatch(Path(relpath).name)
-        if match:
-            sample_key = match.group(1)
-            rollout_n = int(match.group(2)) if match.group(2) is not None else 0
+        identity = _sample_identity(relpath, sample_index)
+        if identity:
+            sample_key, rollout_n = identity
         else:
             rollout_n = rollout_counts.get(sample_key, 0)
     else:
@@ -444,9 +447,8 @@ def dump_raw_rollouts(
                 validate=validate,
             )
             rollout_counts[sample_key] = max(rollout_counts.get(sample_key, 0), int(rollout_n) + 1)
-            relpath_index = _sample_index_from_relpath(relpath)
-            if relpath_index is not None:
-                sample_index = relpath_index
+            if sample_key.lstrip("-").isdigit():
+                sample_index = int(sample_key)
             user_prompt = last_user_prompt(raw_prompts[i]) if raw_prompts is not None else ""
             prompt_ids = None
             if "prompts" in output.batch:
@@ -631,8 +633,8 @@ def dump_rollout_artifacts(
         monitor_dir.mkdir(parents=True, exist_ok=True)
 
         name = Path(relpath).name
-        match = _SAMPLE_RELPATH_RE.fullmatch(name)
-        rollout_n = int(match.group(2)) if (match and match.group(2) is not None) else 0
+        identity = _sample_identity(relpath, sample_index)
+        rollout_n = identity[1] if identity else 0
 
         user_prompt = last_user_prompt(raw_prompt) if raw_prompt is not None else ""
         rollout_turns = split_rollout_turns(response_ids, response_mask, tokenizer, prompt_ids=prompt_ids)
