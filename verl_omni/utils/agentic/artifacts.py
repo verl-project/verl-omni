@@ -28,6 +28,7 @@ __all__ = [
     "build_artifact_id",
     "build_trajectory_relpath",
     "clear_run_artifacts",
+    "project_relpath",
     "project_root",
     "resolve_rollout_images_root",
     "get_run_name",
@@ -157,3 +158,12 @@ def build_trajectory_relpath(*, step: int | None, sample_index: object | None, r
     step_part = f"step_{step_i:06d}" if step_i >= 0 else "step_unknown"
     sample_part = f"sample_{_sanitize_sample_index(sample_index)}.{int(rollout_n):02d}"
     return f"{step_part}/{sample_part}"
+
+
+def project_relpath(path: str | Path) -> str:
+    """Render ``path`` relative to the project root, or absolute when outside it."""
+    resolved = Path(path).expanduser().resolve()
+    try:
+        return resolved.relative_to(project_root()).as_posix()
+    except ValueError:
+        return str(resolved)
