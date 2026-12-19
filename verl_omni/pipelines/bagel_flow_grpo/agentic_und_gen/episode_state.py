@@ -34,10 +34,8 @@ class EpisodeSpec:
 
     und_decode: Callable[..., Any]
     generate_tool: BagelGenerateImageTool
-    score_fn: Callable[[list[GenSample]], Any] | None
-    build_judge_text_fn: Callable[[list[GenSample]], Any] | None
+    score_fn: Callable[[list[GenSample]], Any]
     max_und_turns: int
-    non_image_reward: float | None
     good_enough_threshold: float | None
     planned_images: int
     active_user_prompt: str
@@ -50,7 +48,7 @@ class EpisodeTranscript:
         self,
         *,
         prompt_ids: list[int],
-        tokenizer: Any | None,
+        tokenizer: Any,
         max_context_tokens: int | None,
         max_response_tokens: int | None,
     ):
@@ -83,11 +81,8 @@ class EpisodeTranscript:
             return True
         return self.max_context_tokens is not None and self.context_len >= self.max_context_tokens
 
-    def encode(self, text: str, *, fallback_ids: list[int] | None = None) -> list[int]:
-        """Tokenize ``text``; without a tokenizer, the caller-provided fallback ids are used."""
-        if self.tokenizer is not None:
-            return list(self.tokenizer.encode(text, add_special_tokens=False))
-        return list(fallback_ids or [])
+    def encode(self, text: str) -> list[int]:
+        return list(self.tokenizer.encode(text, add_special_tokens=False))
 
     def append_response(self, tokens: Any, mask_value: int, log_probs: Any | None = None) -> None:
         """Extend the episode with ``tokens`` (mask 1 = policy, 0 = forced/environment)."""
@@ -107,10 +102,10 @@ class EpisodeTranscript:
                 self._has_policy_log_probs = True
         self.log_probs.extend(score if score is not None else [0.0] * len(token_list))
 
-    def append_env_turn(self, body: str, policy_text: str, fallback_ids: list[int], *, turn: int) -> None:
+    def append_env_turn(self, body: str, policy_text: str, *, turn: int) -> None:
         """Answer the policy's tool call with a ``<tool_response>`` user turn (mask 0)."""
         close = "" if policy_text.rstrip().endswith(IM_END) else IM_END
-        obs_ids = self.encode(close + TOOL_RESPONSE_TEMPLATE.format(body=body), fallback_ids=fallback_ids)
+        obs_ids = self.encode(close + TOOL_RESPONSE_TEMPLATE.format(body=body))
         if obs_ids:
             self.append_response(obs_ids, 0)
         self.trace.append({"record": "env_obs", "turn": turn, "text": body})

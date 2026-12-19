@@ -79,3 +79,37 @@ def test_an_unrelated_key_is_never_published():
     """``extra`` carries the whole lane state; only the allowlist reaches the step log."""
     extra = {"bagel_corl_gen": {"advantages": 1}, "raw_prompt": ["secret"], "episode/K": 2.0}
     assert step_metric_keys(extra) == ["episode/K"]
+
+
+def test_flat_and_nested_rewards_share_dimensions_and_credit_counts():
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.episode_metrics import TRAIN_REWARD_DIM_KEYS
+    from verl_omni.utils.reward_score.bagel_corl_multidim_reward import REWARD_COMPONENTS
+
+    assert set(TRAIN_REWARD_DIM_KEYS) == set(REWARD_COMPONENTS)
+    rows = [
+        _record(0.8, True, {"reward_image": 0.6, "reward_done": 1}),
+        {"fields": {"und_reward": 0.0, "used_image_credit": False, "reward_extra_info": {"reward_image": 1.0}}},
+        _record("bad", True, {"reward_image": "bad"}),
+        {"fields": {"und_reward": 0.9}},
+    ]
+    metrics = aggregate_reward_breakdown_metrics(rows)
+    assert metrics["bagel_corl/reward_dim/image/mean"] == 0.8
+    assert metrics["bagel_corl/reward_dim/image/min"] == 0.6
+    assert metrics["bagel_corl/reward_dim/image/max"] == 1.0
+    assert metrics["bagel_corl/reward_dim/done/mean"] == 1
+    assert metrics["bagel_corl/reward_valid/count"] == metrics["bagel_corl/reward_no_image/count"] == 1
+    assert metrics["bagel_corl/reward_no_image/mean"] == 0
+
+
+def test_training_reward_precedence_and_missing_fields():
+    import pytest
+
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.episode_metrics import und_record_field_keys
+
+    assert aggregate_reward_breakdown_metrics([]) == {}
+    for rm, tokens, expected in [([0.2, 0.5], [0.1], 0.7), ("bad", [0.3, 0.2], 0.5), (None, None, 0.9)]:
+        fields = dict(rm_scores=rm, token_level_scores=tokens, und_reward=0.9, used_image_credit=True)
+        metrics = aggregate_reward_breakdown_metrics([{"fields": fields}])
+        assert metrics == {"bagel_corl/reward_valid/mean": pytest.approx(expected), "bagel_corl/reward_valid/count": 1}
+        assert und_record_field_keys([fields], limit=2) == ["rm_scores", "token_level_scores"]
+    assert und_record_field_keys([{"fields": None}]) == []
