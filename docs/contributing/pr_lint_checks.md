@@ -24,10 +24,10 @@ a title or body edit reruns this lint without a label; accelerator
 runs admitted under an earlier title are not revoked by a retitle and re-evaluate it at their next
 label event. A local run without `PR_TITLE` set applies no refactor exemption).
 A pin bump is a PR that touches a dependency pin (`.github/*_pin.txt`, the dependency tables of
-`pyproject.toml`, where a new or removed optional-dependency extra does not count but a version
-change inside an extra present in both revisions does — `docker/Dockerfile.*`,
+`pyproject.toml`, where a new or removed optional-dependency extra or dependency group does not count but
+a version change inside an entry present in both revisions does — `docker/Dockerfile.*`,
 `uv.lock`, or a `requirements*.txt` at the root, under `docker/` or under `tests/`). The scope rules
-`VO023`, `VO025` and `VO026` apply the same two exemptions without the lint-configuration restriction.
+`VO023` and `VO025` to `VO029` apply the same two exemptions without the lint-configuration restriction.
 
 The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
 branch regardless of labels. Review the changes going into each commit with
@@ -63,7 +63,7 @@ The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
 `check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`,
 `check_ci_policy.py`).
 
-### Python Architecture & Contract Rules (`VO001`–`VO026`)
+### Python Architecture & Contract Rules (`VO001`–`VO029`)
 
 | Codes | Scope | Enforced Contract |
 | --- | --- | --- |
@@ -81,6 +81,7 @@ The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
 | `VO020`, `VO021`, `VO022` | Engine, agent-loop and trainer registration | Algorithm and model PRs extend the existing engine, agent loop and trainer through registered adapters and hooks; a new engine class, agent-loop module or trainer class is an infrastructure change with its own RFC, and joins the allowlist in `check_ast_rules.py` in a prerequisite PR that cites it. `VO020` sees `EngineRegistry.register` anywhere under `verl_omni/`; `VO021` sees every module under `verl_omni/agent_loop/` other than `SHARED_AGENT_LOOP_MODULES` and every `verl_omni/experimental/*agent_loop*.py` other than `EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES`; `VO022` sees `Trainer`, `TrainerV<n>`, `TaskRunner` and `TaskRunnerV<n>` names and subclasses of the listed trainers, and skips the entry-point task runners in `TRAINER_NAME_EXEMPT_CLASSES` by name only, so a subclass of one still fails. |
 | `VO023`, `VO024` | `verl_omni/workers/engine_workers.py`, `omni_engine_workers.py` | An algorithm or model PR does not edit the shared engine worker: a generic, opt-in worker interface lands first in its own PR (`VO023`), and worker code stays free of algorithm names (`VO024`, one finding per reference; the references already on `main` are frozen by the baseline). |
 | `VO025`, `VO026` | Shared engine worker diffs | A mostly-moved (re-indentation excluded) or large (over 60 changed lines) worker diff does not travel with other `verl_omni/` changes: it lands in its own PR, separate from the mechanism that uses it. Pin bumps and `refactor` PRs are exempt from `VO023`, `VO025` and `VO026`. |
+| `VO027`, `VO028`, `VO029` | PR scope across engines, adapters and the shared core | Backend engines are decoupled: a PR edits at most one of `workers/engine/{fsdp, megatron, veomni}/` (`VO027`, one finding per backend file). A model or algorithm PR edits its adapter package without the shared core — `verl_omni/workers/`, `trainer/`, `agent_loop/`, except the config dataclasses and YAML under `workers/config/` and `trainer/config/` and the loss and advantage registries `diffusion_algos.py` and `omni_algos.py`; the core change lands first as its own generic, default-off PR (`VO028`, one finding per core file, deletions included). A `perf` PR edits no adapter package (`VO029`, one finding per adapter file). Pin bumps and `refactor` PRs are exempt. |
 
 ### Isolated Ruff Rules
 

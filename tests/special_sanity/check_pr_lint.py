@@ -29,7 +29,7 @@ from importlib.util import resolve_name
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from check_ast_rules import SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
+from check_ast_rules import CORE_DIRECTORIES, SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
 from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
@@ -58,8 +58,18 @@ DEPENDENCY_TABLES = (
     ("tool", "uv", "override-dependencies"),
     ("tool", "uv", "constraint-dependencies"),
 )
+_NAMED_TABLE_INDEXES = tuple(
+    DEPENDENCY_TABLES.index(table) for table in (("project", "optional-dependencies"), ("dependency-groups",))
+)
 WORKER_DIFF_BUDGET = 60
 _MOVED_LINE_MINIMUM = 10
+ENGINE_BACKEND_PREFIXES = tuple(f"verl_omni/workers/engine/{backend}/" for backend in ("fsdp", "megatron", "veomni"))
+SHARED_CORE_EXEMPT_PREFIXES = ("verl_omni/workers/config/", "verl_omni/trainer/config/")
+SHARED_CORE_EXEMPT_FILES = {
+    "verl_omni/trainer/diffusion/diffusion_algos.py",
+    "verl_omni/trainer/omni/omni_algos.py",
+}
+_TITLE_CORE_RE = re.compile(r"^\[(?P<modules>[a-z_,\s]+)\]\s+(?P<type>[a-z]+)\s*:", re.IGNORECASE)
 
 
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -470,12 +480,19 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
     return tuple(tables)
 
 
+def _named_table_changed(before: tuple, after: tuple, index: int) -> bool:
+    """True when an entry present in both revisions of a named dependency table differs."""
+    before_table = before[index] if isinstance(before[index], dict) else {}
+    after_table = after[index] if isinstance(after[index], dict) else {}
+    return any(before_table[name] != after_table[name] for name in set(before_table) & set(after_table))
+
+
 def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     """True when a dependency table differs; lint and tool configuration changes do not count.
 
-    A new or removed optional-dependency extra is a feature's own dependency group, not a pin
-    bump: the table is compared over the extras present in both revisions, so a version change
-    inside an existing extra still counts next to an added or removed one.
+    A new or removed optional-dependency extra or dependency group is a feature's own dependency set, not a
+    pin bump: those tables are compared over the entries present in both revisions, so a version change
+    inside an existing entry still counts next to an added or removed one.
     """
     before = _dependency_tables(ancestor, root)
     if before is None:
@@ -483,21 +500,26 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     after = _dependency_tables(head, root)
     if after is None:
         return False
-    before_extras = before[1] if isinstance(before[1], dict) else {}
-    after_extras = after[1] if isinstance(after[1], dict) else {}
-    common = sorted(set(before_extras) & set(after_extras))
-    if any(before_extras[name] != after_extras[name] for name in common):
+    if any(_named_table_changed(before, after, index) for index in _NAMED_TABLE_INDEXES):
         return True
-    before = (*before[:1], None, *before[2:])
-    after = (*after[:1], None, *after[2:])
+    before = tuple(None if index in _NAMED_TABLE_INDEXES else table for index, table in enumerate(before))
+    after = tuple(None if index in _NAMED_TABLE_INDEXES else table for index, table in enumerate(after))
     return before != after
+
+
+def title_parts(title: str | None) -> tuple[frozenset[str], str]:
+    """Return the lower-cased module set and type of a ``[{modules}] {type}:`` title, or empty values."""
+    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", (title or "").strip(), count=1, flags=re.IGNORECASE)
+    core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
+    match = _TITLE_CORE_RE.match(core)
+    if match is None:
+        return frozenset(), ""
+    return frozenset(re.findall(r"[a-z_]+", match.group("modules").lower())), match.group("type").lower()
 
 
 def is_refactor(title: str | None) -> bool:
     """True when a PR title's type is ``refactor``; such a PR lands atomically like a pin bump."""
-    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", (title or "").strip(), count=1, flags=re.IGNORECASE)
-    core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
-    return re.match(r"^\[[a-z_,\s]+\]\s+refactor\s*:", core, flags=re.IGNORECASE) is not None
+    return title_parts(title)[1] == "refactor"
 
 
 def is_exempt_pr(ancestor: str, head: str, root: str | None = None, title: str | None = None) -> bool:
@@ -561,15 +583,9 @@ def _worker_scope_findings(
     bundled = any(
         path.startswith("verl_omni/") and path not in WORKER_FILES and path not in renamed_workers for path in paths
     )
-    algorithm_pipelines = {
-        PurePosixPath(path).parts[2]
-        for path in paths
-        if path.startswith("verl_omni/pipelines/")
-        and len(PurePosixPath(path).parts) > 3
-        and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
-    }
+    adapters = _adapter_paths(paths)
     for path in touched:
-        if algorithm_pipelines:
+        if adapters:
             yield (
                 path,
                 Finding(
@@ -680,6 +696,66 @@ def _new_file_findings(
             yield path, finding
 
 
+def _adapter_paths(paths: list[str]) -> list[str]:
+    """Return the changed files inside pipeline packages that hold model or algorithm adapters."""
+    return [
+        path
+        for path in paths
+        if path.startswith("verl_omni/pipelines/")
+        and len(PurePosixPath(path).parts) > 3
+        and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
+    ]
+
+
+def _pr_scope_findings(paths: list[str]) -> Iterator[tuple[str, Finding]]:
+    """Yield the rules that keep backend engines, adapters and the shared core in separate PRs."""
+    backend_files = [path for path in paths if path.startswith(ENGINE_BACKEND_PREFIXES)]
+    if len({PurePosixPath(path).parts[3] for path in backend_files}) >= 2:
+        for path in backend_files:
+            yield (
+                path,
+                Finding(
+                    1,
+                    "VO027",
+                    "Backend engines are decoupled: a PR edits at most one of workers/engine/{fsdp, megatron, "
+                    "veomni}. Put what they share in a shared engine module or a DiffusionModelBase hook and land "
+                    "that in its own PR; a change that must span backends is a refactor PR with an RFC.",
+                ),
+            )
+    adapters = _adapter_paths(paths)
+    if not adapters:
+        return
+    core_files = [
+        path
+        for path in paths
+        if path.startswith(CORE_DIRECTORIES)
+        and not path.startswith(SHARED_CORE_EXEMPT_PREFIXES)
+        and path not in SHARED_CORE_EXEMPT_FILES
+    ]
+    for path in core_files:
+        yield (
+            path,
+            Finding(
+                1,
+                "VO028",
+                "A model or algorithm PR edits its adapter package without the shared core: land the core "
+                "change first as its own generic, default-off PR that names the models and algorithms exercising "
+                "it, then build the adapter on it.",
+            ),
+        )
+    if "perf" in title_parts(os.environ.get(PR_TITLE_ENV))[0]:
+        for path in adapters:
+            yield (
+                path,
+                Finding(
+                    1,
+                    "VO029",
+                    "A perf PR is a generic change and edits no adapter package: a speed-up inside one adapter "
+                    "ships as that model's own PR without the perf module.",
+                ),
+            )
+
+
 def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator[tuple[str, Finding]]:
     changed = list(_changed_files(ancestor, head, root=root))
     for previous, path in changed:
@@ -705,8 +781,11 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
     paths = _changed_paths(ancestor, head, root=root)
-    if any(path in WORKER_FILES for path in paths) and not is_exempt_pr(ancestor, head, root=root):
+    if is_exempt_pr(ancestor, head, root=root):
+        return
+    if any(path in WORKER_FILES for path in paths):
         yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
+    yield from _pr_scope_findings(paths)
 
 
 def main() -> int:

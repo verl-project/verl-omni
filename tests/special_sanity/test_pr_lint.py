@@ -43,6 +43,10 @@ WORKER_PATH = "verl_omni/workers/engine_workers.py"
 OMNI_WORKER_PATH = "verl_omni/workers/omni_engine_workers.py"
 ALGORITHM_PIPELINE = "verl_omni/pipelines/dpo_demo/adapter.py"
 MECHANISM_PATH = "verl_omni/trainer/example.py"
+FSDP_ENGINE_PATH = "verl_omni/workers/engine/fsdp/diffusers_impl.py"
+VEOMNI_ENGINE_PATH = "verl_omni/workers/engine/veomni/diffusion_impl.py"
+MEGATRON_ENGINE_PATH = "verl_omni/workers/engine/megatron/omni_impl.py"
+SHARED_ENGINE_PATH = "verl_omni/workers/engine/lora_export.py"
 PIN_FILE = ".github/verl_pin.txt"
 BASE_WORKER = b"def run():\n    pass\n"
 WORKER_EDIT = BASE_WORKER + b"\n\ndef capability():\n    return True\n"
@@ -88,6 +92,26 @@ def _worker_pr(repo: Path, base_worker: bytes, head_worker: bytes, companions: d
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
     return base, _commit(repo)
+
+
+def _write_files(repo: Path, files: dict[str, bytes]) -> None:
+    for name, source in files.items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source)
+
+
+def _scope_pr(repo: Path, files: dict[str, bytes], changes: dict[str, bytes]) -> tuple[str, str]:
+    """Commit ``files`` as the base, then ``changes`` on top; return (base, head)."""
+    _git(repo, "init", "-q")
+    _write_files(repo, files)
+    base = _commit(repo)
+    _write_files(repo, changes)
+    return base, _commit(repo)
+
+
+def _reported_codes(stdout: str, code: str) -> set[str]:
+    return {line.split("'")[1] for line in stdout.splitlines() if f" {code} " in line}
 
 
 def _staged_env() -> dict[str, str]:
@@ -359,6 +383,7 @@ def test_staged_example_is_checked_without_executing_head_code(tmp_path: Path) -
 def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     (tmp_path / "base.txt").write_text("base", encoding="utf-8")
+    _write_files(tmp_path, {CORE_PATH: b"model.run()\n"})
     base = _commit(tmp_path)
     changes = {
         CORE_PATH: ('if model == "qwen_image":\n    model.run()\n', "model.run()\n"),
@@ -400,7 +425,7 @@ def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source, encoding="utf-8")
     head = _commit(tmp_path)
-    expected_codes = {"VO003", "VO008", "VO009", "VO010", "VO011", "VO012", "VO013", "VO014"}
+    expected_codes = {"VO003", "VO008", "VO009", "VO010", "VO011", "VO012", "VO013", "VO014", "VO028"}
     expected_codes.update({"EX001", "EX002", "EX003", "EX004", "EX005", "EX006"})
     result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 1, result.stdout + result.stderr
@@ -689,6 +714,9 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
     ),
     "VO025": (WORKER_PATH, BETA + ALPHA, WORKER_PATH, ALPHA + BETA + b"def gamma():\n    return 1\n"),
     "VO026": (WORKER_PATH, BASE_WORKER + _numbered_block("gamma", 61), WORKER_PATH, WORKER_EDIT),
+    "VO027": (FSDP_ENGINE_PATH, b"FSDP = 2\n", VEOMNI_ENGINE_PATH, b"VEOMNI = 1\n"),
+    "VO028": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", CORE_PATH, b"TRAINER = 1\n"),
+    "VO029": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", ALGORITHM_PIPELINE, b"ADAPTER = 1\n"),
     "CM001": (
         CORE_PATH,
         b"# Added handling for input\nvalue = 1\n",
@@ -768,6 +796,17 @@ _WORKER_DIFF_COMPANIONS: dict[str, dict[str, bytes]] = {
     "VO025": {MECHANISM_PATH: b"MECHANISM = True\n"},
     "VO026": {MECHANISM_PATH: b"MECHANISM = True\n"},
 }
+_SCOPE_PR_BASE: dict[str, dict[str, bytes]] = {
+    "VO027": {FSDP_ENGINE_PATH: b"FSDP = 1\n", VEOMNI_ENGINE_PATH: b"VEOMNI = 1\n"},
+    "VO028": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"},
+    "VO029": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"},
+}
+_SCOPE_PR_HEAD: dict[str, dict[str, bytes]] = {
+    "VO027": {VEOMNI_ENGINE_PATH: b"VEOMNI = 2\n"},
+    "VO028": {CORE_PATH: b"TRAINER = 2\n"},
+    "VO029": {},
+}
+_SCOPE_PR_TITLE = {"VO027": "", "VO028": "", "VO029": "[trainer, perf] feat: faster rollout"}
 
 
 def _declared_rule_codes() -> set[str]:
@@ -830,6 +869,19 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         good_run = subprocess.run(
             [sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True
         )
+        assert good_run.returncode == 0, good_run.stdout + good_run.stderr
+        return
+    if code in _SCOPE_PR_BASE:
+        if shutil.which("ruff") is None:
+            pytest.skip("The CI workflow supplies pinned Ruff.")
+        title = {"PR_TITLE": _SCOPE_PR_TITLE[code]}
+        base, head = _scope_pr(tmp_path, _SCOPE_PR_BASE[code], {**_SCOPE_PR_HEAD[code], bad_path: bad_bytes})
+        bad_run = _run_checker(tmp_path, base, head, title)
+        assert bad_run.returncode == 1, bad_run.stdout + bad_run.stderr
+        assert code in bad_run.stdout
+        (tmp_path / good_path).write_bytes(good_bytes)
+        head = _commit(tmp_path)
+        good_run = _run_checker(tmp_path, base, head, title)
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
     if code in _WORKER_DIFF_BASE:
@@ -1194,6 +1246,114 @@ def test_vo023_and_vo026_report_every_shared_worker_and_the_largest_one(tmp_path
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (
+            {FSDP_ENGINE_PATH: b"FSDP = 2\n", VEOMNI_ENGINE_PATH: b"VEOMNI = 2\n"},
+            {FSDP_ENGINE_PATH, VEOMNI_ENGINE_PATH},
+        ),
+        (
+            {MEGATRON_ENGINE_PATH: b"MEGATRON = 2\n", FSDP_ENGINE_PATH: b"FSDP = 2\n"},
+            {MEGATRON_ENGINE_PATH, FSDP_ENGINE_PATH},
+        ),
+        ({FSDP_ENGINE_PATH: b"FSDP = 2\n", "verl_omni/workers/engine/fsdp/__init__.py": b"X = 1\n"}, set()),
+        (
+            {VEOMNI_ENGINE_PATH: b"VEOMNI = 2\n", "verl_omni/workers/engine/fsdp/__init__.py": b"X = 1\n"},
+            {VEOMNI_ENGINE_PATH, "verl_omni/workers/engine/fsdp/__init__.py"},
+        ),
+        ({FSDP_ENGINE_PATH: b"FSDP = 2\n", SHARED_ENGINE_PATH: b"EXPORT = 2\n"}, set()),
+        ({FSDP_ENGINE_PATH: b"FSDP = 2\n"}, set()),
+    ],
+)
+def test_vo027_reports_every_backend_file_once_two_backends_change(
+    tmp_path: Path, changes: dict[str, bytes], expected: set[str]
+) -> None:
+    base, head = _scope_pr(
+        tmp_path,
+        {
+            FSDP_ENGINE_PATH: b"FSDP = 1\n",
+            VEOMNI_ENGINE_PATH: b"VEOMNI = 1\n",
+            MEGATRON_ENGINE_PATH: b"MEGATRON = 1\n",
+            SHARED_ENGINE_PATH: b"EXPORT = 1\n",
+            "verl_omni/workers/engine/fsdp/__init__.py": b"X = 0\n",
+        },
+        changes,
+    )
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO027") == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("companion", "expected"),
+    [
+        (FSDP_ENGINE_PATH, {FSDP_ENGINE_PATH}),
+        (CORE_PATH, {CORE_PATH}),
+        ("verl_omni/agent_loop/single_turn_agent_loop.py", {"verl_omni/agent_loop/single_turn_agent_loop.py"}),
+        ("verl_omni/workers/rollout/vllm_rollout/utils.py", {"verl_omni/workers/rollout/vllm_rollout/utils.py"}),
+        ("verl_omni/workers/config/diffusion/model.py", set()),
+        ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", set()),
+        ("verl_omni/trainer/diffusion/diffusion_algos.py", set()),
+        ("verl_omni/trainer/omni/omni_algos.py", set()),
+        ("verl_omni/utils/example.py", set()),
+        ("verl_omni/pipelines/model_base.py", set()),
+        ("verl_omni/pipelines/schedulers/base.py", set()),
+        ("tests/workers/test_engine_on_cpu.py", set()),
+        ("examples/model/README.md", set()),
+    ],
+)
+def test_vo028_keeps_adapter_packages_out_of_shared_core_prs(
+    tmp_path: Path, companion: str, expected: set[str]
+) -> None:
+    changes = {ALGORITHM_PIPELINE: b"ADAPTER = 2\n", companion: b"CHANGED = 1\n"}
+    base, head = _scope_pr(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"}, changes)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO028") == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+def test_vo028_counts_a_deleted_core_file(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    _write_files(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"})
+    base = _commit(tmp_path)
+    (tmp_path / CORE_PATH).unlink()
+    (tmp_path / ALGORITHM_PIPELINE).write_bytes(b"ADAPTER = 2\n")
+    head = _commit(tmp_path)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO028") == {CORE_PATH}
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("title", "extra", "expected"),
+    [
+        ("[trainer, diffusion, perf] feat: fetch trajectories", {}, {"VO028", "VO029"}),
+        ("[1/2][trainer, PERF] fix: faster", {}, {"VO028", "VO029"}),
+        ("[diffusion] feat: faster H3 replay", {}, {"VO028"}),
+        ("faster rollout", {}, {"VO028"}),
+        ("[BREAKING][perf] refactor: fold the engine", {}, set()),
+        ("[diffusion] feat: faster H3 replay", {PIN_FILE: "verl==2\n"}, set()),
+    ],
+)
+def test_scope_rules_follow_the_perf_module_and_the_pr_exemptions(
+    tmp_path: Path, title: str, extra: dict[str, str], expected: set[str]
+) -> None:
+    changes = {
+        ALGORITHM_PIPELINE: b"ADAPTER = 2\n",
+        CORE_PATH: b"TRAINER = 2\n",
+        **{name: source.encode() for name, source in extra.items()},
+    }
+    base, head = _scope_pr(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"}, changes)
+    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert {line.split()[1] for line in res.stdout.splitlines() if line.startswith("'")} == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
     ("base_worker", "head_worker", "expected"),
     [
         (ALPHA + BETA, BETA + ALPHA, {"VO025"}),
@@ -1326,34 +1486,49 @@ def test_is_refactor_reads_the_pr_title_type(title: str | None, expected: bool) 
     assert is_refactor(title) is expected
 
 
-def test_a_new_optional_dependency_extra_is_not_a_pin_bump(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        (None, (frozenset(), "")),
+        ("[1/2][BREAKING][Omni, Trainer] FEAT: x", (frozenset({"omni", "trainer"}), "feat")),
+        ("[trainer, perf] fix: faster", (frozenset({"trainer", "perf"}), "fix")),
+        ("[trainer,\tperf] feat: x", (frozenset({"trainer", "perf"}), "feat")),
+        ("[worker] feat: refactor the engine", (frozenset({"worker"}), "feat")),
+        ("no title", (frozenset(), "")),
+    ],
+)
+def test_title_parts_reads_modules_and_type(title: str | None, expected: tuple[frozenset[str], str]) -> None:
+    from check_pr_lint import title_parts
+
+    assert title_parts(title) == expected
+
+
+@pytest.mark.parametrize(
+    ("header", "kind"),
+    [("[project.optional-dependencies]", "extra"), ("[dependency-groups]", "group")],
+)
+def test_a_new_named_dependency_entry_is_not_a_pin_bump(tmp_path: Path, header: str, kind: str) -> None:
     from check_pr_lint import is_pin_bump
+
+    def write_pyproject(*entries: str) -> None:
+        pyproject.write_text(
+            f'[project]\nname = "x"\ndependencies = ["verl==1"]\n{header}\n' + "\n".join(entries) + "\n",
+            encoding="utf-8",
+        )
 
     _git(tmp_path, "init", "-q")
     pyproject = tmp_path / "pyproject.toml"
-    pyproject.write_bytes(
-        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
-        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.12"]\n'
-    )
+    write_pyproject('veomni = ["veomni==0.1.12"]')
     base = _commit(tmp_path)
-    pyproject.write_bytes(
-        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
-        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.12"]\nsquim = ["torchaudio"]\n'
-    )
-    extra = _commit(tmp_path)
-    assert is_pin_bump(base, extra, root=str(tmp_path)) is False
-    pyproject.write_bytes(
-        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
-        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.14"]\nsquim = ["torchaudio"]\n'
-    )
+    write_pyproject('veomni = ["veomni==0.1.12"]', 'squim = ["torchaudio"]')
+    entry = _commit(tmp_path)
+    assert is_pin_bump(base, entry, root=str(tmp_path)) is False, kind
+    write_pyproject('veomni = ["veomni==0.1.14"]', 'squim = ["torchaudio"]')
     bumped = _commit(tmp_path)
-    assert is_pin_bump(extra, bumped, root=str(tmp_path)) is True
-    pyproject.write_bytes(
-        b'[project]\nname = "x"\ndependencies = ["verl==1"]\n'
-        b'[project.optional-dependencies]\nveomni = ["veomni==0.1.16"]\nsquim = ["torchaudio"]\nnpu = ["torch-npu"]\n'
-    )
-    with_new_extra = _commit(tmp_path)
-    assert is_pin_bump(bumped, with_new_extra, root=str(tmp_path)) is True
+    assert is_pin_bump(entry, bumped, root=str(tmp_path)) is True
+    write_pyproject('veomni = ["veomni==0.1.16"]', 'squim = ["torchaudio"]', 'npu = ["torch-npu"]')
+    with_new_entry = _commit(tmp_path)
+    assert is_pin_bump(bumped, with_new_entry, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
