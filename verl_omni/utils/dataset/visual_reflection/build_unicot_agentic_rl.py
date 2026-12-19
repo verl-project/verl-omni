@@ -483,6 +483,7 @@ def main_cli(
     local_save_dir: str,
     train_output: str | None = None,
     val_output: str | None = None,
+    snapshot_dir: str | None = None,
     train_size: int | None,
     val_size: int | None,
     mix_ratio: float,
@@ -563,6 +564,8 @@ def main_cli(
         pending = destination.with_name(f".{destination.name}.{build_id}.tmp")
         try:
             pq.write_table(table.replace_schema_metadata(metadata), pending)
+            if snapshot_dir is not None:
+                shutil.copyfile(pending, Path(snapshot_dir) / f"{split}.parquet")
             pending.replace(destination)
         finally:
             pending.unlink(missing_ok=True)
@@ -586,6 +589,7 @@ def main() -> None:
     parser.add_argument("--reflection_dir", default=os.environ.get("UNICOT_REFLECTION_DIR", ""))
     parser.add_argument("--train_output")
     parser.add_argument("--val_output")
+    parser.add_argument("--snapshot_dir")
     parser.add_argument("--local_save_dir", default=os.path.expanduser("~/data/agentic_unicot"))
     parser.add_argument("--train_size", type=int, default=None, help="None uses the full train split")
     parser.add_argument("--val_size", type=int, default=None, help="None uses the full validation split")
@@ -610,6 +614,7 @@ def main() -> None:
         local_save_dir=args.local_save_dir,
         train_output=args.train_output,
         val_output=args.val_output,
+        snapshot_dir=args.snapshot_dir,
         train_size=args.train_size,
         val_size=args.val_size,
         mix_ratio=args.mix_ratio,

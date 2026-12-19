@@ -111,8 +111,9 @@ def compute_score(
     rewards = assessment.dimension_scores(task_type=task_type, expected=expected, ground_truth=gt)
     without_improve = {key: value for key, value in weights.items() if key != "improve"}
     score = weighted_score(rewards, without_improve)
-    if assessment.needs_improvement and "improve" in weights:
-        score = min(score, weighted_score(rewards, weights))
+    if assessment.needs_improvement:
+        baseline = dict(rewards, reflect=assessment.first_pass_reflection(gt))
+        score = min(score, weighted_score(baseline, without_improve), weighted_score(rewards, weights))
     result.update(
         score=score,
         **{f"reward_{dim}": float(rewards[dim]) for dim in DIMS},
@@ -265,6 +266,16 @@ class TrajectoryAssessment:
             "reward_tool_call": float(bool(self._calls)),
             "reward_tool": self._trusted_judge_reward,
         }
+
+    def first_pass_reflection(self, ground_truth: Mapping[str, Any]) -> float:
+        """Score the preferred verdict without credit for revisions preceding it."""
+        verdict = preferred_judge(self._judges)
+        reference = reference_reflection(ground_truth) or judge_feedback(
+            obs.content for obs in self._trajectory.observations if obs.end == verdict.end
+        )
+        return reflection_score(
+            judge_quality(self._judges), reflection_text(self._trajectory.text[verdict.end :]), reference
+        )
 
     def dimension_scores(self, *, task_type: str, expected: int, ground_truth: Mapping[str, Any]) -> dict[str, float]:
         """Evaluate the RPCO dimensions, preserving task-specific result counts."""

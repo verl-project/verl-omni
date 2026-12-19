@@ -80,6 +80,7 @@ def _build(
     mix_ratio: float = 0.5,
     val_ratio: float = 0.2,
     seed: int = 7,
+    snapshot_dir: Path | None = None,
 ) -> Path:
     """Build real parquet outputs from small local source snapshots."""
     output = tmp_path / "output"
@@ -89,6 +90,7 @@ def _build(
         reflection_dir=str(reflection_dir),
         breakdown_dir=str(breakdown_dir),
         local_save_dir=str(output),
+        snapshot_dir=str(snapshot_dir) if snapshot_dir else None,
         train_size=train_size,
         val_size=val_size,
         mix_ratio=mix_ratio,
@@ -439,3 +441,17 @@ def test_snapshot_pair_rejects_mixed_builds(tmp_path):
     assert (snapshot / "val.parquet").read_bytes() == pinned
     with pytest.raises(ValueError, match="different builds"):
         builder.snapshot_pair(a / "train.parquet", a / "val.parquet", snapshot)
+
+
+def test_rebuild_pins_own_pair_before_shared_outputs_are_replaced(tmp_path):
+    snapshot = tmp_path / "private"
+    snapshot.mkdir()
+    rows = [_reflection_row(f"first{i}", 1) for i in range(20)]
+    output = _build(tmp_path, reflection_rows=rows, breakdown_rows=[], snapshot_dir=snapshot)
+    other = tmp_path / "other"
+    other.mkdir()
+    second = _build(other, reflection_rows=[_reflection_row(f"second{i}", 1) for i in range(20)], breakdown_rows=[])
+    for split in ("train", "val"):
+        (second / f"{split}.parquet").replace(output / f"{split}.parquet")
+        assert all(row["data_id"].startswith("first") for row in _read(snapshot, split)["extra_info"])
+        assert all(row["data_id"].startswith("second") for row in _read(output, split)["extra_info"])

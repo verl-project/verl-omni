@@ -882,12 +882,21 @@ def test_improve_requires_distinct_images_and_closed_unblocked_trajectory():
     assert rewrite_out["reward_improve"] == 0.0
 
 
-def test_sandbagging_pass_one_does_not_outscore_first_pass_yes():
+@pytest.mark.parametrize("reference", ["", "Enlarge the gold headline"])
+@pytest.mark.parametrize("improve_weight", [0.0, 1.0])
+def test_sandbagging_pass_one_does_not_outscore_first_pass_yes(reference, improve_weight):
     """Sandbagging pass 1 (0.0 -> 0.9) must not earn more than succeeding cleanly at 0.9 on pass 1."""
-    weights = dict(w_reflect=1.0, w_format=1.0, w_tool=1.0, w_result=1.0, w_improve=1.0)
+    weights = dict(
+        w_reflect=1.0,
+        w_format=1.0,
+        w_tool=1.0,
+        w_result=1.0,
+        w_improve=improve_weight,
+        reference_steps=[{"reflection": reference}],
+    )
     first_pass_yes = "\n".join(
         (
-            _generate("great prompt", "/tmp/good.png"),
+            _generate(reference or "great prompt", "/tmp/good.png"),
             _judge("/tmp/good.png", correctness=0.9, aesthetics=0.9, accepted=True, findings=""),
             "Done.",
         )
@@ -896,7 +905,7 @@ def test_sandbagging_pass_one_does_not_outscore_first_pass_yes():
         (
             _generate("bad prompt", "/tmp/bad.png"),
             _judge("/tmp/bad.png", correctness=0.0, aesthetics=0.0, accepted=False, findings=""),
-            _generate("great prompt", "/tmp/good.png"),
+            _generate(reference or "great prompt", "/tmp/good.png"),
             _judge("/tmp/good.png", correctness=0.9, aesthetics=0.9, accepted=True, findings=""),
             "Done.",
         )
@@ -904,7 +913,12 @@ def test_sandbagging_pass_one_does_not_outscore_first_pass_yes():
     clean_out = _score_fixture(solution_str=first_pass_yes, ground_truth=_ground_truth(**weights))
     sandbag_out = _score_fixture(solution_str=sandbagged, ground_truth=_ground_truth(**weights))
     assert sandbag_out["reward_improve"] > 0.0
-    assert clean_out["score"] > sandbag_out["score"]
+    if reference:
+        assert sandbag_out["reward_reflect"] == pytest.approx(0.95)
+        assert clean_out["score"] == pytest.approx(0.8625)
+    if not reference and improve_weight:
+        assert clean_out["score"] > sandbag_out["score"]
+    assert clean_out["score"] >= sandbag_out["score"]
 
 
 @pytest.mark.parametrize("label", ["", "Reflection: "])

@@ -159,20 +159,19 @@ fi
 if [[ -n "${UNICOT_VAL_SIZE:-}" ]]; then
   DATA_ARGS+=(--val_size "$UNICOT_VAL_SIZE")
 fi
-if [[ "${REBUILD_UNICOT:-1}" == "1" || ! -f "$TRAIN_FILE" || ! -f "$VAL_FILE" ]]; then
-  python3 -m verl_omni.utils.dataset.visual_reflection.build_unicot_agentic_rl "${DATA_ARGS[@]}"
-else
-  echo "[INFO] reusing ${TRAIN_FILE} and ${VAL_FILE}; set REBUILD_UNICOT=1 to rebuild"
-fi
-
 PAIR_DIR="$(mktemp -d "$AGENTIC_E2E_RUN_DIR/unicot.XXXXXXXX")"
 trap 'rm -rf -- "$PAIR_DIR"' EXIT
-python3 - "$TRAIN_FILE" "$VAL_FILE" "$PAIR_DIR" <<'SNAPSHOT'
+if [[ "${REBUILD_UNICOT:-1}" == "1" || ! -f "$TRAIN_FILE" || ! -f "$VAL_FILE" ]]; then
+  python3 -m verl_omni.utils.dataset.visual_reflection.build_unicot_agentic_rl "${DATA_ARGS[@]}" --snapshot_dir "$PAIR_DIR"
+else
+  echo "[INFO] reusing ${TRAIN_FILE} and ${VAL_FILE}; set REBUILD_UNICOT=1 to rebuild"
+  python3 - "$TRAIN_FILE" "$VAL_FILE" "$PAIR_DIR" <<'SNAPSHOT'
 import sys
 from verl_omni.utils.dataset.visual_reflection.build_unicot_agentic_rl import snapshot_pair
 
 snapshot_pair(*sys.argv[1:])
 SNAPSHOT
+fi
 TRAIN_FILE="$PAIR_DIR/train.parquet"
 VAL_FILE="$PAIR_DIR/val.parquet"
 
