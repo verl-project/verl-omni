@@ -327,6 +327,39 @@ def test_discard_invalid_rollouts_zeros_mask_but_restores_if_all_invalid():
     assert all_invalid.rows[1].vals == [1, 0]
 
 
+def test_val_viz_retries_failed_write_once_then_skips_completed_step(monkeypatch, tmp_path):
+    from verl_omni.utils.agentic import image_gen_rollout_dump
+
+    root = tmp_path / "run"
+    root.touch()
+    monkeypatch.setattr(image_gen_rollout_dump, "resolve_run_dir", lambda: root)
+    output = SimpleNamespace(
+        batch={"responses": np.array([[1]]), "response_mask": np.array([[1]])},
+        non_tensor_batch={},
+    )
+    attempts = []
+
+    def generate(batch):
+        attempts.append(batch)
+        return output
+
+    manager = OmniAgentLoopManager.__new__(OmniAgentLoopManager)
+    manager.config = {"agentic_image_gen": {}}
+    manager._monitor_tokenizer = SimpleNamespace(decode=lambda *args, **kwargs: "done")
+    manager._val_viz_provider = SimpleNamespace(build_batch=lambda *args, **kwargs: output)
+    manager._val_viz_logged_steps = set()
+    manager._run_val_viz_with_dedicated_manager = generate
+
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert not manager._val_viz_logged_steps
+    root.unlink()
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert manager._val_viz_logged_steps == {7}
+    assert list((root / "rollout_trajectories" / "step_000007").glob("*.json"))
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert len(attempts) == 2
+
+
 def test_val_viz_provider_reads_config_json_and_builds_1d_raw_prompt_array(tmp_path):
     """Val viz provider loads from config JSON and preserves 1D object array shape for raw_prompt."""
     import json

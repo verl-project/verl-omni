@@ -428,14 +428,14 @@ class OmniAgentLoopManager(AgentLoopManager):
                 output = self._run_val_viz_with_dedicated_manager(batch)
             else:
                 output = super().generate_sequences(batch)
-            if output is not None:
-                dump_raw_rollouts(
-                    tokenizer=self._monitor_tokenizer,
-                    output=output,
-                    step=step,
-                    validate=True,
-                    write_monitor=False,
-                )
+            if output is None or not dump_raw_rollouts(
+                tokenizer=self._monitor_tokenizer,
+                output=output,
+                step=step,
+                validate=True,
+                write_monitor=False,
+            ):
+                return
             self._val_viz_logged_steps.add(step_i)
             logger.info("Val holdout viz dumped for step=%s", step_i)
         except Exception as exc:  # noqa: BLE001

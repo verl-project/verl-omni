@@ -400,7 +400,7 @@ def _format_turn_text_block(turn: dict[str, Any]) -> list[str]:
 
 def dump_raw_rollouts(
     *, tokenizer: Any, output: Any, step: Any, validate: bool = False, write_monitor: bool = True
-) -> None:
+) -> bool:
     """Write ``hermes_actions`` JSONL and per-step trajectory dumps.
 
     Args:
@@ -411,7 +411,7 @@ def dump_raw_rollouts(
         write_monitor: When ``False``, skip writing ``hermes_actions/step_*`` files.
 
     Returns:
-        None.
+        True if all rollout files were written successfully.
     """
     try:
         responses = output.batch["responses"]
@@ -529,6 +529,8 @@ def dump_raw_rollouts(
             (monitor_dir / f"{step_tag}.jsonl").write_text("\n".join(jsonl_rows) + "\n", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to dump raw agent rollouts: %s", exc)
+        return False
+    return True
 
 
 def _append_step_monitor(monitor_dir: Path, step_tag: str, *, jsonl_line: str, text_block: str) -> None:

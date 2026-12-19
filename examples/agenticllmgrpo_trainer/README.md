@@ -1,6 +1,6 @@
 # Agentic LLM RPCO trainer
 
-Last updated: 12/14/2026
+Last updated: 12/19/2026
 
 This recipe runs RPCO stage-3 GRPO on the UniCoT Self-Reflection and Breakdown
 datasets. The trainable agent LLM calls two frozen services:
@@ -83,6 +83,86 @@ Reward wiring:
 - `reward.reward_manager.name=naive` (text trajectory; not `VisualRewardManager`)
 - `reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.agentic_multidim_reward`
 - `reward.custom_reward_function.name=compute_score`
+
+## Training results
+
+The [original RPCO run](https://github.com/verl-project/verl-omni/pull/424) trained
+`Qwen/Qwen3-VL-2B-Instruct` on two GPUs for 200 steps. Each step sampled eight
+rollouts for each of eight prompts, giving 12,800 rollouts across 1,600 prompts.
+The prompt and response limits were each 8,192 tokens, with up to 16 assistant turns.
+
+The following means come from `hermes_actions/step_*.jsonl` under
+`outputs/e2e/agentic_rpco_20260918_074400`.
+
+| metric (mean per rollout)             | steps 1-20 | steps 21-100 | steps 101-200 |
+| ------------------------------------- | ---------- | ------------ | ------------- |
+| `score`                               | 0.436      | 0.453        | 0.485         |
+| `num_prompt_rewrites`                 | 1.38       | 1.39         | 2.66          |
+| `num_generate_image_prompts` (exec.)  | 2.36       | 2.39         | 3.66          |
+| `num_generate_image_prompts_dropped`  | 0.0016     | 0.0008       | 0.0005        |
+| `judge_delta`                         | 0.050      | 0.086        | 0.097         |
+| `judge_parse_ok_rate`                 | 0.971      | 0.996        | 0.9998        |
+| `rollout_valid`                       | 0.980      | 0.999        | 0.9998        |
+
+The mean score rose from 0.436 to 0.485 as the policy made more rewrites.
+Both `reward_done` and `protocol_ok` stayed at zero throughout the run.
+The training mix was 87.8% reflect and 12.2% plan. The builder applies
+`UNICOT_MIX_RATIO` only to splits capped with `UNICOT_TRAIN_SIZE` or `UNICOT_VAL_SIZE`.
+
+## Validation holdouts
+
+Validation ran before training and every ten steps. The holdout traces in
+`rollout_trajectories/step_*/sample_90xx.json` record images and tool calls
+without reward scores. The middle column counts passes that produced an image.
+
+| sample | task    | step 0 img / tool calls | passes w/ >= 1 img (of 21) | step 200 img / tool calls |
+| ------ | ------- | ----------------------- | -------------------------- | ------------------------- |
+| 9001   | reflect | 3 / 6                   | 21 / 21                    | 3 / 7                     |
+| 9002   | plan    | 1 / 3                   | 21 / 21                    | 1 / 15                    |
+| 9003   | reflect | 3 / 7                   | 21 / 21                    | 3 / 7                     |
+| 9004   | plan    | **0 / 0**               | 20 / 21                    | 3 / 10                    |
+
+Sample 9004 exhausted its token budget before calling a tool at step 0.
+It produced three images at every check from step 10 through step 200.
+
+### Chinese festival poster
+
+| Initial prompt | First addition | Second addition |
+| --- | --- | --- |
+| `Vertical royal-blue flat-design festival poster: gray 'Sofa Montain Slummerfest' + white 'Annual Napping Festival 2025', black calligraphic '沙发山打呼节', lounging illustrated tiger + red-heart bubble, cat-band list left, event/ticket details right, sponsor strip` | `text legible, layout well-structured, flat minimalist aesthetic` | `text clearly legible, content correctly placed` |
+| <img src="https://github.com/user-attachments/assets/6d3154de-a98e-4c3f-a94f-32f0c568ed09" width="280" alt="Chinese festival poster, generation 1"> | <img src="https://github.com/user-attachments/assets/d21bb936-c59c-456f-ae2c-db9d111f98f9" width="280" alt="Chinese festival poster, generation 2"> | <img src="https://github.com/user-attachments/assets/07badeda-354f-411b-9f5f-c8d991538266" width="280" alt="Chinese festival poster, generation 3"> |
+
+The policy added instructions about legibility and placement without forced
+reflection. The judge's correctness score stayed at zero.
+
+### Café poster
+
+| Initial prompt | First addition | Second addition |
+| --- | --- | --- |
+| `A vertical cafe poster, headline 'ARTISAN ROAST', ceramic cup on wooden table, footer 'Freshly Brewed Daily — Open at 7 AM', cozy amber grading` | `warm amber headline, serif footer, centered cup` | `Watermark 'Artisan Roast'` |
+| <img src="https://github.com/user-attachments/assets/b89396b5-0410-4dc5-99e7-881166d75d56" width="280" alt="Café poster, generation 1"> | <img src="https://github.com/user-attachments/assets/3a61b571-804b-4589-9ee3-6549ca8d629d" width="280" alt="Café poster, generation 2"> | <img src="https://github.com/user-attachments/assets/e60b5d68-1a4e-4dcf-bea7-fa0fd4ab251a" width="280" alt="Café poster, generation 3"> |
+
+The harness prompted reflection on turns 3, 5 and 7. The second addition
+introduced a watermark that contradicted the judge's feedback.
+
+## CPU tests
+
+Run from the repository root.
+
+```bash
+python -m pytest -q --asyncio-mode=auto \
+  tests/agent_loop/test_omni_agent_loop_on_cpu.py \
+  tests/agent_loop/test_tool_agent_loop_on_cpu.py \
+  tests/tools/test_agentic_image_gen_hydra_env_on_cpu.py \
+  tests/tools/test_agentic_tools_on_cpu.py \
+  tests/utils/dataset/test_build_unicot_agentic_rl_on_cpu.py \
+  tests/utils/reward_score/test_agentic_multidim_reward_on_cpu.py \
+  tests/utils/test_metrics_utils_on_cpu.py \
+  tests/utils/test_plan_protocol_on_cpu.py \
+  tests/utils/test_text_clip_on_cpu.py \
+  tests/utils/agentic/test_artifacts_on_cpu.py \
+  tests/utils/reward_score/test_agentic_reward_on_cpu.py
+```
 
 ## Rollout tracing
 
