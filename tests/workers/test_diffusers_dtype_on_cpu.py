@@ -13,10 +13,16 @@
 # limitations under the License.
 """CPU tests for diffusers model dtype finalization."""
 
+import pytest
 import torch
 
 from verl_omni.pipelines.wan22_dance_grpo.diffusers_training_adapter import Wan22DanceGRPO
-from verl_omni.workers.engine.fsdp.diffusers_impl import _cast_loaded_diffusers_module, _fsdp_param_dtype
+from verl_omni.workers.engine.fsdp.diffusers_impl import (
+    _cast_loaded_diffusers_module,
+    _fsdp_param_dtype,
+    _restore_lora_input_casting_if_needed,
+)
+from verl_omni.workers.engine.lora_adapter_mixin import apply_lora_dtype
 
 
 class _MixedPrecisionModel(torch.nn.Module):
@@ -182,3 +188,96 @@ def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ran
         assert {parameter.dtype for parameter in model.parameters()} == {torch.bfloat16}
         torch.testing.assert_close(model.time_text_embed.time_proj.freqs, expected, atol=0, rtol=0)
         assert "time_text_embed.time_proj.freqs" not in model.state_dict()
+
+
+def test_non_persistent_fp32_buffers_survive_cast_alongside_fp32_islands():
+    from accelerate import init_empty_weights
+
+    class _RotaryEmb(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 8, 2, dtype=torch.float32) / 8.0))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            self.register_buffer("persistent_scale", torch.ones(4, dtype=torch.float32), persistent=True)
+
+    class _RotaryIslandModel(torch.nn.Module):
+        _keep_in_fp32_modules = ["time_embedder"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.time_embedder = torch.nn.Linear(4, 4)
+            self.proj = torch.nn.Linear(4, 4)
+            self.rotary_emb = _RotaryEmb()
+            self.register_buffer("top_level_non_persistent", torch.linspace(0.1, 0.9, 5), persistent=False)
+
+    loaded = _RotaryIslandModel()
+    with init_empty_weights(include_buffers=False):
+        meta = _RotaryIslandModel()
+    assert next(meta.parameters()).is_meta
+
+    expected_inv_freq = loaded.rotary_emb.inv_freq.detach().clone()
+    expected_top = loaded.top_level_non_persistent.detach().clone()
+    assert not torch.equal(expected_inv_freq, expected_inv_freq.bfloat16().float())
+
+    for model in (loaded, meta):
+        _cast_loaded_diffusers_module(model, torch.bfloat16)
+
+        assert model.proj.weight.dtype == torch.bfloat16
+        assert model.time_embedder.weight.dtype == torch.float32
+        assert model.rotary_emb.persistent_scale.dtype == torch.bfloat16
+        assert model.rotary_emb.inv_freq.dtype == torch.float32
+        assert model.top_level_non_persistent.dtype == torch.float32
+        torch.testing.assert_close(model.rotary_emb.inv_freq, expected_inv_freq, atol=0, rtol=0)
+        torch.testing.assert_close(model.top_level_non_persistent, expected_top, atol=0, rtol=0)
+
+
+def test_fp32_lora_restores_input_casting_when_fsdp_param_dtype_is_none():
+    from peft import LoraConfig, inject_adapter_in_model
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    class _IslandLinearModel(torch.nn.Module):
+        _keep_in_fp32_modules = ["time_embedder"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.time_embedder = torch.nn.Linear(4, 4)
+            self.proj = torch.nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    model = _IslandLinearModel()
+    _cast_loaded_diffusers_module(model, torch.bfloat16)
+    inject_adapter_in_model(
+        LoraConfig(r=4, lora_alpha=4, init_lora_weights=False, target_modules=["proj"], bias="none"),
+        model,
+        adapter_name="default",
+    )
+    apply_lora_dtype(model, torch.float32)
+
+    tuner_layers = [m for m in model.modules() if isinstance(m, BaseTunerLayer)]
+    assert tuner_layers
+    assert all(layer.cast_input_dtype_enabled is False for layer in tuner_layers)
+
+    x = torch.randn(2, 4, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        model(x)
+
+    _restore_lora_input_casting_if_needed(model, param_dtype=torch.bfloat16, lora_dtype="float32")
+    assert all(layer.cast_input_dtype_enabled is False for layer in tuner_layers)
+
+    _restore_lora_input_casting_if_needed(model, param_dtype=None, lora_dtype=None)
+    assert all(layer.cast_input_dtype_enabled is False for layer in tuner_layers)
+
+    resolved_param_dtype = _fsdp_param_dtype(model, torch.bfloat16)
+    assert resolved_param_dtype is None
+    _restore_lora_input_casting_if_needed(model, param_dtype=resolved_param_dtype, lora_dtype="float32")
+    assert all(layer.cast_input_dtype_enabled is True for layer in tuner_layers)
+
+    out = model(x)
+    assert out.dtype == torch.bfloat16
+    out.float().pow(2).mean().backward()
+    lora_params = [p for name, p in model.named_parameters() if ".lora_" in name and p.requires_grad]
+    assert lora_params
+    assert {p.dtype for p in lora_params} == {torch.float32}
+    assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in lora_params)
