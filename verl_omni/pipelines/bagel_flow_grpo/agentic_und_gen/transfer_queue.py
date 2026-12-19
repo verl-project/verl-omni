@@ -408,7 +408,7 @@ def episode_from_agent_extra(
         used_image_credit=bool(extra.get("used_image_credit", False)),
         autonomous_done=bool(extra.get("autonomous_done", False)),
         forced_reflection=bool(extra.get("forced_reflection", False)),
-        corl_reward_version=str(extra.get("corl_reward_version", "v1")),
+        corl_reward_version=str(extra.get("corl_reward_version", "v2")),
         bagel_corl_reward=dict(extra.get("bagel_corl_reward") or {}),
         terminal_reward=float(reward_score) if reward_score is not None else None,
         und_reward=float(reward_score if reward_score is not None else extra.get("und_reward") or 0.0),
@@ -522,17 +522,18 @@ class BagelCorlAgentLoopWorkerTQ(_AgentLoopWorkerTQBase):
         for key in ("bagel_corl_reward", "corl_reward_version", "autonomous_done", "forced_reflection"):
             reward_metadata.pop(key, None)
         episode_extra = outputs[-1].extra_fields or {}
-        reward_metadata["corl_reward_version"] = episode_extra.get("corl_reward_version", "v1")
-        if episode_extra.get("corl_reward_version") == "v2":
-            envelope = dict(episode_extra["bagel_corl_reward"])
-            reward_metadata["bagel_corl_reward"] = envelope
-            reward_metadata.update(
-                {
-                    k: v
-                    for k, v in envelope.items()
-                    if k.startswith("image_reward_") or k in ("num_gen_calls", "autonomous_done", "forced_reflection")
-                }
-            )
+        reward_metadata["corl_reward_version"] = "v2"
+        if episode_extra.get("corl_reward_version") != "v2":
+            raise ValueError("BAGEL requires v2 episode metadata")
+        envelope = dict(episode_extra["bagel_corl_reward"])
+        reward_metadata["bagel_corl_reward"] = envelope
+        reward_metadata.update(
+            {
+                k: v
+                for k, v in envelope.items()
+                if k.startswith("image_reward_") or k in ("num_gen_calls", "autonomous_done", "forced_reflection")
+            }
+        )
         kwargs["extra_info"] = reward_metadata
         await self._compute_score(outputs, kwargs=kwargs)
 
@@ -637,15 +638,14 @@ class BagelCorlAgentLoopWorkerTQ(_AgentLoopWorkerTQBase):
         )
         und_field["extra_fields"] = und_extra
         und_field["extra_info"] = dict(reward_metadata)
-        if episode.corl_reward_version == "v2":
-            und_field["bagel_corl_reward"] = dict(episode.bagel_corl_reward)
-            und_field.update(
-                {
-                    k: v
-                    for k, v in episode.bagel_corl_reward.items()
-                    if k.startswith("image_reward_") or k in ("num_gen_calls", "autonomous_done", "forced_reflection")
-                }
-            )
+        und_field["bagel_corl_reward"] = dict(episode.bagel_corl_reward)
+        und_field.update(
+            {
+                k: v
+                for k, v in episode.bagel_corl_reward.items()
+                if k.startswith("image_reward_") or k in ("num_gen_calls", "autonomous_done", "forced_reflection")
+            }
+        )
         und_field["child_gen_keys"] = list(pack.child_gen_keys)
         und_field["bagel_role"] = "und"
         # The v1 UND advantage reads ``rm_scores`` off the TQ (``trainer_base.py:1595`` copies it

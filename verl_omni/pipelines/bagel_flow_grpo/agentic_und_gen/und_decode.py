@@ -31,14 +31,6 @@ ENGINE_ASLEEP_MARKER: str = "partially or fully asleep"
 #: engine still fails loudly).
 ENGINE_ASLEEP_BACKOFF_S: tuple[float, ...] = (2.0, 5.0, 10.0, 15.0, 30.0)
 
-#: AR-replica health canary: trivial prompt, judged on length and token repetition.
-UND_HEALTH_CANARY: str = "Name three fruits."
-UND_HEALTH_MIN_WORDS: int = 6
-UND_HEALTH_REPEAT_SHARE: float = 0.4
-
-#: A UND turn must carry at least this many tokens before a repeat can be called a loop.
-UND_LOOP_MIN_TOKENS: int = 6
-
 
 def _iter_exception_chain(exc: BaseException):
     """Yield ``exc`` and everything it wraps (Python ``__cause__``/``__context__`` and Ray's ``cause``)."""
@@ -98,18 +90,3 @@ def und_turn_max_tokens(*, context_used: int, max_context_tokens: int, fraction:
     if fraction <= 0.0:
         raise ValueError(f"und turn fraction must be in (0, 1], got {fraction!r}")
     return min(remaining, max(1, math.ceil(remaining * float(fraction))))
-
-
-def und_health_verdict(
-    text: str, *, min_words: int = UND_HEALTH_MIN_WORDS, repeat_share: float = UND_HEALTH_REPEAT_SHARE
-) -> tuple[bool, float]:
-    """Judge an AR-replica canary answer: returns ``(degenerate, top_token_share)``."""
-    words = text.split()
-    if not words:
-        return True, 1.0
-    counts: dict[str, int] = {}
-    for word in words:
-        key = word.lower().strip(",.")
-        counts[key] = counts.get(key, 0) + 1
-    top_share = max(counts.values()) / len(words)
-    return len(words) < min_words or top_share > repeat_share, top_share

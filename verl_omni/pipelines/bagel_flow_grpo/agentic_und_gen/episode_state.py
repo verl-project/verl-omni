@@ -39,9 +39,6 @@ class EpisodeSpec:
     max_und_turns: int
     non_image_reward: float | None
     good_enough_threshold: float | None
-    good_enough_reduction: str
-    corl_reward_version: str
-    fixed_gen_prompt: str
     planned_images: int
     active_user_prompt: str
 

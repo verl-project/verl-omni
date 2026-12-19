@@ -232,3 +232,15 @@ def test_gen_route_still_strips_the_ar_knobs():
     sent = gen.calls[0]
     assert sent["num_inference_steps"] == 50
     assert not (set(AR_KNOBS) & set(sent)), f"AR knobs must not reach the diffusion lane: {sorted(sent)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [0.0, 30.0])
+async def test_decode_timeout_is_independent_of_heartbeat(monkeypatch, heartbeat):
+    import verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server as serving_client
+
+    monkeypatch.setattr(serving_client, "_DECODE_HEARTBEAT_S", heartbeat)
+    task = asyncio.create_task(asyncio.sleep(1))
+    with pytest.raises(TimeoutError, match="decode exceeded"):
+        await serving_client._await_decode(task, route="UND", request_id="slow", timeout_s=0.01)
+    assert task.cancelled()

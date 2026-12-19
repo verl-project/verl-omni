@@ -73,19 +73,16 @@ def transcript(prefix=""):
     )
 
 
-def test_real_feedback_earns_legacy_plan_credit_but_no_v2_initial_plan_or_format_credit():
+def test_post_call_feedback_cannot_earn_initial_plan_credit():
     scorer = module("verl_omni/utils/reward_score/bagel_corl_multidim_reward.py")
     gt = {"task_type": "plan", "reference_subtasks": real_feedback()["reference_subtasks"]}
-    legacy = scorer.compute_score(solution_str=transcript(), ground_truth=gt)
     updated = scorer.compute_score(
         solution_str=transcript(),
         ground_truth=gt,
         extra_info={"corl_reward_version": "v2", "bagel_corl_reward": envelope()},
     )
-    assert legacy["reward_plan"] == pytest.approx(0.19641649763353616)
     assert updated["reward_plan"] == 0.0
-    assert updated["reward_format"] == pytest.approx(legacy["reward_format"] - 1 / 6)
-    assert legacy["score"] == pytest.approx(0.8013083164300203)
+    assert updated["reward_format"] == pytest.approx(5 / 6)
 
 
 def test_v2_valid_initial_plan_retains_full_plan_and_format_credit():

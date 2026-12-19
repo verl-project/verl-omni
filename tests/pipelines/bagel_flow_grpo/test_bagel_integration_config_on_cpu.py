@@ -27,10 +27,8 @@ def test_bagel_scorer_overrides_survive_the_shared_component_boundary():
     config = OmegaConf.create(
         {
             "agentic_image_gen": {
-                "score_backend": "pickscore",
                 "corl_reward_version": "v2",
                 "unified_good_enough_threshold": 0.71,
-                "pickscore_good_enough_threshold": 0.91,
                 "gen_rubric_weight": 0.25,
                 "stop_requires_rubric": False,
                 "vllm_url": "http://judge",
@@ -39,10 +37,8 @@ def test_bagel_scorer_overrides_survive_the_shared_component_boundary():
         }
     )
     knobs = bagel_scorer_knobs_from_config(config)
-    assert knobs["score_backend"] == "pickscore"
     assert knobs["corl_reward_version"] == "v2"
     assert knobs["unified_good_enough_threshold"] == 0.71
-    assert knobs["pickscore_good_enough_threshold"] == 0.91
     assert knobs["gen_rubric_weight"] == 0.25
     assert knobs["stop_requires_rubric"] is False
     assert knobs["vllm_url"] == "http://judge"
@@ -51,10 +47,9 @@ def test_bagel_scorer_overrides_survive_the_shared_component_boundary():
 
 def test_bagel_scorer_defaults_and_missing_config():
     knobs = bagel_scorer_knobs_from_config(OmegaConf.create({"agentic_image_gen": {}}))
-    assert knobs["score_backend"] == "unified_reward"
-    assert knobs["corl_reward_version"] == "v1"
+    assert knobs["score_backend"] == "unified_reward_rubric"
+    assert knobs["corl_reward_version"] == "v2"
     assert knobs["unified_good_enough_threshold"] == 0.62
-    assert knobs["pickscore_good_enough_threshold"] == 1.0
     assert knobs["gen_rubric_weight"] == 0.5
     assert knobs["stop_requires_rubric"] is True
     with pytest.raises(ValueError):

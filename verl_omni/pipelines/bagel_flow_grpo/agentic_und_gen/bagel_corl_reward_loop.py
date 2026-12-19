@@ -22,28 +22,6 @@ from typing import Any
 REWARD_ROW_FIELDS = ("data_source", "reward_model", "extra_info")
 
 
-def named_reward_models_enabled(config) -> bool:
-    """Whether the run hosts the named-model table (``reward.models``)."""
-    reward_cfg = getattr(config, "reward", None)
-    try:
-        return bool(reward_cfg is not None and (reward_cfg.get("models", {}) or {}))
-    except (AttributeError, TypeError):
-        return False
-
-
-def bagel_rm_enabled(config) -> bool:
-    """Whether the run deploys a colocated reward model at all (legacy switch or named-model table)."""
-    reward_cfg = getattr(config, "reward", None)
-    if reward_cfg is None:
-        return False
-    try:
-        if bool(reward_cfg.get("reward_model", {}).get("enable", False)):
-            return True
-        return bool(reward_cfg.get("models", {}) or {})
-    except (AttributeError, TypeError):
-        return False
-
-
 def compute_reward_colocate(batch, *, reward_loop_manager, tokenizer, lengths_to_mask):
     """Score a TQ batch with the colocated RM, handing it the unwrapped row fields the scorer needs."""
     import numpy as np

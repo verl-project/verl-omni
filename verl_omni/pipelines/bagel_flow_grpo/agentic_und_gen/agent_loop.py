@@ -50,7 +50,6 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import (
     stash_gen_row_from_diffusion_output,
 )
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.tool_calls import UND_STOP_SEQUENCES, strip_reflection_tail
-from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.turn_protocol import derive_good_enough_from_scores
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.und_decode import (
     generate_retrying_engine_wake,
     und_turn_max_tokens,
@@ -120,11 +119,6 @@ def _inject_tools_schema_enabled() -> bool:
     return os.getenv("BAGEL_CORL_INJECT_TOOLS", "1") not in ("0", "false", "False", "")
 
 
-# Episode-level reduction over the S per-seed ``good_enough`` flags. SoT is
-# ``actor_rollout_ref.rollout.agent.good_enough_reduction``; unknown values fail
-# loud rather than silently degrading to best-of-S (see ``agentic_und_gen.episode``).
-_GOOD_ENOUGH_REDUCTIONS = frozenset({"any", "all", "mean"})
-
 # RFC §5: knobs the agent loop must see but must NOT invent a value for.
 _BAGEL_AGENT_REQUIRED_KNOBS = ("gen_samples_per_call", "max_generate_passes", "max_und_turns")
 
@@ -137,18 +131,11 @@ def resolve_bagel_agent_knobs(agent_cfg: Any) -> dict[str, Any]:
             "bagel_multiturn_agent requires actor_rollout_ref.rollout.agent."
             f"{', '.join(missing)} (RFC §5 knob SoT, no code default)"
         )
-    reduction = str(agent_cfg.get("good_enough_reduction", "any"))
-    if reduction not in _GOOD_ENOUGH_REDUCTIONS:
-        raise ValueError(
-            "bagel_multiturn_agent actor_rollout_ref.rollout.agent.good_enough_reduction "
-            f"must be one of {sorted(_GOOD_ENOUGH_REDUCTIONS)}, got {reduction!r}"
-        )
     return {
         # S = FlowGRPO seeds under one generate_image turn. Not episode GEN-turn count K.
         "gen_samples_per_call": int(agent_cfg.get("gen_samples_per_call")),
         "max_generate_passes": int(agent_cfg.get("max_generate_passes")),
         "max_und_turns": int(agent_cfg.get("max_und_turns")),
-        "good_enough_reduction": reduction,
     }
 
 
@@ -328,7 +315,6 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
         # good_enough SoT: agentic_image_gen.good_enough_threshold (yaml, bound at
         # worker init). Reduction over per-seed flags defaults to best-of-S ("any").
         good_enough_threshold = float(agentic_get("good_enough_threshold"))
-        good_enough_reduction = knobs["good_enough_reduction"]
         # RFC §4.4.2b (R2): conditioning reuse only pays off when the whole S-group
         # is pinned to one replica, because each replica owns its own cache. Read the
         # affinity knob once per episode rather than per seed.
@@ -351,28 +337,27 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
         # GEN-side reward handle bound by the worker. UniCoT reference paths ride on
         # the row's extra_info (stamped by the dataset builder / driver).
         rm_handle = get_bagel_rm_gen_handle()
-        if rm_handle is not None:
-            extra_info = kwargs.get("extra_info") if isinstance(kwargs.get("extra_info"), dict) else {}
-            ref_paths = extra_info.get("reference_image_path")
-            self._rm_reference_paths = (
-                [str(p) for p in ref_paths]
-                if isinstance(ref_paths, list | tuple)
-                else ([str(ref_paths)] if ref_paths else [])
-            )
-            self._rm_extra_info = dict(extra_info)
-            self._rm_score_fn = make_rm_score_fn(
-                rm_handle,
-                get_reference_paths=lambda: list(self._rm_reference_paths),
-                get_extra_info=lambda: {**self._rm_extra_info, "user_prompt": get_active_user_prompt() or ""},
-                get_scorer_knobs=lambda: dict(bagel_scorer_knobs_from_config(self.config)),
-                get_image_prompt=lambda: get_latest_generate_prompt_for_active_rollout() or "",
-                # The RM worker's reward manager validates the row's ``responses``
-                # against the rollout pipeline's response kind, so the un-used
-                # placeholder must match it (image → uint8, latent → float).
-                output_type=str(rollout_pipeline.get("output_type", "image")),
-            )
-        else:
-            self._rm_score_fn = None
+        if rm_handle is None:
+            raise RuntimeError("BAGEL v2 requires a colocated reward worker")
+        extra_info = kwargs.get("extra_info") if isinstance(kwargs.get("extra_info"), dict) else {}
+        ref_paths = extra_info.get("reference_image_path")
+        self._rm_reference_paths = (
+            [str(p) for p in ref_paths]
+            if isinstance(ref_paths, list | tuple)
+            else ([str(ref_paths)] if ref_paths else [])
+        )
+        self._rm_extra_info = dict(extra_info)
+        self._rm_score_fn = make_rm_score_fn(
+            rm_handle,
+            get_reference_paths=lambda: list(self._rm_reference_paths),
+            get_extra_info=lambda: {**self._rm_extra_info, "user_prompt": get_active_user_prompt() or ""},
+            get_scorer_knobs=lambda: dict(bagel_scorer_knobs_from_config(self.config)),
+            get_image_prompt=lambda: get_latest_generate_prompt_for_active_rollout() or "",
+            # The RM worker's reward manager validates the row's ``responses``
+            # against the rollout pipeline's response kind, so the un-used
+            # placeholder must match it (image → uint8, latent → float).
+            output_type=str(rollout_pipeline.get("output_type", "image")),
+        )
 
         async def _und_decode(**_decode_kwargs):
             t0 = time.perf_counter()
@@ -520,9 +505,6 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
                 max_response_tokens=max_response_tokens,
                 non_image_reward=float(non_image_reward) if non_image_reward is not None else None,
                 good_enough_threshold=good_enough_threshold,
-                good_enough_reduction=good_enough_reduction,
-                corl_reward_version=str(bagel_scorer_knobs_from_config(self.config).get("corl_reward_version", "v1")),
-                fixed_gen_prompt=str(self.config.actor_rollout_ref.rollout.agent.get("corl_fixed_gen_prompt", "")),
                 task_type=episode_ground_truth.get("task_type"),
                 expected_num_images=expected_num_images,
             )
@@ -603,18 +585,9 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
 
     async def _score_gen_samples(self, samples: list[GenSample]) -> list[GenSample]:
         """Score GEN samples via an injected RM hook (C/A, UniCoT similarity, good_enough)."""
-        rm_fn = getattr(self, "_rm_score_fn", None)
-        if rm_fn is None:
-            for sample in samples:
-                if sample.rm_score is not None and sample.good_enough is None:
-                    sample.good_enough = derive_good_enough_from_scores(
-                        correctness=float(sample.rm_score),
-                        aesthetics=float(sample.rm_score),
-                    )
-            return samples
         t0 = time.perf_counter()
         try:
-            result = rm_fn(samples)
+            result = self._rm_score_fn(samples)
             if asyncio.iscoroutine(result):
                 result = await result
             return result

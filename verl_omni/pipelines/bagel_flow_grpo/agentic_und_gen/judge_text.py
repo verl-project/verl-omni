@@ -37,16 +37,6 @@ _AXIS_FIXES = {
 }
 
 
-def _episode_good_enough(explicit: list[bool], *, reduction: str, threshold: float | None) -> bool:
-    """Episode-level stop bit over the per-seed explicit flags (``any`` / ``all`` / ``mean``)."""
-    if reduction == "all":
-        return all(explicit)
-    if reduction == "mean":
-        effective = float(threshold) if threshold is not None else 0.7
-        return (sum(1.0 for flag in explicit if flag) / len(explicit)) >= effective
-    return any(explicit)
-
-
 def _mean_rm_axes(samples: list[GenSample]) -> dict[str, float] | None:
     """Average the UnifiedReward axes over the call's valid seeds, or ``None`` if absent."""
     rows = [s.rm_axes for s in samples if s.valid and s.rm_axes and set(_UNIFIED_AXES) <= set(s.rm_axes)]
@@ -69,22 +59,15 @@ def _judge_facets_from_axes(axes: dict[str, float]) -> tuple[float, float, str, 
     return correctness, aesthetics, f"UnifiedReward axes {findings}", fixes
 
 
-def judge_text_from_gen_samples(
-    samples: list[GenSample], *, reduction: str = "any", threshold: float | None = None
-) -> str | None:
-    """Reduce RM scores into Mode-2a judge text for ``build_forced_reflection``.
-
-    ``reduction`` is the episode-level stop bit over per-seed explicit flags; ``threshold`` is
-    ``agentic_image_gen.good_enough_threshold`` (``None`` keeps the turn-protocol default).
-    Samples without an explicit flag receive the derived one.
-    """
+def judge_text_from_gen_samples(samples: list[GenSample], *, threshold: float | None = None) -> str | None:
+    """Require all scored seeds to pass before emitting a stop cue."""
     scores = [float(s.rm_score) for s in samples if s.valid and s.rm_score is not None]
     if not scores:
         return None
     mean = float(sum(scores) / len(scores))
     explicit = [bool(s.good_enough) for s in samples if s.valid and s.good_enough is not None]
     if explicit:
-        good_enough = _episode_good_enough(explicit, reduction=reduction, threshold=threshold)
+        good_enough = all(explicit)
     else:
         good_enough = derive_good_enough_from_scores(
             correctness=mean,

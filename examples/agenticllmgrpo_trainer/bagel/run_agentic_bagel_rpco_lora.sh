@@ -36,8 +36,6 @@ fi
 
 model_name=${BAGEL_MODEL_PATH:-$HOME/models/ByteDance-Seed/BAGEL-7B-MoT}
 reward_model_name=${REWARD_MODEL:-CodeGoat24/UnifiedReward-2.0-qwen3vl-2b}
-REWARD_LAYOUT="${REWARD_LAYOUT:-legacy}"
-CA_JUDGE_MODEL="${CA_JUDGE_MODEL:-}"
 
 UNICOT_REFLECTION_DIR=${UNICOT_REFLECTION_DIR:-${_HF_HUB}/datasets--Fr0zencr4nE--UniCoT-Self-Reflection-6K}
 UNICOT_BREAKDOWN_DIR=${UNICOT_BREAKDOWN_DIR:-${_HF_HUB}/datasets--Fr0zencr4nE--UniCoT-Breakdown-3K}
@@ -95,37 +93,30 @@ if [[ -z "$N_VISIBLE" || "$N_VISIBLE" -lt 1 ]]; then
   exit 1
 fi
 NUM_GPUS_ACTOR_ROLLOUT_REWARD=${NUM_GPUS_ACTOR_ROLLOUT_REWARD:-$N_VISIBLE}
-if (( NUM_GPUS_ACTOR_ROLLOUT_REWARD < 2 )); then
-  UND_N_GPUS=${UND_N_GPUS:-1}
-else
-  UND_N_GPUS=${UND_N_GPUS:-2}
+if (( NUM_GPUS_ACTOR_ROLLOUT_REWARD != 4 || N_VISIBLE < 4 )); then
+  echo "BAGEL Co-RL requires four visible devices." >&2
+  exit 1
 fi
+if [[ ${ENABLE_RM:-1} != 1 || ${CORL_REWARD_VERSION:-v2} != v2 || ${REWARD_LAYOUT:-legacy} != legacy ||
+      ${SCORE_BACKEND:-unified_reward_rubric} != unified_reward_rubric ]]; then
+  echo "BAGEL Co-RL requires v2 with one UnifiedReward model and rubric scoring." >&2
+  exit 1
+fi
+UND_N_GPUS=${UND_N_GPUS:-2}
 UND_GPU_MEM_UTIL=${UND_GPU_MEM_UTIL:-0.40}
 BAGEL_UND_DEPLOY_CONFIG=${BAGEL_UND_DEPLOY_CONFIG:-"$(dirname "$0")/bagel_corl_deploy_ar.yaml"}
-# The published UND engine needs >=0.40 KV budget unless explicitly overridden.
-if [[ "${UND_AR_ALLOW_TIGHT:-0}" != "1" && "${NUM_GPUS_ACTOR_ROLLOUT_REWARD}" -ge 2 ]]; then
-  if (( UND_N_GPUS < 2 )); then
-    echo "UND_N_GPUS=${UND_N_GPUS} cannot cover bagel_corl_deploy_ar.yaml (Thinker on logical \"0\", DiT on \"1\")." >&2
-    echo "Use UND_N_GPUS=2, or put both stages on \"0\" in the yaml for a 1-GPU smoke test." >&2
-    exit 1
-  fi
-  if awk "BEGIN {exit !(${UND_GPU_MEM_UTIL} < 0.40)}"; then
-    echo "UND_GPU_MEM_UTIL=${UND_GPU_MEM_UTIL} is below the ~0.393 AR engine-init floor" >&2
-    echo "(28.16GiB consumed + 2.96GiB peak over a 27.54GiB checkpoint on a 79.66GiB card)." >&2
-    echo "0.30 and 0.35 abort _init_und with 'No available memory for the cache blocks'." >&2
-    exit 1
-  fi
+if (( UND_N_GPUS != 2 )); then
+  echo "The UND deployment requires two devices per replica." >&2
+  exit 1
+fi
+if awk -v util="$UND_GPU_MEM_UTIL" 'BEGIN {exit !(util < 0.40)}'; then
+  echo "UND_GPU_MEM_UTIL must be at least 0.40 for the AR engine cache." >&2
+  exit 1
 fi
 BAGEL_UND_AR_SERVING_READY=${BAGEL_UND_AR_SERVING_READY:-1}
 echo "bagel_corl 4-device e2e: actor+GEN=${NUM_GPUS_ACTOR_ROLLOUT_REWARD} UND_AR_colocated=${UND_N_GPUS} visible=${N_VISIBLE} und_ready=${BAGEL_UND_AR_SERVING_READY} und_util=${UND_GPU_MEM_UTIL}"
-if [[ "${NUM_GPUS_ACTOR_ROLLOUT_REWARD}" -ge 4 ]]; then
-  ROLLOUT_TP=${ROLLOUT_TP:-2}
-  _GEN_DEPLOY_DEFAULT="$(dirname "$0")/bagel_corl_deploy_tp2.yaml"
-else
-  ROLLOUT_TP=${ROLLOUT_TP:-1}
-  _GEN_DEPLOY_DEFAULT="$(dirname "$0")/bagel_corl_deploy.yaml"
-fi
-BAGEL_DEPLOY_CONFIG=${BAGEL_DEPLOY_CONFIG:-$_GEN_DEPLOY_DEFAULT}
+ROLLOUT_TP=${ROLLOUT_TP:-2}
+BAGEL_DEPLOY_CONFIG=${BAGEL_DEPLOY_CONFIG:-"$(dirname "$0")/bagel_corl_deploy_tp2.yaml"}
 REWARD_TP=${REWARD_TP:-$NUM_GPUS_ACTOR_ROLLOUT_REWARD}
 REWARD_ENGINE=${REWARD_ENGINE:-vllm}
 if (( ROLLOUT_TP < 1 || REWARD_TP < 1 || UND_N_GPUS < 1 )); then
@@ -165,110 +156,30 @@ for stage in stages:
             f"GEN deploy config {path!r}: stage {stage.get('stage_id')} names {len(devices)} "
             f"device(s) {devices} but ROLLOUT_TP={tp}. A diffusion stage's device list is a "
             f"per-replica template whose length must equal tensor_parallel_size; pass a "
-            f"matching yaml (bagel_corl_deploy.yaml for TP=1, bagel_corl_deploy_tp2.yaml for "
-            f"TP=2) or clear ROLLOUT_TP."
+            f"matching yaml for ROLLOUT_TP={tp}."
         )
 PY
-# GPU-budget branches jointly select memory, batch, and sampling defaults.
-GEN_N_DEFAULT=2
-if [[ "$NUM_GPUS_ACTOR_ROLLOUT_REWARD" -eq 1 ]]; then
-  ENABLE_RM=${ENABLE_RM:-0}
-  REWARD_GPU_MEM_UTIL=${REWARD_GPU_MEM_UTIL:-0.08}
-  ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.18}
-  TRAIN_BSZ=${TRAIN_BSZ:-1}
-  MAX_PROMPT_LEN=${MAX_PROMPT_LEN:-512}
-  GEN_STEPS=${GEN_STEPS:-4}
-  GEN_HW=${GEN_HW:-256}
-  CFG_TEXT_SCALE=${CFG_TEXT_SCALE:-1.0}
-  CFG_IMG_SCALE=${CFG_IMG_SCALE:-1.5}
-  LORA_RANK=${LORA_RANK:-4}
-  LORA_ALPHA=${LORA_ALPHA:-8}
-elif [[ "$NUM_GPUS_ACTOR_ROLLOUT_REWARD" -le 2 ]]; then
-  ENABLE_RM=${ENABLE_RM:-0}
-  REWARD_GPU_MEM_UTIL=${REWARD_GPU_MEM_UTIL:-0.12}
-  ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.30}
-  TRAIN_BSZ=${TRAIN_BSZ:-2}
-  MAX_PROMPT_LEN=${MAX_PROMPT_LEN:-1024}
-  GEN_STEPS=${GEN_STEPS:-15}
-  GEN_HW=${GEN_HW:-512}
-  CFG_TEXT_SCALE=${CFG_TEXT_SCALE:-1.0}
-  CFG_IMG_SCALE=${CFG_IMG_SCALE:-1.5}
-  LORA_RANK=${LORA_RANK:-8}
-  LORA_ALPHA=${LORA_ALPHA:-16}
-else
-  ENABLE_RM=${ENABLE_RM:-1}
-  REWARD_GPU_MEM_UTIL=${REWARD_GPU_MEM_UTIL:-0.15}
-  ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
-  TRAIN_BSZ=${TRAIN_BSZ:-4}
-  GEN_N_DEFAULT=8
-  MAX_PROMPT_LEN=${MAX_PROMPT_LEN:-2048}
-  GEN_STEPS=${GEN_STEPS:-10}
-  NOISE_LEVEL=${NOISE_LEVEL:-0.8}
-  SDE_WINDOW_SIZE=${SDE_WINDOW_SIZE:-2}
-  SDE_WINDOW_RANGE=${SDE_WINDOW_RANGE:-[0,2]}
-  GEN_HW=${GEN_HW:-512}
-  CFG_TEXT_SCALE=${CFG_TEXT_SCALE:-4.0}
-  CFG_IMG_SCALE=${CFG_IMG_SCALE:-1.5}
-  LORA_RANK=${LORA_RANK:-8}
-  LORA_ALPHA=${LORA_ALPHA:-16}
-fi
-if [[ "$ENABLE_RM" != "1" ]]; then
-  ENABLE_RM=0
-fi
-
-# v2 uses trusted continuous RM scores; without the RM lane retain v1.
-if [[ "$ENABLE_RM" == "1" ]]; then
-  CORL_REWARD_VERSION=${CORL_REWARD_VERSION:-v2}
-else
-  CORL_REWARD_VERSION=${CORL_REWARD_VERSION:-v1}
-fi
-
+REWARD_GPU_MEM_UTIL=${REWARD_GPU_MEM_UTIL:-0.15}
+ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
+TRAIN_BSZ=${TRAIN_BSZ:-4}
+MAX_PROMPT_LEN=${MAX_PROMPT_LEN:-2048}
+GEN_STEPS=${GEN_STEPS:-10}
+NOISE_LEVEL=${NOISE_LEVEL:-0.8}
+SDE_WINDOW_SIZE=${SDE_WINDOW_SIZE:-2}
+SDE_WINDOW_RANGE=${SDE_WINDOW_RANGE:-[0,2]}
+GEN_HW=${GEN_HW:-512}
+CFG_TEXT_SCALE=${CFG_TEXT_SCALE:-4.0}
+CFG_IMG_SCALE=${CFG_IMG_SCALE:-1.5}
+LORA_RANK=${LORA_RANK:-8}
+LORA_ALPHA=${LORA_ALPHA:-16}
 # Explicit KV bytes avoid reward-engine memory profiling on colocated GPUs.
 REWARD_MAX_MODEL_LEN=${REWARD_MAX_MODEL_LEN:-8192}
 REWARD_KV_CACHE_BYTES=${REWARD_KV_CACHE_BYTES:-2147483648}  # pinned KV per RM GPU
 
-# Reward-pool layout. ``legacy``: one engine (``reward.reward_model``), the scorer asks it
-# both the UnifiedReward axes and the C/A rubric. ``dual``: two named engines
-# (``reward.models``) colocated on the SAME pool bundles -- ``image_rm`` (UnifiedReward,
-# continuous score, GEN advantages) and ``ca_judge`` (CA_JUDGE_MODEL, the rubric ->
-# ``reward_ca``). Both are always resident (offload=False): the GEN lane scores mid-episode,
-# outside any wake/sleep window. The dual layout is a 4th colocated worker group per bundle
-# (actor+GEN, UND AR, image_rm, ca_judge), so the placement group is widened to 4 slots.
-if [[ "$ENABLE_RM" == "1" && "$REWARD_LAYOUT" == "dual" ]]; then
-  if [[ -z "$CA_JUDGE_MODEL" ]]; then
-    echo "[ERROR] REWARD_LAYOUT=dual requires CA_JUDGE_MODEL to be set." >&2
-    exit 1
-  fi
-  IMAGE_RM_GPU_MEM_UTIL=${IMAGE_RM_GPU_MEM_UTIL:-0.10}
-  CA_JUDGE_GPU_MEM_UTIL=${CA_JUDGE_GPU_MEM_UTIL:-0.14}
-  CA_JUDGE_KV_CACHE_BYTES=${CA_JUDGE_KV_CACHE_BYTES:-$REWARD_KV_CACHE_BYTES}
-  CA_JUDGE_MAX_MODEL_LEN=${CA_JUDGE_MAX_MODEL_LEN:-$REWARD_MAX_MODEL_LEN}
-  MAX_COLOCATE_COUNT=${MAX_COLOCATE_COUNT:-4}
-else
-  REWARD_LAYOUT=legacy
-  MAX_COLOCATE_COUNT=${MAX_COLOCATE_COUNT:-3}
-fi
-JUDGE_VLLM_URL="${JUDGE_VLLM_URL:-}"
 JUDGE_GOOD_ENOUGH_THRESHOLD=${JUDGE_GOOD_ENOUGH_THRESHOLD:-0.80}
-PICKSCORE_GOOD_ENOUGH_THRESHOLD=${PICKSCORE_GOOD_ENOUGH_THRESHOLD:-1.0}
 UNIFIED_GOOD_ENOUGH_THRESHOLD=${UNIFIED_GOOD_ENOUGH_THRESHOLD:-0.56}
 GEN_RUBRIC_WEIGHT=${GEN_RUBRIC_WEIGHT:-0.5}
 STOP_REQUIRES_RUBRIC=${STOP_REQUIRES_RUBRIC:-true}
-JUDGE_IMAGE_MODEL="${JUDGE_IMAGE_MODEL:-}"
-if [[ "$ENABLE_RM" == "1" ]]; then
-  echo "[INFO] ENABLE_RM=1: image rewards and Yes/No signals come from the reward loop manager's"
-  echo "[INFO]   own router (reward_router_address -> ${REWARD_MODEL:-<reward.reward_model.model_path>})"
-  if [[ "$REWARD_LAYOUT" == "dual" ]]; then
-    echo "[INFO] reward layout=dual: image_rm=${reward_model_name}"
-    echo "[INFO]   ca_judge=${CA_JUDGE_MODEL} (C/A rubric -> reward_ca); both TP=${REWARD_TP}, resident, shared bundles"
-  else
-    echo "[INFO] reward layout=legacy: one engine answers both the image score and the C/A rubric"
-  fi
-fi
-
-# Reward-pool launch overrides, by layout (see REWARD_LAYOUT above). Both layouts share the
-# ``reward.reward_model.rollout.*`` base (engine name, eager, max_model_len, pinned KV); the
-# dual layout turns the legacy switch off and declares the two engines as named models.
 REWARD_ARGS=(
   reward.reward_model.model_path="$reward_model_name"
   reward.reward_model.rollout.name="$REWARD_ENGINE"
@@ -279,40 +190,11 @@ REWARD_ARGS=(
   reward.reward_model.rollout.skip_tokenizer_init=False
   reward.reward_model.rollout.max_model_len="$REWARD_MAX_MODEL_LEN"
   +reward.reward_model.rollout.engine_kwargs.vllm.kv_cache_memory_bytes="$REWARD_KV_CACHE_BYTES"
+  reward.reward_model.enable=1
+  reward.num_workers=$(( NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP ))
+  reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.bagel_rm_image_scorer
+  reward.custom_reward_function.name=compute_score
 )
-if [[ "$REWARD_LAYOUT" == "dual" ]]; then
-  REWARD_ARGS+=(
-    reward.reward_model.enable=False
-    reward.num_workers=$(( NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP ))
-    reward.reward_manager.name=BagelCorlMultiRewardManager
-    +reward.models.image_rm.backend=engine
-    +reward.models.image_rm.model_path="$reward_model_name"
-    +reward.models.image_rm.offload=False
-    +reward.models.image_rm.share_pool=True
-    +reward.models.image_rm.rollout.gpu_memory_utilization="$IMAGE_RM_GPU_MEM_UTIL"
-    +reward.models.ca_judge.backend=engine
-    +reward.models.ca_judge.model_path="$CA_JUDGE_MODEL"
-    +reward.models.ca_judge.offload=False
-    +reward.models.ca_judge.share_pool=True
-    +reward.models.ca_judge.rollout.gpu_memory_utilization="$CA_JUDGE_GPU_MEM_UTIL"
-    +reward.models.ca_judge.rollout.max_model_len="$CA_JUDGE_MAX_MODEL_LEN"
-    +reward.models.ca_judge.rollout.engine_kwargs.vllm.kv_cache_memory_bytes="$CA_JUDGE_KV_CACHE_BYTES"
-    +reward.reward_functions.bagel.model=image_rm
-    +reward.reward_functions.bagel.path=pkg://verl_omni.utils.reward_score.bagel_rm_image_scorer
-    +reward.reward_functions.bagel.name=compute_score
-    +reward.reward_functions.bagel.weight=1.0
-    +reward.reward_functions.bagel.required=True
-    agentic_image_gen.rubric_model=ca_judge
-    +trainer.max_colocate_count="$MAX_COLOCATE_COUNT"
-  )
-else
-  REWARD_ARGS+=(
-    reward.reward_model.enable="$ENABLE_RM"
-    reward.num_workers=$(( ENABLE_RM == 1 ? NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP : 0 ))
-    reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.bagel_rm_image_scorer
-    reward.custom_reward_function.name=compute_score
-  )
-fi
 
 VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:-32}
 
@@ -368,17 +250,8 @@ SAVE_FREQ=${SAVE_FREQ:-25}
 RESUME_MODE=${RESUME_MODE:-auto}
 MAX_CKPT_KEEP=${MAX_CKPT_KEEP:-2}
 
-# N sibling episodes, S seeds/call; legacy J/K overrides retain precedence.
-if [[ -z "${N:-}" ]]; then
-  if [[ -n "${J:-}" ]]; then N=$J; else N=${GEN_N_DEFAULT:-2}; fi
-fi
-if [[ -z "${S:-}" ]]; then
-  if [[ -n "${K:-}" && "$K" -ge 2 ]]; then
-    S=$K
-  else
-    S=1
-  fi
-fi
+N=${N:-8}
+S=${S:-1}
 if [[ "$S" -lt 1 ]]; then
   echo "gen_samples_per_call S must be >= 1 (one image per call; got S=$S)." >&2
   exit 1
@@ -391,7 +264,7 @@ if [[ "$S" -eq 1 && "$N" -lt 2 ]]; then
   echo "S=1 groups GEN by task, so N must be >= 2 or every GEN advantage is zero (got N=$N)." >&2
   exit 1
 fi
-echo "bagel_corl smoke: N=$N siblings, S=$S seeds/call (in-episode J/K are runtime)"
+echo "bagel_corl: N=$N siblings, S=$S seeds/call (in-episode J/K are runtime)"
 
 # Divisibility is over episode count, not prompt count.
 PPO_MINI=${PPO_MINI:-$TRAIN_BSZ}
@@ -428,7 +301,7 @@ fi
 echo "bagel_corl R2: prompt_embed_cache=${PEC_FLAG} affinity=${PEC_AFFINITY} size=${PEC_SIZE} (S*N*workers=${S}x${N}x${AGENT_WORKERS})"
 
 # SDE retains the trajectories needed by GEN loss; ODE disables that loss.
-export BAGEL_CORL_GEN_DECODE=${GEN_DECODE:-sde}
+export BAGEL_CORL_GEN_DECODE=sde
 
 export BAGEL_CORL_DIVERGENCE_ABORT="${BAGEL_CORL_DIVERGENCE_ABORT:-1}"
 # The + prefixes append fields absent from the composed upstream schema.
@@ -436,14 +309,13 @@ export BAGEL_CORL_DIVERGENCE_ABORT="${BAGEL_CORL_DIVERGENCE_ABORT:-1}"
 "${_PY}" -m verl_omni.trainer.main_omni \
     "hydra.run.dir=$RUN_DIR" \
     "agentic_image_gen.run_dir=$RUN_DIR" \
-    agentic_image_gen.vllm_url=$JUDGE_VLLM_URL \
+    agentic_image_gen.vllm_url= \
     agentic_image_gen.good_enough_threshold=$JUDGE_GOOD_ENOUGH_THRESHOLD \
-    agentic_image_gen.score_backend=${SCORE_BACKEND:-unified_reward_rubric} \
-    agentic_image_gen.corl_reward_version=$CORL_REWARD_VERSION \
-    agentic_image_gen.unified_good_enough_threshold=$UNIFIED_GOOD_ENOUGH_THRESHOLD \
-    agentic_image_gen.gen_rubric_weight=$GEN_RUBRIC_WEIGHT \
-    agentic_image_gen.stop_requires_rubric=$STOP_REQUIRES_RUBRIC \
-    agentic_image_gen.pickscore_good_enough_threshold=$PICKSCORE_GOOD_ENOUGH_THRESHOLD \
+    +agentic_image_gen.score_backend=unified_reward_rubric \
+    +agentic_image_gen.corl_reward_version=v2 \
+    +agentic_image_gen.unified_good_enough_threshold=$UNIFIED_GOOD_ENOUGH_THRESHOLD \
+    +agentic_image_gen.gen_rubric_weight=$GEN_RUBRIC_WEIGHT \
+    +agentic_image_gen.stop_requires_rubric=$STOP_REQUIRES_RUBRIC \
     trainer.v1.trainer_mode=bagel_corl_sync \
     algorithm.adv_estimator=$ADV_ESTIMATOR \
     algorithm.adv_std_floor=$ADV_STD_FLOOR \

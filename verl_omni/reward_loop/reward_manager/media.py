@@ -48,11 +48,6 @@ def _preview_artifact_fields(sources) -> dict:
     return {PREVIEW_ARTIFACT: selectors[0]}
 
 
-def reward_extra_info(data_item) -> dict:
-    """Copy metadata and project generated media, rejecting conflicting sources."""
-    return _reward_extra_info(data_item)
-
-
 def _reward_extra_info(data_item) -> dict:
     """Copy metadata and project generated media, rejecting conflicting sources."""
     extra_info = _metadata_mapping(data_item.non_tensor_batch.get("extra_info"))

@@ -50,6 +50,12 @@ def _episode(script, verdict=VERDICT, **kwargs):
     async def und_decode(**_):
         return {"token_ids": [7], "text": next(turns)}
 
+    def score(samples):
+        for sample in samples:
+            sample.rm_score = 0.8
+            sample.rm_score_source = "bagel_corl_tool_rm"
+        return samples
+
     async def _run():
         return await run_serial_episode(
             dataset_task_uid="task",
@@ -57,6 +63,7 @@ def _episode(script, verdict=VERDICT, **kwargs):
             prompt_ids=[1],
             und_decode=und_decode,
             generate_tool=BagelGenerateImageTool(gen_samples_per_call=1, max_generate_passes=3, generate_fn=_gen),
+            score_fn=score,
             build_judge_text_fn=lambda samples: verdict,
             tokenizer=_FakeTokenizer(),
             max_und_turns=8,

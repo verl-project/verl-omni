@@ -99,31 +99,29 @@ def test_defaults_and_caller_precedence(launch):
         "actor_rollout_ref.rollout.top_p=0.95",
         "algorithm.adv_estimator=grpo_std_floor",
         "algorithm.adv_std_floor=0.05",
-        "agentic_image_gen.unified_good_enough_threshold=0.56",
-        "agentic_image_gen.gen_rubric_weight=0.5",
-        "agentic_image_gen.stop_requires_rubric=true",
+        "+agentic_image_gen.unified_good_enough_threshold=0.56",
+        "+agentic_image_gen.gen_rubric_weight=0.5",
+        "+agentic_image_gen.stop_requires_rubric=true",
         "actor_rollout_ref.actor.use_kl_loss=True",
         "actor_rollout_ref.actor.kl_loss_coef=0.001",
         "+actor_rollout_ref.actor.diffusion_loss.clip_ratio=0.02",
         "algorithm.rollout_correction.rollout_rs=seq_mean_k1",
         "algorithm.rollout_correction.rollout_rs_threshold=20",
-        "agentic_image_gen.corl_reward_version=v2",
+        "+agentic_image_gen.corl_reward_version=v2",
         "trainer.save_freq=25",
         "trainer.resume_mode=auto",
     ):
         assert expected in args
 
 
-@pytest.mark.parametrize("devices, batch, steps", [("0", "1", "4"), ("0,1", "2", "15")])
-def test_smaller_gpu_budgets_keep_reward_off(launch, devices, batch, steps):
-    updates = {"CUDA_VISIBLE_DEVICES": devices, "ENABLE_RM": "0", "UND_N_GPUS": str(len(devices.split(",")))}
+@pytest.mark.parametrize(
+    "updates",
+    [{"CUDA_VISIBLE_DEVICES": "0,1"}, {"ENABLE_RM": "0"}, {"CORL_REWARD_VERSION": "v1"}, {"REWARD_LAYOUT": "dual"}],
+)
+def test_rejects_unsupported_training_modes(launch, updates):
     result, args = launch(**updates)
-    assert result.returncode == 0, result.stderr
-    assert f"data.train_batch_size={batch}" in args
-    assert f"+actor_rollout_ref.rollout.pipeline.num_inference_steps={steps}" in args
-    assert "actor_rollout_ref.rollout.n=2" in args
-    assert "agentic_image_gen.corl_reward_version=v1" in args
-    assert "reward.num_workers=0" in args
+    assert result.returncode != 0
+    assert not args
 
 
 def test_path_arguments_and_explicit_overrides(launch):

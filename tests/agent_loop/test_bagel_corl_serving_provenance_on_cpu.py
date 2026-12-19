@@ -94,6 +94,12 @@ def episode(module, steps, gen_version=0):
         def encode(self, text, **kwargs):
             return [7]
 
+    def score(samples):
+        for sample in samples:
+            sample.rm_score = 0.8
+            sample.rm_score_source = "bagel_corl_tool_rm"
+        return samples
+
     return asyncio.run(
         module.run_serial_episode(
             dataset_task_uid="task",
@@ -104,6 +110,7 @@ def episode(module, steps, gen_version=0):
             generate_tool=tool,
             tokenizer=Tokenizer(),
             max_und_turns=4,
+            score_fn=score,
             build_judge_text_fn=lambda samples: "agentic_judge ok=1 good_enough=YES",
         )
     )

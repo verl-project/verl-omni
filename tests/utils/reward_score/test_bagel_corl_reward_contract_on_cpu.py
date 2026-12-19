@@ -196,8 +196,7 @@ def test_gen_rubric_weight_out_of_range_fails_loud(monkeypatch):
         scorer.compute_score(extra_info={"bagel_corl": _rubric_payload(gen_rubric_weight=1.5)})
 
 
-def test_rubric_goes_to_the_sibling_judge_and_the_score_stays_on_the_image_rm(monkeypatch):
-    """Dual reward pool: UnifiedReward scores, the ``ca_judge`` engine answers the rubric."""
+def test_unified_and_rubric_share_the_reward_router(monkeypatch):
     import sys
 
     rubric_calls = []
@@ -224,35 +223,20 @@ def test_rubric_goes_to_the_sibling_judge_and_the_score_stays_on_the_image_rm(mo
             "good_enough_threshold": 0.8,
             "score_backend": "unified_reward_rubric",
             "corl_reward_version": "v2",
-            "rubric_model": "ca_judge",
         },
     }
     manager_kwargs = {
         "reward_router_address": "ur-router:8000",
         "model_name": "/models/unified_reward",
-        "reward_router_addresses": {"image_rm": "ur-router:8000", "ca_judge": "judge-router:8001"},
-        "reward_model_paths": {"image_rm": "/models/unified_reward", "ca_judge": "/models/qwen3.5-9b"},
     }
     result = scorer.compute_score(extra_info={"bagel_corl": payload}, **manager_kwargs)
 
     assert result["score"] == pytest.approx(0.7)
     assert unified_calls[0]["vllm_url"] == "http://ur-router:8000"
     assert unified_calls[0]["vllm_model"] == "/models/unified_reward"
-    assert rubric_calls[0]["vllm_url"] == "http://judge-router:8001"
-    assert rubric_calls[0]["vllm_model"] == "/models/qwen3.5-9b"
-    assert result["sample_judge"][0]["correctness"] == 0.8
-
-    # Single-engine pool: no sibling by that name, the rubric rides the scoring endpoint.
-    rubric_calls.clear()
-    single = {"reward_router_address": "ur-router:8000", "model_name": "/models/unified_reward"}
-    scorer.compute_score(extra_info={"bagel_corl": payload}, **single)
     assert rubric_calls[0]["vllm_url"] == "http://ur-router:8000"
-
-    # An explicit external rubric endpoint wins over the pool.
-    rubric_calls.clear()
-    payload["scorer_knobs"]["rubric_vllm_url"] = "http://sidecar:9000"
-    scorer.compute_score(extra_info={"bagel_corl": payload}, **manager_kwargs)
-    assert rubric_calls[0]["vllm_url"] == "http://sidecar:9000"
+    assert rubric_calls[0]["vllm_model"] == "/models/unified_reward"
+    assert result["sample_judge"][0]["correctness"] == 0.8
 
 
 def test_posthoc_v2_uses_same_stored_image_scores_and_keeps_structure(monkeypatch):
@@ -377,22 +361,6 @@ def test_nonfinite_rm_response_is_rejected():
     )
     with pytest.raises(ValueError, match="nonfinite"):
         ns["parse_rm_result"]({"reward_score": float("nan")}, ["image"])
-
-
-def test_fixed_original_request_reaches_generator_prompt():
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.gen_tool import resolve_gen_prompt
-
-    assert (
-        resolve_gen_prompt(
-            "policy wrote a blue dog", fixed_gen_prompt="__user_request__", active_user_prompt="draw a red fox"
-        )
-        == "draw a red fox"
-    )
-    assert resolve_gen_prompt("policy wrote a blue dog", fixed_gen_prompt="", active_user_prompt="x") == (
-        "policy wrote a blue dog"
-    )
-    with pytest.raises(ValueError, match="nonempty original request"):
-        resolve_gen_prompt("anything", fixed_gen_prompt="__user_request__", active_user_prompt="")
 
 
 def test_forced_done_cannot_be_autonomous():

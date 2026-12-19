@@ -59,9 +59,24 @@ def _bagel_transcript(*, cue: str = _STOP_CUE, trailing: str = "Done.") -> str:
     return "\n".join([_GENERATE_CALL, _PNG_OBSERVATION, forced, trailing])
 
 
-def _score(transcript: str, *, task_type: str = "reflect") -> dict:
+def _score(transcript: str, *, task_type: str = "reflect", autonomous: bool = False) -> dict:
     return compute_score(
         solution_str=transcript,
+        extra_info={
+            "bagel_corl_reward": {
+                "origin": "bagel_corl_tool_rm",
+                "version": "v2",
+                "num_gen_calls": 1,
+                "call_seed_scores": [[0.8]],
+                "image_reward_first": 0.8,
+                "image_reward_final": 0.8,
+                "image_reward_best": 0.8,
+                "image_reward_gain": 0.0,
+                "image_reward_objective": 0.8,
+                "autonomous_done": autonomous,
+                "forced_reflection": not autonomous,
+            }
+        },
         ground_truth={"task_type": task_type, "expected_num_images": 1},
     )
 
@@ -75,9 +90,9 @@ def test_stop_cue_on_verdict_line_sets_forced_context():
     assert terminal_done is True
 
 
-def test_forced_closure_scores_reward_done():
+def test_forced_closure_is_not_autonomous():
     result = _score(_bagel_transcript())
-    assert result["reward_done"] == 1.0
+    assert result["reward_done"] == 0.0
     assert result["forced_reflection_context"] == 1
     assert result["terminal_done"] == 1
     assert result["terminal_policy_reflection"] == 0
@@ -125,7 +140,7 @@ def test_policy_reflection_after_the_verdict_still_counts():
     terminal_done, policy_reflection, forced_context = _terminal_decision(_normalize_trajectory_dialect(transcript))
     assert policy_reflection is True
     assert terminal_done is True
-    assert _score(transcript)["reward_done"] == 1.0
+    assert _score(transcript, autonomous=True)["reward_done"] == 1.0
 
 
 def test_mode_2a_cue_on_a_later_line_is_detected():
@@ -168,7 +183,7 @@ def test_json_done_is_a_termination_in_this_grammar():
     assert policy_reflection is False
 
     result = _score(transcript)
-    assert result["reward_done"] == 1.0
+    assert result["reward_done"] == 0.0
     assert result["terminal_done"] == 1
 
 
@@ -179,7 +194,7 @@ def test_json_done_on_its_own_line_is_a_termination_too():
     cleaned prose suffix.
     """
     transcript = _json_done_transcript(glued=False)
-    assert _score(transcript)["reward_done"] == 1.0
+    assert _score(transcript)["reward_done"] == 0.0
 
 
 def test_json_done_before_the_verdict_does_not_close_the_episode():
@@ -224,76 +239,3 @@ def test_protocol_dim_costs_an_unparsed_block_or_a_failed_verdict():
     assert protocol(raw_blocks=1, parsed_calls=1, judge_ok=1, judge_failed=0, blocked=True) == pytest.approx(0.75)
     # No call at all is not "valid protocol": there is nothing to be valid.
     assert protocol(raw_blocks=0, parsed_calls=0, judge_ok=0, judge_failed=0, blocked=False) == 0.0
-
-
-def _two_pass_transcript(first: tuple[float, str], second: tuple[float, str]) -> str:
-    """One episode with two generate+judge passes, so the rewrite gain is in play."""
-
-    def reflection(score: float, verdict: str, *, cue: bool = False) -> str:
-        line = (
-            f"Reflection: VL judge reports correctness={score:.4f}, aesthetics={score:.4f}, "
-            f"good_enough={verdict}. rubber_stamp=False. findings: a cat on a bicycle. Stop now."
-        )
-        return f"{line} {_STOP_CUE}" if cue else line
-
-    return "\n".join(
-        [
-            _GENERATE_CALL,
-            "path=/tmp/bagel_corl/gen_1.png",
-            reflection(*first),
-            _GENERATE_CALL,
-            "path=/tmp/bagel_corl/gen_2.png",
-            reflection(*second, cue=True),
-            "Done.",
-        ]
-    )
-
-
-def test_image_dim_rewards_the_final_pass_plus_the_gain_a_rewrite_bought():
-    """The undo of a failed first pass is the behaviour this lane exists to train."""
-    improved = _normalize_trajectory_dialect(_two_pass_transcript((0.2, "NO"), (0.8, "YES")))
-    values = _MODULE._image_reward(improved, successful_generates=2, blocked=False, rewrite_after_yes=0)
-    # 0.8 final + (0.8 - 0.2) gain, capped at 1.
-    assert values == pytest.approx(1.0)
-
-    flat = _normalize_trajectory_dialect(_two_pass_transcript((0.6, "NO"), (0.7, "YES")))
-    flat_value = _MODULE._image_reward(flat, successful_generates=2, blocked=False, rewrite_after_yes=0)
-    # A smaller gap must score strictly lower, or the dim cannot separate the two.
-    assert flat_value == pytest.approx(0.8)
-    assert flat_value < values
-
-
-def test_image_dim_does_not_pay_for_a_degraded_rewrite():
-    degraded = _normalize_trajectory_dialect(_two_pass_transcript((0.8, "NO"), (0.2, "YES")))
-    value = _MODULE._image_reward(degraded, successful_generates=2, blocked=False, rewrite_after_yes=0)
-    # The gain term is one-sided; only the (lower) final quality survives.
-    assert value == pytest.approx(0.2)
-
-
-def test_image_dim_scores_a_single_pass_on_its_own_quality():
-    transcript = _normalize_trajectory_dialect(_bagel_transcript())
-    value = _MODULE._image_reward(transcript, successful_generates=1, blocked=False, rewrite_after_yes=0)
-    assert value == pytest.approx(0.875), "one pass is never penalised for having no rewrite"
-
-
-def test_image_dim_is_zero_on_a_hard_block_or_a_rewrite_after_yes():
-    transcript = _normalize_trajectory_dialect(_bagel_transcript())
-    assert _MODULE._image_reward(transcript, successful_generates=1, blocked=True, rewrite_after_yes=0) == 0.0
-    assert _MODULE._image_reward(transcript, successful_generates=1, blocked=False, rewrite_after_yes=1) == 0.0
-
-
-def test_image_is_the_heavy_dim_and_done_is_scored():
-    """``image`` is the only dim with a continuous magnitude, so it carries the weight."""
-    assert _MODULE.DIMS == ("reflect", "plan", "format", "protocol", "tool", "result", "image", "ca", "done")
-    assert _MODULE.DEFAULT_DIM_WEIGHTS["image"] > _MODULE.DEFAULT_DIM_WEIGHTS["format"]
-    for dim in _MODULE.DIMS:
-        assert f"reward_{dim}" in _score(_bagel_transcript())
-
-
-def test_the_weighted_total_uses_the_default_weights_for_the_new_dims():
-    result = _score(_bagel_transcript())
-    weights = _MODULE.DEFAULT_DIM_WEIGHTS
-    # v1 ``image`` already is the rubric verdict, so ``ca`` is reported but not weighted.
-    active = [dim for dim in _MODULE.DIMS if dim not in ("plan", "ca")]
-    expected = sum(weights[dim] * result[f"reward_{dim}"] for dim in active) / sum(weights[dim] for dim in active)
-    assert result["score"] == pytest.approx(expected)

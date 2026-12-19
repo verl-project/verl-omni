@@ -12,16 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Episode-level UND reward from the GEN samples' trusted RM scores (v1 image credit, v2 envelope)."""
+"""Episode-level UND reward from the GEN samples' trusted RM scores (v2 envelope)."""
 
 from __future__ import annotations
 
 import math
 from typing import Any
 
-import numpy as np
-
-from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.samples import EpisodeRollout, GenSample
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.samples import EpisodeRollout
 
 TRUSTED_RM_SOURCE = "bagel_corl_tool_rm"
 
@@ -77,31 +75,12 @@ def trusted_image_reward_fields(samples, *, num_gen_calls, autonomous_done=False
     }
 
 
-def image_credit_reward(samples: list[GenSample]) -> float | None:
-    """RFC ``und/no_image_credit`` image credit: the **final** pass plus the rewrite gain."""
-    ordered: dict[str, list[float]] = {}
-    for sample in samples or []:
-        if sample.valid and sample.rm_score is not None:
-            ordered.setdefault(str(sample.gen_group_uid), []).append(float(sample.rm_score))
-    if not ordered:
-        return None
-    calls = [float(np.mean(scores)) for scores in ordered.values()]
-    final = calls[-1]
-    improvement = max(0.0, final - calls[0]) if len(calls) > 1 else 0.0
-    return float(final + min(1.0, improvement))
-
-
 def episode_und_reward(episode: EpisodeRollout) -> tuple[float, bool]:
     """RFC ``und/no_image_credit``: ``(reward, no_image_credit)`` carried on the UND row."""
-    if episode.corl_reward_version == "v2" and episode.terminal_reward is not None:
+    if episode.terminal_reward is not None:
         return float(episode.terminal_reward), not episode.used_image_credit
-    if episode.corl_reward_version == "v2":
-        value = episode.bagel_corl_reward.get("image_reward_objective")
-        return (float(value), False) if value is not None else (float(episode.und_reward), True)
-    image_credit = image_credit_reward(episode.gen_samples)
-    if image_credit is not None:
-        return image_credit, False
-    return float(episode.und_reward), True
+    value = episode.bagel_corl_reward.get("image_reward_objective")
+    return (float(value), False) if value is not None else (float(episode.und_reward), True)
 
 
 def und_episode_rm_scores(response_mask: Any, reward: float) -> list[float]:

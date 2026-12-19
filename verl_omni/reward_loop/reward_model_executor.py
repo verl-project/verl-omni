@@ -118,28 +118,15 @@ class EngineRouterClient:
 class EngineRewardExecutor:
     """Worker-side request contract for one engine-backed reward model."""
 
-    def __init__(
-        self,
-        spec: RewardModelSpec,
-        *,
-        peers: dict[str, str] | None = None,
-        peer_models: dict[str, str] | None = None,
-    ):
+    def __init__(self, spec: RewardModelSpec):
         self.spec = spec
         self._client = EngineRouterClient(
             router_address=spec.router_address,
             model_path=spec.model_path,
         )
-        self._peers = dict(peers or {})
-        self._peer_models = dict(peer_models or {})
 
-    def reward_kwargs(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = self._client.reward_kwargs()
-        if self._peers:
-            kwargs["reward_router_addresses"] = dict(self._peers)
-        if self._peer_models:
-            kwargs["reward_model_paths"] = dict(self._peer_models)
-        return kwargs
+    def reward_kwargs(self) -> dict[str, str]:
+        return self._client.reward_kwargs()
 
     @cached_property
     def tokenizer(self):
@@ -820,12 +807,7 @@ def _empty_accelerator_cache() -> None:
 
 def build_engine_reward_executors(specs: dict[str, RewardModelSpec]) -> dict[str, EngineRewardExecutor]:
     """Build worker-side router clients for engine-backed model specs."""
-    engine_specs = {name: spec for name, spec in specs.items() if is_engine_backend(spec.backend)}
-    peers = {name: spec.router_address for name, spec in engine_specs.items() if spec.router_address}
-    peer_models = {name: spec.model_path for name, spec in engine_specs.items() if spec.model_path}
-    return {
-        name: EngineRewardExecutor(spec, peers=peers, peer_models=peer_models) for name, spec in engine_specs.items()
-    }
+    return {name: EngineRewardExecutor(spec) for name, spec in specs.items() if is_engine_backend(spec.backend)}
 
 
 def build_native_reward_executors(specs: dict[str, RewardModelSpec]) -> dict[str, NativeRewardExecutor]:

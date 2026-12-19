@@ -11,42 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Reward function for the Bagel Co-RL (Joint-Training) in-loop RM payload (RFC §4.2).
-
-Wire as the custom reward function of the colocated RM pool — the SAME handles
-serve mid-loop GEN scoring and post-hoc episode scoring, so ``compute_score``
-dispatches on payload shape::
-
-    reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.bagel_rm_image_scorer
-    reward.custom_reward_function.name=compute_score
-
-Call contract (this is what the configured manager actually does)
-----------------------------------------------------------------
-``RewardLoopWorker.compute_score(data)`` → ``reward_manager.run_single(data)``.
-``NaiveRewardManager`` (the repo default) reads ``data_source`` /
-``reward_model["ground_truth"]`` and calls the reward function with exactly four
-keywords — ``data_source``, ``solution_str``, ``ground_truth``, ``extra_info``
-(``VisualRewardManager`` passes ``solution_image`` instead), and merges the
-returned dict's keys into ``reward_extra_info``. A reward function that takes a
-single positional ``data`` therefore fails with ``TypeError``/``KeyError``; so
-does one that returns ``reward_score`` instead of ``score``.
-
-The payload must ride a key the manager already forwards. ``extra_info`` is that
-key: the in-loop builder
-(``verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.reward._default_data_builder``) puts the payload
-under ``extra_info["bagel_corl"]``.
-
-- Mid-loop (``verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.reward.build_rm_score_payload``): each
-  image is judged (C/A via the frozen VL judge) and the result carries per-image
-  ``sample_scores`` / ``sample_good_enough`` aligned to ``image_paths`` — exactly
-  what ``parse_rm_result`` consumes off ``reward_extra_info``.
-- Episode post-hoc (no payload): delegated to
-  ``bagel_corl_multidim_reward.compute_score`` (image-grounded when ``K >= 1``,
-  multi-dim RPCO when ``K = 0``) — the authoritative token-GRPO scalar.
-
-Fails loud when any image cannot be scored (missing file, empty judge URL, parse
-failure): a silently-unscored GEN call would zero FlowGRPO signal for that group.
-"""
+"""Score each generated image and its rubric on the same UnifiedReward engine."""
 
 from __future__ import annotations
 
@@ -54,7 +19,6 @@ import base64
 import logging
 import math
 import re
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -62,47 +26,12 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["BAGEL_RM_EXTRA_INFO_KEY", "compute_score"]
 
-# Default ``good_enough`` cut on the [0, 1] UnifiedReward scale. The score is
-# ``(mean(1-5 axes) - 1) / 4``. ``good_enough_threshold`` (used by the facet judge,
-# 0.8 on a 6-level grid) must NOT be reused here: it is a different scale.
-#
-# Calibrated against the judge it is paired with, not chosen a priori. The knob has failed
-# in *both* directions: too high and every episode reads ``good_enough=NO`` (the stop cue
-# becomes a constant, carrying no GRPO signal); too low and it reads YES on nearly every
-# *first* image, so every episode stops at J=1/K=1 and the ``max_generate_passes``
-# reflection loop is dead by construction. 0.62 keeps the stop a real event that a rewrite
-# can still reach, which is what makes J/K vary instead of pinning.
-#
-# This is a curriculum knob, not a quality bar: raise it toward ``good_enough_threshold``
-# as the GEN lane actually improves.
 DEFAULT_UNIFIED_GOOD_ENOUGH = 0.62
-
 # Wire key shared with the producer (verl_omni/pipelines/bagel_flow_grpo/agentic_und_gen/reward.py). Spelled
 # out in both modules rather than imported so this module stays importable in
 # isolation (the CPU test loads it by path without the agent_loop package).
 BAGEL_RM_EXTRA_INFO_KEY = "bagel_corl"
 
-# ``good_enough`` cut for the ``pickscore`` backend, on PickScore's ``raw / 26`` scale
-# (see ``pickscore_reward._PickScoreInferencer.score``). PickScore is *relative* by
-# design -- it ranks candidates against a prompt -- so this cut is deliberately
-# conservative: the stop cue must not fire on every first image (the failure mode
-# ``DEFAULT_UNIFIED_GOOD_ENOUGH`` documents at length). Calibrate it from
-# ``reward_extra_info["per_image"][*]["score"]`` on the first run, the same way the
-# unified cut was derived.
-DEFAULT_PICKSCORE_GOOD_ENOUGH = 1.0
-
-# Which reward-pool model answers the Mode-2a C/A rubric when the pool serves more than
-# one (``reward.models.<name>``). The image score stays on the model this reward function
-# is bound to; the rubric goes to this sibling, which is the general VLM judge rather than
-# the continuous image-reward model. Override with ``scorer_knobs``/``extra_info``
-# ``rubric_model``, or bypass the pool entirely with ``rubric_vllm_url``.
-DEFAULT_RUBRIC_MODEL = "ca_judge"
-
-# Share of the rubric verdict ``(C + A) / 2`` in each image's score under
-# ``unified_reward_rubric``. UnifiedReward alone is blind to exact strings and counts: on
-# ``bagel_corl_plateaufix_4567`` it rose 0.58 -> 0.63 on sample_9001 while the requested
-# footer got *more* wrong, and the rubric judge, which saw that, had no say in the GEN
-# reward. The UnifiedReward half keeps the within-group variance FlowGRPO needs.
 DEFAULT_GEN_RUBRIC_WEIGHT = 0.5
 
 
@@ -120,85 +49,11 @@ def _mid_loop_payload(extra_info: Any) -> dict[str, Any] | None:
     return payload
 
 
-def _resolve_rubric_endpoint(knobs: dict[str, Any], manager_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Point the C/A rubric at the reward pool's *second* engine model, when it has one.
-
-    The image score and the rubric are asked to different models on purpose: the score
-    stays on a continuous image-reward model (UnifiedReward), while the rubric verdict
-    comes from a general VLM whose correctness/aesthetics read is the ``ca`` dim. The
-    reward loop gives each term exactly one ``reward_router_address`` -- its own model --
-    so the sibling router arrives in ``reward_router_addresses``, keyed by
-    ``reward.models.<name>`` and selected by the ``rubric_model`` knob.
-
-    An explicitly configured ``rubric_vllm_url`` (an outside sidecar) wins, and with
-    neither the rubric keeps using the scoring endpoint, which is the single-model
-    behaviour every existing recipe relies on.
-    """
-    if str(knobs.get("rubric_vllm_url") or "").strip():
-        return knobs
-    knobs.pop("rubric_vllm_model", None)
-    peers = manager_kwargs.get("reward_router_addresses")
-    if not isinstance(peers, dict) or not peers:
-        return knobs
-    explicit_key = str(knobs.get("rubric_model") or "").strip()
-    key = explicit_key or DEFAULT_RUBRIC_MODEL
-    address = str(peers.get(key) or "").strip()
-    if not address:
-        if explicit_key:
-            raise ValueError(
-                f"bagel_rm_image_scorer: requested rubric_model={explicit_key!r} not found in "
-                f"reward_router_addresses={sorted(peers)}"
-            )
-        return knobs
-    knobs["rubric_vllm_url"] = address if address.startswith(("http://", "https://")) else f"http://{address}"
-    paths = manager_kwargs.get("reward_model_paths")
-    model = str(paths.get(key) or "").strip() if isinstance(paths, dict) else ""
-    if model:
-        knobs["rubric_vllm_model"] = model
-    logger.info(
-        "bagel_rm_image_scorer: C/A rubric routed to reward model %r (%s); image score stays on %s",
-        key,
-        knobs["rubric_vllm_url"],
-        knobs.get("vllm_url") or "<unset>",
-    )
-    return knobs
-
-
-def _rubric_knobs(knobs: dict[str, Any]) -> dict[str, Any]:
-    """The knob set one rubric call needs: ``vllm_url``/``vllm_model`` aimed at the judge."""
-    url = str(knobs.get("rubric_vllm_url") or "").strip()
-    if not url:
-        return knobs
-    out = dict(knobs)
-    out["vllm_url"] = url
-    # Never let the scoring model's id leak onto the rubric endpoint: an external sidecar
-    # serves its own checkpoint, and vLLM rejects a foreign model id.
-    out["vllm_model"] = str(knobs.get("rubric_vllm_model") or "").strip()
-    return out
-
-
 def _resolve_judge_endpoint(knobs: dict[str, Any], manager_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Point the judge at the reward pool's own router when the manager offers one.
-
-    ``VisualRewardManager`` passes ``reward_router_address`` (and ``model_name``)
-    whenever a reward model is deployed: the manager builds a router in front of the
-    RM replicas (``RewardModelManager._initialize_router`` -> a catch-all proxy) and
-    hands our function its ``host:port``. That router speaks OpenAI
-    ``/v1/chat/completions``, so the SAME scoring path the frozen sidecar served can be
-    served by the reward pool itself — no second model, no second process, and the
-    Yes/No (``good_enough``) flag comes back through the identical parse.
-
-    The router wins over the configured ``vllm_url`` on purpose: the config knob is the
-    external judge, and an operator who sets both has almost certainly left the knob
-    behind. Passing no router (no reward model enabled) leaves ``knobs`` untouched and
-    the configured sidecar, if any, keeps working as a fallback.
-
-    The rubric endpoint is resolved separately (``_resolve_rubric_endpoint``), because a
-    two-model pool must score on one model and judge on the other.
-    """
+    """Use the reward manager's router for both scoring calls."""
     router = str(manager_kwargs.get("reward_router_address") or "").strip()
     if not router:
-        return _resolve_rubric_endpoint(dict(knobs), manager_kwargs)
+        return dict(knobs)
     out = dict(knobs)
     out["vllm_url"] = router if router.startswith(("http://", "https://")) else f"http://{router}"
     model_name = str(manager_kwargs.get("model_name") or "").strip()
@@ -206,7 +61,7 @@ def _resolve_judge_endpoint(knobs: dict[str, Any], manager_kwargs: dict[str, Any
         # vLLM serves the checkpoint path as its model id; an empty model id is rejected
         # by the OpenAI route, so carry the RM's own path through.
         out["vllm_model"] = model_name
-    return _resolve_rubric_endpoint(out, manager_kwargs)
+    return out
 
 
 def _score_image_unified(
@@ -264,45 +119,6 @@ def _score_image_unified(
     return float(normalized), bool(normalized >= threshold), {k: float(v) for k, v in axes.items()}
 
 
-# PickScore handle, cached per process: the RM worker scores every GEN image of every
-# episode, so the CLIP pair is loaded once, not once per image.
-_PICKSCORE_INFERENCER: Any = None
-_PICKSCORE_LOCK = threading.Lock()
-
-
-def _pickscore_inferencer(device: str | None = None) -> Any:
-    """Build (once) and return this process's PickScore inferencer."""
-    global _PICKSCORE_INFERENCER
-    if _PICKSCORE_INFERENCER is None:
-        with _PICKSCORE_LOCK:
-            if _PICKSCORE_INFERENCER is None:
-                from verl_omni.utils.reward_score.pickscore_reward import PickScoreInferencer
-
-                _PICKSCORE_INFERENCER = PickScoreInferencer(device=device)
-    return _PICKSCORE_INFERENCER
-
-
-def _score_image_pickscore(*, path: str, caption: str, knobs: dict[str, Any]) -> tuple[float, bool] | None:
-    """Score one image with PickScore; ``(score, good_enough)`` or ``None`` on failure."""
-    from PIL import Image
-
-    try:
-        image = Image.open(path).convert("RGB")
-    except (OSError, ValueError) as exc:
-        logger.warning("pickscore reward: cannot read image %s: %s", path, exc)
-        return None
-    try:
-        inferencer = _pickscore_inferencer(device=knobs.get("pickscore_device"))
-        score = float(inferencer.score([caption], [image])[0])
-    except Exception as exc:  # noqa: BLE001 - a load/OOM failure must not zero-fill
-        logger.warning("pickscore reward: scoring %s failed: %s", path, exc)
-        return None
-
-    threshold = float(knobs.get("pickscore_good_enough_threshold", DEFAULT_PICKSCORE_GOOD_ENOUGH))
-    logger.debug("pickscore reward %s: score=%.3f good_enough=%s", path, score, score >= threshold)
-    return score, bool(score >= threshold)
-
-
 def _rubric_row(judged: dict[str, Any]) -> dict[str, Any]:
     """The parts of a Mode-2a rubric verdict the loop's ``judge_image`` response quotes."""
     return {
@@ -319,68 +135,38 @@ def _rubric_row(judged: dict[str, Any]) -> dict[str, Any]:
 def _score_one_image(
     *,
     path: str,
-    backend: str,
-    with_rubric: bool,
-    version: str,
     rubric_weight: float,
     stop_requires_rubric: bool,
-    caption: str,
     user_request: str,
-    image_prompt: str,
     notes: str,
     knobs: dict[str, Any],
 ) -> tuple[float, bool, dict[str, float] | None, dict[str, Any] | None] | None:
     from verl_omni.utils.reward_score.agentic_image_judge_client import call_reflect_vlm
 
-    if backend == "vlm_judge":
-        judged = call_reflect_vlm(
-            user_request=user_request,
-            image_prompt=image_prompt,
-            notes=notes,
-            image_path=path,
-            extra_info=_rubric_knobs(knobs),
-        )
-        if judged is None or not judged.get("ok"):
-            return None
-        score = 0.5 * (float(judged.get("correctness", 0.0)) + float(judged.get("aesthetics", 0.0)))
-        good_enough = (
-            score >= knobs["good_enough_threshold"] if version == "v2" else bool(judged.get("good_enough", False))
-        )
-        return score, good_enough, None, _rubric_row(judged)
-    if backend == "pickscore":
-        picked = _score_image_pickscore(path=path, caption=caption, knobs=knobs)
-        if picked is None:
-            return None
-        return picked[0], picked[1], None, None
-    unified = _score_image_unified(path=path, caption=caption, knobs=knobs)
+    unified = _score_image_unified(path=path, caption=user_request, knobs=knobs)
     if unified is None:
         return None
     score, good_enough, axes = unified
-    judge_row: dict[str, Any] | None = None
-    if with_rubric:
-        judged = call_reflect_vlm(
-            user_request=user_request,
-            image_prompt=image_prompt,
-            notes=notes,
-            image_path=path,
-            extra_info=_rubric_knobs(knobs),
-        )
-        if judged is None or not judged.get("ok"):
-            return None
-        judge_row = _rubric_row(judged)
-        rubric_yes = bool(judged.get("good_enough", False))
-        if version == "v1":
-            good_enough = rubric_yes
-        elif stop_requires_rubric:
-            good_enough = good_enough and rubric_yes
-        ca = 0.5 * (judge_row["correctness"] + judge_row["aesthetics"])
-        score = (1.0 - rubric_weight) * score + rubric_weight * ca
+    judged = call_reflect_vlm(
+        user_request=user_request,
+        image_prompt=user_request,
+        notes=notes,
+        image_path=path,
+        extra_info=knobs,
+    )
+    if not judged or not judged.get("ok"):
+        return None
+    judge_row = _rubric_row(judged)
+    if stop_requires_rubric:
+        good_enough = good_enough and bool(judged.get("good_enough"))
+    ca = 0.5 * (judge_row["correctness"] + judge_row["aesthetics"])
+    score = (1.0 - rubric_weight) * score + rubric_weight * ca
     return score, good_enough, axes, judge_row
 
 
 def _prepare_scoring_context(
     payload: dict[str, Any], manager_kwargs: dict[str, Any]
-) -> tuple[list[str], dict[str, Any], str, str, str, str, bool, float, bool, str, str]:
+) -> tuple[list[str], dict[str, Any], str, str, float, bool]:
     image_paths = [str(p) for p in payload.get("image_paths") or []]
     if not image_paths:
         raise ValueError("bagel_rm_image_scorer: payload has no image_paths")
@@ -400,45 +186,23 @@ def _prepare_scoring_context(
         if isinstance(raw_request, str) and raw_request.strip()
         else str(extra_info.get("user_prompt") or "")
     )
-    image_prompt = str(payload.get("image_prompt") or "")
     reference_paths = [str(p) for p in payload.get("reference_paths") or []]
     notes = (
         f"reference images: {', '.join(reference_paths)}"
         if reference_paths
         else str(extra_info.get("judge_notes") or "")
     )
-    backend = str(knobs.get("score_backend") or "unified_reward").strip().lower()
-    if backend not in ("unified_reward", "unified_reward_rubric", "vlm_judge", "pickscore"):
-        raise ValueError(
-            f"bagel_rm_image_scorer: unknown score_backend {backend!r}; "
-            "expected 'unified_reward', 'unified_reward_rubric', 'vlm_judge' or 'pickscore'"
-        )
-    version = str(knobs.get("corl_reward_version", "v1"))
-    if version not in ("v1", "v2"):
-        raise ValueError("corl_reward_version must be v1 or v2")
-    if version == "v2":
-        if not user_request:
-            raise ValueError("V2 image scorer requires original user request")
-        image_prompt = user_request
-    with_rubric = backend == "unified_reward_rubric"
-    rubric_weight = float(knobs.get("gen_rubric_weight", DEFAULT_GEN_RUBRIC_WEIGHT)) if with_rubric else 0.0
+    if (
+        knobs.get("score_backend", "unified_reward_rubric") != "unified_reward_rubric"
+        or knobs.get("corl_reward_version", "v2") != "v2"
+    ):
+        raise ValueError("BAGEL requires v2 UnifiedReward with rubric feedback")
+    if not user_request:
+        raise ValueError("V2 image scorer requires original user request")
+    rubric_weight = float(knobs.get("gen_rubric_weight", DEFAULT_GEN_RUBRIC_WEIGHT))
     if not 0.0 <= rubric_weight <= 1.0:
         raise ValueError(f"gen_rubric_weight must be in [0, 1], got {rubric_weight}")
-    stop_requires_rubric = bool(knobs.get("stop_requires_rubric", True))
-    caption = user_request or image_prompt
-    return (
-        image_paths,
-        knobs,
-        user_request,
-        image_prompt,
-        notes,
-        backend,
-        with_rubric,
-        rubric_weight,
-        stop_requires_rubric,
-        version,
-        caption,
-    )
+    return image_paths, knobs, user_request, notes, rubric_weight, bool(knobs.get("stop_requires_rubric", True))
 
 
 def compute_score(
@@ -485,19 +249,9 @@ def compute_score(
             **kwargs,
         )
 
-    (
-        image_paths,
-        knobs,
-        user_request,
-        image_prompt,
-        notes,
-        backend,
-        with_rubric,
-        rubric_weight,
-        stop_requires_rubric,
-        version,
-        caption,
-    ) = _prepare_scoring_context(payload, kwargs)
+    image_paths, knobs, user_request, notes, rubric_weight, stop_requires_rubric = _prepare_scoring_context(
+        payload, kwargs
+    )
 
     scores: list[float] = []
     flags: list[bool] = []
@@ -508,14 +262,9 @@ def compute_score(
     for path in image_paths:
         item = _score_one_image(
             path=path,
-            backend=backend,
-            with_rubric=with_rubric,
-            version=version,
             rubric_weight=rubric_weight,
             stop_requires_rubric=stop_requires_rubric,
-            caption=caption,
             user_request=user_request,
-            image_prompt=image_prompt,
             notes=notes,
             knobs=knobs,
         )
@@ -550,10 +299,6 @@ def compute_score(
         "good_enough": all(flags),
         "per_image": per_image,
     }
-    if backend in ("unified_reward", "unified_reward_rubric"):
-        result["sample_axes"] = sample_axes
-    if backend in ("vlm_judge", "unified_reward_rubric"):
-        # The Mode-2a rubric verdict per image (C/A, facet grid, findings, fixes), so the
-        # loop's ``judge_image`` response carries the judge's own words, not a template.
-        result["sample_judge"] = sample_judge
+    result["sample_axes"] = sample_axes
+    result["sample_judge"] = sample_judge
     return result

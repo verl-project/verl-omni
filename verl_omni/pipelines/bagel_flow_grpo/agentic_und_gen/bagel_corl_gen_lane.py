@@ -136,7 +136,7 @@ def validate_batch_ownership(batch, extra: dict) -> None:
     import transfer_queue as tq
     from tensordict import TensorDict
 
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.bagel_corl_batch import validate_episode_ownership
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.batch import validate_episode_ownership
 
     gen_view = extra.get("bagel_corl_gen")
     parents = gen_view["parent_episode_id"] if gen_view is not None else torch.empty(0, dtype=torch.long)

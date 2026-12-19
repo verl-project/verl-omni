@@ -11,52 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RPCO multi-dimensional reward for agentic image-generation trajectories.
+"""Score BAGEL v2 tool trajectories against the trusted per-call reward envelope.
 
-The scorer reuses pure lexical/scoring helpers from the shared agentic reward.
-It owns BAGEL observation attribution and the convergence reward objective,
-without importing agent-loop or dataset modules.
-
-Wire with ``reward.reward_manager.name=naive`` so verl passes ``solution_str``.
-``VisualRewardManager``'s ``solution_image`` is the wrong modality and raises.
-
-The active reward set is ``{reflect, plan, format, protocol, tool, result,
-image, done}``. ``plan`` is active only for plan rows. ``tool_call`` reproduces
-the PR1 closed-loop indicator for metrics and is not a score dimension. Invalid
-rollouts (no parsed ``generate_image`` call or no successful PNG) receive score
-zero and ``rollout_valid=0``, which is what keeps a text-only trajectory out of
-the image dim: the dims below are only reached once an image exists. ``task_type``
-is required.
-
-``R_image`` / ``R_done`` / ``R_protocol`` are what make the scalar *composite*,
-and each replaces a term that used to be metric-only or second-hand:
-
-* ``R_image`` is the first-class image-quality dim: it scores the **final**
-  trusted verdict, plus a bonus for the **improvement** a rewrite bought
-  (``max(0, final - first)``, capped at 1). Before this dim the judge's C/A
-  magnitude entered only inside ``R_reflect`` (halved, then averaged over five
-  dims), so a rewrite that fixed the image barely moved the scalar.
-* ``R_done`` is the Done credit: the ``closed`` indicator (trusted judge, no
-  hard block, no rewrite after YES, a terminal ``Done.``) is now scored rather
-  than reported, so properly terminating is worth reward.
-* ``R_protocol`` is parse-level validity: every ``<tool_call>`` block parsed,
-  no ``agentic_judge ok=0``, and no hard block. ``protocol_ok`` reports it.
-
-Judge C/A is trusted only after a parsed ``judge_image`` ``<tool_call>`` and the
-tool observation header. Coverage is token F1 (not recall-only), so dumping
-reference words into a long blob does not max ``R_reflect`` / ``R_plan``.
-Rewrite-after-YES zeros ``R_result``, ``R_image`` and the Done indicator.
-Reflect ``R_result`` requires a terminal trusted YES. ``R_tool`` needs a
-successful PNG generate plus a trusted judge (not merely a parsed tool call).
-
-The Bagel Co-RL (Joint-Training) loop is the second producer of this reward and
-speaks a different observation dialect: calls ride ``<tools>{...}</tools>``, a
-generated image is announced as a bare ``path=<abs>.png``, and the in-loop RM
-verdict arrives paraphrased in the forced ``Reflection: VL judge reports ...``
-line instead of an ``agentic_judge ok=1`` observation. ``_normalize_trajectory_dialect``
-maps the lexical differences and ``_bagel_judge_hits`` reads the verdict, gated on
-the ``generate_image`` call it is attributable to. Both are inert on a Hermes
-transcript.
+Only the plan before the first tool call receives planning credit. The harness
+supplies image scores and closure flags independently of policy text.
 """
 
 from __future__ import annotations
@@ -539,11 +497,11 @@ def _reflection_reward(text: str, ground_truth: dict[str, Any]) -> float:
     return 0.5 * quality + 0.5 * _coverage(_reflection_text(text), reference)
 
 
-def _plan_reward(text: str, ground_truth: dict[str, Any], *, initial_only: bool = False) -> float:
+def _plan_reward(text: str, ground_truth: dict[str, Any]) -> float:
     references = [
         str(item).strip() for item in _as_sequence(ground_truth.get("reference_subtasks")) if str(item).strip()
     ]
-    candidates = _extract_initial_plan_lines(text) if initial_only else _extract_plan_lines(text)
+    candidates = _extract_initial_plan_lines(text)
     if not references or not candidates:
         return 0.0
     return sum(max(_coverage(candidate, reference) for candidate in candidates) for reference in references) / len(
@@ -557,7 +515,6 @@ def _format_reward(
     task_type: str,
     successful_generates: int,
     forced_context: bool = False,
-    initial_plan_only: bool = False,
 ) -> float:
     raw_blocks = len(_TOOL_CALL_RE.findall(text))
     calls = _extract_tool_calls(text)
@@ -580,7 +537,7 @@ def _format_reward(
         terminal_done,
     ]
     if task_type == "plan":
-        plan_lines = _extract_initial_plan_lines(text) if initial_plan_only else _extract_plan_lines(text)
+        plan_lines = _extract_initial_plan_lines(text)
         checks.extend((bool(plan_lines), policy_reflection or forced_context))
     else:
         # #409 force-injects Reflection (stripped from prose) then policy Done.
@@ -598,27 +555,23 @@ def _result_reward(
     terminal_done: bool,
     blocked: bool,
     rewrite_after_yes: int,
-    graded_plan: bool = False,
 ) -> float:
     if blocked or not terminal_done or successful_generates < 1 or rewrite_after_yes > 0:
         return 0.0
     submission_images = successful_generates
-    if graded_plan:
-        # Rewrites after a NO verdict repair the submission rather than adding a subtask.
-        judges = _successful_judges(text)
-        first_verdict_end = judges[0][3] if judges else len(text)
-        submission_images = min(
-            successful_generates,
-            sum(
-                1
-                for _, end, call in _extract_tool_calls(text)
-                if _tool_name(call) == "generate_image" and end <= first_verdict_end
-            ),
-        )
+    # Rewrites after a NO verdict repair the submission rather than adding a subtask.
+    judges = _successful_judges(text)
+    first_verdict_end = judges[0][3] if judges else len(text)
+    submission_images = min(
+        successful_generates,
+        sum(
+            1
+            for _, end, call in _extract_tool_calls(text)
+            if _tool_name(call) == "generate_image" and end <= first_verdict_end
+        ),
+    )
     if task_type == "plan":
-        if graded_plan:
-            return submission_images / expected if submission_images <= expected else 0.0
-        return 1.0 if successful_generates == expected else 0.0
+        return submission_images / expected if submission_images <= expected else 0.0
     judges = _successful_judges(text)
     final_yes = bool(judges) and judges[-1][2] is True
     # Fail closed on a terminal NO: early-stop alone is not a free result point.
@@ -643,24 +596,6 @@ def _protocol_reward(
         not blocked,
     ]
     return sum(checks) / len(checks)
-
-
-def _image_reward(
-    text: str,
-    *,
-    successful_generates: int,
-    blocked: bool,
-    rewrite_after_yes: int,
-) -> float:
-    """Image quality of the **final** pass plus the gain a rewrite bought."""
-    if successful_generates < 1 or blocked or rewrite_after_yes > 0:
-        return 0.0
-    qualities = [0.5 * (correctness + aesthetics) for correctness, aesthetics, _, _ in _successful_judges(text)]
-    if not qualities:
-        return 0.0
-    final = qualities[-1]
-    improvement = max(0.0, final - qualities[0]) if len(qualities) > 1 else 0.0
-    return min(1.0, final + improvement)
 
 
 def _active_weights(
@@ -781,10 +716,9 @@ def compute_score(
     del data_source
     gt = _as_dict(ground_truth)
     metadata = dict(extra_info or {})
-    version = str(metadata.get("corl_reward_version", "v1"))
-    if version not in ("v1", "v2"):
-        raise ValueError("corl_reward_version must be v1 or v2")
-    trusted = _trusted_v2_reward(metadata) if version == "v2" else None
+    if metadata.get("corl_reward_version", "v2") != "v2":
+        raise ValueError("BAGEL requires reward v2")
+    trusted = _trusted_v2_reward(metadata)
     task_type = _require_task_type(gt, metadata)
     if task_type is None:
         return _zero_result(method="agentic_multidim_missing_task_type")
@@ -846,13 +780,10 @@ def compute_score(
         reward_tool_call=float(bool(calls)),
         reward_tool=tool_reward,
     )
-    if not prompts or successful_generates == 0 or (trusted is not None and trusted["num_gen_calls"] == 0):
-        if trusted is not None:
-            result.update(_scalar_reward_fields(trusted))
+    if not prompts or successful_generates == 0 or trusted["num_gen_calls"] == 0:
+        result.update(_scalar_reward_fields(trusted))
         return result
 
-    valid_terminal_context = judge_ok > 0 and not blocked and rewrites_after_yes == 0
-    closed = valid_terminal_context and terminal_done and (policy_reflection or forced_context)
     protocol_reward = _protocol_reward(
         raw_blocks=len(_TOOL_CALL_RE.findall(text)),
         parsed_calls=len(calls),
@@ -862,13 +793,12 @@ def compute_score(
     )
     rewards = {
         "reflect": _reflection_reward(text, gt),
-        "plan": _plan_reward(text, gt, initial_only=version == "v2"),
+        "plan": _plan_reward(text, gt),
         "format": _format_reward(
             text,
             task_type=task_type,
             successful_generates=successful_generates,
             forced_context=forced_context,
-            initial_plan_only=version == "v2",
         ),
         "protocol": protocol_reward,
         "tool": tool_reward,
@@ -880,34 +810,23 @@ def compute_score(
             terminal_done=terminal_done,
             blocked=blocked,
             rewrite_after_yes=rewrites_after_yes,
-            graded_plan=version == "v2",
         ),
-        "image": _image_reward(
-            text,
-            successful_generates=successful_generates,
-            blocked=blocked,
-            rewrite_after_yes=rewrites_after_yes,
-        ),
+        "image": float(trusted["image_reward_objective"]),
         "ca": _ca_reward(text),
-        "done": float(closed),
+        "done": float(trusted["autonomous_done"]),
     }
-    if trusted is not None:
-        rewards["image"] = float(trusted["image_reward_objective"])
-        if task_type == "plan":
-            count = trusted["num_gen_calls"]
-            rewards["image"] = float(trusted["image_reward_final"]) - 0.01 * max(0, count - expected)
-        if "judge_ca" in trusted and trusted["judge_ca"] is not None:
-            rewards["ca"] = float(trusted["judge_ca"])
-        elif "ca" in trusted and trusted["ca"] is not None:
-            rewards["ca"] = float(trusted["ca"])
-        rewards["done"] = float(trusted["autonomous_done"])
-        result.update(_scalar_reward_fields(trusted))
-        result["method"] = "agentic_multidim_corl_v2"
-        if forced_context and not policy_reflection:
-            weights.pop("reflect", None)
-        weights.pop("done", None)
-    else:
-        weights.pop("ca", None)
+    if task_type == "plan":
+        count = trusted["num_gen_calls"]
+        rewards["image"] = float(trusted["image_reward_final"]) - 0.01 * max(0, count - expected)
+    if trusted.get("judge_ca") is not None:
+        rewards["ca"] = float(trusted["judge_ca"])
+    elif trusted.get("ca") is not None:
+        rewards["ca"] = float(trusted["ca"])
+    result.update(_scalar_reward_fields(trusted))
+    result["method"] = "agentic_multidim_corl_v2"
+    if forced_context and not policy_reflection:
+        weights.pop("reflect", None)
+    weights.pop("done", None)
     score = _weighted_score(rewards, weights)
     result.update(
         score=float(max(0.0, min(1.0, score))) if math.isfinite(score) else 0.0,

@@ -38,7 +38,6 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.gen_tool import (
     BagelGenerateImageTool,
     build_generate_call_meta,
     compact_image_observation,
-    resolve_gen_prompt,
 )
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.judge_text import judge_text_from_gen_samples
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.samples import EpisodeRollout, GenSample, bind_episode_ids
@@ -51,7 +50,6 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.tool_calls import (
 )
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.turn_protocol import build_forced_reflection
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.und_reward import (
-    image_credit_reward,
     trusted_image_reward_fields,
 )
 from verl_omni.tools.trajectory.episode import EpisodeState, current_episode, episode_scope
@@ -95,10 +93,6 @@ class _SerialEpisode:
     @property
     def _tag(self) -> str:
         return str(self.ids["episode_uid"])[:8]
-
-    @property
-    def _v2(self) -> bool:
-        return self.spec.corl_reward_version == "v2"
 
     async def _decode(self) -> dict[str, Any]:
         decode = self.spec.und_decode(prompt_ids=self.t.prompt_ids, response_ids=self.t.response_ids)
@@ -243,11 +237,7 @@ class _SerialEpisode:
                 arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
-        prompt = resolve_gen_prompt(
-            strip_reflection_tail(str(arguments.get("prompt", ""))),
-            fixed_gen_prompt=self.spec.fixed_gen_prompt,
-            active_user_prompt=self.spec.active_user_prompt,
-        )
+        prompt = strip_reflection_tail(str(arguments.get("prompt", "")))
         meta = build_generate_call_meta(prompt=prompt, user_prompt=self.spec.active_user_prompt)
         gen_call_id = (
             str(self.ids["gen_call_id"]) if tool.passes == 0 else f"{self.ids['episode_uid']}:call{self.num_gen_calls}"
@@ -326,7 +316,6 @@ class _SerialEpisode:
             return text
         return judge_text_from_gen_samples(
             call_samples,
-            reduction="all" if self._v2 else self.spec.good_enough_reduction,
             threshold=self.spec.good_enough_threshold,
         )
 
@@ -348,18 +337,7 @@ class _SerialEpisode:
             self.forced = True
             self.t.append_response(forced_ids, 0)
         self.t.trace.append({"record": "reflection", "turn": self.turns, "text": reflection_text})
-        from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.judge_text import _episode_good_enough
-
-        explicit_valid = [bool(s.good_enough) for s in judged if s.valid and s.good_enough is not None]
-        reached = ("good_enough=YES" in verdict) or (
-            not self._v2
-            and bool(explicit_valid)
-            and _episode_good_enough(
-                explicit_valid,
-                reduction=self.spec.good_enough_reduction,
-                threshold=self.spec.good_enough_threshold,
-            )
-        )
+        reached = "good_enough=YES" in verdict
         state = current_episode()
         judged_call = judged[-1].gen_group_uid if judged else None
         if state is not None and any(record.call_id == judged_call for record in state.generations):
@@ -393,19 +371,13 @@ class _SerialEpisode:
             self.t.append_response(fallback, 0)
 
     def _finish(self) -> EpisodeRollout:
-        trusted_fields = (
-            trusted_image_reward_fields(
-                self.gen_samples,
-                num_gen_calls=self.num_gen_calls,
-                autonomous_done=self.autonomous_done,
-                forced_reflection=self.forced,
-            )
-            if self._v2
-            else {}
+        trusted_fields = trusted_image_reward_fields(
+            self.gen_samples,
+            num_gen_calls=self.num_gen_calls,
+            autonomous_done=self.autonomous_done,
+            forced_reflection=self.forced,
         )
-        image_credit = (
-            trusted_fields.get("image_reward_objective") if trusted_fields else image_credit_reward(self.gen_samples)
-        )
+        image_credit = trusted_fields["image_reward_objective"]
         if image_credit is not None:
             und_reward = image_credit
         elif self.spec.non_image_reward is not None:
@@ -441,7 +413,6 @@ class _SerialEpisode:
             used_image_credit=self.used_image_credit,
             forced_reflection=self.forced,
             autonomous_done=self.autonomous_done,
-            corl_reward_version=self.spec.corl_reward_version,
             bagel_corl_reward=trusted_fields,
             und_reward=und_reward,
             judge_text=self.judge_text,
@@ -469,15 +440,10 @@ async def run_serial_episode(
     episode_uid: str | None = None,
     non_image_reward: float | None = None,
     good_enough_threshold: float | None = None,
-    good_enough_reduction: str = "any",
-    corl_reward_version: str = "v1",
-    fixed_gen_prompt: str = "",
     task_type: str | None = None,
     expected_num_images: int = 1,
 ) -> EpisodeRollout:
     """Serial UND turn(s) -> optional GEN turns (S FlowGRPO seeds each) -> RM -> reflection / Done."""
-    if corl_reward_version not in ("v1", "v2"):
-        raise ValueError("corl_reward_version must be v1 or v2")
     ids = bind_episode_ids(dataset_task_uid=dataset_task_uid, episode_uid=episode_uid, policy_version=policy_version)
     with episode_scope(current_episode() or EpisodeState(episode_id=ids["episode_uid"], user_prompt=user_prompt)):
         clear_good_enough_yes_reached()
@@ -491,9 +457,6 @@ async def run_serial_episode(
             max_und_turns=max_und_turns,
             non_image_reward=non_image_reward,
             good_enough_threshold=good_enough_threshold,
-            good_enough_reduction=good_enough_reduction,
-            corl_reward_version=corl_reward_version,
-            fixed_gen_prompt=fixed_gen_prompt,
             planned_images=max(1, int(expected_num_images)) if str(task_type or "").strip().lower() == "plan" else 1,
             active_user_prompt=user_prompt or get_active_user_prompt() or "",
         )

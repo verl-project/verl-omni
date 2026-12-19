@@ -135,31 +135,6 @@ class AgenticValVizProvider:
             non_tensor["extra_info"].append(_extra_info_for_case(case))
         return non_tensor
 
-    def build_batch(self, step, *, eos_token_id: int | None, pad_token_id: int | None) -> Any:
-        """Construct a validation ``DataProto`` for the configured holdout cases.
-
-        Args:
-            step: Global step to stamp on the batch.
-            eos_token_id: Sampler EOS id (forwarded into ``meta_info``).
-            pad_token_id: Sampler pad id (forwarded into ``meta_info``).
-
-        Returns:
-            ``DataProto`` with ``meta_info["validate"] = True``.
-        """
-        from verl import DataProto
-
-        non_tensor = self._column_dict()
-        batch = DataProto.from_single_dict({key: _object_column(value) for key, value in non_tensor.items()})
-        batch.meta_info = {
-            "global_steps": step,
-            "validate": True,
-            "eos_token_id": eos_token_id,
-            "pad_token_id": pad_token_id,
-            "recompute_log_prob": False,
-            "do_sample": False,
-        }
-        return batch
-
     def build_tensordict_batch(self, step, *, uid_prefix: str = "val-viz") -> Any:
         """Construct a holdout ``TensorDict`` for the V1 TransferQueue lane.
 

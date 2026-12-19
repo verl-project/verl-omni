@@ -23,7 +23,6 @@ from __future__ import annotations
 import logging
 import os
 
-from omegaconf import open_dict
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.utils.config import omega_conf_to_dataclass
@@ -43,9 +42,7 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.bagel_corl_config impor
 )
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.bagel_corl_replay_buffer import install_auxiliary_row_filter
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.bagel_corl_reward_loop import (
-    bagel_rm_enabled,
     compute_reward_colocate,
-    named_reward_models_enabled,
 )
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.diffusion import DiffusionV1GenLane
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
@@ -102,7 +99,7 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
         if max_colocate_count < 1:
             raise ValueError("config.trainer.max_colocate_count must be >= 1")
         self.resource_pool_manager.max_colocate_count = max_colocate_count
-        if self._bagel_rm_enabled() and Role.RewardModel not in self.resource_pool_manager.mapping:
+        if Role.RewardModel not in self.resource_pool_manager.mapping:
             pool_id = next(iter(self.resource_pool_manager.resource_pool_spec), "global_pool")
             self.resource_pool_manager.mapping[Role.RewardModel] = pool_id
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker as OmniActorRolloutRefWorker
@@ -372,31 +369,6 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
             sync_metrics["bagel_corl/und_sync/fingerprint_delta"],
         )
 
-    def _bagel_rm_enabled(self) -> bool:
-        return bagel_rm_enabled(self.config)
-
-    def _setup(self) -> None:
-        """Parent V1 setup with the named-model ``OmniRewardLoopManager`` in place of upstream's manager."""
-        if not named_reward_models_enabled(self.config):
-            super()._setup()
-            return
-        reward_cfg = self.config.reward
-        num_workers = reward_cfg.num_workers
-        try:
-            with open_dict(reward_cfg):
-                reward_cfg.num_workers = 0
-            super()._setup()
-        finally:
-            with open_dict(reward_cfg):
-                reward_cfg.num_workers = num_workers
-        prev_manager = getattr(self, "reward_loop_manager", None)
-        if prev_manager is not None:
-            close_fn = getattr(prev_manager, "close", None) or getattr(prev_manager, "shutdown", None)
-            if callable(close_fn):
-                close_fn()
-        self.reward_loop_manager = None
-        self._ensure_reward_loop_manager()
-
     def _ensure_reward_loop_manager(self):
         """Create the colocated ``OmniRewardLoopManager`` (RFC §4.2) serving both reward consumers."""
         if getattr(self, "reward_loop_manager", None) is not None:
@@ -404,7 +376,7 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
         from verl_omni.reward_loop import OmniRewardLoopManager
 
         resource_pool = None
-        if self._bagel_rm_enabled() and getattr(self, "resource_pool_manager", None) is not None:
+        if getattr(self, "resource_pool_manager", None) is not None:
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.RewardModel)
         self.reward_loop_manager = OmniRewardLoopManager(config=self.config, rm_resource_pool=resource_pool)
         return self.reward_loop_manager
@@ -431,8 +403,7 @@ class OmniBagelCoRLTrainerSync(OmniPPOTrainerSync):
     def on_init_end(self):
         """Build UND AR and publish step-0 weights to both pools before the parent hook."""
         self._ensure_dual_role_rollout()
-        if self._bagel_rm_enabled():
-            self._ensure_reward_loop_manager()
+        self._ensure_reward_loop_manager()
         self._bagel_corl_published_weight_version = None
         self._publish_und_ar_weights()
         super().on_init_end()

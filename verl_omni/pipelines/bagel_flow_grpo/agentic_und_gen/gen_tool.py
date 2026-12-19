@@ -58,16 +58,6 @@ def build_generate_call_meta(*, prompt: str, user_prompt: str) -> dict:
     }
 
 
-def resolve_gen_prompt(prompt: str, *, fixed_gen_prompt: str, active_user_prompt: str) -> str:
-    """The diffusion prompt for a ``generate_image`` call, honouring a recipe-fixed generator prompt."""
-    if not fixed_gen_prompt:
-        return prompt
-    prompt = active_user_prompt if fixed_gen_prompt == "__user_request__" else fixed_gen_prompt
-    if not prompt:
-        raise ValueError("fixed generator prompt requires a nonempty original request")
-    return prompt
-
-
 class BagelGenerateImageTool:
     """One GEN turn per call (RFC ``K`` += 1); refuses calls past ``max_generate_passes``."""
 

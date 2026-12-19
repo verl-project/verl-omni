@@ -1,6 +1,6 @@
 # BAGEL Co-RL (joint UND + GEN) training
 
-Last updated: 12/14/2026
+Last updated: 12/19/2026
 
 One BAGEL-7B-MoT actor learns Hermes tool-calling UND turns with token GRPO and
 `generate_image` calls with GEN FlowGRPO. The entrypoint is
@@ -40,16 +40,14 @@ prompts; `VAL_PANEL_PER_TASK=0` instead uses the first `VAL_MAX_SAMPLES=32` rows
 ## Defaults and overrides
 
 Environment settings replace recipe defaults; final command-line Hydra overrides
-win over both. Quote overrides containing spaces. Keep the GEN deploy yaml's
-per-replica device count equal to `ROLLOUT_TP`; all parallel widths must divide
-the actor pool. Smaller-pool branches remain in the script for smoke budgets,
-but the default UND yaml still needs two devices. A one-device smoke requires a
-matching UND deploy yaml, `UND_N_GPUS=1`, and explicit memory/topology review.
+win over both. The recipe requires four visible devices and uses a single
+UnifiedReward model for image scoring and rubric feedback. The GEN deploy
+file must match `ROLLOUT_TP`.
 
 | Setting | Four-GPU default |
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` / `UND_N_GPUS` / `ROLLOUT_TP` / `REWARD_TP` | `0,1,2,3` / `2` / `2` / `4` |
-| `ENABLE_RM` / `CORL_REWARD_VERSION` | `1` / `v2`; RM-off branches use `v1` |
+| Reward | v2 with UnifiedReward and rubric feedback |
 | `TRAIN_BSZ` / `N` / `S` | `4` prompts / `8` sibling episodes / `1` seed per call: 32 episodes per step |
 | `PPO_MINI` / `PPO_MICRO` | `TRAIN_BSZ` / `1` |
 | `GEN_STEPS` / `GEN_HW` / `NOISE_LEVEL` | `10` / `512` / `0.8` |
@@ -68,8 +66,7 @@ matching UND deploy yaml, `UND_N_GPUS=1`, and explicit memory/topology review.
 | `TOTAL_STEPS` / `TEST_FREQ` / `VAL_GEN_STEPS` | `200` / `30` / `50` (deterministic ODE validation) |
 
 `S=1,N<2` is rejected because GEN advantages would be zero. `J` and `K` denote
-actual UND turns and generation calls within an episode; legacy environment `J/K`
-aliases retain their launcher precedence for `N/S`. `ENABLE_PEC=1` enables both
+actual UND turns and generation calls within an episode. `ENABLE_PEC=1` enables both
 conditioning reuse and routing affinity; `PEC_SIZE=max(32,S*N*AGENT_WORKERS)` with
 8 agent workers. Every weight publish invalidates conditioning and LoRA caches.
 `BAGEL_UND_AR_SERVING_READY=1` is an explicit serving-readiness assertion; validate
@@ -78,14 +75,11 @@ Hermes tool calls after serving changes. It is not a serving probe.
 `RUN_DIR` defaults to `outputs/bagel_corl_$RUN_TS`. `DEFAULT_LOCAL_DIR` overrides
 the otherwise shared `checkpoints/<project>/<experiment>` checkpoint directory.
 `AGENTIC_VAL_VIZ=1` adds four fixed holdout renders without adding queue rows.
-The reward pool handles scoring by default (`REWARD_LAYOUT=legacy`, or set
-`REWARD_LAYOUT=dual` with `CA_JUDGE_MODEL=/path/to/rubric_vlm`). Set `JUDGE_VLLM_URL`
-if pointing at an already-running external judge endpoint. See the script for backend and threshold overrides.
 
 ## Reward and acceptance checks
 
 The composite reward retains reflect, plan, format, tool, result, image, protocol,
-and done dimensions. With RM enabled, `v2` uses trusted continuous GEN scores for
+and done dimensions. The v2 objective uses trusted continuous GEN scores for
 image credit. Inspect validation dimensions and `bagel_corl/reward_dim/*` alongside
 `reward_valid` / `reward_no_image` means and counts; `critic/score/mean` is a noisy
 rollout sample mean, not a learned critic or a convergence proof.
@@ -106,3 +100,32 @@ routing and gradients with tiny forward adapters; it does not prove real BAGEL
 serving or convergence. Before replacing a working baseline, also run real UND/GEN
 rollouts, a composite update, synchronized serving, checkpoint restore, and a
 matched-seed short evaluation on the target GPU environment.
+
+## Café poster at validation step 90
+
+The [original BAGEL run](https://github.com/verl-project/verl-omni/pull/743)
+used reward v2 on reflect holdout `sample_9001`. The prompt requested an
+“ARTISAN ROAST” headline, a ceramic cup on a rustic wooden table, warm amber
+lighting and the footer “Freshly Brewed Daily — Open at 7 AM”.
+
+| Initial generation | After adding the judge’s sharpness and denoising suggestions |
+| --- | --- |
+| <img src="https://github.com/user-attachments/assets/184d4ad7-98d6-4afe-b720-cd73d29d1986" width="320" alt="First café poster with a two-line headline"> | <img src="https://github.com/user-attachments/assets/640dddea-9eb3-462b-9b92-05d13813d416" width="320" alt="Revised café poster with a single-line headline"> |
+| Reward 0.611, below the 0.62 threshold | Reward 0.633, above the threshold |
+
+The historical run used a 0.62 stop threshold. The current launcher defaults to 0.56
+and requires rubric agreement. The rewrite raised the reward by 0.022. Both posters omitted “Daily” and
+misprinted the opening time. After the stop cue the policy emitted
+`<no工具调用>` instead of `Done.`, so the episode lacked a terminal token.
+This example illustrates why the reward threshold alone cannot establish
+text accuracy or protocol compliance.
+
+### Training plots from the original run
+
+<img src="https://github.com/user-attachments/assets/d40a00e9-e980-4078-b284-ed1ae614fa94" width="490" alt="Mean rollout score through step 60">
+<img src="https://github.com/user-attachments/assets/f27223d1-ff07-4903-a510-f04a7544ab35" width="490" alt="Mean UniCoT reflection validation reward through step 60">
+
+Mean UniCoT reflection validation reward rose from about 0.64 at step 0
+to 0.77 at step 40 and stayed near that level at step 60. The training
+score fluctuated across steps. These plots cover the first 60 steps and
+do not show the step 90 poster evaluation.

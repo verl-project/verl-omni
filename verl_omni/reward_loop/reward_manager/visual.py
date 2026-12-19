@@ -114,11 +114,6 @@ def _sampling_params_from_rollout(rollout_config) -> dict:
     return params
 
 
-def validate_visual_response(response_visual, config, *, is_validate: bool, extra_info=None) -> None:
-    """Validate a visual response tensor against its declared media artifact contract."""
-    _validate_visual_response(response_visual, config, is_validate=is_validate, extra_info=extra_info)
-
-
 def _validate_visual_response(response_visual, config, *, is_validate: bool, extra_info=None) -> None:
     if extra_info is not None and "media_artifacts" in extra_info:
         artifacts = extra_info["media_artifacts"]

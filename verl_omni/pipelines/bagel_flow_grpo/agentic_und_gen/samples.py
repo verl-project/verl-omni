@@ -114,7 +114,7 @@ class EpisodeRollout:
     used_image_credit: bool = False
     forced_reflection: bool = False
     autonomous_done: bool = False
-    corl_reward_version: str = "v1"
+    corl_reward_version: str = "v2"
     bagel_corl_reward: dict[str, Any] = field(default_factory=dict)
     und_reward: float = 0.0
     terminal_reward: float | None = None

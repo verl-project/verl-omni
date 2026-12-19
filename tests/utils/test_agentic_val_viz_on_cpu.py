@@ -112,18 +112,6 @@ def test_provider_requires_at_least_one_case():
         AgenticValVizProvider([])
 
 
-def test_build_batch_is_a_validate_batch_carrying_the_case_identity(monkeypatch):
-    monkeypatch.setenv("AGENTIC_VAL_VIZ", "1")
-
-    batch = _provider().build_batch(30, eos_token_id=2, pad_token_id=0)
-
-    assert batch.meta_info["validate"] is True
-    assert batch.meta_info["global_steps"] == 30
-    assert list(batch.non_tensor_batch["index"]) == EXPECTED_SAMPLE_INDICES
-    assert set(batch.non_tensor_batch["data_source"]) == {VAL_VIZ_DATA_SOURCE}
-    assert [messages[-1]["content"] for messages in batch.non_tensor_batch["raw_prompt"]]
-
-
 def test_tensordict_batch_names_the_dump_folder_after_the_sample_index(monkeypatch):
     """``dataset_task_uid`` decides the artifact folder, so it must be ``9001``, not the uid.
 

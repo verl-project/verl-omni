@@ -93,22 +93,12 @@ def test_v2_score_keeps_the_ca_dim_under_a_forced_reflection():
     assert heavy["score"] != pytest.approx(light["score"])
 
 
-def test_v1_score_still_weights_the_forced_reflect_dim():
-    module_ = scorer()
-    gt = {"task_type": "reflect"}
-    light = module_.compute_score(solution_str=forced_transcript(), ground_truth={**gt, "w_reflect": 0.0})
-    heavy = module_.compute_score(solution_str=forced_transcript(), ground_truth={**gt, "w_reflect": 5.0})
-    assert heavy["score"] != pytest.approx(light["score"])
-
-
 @pytest.mark.parametrize(("generates", "expected_result"), [(1, 1 / 3), (2, 2 / 3), (3, 1.0)])
 def test_v2_grades_plan_result_by_images_generated(generates, expected_result):
     gt = {"task_type": "plan", "expected_num_images": 3, "reference_subtasks": ["a", "b", "c"]}
     result = v2(forced_transcript(generates), gt, num_gen_calls=generates)
-    legacy = scorer().compute_score(solution_str=forced_transcript(generates), ground_truth=gt)
     assert result["n_successful_generates"] == generates
     assert result["reward_result"] == pytest.approx(expected_result)
-    assert legacy["reward_result"] == (1.0 if generates == 3 else 0.0)
 
 
 def test_v2_plan_result_is_not_zeroed_by_a_rewrite_after_a_no_verdict():

@@ -402,14 +402,11 @@ class EngineRewardModelConfig(RewardModelConfig):
     n_gpus_per_node: int | None = None
     nnodes: int | None = None
     rollout: dict[str, Any] = field(default_factory=dict)
-    share_pool: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.backend != "engine":
             raise ValueError(f"Engine reward model {self.name!r} requires backend='engine'")
-        if not isinstance(self.share_pool, bool):
-            raise TypeError(f"Engine reward model {self.name!r} share_pool must be a boolean")
         _validate_positive_int(self.replicas, f"Engine reward model {self.name!r} replicas")
         if (self.n_gpus_per_node is None) != (self.nnodes is None):
             raise ValueError(f"Engine reward model {self.name!r} must set both n_gpus_per_node and nnodes")
@@ -439,7 +436,6 @@ class EngineRewardModelConfig(RewardModelConfig):
             "n_gpus_per_node",
             "nnodes",
             "rollout",
-            "share_pool",
         }
         _reject_unknown_fields(name, model, allowed)
         return cls(
@@ -451,7 +447,6 @@ class EngineRewardModelConfig(RewardModelConfig):
             n_gpus_per_node=model.get("n_gpus_per_node"),
             nnodes=model.get("nnodes"),
             rollout=to_mapping(model.get("rollout")),
-            share_pool=model.get("share_pool", False),
         )
 
     def rollout_world_size(self, base_config) -> int:

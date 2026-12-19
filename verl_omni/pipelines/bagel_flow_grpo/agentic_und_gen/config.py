@@ -27,10 +27,9 @@ __all__ = ["BagelCorlAgentLoopConfig", "bagel_scorer_knobs_from_config"]
 
 
 BAGEL_SCORER_KNOB_DEFAULTS: dict[str, Any] = {
-    "score_backend": "unified_reward",
-    "corl_reward_version": "v1",
+    "score_backend": "unified_reward_rubric",
+    "corl_reward_version": "v2",
     "unified_good_enough_threshold": 0.62,
-    "pickscore_good_enough_threshold": 1.0,
     "gen_rubric_weight": 0.5,
     "stop_requires_rubric": True,
 }
@@ -57,19 +56,9 @@ class BagelCorlAgentLoopConfig(AgentLoopConfig):
 
     # S = FlowGRPO seeds per generate_image turn (not episode GEN-turn count K).
     gen_samples_per_call: Optional[int] = None
-    # Empty preserves policy conditioning; sentinel uses the original task request.
-    corl_fixed_gen_prompt: str = ""
-    # PR1 fail-closed: must be 1 (bounds in-episode K = number of GEN turns).
     max_generate_passes: Optional[int] = None
     # UND turn budget before force-stop (bounds in-episode J).
     max_und_turns: Optional[int] = None
-    # Reduction over the S per-seed ``good_enough`` flags when deciding the
-    # episode-level stop cue: ``"any"`` (best-of-S, default), ``"all"``, or
-    # ``"mean"`` (fraction of YES flags >= ``agentic_image_gen.good_enough_threshold``).
-    # Declared as a real field — ``agentic_und_gen/agent_loop.py`` reads it and fails loud on an
-    # unknown value, so leaving it undeclared would instead fail at ``instantiate``
-    # with "unexpected keyword" for any recipe that sets it.
-    good_enough_reduction: str = "any"
     # Set True only after Bagel UND AR (Hermes tool-call) is proven on the live
     # replica — ``bagel_single_stage`` is DiffusionStrategy / GEN-only today.
     und_ar_serving_ready: bool = False
