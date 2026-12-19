@@ -29,7 +29,7 @@ import numpy as np
 import ray
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from packaging.version import InvalidVersion, Version
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -82,10 +82,6 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     track_nonfinite_grad_streak,
     validate_distillation_config,
 )
-from verl_omni.trainer.diffusion.perf_profiler_trigger import (
-    PerfProfilerTriggerController,
-    build_perf_profiler_controller,
-)
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
     _resolve_rollout_media_field,
@@ -108,6 +104,11 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_metric_tq_fields,
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
+)
+from verl_omni.trainer.perf_profiler_trigger import (
+    PerfProfilerTriggerController,
+    ProfileWindowMixin,
+    build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
@@ -184,7 +185,7 @@ def _copy_media_to_cpu(value):
     return value
 
 
-class PolicyGradientDiffusionTrainerV1(ABC):
+class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     """Base class for v1 policy-gradient diffusion trainers.
 
     Mirrors the upstream ``PPOTrainer`` v1 lifecycle (replay buffer, TransferQueue
@@ -195,7 +196,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
 
-    def __init__(self, config):
+    def __init__(self, config: DictConfig) -> None:
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
@@ -240,9 +241,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self._perf_profiler_controller = build_perf_profiler_controller(
             config,
             trainer_mode=self.trainer_mode,
-            use_reference_policy=self.use_reference_policy,
-            use_teacher_policy=self.use_teacher_policy,
-            distillation_nnodes=self.distillation_config.nnodes if self.distillation_config is not None else 0,
+            role_profilers=self._profile_role_configs(),
         )
         self.skip_old_log_prob = skip_old_log_prob(config)
         if self.skip_old_log_prob:
@@ -332,43 +331,20 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         managers = [getattr(self, "llm_server_manager", None)]
         return [manager for manager in managers if manager is not None]
 
-    def _init_profile_state(self) -> None:
-        """Initialize state for worker and rollout profiling targets."""
-        self._profile_window_active = False
-        self._active_profile_targets: list[object] = []
-        self._active_rollout_profile_targets: list[object] = []
-
-    def _has_active_profile_targets(self) -> bool:
-        return bool(self._active_profile_targets or self._active_rollout_profile_targets)
-
-    def _start_profile_target(self, target, **kwargs) -> None:
-        """Track a target before starting so a partial start can be cleaned up."""
-        self._active_profile_targets.append(target)
-        target.start_profile(**kwargs)
-
-    @staticmethod
-    def _stop_profile_targets(targets: list, **kwargs) -> None:
-        """Drain one group in reverse startup order, continuing after stop failures."""
-        first_error = None
-        while targets:
-            target = targets.pop()
-            try:
-                target.stop_profile(**kwargs)
-            except BaseException as exc:
-                first_error = first_error or exc
-        if first_error is not None:
-            raise first_error
-
-    def _start_rollout_profiling(self) -> None:
-        """Start and track the rollout replicas selected by the trainer mode."""
-        for manager in self._rollout_server_managers():
-            self._active_rollout_profile_targets.append(manager)
-            manager.start_profile()
-
-    def _stop_rollout_profiling(self) -> None:
-        """Close the rollout phase unless it belongs to a continuous window."""
-        if not self.config.global_profiler.profile_continuous_steps:
-            self._stop_profile_targets(self._active_rollout_profile_targets)
+    def _profile_role_configs(self) -> dict[str, DictConfig | None]:
+        roles = self.config.actor_rollout_ref
+        actor = OmegaConf.select(roles, "actor.profiler")
+        profilers = {"train": actor}
+        if self.use_reference_policy:
+            profilers["ref"] = actor
+        if self.use_teacher_policy:
+            profilers["teacher"] = (
+                OmegaConf.select(roles, "ref.profiler")
+                if self.distillation_config is not None and self.distillation_config.nnodes > 0
+                else actor
+            )
+        profilers["rollout"] = OmegaConf.select(roles, "rollout.profiler")
+        return profilers
 
     def _profile_worker_groups(self, roles: set[str] | None = None) -> list[tuple[object, dict]]:
         """Return distinct training worker groups and their profiler start arguments."""
@@ -394,76 +370,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def _profile_worker_roles(self) -> set[str]:
         return {kwargs["role"] for worker_group, kwargs in self._profile_worker_groups() if worker_group is not None}
-
-    def _open_profile_window(self, roles: set[str] | None = None) -> None:
-        """Open one worker profiling window."""
-        if self._profile_window_active:
-            raise RuntimeError("Profiling window is already active")
-
-        try:
-            for worker_group, kwargs in self._profile_worker_groups(roles):
-                self._start_profile_target(worker_group, **kwargs)
-
-            if roles is None or "rollout" in roles:
-                self._start_rollout_profiling()
-
-            self._profile_window_active = roles is None or self._has_active_profile_targets()
-            if self._perf_profiler_controller is not None:
-                self._perf_profiler_controller.on_window_opened(bool(self._active_profile_targets))
-        except BaseException:
-            self._cleanup_active_profiling()
-            raise
-
-    def _close_profile_window(self, *, run_command: bool, close_rollout: bool = False) -> None:
-        """Close all targets opened for the current profiling window."""
-        first_error = None
-
-        # Drain worker targets in reverse startup order.
-        try:
-            self._stop_profile_targets(self._active_profile_targets, run_command=run_command)
-        except BaseException as exc:
-            first_error = exc
-
-        # Phase-scoped rollout is closed by the mode hook. On failure, close
-        # remaining rollout targets even if that hook has not run yet.
-        if close_rollout or self.config.global_profiler.profile_continuous_steps:
-            try:
-                self._stop_profile_targets(self._active_rollout_profile_targets)
-            except BaseException as exc:
-                first_error = first_error or exc
-
-        self._profile_window_active = False
-
-        if first_error is not None:
-            raise first_error
-
-    def _cleanup_active_profiling(self) -> None:
-        """Best-effort cleanup of profiling targets still active when training exits."""
-        try:
-            self._close_profile_window(run_command=False, close_rollout=True)
-        except BaseException:
-            # Cleanup must not replace the training or profiler-start exception.
-            pass
-        finally:
-            if self._perf_profiler_controller is not None:
-                self._perf_profiler_controller.on_cleanup()
-
-    def _on_profiling_step_start(self) -> None:
-        """Open a profiling window if this step starts a configured range."""
-        if not self.curr_step_profile:
-            return
-        controller = self._perf_profiler_controller
-        if controller is not None and controller.open_step_window(
-            self.global_steps,
-            open_window=self._open_profile_window,
-            has_active_targets=self._has_active_profile_targets,
-            worker_roles=self._profile_worker_roles(),
-            has_rollout_managers=bool(self._rollout_server_managers()),
-        ):
-            self.curr_step_profile = self._has_active_profile_targets()
-            return
-        if not self.config.global_profiler.profile_continuous_steps or not self.prev_step_profile:
-            self._open_profile_window()
 
     def _on_profiling_step_end(self) -> None:
         """Advance profiling step state and close a window at its boundary."""
