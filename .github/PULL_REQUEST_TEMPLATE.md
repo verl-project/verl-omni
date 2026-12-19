@@ -16,6 +16,8 @@
 
 > For changes that can not be tested by CI (e.g., algorithm implementation, new model support), validate by experiment(s) and show results like training curve plots, evaluation results, etc.
 
+> List the test commands you ran and their results. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
+
 ### API and Usage Example
 
 > Demonstrate how the API changes if any, and provide usage example(s) if possible.
@@ -37,3 +39,4 @@
 - [ ] Apply [pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting): `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`
 - [ ] Add / Update the documentation.
 - [ ] Add unit or end-to-end test(s) to [the CI workflow](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) to cover all the code. If not feasible, explain why: ...
+- [ ] State whether AI assistance was used, which tool, and what it did.

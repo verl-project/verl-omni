@@ -14,6 +14,7 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt
@@ -34,12 +35,17 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
       - .github/qwen_tts_pin.txt
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content and PR file metadata.
 permissions:
@@ -132,9 +138,9 @@ jobs:
         shell: bash
         run: |
           pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          # The image predates the pin bump and still ships TransferQueue 0.1.9;
-          # verl requires >=0.1.11, and --no-deps above skips it.
-          pip install "TransferQueue==0.1.11"
+          # The image ships an older TransferQueue than the pyproject.toml pin (0.1.12),
+          # and --no-deps above skips it.
+          pip install "TransferQueue==0.1.12"
       - name: Check NPU and CANN info
         shell: bash
         run: |
@@ -196,7 +202,7 @@ jobs:
           esac
       - name: Upload NPU smoke logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npu-smoke-logs-${{ matrix.group }}
           path: logs/npu_smoke/**

@@ -15,9 +15,10 @@
 """Exercise review-derived Python rules with legal and illegal source snippets."""
 
 import ast
+from pathlib import Path
 
 import pytest
-from check_ast_rules import findings
+from check_ast_rules import EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES, TRAINER_NAME_EXEMPT_CLASSES, findings
 
 CORE = "verl_omni/trainer/diffusion/example.py"
 ADAPTER = "verl_omni/pipelines/example/training_adapter.py"
@@ -954,10 +955,28 @@ def test_engine_registration_finding_points_at_the_class() -> None:
         ("verl_omni/agent_loop/__init__.py", []),
         ("verl_omni/agent_loop/README.md", []),
         ("verl_omni/workers/agent_loop/dpo_agent_loop.py", []),
+        ("verl_omni/experimental/opd_agent_loop.py", ["VO021"]),
+        ("verl_omni/experimental/sub/dir/x_agent_loop.py", ["VO021"]),
+        ("verl_omni/experimental/nitrobrew_opd_agent_loop.py", []),
+        ("verl_omni/experimental/other.py", []),
     ],
 )
 def test_agent_loop_modules_belong_to_an_infrastructure_pr(path: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(path, ast.parse(""))] == expected
+
+
+def test_experimental_agent_loop_exemption_targets_exist() -> None:
+    root = Path(__file__).resolve().parents[2]
+    assert all((root / path).is_file() for path in EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES)
+
+
+def test_trainer_name_exemptions_name_existing_classes() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for path, names in TRAINER_NAME_EXEMPT_CLASSES.items():
+        classes = {
+            node.name for node in ast.walk(ast.parse((root / path).read_text())) if isinstance(node, ast.ClassDef)
+        }
+        assert names <= classes, path
 
 
 @pytest.mark.parametrize(
@@ -983,7 +1002,11 @@ def test_agent_loop_modules_belong_to_an_infrastructure_pr(path: str, expected: 
         ("class CustomSync(PolicyGradientDiffusionTrainerV1Sync):\n    pass\n", ["VO022"]),
         ("class CustomAlgoTrainerV1(ABC):\n    pass\n", ["VO022"]),
         ("class DPOLoss(nn.Module):\n    pass\n", []),
-        ("class RayTrainerTaskRunner:\n    pass\n", []),
+        ("class RayTrainerTaskRunner:\n    pass\n", ["VO022"]),
+        ("class TaskRunner:\n    pass\n", ["VO022"]),
+        ("class DiffusionTaskRunnerV1:\n    pass\n", ["VO022"]),
+        ("class OmniTaskRunnerV1(ABC):\n    pass\n", ["VO022"]),
+        ("class TaskRunnerV2(ABC):\n    pass\n", ["VO022"]),
     ],
 )
 def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: list[str]) -> None:
@@ -991,6 +1014,21 @@ def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: l
     assert "VO022" not in [
         code for _line, code, _message in findings(CORE.replace("/trainer/", "/workers/"), ast.parse(source))
     ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("verl_omni/trainer/main_diffusion.py", "class TaskRunner:\n    pass\n", []),
+        ("verl_omni/trainer/main_diffusion_v1.py", "class DiffusionTaskRunnerV1:\n    pass\n", []),
+        ("verl_omni/trainer/main_omni.py", "class OmniTaskRunnerV1:\n    pass\n", []),
+        ("verl_omni/trainer/main_omni.py", "class RayTrainerTaskRunner:\n    pass\n", []),
+        ("verl_omni/trainer/diffusion/example.py", "class RayTrainerTaskRunner:\n    pass\n", ["VO022"]),
+        ("verl_omni/trainer/main_omni.py", "class Custom(RayTrainerTaskRunner):\n    pass\n", ["VO022"]),
+    ],
+)
+def test_trainer_name_exemptions_are_file_qualified(path: str, source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
 
 
 @pytest.mark.parametrize(
@@ -1029,6 +1067,11 @@ def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: l
         (WORKER, "def m():\n    # dpo, nft and self-distillation\n    return 1\n", []),
         (WORKER, "DPO_WEIGHT = 1.0\nfrom verl.trainer.distillation import dpo_loss\n", []),
         (WORKER, "def record(self):\n    return self.opendp, self.window_dpointer\n", []),
+        (WORKER, "class DualGRPOWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class DualGrpoWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "def flags(self):\n    return DUAL_GRPO_FLAG, self.dual_grpo_weight\n", [(2, "VO024"), (2, "VO024")]),
+        (WORKER, "def weight(self, dual_grpo_weight=1):\n    return dual_grpo_weight\n", [(1, "VO024"), (2, "VO024")]),
+        (WORKER, "def weight(self):\n    return self.dualGrpoWeight\n", [(2, "VO024")]),
         (WORKER, "class NiftyWorker:\n    def opendp(self):\n        return 1\n", []),
         ("verl_omni/workers/other_workers.py", "def run_dpo():\n    return 1\n", []),
         (CORE, "def run_dpo():\n    return 1\n", []),
