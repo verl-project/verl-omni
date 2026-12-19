@@ -513,6 +513,7 @@ actor_rollout_ref:
       freeze_language_model: true
       enable_tower_connector_lora: true
     model_type: language_model
+    composite_mode: null
     architecture: null
     model_stage: thinker
     hf_config_name: null
