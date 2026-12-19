@@ -146,6 +146,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         """
         super().__init__()
 
+        adapter_cls = DiffusionModelBase.peek_class(model_config.architecture, model_config.algorithm)
+        if adapter_cls is not None:
+            adapter_cls.validate_engine_config(engine_config)
+
         self.model_config = model_config
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
