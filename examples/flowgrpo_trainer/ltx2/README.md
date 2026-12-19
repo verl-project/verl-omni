@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 12/18/2026
+Last updated: 12/19/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -9,6 +9,20 @@ and the CLAP plus ImageBind rewards.
 The checkpoint advertises `_class_name: LTX2Pipeline`; the registered rollout
 adapter uses vLLM-Omni's LTX-2.3-specific `LTX23Pipeline` implementation behind
 that checkpoint architecture key.
+
+## Indexed TransferQueue trajectories
+
+Pass `trainer.v1.index_trajectory_endpoints=true` to either V1 launcher to store
+selected video and audio replay endpoints once per shared boundary. Consecutive
+steps share an endpoint only when the two rollout values have identical bytes.
+Gaps keep both endpoints, and each stored transition retains its original step
+ID. TransferQueue readers reconstruct the paired tensors for the actor.
+
+The prompt embeddings, masks, and fixed first-frame latents are carried once
+per rollout row and reused across its transitions. The size reduction depends
+on the sampled window. Three consecutive transitions with two matching
+boundaries reduce the joint endpoint count from six to four. Three isolated
+transitions store six endpoints plus the index metadata.
 
 ## Prepare data
 

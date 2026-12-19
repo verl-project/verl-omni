@@ -415,6 +415,16 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
             raise RuntimeError("LTX-2.3 rollout did not prepare prompt connector outputs.")
 
         audio_sample_rate = self.vocoder.config.output_sampling_rate if self._artifact_decode else None
+        step_ids = {}
+        if (request.sampling_params.extra_args or {}).get("index_trajectory_endpoints"):
+            transition_ids = sorted(self._selected_sde_steps)
+            timesteps = self._flow_grpo_trajectory["all_timesteps"]
+            if timesteps.shape[1] != len(transition_ids):
+                raise RuntimeError("LTX-2.3 did not record every selected SDE transition.")
+            step_ids["trajectory_step_ids"] = timesteps.new_tensor(transition_ids, dtype=torch.long).expand_as(
+                timesteps
+            )
+
         result = rollout_output(
             media=(video, audio),
             media_key="video",
@@ -435,6 +445,7 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
                 "condition_image_latents": self._flow_grpo_trajectory.get("condition_image_latents"),
                 "audio": audio,
                 "audio_sample_rate": audio_sample_rate,
+                **step_ids,
             },
             to_cpu=True,
         )
