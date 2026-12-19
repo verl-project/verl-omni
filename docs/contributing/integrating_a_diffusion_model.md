@@ -30,8 +30,8 @@ code is the canonical reference.
 A new model needs **three files in one new package** plus **two registry
 hooks**. A run that also trains the text encoder adds
 `ar_training_adapter.py`; see
-[Composite AR training adapter](#composite-ar-training-adapter).  The same adapters work with both the default diffusers + FSDP2
-backend and the optional [VeOmni backend](#53-use-the-veomni-backend-optional) — backend selection is purely a configuration concern.
+[Composite AR training adapter](#composite-ar-training-adapter). The default Diffusers + FSDP2
+backend and the optional [VeOmni backend](#53-use-the-veomni-backend) share the same adapter contract.
 
 ```
 verl_omni/pipelines/<model>_flow_grpo/
@@ -61,7 +61,7 @@ algorithm** (FlowGRPO) but use **different runtimes**:
 | **Rollout** (sampling trajectories) | vllm-omni | `VllmOmniPipelineBase` subclass — runs the SDE loop and returns latents, log-probs, and prompt embeddings. |
 | **Training** (per-step forward + loss) | FSDP + diffusers | `DiffusionModelBase` subclass — re-runs one denoising step per micro-batch slot to compute fresh log-probs for the policy gradient. |
 
-The trainer runtime can also be VeOmni's FSDP2-based DiT trainer; see [§ 5.3](#53-use-the-veomni-backend-optional). The training-adapter contract (`prepare_model_inputs` / `forward_and_sample_previous_step`) is identical on both backends.
+The [VeOmni diffusion engine](#53-use-the-veomni-backend) also calls `prepare_model_inputs` and `forward_and_sample_previous_step`.
 
 ```text
   ┌─────────────────────────┐                ┌──────────────────────────┐
@@ -742,12 +742,13 @@ collapse.
 (53-use-the-veomni-backend-optional)=
 ### 5.3 Use the VeOmni Backend
 
-Backend selection is **orthogonal** to model integration: the adapters you wrote in Steps 3–4 work unchanged regardless of whether the actor runs on the default diffusers + FSDP2 engine or on [VeOmni](https://github.com/ByteDance-Seed/VeOmni). Switching is a configuration concern handled by a few Hydra overrides at launch time.
+Select [VeOmni](https://github.com/ByteDance-Seed/VeOmni) in the launcher. Check whether the native transformer expects the same inputs and exposes the same LoRA targets as its Diffusers counterpart.
+Keep any differences in the model's pipeline package. For example, MiniMax H3 packs audio and video rows for [native replay](../../verl_omni/pipelines/minimax_h3_flow_grpo/veomni.py) and splits fused LoRA projections during [weight synchronization](../../verl_omni/pipelines/minimax_h3_flow_grpo/weight_sync.py).
 
 #### What VeOmni reuses from your model adapter
 
-- `DiffusionModelBase` subclass (Step 3) — used verbatim. The VeOmni engine calls the same `prepare_model_inputs` / `forward_and_sample_previous_step` contract.
-- `VllmOmniPipelineBase` subclass (Step 4) — used verbatim. Rollout always runs in vllm-omni, independent of the actor backend.
+- `DiffusionModelBase` subclass (Step 3) — use `model_config.training_backend` when replay depends on the engine.
+- `VllmOmniPipelineBase` subclass (Step 4) — rollout runs in vLLM-Omni with either actor backend.
 - `FlowMatchSDEDiscreteScheduler` (Step 3.1) — used verbatim.
 
 #### What VeOmni requires that diffusers does not
@@ -765,7 +766,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.strategy=veomni \
     actor_rollout_ref.actor.veomni_config.strategy=veomni \
     actor_rollout_ref.ref.veomni_config.strategy=veomni \
-    ...  # everything else identical to your diffusers/FSDP2 recipe
+    ...  # model and training overrides
 ```
 
 See [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) for a complete VeOmni recipe that mirrors [`run_qwen_image_ocr.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr.sh) line-for-line — the diff is only the engine-selection fields. Install instructions for VeOmni alongside vLLM are in [`docs/start/engine_backends.md`](../start/engine_backends.md#installing-veomni-alongside-vllm).
