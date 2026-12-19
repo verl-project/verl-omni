@@ -103,24 +103,55 @@ matched-seed short evaluation on the target GPU environment.
 
 ## Café poster at validation step 90
 
-The [original BAGEL run](https://github.com/verl-project/verl-omni/pull/743)
-used reward v2 on reflect holdout `sample_9001`. The prompt requested an
-“ARTISAN ROAST” headline, a ceramic cup on a rustic wooden table, warm amber
-lighting and the footer “Freshly Brewed Daily — Open at 7 AM”.
+On October 28, the [original BAGEL run](https://github.com/verl-project/verl-omni/pull/743)
+revisited the café poster from [demo 2 in #424](https://github.com/verl-project/verl-omni/pull/424).
+This was a reward v2 reflection holdout (`sample_9001`, policy version 90).
+The rewrite raised UnifiedReward by **0.022** and put the headline on one line.
+Both posters missed “Daily” and misprinted the opening time.
 
-| Initial generation | After adding the judge’s sharpness and denoising suggestions |
-| --- | --- |
-| <img src="https://github.com/user-attachments/assets/184d4ad7-98d6-4afe-b720-cd73d29d1986" width="320" alt="First café poster with a two-line headline"> | <img src="https://github.com/user-attachments/assets/640dddea-9eb3-462b-9b92-05d13813d416" width="320" alt="Revised café poster with a single-line headline"> |
-| Reward 0.611, below the 0.62 threshold | Reward 0.633, above the threshold |
+The task called for a vertical poster with “ARTISAN ROAST” above a ceramic cup
+on a rustic wooden table, warm amber light and the footer “Freshly Brewed Daily — Open at 7 AM”.
 
-The historical run used a 0.62 stop threshold. The current launcher defaults to 0.56
-and requires rubric agreement. The rewrite raised the reward by 0.022. Both posters omitted “Daily” and
-misprinted the opening time. After the stop cue the policy emitted
-`<no工具调用>` instead of `Done.`, so the episode lacked a terminal token.
-This example illustrates why the reward threshold alone cannot establish
-text accuracy or protocol compliance.
+| Observation | Initial generation `#00` | Rewrite `#01` |
+| --- | --- | --- |
+| Poster | <img src="https://github.com/user-attachments/assets/184d4ad7-98d6-4afe-b720-cd73d29d1986" width="320" alt="First café poster with a two-line headline"> | <img src="https://github.com/user-attachments/assets/640dddea-9eb3-462b-9b92-05d13813d416" width="320" alt="Revised café poster with a single-line headline"> |
+| Headline and detail | Two-line headline | One-line headline, sharper cup and steam |
+| Footer | `FRESHLY BREWED / OPEN ↵7 AM` | `Freshly Brewed - Open at 7 A.,M` |
+| UnifiedReward | 0.611 → NO | 0.633 → YES |
+| Judge text | C=0.80, A=0.60 | C=0.80, A=0.60 |
 
-### Training plots from the original run
+The historical stop decision used a **0.62** UnifiedReward threshold. The judge’s
+C/A scores stayed fixed, and its first assessment incorrectly accepted the footer.
+The current launcher defaults to **0.56** and also requires rubric agreement.
+
+### Five turns from generation to stop
+
+```mermaid
+flowchart TD
+    T1["1 · Generate the first poster<br/>433-character prompt"] --> T2["2 · Judge image 00<br/>0.611 · NO"]
+    T2 --> R["Forced reflection<br/>Append both suggested fixes"]
+    R --> T3["3 · Generate the revision<br/>662-character prompt"]
+    T3 --> T4["4 · Judge image 01<br/>0.633 · YES"]
+    T4 --> S["Stop cue blocks further tool calls"]
+    S --> T5["5 · Policy returns no tool call<br/>Missing terminal Done."]
+```
+
+1. The policy removed the brevity instruction from the request and called `generate_image`.
+2. It passed the same prompt as both `user_request` and `image_prompt` to `judge_image`.
+   The judge suggested sharpening the image and increasing resolution or improving denoising.
+3. After a 541-character reflection cue, the policy appended both suggestions verbatim.
+   It added 229 characters without deleting any text or correcting the footer.
+4. The second judge call used the rewritten prompt for both fields. The judge flagged
+   footer legibility and texture even though UnifiedReward crossed the stop threshold.
+5. A 442-character stop cue required exactly `Done.` and blocked the last available
+   generation call. The policy returned `<no工具调用>` (“no tool call”) in seven tokens.
+   The episode closed with `kind=continue` and `autonomous_done=False`.
+
+The image objective and UND reward were both **0.624**. Of 1,764 response tokens,
+783 were policy samples (`mask=1`). Judge observations and harness cues were masked
+out (`mask=0`). Check the rendered text and terminal action separately from the reward.
+
+### November 3 training plots
 
 <img src="https://github.com/user-attachments/assets/d40a00e9-e980-4078-b284-ed1ae614fa94" width="490" alt="Mean rollout score through step 60">
 <img src="https://github.com/user-attachments/assets/f27223d1-ff07-4903-a510-f04a7544ab35" width="490" alt="Mean UniCoT reflection validation reward through step 60">
