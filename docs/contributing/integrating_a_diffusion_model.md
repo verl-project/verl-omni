@@ -439,6 +439,21 @@ so the skip cannot desync the ranks. Ignored parameters must stay frozen
 (FSDP2 does not synchronize their gradients), and a non-empty list requires
 `strategy=fsdp2`; the engine raises otherwise.
 
+### 3.7 (Optional) shared-engine update hooks
+
+`DiffusionModelBase` exposes optional hooks for algorithms that extend the
+shared diffusion engine without adding an engine class. Their defaults are
+no-ops:
+
+- `configure_optimizers(engine)` runs after the engine builds its primary
+  optimizer and scheduler. Use it to narrow the optimizer to a specific
+  adapter or to initialize auxiliary policy states.
+- `forward_backward_batch(engine, data, loss_function, forward_only=False)`
+  overrides the engine's default forward/backward loop for multi-stage
+  updates. Return `None` to keep the engine default.
+- `after_optimizer_step(engine, data)` runs after the primary
+  `optimizer_step` succeeds, for example to refresh an EMA adapter.
+
 ---
 
 ## Composite AR training adapter
