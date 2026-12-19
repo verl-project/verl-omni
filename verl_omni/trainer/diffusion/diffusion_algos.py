@@ -2936,6 +2936,19 @@ class DiffusionARTLoss(DiffusionLossFn):
         return batch
 
 
+def _kl_transition_inputs(
+    model_output: dict[str, Any], data: TensorDict, target_mean: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mean, std = model_output["prev_sample_mean"], model_output["std_dev_t"]
+    valid = data.get("valid_trajectory", None)
+    if valid is None:
+        return mean, std
+
+    # A copied trajectory contributes zero KL while keeping the same denominator as the policy loss.
+    valid = valid.view(-1, *([1] * (mean.ndim - 1)))
+    return torch.where(valid, mean, target_mean), torch.where(valid, std, 1.0)
+
+
 @register_diffusion_loss("kl")
 class KLLoss(DiffusionLossFn):
     """KL divergence between current and reference reverse-SDE means."""
@@ -2969,10 +2982,11 @@ class KLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["ref_prev_sample_mean"])
         kl_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             ref_prev_sample_mean=data["ref_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
         )
         return DiffusionLossResult(loss=kl_loss, metrics=metrics)
 
@@ -3086,10 +3100,11 @@ class DistillKLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["teacher_prev_sample_mean"])
         distill_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             teacher_prev_sample_mean=data["teacher_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
         )
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 

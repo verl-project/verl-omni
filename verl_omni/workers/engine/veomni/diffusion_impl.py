@@ -490,6 +490,9 @@ class VeOmniDiffusionEngine(BaseEngine):
             if micro_batch.get("old_prev_sample_mean", None) is not None:
                 data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
 
+            if "valid_trajectory" in micro_batch:
+                data["valid_trajectory"] = micro_batch["valid_trajectory"]
+
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"

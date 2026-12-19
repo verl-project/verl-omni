@@ -884,6 +884,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             "sp_size",
         ]
         if timesteps_key == "all_timesteps":
+            shared_keys.append("valid_trajectory")
             latents = data.get("all_latents", None)
             if not isinstance(latents, torch.Tensor) or latents.ndim != 4 or latents.shape[1] != num_steps + 1:
                 raise ValueError("Staged PPO all_latents must have shape (batch, timesteps + 1, tokens, channels).")
@@ -1184,6 +1185,9 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
 
             if micro_batch.get("rollout_is_weights", None) is not None:
                 data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
+
+            if "valid_trajectory" in micro_batch:
+                data["valid_trajectory"] = micro_batch["valid_trajectory"]
 
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
