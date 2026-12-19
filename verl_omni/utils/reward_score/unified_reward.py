@@ -30,10 +30,17 @@ from verl_omni.utils.reward_score.vlm_as_a_judge import (
     compute_score_unified_reward,
 )
 
+aggregate_unified_reward_scores = _aggregate_unified_reward_scores
+build_unified_reward_prompt = _build_unified_reward_prompt
+parse_unified_reward_scores = _parse_unified_reward_scores
+
 __all__ = [
     "DEFAULT_UNIFIED_REWARD_MODEL_PATH",
     "DEFAULT_UNIFIED_REWARD_SAMPLING_PARAMS",
     "UNIFIED_REWARD_SCORE_PATTERN",
+    "aggregate_unified_reward_scores",
+    "build_unified_reward_prompt",
+    "parse_unified_reward_scores",
     "compute_score_unified_reward",
     # Re-exported for callers that imported these helpers from this module.
     "_aggregate_unified_reward_scores",
