@@ -19,11 +19,11 @@ from dataclasses import fields
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.config import BAGEL_AGENT_REQUIRED_KNOBS
 from verl_omni.workers.config.diffusion import DiffusionRolloutConfig, DiffusionSamplingConfig
 
 #: ``actor_rollout_ref.rollout.agent.*`` knobs with no code default (RFC §5 knob SoT);
 #: ``verl_omni/utils/config.py`` validates them at launch, so the trainer must not invent values.
-BAGEL_AGENT_REQUIRED_KNOBS = ("gen_samples_per_call", "max_generate_passes", "max_und_turns")
 
 #: Fields accepted by ``DiffusionModelConfig`` (plus ``_target_``); other omni YAML keys are stripped.
 DIFFUSION_MODEL_KEYS = frozenset(

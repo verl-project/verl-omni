@@ -41,18 +41,6 @@ UND_AR_SYNC_CHECK_PARAM = "language_model.model.layers.0.self_attn.o_proj.weight
 UND_AR_SYNC_CHECK_PARAMS = (UND_AR_SYNC_CHECK_PARAM, "language_model.lm_head.weight")
 
 
-def und_deploy_config_path(config: DictConfig) -> str | None:
-    """``agent.und_deploy_config`` or the ``engine_kwargs.vllm_omni.und_deploy_config`` fallback."""
-    rollout = config.actor_rollout_ref.rollout
-    path = (rollout.get("agent") or {}).get("und_deploy_config")
-    if path:
-        return str(path)
-    ek = rollout.get("engine_kwargs") or {}
-    vo = (ek.get("vllm_omni") or {}) if hasattr(ek, "get") else {}
-    path = vo.get("und_deploy_config") if hasattr(vo, "get") else None
-    return str(path) if path else None
-
-
 def und_ar_stage_ids(deploy_config: str) -> tuple[int, ...]:
     """Stage ids declared by the UND AR deploy config (``bagel_think``: 0 + 1)."""
     if not os.path.isfile(deploy_config):
@@ -190,12 +178,12 @@ def build_und_ar_entrypoint_config(
     max_model_len_from_deploy=und_stage_max_model_len,
 ) -> DictConfig:
     """Clone the entry config for a standalone UND AR ``LLMServerManager`` (Omni model, ``output_mode=ar``)."""
-    und_deploy = und_deploy_config_path(config)
-    if not und_deploy:
-        raise ValueError("bagel_corl_sync dual-role requires agent.und_deploy_config")
     model = config.actor_rollout_ref.model
     rollout = config.actor_rollout_ref.rollout
     agent = rollout.get("agent") or {}
+    und_deploy = agent.get("und_deploy_config")
+    if not und_deploy:
+        raise ValueError("bagel_corl_sync dual-role requires agent.und_deploy_config")
     if hf_config_path is None:
         hf_config_path = resolve_und_hf_config_path(model, agent)
     max_prompt = int(config.data.get("max_prompt_length") or rollout.get("prompt_length") or 1024)
