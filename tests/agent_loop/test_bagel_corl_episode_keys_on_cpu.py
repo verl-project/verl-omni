@@ -37,3 +37,43 @@ def test_episode_seed_index_is_process_stable_not_salted():
     assert episode_seed_index("uid:0") == episode_seed_index("uid:0")
     assert episode_seed_index("uid:0") == zlib.crc32(b"uid:0")
     assert episode_seed_index("uid:0") != episode_seed_index("uid:1")
+
+
+def test_known_plan_retokenizes_instead_of_using_stale_dataset_ids(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import agent_loop
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.prompts import BAGEL_PLAN_SYSTEM_PROMPT
+
+    class PromptPrepared(Exception):
+        pass
+
+    class StopBeforeRollout:
+        @property
+        def actor_rollout_ref(self):
+            raise PromptPrepared
+
+    rendered = []
+
+    def tokenize(messages, **kwargs):
+        rendered.append(messages)
+        return [7, 8]
+
+    monkeypatch.setattr(agent_loop, "_inject_tools_schema_enabled", lambda: False)
+    loop = object.__new__(agent_loop.BagelMultiturnAgentLoop)
+    loop.tokenizer = SimpleNamespace(apply_chat_template=tokenize)
+    loop.config = StopBeforeRollout()
+    with pytest.raises(PromptPrepared):
+        asyncio.run(
+            agent_loop.BagelMultiturnAgentLoop.run(
+                loop,
+                {},
+                raw_prompt=[{"role": "user", "content": "draw foxes"}],
+                prompt_ids=[99],
+                extra_info={"task_type": "plan", "unicot_source": "Fr0zencr4nE/UniCoT-Breakdown-3K"},
+            )
+        )
+    assert rendered[0][0]["content"] == BAGEL_PLAN_SYSTEM_PROMPT

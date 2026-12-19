@@ -30,7 +30,10 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopMetr
 from verl.utils.tokenizer import normalize_token_ids
 
 from verl_omni.agent_loop.utils import derive_rollout_seed
-from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.config import bagel_scorer_knobs_from_config
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.config import (
+    BAGEL_AGENT_REQUIRED_KNOBS,
+    bagel_scorer_knobs_from_config,
+)
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.episode import run_serial_episode
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.gen_tool import BagelGenerateImageTool
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.prompts import prepare_bagel_prompt
@@ -119,24 +122,15 @@ def _inject_tools_schema_enabled() -> bool:
     return os.getenv("BAGEL_CORL_INJECT_TOOLS", "1") not in ("0", "false", "False", "")
 
 
-# RFC §5: knobs the agent loop must see but must NOT invent a value for.
-_BAGEL_AGENT_REQUIRED_KNOBS = ("gen_samples_per_call", "max_generate_passes", "max_und_turns")
-
-
 def resolve_bagel_agent_knobs(agent_cfg: Any) -> dict[str, Any]:
     """Resolve the ``bagel_multiturn_agent`` knobs, failing loud on missing ones."""
-    missing = [key for key in _BAGEL_AGENT_REQUIRED_KNOBS if agent_cfg.get(key) is None]
+    missing = [key for key in BAGEL_AGENT_REQUIRED_KNOBS if agent_cfg.get(key) is None]
     if missing:
         raise ValueError(
             "bagel_multiturn_agent requires actor_rollout_ref.rollout.agent."
             f"{', '.join(missing)} (RFC §5 knob SoT, no code default)"
         )
-    return {
-        # S = FlowGRPO seeds under one generate_image turn. Not episode GEN-turn count K.
-        "gen_samples_per_call": int(agent_cfg.get("gen_samples_per_call")),
-        "max_generate_passes": int(agent_cfg.get("max_generate_passes")),
-        "max_und_turns": int(agent_cfg.get("max_und_turns")),
-    }
+    return {key: int(agent_cfg[key]) for key in BAGEL_AGENT_REQUIRED_KNOBS}
 
 
 def episode_to_agent_output(
@@ -303,17 +297,11 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
             )
 
         agent_cfg = self.config.actor_rollout_ref.rollout.agent
-        # Response kind the RM worker's reward manager will dtype-check the in-loop
-        # payload row against. ``output_type`` is a real ``DiffusionPipelineConfig``
-        # field, so ``get`` + a literal fallback is only defensive; the fallback
-        # matches the field's own default.
         rollout_pipeline = self.config.actor_rollout_ref.rollout.get("pipeline") or {}
         knobs = resolve_bagel_agent_knobs(agent_cfg)
         s = knobs["gen_samples_per_call"]
         max_passes = knobs["max_generate_passes"]
         max_und_turns = knobs["max_und_turns"]
-        # good_enough SoT: agentic_image_gen.good_enough_threshold (yaml, bound at
-        # worker init). Reduction over per-seed flags defaults to best-of-S ("any").
         good_enough_threshold = float(agentic_get("good_enough_threshold"))
         # RFC §4.4.2b (R2): conditioning reuse only pays off when the whole S-group
         # is pinned to one replica, because each replica owns its own cache. Read the
@@ -475,10 +463,6 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
             generate_fn=self._generate_image,
             seed_base=seed_base,
         )
-        # Non-image UND scalar for pattern-3 (K=0) episodes. The reward model computes
-        # the authoritative token-GRPO reward post-hoc (via the worker's ``_compute_score``);
-        # this is only a fallback used when no RM is attached.
-        non_image_reward = kwargs.get("non_image_reward")
         # ``relpath`` is precomputed beside ``seed_base`` so the folder and the noise
         # draw share one episode identity (see ``episode_artifact_keys``).
         user_prompt_text = last_user_prompt(raw_prompt)
@@ -503,7 +487,6 @@ class BagelMultiturnAgentLoop(AgentLoopBase):
                 max_und_turns=max_und_turns,
                 max_context_tokens=max_context_tokens,
                 max_response_tokens=max_response_tokens,
-                non_image_reward=float(non_image_reward) if non_image_reward is not None else None,
                 good_enough_threshold=good_enough_threshold,
                 task_type=episode_ground_truth.get("task_type"),
                 expected_num_images=expected_num_images,
