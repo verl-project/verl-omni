@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.reward_manager import BagelCorlMultiRewardManager
+
 from .audio import AudioRewardManager
 from .multi import MultiAudioRewardManager, MultiRewardManager, MultiVisualRewardManager
 from .visual import VisualRewardManager
 
 __all__ = [
     "AudioRewardManager",
+    "BagelCorlMultiRewardManager",
     "MultiAudioRewardManager",
     "MultiRewardManager",
     "MultiVisualRewardManager",

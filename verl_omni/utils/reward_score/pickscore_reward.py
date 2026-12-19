@@ -485,3 +485,6 @@ async def compute_score_pickscore_engine(
         text_embedding.unsqueeze(0), image_embedding.unsqueeze(0), logit_scale, score_divisor
     ).item()
     return {"score": raw_score, "pickscore_raw": raw_score}
+
+
+PickScoreInferencer = _PickScoreInferencer

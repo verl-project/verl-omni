@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 
 def _normalize_scored(data: dict, *, backend: str) -> dict | None:
+    if "correctness" not in data and "aesthetics" not in data:
+        return None
     try:
         correctness = float(data.get("correctness", 0.0))
         aesthetics = float(data.get("aesthetics", 0.0))
@@ -59,6 +61,7 @@ def _normalize_scored(data: dict, *, backend: str) -> dict | None:
         },
         "match": max(0.0, min(1.0, match)),
         "good_enough": bool(data.get("good_enough", False)),
+        "rubber_stamp": bool(data.get("rubber_stamp", False)),
         "findings": str(data.get("findings") or ""),
         "suggested_fixes": str(data.get("suggested_fixes") or "none"),
         "backend": str(data.get("backend") or backend),
@@ -90,6 +93,8 @@ def _call_vllm_openai(
 
     base_tokens = int(reflect_max_new_tokens)
     max_retries = max(0, int(judge_parse_retries))
+    if judge_enable_thinking:
+        logger.warning("reflect VLM: forcing enable_thinking=False so the judge emits JSON instead of prose CoT")
 
     for attempt in range(max_retries + 1):
         strict = attempt > 0
@@ -101,7 +106,7 @@ def _call_vllm_openai(
             max_tokens=tokens,
             model=vllm_model,
             timeout=float(reflect_vlm_timeout),
-            enable_thinking=bool(judge_enable_thinking),
+            enable_thinking=False,
         )
         if err is not None:
             logger.warning("reflect VLM OpenAI call failed (%s); C/A will be zeroed", err)

@@ -1814,6 +1814,34 @@ def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
     assert server_module._drop_defaulted_engine_args(engine_args, deploy_config=deploy_config)["max_num_seqs"] == 4
 
 
+def test_drop_defaulted_engine_args_against_the_real_ar_deploy_config():
+    """The shipped AR deploy config is what the failure hinged on, so pin it down."""
+    from pathlib import Path
+
+    deploy_config = (
+        Path(__file__).resolve().parents[4]
+        / "examples"
+        / "agenticllmgrpo_trainer"
+        / "bagel"
+        / "bagel_corl_deploy_ar.yaml"
+    )
+    assert deploy_config.is_file(), deploy_config
+
+    pinned = server_module._deploy_stage_pinned_keys(str(deploy_config))
+    # Pinned by both stages => fully determined by the deploy config.
+    assert "max_num_seqs" in pinned
+    assert "enable_prefix_caching" in pinned
+    # ``gpu_memory_utilization`` is pinned on the Thinker stage only, deliberately left
+    # out: dropping it would hand the DiT stage vLLM-Omni's own default (0.92) instead.
+    assert "gpu_memory_utilization" not in pinned
+
+    from verl.workers.config import RolloutConfig
+
+    engine_args = {"model": ".", "max_num_seqs": RolloutConfig().max_num_seqs}
+    filtered = server_module._drop_defaulted_engine_args(engine_args, deploy_config=str(deploy_config))
+    assert "max_num_seqs" not in filtered
+
+
 def test_drop_defaulted_engine_args_keeps_source_defaults_no_stage_pins(tmp_path):
     """Only keys every stage pins may lose a source default; the rest degrade safely.
 
