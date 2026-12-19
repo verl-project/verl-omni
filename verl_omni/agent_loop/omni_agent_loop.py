@@ -16,26 +16,40 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 import ray
+from omegaconf import open_dict
 from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
+from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopWorkerTQ
 from verl.utils import hf_tokenizer
 
 from verl_omni.tools.trajectory import (
     EpisodeState,
     episode_scope,
 )
-from verl_omni.utils.agentic.artifacts import bind_run_artifacts, build_trajectory_relpath, rollout_id_from_relpath
-from verl_omni.utils.agentic.config import bind_agentic_image_gen
-from verl_omni.utils.agentic.image_gen_rollout_dump import discard_invalid_rollouts, dump_raw_rollouts
+from verl_omni.utils.agentic.artifacts import (
+    bind_run_artifacts,
+    build_trajectory_relpath,
+    rollout_id_from_relpath,
+)
+from verl_omni.utils.agentic.config import bind_agentic_image_gen, merge_agentic_scorer_knobs
+from verl_omni.utils.agentic.image_gen_rollout_dump import (
+    discard_invalid_rollouts,
+    dump_raw_rollouts,
+    dump_rollout_artifacts,
+)
 from verl_omni.utils.agentic.image_gen_rollout_parse import (
     last_user_prompt,
     split_assistant_rollouts,
     split_rollout_turns,
 )
+from verl_omni.utils.agentic_val_viz import resolve_agentic_val_viz_provider
 from verl_omni.utils.metrics_utils import AgenticRewardMetrics
 
 # Register ``image_gen_tool_agent`` when this module is loaded.
@@ -45,10 +59,71 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "OmniAgentLoopWorker",
+    "OmniAgentLoopWorkerTQ",
     "OmniAgentLoopManager",
     "split_assistant_rollouts",
     "split_rollout_turns",
 ]
+
+# Per-call traced sample indices on the V1 TransferQueue path so concurrent
+# ``generate_sequences`` calls never clobber each other's selection.
+_AGENTIC_TRACED_SAMPLES: ContextVar[frozenset[int] | None] = ContextVar(
+    "verl_omni_agentic_traced_samples", default=None
+)
+
+
+def _transfer_queue_enabled(config) -> bool:
+    if config is None:
+        return False
+    try:
+        return bool(config.transfer_queue.enable)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _unwrap_ray_actor(cls):
+    meta = getattr(cls, "__ray_metadata__", None)
+    inner = getattr(meta, "modified_class", None) if meta is not None else None
+    if inner is None:
+        raise TypeError(f"cannot unwrap Ray actor class: {cls!r}")
+    return inner
+
+
+def _unwrap_non_tensor(value):
+    """Unwrap TensorDict ``NonTensorData`` / ``NonTensorStack`` wrappers when present."""
+    try:
+        from tensordict import NonTensorData
+    except Exception:  # noqa: BLE001
+        NonTensorData = None
+    if NonTensorData is not None and isinstance(value, NonTensorData):
+        return value.data
+    if type(value).__name__ == "NonTensorData" and hasattr(value, "data"):
+        return value.data
+    return value
+
+
+def _batch_is_validate(prompts) -> bool:
+    meta = getattr(prompts, "meta_info", None)
+    if isinstance(meta, dict):
+        return bool(meta.get("validate", False))
+    try:
+        if "validate" in prompts:
+            return bool(_unwrap_non_tensor(prompts["validate"]))
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _batch_step(prompts):
+    meta = getattr(prompts, "meta_info", None)
+    if isinstance(meta, dict):
+        return meta.get("global_steps")
+    try:
+        if "global_steps" in prompts:
+            return _unwrap_non_tensor(prompts["global_steps"])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
 
 def _stamp_reward_context(batch, config) -> None:
@@ -109,23 +184,24 @@ def _stamp_reward_context(batch, config) -> None:
     ntb["extra_info"] = stamped
 
 
-class OmniAgentLoopWorker(AgentLoopWorker):
-    """Rollout worker that binds the agentic settings and runs the image-gen loop.
-
-    Overrides must live here: ``AgentLoopManager.generate_sequences`` dispatches to
-    Ray workers. The tool-format / ``image_gen.py`` bind only happens when
-    ``default_agent_loop == image_gen_tool_agent``, and it only fills unset keys.
-    """
+class OmniAgentLoopMixin:
+    """Bind Hydra knobs and episode state shared by DataProto and TQ workers."""
 
     _AGENTIC_TOOL_FORMAT = "hermes"
     _AGENTIC_FUNCTION_TOOLS = Path(__file__).resolve().parents[1] / "tools" / "image_gen.py"
+    _AGENTIC_ROLLOUT_N_FROM_SESSION_ID = False
 
-    def __init__(self, config, *args, **kwargs):
-        from omegaconf import open_dict
+    def _agentic_rollout_n(self, trajectory, kwargs) -> int:
+        if self._AGENTIC_ROLLOUT_N_FROM_SESSION_ID:
+            session_id = kwargs.get("session_id")
+            if session_id is not None:
+                return int(session_id)
+        return int(trajectory["rollout_n"])
 
-        # Bind by path string only — importing image_gen.py would double-register tools.
-        bind_run_artifacts(config)
+    def _bind_agentic_rollout_config(self, config) -> None:
+        # Bind agentic_image_gen before artifacts so readers never observe an unbound state.
         bind_agentic_image_gen(config)
+        bind_run_artifacts(config)
         default_loop = None
         try:
             default_loop = config.actor_rollout_ref.rollout.agent.get("default_agent_loop")
@@ -144,7 +220,6 @@ class OmniAgentLoopWorker(AgentLoopWorker):
                     mt.function_tool_path = str(tool_path)
                 if not mt.get("format"):
                     mt.format = self._AGENTIC_TOOL_FORMAT
-        super().__init__(config, *args, **kwargs)
 
     async def _run_agent_loop(
         self,
@@ -158,13 +233,28 @@ class OmniAgentLoopWorker(AgentLoopWorker):
         relpath = build_trajectory_relpath(
             step=trajectory["step"],
             sample_index=trajectory["sample_index"],
-            rollout_n=trajectory["rollout_n"],
+            rollout_n=self._agentic_rollout_n(trajectory, kwargs),
+            validate=bool(trajectory["validate"]),
         )
+        if kwargs.get("data_source") == "agentic_val_viz":
+            attempt = uuid.UUID(kwargs["extra_info"]["holdout_attempt"]).hex
+            relpath = f"holdout/{attempt}/{relpath}"
         raw_prompt = kwargs.get("raw_prompt")
         user_prompt = last_user_prompt(raw_prompt) if raw_prompt is not None else ""
         kwargs["_agentic_step"] = trajectory["step"]
-        kwargs["_agentic_validate"] = trajectory["validate"]
+        kwargs["_agentic_validate"] = bool(trajectory["validate"])
         kwargs["_agentic_trajectory_relpath"] = relpath
+        extra = kwargs.get("extra_info")
+        kwargs["_agentic_task_type"] = (
+            str(extra.get("task_type") or "").strip().lower() if isinstance(extra, dict) else ""
+        )
+        config = getattr(self, "config", None)
+        if config is not None:
+            from verl_omni.utils.agentic.artifacts import resolve_rollout_images_root
+
+            merged_extra = merge_agentic_scorer_knobs(extra if isinstance(extra, dict) else {}, config)
+            merged_extra.setdefault("rollout_images_root", str(resolve_rollout_images_root()))
+            kwargs["extra_info"] = merged_extra
         with episode_scope(
             EpisodeState(episode_id=rollout_id_from_relpath(relpath), artifact_relpath=relpath, user_prompt=user_prompt)
         ):
@@ -177,36 +267,219 @@ class OmniAgentLoopWorker(AgentLoopWorker):
             )
 
 
+class OmniAgentLoopWorker(OmniAgentLoopMixin, AgentLoopWorker):
+    """Rollout worker that binds the agentic settings and runs the image-gen loop."""
+
+    def __init__(self, config, *args, **kwargs):
+        self._bind_agentic_rollout_config(config)
+        super().__init__(config, *args, **kwargs)
+
+
+_AgentLoopWorkerTQImpl = _unwrap_ray_actor(AgentLoopWorkerTQ)
+
+
+class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
+    """V1 TransferQueue worker: bind tools, queue outputs, trace, and dump artifacts."""
+
+    _AGENTIC_ROLLOUT_N_FROM_SESSION_ID = True
+
+    def __init__(self, config, *args, **kwargs):
+        self._bind_agentic_rollout_config(config)
+        super().__init__(config, *args, **kwargs)
+
+    def _agentic_select_traced_samples(self, batch) -> frozenset[int] | None:
+        """Select which sample indices this worker traces for the current batch.
+
+        Returns ``None`` only when tracing is disabled or the batch has no ``index``
+        column. When tracing is enabled and ``max_samples_per_step_per_worker`` is
+        ``None`` or at least the unique sample count, returns *all* unique indices so
+        ``_run_prompt`` flips the parent's hardcoded ``trace=False`` to ``True``.
+        """
+        from verl.utils.rollout_trace import RolloutTraceConfig
+
+        if RolloutTraceConfig.get_backend() is None:
+            return None
+        try:
+            raw_index = _unwrap_non_tensor(batch["index"])
+        except Exception:  # noqa: BLE001
+            return None
+        import numpy as np
+
+        values = raw_index.tolist() if hasattr(raw_index, "tolist") else list(raw_index)
+        if not values:
+            return frozenset()
+        unique_sample_indices = np.unique(values)
+        max_samples_per_worker = RolloutTraceConfig.get_instance().max_samples_per_step_per_worker
+        if max_samples_per_worker is None or max_samples_per_worker >= len(unique_sample_indices):
+            return frozenset(int(value) for value in unique_sample_indices)
+        if max_samples_per_worker <= 0:
+            return frozenset()
+        selected = np.random.choice(unique_sample_indices, int(max_samples_per_worker), replace=False)
+        return frozenset(int(value) for value in selected)
+
+    async def generate_sequences(self, batch) -> None:
+        """Bind the per-call traced-sample selection and dispatch to the V1 parent."""
+        token = _AGENTIC_TRACED_SAMPLES.set(self._agentic_select_traced_samples(batch))
+        try:
+            await super().generate_sequences(batch)
+        finally:
+            _AGENTIC_TRACED_SAMPLES.reset(token)
+
+    def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
+        """Capture the ContextVar trace decision synchronously before task scheduling."""
+        selected = _AGENTIC_TRACED_SAMPLES.get()
+        if selected is not None:
+            try:
+                trace = int(trajectory["sample_index"]) in selected
+            except (KeyError, TypeError, ValueError):
+                trace = False
+        return super()._run_prompt(prompt, sampling_params, trajectory=trajectory, trace=trace)
+
+    async def _agent_loop_postprocess(self, output, validate, **kwargs) -> None:
+        """Put outputs into TransferQueue, then dump per-rollout monitoring files."""
+        rows = output if isinstance(output, list) else [output]
+        sampled_masks = {}
+        if not validate:
+            for index, row in enumerate(rows):
+                if row.extra_fields.get("rollout_valid") == 0:
+                    sampled_masks[index] = row.response_mask
+                    row.response_mask = [0] * len(row.response_mask)
+        await super()._agent_loop_postprocess(output, validate, **kwargs)
+        if validate:
+            return
+        try:
+            relpath = kwargs.get("_agentic_trajectory_relpath")
+            if not relpath:
+                return
+            step = kwargs.get("_agentic_step")
+            if step is None:
+                step = kwargs.get("global_steps")
+            monitoring_rows = list(rows)
+            for index, mask in sampled_masks.items():
+                monitoring_rows[index] = copy.copy(rows[index])
+                monitoring_rows[index].response_mask = mask
+            dump_rollout_artifacts(
+                tokenizer=self.tokenizer,
+                step=step,
+                relpath=str(relpath),
+                sample_index=kwargs.get("index"),
+                raw_prompt=kwargs.get("raw_prompt"),
+                outputs=monitoring_rows,
+            )
+        except Exception as exc:  # noqa: BLE001 - monitoring never blocks training
+            logger.warning("Failed to dump agentic rollout artifacts: %s", exc)
+
+
+OmniAgentLoopWorkerTQ = ray.remote(OmniAgentLoopWorkerTQImpl)
+
+
+class _ValVizDataProtoManager(AgentLoopManager):
+    """Short-lived 1-worker DataProto manager used for holdout viz on the V1 TQ path."""
+
+    def __init__(self, config, *args, **kwargs):
+        self.agent_loop_workers_class = ray.remote(OmniAgentLoopWorker)
+        super().__init__(config, *args, **kwargs)
+
+
 class OmniAgentLoopManager(AgentLoopManager):
     """Reuse verl's rollout management, then dump outputs and drop invalid rollouts."""
 
     def __init__(self, *args, **kwargs):
-        # Must set before AgentLoopManager.__init__ creates Ray workers.
-        self.agent_loop_workers_class = ray.remote(OmniAgentLoopWorker)
         config = kwargs.get("config")
         if config is None and args:
             config = args[0]
+        # Must set before AgentLoopManager.__init__ creates Ray workers.
+        if _transfer_queue_enabled(config):
+            self.agent_loop_workers_class = OmniAgentLoopWorkerTQ
+        else:
+            self.agent_loop_workers_class = ray.remote(OmniAgentLoopWorker)
         if config is not None:
-            bind_run_artifacts(config)
             bind_agentic_image_gen(config)
+            bind_run_artifacts(config)
         super().__init__(*args, **kwargs)
         model_path = self.model_config.get("tokenizer_path") or self.model_config.get("path")
         trust_remote_code = bool(self.model_config.get("trust_remote_code", False))
         self._monitor_tokenizer = hf_tokenizer(model_path, trust_remote_code=trust_remote_code)
+        self._val_viz_provider = resolve_agentic_val_viz_provider(config)
+        self._val_viz_logged_steps: set[int] = set()
+
+    def _run_val_viz_with_dedicated_manager(self, batch):
+        viz_config = copy.deepcopy(self.config)
+        with open_dict(viz_config.actor_rollout_ref.rollout.agent):
+            viz_config.actor_rollout_ref.rollout.agent.num_workers = 1
+        viz_manager = _ValVizDataProtoManager.create(
+            viz_config,
+            self.llm_client,
+            teacher_client=getattr(self, "teacher_client", None),
+            reward_loop_worker_handles=getattr(self, "reward_loop_worker_handles", None),
+        )
+        try:
+            return viz_manager.generate_sequences(batch)
+        finally:
+            for worker in getattr(viz_manager, "agent_loop_workers", ()):
+                try:
+                    ray.kill(worker, no_restart=True)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ignoring error killing val_viz worker: %s", exc)
+
+    def _maybe_run_val_viz(self, step, *, dedicated_manager: bool) -> None:
+        """Run the configured holdout viz batch once per validation step."""
+        if self._val_viz_provider is None:
+            return
+        try:
+            step_i = int(step) if step is not None else -1
+        except (TypeError, ValueError):
+            step_i = -1
+        if step_i in self._val_viz_logged_steps:
+            return
+        try:
+            batch = self._val_viz_provider.build_batch(
+                step,
+                eos_token_id=getattr(self._monitor_tokenizer, "eos_token_id", None),
+                pad_token_id=getattr(self._monitor_tokenizer, "pad_token_id", None),
+            )
+            _stamp_reward_context(batch, self.config)
+            if dedicated_manager or len(batch) % len(self.agent_loop_workers):
+                output = self._run_val_viz_with_dedicated_manager(batch)
+            else:
+                output = super().generate_sequences(batch)
+            if output is None or not dump_raw_rollouts(
+                tokenizer=self._monitor_tokenizer,
+                output=output,
+                step=step,
+                validate=True,
+                write_monitor=False,
+            ):
+                return
+            self._val_viz_logged_steps.add(step_i)
+            logger.info("Val holdout viz dumped for step=%s", step_i)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to generate/log val viz rollouts: %s", exc)
 
     def generate_sequences(self, prompts):
         """Run stock generate, dump, discard invalid rows, and emit rollout metrics.
 
         Args:
-            prompts: ``DataProto`` batch from the trainer.
+            prompts: ``DataProto`` batch or V1 ``TensorDict``.
 
         Returns:
             ``DataProto`` with invalid rollouts masked and metrics on
-            ``meta_info["agentic_metrics"]`` and ``meta_info["timing"]``.
-            Each row ``extra_info`` also carries ``SCORER_KNOB_KEYS`` and
-            ``rollout_images_root``.
+            ``meta_info["agentic_metrics"]`` and ``meta_info["timing"]``, or
+            ``None`` on the V1 ``TensorDict`` path.
         """
-        step = prompts.meta_info.get("global_steps")
+        validate = _batch_is_validate(prompts)
+        step = _batch_step(prompts)
+        if validate:
+            self._maybe_run_val_viz(step, dedicated_manager=not hasattr(prompts, "meta_info"))
+        if not hasattr(prompts, "meta_info"):
+            chunks = prompts.chunk(len(self.agent_loop_workers))
+            ray.get(
+                [
+                    worker.generate_sequences.remote(chunk)
+                    for worker, chunk in zip(self.agent_loop_workers, chunks, strict=False)
+                ]
+            )
+            return None
         # Stamp inbound rows first: default RayPPOTrainer enables agent_reward_loop
         # (no RM), so AgentLoopWorker._compute_score.remote runs during generate
         # on kwargs built from this extra_info. Post-hoc output stamp is too late.
@@ -215,9 +488,10 @@ class OmniAgentLoopManager(AgentLoopManager):
         # Streaming _postprocess does not copy input extra_info; stamp output too
         # so NaiveRewardManager / dumps still see composed knobs.
         _stamp_reward_context(output, self.config)
-        # Dump before discard: discard zeros response_mask and hides tool-less prose.
-        dump_raw_rollouts(tokenizer=self._monitor_tokenizer, output=output, step=step)
-        discard_invalid_rollouts(output)
+        if not validate:
+            # Dump before discard: discard zeros response_mask and hides tool-less prose.
+            dump_raw_rollouts(tokenizer=self._monitor_tokenizer, output=output, step=step)
+            discard_invalid_rollouts(output)
         metrics = AgenticRewardMetrics.aggregate(output.non_tensor_batch)
         if metrics:
             meta = getattr(output, "meta_info", None)

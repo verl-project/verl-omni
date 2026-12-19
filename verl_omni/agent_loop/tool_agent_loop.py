@@ -30,9 +30,11 @@ from typing import Any
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput, register
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import FunctionCall
+from verl.utils.rollout_trace import rollout_trace_op
 
 from verl_omni.tools.agent_helper.image_gen_utils import (
     build_forced_reflection,
+    count_executed_generates,
     count_successful_generates,
     count_successful_judges,
     fits_response_budget,
@@ -52,8 +54,22 @@ from verl_omni.tools.trajectory import (
 )
 from verl_omni.utils.agentic.artifacts import rollout_id_from_relpath
 from verl_omni.utils.agentic.config import agentic_get_bool
+from verl_omni.utils.agentic.plan_protocol import plan_lines_from_prose
 
 logger = logging.getLogger(__name__)
+
+
+def _assistant_content_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def _should_refuse_premature_judge() -> bool:
+    return agentic_get_bool("refuse_premature_judge") and agentic_get_bool("rewrite_judge_before_generate")
 
 
 @register("image_gen_tool_agent")
@@ -65,14 +81,17 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
     turn after each judge verdict).
     """
 
+    @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         self._agentic_step = kwargs.pop("_agentic_step", 0)
         self._agentic_validate = bool(kwargs.pop("_agentic_validate", False))
+        self._agentic_task_type = str(kwargs.pop("_agentic_task_type", "") or "").strip().lower()
         self._agentic_trajectory_relpath = (
             kwargs.pop("_agentic_trajectory_relpath", None) or get_active_trajectory_relpath()
         )
         self._agent_data: AgentData | None = None
         self._forced_reflection_turns: set[int] = set()
+        self._plan_cue_index: int | None = None
         state = current_episode()
         if state is None or state.artifact_relpath != self._agentic_trajectory_relpath:
             state = EpisodeState(
@@ -86,8 +105,14 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             # The RPCO reward trusts tool outcomes only from these runtime-owned messages.
             if self._agent_data is None:
                 raise RuntimeError("Cannot export runtime trajectory messages: agent data was not initialized")
+            reward_messages = self._agent_data.messages
+            forced_turns = self._forced_reflection_turns
+            cue = self._plan_cue_index
+            if cue is not None:
+                reward_messages = reward_messages[:cue] + reward_messages[cue + 1 :]
+                forced_turns = {turn - 1 if turn > cue else turn for turn in forced_turns}
             output.extra_fields["trajectory_messages"] = runtime_trajectory_messages(
-                self._agent_data.messages, forced_reflection_turns=self._forced_reflection_turns
+                reward_messages, forced_reflection_turns=forced_turns
             )
             output.extra_fields.pop("_forced_generate_prompt", None)
             output.extra_fields.setdefault("forced_reflection", False)
@@ -95,9 +120,14 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             output.extra_fields.setdefault("stop_decision_required", False)
             output.extra_fields.setdefault("forced_first_generate", False)
             output.extra_fields.setdefault("forced_first_judge", False)
+            output.extra_fields.setdefault("refused_premature_judge", False)
             output.extra_fields.setdefault("rewrote_judge_before_generate", False)
             output.extra_fields.setdefault("force_first_probability", 0.0)
             output.extra_fields.setdefault("force_first_swap_rejected", False)
+            output.extra_fields.setdefault("plan_turn_seen", False)
+            output.extra_fields.setdefault("agentic_task_type", self._agentic_task_type)
+            output.extra_fields.setdefault("num_dropped_tool_calls", 0)
+            output.extra_fields.setdefault("dropped_tool_names", "")
             output.extra_fields.setdefault("num_generate_image_prompts", 0)
             output.extra_fields.setdefault("rollout_has_generate", 0)
             output.extra_fields.setdefault("rollout_valid", 0)
@@ -108,29 +138,136 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         self._agent_data = agent_data
         return await super()._handle_pending_state(agent_data, sampling_params)
 
-    async def _rewrite_premature_judge_to_generate(self, agent_data: AgentData) -> AgentState | None:
-        """Replace a first-turn ``judge_image`` call with ``generate_image`` (mask=1)."""
-        active_tools = getattr(agent_data, "_active_tools", self.tools)
-        if "generate_image" not in active_tools:
-            return None
-        prompt = last_user_text(agent_data.messages)
-        if not prompt:
-            return None
-        hermes = hermes_tool_call("generate_image", prompt=prompt)
-        tool_call = FunctionCall(
-            name="generate_image",
-            arguments=json.dumps({"prompt": prompt}, ensure_ascii=False),
+    async def _agentic_refuse_tool_calls(
+        self,
+        agent_data: AgentData,
+        *,
+        reason: str,
+        guidance: str,
+        flag: str,
+    ) -> AgentState:
+        """Answer every pending tool call with a refusal observation and execute none."""
+        refused = list(agent_data.tool_calls)
+        names = [str(getattr(call, "name", "") or "unknown") for call in refused]
+        joined = ", ".join(names)
+        text = (
+            f"Refused: {guidance} "
+            f"{joined} in this turn was not executed. "
+            "Emit one tool call per turn and wait for its <tool_response> before the next call. "
+            f"agentic_tool_refused reason={reason} n={len(names)} names={joined}"
         )
-        new_state = await self._replace_last_assistant_with_tool_call(agent_data, hermes, tool_call)
-        if new_state is None:
-            return None
-        agent_data.extra_fields["rewrote_judge_before_generate"] = True
-        agent_data.extra_fields["_forced_generate_prompt"] = prompt
+        previous_messages = list(agent_data.messages)
+        candidate_messages = list(previous_messages)
+        for call in refused:
+            message: dict[str, Any] = {"role": "tool", "content": text}
+            tool_call_id = getattr(call, "tool_call_id", None)
+            if tool_call_id is not None:
+                message["tool_call_id"] = tool_call_id
+            candidate_messages.append(message)
+
+        schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
+        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
+            previous_messages,
+            candidate_messages,
+            agent_data.prompt_ids,
+            agent_data.response_mask,
+            agent_data.response_logprobs if agent_data.response_logprobs else None,
+            tools=schemas,
+        )
+        if len(response_mask) >= self.response_length:
+            return AgentState.TERMINATED
+        agent_data.messages = candidate_messages
+        agent_data.tool_calls = []
+        agent_data.prompt_ids = merge_result.token_ids
+        agent_data.response_mask = response_mask
+        if agent_data.response_logprobs:
+            agent_data.response_logprobs = response_logprobs or []
+        agent_data.extra_fields[flag] = True
         logger.info(
-            "Rewrote premature judge_image → generate_image at global_step=%s (no live PNG yet)",
+            "Refused %s at global_step=%s: %s",
+            reason,
             getattr(self, "_agentic_step", 0),
+            joined,
         )
-        return new_state
+        return AgentState.GENERATING
+
+    async def _agentic_refuse_premature_judge(self, agent_data: AgentData) -> AgentState:
+        """Answer a premature ``judge_image`` call with environment feedback instead of rewriting it."""
+        return await self._agentic_refuse_tool_calls(
+            agent_data,
+            reason="no_image",
+            guidance=(
+                "there is no image to judge yet. Call generate_image for the user's request "
+                "and wait for its <tool_response>, then judge the image it returns."
+            ),
+            flag="refused_premature_judge",
+        )
+
+    @staticmethod
+    def _agentic_last_tool_message(agent_data: AgentData) -> dict[str, Any] | None:
+        for message in reversed(agent_data.messages):
+            if message.get("role") != "tool":
+                return None
+            return message
+        return None
+
+    def _agentic_dropped_tool_calls(self, agent_data: AgentData) -> list[Any]:
+        limit = max(1, int(getattr(self, "max_parallel_calls", 1) or 1))
+        return list(agent_data.tool_calls[limit:])
+
+    def _record_dropped_calls(self, agent_data, dropped):
+        names = [str(getattr(call, "name", "") or "unknown") for call in dropped]
+        prev_count = int(agent_data.extra_fields.get("num_dropped_tool_calls", 0) or 0)
+        prev_names = str(agent_data.extra_fields.get("dropped_tool_names", "") or "")
+        agent_data.extra_fields["num_dropped_tool_calls"] = prev_count + len(names)
+        agent_data.extra_fields["dropped_tool_names"] = (
+            f"{prev_names},{','.join(names)}" if prev_names else ",".join(names)
+        )
+
+    async def _agentic_append_dropped_tool_notice(self, agent_data: AgentData, dropped: list[Any]) -> AgentState:
+        """Report dropped same-turn tool calls back to the actor as tool responses."""
+        names = [str(getattr(call, "name", "") or "unknown") for call in dropped]
+        limit = max(1, int(getattr(self, "max_parallel_calls", 1) or 1))
+        joined = ", ".join(names)
+        text = (
+            f"Ignored: at most {limit} tool call(s) run per turn. "
+            f"{joined} in this turn was not executed. "
+            "Emit one tool call per turn and wait for its <tool_response> before the next call. "
+            f"agentic_tool_dropped n={len(names)} names={joined}"
+        )
+        previous_messages = list(agent_data.messages)
+        candidate_messages = list(previous_messages)
+        for call in dropped:
+            message: dict[str, Any] = {"role": "tool", "content": text}
+            tool_call_id = getattr(call, "tool_call_id", None)
+            if tool_call_id is not None:
+                message["tool_call_id"] = tool_call_id
+            candidate_messages.append(message)
+
+        schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
+        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
+            previous_messages,
+            candidate_messages,
+            agent_data.prompt_ids,
+            agent_data.response_mask,
+            agent_data.response_logprobs if agent_data.response_logprobs else None,
+            tools=schemas,
+        )
+        if len(response_mask) >= self.response_length:
+            return AgentState.TERMINATED
+        agent_data.messages = candidate_messages
+        agent_data.prompt_ids = merge_result.token_ids
+        agent_data.response_mask = response_mask
+        if agent_data.response_logprobs:
+            agent_data.response_logprobs = response_logprobs or []
+        logger.info(
+            "Ignored %d extra tool call(s) beyond max_parallel_calls=%s at global_step=%s: %s",
+            len(names),
+            limit,
+            getattr(self, "_agentic_step", 0),
+            joined,
+        )
+        return AgentState.GENERATING
 
     async def _encode_assistant_completion(self, text: str) -> list[int]:
         """Encode as a generation delta (content + EOS), matching server-sampled tokens.
@@ -206,6 +343,42 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             getattr(self, "_agentic_step", 0),
         )
 
+    def _agentic_exempt_from_forced_actions(self) -> bool:
+        """Return True on validation so rollouts measure the policy rather than curriculum cues."""
+        return bool(getattr(self, "_agentic_validate", False))
+
+    def _agentic_continue_after_plan_turn(
+        self,
+        agent_data: AgentData,
+        state: AgentState,
+        *,
+        messages_before: int,
+    ) -> AgentState | None:
+        """Reopen one tool-call-free plan turn before the first generation within budgets."""
+        if state != AgentState.TERMINATED:
+            return None
+        if agent_data.tool_calls or agent_data.extra_fields.get("plan_turn_seen"):
+            return None
+        if len(agent_data.response_mask) >= self.response_length:
+            return None
+        max_turns = getattr(self, "max_assistant_turns", None)
+        if max_turns and int(getattr(agent_data, "assistant_turns", 0)) >= int(max_turns):
+            return None
+        if len(agent_data.messages) <= messages_before:
+            return None
+        if agent_data.messages[-1].get("role") != "assistant":
+            return None
+        if count_successful_generates(agent_data.messages) > 0:
+            return None
+        if not plan_lines_from_prose(_assistant_content_text(agent_data.messages[-1]), min_tokens=1):
+            return None
+        agent_data.extra_fields["plan_turn_seen"] = True
+        logger.info(
+            "Plan turn written at global_step=%s; continuing to the first generate_image",
+            getattr(self, "_agentic_step", 0),
+        )
+        return AgentState.GENERATING
+
     async def _handle_generating_state(
         self,
         agent_data: AgentData,
@@ -215,6 +388,28 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         """Write missing generate/judge tool calls for the model during early training."""
         n_messages = len(agent_data.messages)
         state = await super()._handle_generating_state(agent_data, sampling_params, ignore_termination)
+        plan_state = self._agentic_continue_after_plan_turn(agent_data, state, messages_before=n_messages)
+        if plan_state is not None:
+            messages = [
+                *agent_data.messages,
+                {"role": "user", "content": "Generate the image using the complete plan."},
+            ]
+            merged, mask, logprobs = await self.ct_merge_context_msg(
+                agent_data.messages,
+                messages,
+                agent_data.prompt_ids,
+                agent_data.response_mask,
+                agent_data.response_logprobs or None,
+                tools=getattr(agent_data, "_active_tool_schemas", self.tool_schemas),
+            )
+            if len(mask) >= self.response_length:
+                return AgentState.TERMINATED
+            self._plan_cue_index = len(messages) - 1
+            agent_data.messages = messages
+            agent_data.prompt_ids = merged.token_ids
+            agent_data.response_mask = mask
+            agent_data.response_logprobs = logprobs or []
+            return plan_state
         if state == AgentState.TERMINATED and len(agent_data.messages) == n_messages and agent_data.response_ids:
             # The parent stops on a length / turn budget before recording the turn; the
             # reward reads the trajectory from ``messages``, so the final turn must be there.
@@ -229,21 +424,19 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         )
         agent_data.extra_fields.setdefault("forced_first_generate", False)
         agent_data.extra_fields.setdefault("forced_first_judge", False)
+        agent_data.extra_fields.setdefault("refused_premature_judge", False)
         agent_data.extra_fields.setdefault("rewrote_judge_before_generate", False)
         agent_data.extra_fields["force_first_probability"] = float(probability)
 
-        # Premature judge with no live generate → rewrite to generate (independent of anneal).
         n_gen = count_successful_generates(agent_data.messages)
         if (
-            agentic_get_bool("rewrite_judge_before_generate")
+            _should_refuse_premature_judge()
             and state == AgentState.PROCESSING_TOOLS
             and n_gen == 0
             and tool_calls_are_premature_judge(agent_data.tool_calls)
             and len(agent_data.response_mask) < self.response_length
         ):
-            rewritten = await self._rewrite_premature_judge_to_generate(agent_data)
-            if rewritten is not None:
-                return rewritten
+            return await self._agentic_refuse_premature_judge(agent_data)
 
         active_tools = getattr(agent_data, "_active_tools", self.tools)
         # Do not gate on ``len(response_mask) >= response_length`` here: stock
@@ -326,29 +519,35 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         agent_data.extra_fields.setdefault("forced_reflection", False)
         agent_data.extra_fields.setdefault("force_stop_max_passes", False)
         agent_data.extra_fields.setdefault("stop_decision_required", False)
+        dropped = self._agentic_dropped_tool_calls(agent_data)
+        if dropped:
+            self._record_dropped_calls(agent_data, dropped)
         state = await super()._handle_processing_tools_state(agent_data)
         # Stamp generate-count after every tool turn so discard_invalid_rollouts
         # can run in generate_sequences before the reward manager writes keys.
         n_gen = count_successful_generates(agent_data.messages)
-        agent_data.extra_fields["num_generate_image_prompts"] = int(n_gen)
+        agent_data.extra_fields["num_generate_image_prompts"] = int(count_executed_generates(agent_data.messages))
         agent_data.extra_fields["rollout_has_generate"] = int(n_gen >= 1)
         agent_data.extra_fields["rollout_valid"] = int(n_gen >= 1)
         if state == AgentState.TERMINATED:
             return state
 
-        last_tool: dict[str, Any] | None = None
-        for message in reversed(agent_data.messages):
-            if message.get("role") != "tool":
-                break
-            last_tool = message
-            break
+        last_tool = self._agentic_last_tool_message(agent_data)
         if last_tool is None:
             return state
+
+        if dropped:
+            state = await self._agentic_append_dropped_tool_notice(agent_data, dropped)
+            if state == AgentState.TERMINATED:
+                return state
 
         gen_passes = n_gen
         max_passes = max_generate_passes()
         force_done = gen_passes >= max_passes
         force_reflection = agentic_get_bool("force_reflection_after_judge")
+        if self._agentic_exempt_from_forced_actions():
+            force_reflection = False
+            force_done = False
         if not force_reflection and not force_done:
             return state
 

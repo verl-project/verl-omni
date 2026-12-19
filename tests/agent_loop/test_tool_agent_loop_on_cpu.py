@@ -484,10 +484,13 @@ def test_exported_messages_authenticate_a_hermes_rollout_for_the_rpco_reward():
 
 
 @pytest.mark.asyncio
-async def test_run_publishes_runtime_trajectory_messages(monkeypatch):
+@pytest.mark.parametrize("with_plan", [False, True])
+async def test_run_publishes_runtime_trajectory_messages(monkeypatch, with_plan):
     from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 
     messages = _hermes_rollout_messages()[:-1]
+    if with_plan:
+        messages.insert(2, {"role": "assistant", "content": "1. Draw the poster.\n2. Add the title."})
 
     async def fake_pending(self, agent_data, sampling_params):
         return None
@@ -497,6 +500,9 @@ async def test_run_publishes_runtime_trajectory_messages(monkeypatch):
 
     async def fake_run(self, sampling_params, **kwargs):
         agent_data = _agent_data(messages)
+        if with_plan:
+            self._plan_cue_index = 3
+            agent_data.messages.insert(3, {"role": "user", "content": "Generate the image using the complete plan."})
         await self._handle_pending_state(agent_data, sampling_params)
         await self._handle_processing_tools_state(agent_data)
         agent_data.messages.append({"role": "assistant", "content": "Done."})
@@ -555,3 +561,79 @@ async def test_pinned_naive_reward_manager_forwards_runtime_tool_fields(include_
     assert metrics["n_successful_generates"] == int(include_runtime_messages)
     assert metrics["reward_result"] == float(include_runtime_messages)
     assert (output["reward_score"] > 0) is include_runtime_messages
+
+
+@pytest.mark.asyncio
+async def test_refuse_and_dropped_notices_check_budget_before_mutating_messages():
+    """When merging a refusal or drop notice exceeds response_length, agent_data.messages stays unmutated."""
+    from verl.experimental.agent_loop.tool_agent_loop import AgentState
+
+    loop = _bare_loop()
+    loop.response_length = 4
+    loop.tool_schemas = []
+
+    async def _over_budget(*_args, **_kwargs):
+        return SimpleNamespace(token_ids=[1, 2, 3, 4, 5]), [0, 0, 0, 0, 0], None
+
+    loop.ct_merge_context_msg = _over_budget
+
+    agent_data = _agent_data([{"role": "user", "content": "a poster"}])
+    agent_data.tool_calls = [SimpleNamespace(name="judge_image", tool_call_id="c1")]
+    state = await loop._agentic_refuse_premature_judge(agent_data)
+    assert state == AgentState.TERMINATED
+    assert len(agent_data.messages) == 1
+    assert agent_data.extra_fields.get("refused_premature_judge") is None
+
+    state2 = await loop._agentic_append_dropped_tool_notice(
+        agent_data, [SimpleNamespace(name="judge_image", tool_call_id="c2")]
+    )
+    assert state2 == AgentState.TERMINATED
+    assert len(agent_data.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_dropped_tool_notice_accumulates_across_turns():
+    """num_dropped_tool_calls and dropped_tool_names accumulate across multiple turns."""
+    loop = _bare_loop()
+    loop.response_length = 100
+    loop.tool_schemas = []
+
+    async def _fits(_prev, _curr, prompt_ids, response_mask, _logprobs, **_kwargs):
+        return SimpleNamespace(token_ids=list(prompt_ids) + [9]), list(response_mask) + [0], None
+
+    loop.ct_merge_context_msg = _fits
+    agent_data = _agent_data([{"role": "user", "content": "a poster"}])
+    loop._record_dropped_calls(agent_data, [SimpleNamespace(name="judge_image", tool_call_id="c1")])
+    loop._record_dropped_calls(agent_data, [SimpleNamespace(name="generate_image", tool_call_id="c2")])
+    assert agent_data.extra_fields["num_dropped_tool_calls"] == 2
+    assert agent_data.extra_fields["dropped_tool_names"] == "judge_image,generate_image"
+
+
+def test_continue_after_plan_turn_respects_response_and_turn_budgets():
+    """_agentic_continue_after_plan_turn must not reopen when response or assistant turn budget is exhausted."""
+    from verl.experimental.agent_loop.tool_agent_loop import AgentState
+
+    from verl_omni.agent_loop.tool_agent_loop import ImageGenToolAgentLoop
+
+    loop = object.__new__(ImageGenToolAgentLoop)
+    loop.response_length = 10
+    loop.max_assistant_turns = 2
+
+    plan_msg = {"role": "assistant", "content": "1. Warm morning sunlight across a rustic wooden cafe table."}
+    ad_len = _agent_data([{"role": "user", "content": "cafe"}, plan_msg])
+    ad_len.response_mask = [1] * 10
+    assert loop._agentic_continue_after_plan_turn(ad_len, AgentState.TERMINATED, messages_before=1) is None
+
+    ad_turns = _agent_data([{"role": "user", "content": "cafe"}, plan_msg])
+    ad_turns.response_mask = [1, 1]
+    ad_turns.assistant_turns = 2
+    assert loop._agentic_continue_after_plan_turn(ad_turns, AgentState.TERMINATED, messages_before=1) is None
+
+    ad_ok = _agent_data([{"role": "user", "content": "cafe"}, plan_msg])
+    ad_ok.response_mask = [1, 1]
+    ad_ok.assistant_turns = 1
+    assert (
+        loop._agentic_continue_after_plan_turn(ad_ok, AgentState.TERMINATED, messages_before=1) == AgentState.GENERATING
+    )
+    assert ad_ok.extra_fields["plan_turn_seen"] is True
+    assert loop._agentic_continue_after_plan_turn(ad_ok, AgentState.TERMINATED, messages_before=1) is None

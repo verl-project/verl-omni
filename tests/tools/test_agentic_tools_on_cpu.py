@@ -147,9 +147,11 @@ def test_expand_judge_user_request_placeholders():
     try:
         assert image_gen._expand_judge_user_request("same as user message") == bound
         assert image_gen._expand_judge_user_request("last") == bound
-        assert image_gen._expand_judge_user_request("some other task text") == "some other task text"
+        # Bound original request always wins over policy-supplied text (closes self-scoring).
+        assert image_gen._expand_judge_user_request("some other task text") == bound
     finally:
         trajectory.reset_active_user_prompt(token)
+    assert image_gen._expand_judge_user_request("standalone task text") == "standalone task text"
     assert image_gen._expand_judge_user_request("raw without binding") == "raw without binding"
 
 
@@ -225,3 +227,90 @@ def test_count_live_generate_artifacts_unbound_rid_is_zero(tmp_path):
     )
     assert trajectory.get_active_rollout_id() is None
     assert trajectory.count_live_generate_artifacts_for_active_rollout() == 0
+
+
+def test_traj_dir_exclusive_is_reentrant_normalizes_paths_and_evicts(tmp_path):
+    """Re-entering traj_dir_exclusive must not deadlock and idle locks must be evicted."""
+    from verl_omni.utils.agentic import locking
+
+    target = tmp_path / "traj_reentrant"
+    target.mkdir()
+    with locking.traj_dir_exclusive(target):
+        with locking.traj_dir_exclusive(target / "."):
+            assert str(target.resolve()) in locking._traj_dir_locks
+    assert str(target.resolve()) not in locking._traj_dir_locks
+
+
+def test_write_json_atomic_writes_utf8_and_cleans_tmp_on_failure(tmp_path, monkeypatch):
+    """write_json_atomic writes UTF-8 JSON and removes .tmp files if os.replace fails."""
+    import json
+    import os
+
+    from verl_omni.utils.agentic.locking import write_json_atomic
+
+    dest = tmp_path / "meta.json"
+    write_json_atomic(dest, {"title": "沙发山打呼节"})
+    assert json.loads(dest.read_text(encoding="utf-8")) == {"title": "沙发山打呼节"}
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        write_json_atomic(dest, {"title": "updated"})
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_live_write_and_materialize_share_the_traj_dir_lock(tmp_path):
+    """Concurrent live writes and materialize_rollout_images serialize on one folder lock."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    from verl_omni.utils.agentic import image_gen_rollout_dump as dump_mod
+    from verl_omni.utils.agentic.artifacts import rollout_id_from_relpath
+
+    _bind_tool_cfg(e2e_root=tmp_path, run_name="cpu_test")
+    relpath = "step_000001/sample_9.00"
+    calls = 12
+
+    with trajectory.episode_scope(
+        trajectory.EpisodeState(
+            episode_id=rollout_id_from_relpath(relpath),
+            artifact_relpath=relpath,
+            user_prompt="seed poster",
+        )
+    ):
+        image_gen._save_images([Image.new("RGB", (1, 1))], "seed", backend="vllm_omni", tool_stubbed=False)
+
+    def _live(index):
+        with trajectory.episode_scope(
+            trajectory.EpisodeState(
+                episode_id=rollout_id_from_relpath(relpath),
+                artifact_relpath=relpath,
+                user_prompt=f"poster {index}",
+            )
+        ):
+            image_gen._save_images(
+                [Image.new("RGB", (1, 1))], f"prompt {index}", backend="vllm_omni", tool_stubbed=False
+            )
+
+    def _materialize(index):
+        dump_mod.materialize_rollout_images(
+            decoded_response=f"prompt {index}",
+            run_dir=tmp_path / "cpu_test",
+            relpath=relpath,
+            user_prompt=f"poster {index}",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(lambda i: _live(i) if i % 2 else _materialize(i), range(calls)))
+
+    traj_dir = tmp_path / "cpu_test" / "rollout_images" / relpath
+    meta = json.loads((traj_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["trajectory_relpath"] == relpath
+    assert meta["source"] == "direct_tool_write"
+    assert meta["num_images"] == len(meta["calls"]) == len(list(traj_dir.glob("image_*.png")))
+    assert sorted(call["index"] for call in meta["calls"]) == list(range(meta["num_images"]))
+    assert not list(traj_dir.glob("*.tmp"))
