@@ -244,7 +244,9 @@ def test_turn_kind_stop_rewrite_and_continue():
     rewrite = '<tool_call>\n{"name": "generate_image", "arguments": {"prompt": "lion"}}\n</tool_call>'
     done = "Reflection: The image meets the original request. Done.<|im_end|>"
     assert turn_kind(done, judge_yes, stop_cue) == "agent_done_after_forced_reflection"
-    assert turn_kind(rewrite, judge_no, continue_cue) == "agent_rewrite_after_forced_reflection"
+    assert (
+        turn_kind(rewrite, judge_no, continue_cue) == "agent_rewrite_after_forced_reflection_then_call_generate_image"
+    )
     assert turn_kind("", judge_yes, stop_cue) == "forced_reflection_stop_cue"
     assert turn_kind(done, judge_no, "") == "agent_reflection_done"
 
@@ -323,3 +325,85 @@ def test_discard_invalid_rollouts_zeros_mask_but_restores_if_all_invalid():
     )
     assert all_invalid.rows[0].vals == [1, 1]
     assert all_invalid.rows[1].vals == [1, 0]
+
+
+def test_val_viz_provider_reads_config_json_and_builds_1d_raw_prompt_array(tmp_path):
+    """Val viz provider loads from config JSON and preserves 1D object array shape for raw_prompt."""
+    import json
+
+    from omegaconf import OmegaConf
+
+    from verl_omni.utils.agentic_val_viz import resolve_agentic_val_viz_provider
+
+    assert resolve_agentic_val_viz_provider(None) is None
+    assert resolve_agentic_val_viz_provider(OmegaConf.create({"agentic_image_gen": {}})) is None
+
+    cases_file = tmp_path / "holdout.json"
+    cases_file.write_text(
+        json.dumps(
+            [
+                {
+                    "sample_index": 9001 + i,
+                    "viz_id": f"case_{i}",
+                    "task_type": "reflect" if i % 2 == 0 else "plan",
+                    "user_request": f"Prompt {i}",
+                }
+                for i in range(4)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    provider = resolve_agentic_val_viz_provider(
+        OmegaConf.create({"agentic_image_gen": {"val_viz_cases_path": str(cases_file)}})
+    )
+    assert provider is not None
+    batch = provider.build_batch(step=3, eos_token_id=1, pad_token_id=0)
+    raw_prompt = batch.non_tensor_batch["raw_prompt"]
+    assert raw_prompt.shape == (4,)
+    assert all(isinstance(row, list) and len(row) == 2 for row in raw_prompt)
+
+
+def test_build_trajectory_relpath_preserves_nonzero_rollout_n_on_validate():
+    """Validation relpaths omit .00 for single rollouts but keep rollout_n when val_kwargs.n > 1."""
+    from verl_omni.utils.agentic.artifacts import build_trajectory_relpath
+
+    assert build_trajectory_relpath(step=5, sample_index=9001, rollout_n=0, validate=True) == "step_000005/sample_9001"
+    assert (
+        build_trajectory_relpath(step=5, sample_index=9001, rollout_n=1, validate=True) == "step_000005/sample_9001.01"
+    )
+    assert (
+        build_trajectory_relpath(step=5, sample_index=9001, rollout_n=0, validate=False) == "step_000005/sample_9001.00"
+    )
+
+
+def test_tq_worker_select_traced_samples_and_non_tensor_unwrapping(monkeypatch):
+    """TQ trace selection returns all indices when uncapped and unwraps NonTensorData."""
+    from tensordict import NonTensorData
+    from verl.utils.rollout_trace import RolloutTraceConfig
+
+    monkeypatch.setattr(RolloutTraceConfig, "get_backend", staticmethod(lambda: "mlflow"))
+    monkeypatch.setattr(
+        RolloutTraceConfig,
+        "get_instance",
+        staticmethod(lambda: SimpleNamespace(max_samples_per_step_per_worker=None)),
+    )
+    worker = object.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    selected = worker._agentic_select_traced_samples({"index": NonTensorData([10, 20, 10])})
+    assert selected == frozenset({10, 20})
+
+    td_like = {"validate": NonTensorData(False), "global_steps": NonTensorData(7)}
+    assert omni_agent_loop._batch_is_validate(td_like) is False
+    assert omni_agent_loop._batch_step(td_like) == 7
+    assert omni_agent_loop._batch_is_validate({"validate": NonTensorData(True)}) is True
+
+
+def test_tool_call_order_derives_from_extract_tool_calls():
+    """tool_call_order reflects parsed calls in emission order, including repeats."""
+    from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
+
+    decode = (
+        '<tool_call>{"name": "generate_image", "arguments": {"prompt": "first"}}</tool_call>\n'
+        '<tool_call>{"name": "generate_image", "arguments": {"prompt": "second"}}</tool_call>\n'
+        '<tool_call>{"name": "judge_image", "arguments": {"user_request": "same", "image_prompt": "last"}}</tool_call>'
+    )
+    assert tool_call_order(decode) == ["generate_image", "generate_image", "judge_image"]

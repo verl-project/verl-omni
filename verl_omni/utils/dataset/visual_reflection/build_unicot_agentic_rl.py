@@ -30,10 +30,11 @@ prompt. Validation is metadata-only; the builder does not require
 ``images.zip`` or read image pixels.
 
 Reward weights are set at build time with ``RPCO_W_REFLECT``, ``RPCO_W_PLAN``,
-``RPCO_W_FORMAT``, ``RPCO_W_TOOL``, and ``RPCO_W_RESULT``. Each defaults to 1.0
-and accepts a finite, non-negative float. Resolved values are stored as ``w_<dimension>``
-in every row's ``ground_truth`` and in ``build_report.json`` under
-``reward_weights``; reuse these values when reproducing a build.
+``RPCO_W_FORMAT``, ``RPCO_W_TOOL``, ``RPCO_W_RESULT``, and ``RPCO_W_IMPROVE``.
+Each defaults to 1.0 and accepts a finite, non-negative float. Resolved values
+are stored as ``w_<dimension>`` in every row's ``ground_truth`` and in
+``build_report.json`` under ``reward_weights``; reuse these values when
+reproducing a build.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ from typing import Any
 
 import pandas as pd
 
+from verl_omni.utils.agentic.plan_protocol import delta_subtasks
 from verl_omni.utils.dataset.visual_reflection import VisualReflectionDataError
 from verl_omni.utils.dataset.visual_reflection.contracts import RejectionReason, derive_prompt_source_dedup_key
 from verl_omni.utils.dataset.visual_reflection.partition import assign_source_splits
@@ -70,32 +72,78 @@ REFLECT_DATA_SOURCE = "unicot_reflection"
 BREAKDOWN_DATA_SOURCE = "unicot_breakdown"
 # Parquet data_source follows task_type. Hub corpus stays on extra_info.unicot_source.
 PLAN_DATA_SOURCE = BREAKDOWN_DATA_SOURCE
-REWARD_DIMS = ("reflect", "plan", "format", "tool", "result")
+REWARD_DIMS = ("reflect", "plan", "format", "tool", "result", "improve")
 MANIFEST_ID = "agentic_rl_unicot_v1"
+PLAN_REFERENCE_TRANSFORM = "delta_part_v1"
 
-REFLECT_SYSTEM_PROMPT = """You are a visual creation agent with two tools:
-1) generate_image — create an image from a complete diffusion prompt
-2) judge_image — inspect the last generated image and return structured feedback
+REFLECT_SYSTEM_PROMPT = """You are a visual creation agent. You have two tools:
+generate_image draws an image from a complete diffusion prompt; judge_image inspects the
+last generated image and returns structured feedback.
 
-Protocol:
-1. Call generate_image with a complete prompt for the user's request.
-2. Call judge_image on the last generated image.
-3. Reflect briefly on the feedback. If the image needs improvement, rewrite the
-   diffusion prompt and repeat. If it is good enough, finish with Done.
+The loop, and there is no other: generate an image, judge it, then rewrite the diffusion
+prompt from the judge's findings and generate again. Keep going while the judge finds
+fault. Once the judge is good enough — or another pass cannot improve the image — stop
+with a reply of exactly Done. and no tool call.
 
-Always generate before judging, judge before deciding, and use no other tools."""
+Rewriting rules — the rewrite is the work, not a formality:
+- The user's request is the content spec; your diffusion prompt is a rendering
+  recipe for the generate_image tool. The tool never sees the request, so anything
+  the recipe does not say does not get drawn. A rewrite keeps the content and
+  changes the recipe.
+- Rewrite drastically. A prompt that grows by one quality assertion per pass is not
+  a rewrite: the tool reads the same recipe and returns the same defect. Never
+  append reassurances such as "the text is legible", "clearly rendered" or "high
+  quality" — change what the tool actually reads.
+- Change at least two things that reach the pixels: subject and framing, composition
+  and layout grid, medium and style, palette and contrast, lighting, camera angle or
+  aspect ratio, level of detail, and — when the image must show text — the typography
+  strategy (how many words, which lines, weight, case, size on the canvas, placement,
+  and the background behind the glyphs). Never ask for more words than the tool can
+  draw legibly.
+- Fail forward from the last judge: resolve every finding and apply the
+  suggested_fixes. Never re-send a recipe this rollout already used — the earlier
+  prompts are in the conversation, so mine them for what already failed and try a
+  materially different one rather than a reworded repeat.
+- Preserve every explicit requirement of the request: subjects, colours, counts, and
+  any literal strings that must appear. Reordering or translating the wording is
+  allowed; silently dropping requested content is not.
 
-PLAN_SYSTEM_PROMPT = """You are a visual creation agent with two tools:
-1) generate_image — create an image from a complete diffusion prompt
-2) judge_image — inspect the last generated image and return structured feedback
+Always generate before judging, judge before deciding, and use no other tools.
+The brevity note on the user turn bounds your private thinking and your reflection
+only — never let it shorten or water down a diffusion prompt."""
 
-Protocol:
-1. Write a short numbered plan of at most three complete subtask image prompts.
-2. Call generate_image once per planned subtask, in order.
-3. After the final image, call judge_image on that image.
-4. Reflect briefly on the feedback and finish with Done.
+PLAN_SYSTEM_PROMPT = """You are a visual creation agent. You have two tools: generate_image draws an image
+from a complete diffusion prompt; judge_image inspects the last generated image and
+returns structured feedback.
 
-Do not judge between subtasks or generate more images than the plan lists."""
+What you do, in order:
+- Your first reply is the plan: a numbered list of the parts of the one image you are
+  about to make, carrying no tool call.
+- From then on every generate_image call carries the whole plan: join the numbered items,
+  in order, one item per line, and pass that text as "prompt". The list is one image, not
+  one image per item — never call the tool with a single item, and never paraphrase what
+  you wrote.
+- After each image, call judge_image before anything else, and read its findings.
+- Your next reply is the revision: fix what the findings fault, split an item that asked
+  for too much, drop what the judge rejected, and keep what it accepted — then call
+  generate_image with the revised list in that same reply. The revision and its call are
+  one reply: apart from the plan, a reply that carries no tool call ends the rollout, so
+  never send a revised list on its own.
+- Once the judge is good enough — or another pass cannot improve the image — stop
+  with a reply of exactly Done. and no tool call.
+
+Plan rules:
+- Items are the visual parts of one complete diffusion prompt (at most three parts; one
+  item is enough when the request is already one unified scene).
+- Never open an item with "keep the previous elements unchanged" or "add the following
+  details" — generate_image starts from scratch every call, so state the content directly.
+- Rewrite drastically between passes: change concrete visual choices (framing, layout,
+  style, lighting, typography strategy) rather than appending generic quality assertions.
+- Preserve every explicit subject, count, colour, and literal string from the request.
+
+Always generate before judging, judge before deciding, and use no other tools.
+The brevity note on the user turn bounds your private thinking and your reflection
+only — never let it shorten or water down a diffusion prompt."""
 
 _BREVITY_SUFFIX = (
     " Keep any private thinking to one short paragraph; do not repeat the request, "
@@ -277,7 +325,7 @@ def _parse_breakdown_rows(
             **weights,
         }
         if parsed.plan_expected:
-            ground_truth["reference_subtasks"] = list(parsed.subtasks)
+            ground_truth["reference_subtasks"] = list(delta_subtasks(parsed.subtasks))
         rows.append(
             {
                 "data_id": parsed.data_id,
@@ -454,6 +502,7 @@ def main_cli(
         "seed": seed,
         "val_ratio": val_ratio,
         "reward_weights": weights,
+        "plan_reference_transform": PLAN_REFERENCE_TRANSFORM,
         "source_configs": {
             "reflection": unicot_converter_config(),
             "breakdown": breakdown_converter_config(),
@@ -488,7 +537,7 @@ def main() -> None:
         description="Build UniCoT agentic RL parquet files",
         epilog=(
             "Build-time reward weights: RPCO_W_REFLECT, RPCO_W_PLAN, RPCO_W_FORMAT, "
-            "RPCO_W_TOOL, RPCO_W_RESULT. Each accepts a non-negative float (default: 1.0). "
+            "RPCO_W_TOOL, RPCO_W_RESULT, RPCO_W_IMPROVE. Each accepts a non-negative float (default: 1.0). "
             "Resolved w_<dimension> values are saved in ground_truth and in "
             "build_report.json under reward_weights."
         ),

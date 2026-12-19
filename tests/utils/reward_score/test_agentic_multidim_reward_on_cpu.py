@@ -538,6 +538,7 @@ def test_all_paths_emit_stable_schema_and_metric_contract():
         "reward_format",
         "reward_tool",
         "reward_result",
+        "reward_improve",
         "reward_done",
         "reward_tool_call",
     )
@@ -811,3 +812,96 @@ def test_post_execution_reflection_does_not_earn_plan_credit():
     )
     assert output["reward_plan"] == 0.0
     assert output["protocol_ok"] == 0
+
+
+@pytest.mark.parametrize("closing", ["Done", "Done."])
+def test_bare_done_without_reflection_or_forced_context_scores_full_completion(closing):
+    """Compliant validation rollouts ending in bare Done/Done. must earn full completion credit."""
+    path = "/tmp/image.png"
+    text = "\n".join((_generate("A warm cafe poster.", path), _judge(path, accepted=True), closing))
+    output = _score_fixture(solution_str=text, ground_truth=_ground_truth())
+    assert output["terminal_done"] == 1
+    assert output["reward_done"] == 1.0
+    assert output["reward_result"] == 1.0
+    assert output["reward_format"] == 1.0
+    assert output["protocol_ok"] == 1
+
+
+def test_improve_requires_distinct_images_and_closed_unblocked_trajectory():
+    """Re-judging the same PNG, leaving the rollout open, or rewriting after YES must score 0 improve."""
+    same_png = "\n".join(
+        (
+            _generate("pass one", "/tmp/same.png"),
+            _judge("/tmp/same.png", correctness=0.2, aesthetics=0.2, accepted=False),
+            _judge("/tmp/same.png", correctness=0.9, aesthetics=0.9, accepted=True),
+            "Done.",
+        )
+    )
+    same_out = _score_fixture(solution_str=same_png, ground_truth=_ground_truth(w_improve=1.0))
+    assert same_out["reward_improve"] == 0.0
+
+    distinct_closed = "\n".join(
+        (
+            _generate("pass one", "/tmp/one.png"),
+            _judge("/tmp/one.png", correctness=0.2, aesthetics=0.2, accepted=False, findings="Sharpen the title."),
+            _generate("pass two", "/tmp/two.png"),
+            _judge("/tmp/two.png", correctness=0.8, aesthetics=0.8, accepted=True, findings="Sharpen the title."),
+            "Reflection: Sharpen the title. Done.",
+        )
+    )
+    distinct_out = _score_fixture(
+        solution_str=distinct_closed, ground_truth=_ground_truth(reference_steps=[], w_improve=1.0)
+    )
+    assert distinct_out["reward_improve"] == pytest.approx(0.6)
+    assert distinct_out["judge_delta"] == pytest.approx(0.6)
+
+    unclosed = "\n".join(
+        (
+            _generate("pass one", "/tmp/one.png"),
+            _judge("/tmp/one.png", correctness=0.2, aesthetics=0.2, accepted=False),
+            _generate("pass two", "/tmp/two.png"),
+            _judge("/tmp/two.png", correctness=0.8, aesthetics=0.8, accepted=True),
+        )
+    )
+    unclosed_out = _score_fixture(solution_str=unclosed, ground_truth=_ground_truth(w_improve=1.0))
+    assert unclosed_out["reward_improve"] == 0.0
+
+    rewrite_after_yes = "\n".join(
+        (
+            _generate("pass one", "/tmp/one.png"),
+            _judge("/tmp/one.png", correctness=0.2, aesthetics=0.2, accepted=False),
+            _generate("pass two", "/tmp/two.png"),
+            _judge("/tmp/two.png", correctness=0.8, aesthetics=0.8, accepted=True),
+            _generate("pass three", "/tmp/three.png"),
+            _judge("/tmp/three.png", correctness=0.9, aesthetics=0.9, accepted=True),
+            "Done.",
+        )
+    )
+    rewrite_out = _score_fixture(solution_str=rewrite_after_yes, ground_truth=_ground_truth(w_improve=1.0))
+    assert rewrite_out["rewrite_after_yes"] == 1
+    assert rewrite_out["reward_improve"] == 0.0
+
+
+def test_sandbagging_pass_one_does_not_outscore_first_pass_yes():
+    """Sandbagging pass 1 (0.0 -> 0.9) must not earn more than succeeding cleanly at 0.9 on pass 1."""
+    weights = dict(w_reflect=1.0, w_format=1.0, w_tool=1.0, w_result=1.0, w_improve=1.0)
+    first_pass_yes = "\n".join(
+        (
+            _generate("great prompt", "/tmp/good.png"),
+            _judge("/tmp/good.png", correctness=0.9, aesthetics=0.9, accepted=True, findings=""),
+            "Done.",
+        )
+    )
+    sandbagged = "\n".join(
+        (
+            _generate("bad prompt", "/tmp/bad.png"),
+            _judge("/tmp/bad.png", correctness=0.0, aesthetics=0.0, accepted=False, findings=""),
+            _generate("great prompt", "/tmp/good.png"),
+            _judge("/tmp/good.png", correctness=0.9, aesthetics=0.9, accepted=True, findings=""),
+            "Done.",
+        )
+    )
+    clean_out = _score_fixture(solution_str=first_pass_yes, ground_truth=_ground_truth(**weights))
+    sandbag_out = _score_fixture(solution_str=sandbagged, ground_truth=_ground_truth(**weights))
+    assert sandbag_out["reward_improve"] > 0.0
+    assert clean_out["score"] > sandbag_out["score"]

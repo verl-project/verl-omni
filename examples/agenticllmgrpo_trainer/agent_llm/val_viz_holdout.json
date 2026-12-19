@@ -1,0 +1,40 @@
+[
+  {
+    "sample_index": 9001,
+    "viz_id": "reflect_prompt",
+    "task_type": "reflect",
+    "expected_num_images": 1,
+    "user_request": "A vertical artistic cafe poster. The headline at the top reads \"ARTISAN ROAST\". The center features a detailed, warm-toned illustration of a ceramic coffee cup sitting on a rustic wooden table with soft steam rising and gentle morning sunlight coming through a nearby window. Surrounding text at the bottom reads \"Freshly Brewed Daily — Open at 7 AM\". Cozy, warm amber and brown color grading, shallow depth of field, cozy aesthetic. Keep any private thinking to one short paragraph; do not repeat the request, and keep the final reflection concise (≤4 sentences)."
+  },
+  {
+    "sample_index": 9002,
+    "viz_id": "plan_prompt",
+    "task_type": "plan",
+    "expected_num_images": 3,
+    "user_request": "A vertical artistic cafe poster. The headline at the top reads \"ARTISAN ROAST\". The center features a detailed, warm-toned illustration of a ceramic coffee cup sitting on a rustic wooden table with soft steam rising and gentle morning sunlight coming through a nearby window. Surrounding text at the bottom reads \"Freshly Brewed Daily — Open at 7 AM\". Cozy, warm amber and brown color grading, shallow depth of field, cozy aesthetic. Keep any private thinking to one short paragraph; do not repeat the request, and keep the final reflection concise (≤4 sentences).",
+    "reference_subtasks": [
+      "A vertical cafe poster rendering: a rustic wooden table lit by soft morning sunlight through a nearby window, with gentle steam rising from a warm-toned ceramic coffee cup centered on the table. Warm amber and brown color grading, shallow depth of field, cozy aesthetic.",
+      "A bold serif headline reading \"ARTISAN ROAST\" set across the top of the poster in cream lettering on a deep roast-brown band, with generous margins and a thin gold rule beneath it.",
+      "A bottom text block reading \"Freshly Brewed Daily — Open at 7 AM\" in a smaller clean sans-serif, centered with even spacing beneath the illustration, completing the poster."
+    ]
+  },
+  {
+    "sample_index": 9003,
+    "viz_id": "reflect_prompt_cn",
+    "task_type": "reflect",
+    "expected_num_images": 1,
+    "user_request": "一张垂直构图的平面设计海报，背景是纯粹而鲜艳的宝蓝色。顶部的巨大无衬线字体主标题，上半部分为浅灰色的“Sofa Montain Slummerfest”，下半部分为白色的“Annual Napping Festival 2025”。其下方是巨大的黑色书法字体中文标题“沙发山打呼节”。海报的下半部分由一幅巨大的、插画风格的老虎插画占据，它正趴着面向观众，眼睛是黄色的。其皮毛由橙、黑、白三色构成。一个包含红色爱心的思想泡泡漂浮在它的头顶。海报上布满了详尽的活动文字。左栏用白色字体列出了以猫为主题的乐队名，如“The Fluffy Paws Grumbers (毛爪咕噜)”、“DJ Meow Mix”、“九命怪猫 (Nine Lives)”、“激光笔追逐者 (The Laser Dots)”、“纸箱爱好者 (Cardbock Box Lovers)”、“呼噜神教 (The Purr-fectionists)”、“猫草成瘾者 (The Catnip Junkies)”、“DJ Chairman Meow (猫主席)”以及像“Varh Radator Fesidenl Paw-Five”这样的无意义短语。右栏列出了活动细节，其中许多都带有滑稽的拼写错误或无意义内容，包括日期“4/1 MONDAY SUNL SUNSET”、地点“上海市浦东新区猫抓板路1号顶楼阳台”以及票务信息如“ADV. 1 CAN OF TUNA, DOOR 2 CANS, KITTENS FREE!”。在最底部是一排虚构的赞助商标志，名称包括“Catberd”、“好主人罐罐有限公司 (Good Oinar Canned Food Ltd)”和“iNONEPAWS”。 Keep any private thinking to one short paragraph; do not repeat the request, and keep the final reflection concise (≤4 sentences)."
+  },
+  {
+    "sample_index": 9004,
+    "viz_id": "plan_prompt_cn",
+    "task_type": "plan",
+    "expected_num_images": 3,
+    "user_request": "一张垂直构图的平面设计海报，背景是纯粹而鲜艳的宝蓝色。顶部的巨大无衬线字体主标题，上半部分为浅灰色的“Sofa Montain Slummerfest”，下半部分为白色的“Annual Napping Festival 2025”。其下方是巨大的黑色书法字体中文标题“沙发山打呼节”。海报的下半部分由一幅巨大的、插画风格的老虎插画占据，它正趴着面向观众，眼睛是黄色的。其皮毛由橙、黑、白三色构成。一个包含红色爱心的思想泡泡漂浮在它的头顶。海报上布满了详尽的活动文字。左栏用白色字体列出了以猫为主题的乐队名，如“The Fluffy Paws Grumbers (毛爪咕噜)”、“DJ Meow Mix”、“九命怪猫 (Nine Lives)”、“激光笔追逐者 (The Laser Dots)”、“纸箱爱好者 (Cardbock Box Lovers)”、“呼噜神教 (The Purr-fectionists)”、“猫草成瘾者 (The Catnip Junkies)”、“DJ Chairman Meow (猫主席)”以及像“Varh Radator Fesidenl Paw-Five”这样的无意义短语。右栏列出了活动细节，其中许多都带有滑稽的拼写错误或无意义内容，包括日期“4/1 MONDAY SUNL SUNSET”、地点“上海市浦东新区猫抓板路1号顶楼阳台”以及票务信息如“ADV. 1 CAN OF TUNA, DOOR 2 CANS, KITTENS FREE!”。在最底部是一排虚构的赞助商标志，名称包括“Catberd”、“好主人罐罐有限公司 (Good Oinar Canned Food Ltd)”和“iNONEPAWS”。 Keep any private thinking to one short paragraph; do not repeat the request, and keep the final reflection concise (≤4 sentences).",
+    "reference_subtasks": [
+      "一张垂直构图的平面设计海报，纯色鲜艳宝蓝背景；下半部分由一幅巨大的插画风格老虎占据，老虎趴着面向观众，黄色眼睛，皮毛由橙、黑、白三色构成；头顶漂浮一个包含红色爱心的思想泡泡。",
+      "顶部巨大无衬线字体主标题：上半部分浅灰色 “Sofa Montain Slummerfest”，下半部分白色 “Annual Napping Festival 2025”；其下方为巨大的黑色书法字体中文标题 “沙发山打呼节”。",
+      "海报中下部双栏白色活动文字与底栏赞助商：左栏列出猫主题乐队 “The Fluffy Paws Grumbers (毛爪咕噜)”、“DJ Meow Mix”、“九命怪猫 (Nine Lives)”、“激光笔追逐者 (The Laser Dots)”、“纸箱爱好者 (Cardbock Box Lovers)”、“呼噜神教 (The Purr-fectionists)”、“猫草成瘾者 (The Catnip Junkies)”、“DJ Chairman Meow (猫主席)”、“Varh Radator Fesidenl Paw-Five”；右栏为活动细节 “4/1 MONDAY SUNL SUNSET”、“上海市浦东新区猫抓板路1号顶楼阳台”、“ADV. 1 CAN OF TUNA, DOOR 2 CANS, KITTENS FREE!”；最底部一排虚构赞助商标志 “Catberd”、“好主人罐罐有限公司 (Good Oinar Canned Food Ltd)”、“iNONEPAWS”。"
+    ]
+  }
+]

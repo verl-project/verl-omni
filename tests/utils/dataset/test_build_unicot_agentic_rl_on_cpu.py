@@ -395,8 +395,8 @@ def test_non_object_rows_are_reported_without_losing_valid_rows(tmp_path, source
 @pytest.mark.parametrize("override", [False, True])
 def test_report_weights_match_all_emitted_ground_truth(tmp_path, monkeypatch, override):
     """The report must capture defaults and overrides for every task and source."""
-    expected = {"w_reflect": 1.0, "w_plan": 1.0, "w_format": 1.0, "w_tool": 1.0, "w_result": 1.0}
-    for dim in ("REFLECT", "PLAN", "FORMAT", "TOOL", "RESULT"):
+    expected = {"w_reflect": 1.0, "w_plan": 1.0, "w_format": 1.0, "w_tool": 1.0, "w_result": 1.0, "w_improve": 1.0}
+    for dim in ("REFLECT", "PLAN", "FORMAT", "TOOL", "RESULT", "IMPROVE"):
         monkeypatch.delenv(f"RPCO_W_{dim}", raising=False)
     if override:
         monkeypatch.setenv("RPCO_W_REFLECT", " 0.25 ")
