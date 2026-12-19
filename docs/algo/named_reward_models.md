@@ -177,11 +177,11 @@ this option does not introduce a timeout or health-check policy.
 
 | Backend | Use it when | Reward-function arguments |
 | --- | --- | --- |
-| `engine` | The model is supported by the existing `verl.RewardModelManager` and should be served by vLLM | `reward_router_address` and `model_name`; `reward_model_tokenizer` when the function declares it |
+| `engine` | `verl.RewardModelManager` can serve the model through vLLM or SGLang | `reward_router_address` and `model_name`; `reward_model_tokenizer` when the function declares it |
 | `native` | The model can be loaded and called directly in a reward worker, including ordinary Transformers models | `reward_model`, an inference handle |
 
-The engine path documented here uses vLLM. vLLM-Omni reward serving is not
-implemented; vLLM-Omni can still be used independently for actor rollout.
+Set `reward.models.<name>.rollout.name` to `vllm` or `sglang`. The examples use
+vLLM for scoring. Actor rollout can use vLLM-Omni independently.
 
 Existing jobs without `reward.models` continue to use the existing single-model
 reward path; that path is deprecated since v0.4.0 (see
@@ -879,9 +879,9 @@ reward:
 With the defaults above, streaming runs when all of the following hold.
 
 - Training uses policy gradients and `reward.aggregation=weighted_sum`.
-- Every named model is a resident native replica (`offload: false`) on a dedicated
-  accelerator pool (`reward.reward_model.enable_resource_pool: true`) without
-  FSDP2 `placement.replica_groups`. Function-only groups can run alongside them.
+- Every named model stays resident (`offload: false`) on a dedicated accelerator
+  pool (`reward.reward_model.enable_resource_pool: true`). You can combine
+  unsharded native replicas, vLLM or SGLang engines and function-only groups.
 - The job uses the default agent manager with `omni_skip.reward.enable=false`.
 
 Other named configurations use batch scoring. Set `enabled=false` to force batch
@@ -891,6 +891,9 @@ workers. Legacy rewards keep their existing routing.
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`
 and `close_reward_streaming`.
+
+For `backend: engine`, the reward manager uses the same router and sampling
+settings as batch scoring. The engine batches requests as they arrive.
 
 Each agent worker holds up to `max_inflight` samples from generation through
 scoring. `timeout` counts seconds from the start of scoring. After expiry or
