@@ -1,6 +1,6 @@
 # DiffusionART Trainer
 
-Last updated: 12/17/2026
+Last updated: 12/18/2026
 
 This example post-trains `Qwen/Qwen-Image` with
 [DiffusionART](../../docs/algo/diffusionart.md) (aggregation-first reward
@@ -15,7 +15,11 @@ adapter is updated. There is no likelihood ratio, no differentiable reward, no E
 schedule and no KL term.
 
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
-> smoke entry. See [Validation status](#validation-status).
+> smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and two
+> short GPU runs of the path (at most two steps). See [Validation status](#validation-status).
+
+An [LTX-2.3 text-to-audio-video recipe](#ltx-23-text-to-audio-video) follows the
+Qwen-Image one.
 
 ## Installation
 
@@ -88,8 +92,52 @@ possible.
 | `algorithm.art_exclude_final_step` | `true` | Drop the last ODE position from the trainable state pool (paper recipes). |
 | `algorithm.timestep_fraction` | `1.0` | Fraction of visited ODE states trained per rollout. |
 | `algorithm.art_split_groups_across_updates` | `true` | Each optimizer update gets `n / updates` trajectories of every prompt (reference since 2026-10-16); needs `actor.shuffle=false`. |
-| `algorithm.art_restore_zero_signal` | `false` | Scalar mode: constant-reward groups train toward `v_old`. |
+| `algorithm.art_restore_zero_signal` | `false` | Scalar mode: constant-reward groups train toward `v_old`. The LTX-2.3 recipe sets `true`. |
 | `algorithm.art_timestep_selection` | `configured` | `high_noise` = DiffusionART-Flash: two of the first four ODE positions per rollout. |
+
+## LTX-2.3 text-to-audio-video
+
+[`ltx2/run_ltx2_3_t2av_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh)
+with
+[`ltx2/ltx2_diffusionart.yaml`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/ltx2_diffusionart.yaml)
+is the [LTX-2.3 OmniNFT recipe](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/README.md) with the
+algorithm changed: same VGGSound prompts, five rewards and routing weights
+(VideoAlign and HPSv3 to video, AudioBox and CLAP to audio, DeSync to both),
+LoRA r32 / alpha 64, lr `3e-5`, 32 prompts x 8 samples, 256x384x121 frames,
+20 rollout steps, 150 training steps. It is configured for a single node with
+`8` GPUs and runs on the V1 trainer.
+
+Prepare the data, the LTX-2.3 checkpoint and the reward checkpoints exactly as
+the [OmniNFT README](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/README.md) describes, then launch:
+
+```bash
+bash examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh
+```
+
+`DATA_DIR`, `MODEL_PATH` (or `MODEL_ROOT`), `REWARD_ROOT`, `OUTPUT_DIR`,
+`NUM_GPUS` and `ROLLOUT_TP` override the defaults.
+
+What differs from the OmniNFT configuration, and why:
+
+| Setting | OmniNFT | DiffusionART | Reason |
+|---|---|---|---|
+| `algorithm.old_policy_decay_schedule` | `linear_to_0_5` | `copy` | The rollout policy is hard-copied every step; there is no EMA. |
+| `actor.ppo_mini_batch_size` | `32` | `16` | Two disjoint updates per rollout batch of 32 prompts. |
+| `rollout.algo.noise_level` | unset | `0.0` | The rollout is an ODE whose visited states are trained. |
+| Training-side CFG | `model.pipeline.guidance_scale=1.0` | the rollout's `cfg_scales` (video `1.5`, audio `3.0`) | `v_old` is recomputed by the training forward, so it must apply the rollout's guidance. |
+| Training-rollout STG | unset (the LTX-2.3 sampler default, `1.0`) | `0.0` | The training forward reproduces CFG only. Validation asks for STG `1.0` explicitly, so both recipes validate with the same guidance. |
+| `reward.aggregation` | `preserve_components` | `weighted_sum` | `preserve_components` is reserved for OmniNFT; DiffusionART routes the `reward/<name>` scores that `weighted_sum` attaches. |
+| `algorithm.art_restore_zero_signal` | n/a | `true` | A prompt whose routed reward is constant for one modality restores that modality toward `v_old`. |
+| Trainer | `main_diffusion` | `main_diffusion_v1` (sync, `drop_incomplete_groups`) | DiffusionART runs on the V1 trainer only. |
+
+Guidance is computed per modality from the routed rewards and the loss is the
+mean of the video and the audio loss; metrics appear as `actor/video/*` and
+`actor/audio/*`; see the *Audio-video latents* section of the
+[algorithm page](../../docs/algo/diffusionart.md).
+Classifier-free guidance doubles the transformer passes of every training
+forward relative to OmniNFT's guidance-free one; lower
+`actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu` if a rank runs out of
+memory (the per-rank mini batch of `16` samples must stay divisible by it).
 
 ## Validation status
 
@@ -101,5 +149,20 @@ possible.
   round-off; the reference's `src/visual_rl/algorithms/` code was unchanged
   through `b51e6ec`, 2026-10-30, the last reference commit compared).
 - GPU: the GPU smoke entry (tiny Qwen-Image, on the NFT engine) passed in this
-  repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin. No
-  convergence claim is made here.
+  repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin.
+- LTX-2.3: CPU tests
+  (`tests/pipelines/test_ltx2_diffusion_art_adapter_on_cpu.py`,
+  `tests/pipelines/test_ltx2_diffusion_art_training_on_cpu.py`,
+  `tests/pipelines/test_ltx2_diffusion_art_recipe_on_cpu.py`, which composes
+  and validates the launcher's exact arguments, and the audio-video cases of
+  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe also
+  ran on one 8×H200 node on 2026-12-18: two training steps at 8 prompts × 8
+  samples, and validation before training plus one training step as shipped
+  (2048 s for the step, about 40 GB per GPU during the actor update, 62 GB
+  peak during the rollout). That shows the path works, not that rewards
+  improve. There is no GPU smoke entry because the
+  repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
+  runs made in October 2026 used an earlier implementation and predate the
+  per-prompt update split, the zero-signal restoration, the neutral STG default
+  and the move to the NFT engine, so they do not validate this recipe.
+- No convergence claim is made for either recipe.
