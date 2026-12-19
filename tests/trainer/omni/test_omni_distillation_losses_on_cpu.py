@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU tests for the omni hidden-state distillation loss dispatch (Task 3)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from tensordict import NonTensorData, NonTensorStack, TensorDict
@@ -46,7 +48,9 @@ class TestLogitsProcessorDispatch:
             teacher_unembeds=None,
             config=None,
             data_format=None,
+            response_rows=None,
         ):
+            assert response_rows is None
             called["called"] = True
             assert student_logits.shape == (1, 4, 32)
             assert teacher_key_ids.shape[0] == 4
@@ -155,7 +159,9 @@ class TestMultiTeacherRouting:
             teacher_unembeds=None,
             config=None,
             data_format=None,
+            response_rows=None,
         ):
+            assert response_rows is None
             received["key_ids"] = teacher_key_ids
             received["unembeds"] = teacher_unembeds
             return {"distillation_losses": torch.zeros(1, 4)}
@@ -196,3 +202,81 @@ class TestAggregateRegistered:
             settings = get_distillation_loss_settings(mode)
             assert callable(fn)
             assert set(settings.names) == set(HIDDEN_STATE_LOSS_MODES)
+
+
+@pytest.mark.parametrize("mode", ["nitrobrew", "nitrobrew_reverse_kl"])
+@pytest.mark.parametrize("multi_teacher", [False, True])
+@pytest.mark.parametrize("padded", [False, True])
+def test_nitrobrew_only_projects_rows_predicting_responses(mode, multi_teacher, padded, monkeypatch):
+    import verl_omni.trainer.distillation.nitrobrew_loss as nl
+
+    generator = torch.Generator().manual_seed(5)
+    hidden = torch.randn(10, 8, generator=generator)
+    logits = torch.randn(1, 10, 23, generator=generator, requires_grad=True)
+    teachers = {"a": torch.randn(23, 8, generator=generator)}
+    if multi_teacher:
+        teachers["b"] = torch.randn(23, 8, generator=generator)
+    data = {
+        "teacher_hidden_states": torch.nested.as_nested_tensor(hidden.split([5, 2, 3]), layout=torch.jagged),
+        "teacher_unembeds": teachers,
+        "teacher_key_to_id": {key: i for i, key in enumerate(teachers)},
+        "teacher_key": ["a", "a", "b" if multi_teacher else "a"],
+    }
+    config = _DistillConfig(mode)
+    config.distillation_loss.kd_temperature = 0.8
+    config.distillation_loss.log_prob_min_clamp = -4.0
+    monkeypatch.setattr(nl, "_CHUNK_V", 7)
+
+    def run():
+        return omni_distillation_ppo_loss(None, config, data=data, student_logits=logits)["distillation_losses"][0]
+
+    dense = run()
+    if padded:
+        data["prompts"] = torch.zeros(3, 3, dtype=torch.long)
+        data["responses"] = torch.zeros(3, 2, dtype=torch.long)
+        data["attention_mask"] = torch.tensor([[1, 1, 1, 1, 1], [0, 1, 1, 0, 0], [0, 0, 1, 1, 1]])
+    else:
+        data["prompts"] = torch.nested.as_nested_tensor([torch.arange(n) for n in (3, 2, 1)], layout=torch.jagged)
+        data["responses"] = torch.nested.as_nested_tensor([torch.arange(n) for n in (2, 0, 2)], layout=torch.jagged)
+    projected = []
+    kernel = nl._NitrobrewKL if mode == "nitrobrew" else nl._NitrobrewReverseKL
+    apply = kernel.apply
+
+    def record(z, weight, student, *args):
+        projected.append(z)
+        if not multi_teacher:
+            assert student.data_ptr() == logits.data_ptr()
+        return apply(z, weight, student, *args)
+
+    monkeypatch.setattr(kernel, "apply", record)
+    actual = run()
+    rows = [2, 3, 7, 8]
+    torch.testing.assert_close(torch.cat(projected), hidden[rows])
+    expected = torch.zeros_like(dense)
+    expected[rows] = dense[rows]
+    torch.testing.assert_close(actual, expected)
+    upstream = torch.randn(10, generator=generator)
+    grad = torch.autograd.grad(actual, logits, upstream)[0]
+    reference = torch.autograd.grad(expected, logits, upstream)[0]
+    torch.testing.assert_close(grad, reference)
+
+
+@pytest.mark.parametrize("mode", ["nitrobrew", "nitrobrew_reverse_kl"])
+def test_nitrobrew_final_loss_consumes_packed_response_rows(mode):
+    actor = SimpleNamespace(strategy="fsdp2", global_batch_info={}, loss_agg_mode="token-mean", loss_scale_factor=None)
+    config = _DistillConfig(mode)
+    config.distillation_loss.use_task_rewards = False
+    config.distillation_loss.loss_max_clamp = None
+    packed = torch.tensor([5.0, 1.0, 3.0, 7.0, 4.0, 9.0], requires_grad=True)
+    data = {
+        "prompts": torch.nested.as_nested_tensor([torch.arange(2), torch.arange(1)], layout=torch.jagged),
+        "responses": torch.nested.as_nested_tensor([torch.arange(2), torch.arange(1)], layout=torch.jagged),
+        "response_mask": torch.tensor([[1, 1], [1, 0]]),
+        "global_batch_size": 2,
+        "batch_num_tokens": 3,
+        "dp_size": 1,
+    }
+    loss, _ = omni_distillation_ppo_loss(actor, config, {"distillation_losses": packed}, data)
+    torch.testing.assert_close(loss, torch.tensor(8 / 3))
+    loss.backward()
+    torch.testing.assert_close(packed.grad, torch.tensor([0, 1, 1, 0, 1, 0]) / 3)
