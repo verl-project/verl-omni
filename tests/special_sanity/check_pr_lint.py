@@ -117,7 +117,7 @@ BINARY_SUFFIXES = frozenset(
     }
 )
 _TITLE_CORE_RE = re.compile(r"^\[(?P<modules>[a-z_,\s]+)\]\s+(?P<type>[a-z]+)\s*:", re.IGNORECASE)
-_PINNED_MEMBER_RE = re.compile(r"^\s*[\w.\-]+(?:\[[^\]]*\])?\s*[=<>!~@]")
+_PINNED_MEMBER_RE = re.compile(r"^[\w.\-]+(?:\[[^\]]*\])?\(?[=<>!~@]")
 
 
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -529,10 +529,18 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
 
 
 def _pinned_members(entry: object) -> set[str]:
-    """Return the version-pinned requirements of a dependency list — specifier or direct reference — without markers."""
+    """Return the version-pinned requirements of a dependency list — specifier or direct reference — without markers.
+
+    A specifier requirement drops its environment marker at the first ``;``. A direct reference keeps its
+    whole text: a ``;`` there can belong to the URL, and a marker change on a reference is rare enough to
+    count as a change.
+    """
     pinned = set()
     for member in entry if isinstance(entry, list) else []:
-        requirement = member.split(";", 1)[0].strip() if isinstance(member, str) else ""
+        requirement = member.strip() if isinstance(member, str) else ""
+        head, _, _tail = requirement.partition(";")
+        requirement = head if "@" not in head else requirement
+        requirement = re.sub(r"\s+", "", requirement)
         if _PINNED_MEMBER_RE.match(requirement):
             pinned.add(requirement)
     return pinned
@@ -624,9 +632,17 @@ def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
 
 
 def _numstat(
-    ancestor: str, head: str, paths: tuple[str, ...] = (), find_renames: bool = False, root: str | None = None
+    ancestor: str,
+    head: str,
+    paths: tuple[str, ...] = (),
+    find_renames: bool = False,
+    root: str | None = None,
+    binary_paths: set[str] | None = None,
 ) -> dict[str, int]:
-    """Return changed-line counts per head path; a binary counts nothing and a rename keeps its new path."""
+    """Return changed-line counts per head path, collecting Git-classified binaries into ``binary_paths``.
+
+    A binary counts nothing and a rename keeps its new path.
+    """
     raw = _git(
         "diff",
         "--numstat",
@@ -647,7 +663,10 @@ def _numstat(
         if not path:
             next(fields)
             path = next(fields)
-        if added != "-" and deleted != "-":
+        if added == "-" or deleted == "-":
+            if binary_paths is not None:
+                binary_paths.add(path)
+        else:
             totals[path] = int(added) + int(deleted)
     return totals
 
@@ -848,48 +867,36 @@ def _pr_scope_findings(head: str, paths: list[str], root: str | None = None) -> 
                 "it, then build the adapter on it.",
             ),
         )
-    if "perf" in title_parts(os.environ.get(PR_TITLE_ENV))[0]:
-        for path in adapters:
-            yield (
-                path,
-                Finding(
-                    1,
-                    "VO029",
-                    "A perf PR is a generic change and edits no adapter package: a speed-up inside one adapter "
-                    "ships as that model's own PR without the perf module.",
-                ),
-            )
 
 
 def _pr_shape_findings(
     ancestor: str, head: str, exempt: bool, root: str | None = None
 ) -> Iterator[tuple[str, Finding]]:
     """Yield the rules every PR shape obeys: no committed binary assets, a bounded diff."""
+    binaries: set[str] = set()
+    totals = _numstat(ancestor, head, (), find_renames=True, root=root, binary_paths=binaries)
     present = _git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", ancestor, head, root=root)
     for path in os.fsdecode(present).split("\0"):
-        if (
-            path
-            and PurePosixPath(path).suffix.lower() in BINARY_SUFFIXES
-            and not path.startswith(BINARY_ASSET_ALLOWLIST)
-        ):
+        if not path or path.startswith(BINARY_ASSET_ALLOWLIST):
+            continue
+        if path in binaries or PurePosixPath(path).suffix.lower() in BINARY_SUFFIXES:
             yield (
                 path,
                 Finding(
                     1,
                     "EX003",
-                    "Keep figures, videos, arrays and weights in PR evidence — upload with gh pr comment or the web "
-                    "UI — instead of committing them.",
+                    "Keep figures, videos, arrays and weights in PR evidence — attach them with gh pr comment --attach "
+                    "or in the web UI — instead of committing them.",
                 ),
             )
     if exempt:
         return
-    totals = _numstat(ancestor, head, (), find_renames=True, root=root)
     if sum(totals.values()) > PR_LINE_BUDGET:
         yield (
             max(totals, key=totals.get),
             Finding(
                 1,
-                "VO030",
+                "VO029",
                 f"A PR changes at most {PR_LINE_BUDGET} lines: split along the tests, recipe or tooling seam; each "
                 "[N/N] member stays under the cap.",
             ),

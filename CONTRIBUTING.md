@@ -61,8 +61,10 @@ If possible, please add CI test(s) for your new feature:
 1. CPU unit tests: add `tests/<module>/test_*_on_cpu.py` (auto-collected by
    the CPU CI job) or a check under `tests/special_sanity/` — no workflow edit
    needed.
-2. GPU/NPU smoke: register the script in `tests/gpu_smoke/run_gpu_smoke_*.sh`
-   (GPU) or `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
+2. GPU/NPU smoke, only when a reviewer asks for it (every registered script
+   spends accelerator time on each smoke run): register the script in
+   `tests/gpu_smoke/run_gpu_smoke_*.sh` (GPU) or
+   `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
    GPU group patterns in
    `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
@@ -130,7 +132,7 @@ Project roles, module ownership, and the committer nomination process are docume
 
 Thanks for submitting a PR! To streamline reviews:
 
-- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format, checklist, and the evidence each PR kind carries (a convergence curve for an algorithm or model integration, a matched baseline comparison for `perf`, a root cause for a fix).
+- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format, checklist, and the evidence each PR kind carries (a convergence curve for an algorithm or model integration, a matched baseline comparison for `perf`, a root cause for a fix, the proving check for every other kind).
 - Format the PR title as `[{modules}] {type}: {description}`. The
   [PR-title CI check](tests/special_sanity/check_pr_title.py) is the source of
   truth for accepted modules and types; the pull request template mirrors the

@@ -107,7 +107,7 @@ def test_subsection_inside_the_overview_passes() -> None:
     template = _template()
     body = _body(template, overview="#### Summary\n\nFixes rollout recovery.")
     check_pr_description(body, template)
-    assert overview_content(body, template) == ["#### Summary", "Fixes rollout recovery."]
+    assert overview_content(body, template) == ["Fixes rollout recovery."]
 
 
 def test_a_hash_without_a_space_is_text_not_a_heading() -> None:
@@ -115,6 +115,30 @@ def test_a_hash_without_a_space_is_text_not_a_heading() -> None:
     body = _body(template, overview="#1123 lands the loop; #training stays intact.")
     check_pr_description(body, template)
     assert overview_content(body, template) == ["#1123 lands the loop; #training stays intact."]
+
+
+@pytest.mark.parametrize(
+    ("overview", "expected"),
+    [
+        ("Fixes it.\n\n\t```\n\t### Not a heading, indented code", ["Fixes it."]),
+        ("Fixes it.\n\n```a`b\n\nStill the overview.", ["Fixes it.", "Still the overview."]),
+    ],
+)
+def test_only_common_mark_fences_hide_headings(overview: str, expected: list[str]) -> None:
+    template = _template()
+    body = _body(template, overview=overview)
+    check_pr_description(body, template)
+    assert overview_content(body, template) == expected
+
+
+@pytest.mark.parametrize(
+    "test_section", ["### Test\n\n````\n```\npytest\n````\n", "### Test\n\n```bash  \npytest\n```  \n"]
+)
+def test_a_fence_closes_only_with_a_delimiter_at_least_as_long(test_section: str) -> None:
+    template = _template()
+    body = _body(template, test=test_section)
+    check_pr_description(body, template)
+    assert "pytest" in evidence_content(body, template)
 
 
 @pytest.mark.parametrize(
@@ -164,9 +188,25 @@ def test_the_whole_template_test_section_without_evidence_fails() -> None:
 
 def test_a_heading_inside_a_code_fence_does_not_end_the_section() -> None:
     template = _template()
-    body = _body(template, test="### Test\n\n```markdown\n### Design\n```\n")
+    body = _body(template, test="### Test\n\n```markdown\n### Design\n```\n\npytest\n")
     check_pr_description(body, template)
-    assert evidence_content(body, template) == ["```markdown", "### Design", "```"]
+    assert evidence_content(body, template) == ["### Design", "pytest"]
+
+
+def test_a_tilde_fence_ignores_backticks_inside_it() -> None:
+    template = _template()
+    body = _body(template, test="### Test\n\n~~~text\n```\n### Design\n```\n~~~\n\npytest\n")
+    check_pr_description(body, template)
+    assert evidence_content(body, template) == ["```", "### Design", "```", "pytest"]
+
+
+@pytest.mark.parametrize(
+    "test_section", ["### Test\n\n#### CPU\n", "### Test\n\n```\n```\n", "### Test\n\n```bash\n```\n"]
+)
+def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="test evidence"):
+        check_pr_description(_body(template, test=test_section), template)
 
 
 @pytest.mark.parametrize(
@@ -178,7 +218,21 @@ def test_a_heading_inside_a_code_fence_does_not_end_the_section() -> None:
         "OpenAI Codex assisted with the config plumbing.",
         "Drafted with Cursor; reviewed by hand.",
         "Claude wrote the tests.",
+        "Gemini wrote the tests.",
         "State whether AI assistance was used — Cursor wrote the tests.",
+        "## AI assistance\n\npi measured the calibration and wrote the checker.",
+        "AI coding assistance was used to help draft the implementation.",
+        "Made with [Cursor](https://cursor.com).",
+        "🤖 Generated with [Claude Code](https://claude.com/claude-code).",
+        "### AI assistance: Claude wrote the tests.",
+        "## Claude wrote the tests.",
+        "**AI assistance**\n\nClaude Code implemented the checker.",
+        "**AI assistance:**\n\nClaude Code implemented the checker.",
+        "_AI assistance_\n\nClaude Code implemented the checker.",
+        "AI assistance:\n\nClaude Code implemented the checker.",
+        "> **AI assistance**\n>\n> Claude Code implemented the checker.",
+        "## AI assistance\n\n### Draft\n\nClaude wrote it.",
+        "## AI assistance\n\n```\n### Draft\n```\n\nClaude wrote it.",
     ],
 )
 def test_ai_statement_forms_that_pass(ai: str) -> None:
@@ -201,6 +255,27 @@ def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
         "Before/after AI-generated samples attached.",
         "The distillation is assisted by the teacher policy.",
         "## AI-generated samples\n\nAttached below.",
+        "### AI assistance\n",
+        "🤖",
+        "**AI assistance**",
+        "AI assistance:",
+        "### AI assistance\n\n<details>\n\n</details>",
+        "```bash\n# AI assistance\npytest\n```",
+        "**AI assistance:**",
+        "**AI assistance.**",
+        "**AI-assistance**",
+        "AI-assistance:",
+        "AI assisted:",
+        "- AI assistance",
+        "- **AI assistance**",
+        "- [ ] AI assistance",
+        "- [ ] **AI assistance:**",
+        "### AI assistance\n\n- [ ] State whether AI assistance was used, which tool, and what it did.",
+        "> AI assistance",
+        "1. AI assistance",
+        "(AI assistance)",
+        "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",
+        "### AI assistance\n\n<!-- TODO -->",
     ],
 )
 def test_ai_statement_forms_that_fail(ai: str) -> None:

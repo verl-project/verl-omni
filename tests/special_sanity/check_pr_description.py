@@ -31,16 +31,48 @@ OVERVIEW_TITLE = re.compile(re.escape(OVERVIEW_HEADING.removeprefix("### ")), re
 TEST_TITLE = re.compile(r"tests?|validation|verification|results?|evaluation", re.IGNORECASE)
 AI_CHECKBOX_MARKER = "State whether AI"
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)(.*?)\s*#*\s*$")
-_FENCE = re.compile(r"^\s*(?:```|~~~)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_STRUCTURE = re.compile(r"^ {0,3}(?:#{1,6}(?:\s+|$)|`{3,}|~{3,})")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]\s*")
 _HTML_WRAPPER = re.compile(r"^</?(?:details|summary)\b[^>]*>$", re.IGNORECASE)
-_TOOL_NAME = r"Claude|GPT|Copilot|Cursor|Codex"
-_ASSISTANCE = r"AI|assist\w*|generated|drafted|written|wrote|authored"
+_TOOL_NAME = r"Claude|GPT|Copilot|Cursor|Codex|Gemini"
+_ASSISTANCE = r"AI|assist\w*|generated|drafted|written|wrote|authored|made"
 _AI_STATEMENT = re.compile(
-    rf"\bAI[ -](?:assistance|assisted|tool)\b|#+\s*AI[- ]assist|\bNo AI\b|without AI|🤖"
+    rf"\bAI\b(?:[ -]\w+){{0,2}}[ -](?:assistance|assisted|tool)\b|\bNo AI\b|without AI"
     rf"|\b(?:{_TOOL_NAME})\b.{{0,40}}\b(?:{_ASSISTANCE})\b|\b(?:{_ASSISTANCE})\b.{{0,40}}\b(?:{_TOOL_NAME})\b",
     re.IGNORECASE | re.DOTALL,
 )
+_AI_LABEL_ONLY = re.compile(r"AI[- ]assist\w*", re.IGNORECASE)
+_LABEL_TRIM = "*_ :.—–\"'“”()[]|;"
+_BLOCK_PREFIX = re.compile(r"^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)")
+_FILLER = re.compile(r"^(?:-{3,}|\*{3,}|_{3,}|N/?A|TBD|<!--.*|<br\s*/?>|<hr\s*/?>|&nbsp;)$", re.IGNORECASE)
+
+
+class _FenceTracker:
+    """CommonMark fence state: a block closes only with the opening delimiter's character, at least as long."""
+
+    def __init__(self) -> None:
+        self.closer: re.Pattern[str] | None = None
+
+    def update(self, line: str) -> bool:
+        """Fold a line into the fence state; True when the line opened or closed a block."""
+        match = _FENCE.match(line)
+        if match is None:
+            return False
+        delimiter, info = match.group(1), match.group(2)
+        if delimiter.startswith("`") and "`" in info:
+            return False
+        if self.closer is None:
+            self.closer = re.compile(rf"^ {{0,3}}{re.escape(delimiter[0])}{{{len(delimiter)},}}\s*$")
+            return True
+        if self.closer.match(line):
+            self.closer = None
+            return True
+        return False
+
+    @property
+    def fenced(self) -> bool:
+        return self.closer is not None
 
 
 # Custom exception types for clear error handling
@@ -76,11 +108,10 @@ def _section_lines(body: str, title: re.Pattern) -> list[str] | None:
     """
     level: int | None = None
     collected: list[str] = []
-    fenced = False
+    fence = _FenceTracker()
     for line in body.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        heading = None if fenced else _HEADING.match(line)
+        fence.update(line)
+        heading = None if fence.fenced else _HEADING.match(line)
         if heading is None:
             if level is not None:
                 collected.append(line)
@@ -96,25 +127,39 @@ def _section_lines(body: str, title: re.Pattern) -> list[str] | None:
     return collected if level is not None else None
 
 
+def _is_content(line: str) -> bool:
+    """True when a line holds content: non-blank, and neither a heading, a fence delimiter, an HTML
+    wrapper nor filler."""
+    text = line.strip()
+    return bool(text) and not _HTML_WRAPPER.match(text) and not _STRUCTURE.match(text) and not _FILLER.match(text)
+
+
 def _filled(lines: list[str] | None, template_lines: list[str]) -> list[str] | None:
-    """Return the stripped non-blank lines that are neither template text nor an HTML wrapper, or None when absent."""
+    """Return the content lines, or None when the section is absent.
+
+    Outside a fence, content is a non-blank line that is neither template text nor markup; inside a
+    fence every non-blank line counts.
+    """
     if lines is None:
         return None
-    return [
-        text
-        for text in (line.strip() for line in lines)
-        if text and text not in template_lines and not _HTML_WRAPPER.match(text)
-    ]
+    content = []
+    fence = _FenceTracker()
+    for line in lines:
+        if fence.update(line):
+            continue
+        text = line.strip()
+        if text and text not in template_lines and (fence.fenced or _is_content(line)):
+            content.append(text)
+    return content
 
 
 def _headings(body: str) -> list[str]:
     """Return every heading title outside code fences, in order."""
     titles: list[str] = []
-    fenced = False
+    fence = _FenceTracker()
     for line in body.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        heading = None if fenced else _HEADING.match(line)
+        fence.update(line)
+        heading = None if fence.fenced else _HEADING.match(line)
         if heading:
             titles.append(heading.group(2).strip())
     return titles
@@ -173,16 +218,76 @@ def _statement_text(line: str, template: Template) -> str:
     A line that carries the template's checklist item contributes only what follows that item; the item
     itself, ticked or not, truncated or with "N/A", is not a statement.
     """
-    core, _, tail = template.ai_checkbox.rstrip(".").partition(",")
-    checklist_item = re.compile(re.escape(core) + r"(?:" + re.escape(tail) + r")?", re.IGNORECASE)
-    text = _CHECKBOX.sub("", re.sub(r"^\s*[-*+]\s+", "", line.strip())).strip("*_ ")
+    core, separator, tail = template.ai_checkbox.rstrip(".").partition(",")
+    checklist_item = re.compile(re.escape(core) + r"(?:" + re.escape(separator + tail) + r")?", re.IGNORECASE)
+    text = _CHECKBOX.sub("", line.strip())
+    while True:
+        stripped = _BLOCK_PREFIX.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = text.strip("*_ ")
     found = checklist_item.search(text)
     return text[found.end() :].strip(" :.-—–") if found else text
 
 
+def _line_text(line: str, template: Template) -> str:
+    """Return the text that can carry a statement.
+
+    A heading contributes its title; a checklist item only what follows it.
+    """
+    heading = _HEADING.match(line)
+    return _statement_text(heading.group(2) if heading else line, template)
+
+
+def _section_has_content(lines: list[str], label_index: int, template: Template) -> bool:
+    """True when the lines after a label or heading hold content.
+
+    The scan stops at the next heading of the same or a shallower level.
+
+    Filler, the template's own item and another bare label are not content.
+    """
+    label = _HEADING.match(lines[label_index])
+    level = len(label.group(1)) if label else 7
+    fence = _FenceTracker()
+    for line in lines[label_index + 1 :]:
+        if fence.update(line):
+            continue
+        if not fence.fenced:
+            heading = _HEADING.match(line)
+            if heading and len(heading.group(1)) <= level:
+                return False
+            text = _line_text(line, template)
+            if text and _AI_LABEL_ONLY.fullmatch(text.strip(_LABEL_TRIM)):
+                continue
+        if (
+            _is_content(line)
+            and line.strip() not in template.test_lines
+            and (fence.fenced or _line_text(line, template))
+        ):
+            return True
+    return False
+
+
 def has_ai_statement(body, template: Template) -> bool:
-    """True when a line states the AI assistance used."""
-    return any(_AI_STATEMENT.search(text) for text in (_statement_text(line, template) for line in body.splitlines()))
+    """True when a line states the AI assistance used, or a heading or label carrying it is followed by content.
+
+    A heading, a label or a marker alone is not a statement.
+    """
+    lines = body.splitlines()
+    fence = _FenceTracker()
+    for index, line in enumerate(lines):
+        if fence.update(line) or fence.fenced:
+            continue
+        text = _line_text(line, template)
+        if not text:
+            continue
+        if _AI_LABEL_ONLY.fullmatch(text.strip(_LABEL_TRIM)):
+            if _section_has_content(lines, index, template):
+                return True
+        elif _AI_STATEMENT.search(text):
+            return True
+    return False
 
 
 def check_pr_description(body, template: Template):
@@ -218,8 +323,8 @@ def check_pr_description(body, template: Template):
         )
     if not has_ai_statement(body, template):
         raise PRDescriptionError(
-            "The description does not say whether AI assistance was used. State the tool and what it did, "
-            "or that no AI assistance was used."
+            "The description does not say whether AI assistance was used. State the tool and what it did, for "
+            "example 'AI assistance: Gemini drafted the tests', or that no AI assistance was used."
         )
 
 

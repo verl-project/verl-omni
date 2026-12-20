@@ -1,7 +1,7 @@
 (integrating_a_non_diffusers_model)=
 # How to Integrate a Non-Diffusers Model for FlowGRPO Training
 
-Last updated: 12/18/2026.
+Last updated: 12/20/2026.
 
 This guide walks you through integrating a **non-diffusers model** — a
 standalone `nn.Module` that does **not** inherit from `diffusers.ModelMixin`
@@ -417,8 +417,10 @@ a pre-tokenized column that the training adapter reads via
 
 ---
 
-## Step 7 — Add a Smoke Test
+## Step 7 — Smoke Test (on Request)
 
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it.
 Follow the same pattern as the diffusers guide (Step 6 of
 {doc}`integrating_a_diffusion_model`), but with these additions:
 

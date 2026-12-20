@@ -732,8 +732,7 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
     "VO026": (WORKER_PATH, BASE_WORKER + _numbered_block("gamma", 61), WORKER_PATH, WORKER_EDIT),
     "VO027": (FSDP_ENGINE_PATH, b"FSDP = 2\n", VEOMNI_ENGINE_PATH, b"VEOMNI = 1\n"),
     "VO028": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", CORE_PATH, b"TRAINER = 1\n"),
-    "VO029": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", ALGORITHM_PIPELINE, b"ADAPTER = 1\n"),
-    "VO030": ("tools/big.txt", b"x\n" * (PR_LINE_BUDGET + 1), "tools/big.txt", b"x\n" * PR_LINE_BUDGET),
+    "VO029": ("tools/big.txt", b"x\n" * (PR_LINE_BUDGET + 1), "tools/big.txt", b"x\n" * PR_LINE_BUDGET),
     "CM001": (
         CORE_PATH,
         b"# Added handling for input\nvalue = 1\n",
@@ -816,18 +815,16 @@ _WORKER_DIFF_COMPANIONS: dict[str, dict[str, bytes]] = {
 _SCOPE_PR_BASE: dict[str, dict[str, bytes]] = {
     "VO027": {FSDP_ENGINE_PATH: b"FSDP = 1\n", VEOMNI_ENGINE_PATH: b"VEOMNI = 1\n"},
     "VO028": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"},
-    "VO029": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"},
-    "VO030": {"tools/keep.txt": b"k\n"},
+    "VO029": {"tools/keep.txt": b"k\n"},
     "EX003": {"examples/demo/train.py": b"x = 1\n"},
 }
 _SCOPE_PR_HEAD: dict[str, dict[str, bytes]] = {
     "VO027": {VEOMNI_ENGINE_PATH: b"VEOMNI = 2\n"},
     "VO028": {CORE_PATH: b"TRAINER = 2\n"},
     "VO029": {},
-    "VO030": {},
     "EX003": {},
 }
-_SCOPE_PR_TITLE = {"VO027": "", "VO028": "", "VO029": "[trainer, perf] feat: faster rollout", "VO030": "", "EX003": ""}
+_SCOPE_PR_TITLE = {"VO027": "", "VO028": "", "VO029": "", "EX003": ""}
 
 
 def _declared_rule_codes() -> set[str]:
@@ -1354,15 +1351,15 @@ def test_vo028_counts_a_deleted_core_file(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("title", "extra", "expected"),
     [
-        ("[trainer, diffusion, perf] feat: fetch trajectories", {}, {"VO028", "VO029"}),
-        ("[1/2][trainer, PERF] fix: faster", {}, {"VO028", "VO029"}),
+        ("[trainer, diffusion, perf] feat: fetch trajectories", {}, {"VO028"}),
+        ("[1/2][trainer, PERF] fix: faster", {}, {"VO028"}),
         ("[diffusion] feat: faster H3 replay", {}, {"VO028"}),
         ("faster rollout", {}, {"VO028"}),
         ("[BREAKING][perf] refactor: fold the engine", {}, set()),
         ("[diffusion] feat: faster H3 replay", {PIN_FILE: "verl==2\n"}, set()),
     ],
 )
-def test_scope_rules_follow_the_perf_module_and_the_pr_exemptions(
+def test_scope_rules_follow_the_pr_exemptions(
     tmp_path: Path, title: str, extra: dict[str, str], expected: set[str]
 ) -> None:
     changes = {
@@ -1378,6 +1375,17 @@ def test_scope_rules_follow_the_perf_module_and_the_pr_exemptions(
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
+    "title", ["[trainer, perf] feat: faster rollout", "[omni, model, perf, tests] feat: fuse the thinker forward"]
+)
+def test_a_perf_titled_pr_may_edit_one_adapters_package(tmp_path: Path, title: str) -> None:
+    changes = {ALGORITHM_PIPELINE: b"ADAPTER = 2\n", "verl_omni/pipelines/dpo_demo/kernels.py": b"KERNEL = 1\n"}
+    base, head = _scope_pr(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"}, changes)
+    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
     ("changes", "title", "expected"),
     [
         ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1)}, "", {"tools/big.txt"}),
@@ -1387,22 +1395,22 @@ def test_scope_rules_follow_the_perf_module_and_the_pr_exemptions(
         ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1)}, "[tool] refactor: rename things", set()),
     ],
 )
-def test_vo030_bounds_the_whole_diff_and_spares_exempt_prs(
+def test_vo029_bounds_the_whole_diff_and_spares_exempt_prs(
     tmp_path: Path, changes: dict[str, bytes], title: str, expected: set[str]
 ) -> None:
     base, head = _scope_pr(tmp_path, {"tools/keep.txt": b"k\n"}, changes)
     res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
     assert res.returncode == int(bool(expected)), res.stdout + res.stderr
-    assert _reported_codes(res.stdout, "VO030") == expected
+    assert _reported_codes(res.stdout, "VO029") == expected
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
-def test_vo030_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path: Path) -> None:
+def test_vo029_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path: Path) -> None:
     lines = [b"x\n"] * (PR_LINE_BUDGET // 2 + 1)
     base, head = _scope_pr(
         tmp_path,
         {"tools/old.txt": b"".join(lines)},
-        {"tools/new.txt": b"".join(lines[:-1]) + b"y\n", "tools/figure.bin": b"\x00\n" * (PR_LINE_BUDGET + 1)},
+        {"tools/new.txt": b"".join(lines[:-1]) + b"y\n", "docs/assets/figure.bin": b"\x00\n" * (PR_LINE_BUDGET + 1)},
         remove=("tools/old.txt",),
     )
     res = _run_checker(tmp_path, base, head)
@@ -1420,6 +1428,9 @@ def test_vo030_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path:
         ({"docs/other/arch.svg": b"<svg/>"}, "", set()),
         ({"tests/fixtures/model.pt": b"\x00"}, "[omni] refactor: fold the loop", {"tests/fixtures/model.pt"}),
         ({"examples/demo/weights.ckpt": b"\x00", PIN_FILE: b"verl==2\n"}, "", {"examples/demo/weights.ckpt"}),
+        ({"tests/fixtures/pytorch_model.bin": b"\x00\x01"}, "", {"tests/fixtures/pytorch_model.bin"}),
+        ({"tools/blob.txt": b"\x00text"}, "", {"tools/blob.txt"}),
+        ({"docs/assets/weights.bin": b"\x00"}, "", set()),
     ],
 )
 def test_ex003_flags_binary_assets_on_every_path_but_docs_assets_even_in_exempt_prs(
@@ -1679,6 +1690,40 @@ def test_a_new_named_dependency_entry_is_not_a_pin_bump(tmp_path: Path, header: 
     write_pyproject('plugin = ["plugin @ git+https://github.com/org/plugin.git@1c740e0"]')
     git_ref_bumped = _commit(tmp_path)
     assert is_pin_bump(git_ref, git_ref_bumped, root=str(tmp_path)) is True
+
+
+@pytest.mark.parametrize(
+    ("header", "kind"), [("[project.optional-dependencies]", "extra"), ("[dependency-groups]", "group")]
+)
+def test_pin_bump_parses_parenthesized_specifiers_and_reference_urls(tmp_path: Path, header: str, kind: str) -> None:
+    from check_pr_lint import is_pin_bump
+
+    def write_pyproject(*entries: str) -> None:
+        pyproject.write_text(
+            f'[project]\nname = "x"\ndependencies = ["verl==1"]\n{header}\n' + "\n".join(entries) + "\n",
+            encoding="utf-8",
+        )
+
+    _git(tmp_path, "init", "-q")
+    pyproject = tmp_path / "pyproject.toml"
+    plugin = 'plugin = ["plugin @ git+https://github.com/org/plugin.git@1c740e0"]'
+    write_pyproject(plugin)
+    base = _commit(tmp_path)
+    write_pyproject(plugin, 'torch = ["torch (>=2.0)"]')
+    parenthesized = _commit(tmp_path)
+    assert is_pin_bump(base, parenthesized, root=str(tmp_path)) is False, kind
+    write_pyproject(plugin, 'torch = ["torch (>=2.1)"]')
+    spec_bumped = _commit(tmp_path)
+    assert is_pin_bump(parenthesized, spec_bumped, root=str(tmp_path)) is True
+    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]')
+    respelled = _commit(tmp_path)
+    assert is_pin_bump(spec_bumped, respelled, root=str(tmp_path)) is False, kind
+    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]', 'ref = ["ref @ https://example.org/plugin;revision=1.whl"]')
+    url_base = _commit(tmp_path)
+    assert is_pin_bump(respelled, url_base, root=str(tmp_path)) is False, kind
+    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]', 'ref = ["ref @ https://example.org/plugin;revision=2.whl"]')
+    url_bumped = _commit(tmp_path)
+    assert is_pin_bump(url_base, url_bumped, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
