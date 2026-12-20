@@ -219,7 +219,8 @@ def resolve_cosmos3_tokenizer_dir(model_path: str | Path) -> Path:
 
     Raises:
         FileNotFoundError: ``text_tokenizer/`` is missing.
-        ValueError: ``text_tokenizer/`` has neither ``chat_template.jinja`` nor a
+        ValueError: ``chat_template.jinja`` is present but blank, or
+            ``text_tokenizer/`` has neither ``chat_template.jinja`` nor a
             non-empty ``chat_template`` entry in ``tokenizer_config.json``.
     """
     tokenizer_dir = Path(model_path).expanduser() / "text_tokenizer"
@@ -230,7 +231,13 @@ def resolve_cosmos3_tokenizer_dir(model_path: str | Path) -> Path:
         )
 
     jinja_file = tokenizer_dir / "chat_template.jinja"
-    has_jinja = jinja_file.is_file() and bool(jinja_file.read_text(encoding="utf-8").strip())
+    if jinja_file.is_file():
+        if not jinja_file.read_text(encoding="utf-8").strip():
+            raise ValueError(
+                f"Cosmos3 chat template file {jinja_file} is blank. Remove it or provide a non-empty template."
+            )
+        return tokenizer_dir
+
     has_config_template = False
     config_file = tokenizer_dir / "tokenizer_config.json"
     if config_file.is_file():
@@ -241,7 +248,7 @@ def resolve_cosmos3_tokenizer_dir(model_path: str | Path) -> Path:
             if isinstance(raw_template, str) and bool(raw_template.strip()):
                 has_config_template = True
 
-    if not has_jinja and not has_config_template:
+    if not has_config_template:
         raise ValueError(
             f"Cosmos3 tokenizer directory {tokenizer_dir} is missing a chat template "
             "(expected chat_template.jinja or tokenizer_config.json['chat_template']). "

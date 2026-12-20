@@ -491,6 +491,14 @@ def test_capabilities_reject_non_positive_dims_invalid_base_fps_and_blank_templa
     )
     assert resolve_cosmos3_tokenizer_dir(valid_cfg_tmpl) == valid_cfg_tmpl / "text_tokenizer"
 
+    blank_jinja_with_cfg = _write_checkpoint_metadata(tmp_path / "blank_jinja_with_cfg", with_chat_template=False)
+    (blank_jinja_with_cfg / "text_tokenizer" / "chat_template.jinja").write_text("  \n\t ", encoding="utf-8")
+    (blank_jinja_with_cfg / "text_tokenizer" / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "{{ messages }}"}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=r"chat_template\.jinja.*blank"):
+        resolve_cosmos3_tokenizer_dir(blank_jinja_with_cfg)
+
 
 def test_flow_shift_guidance_interval_metadata_and_mrope_validation():
     assert resolve_cosmos3_flow_shift({}, task="t2i") == COSMOS3_T2I_DEFAULT_FLOW_SHIFT
