@@ -14,7 +14,6 @@
 """FSDP engines for diffusion models."""
 
 import gc
-import itertools
 import json
 import logging
 import os
@@ -72,7 +71,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
-from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
+from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
 logger = logging.getLogger(__file__)
@@ -96,27 +95,25 @@ def _cast_loaded_diffusers_module(
     shards differ between rank 0 and meta-initialized ranks and collectives
     mismatch.
     """
-    keep_in_fp32 = getattr(module, "_keep_in_fp32_modules", None)
-    if isinstance(keep_in_fp32, str):
-        keep_in_fp32 = [keep_in_fp32]
-    active_keep_in_fp32 = list(keep_in_fp32) if preserve_fp32_modules and keep_in_fp32 else []
-    if active_keep_in_fp32:
+    raw_keep = getattr(module, "_keep_in_fp32_modules", None) if preserve_fp32_modules else None
+    fp32_modules = (raw_keep,) if isinstance(raw_keep, str) else tuple(raw_keep or ())
+    if fp32_modules:
         logger.info(
             "Casting to %s except fp32 islands declared by %s._keep_in_fp32_modules=%s",
             torch_dtype,
             type(module).__name__,
-            active_keep_in_fp32,
+            list(fp32_modules),
         )
-    non_persistent_buffers = {
-        f"{prefix}.{buf_name}" if prefix else buf_name
-        for prefix, submod in module.named_modules()
-        for buf_name in submod._non_persistent_buffers_set
-    }
-    for name, tensor in itertools.chain(module.named_parameters(), module.named_buffers()):
-        if name in non_persistent_buffers:
+    for prefix, submodule in module.named_modules():
+        if prefix and fp32_modules and any(part in fp32_modules for part in prefix.split(".")):
             continue
-        if tensor.is_floating_point() and not any(part in name.split(".") for part in active_keep_in_fp32):
-            tensor.data = tensor.data.to(torch_dtype)
+        for name, param in submodule.named_parameters(recurse=False):
+            if param.is_floating_point() and name not in fp32_modules:
+                param.data = param.data.to(torch_dtype)
+        non_persistent = submodule._non_persistent_buffers_set
+        for name, buf in submodule.named_buffers(recurse=False):
+            if buf.is_floating_point() and name not in non_persistent and name not in fp32_modules:
+                buf.data = buf.data.to(torch_dtype)
 
 
 def _fsdp_param_dtype(
@@ -129,28 +126,6 @@ def _fsdp_param_dtype(
     if preserve_fp32_modules and getattr(module, "_keep_in_fp32_modules", None):
         return None
     return configured_dtype
-
-
-def _restore_lora_input_casting_if_needed(
-    module: torch.nn.Module,
-    *,
-    param_dtype: Optional[torch.dtype],
-    lora_dtype: Optional[str],
-) -> None:
-    """Re-enable PEFT input casting when FSDP leaves LoRA weights uncast.
-
-    ``apply_lora_dtype`` disables PEFT input casting because FSDP normally casts
-    fp32 LoRA weights down to ``param_dtype`` during forward. When declared fp32
-    islands set ``param_dtype=None``, LoRA weights stay in ``lora_dtype`` and
-    need PEFT to cast base activations around the adapter branch.
-    """
-    if param_dtype is not None or lora_dtype is None:
-        return
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
-    for submodule in module.modules():
-        if isinstance(submodule, BaseTunerLayer):
-            submodule.cast_input_dtype_enabled = True
 
 
 class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
@@ -421,11 +396,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             param_dtype,
             preserve_fp32_modules=preserve_fp32_modules,
         )
-        _restore_lora_input_casting_if_needed(
-            module,
-            param_dtype=param_dtype,
-            lora_dtype=getattr(self.model_config, "lora_dtype", None),
-        )
+        # ``apply_lora_dtype`` disables PEFT input casting assuming FSDP casts
+        # fp32 LoRA weights down to ``param_dtype``. Re-enable it when declared
+        # fp32 islands force ``param_dtype=None``.
+        if param_dtype is None and getattr(self.model_config, "lora_dtype", None) is not None:
+            set_lora_input_casting(module, enabled=True)
         mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
 
         auto_wrap_policy = get_fsdp_wrap_policy(
