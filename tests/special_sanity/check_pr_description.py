@@ -22,6 +22,7 @@ an AI-assistance statement is required.
 import json
 import os
 import re
+from collections.abc import Iterable
 from typing import NamedTuple
 
 NUM_LINES = 5
@@ -45,7 +46,7 @@ _AI_STATEMENT = re.compile(
 _AI_LABEL_ONLY = re.compile(r"AI[- ]assist\w*", re.IGNORECASE)
 _LABEL_TRIM = "*_ :.—–\"'“”()[]|;"
 _BLOCK_PREFIX = re.compile(r"^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)")
-_FILLER = re.compile(r"^(?:-{3,}|\*{3,}|_{3,}|N/?A|TBD|<!--.*|<br\s*/?>|<hr\s*/?>|&nbsp;)$", re.IGNORECASE)
+_FILLER = re.compile(r"^(?:[\W\d_]*|N/?A|TBD|&nbsp;|<br\s*/?>|<hr\s*/?>)$", re.IGNORECASE)
 
 
 class _FenceTracker:
@@ -134,23 +135,50 @@ def _is_content(line: str) -> bool:
     return bool(text) and not _HTML_WRAPPER.match(text) and not _STRUCTURE.match(text) and not _FILLER.match(text)
 
 
-def _filled(lines: list[str] | None, template_lines: list[str]) -> list[str] | None:
-    """Return the content lines, or None when the section is absent.
+def _content_lines(
+    lines: Iterable[str], template_lines: list[str], stop_level: int = 0, label_template: Template | None = None
+) -> list[str]:
+    """Return the content lines of a section.
 
-    Outside a fence, content is a non-blank line that is neither template text nor markup; inside a
-    fence every non-blank line counts.
+    Content is a non-blank line that is neither template text nor markup: headings, fence delimiters,
+    HTML wrappers, HTML comments (spanning lines) and filler are structure. Inside a fence every
+    non-blank line counts. The scan stops before a heading of level ``stop_level`` or shallower, and
+    skips another bare AI-assistance label when ``label_template`` is given.
     """
-    if lines is None:
-        return None
-    content = []
+    content: list[str] = []
     fence = _FenceTracker()
+    in_comment = False
     for line in lines:
         if fence.update(line):
             continue
         text = line.strip()
-        if text and text not in template_lines and (fence.fenced or _is_content(line)):
+        if fence.fenced:
+            if text and text not in template_lines:
+                content.append(text)
+            continue
+        if in_comment:
+            in_comment = "-->" not in line
+            continue
+        heading = _HEADING.match(line)
+        if heading and len(heading.group(1)) <= stop_level:
+            break
+        if "<!--" in line:
+            in_comment = "-->" not in line.split("<!--", 1)[1]
+            continue
+        if label_template is not None:
+            label = _line_text(line, label_template)
+            if not label or _AI_LABEL_ONLY.fullmatch(label.strip(_LABEL_TRIM)):
+                continue
+        if text and text not in template_lines and _is_content(line):
             content.append(text)
     return content
+
+
+def _filled(lines: list[str] | None, template_lines: list[str]) -> list[str] | None:
+    """Return the content lines, or None when the section is absent."""
+    if lines is None:
+        return None
+    return _content_lines(lines, template_lines)
 
 
 def _headings(body: str) -> list[str]:
@@ -244,29 +272,11 @@ def _section_has_content(lines: list[str], label_index: int, template: Template)
     """True when the lines after a label or heading hold content.
 
     The scan stops at the next heading of the same or a shallower level.
-
-    Filler, the template's own item and another bare label are not content.
     """
     label = _HEADING.match(lines[label_index])
     level = len(label.group(1)) if label else 7
-    fence = _FenceTracker()
-    for line in lines[label_index + 1 :]:
-        if fence.update(line):
-            continue
-        if not fence.fenced:
-            heading = _HEADING.match(line)
-            if heading and len(heading.group(1)) <= level:
-                return False
-            text = _line_text(line, template)
-            if text and _AI_LABEL_ONLY.fullmatch(text.strip(_LABEL_TRIM)):
-                continue
-        if (
-            _is_content(line)
-            and line.strip() not in template.test_lines
-            and (fence.fenced or _line_text(line, template))
-        ):
-            return True
-    return False
+    following = lines[label_index + 1 :]
+    return bool(_content_lines(following, template.test_lines, stop_level=level, label_template=template))
 
 
 def has_ai_statement(body, template: Template) -> bool:

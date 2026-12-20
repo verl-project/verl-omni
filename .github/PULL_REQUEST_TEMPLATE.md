@@ -16,7 +16,7 @@
 
 > List the test commands you ran and their results. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
 
-> Attach figures with `gh pr comment <pr> --body-file <notes.md> --attach <figure.png#Alt text>` (a `![alt](./figure.png)` reference in the notes is rewritten to the hosted asset; `gh pr edit` attaches to the description) or by dragging them into the web UI. Never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
+> Attach figures with `gh pr comment <pr> --body-file <notes.md> --attach '<figure.png#Alt text>'` (GitHub CLI 2.99 or newer; a `![alt](./figure.png)` reference in the notes is rewritten to the hosted asset, and `gh pr edit --attach` attaches to the description) or by dragging them into the web UI. Never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
 
 > Fill every block that matches this PR and delete the rest; keep **Known gaps** whenever something is missing.
 

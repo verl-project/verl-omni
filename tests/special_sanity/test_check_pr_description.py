@@ -201,7 +201,15 @@ def test_a_tilde_fence_ignores_backticks_inside_it() -> None:
 
 
 @pytest.mark.parametrize(
-    "test_section", ["### Test\n\n#### CPU\n", "### Test\n\n```\n```\n", "### Test\n\n```bash\n```\n"]
+    "test_section",
+    [
+        "### Test\n\n#### CPU\n",
+        "### Test\n\n```\n```\n",
+        "### Test\n\n```bash\n```\n",
+        "### Test\n\n<!--\n-->\n",
+        "### Test\n\n<!-- a note -->\n",
+        "### Test\n\n…\n",
+    ],
 )
 def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None:
     template = _template()
@@ -233,6 +241,7 @@ def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None
         "> **AI assistance**\n>\n> Claude Code implemented the checker.",
         "## AI assistance\n\n### Draft\n\nClaude wrote it.",
         "## AI assistance\n\n```\n### Draft\n```\n\nClaude wrote it.",
+        "## AI assistance\n\n```html\n<!-- drafted with Claude -->\n```\n",
     ],
 )
 def test_ai_statement_forms_that_pass(ai: str) -> None:
@@ -276,6 +285,9 @@ def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
         "(AI assistance)",
         "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",
         "### AI assistance\n\n<!-- TODO -->",
+        "### AI assistance\n\n<!--\nTODO\n-->\n",
+        "### AI assistance\n\n🤖\n",
+        "**AI assistance**\n\n### Design & Code Changes\n\nReviewed by hand.",
     ],
 )
 def test_ai_statement_forms_that_fail(ai: str) -> None:

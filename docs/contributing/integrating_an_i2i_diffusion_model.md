@@ -529,4 +529,5 @@ there is no per-test registration.
 - [ ] The example launcher documents model, data, GPU, reward, and resolution overrides.
 - [ ] The registered pipeline declares `diffusion_io_spec.artifacts` and returns
       `rollout_output(...)` through `with_visual_artifacts`.
-- [ ] CPU contract tests and a one-step E2E test pass.
+- [ ] CPU contract tests pass; if a reviewer asked for the one-step E2E script, it
+      passes too.
