@@ -549,7 +549,14 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
         sampler_kwargs={},
     )
     assert replay.get_sampleable_count(global_steps=5, partition_id="train") == expected_count
-    assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
+    assert tags["sample"]["is_prompt"] is True
+    assert tags["sample"]["status"] == "finished"
+    assert tags["sample"]["global_steps"] == min(versions) + 1
+    assert tags["sample"]["publication_version"] == 1
+    assert tags["sample"]["publication_state"] == "committed"
+    assert tags["sample"]["publication_expected_count"] == 2
+    assert tags["sample"]["publication_sessions"] == [0, 1]
+    assert isinstance(tags["sample"]["publication_attempt_id"], str) and tags["sample"]["publication_attempt_id"]
 
 
 def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):

@@ -247,3 +247,95 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
             assert torch.all(row.batch["responses"] == value)
     finally:
         tq.kv_clear(keys=list(tq.kv_list(partition_id)[partition_id]), partition_id=partition_id)
+
+
+def test_sealed_publication_cross_worker_retry_and_empty_val_on_real_tq(initialized_tq):
+    from types import MethodType
+
+    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+    from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
+    from verl_omni.utils.tq_publication import SealedReplayBufferAsync
+
+    empty = tq_utils.diffusion_tq_batch_to_dataproto(KVBatchMeta(partition_id="val", keys=[], tags=[]))
+    assert len(empty) == 0
+
+    uid = uuid.uuid4().hex
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+
+    def build_worker(mode: str, fn):
+        w = object.__new__(worker_cls)
+        w.background_tasks = set()
+        w._fatal_reward_error = None
+        w._attempted_prompts = None
+        w.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2, seed=0))
+        w.async_reward_client = None
+        w.config = OmegaConf.create(
+            {"trainer": {"v1": {"trainer_mode": mode, "sampler": {"drop_incomplete_groups": False}}}}
+        )
+        w._run_agent_loop = MethodType(fn, w)
+        return w
+
+    async def partial_with_reward(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 1:
+            raise RuntimeError("transient session failure")
+        return _InternalDiffusionAgentLoopOutput(
+            prompt_ids=torch.tensor([[1, 2]], dtype=torch.long),
+            response_diffusion_output=torch.ones(1, 2, 2),
+            reward_score=5.0,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"global_steps": 1, "min_global_steps": 1, "max_global_steps": 1},
+        )
+
+    async def full_without_reward(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        return _InternalDiffusionAgentLoopOutput(
+            prompt_ids=torch.tensor([[1, 2]], dtype=torch.long),
+            response_diffusion_output=torch.full((1, 2, 2), float(session_id + 10)),
+            reward_score=None,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"global_steps": 2, "min_global_steps": 2, "max_global_steps": 2},
+        )
+
+    tq.kv_batch_put(
+        keys=[uid], partition_id="train", tags=[{"is_prompt": True, "status": "pending", "global_steps": 1}]
+    )
+    try:
+        asyncio.run(
+            build_worker("sync", partial_with_reward)._run_prompt(
+                prompt={"uid": uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+                sampling_params={},
+                trajectory={"step": 1, "validate": False},
+                prompt_index=0,
+            )
+        )
+        replay = SealedReplayBufferAsync(
+            trainer_mode="colocate_async",
+            trainer_config={},
+            max_off_policy_threshold=8,
+            max_off_policy_strategy="drop",
+            sampler_kwargs={},
+            poll_interval=0,
+        )
+        assert replay.get_sampleable_count(global_steps=2, partition_id="train") == 0
+
+        asyncio.run(
+            build_worker("colocate_async", full_without_reward)._run_prompt(
+                prompt={"uid": uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+                sampling_params={},
+                trajectory={"step": 2, "validate": False},
+                prompt_index=0,
+            )
+        )
+        assert replay.get_sampleable_count(global_steps=3, partition_id="train") == 1
+        batch_meta, _ = replay.sample(global_steps=3, partition_id="train", batch_size=1)
+        data = tq_utils.diffusion_tq_batch_to_dataproto(batch_meta)
+        assert len(data) == 2
+        assert "rm_scores" not in data.batch.keys()
+    finally:
+        existing = list(tq.kv_list("train").get("train", {}))
+        if existing:
+            tq.kv_clear(keys=existing, partition_id="train")

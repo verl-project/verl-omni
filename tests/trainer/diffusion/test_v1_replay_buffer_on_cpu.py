@@ -27,6 +27,7 @@ from verl_omni.trainer.diffusion.v1 import trainer_colocate_async as colocate_mo
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+from verl_omni.utils.tq_publication import SealedReplayBuffer, SealedReplayBufferAsync
 
 
 class _FakeTransferQueue:
@@ -389,15 +390,17 @@ def test_colocate_failed_group_refills_are_bounded_without_replacing_the_buffer(
 
 
 @pytest.mark.parametrize(
-    ("trainer_mode", "drop_incomplete_groups", "expected_type"),
+    ("trainer_mode", "drop_incomplete_groups", "expected_type", "upstream_base"),
     [
-        ("sync", False, ReplayBuffer),
-        ("separate_async", False, ReplayBufferAsync),
-        ("colocate_async", False, ReplayBufferAsync),
-        ("sync", True, ReplayBuffer),
+        ("sync", False, SealedReplayBuffer, ReplayBuffer),
+        ("separate_async", False, SealedReplayBufferAsync, ReplayBufferAsync),
+        ("colocate_async", False, SealedReplayBufferAsync, ReplayBufferAsync),
+        ("sync", True, SealedReplayBuffer, ReplayBuffer),
     ],
 )
-def test_trainer_factory_uses_upstream_replay_buffer(trainer_mode, drop_incomplete_groups, expected_type):
+def test_trainer_factory_selects_sealed_replay_buffer(
+    trainer_mode, drop_incomplete_groups, expected_type, upstream_base
+):
     config = _make_config(
         drop_incomplete_groups=drop_incomplete_groups,
         trainer_mode=trainer_mode,
@@ -407,6 +410,8 @@ def test_trainer_factory_uses_upstream_replay_buffer(trainer_mode, drop_incomple
     replay_buffer = PolicyGradientDiffusionTrainerV1._build_replay_buffer(trainer)
 
     assert type(replay_buffer) is expected_type
+    assert isinstance(replay_buffer, upstream_base)
+    assert replay_buffer.require_complete_groups is (trainer_mode != "sync" or drop_incomplete_groups)
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,633 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit and fault-injection tests for TransferQueue sealed publication and group readiness."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import weakref
+from copy import deepcopy
+from types import MethodType, SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
+from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+from verl_omni.agent_loop import diffusion_agent_loop_tq
+from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
+from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+from verl_omni.utils.tq_publication import (
+    PUBLICATION_SCHEMA_VERSION,
+    PUBLICATION_STATE_COMMITTED,
+    PUBLICATION_STATE_FAILED,
+    PUBLICATION_STATE_PARTIAL,
+    TAG_PUBLICATION_ATTEMPT_ID,
+    TAG_PUBLICATION_EXPECTED_COUNT,
+    TAG_PUBLICATION_SESSION_ID,
+    TAG_PUBLICATION_SESSIONS,
+    TAG_PUBLICATION_STATE,
+    TAG_PUBLICATION_VERSION,
+    PromptPublication,
+    SealedReplayBuffer,
+    SealedReplayBufferAsync,
+    validate_committed_group,
+)
+
+
+class _InMemoryTQ:
+    """TransferQueue double matching 0.1.12 tag/field merging and 3-step batch puts."""
+
+    def __init__(self) -> None:
+        self.tags: dict[str, dict[str, dict[str, Any]]] = {"train": {}, "val": {}}
+        self.fields: dict[str, dict[str, dict[str, Any]]] = {"train": {}, "val": {}}
+        self.batch_put_calls = 0
+        self.fail_on_batch_put: int | None = None
+
+    def seed_prompt(self, uid: str, *, partition_id: str = "train", status: str = "pending", step: int = 0) -> None:
+        self.tags.setdefault(partition_id, {})[uid] = {"is_prompt": True, "status": status, "global_steps": step}
+
+    def kv_list(self, partition_id: str | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+        return {partition_id: deepcopy(self.tags.get(partition_id, {}))} if partition_id else deepcopy(self.tags)
+
+    async def async_kv_list(self, partition_id: str | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+        return self.kv_list(partition_id)
+
+    def kv_clear(self, *, keys: list[str] | str, partition_id: str) -> None:
+        if isinstance(keys, list) and not keys:
+            raise ValueError("Received an empty list as keys.")
+        for key in [keys] if isinstance(keys, str) else list(keys):
+            self.tags.get(partition_id, {}).pop(key, None)
+            self.fields.get(partition_id, {}).pop(key, None)
+
+    async def async_kv_clear(self, *, keys: list[str] | str, partition_id: str) -> None:
+        self.kv_clear(keys=keys, partition_id=partition_id)
+
+    async def async_kv_put(
+        self, *, key: str, partition_id: str, tag: dict[str, Any] | None = None, fields: dict[str, Any] | None = None
+    ) -> KVBatchMeta:
+        existing = self.tags.setdefault(partition_id, {}).setdefault(key, {})
+        if tag is not None:
+            existing.update(deepcopy(tag))
+        row_fields = self.fields.setdefault(partition_id, {}).setdefault(key, {})
+        if fields is not None:
+            row_fields.update(fields)
+        return KVBatchMeta(keys=[key], tags=[deepcopy(existing)], partition_id=partition_id, fields=list(row_fields))
+
+    async def async_kv_batch_put(
+        self, *, keys: list[str], partition_id: str, fields: Any = None, tags: list[dict[str, Any]] | None = None
+    ) -> KVBatchMeta:
+        self.batch_put_calls += 1
+        part_tags = self.tags.setdefault(partition_id, {})
+        part_fields = self.fields.setdefault(partition_id, {})
+        # Match TransferQueue's non-atomic write order: create=True registers empty {} keys before put_data.
+        for key in keys:
+            part_tags.setdefault(key, {})
+            part_fields.setdefault(key, {})
+        if self.fail_on_batch_put == self.batch_put_calls:
+            raise RuntimeError("injected storage put failure")
+        if fields is not None:
+            for idx, key in enumerate(keys):
+                for name in fields.keys():
+                    val = fields[name][idx]
+                    part_fields[key][name] = val.clone() if isinstance(val, torch.Tensor) else val
+        if tags is not None:
+            for key, tag in zip(keys, tags, strict=True):
+                part_tags[key].update(deepcopy(tag))
+        return KVBatchMeta(keys=list(keys), tags=[deepcopy(part_tags[k]) for k in keys], partition_id=partition_id)
+
+    def kv_batch_get(
+        self, *, keys: list[str], partition_id: str, select_fields: list[str] | None = None
+    ) -> dict[str, list[Any]]:
+        if not keys:
+            raise ValueError("keys or partition were not found!")
+        part_fields = self.fields.get(partition_id, {})
+        if any(k not in part_fields or not part_fields[k] for k in keys):
+            raise ValueError("Some fields are not ready in all the requested keys!")
+        names = select_fields if select_fields is not None else list(part_fields[keys[0]].keys())
+        if any(name not in part_fields[k] for k in keys for name in names):
+            raise ValueError("Some fields are not ready in all the requested keys!")
+        return {name: [part_fields[key][name] for key in keys] for name in names}
+
+    def patch(self, monkeypatch: pytest.MonkeyPatch) -> _InMemoryTQ:
+        for mod in (diffusion_agent_loop_tq.tq, tq_utils.tq):
+            for name in (
+                "kv_list",
+                "async_kv_list",
+                "kv_clear",
+                "async_kv_clear",
+                "async_kv_put",
+                "async_kv_batch_put",
+                "kv_batch_get",
+            ):
+                monkeypatch.setattr(mod, name, getattr(self, name))
+        return self
+
+
+def _output(step: int | None = 2, *, reward: float | None = 1.0, val: int = 7) -> _InternalDiffusionAgentLoopOutput:
+    extra = {} if step is None else {"global_steps": step, "min_global_steps": step, "max_global_steps": step}
+    return _InternalDiffusionAgentLoopOutput(
+        prompt_ids=torch.tensor([[1, 2, 3]], dtype=torch.long),
+        response_diffusion_output=torch.full((1, 2, 2), val, dtype=torch.float32),
+        reward_score=reward,
+        num_turns=1,
+        metrics=AgentLoopMetrics(),
+        extra_fields=extra,
+    )
+
+
+def _make_worker(
+    run_fn: Any,
+    *,
+    n: int = 2,
+    trainer_mode: str = "colocate_async",
+    drop_incomplete: bool = False,
+    named: bool = False,
+) -> Any:
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.background_tasks = set()
+    worker._fatal_reward_error = None
+    worker._attempted_prompts = None
+    worker.rollout_config = SimpleNamespace(n=n, val_kwargs=SimpleNamespace(n=n, seed=0))
+    worker.async_reward_client = SimpleNamespace(requires_drain=named) if named else None
+    worker.config = OmegaConf.create(
+        {"trainer": {"v1": {"trainer_mode": trainer_mode, "sampler": {"drop_incomplete_groups": drop_incomplete}}}}
+    )
+    worker._run_agent_loop = MethodType(run_fn, worker) if callable(run_fn) else run_fn
+    return worker
+
+
+async def _run(worker: Any, uid: str = "p1", *, step: int | None = 1, validate: bool = False) -> None:
+    await worker._run_prompt(
+        prompt={"uid": uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+        sampling_params={},
+        trajectory={"step": step, "validate": validate},
+        prompt_index=0,
+    )
+
+
+def _make_buffer(async_mode: bool = True, **kwargs: Any) -> Any:
+    cls = SealedReplayBufferAsync if async_mode else SealedReplayBuffer
+    mode = "colocate_async" if async_mode else "sync"
+    return cls(
+        trainer_mode=mode,
+        trainer_config={},
+        max_off_policy_threshold=8,
+        max_off_policy_strategy="drop",
+        sampler_kwargs={},
+        poll_interval=0,
+        **kwargs,
+    )
+
+
+class _Payload:
+    pass
+
+
+def test_prompt_publication_invariants_early_seal_and_immediate_payload_release():
+    for bad_uid in ("", "bad_uid"):
+        with pytest.raises(ValueError, match="uid"):
+            PromptPublication(bad_uid, 2)
+    with pytest.raises(ValueError, match="attempt_id"):
+        PromptPublication("u1", 2, attempt_id="bad_attempt")
+    for bad_count in (0, -1, True):
+        with pytest.raises(ValueError, match="expected_count"):
+            PromptPublication("u1", bad_count)  # type: ignore[arg-type]
+
+    early = PromptPublication("u1", 2, attempt_id="att1")
+    assert early.seal(0) is True and early.seal(1, "buffered") is True and early.is_complete is True
+    assert early.pop_buffered_outputs() == [(1, "buffered")]
+    with pytest.raises(ValueError, match="group_version"):
+        early.commit_tag(None)
+    assert early.commit_tag(4) == {
+        "status": "finished",
+        "global_steps": 5,
+        TAG_PUBLICATION_VERSION: PUBLICATION_SCHEMA_VERSION,
+        TAG_PUBLICATION_ATTEMPT_ID: "att1",
+        TAG_PUBLICATION_STATE: PUBLICATION_STATE_COMMITTED,
+        TAG_PUBLICATION_EXPECTED_COUNT: 2,
+        TAG_PUBLICATION_SESSIONS: [0, 1],
+    }
+
+    strict = PromptPublication("u2", 3, allow_partial=False)
+    p0 = _Payload()
+    ref0 = weakref.ref(p0)
+    assert strict.seal(0, p0) is True
+    del p0
+    assert ref0() is not None
+    with pytest.raises(ValueError, match="already settled"):
+        strict.seal(0, _Payload())
+    with pytest.raises(ValueError, match="already sealed"):
+        strict.fail(0)
+
+    strict.fail(1)
+    strict.fail(1)
+    gc.collect()
+    assert ref0() is None and strict.sealed_sessions == [0] and strict.failed_sessions == [1]
+
+    p2 = _Payload()
+    ref2 = weakref.ref(p2)
+    assert strict.seal(2, p2) is False
+    del p2
+    gc.collect()
+    assert ref2() is None and strict.pop_buffered_outputs() == [] and strict.commit_tag(1) == {"status": "failure"}
+
+
+@pytest.mark.asyncio
+async def test_candidate_sealing_waits_for_straggler_before_atomic_group_readiness(monkeypatch, caplog):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("p1", step=1)
+    fake_tq.seed_prompt("v1", partition_id="val", status="pending", step=1)
+    fast_done, release_slow = asyncio.Event(), asyncio.Event()
+
+    async def run_loop(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 0:
+            fast_done.set()
+            return _output(step=1, reward=0.5)
+        await release_slow.wait()
+        return _output(step=2, reward=1.5)
+
+    worker = _make_worker(run_loop, n=2)
+    replay = _make_buffer(async_mode=True)
+    sync_default = _make_buffer(async_mode=False, require_complete_groups=False)
+    task = asyncio.create_task(_run(worker, "p1", step=1))
+    await fast_done.wait()
+    await asyncio.sleep(0)
+    fake_tq.tags["train"]["p1_99_0"] = PromptPublication("p1", 2, attempt_id="early").row_tag(0)
+    caplog.clear()
+    assert replay.get_sampleable_count(global_steps=2, partition_id="train") == 0
+    assert replay.get_sampleable_count(global_steps=2, partition_id="val") == 0
+    sync_default._sync_metadata_from_transfer_queue()
+    assert "Rejecting incomplete or mismatched group" not in caplog.text
+    assert replay.partitions["train"] == {}
+
+    release_slow.set()
+    await task
+    assert replay.get_sampleable_count(global_steps=2, partition_id="train") == 1
+    batch, _ = replay.sample(global_steps=2, partition_id="train", batch_size=1)
+    assert sorted(batch.keys) == ["p1_0_0", "p1_1_0"] and "p1_99_0" not in fake_tq.tags["train"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trainer_mode", "drop_incomplete", "validate", "expect_partial_put"),
+    [
+        ("sync", False, False, True),
+        ("colocate_async", False, True, True),
+        ("sync", True, False, False),
+        ("colocate_async", False, False, False),
+        ("separate_async", False, False, False),
+    ],
+)
+async def test_sibling_failure_respects_mode_and_manifest_hole(
+    monkeypatch, trainer_mode, drop_incomplete, validate, expect_partial_put
+):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    partition = "val" if validate else "train"
+    fake_tq.seed_prompt("p1", partition_id=partition, step=1)
+
+    async def run_loop(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 1:
+            raise RuntimeError("middle session failed")
+        return _output(step=1, val=session_id + 1)
+
+    await _run(
+        _make_worker(run_loop, n=3, trainer_mode=trainer_mode, drop_incomplete=drop_incomplete), validate=validate
+    )
+    if expect_partial_put:
+        assert fake_tq.batch_put_calls == 1
+        assert fake_tq.tags[partition]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_PARTIAL
+        assert fake_tq.tags[partition]["p1"][TAG_PUBLICATION_SESSIONS] == [0, 2]
+        batch, _ = _make_buffer(async_mode=False, require_complete_groups=False).sample(
+            global_steps=1, partition_id=partition, batch_size=1
+        )
+        assert sorted(batch.keys) == ["p1_0_0", "p1_2_0"]
+    else:
+        assert fake_tq.batch_put_calls == 0
+        assert fake_tq.tags[partition]["p1"] == {"is_prompt": True, "status": "failure", "global_steps": 1}
+
+
+@pytest.mark.asyncio
+async def test_sync_drop_incomplete_groups_refills_zero_row_failed_batch(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("bad", step=1)
+
+    async def fail_first(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 0:
+            raise RuntimeError("boom")
+        return _output(step=1)
+
+    await _run(_make_worker(fail_first, n=2, trainer_mode="sync", drop_incomplete=True), "bad")
+
+    def refill(count: int) -> int:
+        assert count == 1
+        pub = PromptPublication("good", 2, attempt_id="ok")
+        for sid in range(2):
+            pub.seal(sid)
+            fake_tq.tags["train"][f"good_{sid}_0"] = {"gen_batch_seq": 1, "prompt_index": 0, **pub.row_tag(sid)}
+        fake_tq.tags["train"]["good"] = {"is_prompt": True, **pub.commit_tag(1)}
+        return 1
+
+    cfg = OmegaConf.create(
+        {
+            "reward": {},
+            "trainer": {
+                "v1": {
+                    "trainer_mode": "sync",
+                    "sync": {},
+                    "sampler": {
+                        "max_off_policy_threshold": 8,
+                        "max_off_policy_strategy": "drop",
+                        "sampler_kwargs": {},
+                        "drop_incomplete_groups": True,
+                        "max_incomplete_group_refill_rounds": 2,
+                    },
+                }
+            },
+        }
+    )
+    trainer = SimpleNamespace(
+        config=cfg,
+        trainer_mode="sync",
+        global_steps=1,
+        _add_prompts_to_generate=refill,
+        _trajectory_uid=PolicyGradientDiffusionTrainerV1._trajectory_uid,
+    )
+    trainer.replay_buffer = PolicyGradientDiffusionTrainerV1._build_replay_buffer(trainer)
+    trainer._sample_rollout_batch = MethodType(PolicyGradientDiffusionTrainerV1._sample_rollout_batch, trainer)
+
+    batch, metrics = PolicyGradientDiffusionTrainerV1._sample_training_batch(trainer, batch_size=1)
+    assert list(batch.keys) == ["good_0_0", "good_1_0"]
+    assert metrics["training/rollout_failure/evicted_groups"] == 1 and "bad" not in fake_tq.tags["train"]
+
+
+@pytest.mark.asyncio
+async def test_multi_put_failure_preput_step_check_and_shielded_cancellation_rollback(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("p1", step=1)
+    fake_tq.fail_on_batch_put = 2
+
+    async def mixed_sig(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        return _output(step=1, reward=1.0 if session_id == 0 else None)
+
+    await _run(_make_worker(mixed_sig, n=2), "p1")
+    assert "p1_0_0" not in fake_tq.tags["train"] and "p1_1_0" not in fake_tq.tags["train"]
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
+    fake_tq.fail_on_batch_put = None
+
+    fake_tq.batch_put_calls = 0
+    fake_tq.seed_prompt("p2", step=1)
+    await _run(_make_worker(lambda self, *a, **kw: _output(step=None), n=2), "p2", step=None)
+    assert fake_tq.batch_put_calls == 0 and fake_tq.tags["train"]["p2"]["status"] == "failure"
+
+    fake_tq.seed_prompt("p3", step=1)
+    entered_put = asyncio.Event()
+
+    async def blocking_put(**kwargs):
+        for key in kwargs["keys"]:
+            fake_tq.tags["train"][key] = {"partial": True}
+        entered_put.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", blocking_put)
+    task = asyncio.create_task(_run(_make_worker(mixed_sig, n=2), "p3"))
+    await entered_put.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "p3_0_0" not in fake_tq.tags["train"] and "p3_1_0" not in fake_tq.tags["train"]
+    assert fake_tq.tags["train"]["p3"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expect_rows_kept", "expect_failure_overwrite"),
+    [
+        ("unapplied", False, True),
+        ("applied_pending_sample", True, False),
+        ("applied_and_consumed", True, False),
+        ("committed_by_newer_attempt", True, False),
+        ("controller_unreachable", True, False),
+    ],
+)
+async def test_commit_put_uncertainty_matrix(monkeypatch, outcome, expect_rows_kept, expect_failure_overwrite):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("p1", step=1)
+    orig_put = fake_tq.async_kv_put
+
+    async def run_ok(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, session_id, kwargs
+        return _output(step=1)
+
+    async def uncertain_put(*, key, partition_id, tag=None, fields=None):
+        if key == "p1" and tag is not None and tag.get("status") == "finished":
+            if outcome == "applied_pending_sample":
+                await orig_put(key=key, partition_id=partition_id, tag=tag)
+            elif outcome == "applied_and_consumed":
+                fake_tq.tags[partition_id].pop(key, None)
+            elif outcome == "committed_by_newer_attempt":
+                await orig_put(key=key, partition_id=partition_id, tag={**tag, TAG_PUBLICATION_ATTEMPT_ID: "newer"})
+            raise TimeoutError("commit RPC timed out")
+        return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
+
+    if outcome == "controller_unreachable":
+
+        async def broken_list(partition_id=None):
+            del partition_id
+            raise ConnectionError("controller unreachable")
+
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", broken_list)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", uncertain_put)
+    await _run(_make_worker(run_ok, n=2), "p1")
+
+    assert ("p1_0_0" in fake_tq.tags["train"] and "p1_1_0" in fake_tq.tags["train"]) is expect_rows_kept
+    if expect_failure_overwrite:
+        assert fake_tq.tags["train"]["p1"]["status"] == "failure"
+    elif outcome == "applied_and_consumed":
+        assert "p1" not in fake_tq.tags["train"]
+
+
+@pytest.mark.asyncio
+async def test_cross_worker_retry_clears_merged_fields_and_cancellation_stops_before_spawn(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("p1", step=1)
+
+    async def attempt1(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        if session_id == 1:
+            raise RuntimeError("s1 failed")
+        return _output(step=1, reward=9.0)
+
+    async def attempt2(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, session_id, kwargs
+        return _output(step=2, reward=None)
+
+    await _run(_make_worker(attempt1, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=1)
+    assert "rm_scores" in fake_tq.fields["train"]["p1_0_0"]
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_PARTIAL
+
+    await _run(_make_worker(attempt2, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=2)
+    assert "rm_scores" not in fake_tq.fields["train"]["p1_0_0"]
+    assert sorted(k for k in fake_tq.fields["train"] if k != "p1") == ["p1_0_0", "p1_1_0"]
+
+    entered_clear, finish_clear = asyncio.Event(), asyncio.Event()
+    spawned = 0
+    orig_clear = fake_tq.async_kv_clear
+
+    async def gated_clear(*, keys, partition_id):
+        entered_clear.set()
+        await finish_clear.wait()
+        await orig_clear(keys=keys, partition_id=partition_id)
+
+    async def counting_loop(self, sampling_params, *, session_id, **kwargs):
+        nonlocal spawned
+        del self, sampling_params, session_id, kwargs
+        spawned += 1
+        return _output(step=3)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", gated_clear)
+    retry_task = asyncio.create_task(
+        _run(_make_worker(counting_loop, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=3)
+    )
+    await entered_clear.wait()
+    retry_task.cancel()
+    finish_clear.set()
+    with pytest.raises(asyncio.CancelledError):
+        await retry_task
+    assert spawned == 0 and "p1_0_0" not in fake_tq.tags["train"] and "p1_1_0" not in fake_tq.tags["train"]
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", orig_clear)
+
+    async def attempt3(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, session_id, kwargs
+        raise RuntimeError("all failed")
+
+    await _run(_make_worker(attempt3, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=3)
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_SESSIONS] == []
+
+
+def test_manifest_validation_dapo_safety_and_empty_dataproto(monkeypatch):
+    pub = PromptPublication("u1", 2, attempt_id="a1")
+    pub.seal(0)
+    pub.seal(1)
+    r0, r1 = pub.row_tag(0), pub.row_tag(1)
+    committed = {"is_prompt": True, **pub.commit_tag(1)}
+
+    assert validate_committed_group("u1", committed, {"u1_0_0": r0, "u1_1_0": r1}) == (
+        True,
+        {"u1_0_0", "u1_1_0"},
+        set(),
+    )
+    for bad_prompt, bad_rows in [
+        (committed, {"u1_0_0": r0}),
+        (committed, {"u1_0_0": r0, "u1_1_0": {**r1, TAG_PUBLICATION_ATTEMPT_ID: "other"}}),
+        (committed, {"u1_0_0": r0, "u1_1_0": {}}),
+        (committed, {"u1_0_0": r0, "u1_0_1": r0, "u1_1_0": r1}),
+        (committed, {"u2_0_0": r0, "u1_1_0": r1}),
+        (committed, {"u1_99_0": r0, "u1_1_0": r1}),
+        ({"is_prompt": True, "status": "running", "global_steps": 1}, {"u1_0_0": {"status": "success"}}),
+        ({"is_prompt": True, "status": "finished", "global_steps": 1}, {"u1_0_0": {TAG_PUBLICATION_SESSION_ID: 0}}),
+    ]:
+        ok, keep, discard = validate_committed_group("u1", bad_prompt, bad_rows, allow_partial=True)
+        assert not ok and not keep and discard == set(bad_rows)
+
+    ok, keep, discard = validate_committed_group(
+        "u1",
+        {"is_prompt": True, "status": "failure", "global_steps": 1},
+        {"u1_0_0": {"status": "success"}, "u1_1_0": {}},
+        allow_partial=True,
+    )
+    assert ok and keep == {"u1_0_0"} and discard == {"u1_1_0"}
+
+    with pytest.raises(ValueError, match="schema version"):
+        validate_committed_group("u1", {**committed, TAG_PUBLICATION_VERSION: 99}, {})
+
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    bad_pub = PromptPublication("bad", 2, attempt_id="b")
+    bad_pub.seal(0)
+    bad_pub.seal(1)
+    fake_tq.tags["train"]["bad"] = {"is_prompt": True, **bad_pub.commit_tag(1)}
+    fake_tq.tags["train"]["bad_0_0"] = bad_pub.row_tag(0)
+    good_pub = PromptPublication("good", 2, attempt_id="g")
+    for sid, score in ((0, 0.0), (1, 1.0)):
+        good_pub.seal(sid)
+        fake_tq.tags["train"][f"good_{sid}_0"] = good_pub.row_tag(sid)
+        fake_tq.fields["train"][f"good_{sid}_0"] = {"rm_scores": torch.tensor([score])}
+    fake_tq.tags["train"]["good"] = {"is_prompt": True, **good_pub.commit_tag(1)}
+
+    refilled: list[int] = []
+    replay = _make_buffer(async_mode=True, filter_groups_metric="reward", refill_fn=lambda k: refilled.append(k) or k)
+    batch, metrics = replay.sample(global_steps=2, partition_id="train", batch_size=1)
+    assert sorted(batch.keys) == ["good_0_0", "good_1_0"]
+    assert metrics["training/rollout_failure/evicted_samples"] == 1 and refilled == [1]
+
+    empty_batch, _ = _make_buffer(async_mode=False).sample(global_steps=1, partition_id="val", batch_size=0)
+    assert empty_batch.keys == [] and len(tq_utils.diffusion_tq_batch_to_dataproto(empty_batch)) == 0
+
+
+@pytest.mark.asyncio
+async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    statuses: list[str] = []
+    orig_put = fake_tq.async_kv_put
+
+    async def spy_put(*, key, partition_id, tag=None, fields=None):
+        if tag is not None and "status" in tag:
+            statuses.append(tag["status"])
+        return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", spy_put)
+    fake_tq.seed_prompt("bad_uid", step=1)
+    await _run(_make_worker(lambda *a, **kw: None, n=0), "bad_uid")
+    assert statuses == ["failure"] and fake_tq.tags["train"]["bad_uid"]["status"] == "failure"
+
+    fake_tq.seed_prompt("p1", step=1)
+
+    def sync_boom(self, *args, **kwargs):
+        del self, args, kwargs
+        raise ValueError("sync spawn error")
+
+    await _run(_make_worker(sync_boom, n=2), "p1")
+    assert fake_tq.tags["train"]["p1"]["status"] == "failure"
+
+    fake_tq.seed_prompt("p2", step=1)
+    started = asyncio.Event()
+
+    async def contract_on_cancel(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, session_id, kwargs
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as exc:
+            raise ArtifactContractError("reward drain contract violated") from exc
+
+    worker_named = _make_worker(contract_on_cancel, n=1, named=True)
+    task = asyncio.create_task(_run(worker_named, "p2"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ArtifactContractError, match="reward drain contract violated"):
+        worker_named.raise_if_reward_failed()

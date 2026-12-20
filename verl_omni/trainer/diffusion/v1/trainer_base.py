@@ -48,7 +48,7 @@ from verl.single_controller.ray.base import split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
 from verl.trainer.ppo.utils import Role, need_reference_policy
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 from verl.trainer.ppo.v1.utils import MetricsAggregator
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
@@ -113,6 +113,7 @@ from verl_omni.trainer.training_watchdog import build_training_watchdog, report_
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.utils.tq_publication import SealedReplayBuffer, SealedReplayBufferAsync, trajectory_uid_from_key
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
@@ -281,7 +282,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             if isinstance(max_refill_rounds, bool) or not isinstance(max_refill_rounds, int) or max_refill_rounds <= 0:
                 raise ValueError("max_incomplete_group_refill_rounds must be a positive integer")
 
-        replay_buffer_cls = ReplayBuffer if self.trainer_mode == "sync" else ReplayBufferAsync
+        replay_buffer_cls = SealedReplayBuffer if self.trainer_mode == "sync" else SealedReplayBufferAsync
         # ReplayBuffer.sample() discovers finished groups by sleeping a fixed
         # poll_interval between tq.kv_list() calls. The upstream 2.0s default
         # quantizes sync gen: sample() returns only on a poll boundary, so a
@@ -291,6 +292,9 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         poll_interval = sampler_config.get("poll_interval", None)
         if poll_interval is None:
             poll_interval = 2.0 if self.trainer_mode == "separate_async" else 0.05
+        require_complete_groups = self.trainer_mode != "sync" or bool(
+            sampler_config.get("drop_incomplete_groups", False)
+        )
         return replay_buffer_cls(
             trainer_mode=self.trainer_mode,
             trainer_config=self.config.trainer.v1.get(self.trainer_mode, {}),
@@ -299,6 +303,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             sampler_kwargs=sampler_config.sampler_kwargs,
             refill_fn=self._add_prompts_to_generate,
             poll_interval=float(poll_interval),
+            require_complete_groups=require_complete_groups,
         )
 
     def init(self):
@@ -1436,8 +1441,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     @staticmethod
     def _trajectory_uid(key: str) -> str:
-        parts = key.rsplit("_", 2)
-        return parts[0] if len(parts) == 3 else key
+        return trajectory_uid_from_key(key)
 
     def _sample_rollout_batch(self, *, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
         """Propagate fatal background reward errors even if replay cannot materialize a batch."""
@@ -1509,9 +1513,12 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     keys.append(key)
                     tags.append(tag)
 
-            failed_trajectory_keys = [
-                key for key in self.replay_buffer.partitions["train"] if self._trajectory_uid(key) in failed_uids
-            ]
+            if hasattr(self.replay_buffer, "trajectory_keys_for_uids"):
+                failed_trajectory_keys = self.replay_buffer.trajectory_keys_for_uids("train", failed_uids)
+            else:
+                failed_trajectory_keys = [
+                    key for key in self.replay_buffer.partitions["train"] if self._trajectory_uid(key) in failed_uids
+                ]
             tq.kv_clear(partition_id="train", keys=[*failed_uids, *failed_trajectory_keys])
 
             refilled = self._add_prompts_to_generate(num_failed)
@@ -1841,7 +1848,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     "Validation produced no trajectories for this batch (step=%d); skipping.",
                     self.global_steps,
                 )
-                tq.kv_clear(keys=batch_meta.keys, partition_id=batch_meta.partition_id)
+                if batch_meta.keys:
+                    tq.kv_clear(keys=batch_meta.keys, partition_id=batch_meta.partition_id)
                 continue
 
             # Stage-skip decorators bypass marked calls: validation must never poison training caches.
