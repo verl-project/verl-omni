@@ -64,7 +64,8 @@ def test_template_loads_its_parts() -> None:
     assert template.section_titles[0] == OVERVIEW_HEADING.removeprefix("### ")
     assert "Test" in template.section_titles
     assert "Checklist Before Submitting" in template.section_titles
-    assert any(line.startswith(">") for line in template.test_lines)
+    assert any(line.startswith("- **") for line in template.test_lines)
+    assert not any(line.startswith(">") for line in template.test_lines)
     assert template.ai_checkbox.startswith("State whether AI assistance was used")
 
 
@@ -155,6 +156,18 @@ def test_test_section_accepts_heading_aliases_and_nested_subsections(test_sectio
     check_pr_description(_body(template, test=test_section), template)
 
 
+@pytest.mark.parametrize(
+    "test_section",
+    [
+        "### Test\n\nRan pytest -q: 1082 passed. <!-- stale count -->\n",
+        "### Test\n\n<!-- a note\nspanning lines -->pytest passed\n",
+    ],
+)
+def test_visible_text_beside_html_comments_is_evidence(test_section: str) -> None:
+    template = _template()
+    check_pr_description(_body(template, test=test_section), template)
+
+
 def test_template_text_kept_beside_real_evidence_passes() -> None:
     template = _template()
     check_pr_description(_body(template, test=f"### Test\n\n{template.test_lines[0]}\n\npytest\n"), template)
@@ -209,6 +222,8 @@ def test_a_tilde_fence_ignores_backticks_inside_it() -> None:
         "### Test\n\n<!--\n-->\n",
         "### Test\n\n<!-- a note -->\n",
         "### Test\n\n…\n",
+        "### Test\n\n<!--\n```TODO\n-->\n",
+        "### Test\n\n> Attach figures with `gh pr comment <pr> --body-file <file>` or drag-and-drop.\n",
     ],
 )
 def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None:
@@ -238,10 +253,12 @@ def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None
         "**AI assistance:**\n\nClaude Code implemented the checker.",
         "_AI assistance_\n\nClaude Code implemented the checker.",
         "AI assistance:\n\nClaude Code implemented the checker.",
-        "> **AI assistance**\n>\n> Claude Code implemented the checker.",
+        "- **AI assistance**\n\nClaude Code implemented the checker.",
         "## AI assistance\n\n### Draft\n\nClaude wrote it.",
         "## AI assistance\n\n```\n### Draft\n```\n\nClaude wrote it.",
         "## AI assistance\n\n```html\n<!-- drafted with Claude -->\n```\n",
+        "## AI assistance\n\n<!-- hidden -->Claude wrote it.\n",
+        "## AI assistance\n\n<!-- hidden\nstill hidden -->\nClaude wrote it.\n",
     ],
 )
 def test_ai_statement_forms_that_pass(ai: str) -> None:
@@ -281,6 +298,7 @@ def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
         "- [ ] **AI assistance:**",
         "### AI assistance\n\n- [ ] State whether AI assistance was used, which tool, and what it did.",
         "> AI assistance",
+        "> **AI assistance**\n>\n> Claude Code implemented the checker.",
         "1. AI assistance",
         "(AI assistance)",
         "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",

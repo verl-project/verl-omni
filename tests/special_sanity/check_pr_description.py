@@ -33,7 +33,7 @@ TEST_TITLE = re.compile(r"tests?|validation|verification|results?|evaluation", r
 AI_CHECKBOX_MARKER = "State whether AI"
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)(.*?)\s*#*\s*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_STRUCTURE = re.compile(r"^ {0,3}(?:#{1,6}(?:\s+|$)|`{3,}|~{3,})")
+_STRUCTURE = re.compile(r"^ {0,3}(?:#{1,6}(?:\s+|$)|`{3,}|~{3,}|>)")
 _CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]\s*")
 _HTML_WRAPPER = re.compile(r"^</?(?:details|summary)\b[^>]*>$", re.IGNORECASE)
 _TOOL_NAME = r"Claude|GPT|Copilot|Cursor|Codex|Gemini"
@@ -50,15 +50,25 @@ _FILLER = re.compile(r"^(?:[\W\d_]*|N/?A|TBD|&nbsp;|<br\s*/?>|<hr\s*/?>)$", re.I
 
 
 class _FenceTracker:
-    """CommonMark fence state: a block closes only with the opening delimiter's character, at least as long."""
+    """What a line hides from the parsers: a CommonMark fence or an HTML comment, whichever opened first.
+
+    A fence closes only with its opening delimiter's character, at least as long; a comment closes
+    with ``-->``. A fence line inside a comment and a comment opener inside a fence are plain text.
+    """
 
     def __init__(self) -> None:
         self.closer: re.Pattern[str] | None = None
+        self.in_comment = False
 
     def update(self, line: str) -> bool:
-        """Fold a line into the fence state; True when the line opened or closed a block."""
+        """Fold a line into the state; True when the line opened or closed a fence."""
+        if self.in_comment:
+            self.in_comment = "-->" not in line
+            return False
         match = _FENCE.match(line)
         if match is None:
+            if self.closer is None and "<!--" in line:
+                self.in_comment = "-->" not in line.split("<!--", 1)[1]
             return False
         delimiter, info = match.group(1), match.group(2)
         if delimiter.startswith("`") and "`" in info:
@@ -74,6 +84,10 @@ class _FenceTracker:
     @property
     def fenced(self) -> bool:
         return self.closer is not None
+
+    @property
+    def hidden(self) -> bool:
+        return self.closer is not None or self.in_comment
 
 
 # Custom exception types for clear error handling
@@ -112,7 +126,7 @@ def _section_lines(body: str, title: re.Pattern) -> list[str] | None:
     fence = _FenceTracker()
     for line in body.splitlines():
         fence.update(line)
-        heading = None if fence.fenced else _HEADING.match(line)
+        heading = None if fence.hidden else _HEADING.match(line)
         if heading is None:
             if level is not None:
                 collected.append(line)
@@ -135,41 +149,55 @@ def _is_content(line: str) -> bool:
     return bool(text) and not _HTML_WRAPPER.match(text) and not _STRUCTURE.match(text) and not _FILLER.match(text)
 
 
+def _visible_text(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Return the text of a line outside HTML comments, and whether a comment stays open after it."""
+    if in_comment:
+        if "-->" not in line:
+            return "", True
+        line = line.split("-->", 1)[1]
+    while "<!--" in line:
+        before, _, rest = line.partition("<!--")
+        if "-->" not in rest:
+            return before, True
+        line = before + rest.split("-->", 1)[1]
+    return line, False
+
+
 def _content_lines(
     lines: Iterable[str], template_lines: list[str], stop_level: int = 0, label_template: Template | None = None
 ) -> list[str]:
     """Return the content lines of a section.
 
-    Content is a non-blank line that is neither template text nor markup: headings, fence delimiters,
-    HTML wrappers, HTML comments (spanning lines) and filler are structure. Inside a fence every
-    non-blank line counts. The scan stops before a heading of level ``stop_level`` or shallower, and
-    skips another bare AI-assistance label when ``label_template`` is given.
+    Content is a non-blank line that is neither template text nor markup: headings, blockquotes, fence
+    delimiters, HTML wrappers and filler are structure, and HTML comments are removed (a comment that
+    spans lines hides everything up to its closing marker, fences included). Inside a fence every
+    non-blank line counts; the text beside an HTML comment stays visible. The scan stops before a heading
+    of level ``stop_level`` or shallower, and skips another bare AI-assistance label when ``label_template``
+    is given.
     """
     content: list[str] = []
     fence = _FenceTracker()
-    in_comment = False
-    for line in lines:
-        if fence.update(line):
+    for raw in lines:
+        was_in_comment = fence.in_comment
+        if fence.update(raw):
             continue
-        text = line.strip()
+        if was_in_comment or ("<!--" in raw and not fence.fenced):
+            raw = _visible_text(raw, was_in_comment)[0]
+        text = raw.strip()
         if fence.fenced:
             if text and text not in template_lines:
                 content.append(text)
             continue
-        if in_comment:
-            in_comment = "-->" not in line
+        if fence.in_comment or not text:
             continue
-        heading = _HEADING.match(line)
+        heading = _HEADING.match(raw)
         if heading and len(heading.group(1)) <= stop_level:
             break
-        if "<!--" in line:
-            in_comment = "-->" not in line.split("<!--", 1)[1]
-            continue
         if label_template is not None:
-            label = _line_text(line, label_template)
+            label = _line_text(raw, label_template)
             if not label or _AI_LABEL_ONLY.fullmatch(label.strip(_LABEL_TRIM)):
                 continue
-        if text and text not in template_lines and _is_content(line):
+        if text not in template_lines and _is_content(raw):
             content.append(text)
     return content
 
@@ -187,7 +215,7 @@ def _headings(body: str) -> list[str]:
     fence = _FenceTracker()
     for line in body.splitlines():
         fence.update(line)
-        heading = None if fence.fenced else _HEADING.match(line)
+        heading = None if fence.hidden else _HEADING.match(line)
         if heading:
             titles.append(heading.group(2).strip())
     return titles
