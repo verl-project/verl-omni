@@ -844,7 +844,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
         if data is None:
             data = self._read_training_batch(batch_meta)
-        if self._is_distillation:
+        if getattr(self, "_is_distillation", False):
             return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
@@ -1441,7 +1441,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def get_reward_handles(self):
         """Borrow the reward manager's per-sample worker handles, or None when disabled."""
-        if self._is_distillation and not reward_scoring_configured(self.config):
+        if getattr(self, "_is_distillation", False) and not reward_scoring_configured(self.config):
             return None
         return self.reward_loop_manager.reward_loop_worker_handles
 
@@ -2177,7 +2177,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return metric_dict
 
     def _compute_metrics(self, batch_meta: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
-        if self._is_distillation:
+        if getattr(self, "_is_distillation", False):
             metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
             for key, value in timing_raw.items():
                 metrics.setdefault(f"timing/{key}", value)

@@ -11,7 +11,7 @@ independent optimizers. The student rollout is deterministic and produces the
 
 ## Recipe
 
-[`sd35/run_sd35_medium_ocr_tdm.sh`](sd35/run_sd35_medium_ocr_tdm.sh) trains the
+[`sd35/run_sd35_medium_ocr_tdm.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/tdm_trainer/sd35/run_sd35_medium_ocr_tdm.sh) trains the
 4-step student on the OCR prompt dataset by default. Pass a prompt-only
 parquet via `TDM_TRAIN_PATH`/`TDM_TEST_PATH` for a general text-to-image run.
 The recipe defaults match the 500-step SD3.5-Medium run
