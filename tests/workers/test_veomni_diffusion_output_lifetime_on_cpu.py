@@ -168,6 +168,7 @@ def test_training_update_matches_retained_outputs_across_repeated_calls(monkeypa
     reference, _ = _make_engine(monkeypatch)
 
     for _ in range(2):
+        previous_weight = optimized.module.weight.detach().clone()
         actual = optimized.train_batch(_batch(4, 2), loss_function=_loss)
         expected = reference.train_batch(_batch(4, 2, True), loss_function=_loss)
 
@@ -177,6 +178,7 @@ def test_training_update_matches_retained_outputs_across_repeated_calls(monkeypa
         assert actual["metrics"] == expected["metrics"]
         torch.testing.assert_close(optimized.module.weight.grad, reference.module.weight.grad, rtol=0, atol=0)
         torch.testing.assert_close(optimized.module.weight, reference.module.weight, rtol=0, atol=0)
+        assert not torch.equal(optimized.module.weight, previous_weight)
 
 
 def test_inference_without_loss_preserves_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
