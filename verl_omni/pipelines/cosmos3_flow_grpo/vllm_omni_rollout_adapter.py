@@ -346,6 +346,13 @@ async def prepare_cosmos3_prompt(request: DiffusionPromptRequest) -> DiffusionPr
             capabilities.default_use_resolution_template if capabilities is not None else False,
         )
     )
+    sampling_params.update(
+        {
+            "use_system_prompt": use_system_prompt,
+            "use_duration_template": use_duration_template,
+            "use_resolution_template": use_resolution_template,
+        }
+    )
     negative_metadata_mode = str(sampling_params.get("negative_metadata_mode", "inverse"))
     system_prompt = sampling_params.get("system_prompt")
 
@@ -708,11 +715,28 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         max_sequence_length: int,
         sp: Any,
     ) -> tuple[list[int], list[int]]:
+        capabilities = getattr(self, "_cosmos3_capabilities", None)
         use_system_prompt = bool(
-            self._get_sp_param(sp, "use_system_prompt", self._cosmos3_capabilities.default_use_system_prompt)
+            self._get_sp_param(
+                sp,
+                "use_system_prompt",
+                capabilities.default_use_system_prompt if capabilities is not None else False,
+            )
         )
-        use_duration_template = bool(self._get_sp_param(sp, "use_duration_template", False))
-        use_resolution_template = bool(self._get_sp_param(sp, "use_resolution_template", False))
+        use_duration_template = bool(
+            self._get_sp_param(
+                sp,
+                "use_duration_template",
+                (task == "i2v") if capabilities is not None else False,
+            )
+        )
+        use_resolution_template = bool(
+            self._get_sp_param(
+                sp,
+                "use_resolution_template",
+                capabilities.default_use_resolution_template if capabilities is not None else False,
+            )
+        )
         negative_metadata_mode = str(self._get_sp_param(sp, "negative_metadata_mode", "inverse"))
         system_prompt = self._get_sp_param(sp, "system_prompt", None)
 
@@ -800,6 +824,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         additional_info = (prompt_data.get("additional_information") or {}) if isinstance(prompt_data, Mapping) else {}
         image_tensor = additional_info.get("preprocessed_image")
         video_tensor = additional_info.get("preprocessed_video")
+        audio_tensor = additional_info.get("preprocessed_audio")
 
         task = resolve_cosmos3_task(
             self._get_sp_param(sp, "task", None),
@@ -811,6 +836,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             task,
             num_images=1 if image_tensor is not None else 0,
             has_video=video_tensor is not None,
+            has_audio=audio_tensor is not None,
         )
         is_i2v = task == "i2v"
 
@@ -836,7 +862,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             },
             task=task,
         )
-        has_explicit_interval = "guidance_interval" in extra_args or getattr(sp, "guidance_interval", None) is not None
+        has_explicit_interval = "guidance_interval" in extra_args or hasattr(sp, "guidance_interval")
         guidance_interval = resolve_cosmos3_guidance_interval(
             task,
             self._get_sp_param(sp, "guidance_interval", None),

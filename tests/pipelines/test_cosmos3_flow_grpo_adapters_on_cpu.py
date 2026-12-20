@@ -23,18 +23,25 @@ from typing import Any
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 from PIL import Image
 from tensordict import TensorDict
 
 from verl_omni.agent_loop.diffusion_prompt import DiffusionPromptRequest
-from verl_omni.pipelines.cosmos3_flow_grpo.capabilities import COSMOS3_ARCHITECTURES
+from verl_omni.pipelines.cosmos3_flow_grpo.capabilities import (
+    COSMOS3_ARCHITECTURES,
+    inspect_cosmos3_checkpoint,
+)
 from verl_omni.pipelines.cosmos3_flow_grpo.common import (
     COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL,
     COSMOS3_TOKEN_ID_NATIVE_KEY,
     configure_cosmos3_scheduler,
     pad_token_ids_to_length,
 )
-from verl_omni.pipelines.cosmos3_flow_grpo.diffusers_training_adapter import Cosmos3FlowGRPO
+from verl_omni.pipelines.cosmos3_flow_grpo.diffusers_training_adapter import (
+    Cosmos3FlowGRPO,
+    _module_compute_dtype,
+)
 from verl_omni.pipelines.cosmos3_flow_grpo.vllm_omni_rollout_adapter import (
     Cosmos3FlowGRPOPipeline,
     _select_sde_steps,
@@ -605,3 +612,221 @@ def test_actor_replay_unbatched_b1_loop_and_i2v_parity():
     )
     assert torch.allclose(solo_lp[0], log_prob[1], atol=1e-6)
     assert torch.allclose(solo_mean[0], prev_mean[1], atol=1e-6)
+
+
+def test_t2i_explicit_null_guidance_interval_agrees_between_rollout_and_actor(tmp_path: Path):
+    ckpt = _write_checkpoint_metadata(tmp_path / "t2i_ckpt")
+    caps = inspect_cosmos3_checkpoint(ckpt)
+    tok = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
+
+    pipe = object.__new__(Cosmos3FlowGRPOPipeline)
+    pipe.device = torch.device("cpu")
+    pipe.tokenizer = tok
+    pipe._cosmos3_capabilities = caps
+    pipe.sde_scheduler = FlowMatchSDEDiscreteScheduler()
+    pipe._prepare_latents = lambda h, w, f, gen: torch.zeros(1, 4, 1, 2, 2, dtype=torch.float32)
+
+    seen_intervals: list[tuple[float, float] | None] = []
+
+    def _capture_diffuse(**kwargs):
+        seen_intervals.append(kwargs["guidance_interval"])
+        return kwargs["latents"]
+
+    pipe.diffuse = _capture_diffuse
+
+    for extra in (
+        {"task": "t2i", "guidance_scale": 5.0, "video_flow_shift": 3.0, "output_type": "latent"},
+        {
+            "task": "t2i",
+            "guidance_scale": 5.0,
+            "video_flow_shift": 3.0,
+            "guidance_interval": None,
+            "output_type": "latent",
+        },
+    ):
+        req = SimpleNamespace(
+            prompts=[{"prompt": "A red cube", "negative_prompt": "blurry"}],
+            request_id="req-1",
+            sampling_params=SimpleNamespace(
+                height=64,
+                width=64,
+                num_frames=1,
+                num_inference_steps=4,
+                generator=torch.Generator(device="cpu").manual_seed(3),
+                seed=3,
+                output_type="latent",
+                extra_args=extra,
+            ),
+        )
+        pipe.forward(req)
+
+    assert seen_intervals == [COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL, None]
+
+    c0, cm0 = pad_token_ids_to_length([10, 12, 111, 151645, 151652], 8)
+    u0, um0 = pad_token_ids_to_length([10, 12, 151645, 151652], 8)
+    x_gen = torch.zeros(1, 2, 4, 1, 2, 2, dtype=torch.float32)
+    step_ts = torch.tensor([[800.0, 200.0]], dtype=torch.float32)
+    micro_batch = TensorDict(
+        {
+            "all_latents": x_gen,
+            "all_next_latents": x_gen.clone(),
+            "all_timesteps": step_ts,
+            "cond_input_ids": c0,
+            "cond_attention_mask": cm0,
+            "uncond_input_ids": u0,
+            "uncond_attention_mask": um0,
+        },
+        batch_size=[1],
+    )
+
+    unset_cfg = SimpleNamespace(pipeline=SimpleNamespace(task="t2i", num_frames=1, guidance_scale=5.0))
+    m_unset, _ = Cosmos3FlowGRPO.prepare_model_inputs(
+        None, unset_cfg, x_gen, step_ts, None, None, None, None, micro_batch, step=0
+    )
+    assert m_unset["guidance_interval"] == COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL
+
+    for explicit_null_pipeline in (
+        SimpleNamespace(task="t2i", num_frames=1, guidance_scale=5.0, guidance_interval=None),
+        {"task": "t2i", "num_frames": 1, "guidance_scale": 5.0, "guidance_interval": None},
+        OmegaConf.create({"task": "t2i", "num_frames": 1, "guidance_scale": 5.0, "guidance_interval": None}),
+    ):
+        actor_cfg = SimpleNamespace(pipeline=explicit_null_pipeline)
+        m_null, neg_null = Cosmos3FlowGRPO.prepare_model_inputs(
+            None, actor_cfg, x_gen, step_ts, None, None, None, None, micro_batch, step=0
+        )
+        assert m_null["guidance_interval"] is None
+        assert neg_null is not None and neg_null["guidance_interval"] is None
+
+
+def test_direct_prompt_token_resolution_matches_prepare_cosmos3_prompt_defaults(tmp_path: Path):
+    ckpt = _write_checkpoint_metadata(tmp_path / "defaults_ckpt")
+    caps = inspect_cosmos3_checkpoint(ckpt)
+    tok = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
+    ref_img = Image.new("RGB", (64, 64), color=(10, 20, 30))
+
+    pipe = object.__new__(Cosmos3FlowGRPOPipeline)
+    pipe.tokenizer = tok
+    pipe._cosmos3_capabilities = caps
+
+    async def _prep(task: str, raw_prompt: list[dict[str, Any]], num_frames: int):
+        loop = asyncio.get_running_loop()
+        req = DiffusionPromptRequest(
+            sampling_params={
+                "task": task,
+                "height": 64,
+                "width": 64,
+                "num_frames": num_frames,
+                "frame_rate": 24.0,
+                "max_sequence_length": 64,
+            },
+            raw_prompt=raw_prompt,
+            raw_negative_prompt=[{"role": "user", "content": "blurry"}],
+            prompt_token_ids=None,
+            tokenizer=tok,
+            processor=None,
+            dataset_cls=None,
+            data_config=None,
+            rollout_config=SimpleNamespace(prompt_length=64),
+            loop=loop,
+            ensure_multimodal_supported=lambda _: None,
+            extract_multimodal=lambda _: None,
+        )
+        return await prepare_cosmos3_prompt(req)
+
+    prepared_t2i = asyncio.run(_prep("t2i", [{"role": "user", "content": "A sunlit teapot"}], 1))
+    assert prepared_t2i.sampling_params["use_system_prompt"] is caps.default_use_system_prompt
+    assert prepared_t2i.sampling_params["use_duration_template"] is False
+    assert prepared_t2i.sampling_params["use_resolution_template"] is caps.default_use_resolution_template
+
+    direct_t2i_cond, direct_t2i_uncond = pipe._resolve_prompt_token_lists(
+        {"prompt": "A sunlit teapot", "negative_prompt": "blurry"},
+        task="t2i",
+        height=64,
+        width=64,
+        num_frames=1,
+        frame_rate=24.0,
+        max_sequence_length=64,
+        sp=SimpleNamespace(extra_args={}),
+    )
+    assert direct_t2i_cond == prepared_t2i.prompt_ids
+    assert direct_t2i_uncond == prepared_t2i.negative_prompt_ids
+
+    prepared_i2v = asyncio.run(
+        _prep(
+            "i2v",
+            [{"role": "user", "content": [{"type": "image", "image": ref_img}, {"type": "text", "text": "A wave"}]}],
+            9,
+        )
+    )
+    assert prepared_i2v.sampling_params["use_system_prompt"] is caps.default_use_system_prompt
+    assert prepared_i2v.sampling_params["use_duration_template"] is True
+    assert prepared_i2v.sampling_params["use_resolution_template"] is caps.default_use_resolution_template
+
+    direct_i2v_cond, direct_i2v_uncond = pipe._resolve_prompt_token_lists(
+        {"prompt": "A wave", "negative_prompt": "blurry"},
+        task="i2v",
+        height=64,
+        width=64,
+        num_frames=9,
+        frame_rate=24.0,
+        max_sequence_length=64,
+        sp=SimpleNamespace(extra_args={}),
+    )
+    assert direct_i2v_cond == prepared_i2v.prompt_ids
+    assert direct_i2v_uncond == prepared_i2v.negative_prompt_ids
+
+
+def test_validate_lora_config_string_prefix_nested_peft_dtype_audio_rejection_and_missing_ref(tmp_path: Path):
+    for bad_prefixes in ("layers.", "transformer_blocks.", None, 123):
+        bad_cfg = SimpleNamespace(
+            lora_rank=8,
+            target_modules=["add_q_proj"],
+            fsdp_layer_prefixes=bad_prefixes,
+        )
+        with pytest.raises(ValueError, match="fsdp_layer_prefixes"):
+            Cosmos3FlowGRPO.validate_lora_config(bad_cfg)
+
+    class _InnerTransformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.time_embedder = torch.nn.Linear(4, 4).to(torch.float32)
+            self.proj_in = torch.nn.Linear(4, 4).to(torch.bfloat16)
+
+    class _PeftOuter(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lora_a = torch.nn.Parameter(torch.ones(4, 4, dtype=torch.float32))
+            self.base_model = SimpleNamespace(model=_InnerTransformer())
+
+    assert _module_compute_dtype(_PeftOuter(), torch.float32) == torch.bfloat16
+
+    ckpt = _write_checkpoint_metadata(tmp_path / "audio_ckpt")
+    pipe = object.__new__(Cosmos3FlowGRPOPipeline)
+    pipe._cosmos3_capabilities = inspect_cosmos3_checkpoint(ckpt)
+    audio_req = SimpleNamespace(
+        prompts=[
+            {
+                "prompt": "A bird singing",
+                "additional_information": {"preprocessed_audio": torch.zeros(1, 16)},
+            }
+        ],
+        sampling_params=SimpleNamespace(num_frames=1, extra_args={"task": "t2i"}),
+    )
+    with pytest.raises(ValueError, match="reference video or audio"):
+        pipe.forward(audio_req)
+
+    with pytest.raises(ValueError, match="condition_image_latents"):
+        Cosmos3FlowGRPO._predict_single_sample(
+            _FakeCosmos3Transformer(),
+            SimpleNamespace(),
+            sample_x_gen=torch.zeros(1, 4, 2, 2, 2),
+            sample_ref=None,
+            timestep=torch.tensor(500.0),
+            cond_ids=torch.tensor([1, 2], dtype=torch.long),
+            uncond_ids=None,
+            is_i2v=True,
+            fps=24.0,
+            guidance_scale=1.0,
+            guidance_interval=None,
+            model_dtype=torch.float32,
+        )

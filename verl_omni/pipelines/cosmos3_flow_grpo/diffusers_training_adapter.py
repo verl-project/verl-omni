@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import torch
@@ -64,14 +65,29 @@ def _transformer_config(module: Any) -> Any:
     raise AttributeError(f"Unable to read Cosmos3 transformer config from {type(module).__name__}.")
 
 
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if isinstance(cfg, Mapping):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
 def _module_compute_dtype(module: Any, fallback: torch.dtype) -> torch.dtype:
     inner = getattr(module, "_fsdp_wrapped_module", module)
-    for attr in ("proj_in", "embed_tokens"):
-        submodule = getattr(inner, attr, None)
-        if submodule is not None:
-            param = next(submodule.parameters(), None)
-            if param is not None and param.is_floating_point():
-                return param.dtype
+    candidates = [inner]
+    base_model = getattr(inner, "base_model", None)
+    if base_model is not None:
+        candidates.append(base_model)
+        nested_model = getattr(base_model, "model", None)
+        if nested_model is not None:
+            candidates.append(nested_model)
+    for candidate in candidates:
+        for attr in ("proj_in", "embed_tokens"):
+            submodule = getattr(candidate, attr, None)
+            if submodule is not None:
+                target = getattr(submodule, "base_layer", submodule)
+                param = next(target.parameters(), None)
+                if param is not None and param.is_floating_point():
+                    return param.dtype
     for param in module.parameters():
         if param.is_floating_point():
             return param.dtype
@@ -116,7 +132,13 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         if int(getattr(model_config, "lora_rank", 0) or 0) <= 0:
             return
         validate_cosmos3_lora_target_modules(model_config.target_modules)
-        prefixes = list(getattr(model_config, "fsdp_layer_prefixes", None) or ())
+        raw_prefixes = getattr(model_config, "fsdp_layer_prefixes", None)
+        if isinstance(raw_prefixes, str) or not isinstance(raw_prefixes, Sequence):
+            raise ValueError(
+                "Cosmos3 FlowGRPO LoRA requires actor_rollout_ref.model.fsdp_layer_prefixes=['layers.'] "
+                f"as a sequence of prefix strings, got {raw_prefixes!r}."
+            )
+        prefixes = list(raw_prefixes)
         if "layers." not in prefixes:
             raise ValueError(
                 "Cosmos3 FlowGRPO LoRA requires actor_rollout_ref.model.fsdp_layer_prefixes=['layers.'] "
@@ -140,13 +162,13 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         """Configure the Cosmos3 shifted flow grid matching the rollout adapter."""
         pipeline_cfg = model_config.pipeline
         task = resolve_cosmos3_task(
-            getattr(pipeline_cfg, "task", None),
-            num_frames=int(getattr(pipeline_cfg, "num_frames", 1) or 1),
+            _cfg_get(pipeline_cfg, "task", None),
+            num_frames=int(_cfg_get(pipeline_cfg, "num_frames", 1) or 1),
         )
         flow_shift = resolve_cosmos3_flow_shift(pipeline_cfg, task=task)
         configure_cosmos3_scheduler(
             scheduler,
-            int(pipeline_cfg.num_inference_steps),
+            int(_cfg_get(pipeline_cfg, "num_inference_steps")),
             flow_shift,
             device=device,
         )
@@ -174,20 +196,23 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         pipeline_cfg = model_config.pipeline
         has_ref = micro_batch.get("condition_image_latents", None) is not None
         task = resolve_cosmos3_task(
-            getattr(pipeline_cfg, "task", None),
-            num_frames=int(getattr(pipeline_cfg, "num_frames", 1) or 1),
+            _cfg_get(pipeline_cfg, "task", None),
+            num_frames=int(_cfg_get(pipeline_cfg, "num_frames", 1) or 1),
             has_reference_image=has_ref,
         )
         guidance_scale = resolve_cosmos3_guidance_scale(pipeline_cfg, default=1.0)
-        has_explicit_interval = hasattr(pipeline_cfg, "guidance_interval") and (
-            getattr(pipeline_cfg, "guidance_interval", None) is not None
-        )
+        if isinstance(pipeline_cfg, Mapping):
+            has_explicit_interval = "guidance_interval" in pipeline_cfg
+            raw_guidance_interval = pipeline_cfg.get("guidance_interval")
+        else:
+            has_explicit_interval = hasattr(pipeline_cfg, "guidance_interval")
+            raw_guidance_interval = getattr(pipeline_cfg, "guidance_interval", None)
         guidance_interval = resolve_cosmos3_guidance_interval(
             task,
-            getattr(pipeline_cfg, "guidance_interval", None),
+            raw_guidance_interval,
             explicitly_set=has_explicit_interval,
         )
-        fps = float(getattr(pipeline_cfg, "frame_rate", 24.0) or 24.0)
+        fps = float(_cfg_get(pipeline_cfg, "frame_rate", 24.0) or 24.0)
 
         current_x_gen = latents[:, step]
         step_timesteps = timesteps[:, step]
@@ -286,7 +311,8 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
     ) -> torch.Tensor:
         """Run one unbatched ``B=1`` guided forward and return generated-frame velocity in FP32."""
         if is_i2v:
-            assert sample_ref is not None
+            if sample_ref is None:
+                raise ValueError("Cosmos3 I2V replay requires condition_image_latents.")
             full_latent = torch.cat(
                 [
                     sample_ref.to(device=sample_x_gen.device, dtype=model_dtype),
