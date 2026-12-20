@@ -165,17 +165,21 @@ Keep the server on loopback and allow only trusted clients to connect.
 For a remote server, use an authenticated tunnel such as SSH.
 ```
 
-Follow the [server installation instructions](https://github.com/yifan123/reward-server#install)
+Install the [server dependencies](https://github.com/yifan123/reward-server#install)
 in a separate environment. The server uses Python 3.10, PyTorch 2.1.2 with
 CUDA 12.1, `mmcv-full` 1.x, and MMDetection 2.x. If you build `mmcv-full`
 from source, set `TORCH_CUDA_ARCH_LIST` for your GPUs, such as `9.0` for H100.
 
 Before you start Gunicorn, make these changes in the reward-server repository.
 
-1. Download the Mask2Former checkpoint. In `reward_server/gen_eval.py`, set
-   `MY_CONFIG_PATH` to the detector config file and `MY_CKPT_PATH` to the
-   directory that contains the checkpoint.
-2. Edit `gunicorn.conf.py` and set `NUM_DEVICES` to the number of GPUs the
+1. From the repository root, run `mkdir -p ./model/mask2former2` in place of
+   the README's `mkdir -r` command. Then run the README's `wget` command to
+   download the Mask2Former checkpoint.
+2. In `reward_server/gen_eval.py`, set `MY_CONFIG_PATH` to the absolute path
+   of the detector config file. The server resolves relative config paths
+   from the installed `mmdet` package directory. Set `MY_CKPT_PATH` to the
+   absolute path of the `model/mask2former2` directory.
+3. Edit `gunicorn.conf.py` and set `NUM_DEVICES` to the number of GPUs the
    server can use. For one GPU, change the default of `8` to `NUM_DEVICES = 1`.
    Gunicorn starts one synchronous worker per GPU. The config sets each
    worker's `CUDA_VISIBLE_DEVICES` itself, starting at GPU 0. If training
