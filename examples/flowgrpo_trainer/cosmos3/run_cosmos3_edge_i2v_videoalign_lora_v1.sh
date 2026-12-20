@@ -9,8 +9,9 @@
 #            --input-dir "$WORKSPACE/data/cosmos3_i2v_raw" \
 #            --output-dir "$WORKSPACE/data/cosmos3_i2v"
 #
-# Usage (4x GPU default; override NUM_GPUS=1 VIDEOALIGN_DEVICES=[0] PARAM_OFFLOAD=True
-# OPTIMIZER_OFFLOAD=True for 1x 80 GB GPU):
+# Usage (4x GPU default matching the verified 60-step 4x B200 convergence run;
+# override ENABLE_GRADIENT_CHECKPOINTING=False on 180 GB B200 for ~34.2 GiB peak VRAM,
+# or NUM_GPUS=1 VIDEOALIGN_DEVICES=[0] PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True for 1x 80 GB GPU):
 #   MODEL_PATH=/path/to/Cosmos3-Edge \
 #   VIDEOALIGN_MODEL_PATH=/path/to/VideoReward/checkpoint-11352/model.pth \
 #   VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
@@ -31,11 +32,12 @@ NUM_GPUS=${NUM_GPUS:-4}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-8}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-4}
-ROLLOUT_N=${ROLLOUT_N:-8}
-TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-80}
+ROLLOUT_N=${ROLLOUT_N:-12}
+TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-60}
 ATTN_BACKEND=${ATTN_BACKEND:-native}
 ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-TORCH_SDPA}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.65}
+ENABLE_GRADIENT_CHECKPOINTING=${ENABLE_GRADIENT_CHECKPOINTING:-True}
 FSDP_SIZE=${FSDP_SIZE:-1}
 RESHARD_AFTER_FORWARD=${RESHARD_AFTER_FORWARD:-False}
 PARAM_OFFLOAD=${PARAM_OFFLOAD:-False}
@@ -48,6 +50,8 @@ FRAME_RATE=${FRAME_RATE:-24.0}
 VIDEO_FPS=${VIDEO_FPS:-${FRAME_RATE%.*}}
 NUM_INFERENCE_STEPS=${NUM_INFERENCE_STEPS:-12}
 VAL_INFERENCE_STEPS=${VAL_INFERENCE_STEPS:-20}
+VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:-24}
+LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-24}
 SAVE_FREQ=${SAVE_FREQ:-20}
 TEST_FREQ=${TEST_FREQ:-10}
 
@@ -88,35 +92,36 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     "data.train_files=$train_path" \
     "data.val_files=$test_path" \
     data.train_batch_size=$TRAIN_BATCH_SIZE \
-    data.val_max_samples=16 \
+    data.val_max_samples=$VAL_MAX_SAMPLES \
     data.max_prompt_length=$MAX_PROMPT_LENGTH \
     data.seed=42 \
     algorithm.adv_estimator=flow_grpo \
-    algorithm.global_std=False \
+    algorithm.global_std=True \
     actor_rollout_ref.model.algorithm=flow_grpo \
     "actor_rollout_ref.model.path=$MODEL_PATH" \
     "actor_rollout_ref.model.tokenizer_path=$MODEL_PATH/text_tokenizer" \
     actor_rollout_ref.model.attn_backend=$ATTN_BACKEND \
-    actor_rollout_ref.model.enable_gradient_checkpointing=True \
+    actor_rollout_ref.model.enable_gradient_checkpointing=$ENABLE_GRADIENT_CHECKPOINTING \
     actor_rollout_ref.model.lora_rank=64 \
-    actor_rollout_ref.model.lora_alpha=64 \
+    actor_rollout_ref.model.lora_alpha=128 \
     actor_rollout_ref.model.lora_dtype=float32 \
     actor_rollout_ref.model.target_modules="['add_q_proj','add_k_proj','add_v_proj','to_add_out']" \
     actor_rollout_ref.model.fsdp_layer_prefixes="['layers.']" \
     'actor_rollout_ref.model.trajectory_fields.required=[all_latents,all_next_latents,cond_input_ids,cond_attention_mask,uncond_input_ids,uncond_attention_mask,condition_image_latents]' \
     actor_rollout_ref.actor.strategy=fsdp2 \
-    actor_rollout_ref.actor.optim.lr=1e-4 \
+    actor_rollout_ref.actor.optim.lr=8e-5 \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
     actor_rollout_ref.actor.optim.lr_scheduler_type=cosine \
     actor_rollout_ref.actor.optim.min_lr_ratio=0.1 \
-    actor_rollout_ref.actor.optim.weight_decay=1e-2 \
+    actor_rollout_ref.actor.optim.weight_decay=1e-3 \
     actor_rollout_ref.actor.optim.clip_grad=0.5 \
+    actor_rollout_ref.actor.optim.override_optimizer_config="{eps: 1e-9}" \
     actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.diffusion_loss.clip_ratio=1e-4 \
     actor_rollout_ref.actor.diffusion_loss.adv_clip_max=5.0 \
     actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.01 \
+    actor_rollout_ref.actor.kl_loss_coef=0.0008 \
     actor_rollout_ref.actor.fsdp_config.fsdp_size=$FSDP_SIZE \
     actor_rollout_ref.actor.fsdp_config.reshard_after_forward=$RESHARD_AFTER_FORWARD \
     actor_rollout_ref.actor.fsdp_config.param_offload=$PARAM_OFFLOAD \
@@ -153,8 +158,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.noise_level=0.8 \
     actor_rollout_ref.rollout.algo.sde_type=cps \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[2,9]" \
-    actor_rollout_ref.rollout.algo.sde_contiguous=False \
+    actor_rollout_ref.rollout.algo.sde_window_range="[2,10]" \
+    actor_rollout_ref.rollout.algo.sde_contiguous=True \
     actor_rollout_ref.rollout.algo.sde_window_seed=42 \
     actor_rollout_ref.rollout.val_kwargs.pipeline.task=i2v \
     actor_rollout_ref.rollout.val_kwargs.pipeline.height=$HEIGHT \
@@ -183,7 +188,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.experiment_name=cosmos3_edge_i2v_videoalign_lora_v1 \
     "trainer.default_local_dir=$checkpoint_dir" \
     "trainer.validation_data_dir=$validation_dir" \
-    trainer.log_val_generations=8 \
+    trainer.log_val_generations=$LOG_VAL_GENERATIONS \
     trainer.video_fps=$VIDEO_FPS \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=$NUM_GPUS \

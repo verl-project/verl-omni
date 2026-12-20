@@ -1,6 +1,6 @@
 # Train Cosmos3 with FlowGRPO (V1 Sync Trainer)
 
-Last updated: 12/19/2026
+Last updated: 12/20/2026
 
 Online LoRA FlowGRPO recipes for NVIDIA Cosmos3 visual world models covering
 Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
@@ -14,7 +14,7 @@ Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
 
 | Checkpoint | Params | T2I | First-Frame I2V | Status |
 | --- | ---: | --- | --- | --- |
-| `nvidia/Cosmos3-Edge` | 4B | `512x512`, `shift=3.0`, `sde` | `480x832`, `shift=12.0`, `cps` | T2I converged (4x B200, 120 steps); I2V parity/training qualified (1x H100), multi-step convergence in progress |
+| `nvidia/Cosmos3-Edge` | 4B | `512x512`, `shift=3.0`, `sde` | `480x832`, `shift=12.0`, `cps` | T2I & First-Frame I2V converged (4x B200: 120-step T2I, 60-step I2V) |
 | `nvidia/Cosmos3-Nano` | 16B | `1024x1024`, `shift=3.0`, `sde` | `720x1280`, `shift=10.0`, `cps` | Pending qualification |
 | `nvidia/Cosmos3-Super-Text2Image` | 64B | `1024x1024`, `shift=3.0`, `sde` | Unsupported (rejected) | Pending qualification |
 | `nvidia/Cosmos3-Super` | 64B | `1024x1024`, `shift=3.0`, `sde` | `720x1280`, `shift=10.0`, `cps` | Pending qualification |
@@ -71,7 +71,11 @@ MODEL_PATH=/path/to/Cosmos3-Edge \
 
 ### Cosmos3-Edge (4B) First-Frame I2V with VideoAlign
 
-Download `KlingTeam/VideoReward` (providing `checkpoint-11352/model.pth`) and
+Default launcher settings match the verified 60-step 4x B200 convergence run
+(`480x832`, 25 frames @ 24 fps, `batch=8`, `n=12`, `lora_rank=64`, `lora_alpha=128`,
+`lora_dtype=float32`, `global_std=True`, cosine `lr=8e-5`, `kl_loss_coef=0.0008`,
+`sde_type=cps`, contiguous `sde_window_range="[2,10]"`). Download
+`KlingTeam/VideoReward` (providing `checkpoint-11352/model.pth`) and
 `Qwen/Qwen2-VL-2B-Instruct`, then run:
 
 ```bash
@@ -80,6 +84,10 @@ VIDEOALIGN_MODEL_PATH=/path/to/VideoReward/checkpoint-11352/model.pth \
 VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
     bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh
 ```
+
+On 180 GB B200 GPUs you may pass `ENABLE_GRADIENT_CHECKPOINTING=False` (`34.23 GiB`
+peak VRAM per GPU). On a single 80 GB GPU, pass `NUM_GPUS=1 VIDEOALIGN_DEVICES=[0]
+PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True`.
 
 ## Cosmos3-Edge (4B) Convergence & Qualification Summary
 
@@ -101,7 +109,27 @@ Verified with `run_cosmos3_edge_t2i_pickscore_lora_v1.sh` defaults on
 | `critic/rewards/std_mean` (`N=16`) | `0.0188` | `0.0158` | Mean `0.0210` (no diversity collapse) |
 | Throughput & Peak VRAM | — | — | **`71.55 s/step`** (`2h 28m` total), **`19.40 GiB / 179.06 GiB`** per GPU |
 
-### Parity & First-Frame I2V Qualification (1x NVIDIA H100 80 GB)
+### First-Frame I2V VideoAlign Convergence (4x NVIDIA B200 180 GB, 60 steps / 5,760 clips)
+
+Verified with `run_cosmos3_edge_i2v_videoalign_lora_v1.sh` defaults
+(`ENABLE_GRADIENT_CHECKPOINTING=False`) on an image-disjoint VBench-I2V split
+(`436` train / `24` unseen val pairs, `seed=42`, `KlingTeam/VideoReward` calibrated
+`means=[3.6757, 1.1646, 2.8105]`, `stds=[2.2476, 1.3811, 2.5121]`,
+`weights=[0.34, 0.33, 0.33]`, `ATTN_BACKEND=native`, `ROLLOUT_ATTN_BACKEND=TORCH_SDPA`):
+
+| Metric | Step 0 / Early | Step 60 | Aggregate / Notes |
+| --- | ---: | ---: | --- |
+| Held-out Val VideoAlign Mean (24 unseen prompts, 20-step ODE) | `+0.92570` | **`+0.96891`** | **`+0.04321`** (peak at step 60; `2.92x` un-tuned `cps` baseline) |
+| Held-out Val VideoAlign Median (24 unseen prompts) | `+0.77802` | **`+0.85803`** | **`+0.08001`** (`15 / 24` wins at s60; up to `17 / 24` at s50) |
+| Train VideoAlign (96 clips/step, 10-step MA) | `+0.7543` (s1–10) | **`+0.8401`** (s51–60) | **`+0.0858`** (`Epoch 0 +0.8311 → Epoch 1 +0.8610`) |
+| Offline Decomposed `MQ_z` / `TA_z` / `VQ_z` (`.mp4` re-scored) | `+0.831 / +0.726 / +0.441` | **`+0.889 / +0.758 / +0.404`** | `ΔMQ +0.058`, `ΔTA +0.033`; zero artifact collapse |
+| Motion Anti-Hacking (Farneback Flow / Frame-0 PSNR) | `1.676` / `19.94 dB` | **`1.717`** / **`19.94 dB`** | **`+2.4%` richer motion**, `0.00 dB` first-frame drift |
+| `rollout_corr/logprob_abs_diff_mean` & `ppl_ratio` | `0.000009` / `1.000009` | `0.000052` / `1.000052` | Mean **`0.000063`** (max `0.000195`), `ppl_ratio` mean `1.000062` |
+| `critic/rewards/std_mean` (`N=12`) & nonfinite steps | `0.1091` / `0` | `0.1158` / `0` | Mean `0.1103` (`0%` zero-std), **`0 / 60`** nonfinite |
+| Final LoRA Spectral Norm (`s_max`) | `0.0000` | Mean `0.0849` (max `0.1303`) | Balanced across all 112 M1 allowlist modules |
+| Throughput & Peak VRAM | — | — | **`137.18 s/step`** (`~2h 20m` total), **`34.23 GiB / 179.06 GiB`** per GPU |
+
+### Parity & Early Qualification (1x NVIDIA H100 80 GB)
 
 Verified on `nvidia/Cosmos3-Edge@09e9b1216e26`:
 
@@ -123,8 +151,10 @@ Verified on `nvidia/Cosmos3-Edge@09e9b1216e26`:
 - **Tokenizer path:** Always point `actor_rollout_ref.model.tokenizer_path` to
   `<checkpoint>/text_tokenizer` so `chat_template.jinja` loads cleanly.
 - **FP32 LoRA master weights:** Keep `actor_rollout_ref.model.lora_dtype=float32`
-  with `lora_alpha == lora_rank` to prevent BF16 LoRA ratcheting and preserve
-  rollout-to-actor parity alongside Cosmos3's `_keep_in_fp32_modules=["time_embedder"]`.
+  to prevent BF16 LoRA ratcheting and preserve rollout-to-actor parity alongside
+  Cosmos3's `_keep_in_fp32_modules=["time_embedder"]` (`lora_alpha=64, lr=1e-4`
+  for T2I SDE; `lora_alpha=128, lr=8e-5, global_std=True` for I2V CPS keep
+  effective `ΔW` spectral norm in the `~0.085–0.09` trust region).
 - **Unbatched Diffusers replay:** `Cosmos3OmniTransformer` expects unbatched
   `B=1` inputs; keep `ppo_micro_batch_size_per_gpu=1` and
   `ulysses_sequence_parallel_size=1`.
