@@ -285,6 +285,7 @@ actor_rollout_ref:
       enable: false
     engine_kwargs:
       vllm_omni: {}
+    trajectory_gpu_publish_max_bytes: 0
     enable_prompt_embed_cache: false
     prompt_embed_cache_size: 32
     enable_prompt_embed_cache_routing_affinity: false

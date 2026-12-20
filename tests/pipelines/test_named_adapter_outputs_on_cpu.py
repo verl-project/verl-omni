@@ -13,6 +13,7 @@
 # limitations under the License.
 """Real postprocessors, request batching and step-decode paths share one artifact contract."""
 
+import asyncio
 import importlib
 import json
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ from verl_omni.pipelines.rollout_media import (
     artifacts_from_fields,
     select_artifact,
 )
+from verl_omni.utils.trajectory_transport import PUBLISHED_TRAJECTORY, TRAJECTORY_RECEIVER
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
 
 
@@ -553,7 +555,7 @@ def _wan_forward_preview(monkeypatch, sampling_kwargs, interpolation):
     return output
 
 
-def _ltx_forward_preview(monkeypatch, sampling_kwargs, output_type="pt", requested=None):
+def _ltx_forward_preview(monkeypatch, sampling_kwargs, output_type="pt", requested=None, receiver=None):
     from vllm_omni.diffusion.models.ltx2.pipeline_ltx2 import LTX2Pipeline
 
     from verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter import LTX23PipelineWithLogProb
@@ -573,7 +575,7 @@ def _ltx_forward_preview(monkeypatch, sampling_kwargs, output_type="pt", request
     latent = torch.ones(1, 4, 2, 4, 6)
     audio_latent = torch.ones(1, 2, 3, 4)
     trajectory = torch.ones(1, 2, 4, 8)
-    pipeline._flow_grpo_trajectory = {"all_latents": trajectory}
+    pipeline._flow_grpo_trajectory = {"all_latents": trajectory, "all_next_latents": trajectory + 1}
 
     decode_types = []
 
@@ -592,13 +594,16 @@ def _ltx_forward_preview(monkeypatch, sampling_kwargs, output_type="pt", request
         request_id="ltx-fps",
         prompt={"prompt_ids": [1, 2]},
         sampling_params=OmniDiffusionSamplingParams(
-            output_type=output_type, extra_args={"requested_outputs": requested or []}, **sampling_kwargs
+            output_type=output_type,
+            extra_args={"requested_outputs": requested or [], TRAJECTORY_RECEIVER: receiver},
+            **sampling_kwargs,
         ),
     )
     output = pipeline.forward(DiffusionRequestBatch(requests=[request]))
     expected_decode = output_type != "latent" or bool(set(requested or ()) & {"video_preview", "audio"})
     assert decode_types == ["pt" if expected_decode else "latent"]
-    torch.testing.assert_close(output.trajectory_latents, trajectory)
+    if PUBLISHED_TRAJECTORY not in output.output["metadata"]:
+        torch.testing.assert_close(output.trajectory_latents, trajectory)
     return output
 
 
@@ -652,6 +657,64 @@ def test_ltx_latent_forward_preserves_independent_audio_decode(monkeypatch, requ
     assert header["primary"] == "video_latent"
     assert ("audio" in header["specs"]) == decode
     assert ("video_preview" in header["specs"]) == decode
+
+
+def test_ltx_gpu_publication_preserves_rollout_replay_fields(monkeypatch):
+    from vllm_omni.diffusion.ipc import pack_diffusion_output_shm, unpack_diffusion_output_shm
+
+    from verl_omni.pipelines.ltx2_flow_grpo import vllm_omni_rollout_adapter as ltx
+    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_diffusion_strategy as strategy_module
+
+    receiver = {"endpoint": ["local", 123, 456, "gpu"], "pid": 1, "max_bytes": 4 * 1024**2}
+    fallback = _ltx_forward_preview(monkeypatch, {"fps": 30}, receiver=receiver)
+    assert PUBLISHED_TRAJECTORY not in fallback.output["metadata"]
+    assert fallback.trajectory_latents.device.type == "cpu"
+    publication = {"key": "gpu-key"}
+    published = {}
+
+    def publish(fields, advertised):
+        assert advertised == receiver
+        published.update(fields)
+        return publication
+
+    monkeypatch.setattr(ltx, "publish_trajectory", publish)
+    output = _ltx_forward_preview(monkeypatch, {"fps": 30}, receiver=receiver)
+    assert output.trajectory_latents is None
+    assert output.output["metadata"]["rl"]["all_next_latents"] is None
+    assert output.output["metadata"][PUBLISHED_TRAJECTORY] == publication
+    pack_diffusion_output_shm(output)
+    unpack_diffusion_output_shm(output)
+
+    async def generate(*, prompt, request_id, sampling_params_list):
+        assert sampling_params_list[-1].extra_args[TRAJECTORY_RECEIVER] == receiver
+        yield _format(output, "LTX2Pipeline", request_id=request_id)
+
+    monkeypatch.setattr(strategy_module, "trajectory_receiver", lambda max_bytes: receiver)
+    receive = MagicMock(return_value=published.copy())
+    monkeypatch.setattr(strategy_module, "receive_trajectory", receive)
+    strategy = DiffusionStrategy(
+        SimpleNamespace(
+            global_steps=1,
+            model_config=None,
+            engine=SimpleNamespace(generate=generate),
+            config=SimpleNamespace(
+                trajectory_gpu_publish_max_bytes=4096,
+                tensor_model_parallel_size=1,
+                data_parallel_size=1,
+                pipeline_model_parallel_size=1,
+            ),
+        )
+    )
+    strategy._supports_gpu_trajectory_publication = True
+    params = [OmniDiffusionSamplingParams(extra_args={})]
+    restored = asyncio.run(strategy.run_generation({}, params, "ltx", None, 0))
+    receive.assert_called_once_with(publication, receiver)
+    assert PUBLISHED_TRAJECTORY not in restored.multimodal_output["metadata"]
+    actual = strategy.process_output(restored, None, {"output_type": "pt"})
+    expected = strategy.process_output(_format(fallback, "LTX2Pipeline"), None, {"output_type": "pt"})
+    assert list(actual.extra_fields) == list(expected.extra_fields)
+    for name in ("all_latents", "all_next_latents"):
+        torch.testing.assert_close(actual.extra_fields[name], expected.extra_fields[name], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("adapter", ["qwen", "sd3", "crd"])

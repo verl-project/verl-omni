@@ -42,6 +42,7 @@ from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+from verl_omni.utils.trajectory_transport import PUBLISHED_TRAJECTORY, TRAJECTORY_RECEIVER, publish_trajectory
 
 from .common import normalize_ltx_output_type
 from .rollout_prompt import LTX2PromptMixin
@@ -56,6 +57,7 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
     """Sample LTX-2.3 with CPS/SDE transitions and return joint log-probs."""
 
     supports_request_batch = False
+    supports_gpu_trajectory_publication = True
 
     diffusion_io_spec = DiffusionIOSpec(
         artifacts={
@@ -415,10 +417,16 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
             raise RuntimeError("LTX-2.3 rollout did not prepare prompt connector outputs.")
 
         audio_sample_rate = self.vocoder.config.output_sampling_rate if self._artifact_decode else None
+        latents = self._flow_grpo_trajectory.get("all_latents")
+        next_latents = self._flow_grpo_trajectory.get("all_next_latents")
+        publication = publish_trajectory(
+            {"all_latents": latents, "all_next_latents": next_latents},
+            (request.sampling_params.extra_args or {}).get(TRAJECTORY_RECEIVER),
+        )
         result = rollout_output(
             media=(video, audio),
             media_key="video",
-            trajectory_latents=self._flow_grpo_trajectory.get("all_latents"),
+            trajectory_latents=latents if publication is None else None,
             trajectory_log_probs=self._flow_grpo_trajectory.get("all_log_probs"),
             trajectory_timesteps=self._flow_grpo_trajectory.get("all_timesteps"),
             prompt_embeddings={
@@ -430,12 +438,13 @@ class LTX23PipelineWithLogProb(LTX2Pipeline, LTX2PromptMixin):
                 "negative_prompt_embeds_mask": prompt_context.negative_connector_attention_mask,
             },
             rl={
-                "all_next_latents": self._flow_grpo_trajectory.get("all_next_latents"),
+                "all_next_latents": next_latents if publication is None else None,
                 "video_seq_len": self._flow_grpo_trajectory.get("video_seq_len"),
                 "condition_image_latents": self._flow_grpo_trajectory.get("condition_image_latents"),
                 "audio": audio,
                 "audio_sample_rate": audio_sample_rate,
             },
+            metadata={PUBLISHED_TRAJECTORY: publication} if publication is not None else None,
             to_cpu=True,
         )
         self._current_timestep = None

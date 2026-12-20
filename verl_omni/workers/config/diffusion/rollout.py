@@ -189,6 +189,9 @@ class DiffusionRolloutConfig(BaseConfig):
     # step-execution mode.
     step_execution: bool = False
 
+    # Per-worker byte limit for one GPU-resident trajectory publication. Zero disables it.
+    trajectory_gpu_publish_max_bytes: int = 0
+
     enable_prompt_embed_cache: bool = False
     prompt_embed_cache_size: int = 32
     enable_prompt_embed_cache_routing_affinity: bool = False
@@ -259,6 +262,8 @@ class DiffusionRolloutConfig(BaseConfig):
 
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        if self.trajectory_gpu_publish_max_bytes < 0:
+            raise ValueError("trajectory_gpu_publish_max_bytes must be nonnegative.")
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":
