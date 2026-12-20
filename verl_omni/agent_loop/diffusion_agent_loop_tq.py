@@ -217,10 +217,10 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         publication.seal(session_id, result)
 
     @staticmethod
-    async def _rollback_trajectory_keys(keys: list[str], partition_id: str, *, propagate_cancel: bool = False) -> None:
+    async def _rollback_trajectory_keys(keys: list[str], partition_id: str) -> None:
         if not keys:
             return
-        _result, rollback_error, cancellation = await settle_owned(
+        _result, rollback_error, _cancellation = await settle_owned(
             tq.async_kv_clear(keys=keys, partition_id=partition_id)
         )
         if rollback_error is not None:
@@ -230,8 +230,6 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 partition_id,
                 rollback_error,
             )
-        if propagate_cancel and cancellation is not None:
-            raise cancellation
 
     @staticmethod
     async def _confirm_prompt_uncommitted(uid: str, partition_id: str) -> bool:
@@ -241,14 +239,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         prompt_tag = listing.get(partition_id, {}).get(uid)
         return isinstance(prompt_tag, dict) and prompt_tag.get("status") in ("pending", "running")
 
-    async def _begin_prompt_publication(
-        self, uid: str, partition_id: str, *, validate: bool, n: int
-    ) -> tuple[PromptPublication, bool]:
-        publication = PromptPublication(
-            uid=uid,
-            expected_count=n,
-            allow_partial=self._allows_partial_groups(validate=validate),
-        )
+    async def _begin_prompt_publication(self, uid: str, partition_id: str) -> bool:
         is_retry = self._record_prompt_attempt(partition_id, uid)
         running_meta = await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
         prior_tags = getattr(running_meta, "tags", None)
@@ -256,11 +247,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             is_retry = is_retry or any(
                 k in prior_tags[0] for k in (TAG_PUBLICATION_VERSION, TAG_PUBLICATION_ATTEMPT_ID)
             )
-        if is_retry:
-            await self._rollback_trajectory_keys(
-                [f"{uid}_{sid}_0" for sid in range(n)], partition_id, propagate_cancel=True
-            )
-        return publication, is_retry
+        return is_retry
 
     async def _abort_prompt_publication(
         self,
@@ -317,7 +304,16 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         try:
             config = self.rollout_config
             n = config.val_kwargs.n if validate else config.n
-            publication, is_retry = await self._begin_prompt_publication(uid, partition_id, validate=validate, n=n)
+            publication = PromptPublication(
+                uid=uid,
+                expected_count=n,
+                allow_partial=self._allows_partial_groups(validate=validate),
+            )
+            is_retry = await self._begin_prompt_publication(uid, partition_id)
+            if is_retry:
+                await await_owned(
+                    tq.async_kv_clear(keys=[f"{uid}_{sid}_0" for sid in range(n)], partition_id=partition_id)
+                )
             for session_id in range(n):
                 run_sampling_params = dict(sampling_params)
                 if validate:

@@ -300,20 +300,18 @@ def validate_committed_group(
     expected_count = prompt_tag[TAG_PUBLICATION_EXPECTED_COUNT]
     matched: dict[int, str] = {}
     for key, tag in row_tags.items():
+        if tag.get(TAG_PUBLICATION_ATTEMPT_ID) != attempt_id:
+            continue
+        sid = tag.get(TAG_PUBLICATION_SESSION_ID)
         if (
             tag.get(TAG_PUBLICATION_VERSION) != PUBLICATION_SCHEMA_VERSION
             or tag.get(TAG_PUBLICATION_STATE) != PUBLICATION_STATE_SEALED
-            or tag.get(TAG_PUBLICATION_ATTEMPT_ID) != attempt_id
             or tag.get(TAG_PUBLICATION_EXPECTED_COUNT) != expected_count
+            or not _is_int(sid)
+            or sid not in target_set
+            or sid in matched
+            or key.rsplit("_", 2) != [uid, str(sid), "0"]
         ):
-            continue
-        sid = tag.get(TAG_PUBLICATION_SESSION_ID)
-        if not _is_int(sid) or sid not in target_set:
-            continue
-        parts = key.rsplit("_", 2)
-        if len(parts) != 3 or parts[0] != uid or parts[1] != str(sid) or not parts[2].isdigit():
-            continue
-        if sid in matched:
             return False, set(), all_keys
         matched[sid] = key
 

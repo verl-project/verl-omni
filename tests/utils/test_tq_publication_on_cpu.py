@@ -396,10 +396,16 @@ async def test_multi_put_failure_preput_step_check_and_shielded_cancellation_rol
     assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
     fake_tq.fail_on_batch_put = None
 
+    async def missing_step(self, *args, **kwargs):
+        del self, args, kwargs
+        return _output(step=None)
+
     fake_tq.batch_put_calls = 0
     fake_tq.seed_prompt("p2", step=1)
-    await _run(_make_worker(lambda self, *a, **kw: _output(step=None), n=2), "p2", step=None)
-    assert fake_tq.batch_put_calls == 0 and fake_tq.tags["train"]["p2"]["status"] == "failure"
+    await _run(_make_worker(missing_step, n=2), "p2", step=None)
+    assert fake_tq.batch_put_calls == 0
+    assert fake_tq.tags["train"]["p2"]["status"] == "failure"
+    assert fake_tq.tags["train"]["p2"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
 
     fake_tq.seed_prompt("p3", step=1)
     entered_put = asyncio.Event()
@@ -488,13 +494,32 @@ async def test_cross_worker_retry_clears_merged_fields_and_cancellation_stops_be
     assert "rm_scores" in fake_tq.fields["train"]["p1_0_0"]
     assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_PARTIAL
 
+    orig_clear = fake_tq.async_kv_clear
+    failed_clear_spawns = 0
+
+    async def failing_clear(*, keys, partition_id):
+        del keys, partition_id
+        raise RuntimeError("clear rpc failed")
+
+    async def should_not_spawn(self, *args, **kwargs):
+        nonlocal failed_clear_spawns
+        del self, args, kwargs
+        failed_clear_spawns += 1
+        return _output(step=2, reward=None)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", failing_clear)
+    await _run(_make_worker(should_not_spawn, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=2)
+    assert failed_clear_spawns == 0 and "rm_scores" in fake_tq.fields["train"]["p1_0_0"]
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
+    assert fake_tq.tags["train"]["p1"][TAG_PUBLICATION_SESSIONS] == []
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", orig_clear)
+
     await _run(_make_worker(attempt2, n=2, trainer_mode="sync", drop_incomplete=False), "p1", step=2)
     assert "rm_scores" not in fake_tq.fields["train"]["p1_0_0"]
     assert sorted(k for k in fake_tq.fields["train"] if k != "p1") == ["p1_0_0", "p1_1_0"]
 
     entered_clear, finish_clear = asyncio.Event(), asyncio.Event()
     spawned = 0
-    orig_clear = fake_tq.async_kv_clear
 
     async def gated_clear(*, keys, partition_id):
         entered_clear.set()
@@ -534,6 +559,9 @@ def test_manifest_validation_dapo_safety_and_empty_dataproto(monkeypatch):
     pub.seal(1)
     r0, r1 = pub.row_tag(0), pub.row_tag(1)
     committed = {"is_prompt": True, **pub.commit_tag(1)}
+    pub1 = PromptPublication("u1", 1, attempt_id="a2")
+    pub1.seal(0)
+    committed1, r0_single = {"is_prompt": True, **pub1.commit_tag(1)}, pub1.row_tag(0)
 
     assert validate_committed_group("u1", committed, {"u1_0_0": r0, "u1_1_0": r1}) == (
         True,
@@ -545,6 +573,8 @@ def test_manifest_validation_dapo_safety_and_empty_dataproto(monkeypatch):
         (committed, {"u1_0_0": r0, "u1_1_0": {**r1, TAG_PUBLICATION_ATTEMPT_ID: "other"}}),
         (committed, {"u1_0_0": r0, "u1_1_0": {}}),
         (committed, {"u1_0_0": r0, "u1_0_1": r0, "u1_1_0": r1}),
+        (committed, {"u1_0_1": r0, "u1_1_0": r1}),
+        (committed1, {"u1_0_1": r0_single}),
         (committed, {"u2_0_0": r0, "u1_1_0": r1}),
         (committed, {"u1_99_0": r0, "u1_1_0": r1}),
         ({"is_prompt": True, "status": "running", "global_steps": 1}, {"u1_0_0": {"status": "success"}}),
