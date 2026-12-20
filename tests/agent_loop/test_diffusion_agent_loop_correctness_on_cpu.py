@@ -883,9 +883,15 @@ async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
             release.set()
             await close
         assert finished.is_set() and all(task.cancelled() for task in tasks)
-        assert [call.kwargs for call in put.await_args_list] == [
-            {"key": uid, "partition_id": "train", "tag": {"status": "running"}} for uid in uids
-        ]
+        assert [
+            (call.kwargs["key"], call.kwargs["partition_id"], call.kwargs["tag"]["status"])
+            for call in put.await_args_list
+        ] == [(uid, "train", "running") for uid in uids]
+        assert all(
+            isinstance(call.kwargs["tag"].get("publication_writer_id"), str)
+            and call.kwargs["tag"]["publication_writer_id"]
+            for call in put.await_args_list
+        )
         write.assert_not_awaited()
     finally:
         release.set()

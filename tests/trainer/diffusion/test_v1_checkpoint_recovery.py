@@ -263,13 +263,13 @@ def test_sealed_publication_cross_worker_retry_and_empty_val_on_real_tq(initiali
     uid = uuid.uuid4().hex
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
 
-    def build_worker(mode: str, fn):
+    def build_worker(mode: str, fn, *, named: bool = False):
         w = object.__new__(worker_cls)
         w.background_tasks = set()
         w._fatal_reward_error = None
         w._attempted_prompts = None
         w.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2, seed=0))
-        w.async_reward_client = None
+        w.async_reward_client = SimpleNamespace(requires_drain=True) if named else None
         w.config = OmegaConf.create(
             {"trainer": {"v1": {"trainer_mode": mode, "sampler": {"drop_incomplete_groups": False}}}}
         )
@@ -335,6 +335,54 @@ def test_sealed_publication_cross_worker_retry_and_empty_val_on_real_tq(initiali
         data = tq_utils.diffusion_tq_batch_to_dataproto(batch_meta)
         assert len(data) == 2
         assert "rm_scores" not in data.batch.keys()
+
+        from verl_omni.agent_loop import diffusion_agent_loop_tq
+        from verl_omni.pipelines.rollout_media import ArtifactContractError
+
+        overlap_uid = uuid.uuid4().hex
+        tq.kv_batch_put(
+            keys=[overlap_uid], partition_id="train", tags=[{"is_prompt": True, "status": "pending", "global_steps": 1}]
+        )
+        real_kv_put = diffusion_agent_loop_tq.tq.async_kv_put
+
+        async def passthrough_put(*args, **kwargs):
+            return await real_kv_put(*args, **kwargs)
+
+        async def run_overlap() -> None:
+            started, release_old = asyncio.Event(), asyncio.Event()
+
+            async def old_aborting_attempt(self, sampling_params, *, session_id, **kwargs):
+                del self, sampling_params, session_id, kwargs
+                started.set()
+                await release_old.wait()
+                raise ArtifactContractError("superseded attempt entered abort")
+
+            old_worker = build_worker("colocate_async", old_aborting_attempt, named=True)
+            old_task = asyncio.create_task(
+                old_worker._run_prompt(
+                    prompt={"uid": overlap_uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+                    sampling_params={},
+                    trajectory={"step": 1, "validate": False},
+                    prompt_index=0,
+                )
+            )
+            await started.wait()
+            await build_worker("colocate_async", full_without_reward)._run_prompt(
+                prompt={"uid": overlap_uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+                sampling_params={},
+                trajectory={"step": 2, "validate": False},
+                prompt_index=0,
+            )
+            release_old.set()
+            await old_task
+            assert old_worker._fatal_reward_error == "superseded attempt entered abort"
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", passthrough_put)
+            asyncio.run(run_overlap())
+        assert replay.get_sampleable_count(global_steps=3, partition_id="train") == 1
+        overlap_meta, _ = replay.sample(global_steps=3, partition_id="train", batch_size=1)
+        assert len(tq_utils.diffusion_tq_batch_to_dataproto(overlap_meta)) == 2
     finally:
         existing = list(tq.kv_list("train").get("train", {}))
         if existing:

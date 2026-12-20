@@ -41,9 +41,9 @@ from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, Artif
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 from verl_omni.utils.tq_publication import (
-    TAG_PUBLICATION_ATTEMPT_ID,
-    TAG_PUBLICATION_VERSION,
     PromptPublication,
+    SupersededPublicationError,
+    rollback_trajectory_keys,
 )
 from verl_omni.workers.config.reward import named_streaming_enabled
 
@@ -216,40 +216,19 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             raise
         publication.seal(session_id, result)
 
-    @staticmethod
-    async def _rollback_trajectory_keys(keys: list[str], partition_id: str) -> None:
-        if not keys:
+    async def _cancel_prompt_tasks(self, tasks: list[asyncio.Task[Any]], *, named: bool) -> None:
+        if not tasks:
             return
-        _result, rollback_error, _cancellation = await settle_owned(
-            tq.async_kv_clear(keys=keys, partition_id=partition_id)
-        )
-        if rollback_error is not None:
-            logger.warning(
-                "Failed to roll back uncommitted trajectory keys %s in partition=%s: %s",
-                keys,
-                partition_id,
-                rollback_error,
-            )
+        for task in tasks:
+            task.cancel()
+        results, _err, _cancel = await settle_owned(asyncio.gather(*tasks, return_exceptions=True))
+        tasks.clear()
+        if named and isinstance(results, list):
+            for res in results:
+                if isinstance(res, ArtifactContractError) and self._fatal_reward_error is None:
+                    self._fatal_reward_error = str(res)
 
-    @staticmethod
-    async def _confirm_prompt_uncommitted(uid: str, partition_id: str) -> bool:
-        listing, error, _cancellation = await settle_owned(tq.async_kv_list(partition_id))
-        if error is not None or not isinstance(listing, dict):
-            return False
-        prompt_tag = listing.get(partition_id, {}).get(uid)
-        return isinstance(prompt_tag, dict) and prompt_tag.get("status") in ("pending", "running")
-
-    async def _begin_prompt_publication(self, uid: str, partition_id: str) -> bool:
-        is_retry = self._record_prompt_attempt(partition_id, uid)
-        running_meta = await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
-        prior_tags = getattr(running_meta, "tags", None)
-        if prior_tags and isinstance(prior_tags[0], Mapping):
-            is_retry = is_retry or any(
-                k in prior_tags[0] for k in (TAG_PUBLICATION_VERSION, TAG_PUBLICATION_ATTEMPT_ID)
-            )
-        return is_retry
-
-    async def _abort_prompt_publication(
+    async def _abort_prompt(
         self,
         uid: str,
         partition_id: str,
@@ -257,30 +236,87 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         publication: PromptPublication | None,
         tasks: list[asyncio.Task[Any]],
         pending_keys: list[str],
-        commit_dispatched: bool,
         named: bool,
         mark_failure: bool,
         stamp_attempt: bool,
     ) -> None:
-        if publication is not None and not mark_failure:
-            publication.abort_tag()
-        if tasks:
-            for task in tasks:
-                task.cancel()
-            results, _error, _cancel = await settle_owned(asyncio.gather(*tasks, return_exceptions=True))
-            tasks.clear()
-            if named and isinstance(results, list):
-                for res in results:
-                    if isinstance(res, ArtifactContractError) and self._fatal_reward_error is None:
-                        self._fatal_reward_error = str(res)
-        if commit_dispatched and not await self._confirm_prompt_uncommitted(uid, partition_id):
+        await self._cancel_prompt_tasks(tasks, named=named)
+        if publication is None:
+            await rollback_trajectory_keys(pending_keys, partition_id, tq_mod=tq)
+            if mark_failure:
+                await PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
             return
-        await self._rollback_trajectory_keys(pending_keys, partition_id)
-        if mark_failure:
-            failure_tag = (
-                publication.abort_tag(stamp_attempt=stamp_attempt) if publication is not None else {"status": "failure"}
-            )
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag=failure_tag)
+        await publication.abort(
+            tq,
+            pending_keys=pending_keys,
+            mark_failure=mark_failure,
+            stamp_attempt=stamp_attempt,
+        )
+
+    @staticmethod
+    def _derive_session_sampling_params(
+        sampling_params: Mapping[str, Any],
+        *,
+        session_id: int,
+        n: int,
+        validate: bool,
+        prompt_index: int,
+        rollout_base_seed: int | None,
+    ) -> dict[str, Any]:
+        run_sampling_params = dict(sampling_params)
+        if validate:
+            if run_sampling_params.get("seed") is not None:
+                run_sampling_params["seed"] = derive_validation_seed(run_sampling_params["seed"], session_id)
+            elif n > 1:
+                run_sampling_params["seed"] = secrets.randbits(63)
+        elif rollout_base_seed is not None:
+            # Seed from the position among the step's prompts (v0
+            # semantics): each worker only sees a chunk of the batch, so
+            # a chunk-local position would reuse the same seed offsets
+            # in every worker and roll out duplicated noise.
+            run_sampling_params["seed"] = derive_rollout_seed(rollout_base_seed, prompt_index * n + session_id)
+        else:
+            # Unseeded training sessions still need explicit, diverse
+            # seeds: vLLM-Omni fills absent request seeds with
+            # random.randint in the engine-server process, where
+            # Ray-forked replicas share RNG state and unseeded requests
+            # routed to different replicas would collide bit-exactly.
+            run_sampling_params["seed"] = secrets.randbits(63)
+        return run_sampling_params
+
+    async def _publish_prompt_outputs(
+        self,
+        outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
+        *,
+        uid: str,
+        validate: bool,
+        publication: PromptPublication,
+        pending_keys: list[str],
+        prompt: Mapping[str, Any],
+        sampling_params: Mapping[str, Any],
+        trajectory: dict[str, Any],
+    ) -> bool:
+        if publication.is_retry:
+            await publication.clear_retry_keys(tq)
+        if not outputs:
+            return await publication.commit(None, tq)
+        group_version = await self._write_trajectories_to_tq(
+            outputs,
+            uid=uid,
+            trajectory=trajectory,
+            validate=validate,
+            global_steps=sampling_params.get("global_steps"),
+            publication=publication,
+            pending_keys=pending_keys,
+            **{k: v for k, v in prompt.items() if k not in {"uid", "global_steps"}},
+        )
+        written_keys = tuple(pending_keys) or tuple(f"{uid}_{sid}_0" for sid, _out in outputs)
+        if not pending_keys:
+            pending_keys.extend(written_keys)
+        # Replay counts training iterations: model version v is current at step v + 1.
+        await publication.commit(group_version, tq, written_keys=written_keys)
+        pending_keys.clear()
+        return True
 
     async def _run_prompt(
         self,
@@ -296,11 +332,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         partition_id = "val" if validate else "train"
         named = self.async_reward_client is not None and self.async_reward_client.requires_drain
         publication: PromptPublication | None = None
-        is_retry = False
         tasks: list[asyncio.Task[Any]] = []
         pending_keys: list[str] = []
         write_attempted = False
-        commit_dispatched = False
         try:
             config = self.rollout_config
             n = config.val_kwargs.n if validate else config.n
@@ -308,42 +342,29 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 uid=uid,
                 expected_count=n,
                 allow_partial=self._allows_partial_groups(validate=validate),
+                partition_id=partition_id,
             )
-            is_retry = await self._begin_prompt_publication(uid, partition_id)
-            if is_retry:
-                await await_owned(
-                    tq.async_kv_clear(keys=[f"{uid}_{sid}_0" for sid in range(n)], partition_id=partition_id)
-                )
+            await publication.begin(tq, seen_retry=self._record_prompt_attempt(partition_id, uid))
             for session_id in range(n):
-                run_sampling_params = dict(sampling_params)
-                if validate:
-                    if run_sampling_params.get("seed") is not None:
-                        run_sampling_params["seed"] = derive_validation_seed(run_sampling_params["seed"], session_id)
-                    elif n > 1:
-                        run_sampling_params["seed"] = secrets.randbits(63)
-                elif rollout_base_seed is not None:
-                    # Seed from the position among the step's prompts (v0
-                    # semantics): each worker only sees a chunk of the batch, so
-                    # a chunk-local position would reuse the same seed offsets
-                    # in every worker and roll out duplicated noise.
-                    run_sampling_params["seed"] = derive_rollout_seed(rollout_base_seed, prompt_index * n + session_id)
-                else:
-                    # Unseeded training sessions still need explicit, diverse
-                    # seeds: vLLM-Omni fills absent request seeds with
-                    # random.randint in the engine-server process, where
-                    # Ray-forked replicas share RNG state and unseeded requests
-                    # routed to different replicas would collide bit-exactly.
-                    run_sampling_params["seed"] = secrets.randbits(63)
-                task = asyncio.create_task(
-                    self._run_and_seal_session(
-                        publication,
-                        session_id,
-                        run_sampling_params,
-                        trajectory=trajectory,
-                        prompt=prompt,
+                run_sampling_params = self._derive_session_sampling_params(
+                    sampling_params,
+                    session_id=session_id,
+                    n=n,
+                    validate=validate,
+                    prompt_index=prompt_index,
+                    rollout_base_seed=rollout_base_seed,
+                )
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_and_seal_session(
+                            publication,
+                            session_id,
+                            run_sampling_params,
+                            trajectory=trajectory,
+                            prompt=prompt,
+                        )
                     )
                 )
-                tasks.append(task)
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
             tasks.clear()
@@ -356,35 +377,26 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             # replay buffer waits for the whole group anyway, so per-session
             # puts serialize the gen tail (64 -> 16 puts at rollout.n=4).
             outputs = publication.pop_buffered_outputs()
-            if outputs:
-                write_attempted = True
-                group_version = await self._write_trajectories_to_tq(
-                    outputs,
-                    uid=uid,
-                    trajectory=trajectory,
-                    validate=validate,
-                    global_steps=sampling_params.get("global_steps"),
-                    publication=publication,
-                    **{k: v for k, v in prompt.items() if k not in {"uid", "global_steps"}},
-                )
-                pending_keys = [f"{uid}_{session_id}_0" for session_id, _output in outputs]
-                # Replay counts training iterations: model version v is current at step v + 1.
-                tag = publication.commit_tag(group_version)
-                commit_dispatched = True
-                await tq.async_kv_put(key=uid, partition_id=partition_id, tag=tag)
-                pending_keys = []
-            else:
-                await tq.async_kv_put(
-                    key=uid, partition_id=partition_id, tag=publication.abort_tag(stamp_attempt=is_retry)
-                )
+            write_attempted = bool(outputs)
+            await self._publish_prompt_outputs(
+                outputs,
+                uid=uid,
+                validate=validate,
+                publication=publication,
+                pending_keys=pending_keys,
+                prompt=prompt,
+                sampling_params=sampling_params,
+                trajectory=trajectory,
+            )
+        except SupersededPublicationError:
+            return
         except asyncio.CancelledError:
-            await self._abort_prompt_publication(
+            await self._abort_prompt(
                 uid,
                 partition_id,
                 publication=publication,
                 tasks=tasks,
                 pending_keys=pending_keys,
-                commit_dispatched=commit_dispatched,
                 named=named,
                 mark_failure=False,
                 stamp_attempt=False,
@@ -394,16 +406,15 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             logger.exception(f"Error in _run_prompt for uid={uid}: {e}")
             if named and isinstance(e, ArtifactContractError) and self._fatal_reward_error is None:
                 self._fatal_reward_error = str(e)
-            await self._abort_prompt_publication(
+            await self._abort_prompt(
                 uid,
                 partition_id,
                 publication=publication,
                 tasks=tasks,
                 pending_keys=pending_keys,
-                commit_dispatched=commit_dispatched,
                 named=named,
                 mark_failure=True,
-                stamp_attempt=is_retry or write_attempted,
+                stamp_attempt=(publication is not None and publication.is_retry) or write_attempted,
             )
 
     async def _run_agent_loop(
@@ -459,22 +470,35 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         *,
         partition_id: str,
         validate: bool,
+        publication: PromptPublication | None = None,
+        pending_keys: list[str] | None = None,
     ) -> None:
         capture_dir = None if validate else os.getenv(CAPTURE_DIR_ENV)
         put_batch = tq.async_kv_batch_put
         if capture_dir:
             put_batch = partial(put_with_rollout_probe, put_batch, directory=capture_dir)
-        potentially_written_keys: list[str] = []
+        tracked_keys = pending_keys if pending_keys is not None else []
         try:
             for group_rows in rows.values():
                 keys = [key for key, _field, _tag in group_rows]
+                if publication is not None:
+                    await publication.prepare_row_put(tq, keys)
                 fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
                 tags = [tag for _key, _field, tag in group_rows]
                 # Track keys before awaiting so a mid-flight error or cancellation rolls back partial writes.
-                potentially_written_keys.extend(keys)
-                await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
-        except BaseException:
-            await self._rollback_trajectory_keys(potentially_written_keys, partition_id)
+                tracked_keys.extend(keys)
+                put_meta = await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+                put_fields = getattr(put_meta, "fields", None)
+                if (
+                    publication is not None
+                    and isinstance(put_fields, list)
+                    and put_fields
+                    and not set(put_fields).issubset(fields.keys())
+                ):
+                    raise RuntimeError(f"Stale fields merged into trajectory rows {keys!r}")
+        except BaseException as exc:
+            if pending_keys is None and not isinstance(exc, SupersededPublicationError):
+                await rollback_trajectory_keys(tracked_keys, partition_id, tq_mod=tq)
             raise
 
     async def _write_trajectories_to_tq(
@@ -486,6 +510,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         validate: bool,
         global_steps: int | None = None,
         publication: PromptPublication | None = None,
+        pending_keys: list[str] | None = None,
         **kwargs,
     ) -> int | None:
         """Write a prompt's finished sessions and return their oldest model version."""
@@ -563,7 +588,13 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         group_version = self._resolve_group_version(
             rows, uid=uid, require_int=publication is not None and publication.is_complete
         )
-        await self._put_sealed_row_groups(rows, partition_id=partition_id, validate=validate)
+        await self._put_sealed_row_groups(
+            rows,
+            partition_id=partition_id,
+            validate=validate,
+            publication=publication,
+            pending_keys=pending_keys,
+        )
         return group_version
 
 

@@ -11,7 +11,51 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sealed candidate publication and manifest-based group readiness for TransferQueue."""
+"""Sealed candidate publication and manifest-based group readiness for TransferQueue.
+
+Scheduling, writer ownership, and readiness rules:
+- ``PolicyGradientDiffusionTrainerV1`` mints fresh ``uuid4`` prompt UIDs per generation or
+  validation batch (``_fetch_one_gen_batch``, ``_validate``) and only re-dispatches existing
+  ``(partition_id, uid)`` keys in ``_reissue_inflight_prompts`` once in ``fit()`` before the
+  training loop on checkpoint-restored ``train`` keys that no live worker is executing. Because
+  ``DiffusionAgentLoopWorkerTQ.generate_sequences`` spawns background ``_run_prompt`` tasks
+  without a per-key TransferQueue lock, each attempt claims ``publication_writer_id`` (equal to
+  ``publication_attempt_id``) with ``status="running"`` and fences retry clears, trajectory puts,
+  commit puts, and abort puts against superseded writers.
+- ``PromptPublication`` buffers sealed candidate payloads in worker memory and writes the prompt
+  manifest only after all eligible ``{uid}_{session}_0`` puts succeed and remain intact.
+- Strict training modes (``colocate_async``, ``separate_async``, and ``sync`` with
+  ``trainer.v1.sampler.drop_incomplete_groups=true``) set ``require_complete_groups=True``
+  (``allow_partial=False`` on ``partition_id="train"``): only ``status="finished"`` +
+  ``publication_state="committed"`` groups with all ``0..expected_count - 1`` canonical
+  ``{uid}_{session}_0`` rows matching ``publication_attempt_id`` become sampleable.
+- Validation (``partition_id="val"``) and default ``sync`` training
+  (``drop_incomplete_groups=false``) set ``allow_partial=True``: default ``sync`` dispatches
+  ``train_batch_size`` prompts without the ``drop_incomplete_groups`` eviction/refill loop, so
+  ``status="failure"`` + ``publication_state="partial"`` groups remain sampleable with their
+  manifest-listed surviving ``{uid}_{session}_0`` subset. Zero-survivor groups mark
+  ``status="failure"`` (unstamped on a first attempt with no row puts, or
+  ``publication_state="failed"`` with ``publication_sessions=[]`` on retries and post-put
+  aborts) and admit zero rows.
+- Single-survivor (``1`` of ``rollout.n``) behavior in default ``sync``:
+  - ``ReplayBuffer`` records ``status="failure"`` groups in ``failure_keys``, bypassing
+    ``finished_keys``-only DAPO group filtering.
+  - Policy-gradient updates (Flow-GRPO, Dance-GRPO, Flow-DPPO, GRPO-Guard) pad missing slots in
+    ``_balance_batch`` (``_balance_is_pad`` excluded from statistics and zeroed) and center the
+    sole survivor against its own group mean (``advantage = 0.0``, zero policy-gradient signal).
+  - Direct-preference updates do not run ``_balance_batch``: ``DGPO``, ``CRD``, and
+    ``DiffusionART`` reject ``drop_incomplete_groups=false`` during config validation; Online
+    DPO skips groups with fewer than two candidates (raising ``RuntimeError`` if zero pairs
+    remain across the batch); ``AWM`` centers the survivor to ``advantage = 0.0`` (zeroing
+    ``policy_loss`` while keeping KL terms active, with no ``reward_prob``); ``OmniNFT`` centers
+    the survivor to ``advantage = 0.0`` (``reward_prob = 0.5``, zero reward-term signal while
+    retaining contraction toward ``old`` and ``ref_kl_loss``); ``DiffusionNFT`` does the same
+    when ``len(rewards) > 1`` across the batch (or ``global_std=false``), whereas under default
+    ``global_std=true`` its ``torch.std(rewards)`` (``correction=1``) yields ``NaN`` if a single
+    survivor is the only row in the entire batch. Any dropped rows or skipped pairs in Online
+    DPO, ``DiffusionNFT``, ``OmniNFT``, or ``AWM`` also shrink ``len(data)``, failing actor
+    mini-batch or DP divisibility whenever the surviving count no longer divides evenly.
+"""
 
 from __future__ import annotations
 
@@ -19,12 +63,15 @@ import logging
 import os
 import secrets
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+import ray
 import transfer_queue as tq
 from transfer_queue import KVBatchMeta
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+
+from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -32,6 +79,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 PUBLICATION_SCHEMA_VERSION = 1
 TAG_PUBLICATION_VERSION = "publication_version"
 TAG_PUBLICATION_ATTEMPT_ID = "publication_attempt_id"
+TAG_PUBLICATION_WRITER_ID = "publication_writer_id"
 TAG_PUBLICATION_STATE = "publication_state"
 TAG_PUBLICATION_EXPECTED_COUNT = "publication_expected_count"
 TAG_PUBLICATION_SESSIONS = "publication_sessions"
@@ -45,12 +93,16 @@ PUBLICATION_STATE_FAILED = "failed"
 _VERSIONED_TAG_KEYS = (
     TAG_PUBLICATION_VERSION,
     TAG_PUBLICATION_ATTEMPT_ID,
+    TAG_PUBLICATION_WRITER_ID,
     TAG_PUBLICATION_STATE,
     TAG_PUBLICATION_EXPECTED_COUNT,
     TAG_PUBLICATION_SESSIONS,
     TAG_PUBLICATION_SESSION_ID,
 )
 _UNSET = object()
+_DEFAULT_ASYNC_KV_LIST = tq.async_kv_list
+_DEFAULT_ASYNC_KV_PUT = tq.async_kv_put
+_DEFAULT_ASYNC_KV_CLEAR = tq.async_kv_clear
 
 __all__ = [
     "PUBLICATION_SCHEMA_VERSION",
@@ -64,13 +116,20 @@ __all__ = [
     "TAG_PUBLICATION_SESSION_ID",
     "TAG_PUBLICATION_STATE",
     "TAG_PUBLICATION_VERSION",
+    "TAG_PUBLICATION_WRITER_ID",
     "PromptPublication",
     "SealedReplayBuffer",
     "SealedReplayBufferAsync",
+    "SupersededPublicationError",
+    "rollback_trajectory_keys",
     "trajectory_uid_from_key",
     "validate_committed_group",
     "validate_publication_version",
 ]
+
+
+class SupersededPublicationError(Exception):
+    """Raised when a newer attempt or consumer takes ownership of a prompt key."""
 
 
 def trajectory_uid_from_key(key: str) -> str:
@@ -87,6 +146,66 @@ def _is_token(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and "_" not in value
 
 
+def _row_has_single_writer(tag: Mapping[str, Any], attempt_id: str) -> bool:
+    prefix = f"{TAG_PUBLICATION_WRITER_ID}:"
+    writers = [k for k in tag if isinstance(k, str) and k.startswith(prefix)]
+    return not writers or writers == [f"{prefix}{attempt_id}"]
+
+
+def _use_live_tq(tq_mod: Any) -> bool:
+    return (
+        tq_mod.async_kv_put is _DEFAULT_ASYNC_KV_PUT
+        and tq_mod.async_kv_list is _DEFAULT_ASYNC_KV_LIST
+        and getattr(tq_mod.interface, "_TQ_CLIENT", None) is not None
+    )
+
+
+async def _read_partition_tags(
+    tq_mod: Any, keys: list[str], partition_id: str
+) -> tuple[str, dict[str, Mapping[str, Any]]]:
+    if tq_mod.async_kv_list is not _DEFAULT_ASYNC_KV_LIST:
+        listing, error, _cancel = await settle_owned(tq_mod.async_kv_list(partition_id))
+        if error is not None or not isinstance(listing, Mapping):
+            return "error", {}
+        part = listing.get(partition_id)
+        if not isinstance(part, Mapping):
+            return "ok", {}
+        return "ok", {k: v for k in keys if isinstance((v := part.get(k)), Mapping)}
+    if getattr(tq_mod.interface, "_TQ_CLIENT", None) is None:
+        return "untracked", {}
+    client = tq_mod.get_client()
+    meta, error, _cancel = await settle_owned(
+        client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    )
+    if error is not None or meta is None:
+        return "error", {}
+    size = getattr(meta, "size", 0)
+    custom = getattr(meta, "custom_meta", None) or ()
+    if size == 0 or not custom:
+        return "ok", {}
+    found = keys
+    if size != len(keys):
+        resolved, key_err, _cancel = await settle_owned(
+            client.async_kv_retrieve_keys(meta.global_indexes, partition_id)
+        )
+        if key_err is not None or not isinstance(resolved, list) or len(resolved) != len(custom):
+            return "error", {}
+        found = resolved
+    return "ok", {k: v for k, v in zip(found, custom, strict=True) if isinstance(v, Mapping)}
+
+
+async def rollback_trajectory_keys(keys: Sequence[str], partition_id: str, *, tq_mod: Any = tq) -> None:
+    """Best-effort clear for standalone trajectory puts outside a prompt publication."""
+    target = list(keys)
+    if not target or (tq_mod.async_kv_clear is _DEFAULT_ASYNC_KV_CLEAR and not ray.is_initialized()):
+        return
+    _res, err, _cancel = await settle_owned(tq_mod.async_kv_clear(keys=target, partition_id=partition_id))
+    if err is not None:
+        logger.warning(
+            "Failed to roll back uncommitted trajectory keys %s in partition=%s: %s", target, partition_id, err
+        )
+
+
 def validate_publication_version(tag: Mapping[str, Any], *, key: str) -> int | None:
     """Return the validated publication schema version or ``None`` for legacy rows."""
     if TAG_PUBLICATION_VERSION not in tag:
@@ -101,7 +220,7 @@ def validate_publication_version(tag: Mapping[str, Any], *, key: str) -> int | N
 
 
 class PromptPublication:
-    """Track per-candidate sealing separately from atomic prompt-group manifest commit."""
+    """Track per-candidate sealing, writer ownership fencing, and atomic prompt-group commit."""
 
     def __init__(
         self,
@@ -110,6 +229,7 @@ class PromptPublication:
         *,
         attempt_id: str | None = None,
         allow_partial: bool = False,
+        partition_id: str = "train",
     ) -> None:
         # Upstream ReplayBuffer derives uid via key.split("_")[0], so prompt uids cannot contain "_".
         if not _is_token(uid):
@@ -124,7 +244,11 @@ class PromptPublication:
         self.expected_count = expected_count
         self.attempt_id = resolved_attempt
         self.allow_partial = allow_partial
+        self.partition_id = partition_id
         self.failed = False
+        self.is_retry = False
+        self.writer_claimed = False
+        self._forward_on_lookup_error = False
         self._sealed_sessions: set[int] = set()
         self._failed_sessions: set[int] = set()
         self._buffered_outputs: dict[int, Any] = {}
@@ -143,6 +267,11 @@ class PromptPublication:
     def is_complete(self) -> bool:
         """True only when every expected session sealed with zero failures."""
         return not self.failed and len(self._sealed_sessions) == self.expected_count
+
+    @property
+    def session_keys(self) -> list[str]:
+        """Canonical ``{uid}_{session}_0`` keys for ``0..expected_count - 1``."""
+        return [f"{self.uid}_{sid}_0" for sid in range(self.expected_count)]
 
     def _check_session(self, session_id: int) -> None:
         if not _is_int(session_id) or not (0 <= session_id < self.expected_count):
@@ -187,6 +316,7 @@ class PromptPublication:
         return {
             TAG_PUBLICATION_VERSION: PUBLICATION_SCHEMA_VERSION,
             TAG_PUBLICATION_ATTEMPT_ID: self.attempt_id,
+            f"{TAG_PUBLICATION_WRITER_ID}:{self.attempt_id}": True,
             TAG_PUBLICATION_STATE: PUBLICATION_STATE_SEALED,
             TAG_PUBLICATION_EXPECTED_COUNT: self.expected_count,
             TAG_PUBLICATION_SESSION_ID: session_id,
@@ -234,6 +364,247 @@ class PromptPublication:
             TAG_PUBLICATION_EXPECTED_COUNT: self.expected_count,
             TAG_PUBLICATION_SESSIONS: [],
         }
+
+    def _matches_owner(self, prompt_tag: Mapping[str, Any] | None) -> bool:
+        if prompt_tag is None:
+            return False
+        if prompt_tag.get(TAG_PUBLICATION_WRITER_ID) == self.attempt_id:
+            return prompt_tag.get("status") == "running"
+        return not self.writer_claimed and prompt_tag.get("status") == "pending"
+
+    def _note_prior_tag(self, prior_tag: Mapping[str, Any] | None, *, from_post_put: bool = False) -> None:
+        if prior_tag is None:
+            return
+        prior_attempt = prior_tag.get(TAG_PUBLICATION_ATTEMPT_ID)
+        self.is_retry = (
+            self.is_retry
+            or TAG_PUBLICATION_VERSION in prior_tag
+            or (prior_attempt is not None and prior_attempt != self.attempt_id)
+        )
+        if not from_post_put:
+            prior_writer = prior_tag.get(TAG_PUBLICATION_WRITER_ID)
+            self.is_retry = (
+                self.is_retry
+                or (prior_writer is not None and prior_writer != self.attempt_id)
+                or prior_tag.get("status") != "pending"
+            )
+
+    def _verify_row_tags(self, tags: Mapping[str, Mapping[str, Any]], row_keys: tuple[str, ...]) -> None:
+        for rk in row_keys:
+            row_tag = tags.get(rk, {})
+            if row_tag.get(TAG_PUBLICATION_ATTEMPT_ID) != self.attempt_id or not _row_has_single_writer(
+                row_tag, self.attempt_id
+            ):
+                raise RuntimeError(f"Trajectory rows missing or overwritten before commit for uid={self.uid!r}")
+
+    async def owns_prompt(self, tq_mod: Any = tq, *, on_lookup_error: bool = False) -> bool:
+        """Return whether this attempt still owns ``(partition_id, uid)``."""
+        state, tags = await _read_partition_tags(tq_mod, [self.uid], self.partition_id)
+        if state == "untracked":
+            return True
+        if state == "error":
+            return on_lookup_error
+        return self._matches_owner(tags.get(self.uid))
+
+    async def _put_live_prompt_tag(
+        self,
+        tq_mod: Any,
+        tag: dict[str, Any],
+        *,
+        on_lookup_error: bool,
+        raise_on_lookup_error: bool,
+        required_row_keys: tuple[str, ...],
+        claiming: bool,
+    ) -> bool:
+        client = tq_mod.get_client()
+        keys = [self.uid, *required_row_keys]
+        meta, err, _cancel = await settle_owned(
+            client.async_kv_retrieve_meta(keys=keys, partition_id=self.partition_id, create=False)
+        )
+        if err is not None or meta is None:
+            if not on_lookup_error and not raise_on_lookup_error:
+                return False
+            raise err if err is not None else RuntimeError(f"Failed to read prompt metadata for uid={self.uid!r}")
+        if getattr(meta, "size", 0) != len(keys):
+            if required_row_keys and await self.owns_prompt(tq_mod, on_lookup_error=False):
+                raise RuntimeError(f"Trajectory rows missing before commit for uid={self.uid!r}")
+            return False
+        tag_map = {k: v for k, v in zip(keys, meta.custom_meta, strict=True) if isinstance(v, Mapping)}
+        prior = tag_map.get(self.uid)
+        if claiming:
+            self._note_prior_tag(prior)
+        else:
+            if not self._matches_owner(prior):
+                return False
+            self._verify_row_tags(tag_map, required_row_keys)
+        prompt_meta = meta.select_samples([0]) if required_row_keys else meta
+        prompt_meta.update_custom_meta([tag])
+        await client.async_set_custom_meta(prompt_meta)
+        return True
+
+    async def _put_prompt_tag(
+        self,
+        tq_mod: Any,
+        tag: dict[str, Any],
+        *,
+        on_lookup_error: bool,
+        raise_on_lookup_error: bool = False,
+        required_row_keys: tuple[str, ...] = (),
+        claiming: bool = False,
+    ) -> bool:
+        stamped = {**tag, TAG_PUBLICATION_WRITER_ID: self.attempt_id} if TAG_PUBLICATION_ATTEMPT_ID in tag else tag
+        if _use_live_tq(tq_mod):
+            return await self._put_live_prompt_tag(
+                tq_mod,
+                stamped,
+                on_lookup_error=on_lookup_error,
+                raise_on_lookup_error=raise_on_lookup_error,
+                required_row_keys=required_row_keys,
+                claiming=claiming,
+            )
+        state, tags = await _read_partition_tags(tq_mod, [self.uid, *required_row_keys], self.partition_id)
+        prior = tags.get(self.uid)
+        if claiming:
+            if state == "ok":
+                if prior is None:
+                    return False
+                self._note_prior_tag(prior)
+            elif state == "error" and self.is_retry:
+                raise RuntimeError(f"Failed to verify retry state for uid={self.uid!r}")
+            self._forward_on_lookup_error = state == "error" and not self.is_retry
+        else:
+            if state == "error" and not on_lookup_error:
+                if raise_on_lookup_error:
+                    raise RuntimeError(f"Failed to verify prompt ownership for uid={self.uid!r}")
+                return False
+            if state == "ok":
+                if not self._matches_owner(prior):
+                    return False
+                self._verify_row_tags(tags, required_row_keys)
+        had_prompt = state == "ok" and bool(prior and prior.get("is_prompt"))
+        put_meta = await tq_mod.async_kv_put(key=self.uid, partition_id=self.partition_id, tag=stamped)
+        post = getattr(put_meta, "tags", None)
+        if post and isinstance(post[0], Mapping):
+            if had_prompt and not post[0].get("is_prompt"):
+                await settle_owned(tq_mod.async_kv_clear(keys=[self.uid], partition_id=self.partition_id))
+                return False
+            if claiming:
+                self._note_prior_tag(post[0], from_post_put=True)
+        return True
+
+    async def clear_retry_keys(self, tq_mod: Any = tq, keys: list[str] | None = None) -> None:
+        """Fatally clear prior trajectory keys while still owning ``uid``."""
+        target = self.session_keys if keys is None else keys
+
+        async def _clear() -> None:
+            state, tags = await _read_partition_tags(tq_mod, [self.uid], self.partition_id)
+            if state == "error":
+                raise RuntimeError(f"Failed to verify prompt ownership before retry clear for uid={self.uid!r}")
+            if state == "ok" and not self._matches_owner(tags.get(self.uid)):
+                raise SupersededPublicationError
+            await tq_mod.async_kv_clear(keys=target, partition_id=self.partition_id)
+
+        await await_owned(_clear())
+
+    async def begin(self, tq_mod: Any = tq, *, seen_retry: bool = False) -> None:
+        """Claim writer ownership for ``uid`` and fatally clear prior trajectory keys on retry."""
+        self.is_retry = seen_retry
+        claimed = await self._put_prompt_tag(
+            tq_mod,
+            {"status": "running", TAG_PUBLICATION_WRITER_ID: self.attempt_id},
+            on_lookup_error=True,
+            claiming=True,
+        )
+        if not claimed:
+            raise SupersededPublicationError
+        self.writer_claimed = True
+        if self.is_retry:
+            await self.clear_retry_keys(tq_mod)
+
+    async def prepare_row_put(self, tq_mod: Any, keys: list[str]) -> None:
+        """Verify writer ownership before a row batch put and purge any late straggler keys on retry."""
+        state, tags = await _read_partition_tags(tq_mod, [self.uid, *keys], self.partition_id)
+        if state == "error":
+            if not self._forward_on_lookup_error:
+                raise RuntimeError(f"Failed to verify prompt ownership before row put for uid={self.uid!r}")
+            return
+        if state == "ok":
+            if not self._matches_owner(tags.get(self.uid)):
+                raise SupersededPublicationError
+            if self.is_retry and (stale := [k for k in keys if k in tags]):
+                await self.clear_retry_keys(tq_mod, stale)
+
+    async def commit(self, group_version: int | None, tq_mod: Any = tq, *, written_keys: Sequence[str] = ()) -> bool:
+        """Atomically commit the prompt manifest if this attempt still owns ``uid`` and all ``written_keys``."""
+        row_keys = tuple(written_keys)
+        tag = self.commit_tag(group_version) if row_keys else self.abort_tag(stamp_attempt=self.is_retry)
+        committed = await self._put_prompt_tag(
+            tq_mod,
+            tag,
+            on_lookup_error=self._forward_on_lookup_error,
+            raise_on_lookup_error=not self._forward_on_lookup_error,
+            required_row_keys=row_keys,
+        )
+        if not committed:
+            raise SupersededPublicationError
+        return bool(row_keys)
+
+    async def abort(
+        self,
+        tq_mod: Any = tq,
+        *,
+        pending_keys: Sequence[str] = (),
+        mark_failure: bool,
+        stamp_attempt: bool,
+    ) -> None:
+        """Best-effort roll back uncommitted rows and mark ``status='failure'`` if still owned."""
+        if not mark_failure:
+            self.abort_tag()
+        target = list(pending_keys)
+
+        async def _rollback() -> bool:
+            if not await self.owns_prompt(tq_mod, on_lookup_error=False):
+                return False
+            if target and (tq_mod.async_kv_clear is not _DEFAULT_ASYNC_KV_CLEAR or ray.is_initialized()):
+                await tq_mod.async_kv_clear(keys=target, partition_id=self.partition_id)
+            return True
+
+        still_owned, err, _cancel = await settle_owned(_rollback())
+        if err is not None:
+            logger.warning(
+                "Failed to roll back uncommitted trajectory keys %s in partition=%s: %s",
+                target,
+                self.partition_id,
+                err,
+            )
+            still_owned = await self.owns_prompt(tq_mod, on_lookup_error=False)
+        if still_owned and mark_failure:
+            await self._put_prompt_tag(
+                tq_mod,
+                self.abort_tag(stamp_attempt=stamp_attempt),
+                on_lookup_error=False,
+            )
+
+    @classmethod
+    async def abort_unclaimed(cls, uid: str, partition_id: str, *, tq_mod: Any = tq) -> None:
+        """Mark a prompt ``status='failure'`` on pre-claim setup error only if still ``pending``."""
+        if not isinstance(uid, str) or not uid:
+            return
+        state, tags = await _read_partition_tags(tq_mod, [uid], partition_id)
+        prior = tags.get(uid)
+        if state == "error" or (state == "ok" and (prior is None or prior.get("status") != "pending")):
+            return
+        if _use_live_tq(tq_mod):
+            client = tq_mod.get_client()
+            meta, err, _cancel = await settle_owned(
+                client.async_kv_retrieve_meta(keys=[uid], partition_id=partition_id, create=False)
+            )
+            if err is None and meta is not None and getattr(meta, "size", 0) == 1:
+                if isinstance(meta.custom_meta[0], Mapping) and meta.custom_meta[0].get("status") == "pending":
+                    meta.update_custom_meta([{"status": "failure"}])
+                    await client.async_set_custom_meta(meta)
+            return
+        await tq_mod.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
 
 
 def _expected_manifest_sessions(prompt_tag: Mapping[str, Any], *, allow_partial: bool) -> list[int] | None:
@@ -284,6 +655,13 @@ def validate_committed_group(
         keep = {key for key, tag in row_tags.items() if tag}
         return True, keep, all_keys - keep
 
+    writer_id = prompt_tag.get(TAG_PUBLICATION_WRITER_ID)
+    manifest_attempt = prompt_tag.get(TAG_PUBLICATION_ATTEMPT_ID)
+    if writer_id is not None and (
+        not _is_token(writer_id) or (manifest_attempt is not None and writer_id != manifest_attempt)
+    ):
+        return False, set(), all_keys
+
     if (
         status == "failure"
         and allow_partial
@@ -307,6 +685,7 @@ def validate_committed_group(
             tag.get(TAG_PUBLICATION_VERSION) != PUBLICATION_SCHEMA_VERSION
             or tag.get(TAG_PUBLICATION_STATE) != PUBLICATION_STATE_SEALED
             or tag.get(TAG_PUBLICATION_EXPECTED_COUNT) != expected_count
+            or not _row_has_single_writer(tag, attempt_id)
             or not _is_int(sid)
             or sid not in target_set
             or sid in matched

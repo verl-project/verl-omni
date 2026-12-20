@@ -292,6 +292,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         poll_interval = sampler_config.get("poll_interval", None)
         if poll_interval is None:
             poll_interval = 2.0 if self.trainer_mode == "separate_async" else 0.05
+        # Default sync (drop_incomplete_groups=False) has no failed-group refill loop, so
+        # partial groups stay sampleable there; see verl_omni.utils.tq_publication.
         require_complete_groups = self.trainer_mode != "sync" or bool(
             sampler_config.get("drop_incomplete_groups", False)
         )
