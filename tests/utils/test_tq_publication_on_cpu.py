@@ -34,6 +34,7 @@ from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorke
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+from verl_omni.utils import tq_publication
 from verl_omni.utils.tq_publication import (
     PUBLICATION_SCHEMA_VERSION,
     PUBLICATION_STATE_COMMITTED,
@@ -672,6 +673,89 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
         await task
     with pytest.raises(ArtifactContractError, match="reward drain contract violated"):
         worker_named.raise_if_reward_failed()
+
+    spawns = 0
+
+    async def count_spawn(self, *args, **kwargs):
+        nonlocal spawns
+        del self, args, kwargs
+        spawns += 1
+        return _output(step=1)
+
+    fake_tq.seed_prompt("p3", step=1)
+    in_read, release_read = asyncio.Event(), asyncio.Event()
+    orig_list = fake_tq.async_kv_list
+    gate_stage: str | None = "begin"
+
+    async def gated_list(partition_id=None):
+        nonlocal gate_stage
+        if gate_stage == "begin" or (gate_stage == "commit" and "p3_0_0" in fake_tq.fields["train"]):
+            gate_stage = None
+            in_read.set()
+            await release_read.wait()
+        return await orig_list(partition_id)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", gated_list)
+    t_begin = asyncio.create_task(_run(_make_worker(count_spawn, n=2), "p3"))
+    await in_read.wait()
+    t_begin.cancel()
+    release_read.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t_begin
+    assert spawns == 0 and fake_tq.tags["train"]["p3"]["status"] == "pending"
+
+    in_read.clear()
+    release_read.clear()
+    gate_stage = "commit"
+    t_commit = asyncio.create_task(_run(_make_worker(count_spawn, n=1), "p3"))
+    await in_read.wait()
+    t_commit.cancel()
+    release_read.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t_commit
+    assert fake_tq.tags["train"]["p3"]["status"] == "running" and "p3_0_0" not in fake_tq.fields["train"]
+
+    live_in_read, release_live_read = asyncio.Event(), asyncio.Event()
+    set_calls, cleared_batches = 0, []
+
+    class _FakeLiveClient:
+        async def async_kv_retrieve_meta(self, *, keys, partition_id, create=False):
+            del keys, partition_id, create
+            live_in_read.set()
+            await release_live_read.wait()
+            return SimpleNamespace(
+                size=2,
+                custom_meta=[{"status": "running", TAG_PUBLICATION_WRITER_ID: "a1"}, {"status": "success"}],
+                select_samples=lambda idxs: idxs,
+            )
+
+        async def async_set_custom_meta(self, meta):
+            nonlocal set_calls
+            del meta
+            set_calls += 1
+
+        async def async_clear_samples(self, meta):
+            cleared_batches.append(meta)
+
+    live_client = _FakeLiveClient()
+    live_mod = SimpleNamespace(
+        async_kv_put=tq_publication._DEFAULT_ASYNC_KV_PUT,
+        async_kv_list=tq_publication._DEFAULT_ASYNC_KV_LIST,
+        async_kv_clear=tq_publication._DEFAULT_ASYNC_KV_CLEAR,
+        interface=SimpleNamespace(_TQ_CLIENT=live_client),
+        get_client=lambda: live_client,
+    )
+    live_pub = PromptPublication("p4", 1, attempt_id="a1")
+    t_live = asyncio.create_task(live_pub.begin(live_mod))
+    await live_in_read.wait()
+    t_live.cancel()
+    release_live_read.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t_live
+    assert set_calls == 0 and not live_pub.writer_claimed
+    live_pub.writer_claimed = True
+    await live_pub.clear_retry_keys(live_mod)
+    assert cleared_batches == [[1]]
 
 
 @pytest.mark.asyncio
