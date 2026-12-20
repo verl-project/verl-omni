@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/15/2026
+Last updated: 12/20/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -602,7 +602,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   the stage, two halve it, and `separate_async` reuses the first of its
   `parameter_sync_step` local updates. It requires an FSDP actor,
   `ppo_epochs=1`, `shuffle=false`, no rollout correction (bypass, IS or RS)
-  and no dropout in a LoRA loaded from `model.lora_adapter_path`.
+  and no active dropout anywhere in the actor, such as the `lora_dropout` of a
+  LoRA loaded from `model.lora_adapter_path`.
   A step runs the ordinary stage for all rows when its batch was padded or
   `log_prob_micro_batch_size_per_gpu` does not divide the rows left per rank.
   `actor/proximal_anchor_reused` reports the share of rows reused.
