@@ -44,9 +44,24 @@ _AI_STATEMENT = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _AI_LABEL_ONLY = re.compile(r"AI[- ]assist\w*", re.IGNORECASE)
+_BLOCKQUOTE = re.compile(r"^ {0,3}>")
 _LABEL_TRIM = "*_ :.—–\"'“”()[]|;"
 _BLOCK_PREFIX = re.compile(r"^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)")
 _FILLER = re.compile(r"^(?:[\W\d_]*|N/?A|TBD|&nbsp;|<br\s*/?>|<hr\s*/?>)$", re.IGNORECASE)
+
+
+def _visible_text(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Return the text of a line outside HTML comments, and whether a comment stays open after it."""
+    if in_comment:
+        if "-->" not in line:
+            return "", True
+        line = line.split("-->", 1)[1]
+    while "<!--" in line:
+        before, _, rest = line.partition("<!--")
+        if "-->" not in rest:
+            return before, True
+        line = before + rest.split("-->", 1)[1]
+    return line, False
 
 
 class _FenceTracker:
@@ -63,12 +78,12 @@ class _FenceTracker:
     def update(self, line: str) -> bool:
         """Fold a line into the state; True when the line opened or closed a fence."""
         if self.in_comment:
-            self.in_comment = "-->" not in line
+            _visible, self.in_comment = _visible_text(line, True)
             return False
         match = _FENCE.match(line)
         if match is None:
             if self.closer is None and "<!--" in line:
-                self.in_comment = "-->" not in line.split("<!--", 1)[1]
+                _visible, self.in_comment = _visible_text(line, False)
             return False
         delimiter, info = match.group(1), match.group(2)
         if delimiter.startswith("`") and "`" in info:
@@ -149,20 +164,6 @@ def _is_content(line: str) -> bool:
     return bool(text) and not _HTML_WRAPPER.match(text) and not _STRUCTURE.match(text) and not _FILLER.match(text)
 
 
-def _visible_text(line: str, in_comment: bool) -> tuple[str, bool]:
-    """Return the text of a line outside HTML comments, and whether a comment stays open after it."""
-    if in_comment:
-        if "-->" not in line:
-            return "", True
-        line = line.split("-->", 1)[1]
-    while "<!--" in line:
-        before, _, rest = line.partition("<!--")
-        if "-->" not in rest:
-            return before, True
-        line = before + rest.split("-->", 1)[1]
-    return line, False
-
-
 def _content_lines(
     lines: Iterable[str], template_lines: list[str], stop_level: int = 0, label_template: Template | None = None
 ) -> list[str]:
@@ -188,7 +189,7 @@ def _content_lines(
             if text and text not in template_lines:
                 content.append(text)
             continue
-        if fence.in_comment or not text:
+        if not text:
             continue
         heading = _HEADING.match(raw)
         if heading and len(heading.group(1)) <= stop_level:
@@ -310,12 +311,18 @@ def _section_has_content(lines: list[str], label_index: int, template: Template)
 def has_ai_statement(body, template: Template) -> bool:
     """True when a line states the AI assistance used, or a heading or label carrying it is followed by content.
 
-    A heading, a label or a marker alone is not a statement.
+    A heading, a label, a marker, a blockquote or a comment alone is not a statement.
     """
     lines = body.splitlines()
     fence = _FenceTracker()
-    for index, line in enumerate(lines):
-        if fence.update(line) or fence.fenced:
+    for index, raw in enumerate(lines):
+        was_in_comment = fence.in_comment
+        if fence.update(raw) or fence.fenced:
+            continue
+        if was_in_comment or ("<!--" in raw and not fence.fenced):
+            raw = _visible_text(raw, was_in_comment)[0]
+        line = raw.strip()
+        if not line or _BLOCKQUOTE.match(line):
             continue
         text = _line_text(line, template)
         if not text:

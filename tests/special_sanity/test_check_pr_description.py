@@ -161,11 +161,18 @@ def test_test_section_accepts_heading_aliases_and_nested_subsections(test_sectio
     [
         "### Test\n\nRan pytest -q: 1082 passed. <!-- stale count -->\n",
         "### Test\n\n<!-- a note\nspanning lines -->pytest passed\n",
+        "### Test\n\nRan pytest. <!-- a --> <!-- b\nstill hidden -->\n",
     ],
 )
 def test_visible_text_beside_html_comments_is_evidence(test_section: str) -> None:
     template = _template()
     check_pr_description(_body(template, test=test_section), template)
+
+
+def test_visible_text_before_an_unclosed_comment_is_evidence() -> None:
+    template = _template()
+    body = _body(template, test="### Test\n\nRan pytest -q: 1082 passed. <!-- unclosed\n")
+    assert evidence_content(body, template) == ["Ran pytest -q: 1082 passed."]
 
 
 def test_template_text_kept_beside_real_evidence_passes() -> None:
@@ -259,6 +266,8 @@ def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None
         "## AI assistance\n\n```html\n<!-- drafted with Claude -->\n```\n",
         "## AI assistance\n\n<!-- hidden -->Claude wrote it.\n",
         "## AI assistance\n\n<!-- hidden\nstill hidden -->\nClaude wrote it.\n",
+        "Claude wrote it. <!-- unclosed\n",
+        "<!-- a --> Claude wrote it. <!-- b\n-->",
     ],
 )
 def test_ai_statement_forms_that_pass(ai: str) -> None:
@@ -299,6 +308,11 @@ def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
         "### AI assistance\n\n- [ ] State whether AI assistance was used, which tool, and what it did.",
         "> AI assistance",
         "> **AI assistance**\n>\n> Claude Code implemented the checker.",
+        "> Claude wrote the tests.",
+        "<!-- Claude wrote the tests -->",
+        "<!--\nClaude wrote the tests.\n-->",
+        "<!-- Claude wrote the tests",
+        "plain text <!-- Claude wrote the tests",
         "1. AI assistance",
         "(AI assistance)",
         "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",
