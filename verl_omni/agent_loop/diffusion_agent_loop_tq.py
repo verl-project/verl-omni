@@ -18,6 +18,7 @@ import os
 import secrets
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from functools import partial
 from typing import Any
 
@@ -76,14 +77,51 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         self._closing = False
         self._fatal_reward_error: str | None = None
         self._attempted_prompts: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._unresolved_publications: dict[
+            tuple[str, str], tuple[PromptPublication | None, tuple[str, ...], bool, bool]
+        ] = {}
+
+    def _unresolved_map(
+        self,
+    ) -> dict[tuple[str, str], tuple[PromptPublication | None, tuple[str, ...], bool, bool]]:
+        unresolved = getattr(self, "_unresolved_publications", None)
+        if unresolved is None:
+            unresolved = {}
+            self._unresolved_publications = unresolved
+        return unresolved
 
     def raise_if_reward_failed(self) -> None:
-        """Surface fatal background scoring errors at the trainer's sampling boundary."""
+        """Surface fatal background scoring or unresolved teardown errors at the sampling boundary."""
         if self._fatal_reward_error is not None:
             raise ArtifactContractError(self._fatal_reward_error)
+        if getattr(self, "_closing", False) and (unresolved := getattr(self, "_unresolved_publications", None)):
+            raise RuntimeError(f"Unresolved TransferQueue prompt publications after worker close: {sorted(unresolved)}")
+
+    async def _flush_unresolved_publications(self) -> asyncio.CancelledError | None:
+        unresolved = getattr(self, "_unresolved_publications", None)
+        if not unresolved:
+            return None
+        cancel: asyncio.CancelledError | None = None
+        for key, (pub, pending, mark_fail, stamp) in list(unresolved.items()):
+            partition_id, uid = key
+            if pub is None:
+                _res, err, step_cancel = await settle_owned(
+                    PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
+                )
+                resolved = err is None
+            else:
+                res, err, step_cancel = await settle_owned(
+                    pub.abort(tq, pending_keys=pending, mark_failure=mark_fail, stamp_attempt=stamp)
+                )
+                resolved = err is None and bool(res)
+            if cancel is None and step_cancel is not None:
+                cancel = step_cancel
+            if resolved and unresolved.get(key, (object(),))[0] is pub:
+                unresolved.pop(key, None)
+        return cancel
 
     async def close_reward_streaming(self) -> None:
-        """Cancel unfinished prompts and drain accepted reward work before teardown."""
+        """Cancel unfinished prompts, drain reward work, and flush unresolved failure aborts."""
         self._closing = True
         tasks = tuple(self.background_tasks)
         for task in tasks:
@@ -108,8 +146,15 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 for task in tasks:
                     task.cancel()
             self.background_tasks.clear()
+            flush_cancel = await self._flush_unresolved_publications()
+            if cancel is None and flush_cancel is not None:
+                cancel = flush_cancel
             if cancel is not None and not failed:
                 raise cancel
+            if (unresolved := getattr(self, "_unresolved_publications", None)) and not failed:
+                raise RuntimeError(
+                    f"Unresolved TransferQueue prompt publications at worker teardown: {sorted(unresolved)}"
+                )
 
     async def close(self):
         """Cancel and settle owned prompt tasks before TransferQueue closes."""
@@ -263,35 +308,61 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         stamp_attempt: bool,
     ) -> None:
         await self._cancel_prompt_tasks(tasks, named=named)
+        key = (partition_id, uid)
         if publication is None:
             await rollback_trajectory_keys(pending_keys, partition_id, tq_mod=tq)
             if mark_failure:
-                await await_owned(
-                    PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq), propagate=(Exception,)
-                )
+                unresolved = self._unresolved_map()
+                try:
+                    await await_owned(
+                        PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq), propagate=(Exception,)
+                    )
+                except Exception:
+                    unresolved.setdefault(key, (None, (), True, False))
+                    raise
+                if unresolved.get(key, (object(),))[0] is None:
+                    unresolved.pop(key, None)
             return
-        resolved = await await_owned(
+        pending_tuple = tuple(pending_keys)
+        resolved, err, cancel = await settle_owned(
             publication.abort(
                 tq,
-                pending_keys=pending_keys,
+                pending_keys=pending_tuple,
                 mark_failure=mark_failure,
                 stamp_attempt=stamp_attempt,
             )
         )
-        if (
-            not resolved
-            and not getattr(self, "_closing", False)
-            and isinstance((bg := getattr(self, "background_tasks", None)), set)
-        ):
-            task = asyncio.create_task(
-                publication.reconcile_abort(
-                    tq,
-                    pending_keys=tuple(pending_keys),
-                    stamp_attempt=stamp_attempt,
-                )
-            )
-            bg.add(task)
-            task.add_done_callback(bg.discard)
+        if mark_failure or pending_tuple:
+            unresolved = self._unresolved_map()
+            if err is None and resolved:
+                if unresolved.get(key, (object(),))[0] is publication:
+                    unresolved.pop(key, None)
+            else:
+                unresolved[key] = (publication, pending_tuple, mark_failure, stamp_attempt)
+                if (
+                    cancel is None
+                    and err is None
+                    and not getattr(self, "_closing", False)
+                    and isinstance((bg := getattr(self, "background_tasks", None)), set)
+                ):
+
+                    async def _reconcile() -> None:
+                        await publication.reconcile_abort(
+                            tq,
+                            pending_keys=pending_tuple,
+                            mark_failure=mark_failure,
+                            stamp_attempt=stamp_attempt,
+                        )
+                        if unresolved.get(key, (object(),))[0] is publication:
+                            unresolved.pop(key, None)
+
+                    task = asyncio.create_task(_reconcile())
+                    bg.add(task)
+                    task.add_done_callback(bg.discard)
+        if cancel is not None:
+            raise asyncio.CancelledError
+        if err is not None:
+            raise err
 
     @staticmethod
     def _derive_session_sampling_params(
@@ -375,6 +446,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         tasks: list[asyncio.Task[Any]] = []
         pending_keys: list[str] = []
         write_attempted = False
+        zero_survivor_failure = False
         try:
             config = self.rollout_config
             n = config.val_kwargs.n if validate else config.n
@@ -385,6 +457,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 partition_id=partition_id,
             )
             await publication.begin(tq, seen_retry=self._record_prompt_attempt(partition_id, uid))
+            self._unresolved_map().pop((partition_id, uid), None)
             for session_id in range(n):
                 run_sampling_params = self._derive_session_sampling_params(
                     sampling_params,
@@ -418,6 +491,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             # puts serialize the gen tail (64 -> 16 puts at rollout.n=4).
             outputs = publication.pop_buffered_outputs()
             write_attempted = bool(outputs)
+            zero_survivor_failure = not outputs
             await self._publish_prompt_outputs(
                 outputs,
                 uid=uid,
@@ -438,8 +512,8 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 tasks=tasks,
                 pending_keys=pending_keys,
                 named=named,
-                mark_failure=False,
-                stamp_attempt=False,
+                mark_failure=zero_survivor_failure,
+                stamp_attempt=zero_survivor_failure and publication is not None and publication.is_retry,
             )
             raise
         except Exception as e:
@@ -521,13 +595,17 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         try:
             for group_rows in rows.values():
                 keys = [key for key, _field, _tag in group_rows]
-                if publication is not None:
-                    await publication.prepare_row_put(tq, keys)
-                fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
-                tags = [tag for _key, _field, tag in group_rows]
-                # Track keys before awaiting so a mid-flight error or cancellation rolls back partial writes.
-                tracked_keys.extend(keys)
-                put_meta = await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+                lock_ctx = publication.lock_prompt(tq) if publication is not None else nullcontext()
+                async with lock_ctx as lease:
+                    if publication is not None:
+                        await publication.prepare_row_put(tq, keys)
+                    fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
+                    tags = [tag for _key, _field, tag in group_rows]
+                    # Track keys before awaiting so a mid-flight error or cancellation rolls back partial writes.
+                    tracked_keys.extend(keys)
+                    if lease is not None:
+                        lease.check()
+                    put_meta = await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
                 put_fields = getattr(put_meta, "fields", None)
                 if (
                     publication is not None
