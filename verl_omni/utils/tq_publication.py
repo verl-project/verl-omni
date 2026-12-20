@@ -59,6 +59,7 @@ Scheduling, writer ownership, and readiness rules:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import secrets
@@ -167,6 +168,13 @@ async def _settle(awaitable: Any, *, shield_cancel: bool = False) -> tuple[Any, 
     return res, err
 
 
+async def _await_shielded(awaitable: Any) -> Any:
+    res, err = await _settle(awaitable, shield_cancel=True)
+    if err is not None:
+        raise err
+    return res
+
+
 async def _read_partition_tags(
     tq_mod: Any, keys: list[str], partition_id: str, *, shield_cancel: bool = False
 ) -> tuple[str, dict[str, Mapping[str, Any]]]:
@@ -257,6 +265,7 @@ class PromptPublication:
         self.failed = False
         self.is_retry = False
         self.writer_claimed = False
+        self._commit_dispatched = False
         self._forward_on_lookup_error = False
         self._sealed_sessions: set[int] = set()
         self._failed_sessions: set[int] = set()
@@ -452,12 +461,10 @@ class PromptPublication:
             self._verify_row_tags(tag_map, required_row_keys)
         prompt_meta = meta.select_samples([0]) if required_row_keys else meta
         prompt_meta.update_custom_meta([tag])
-        if shield_cancel:
-            _res, set_err = await _settle(client.async_set_custom_meta(prompt_meta), shield_cancel=True)
-            if set_err is not None:
-                raise set_err
-        else:
-            await await_owned(client.async_set_custom_meta(prompt_meta))
+        if not claiming and required_row_keys:
+            self._commit_dispatched = True
+        set_coro = client.async_set_custom_meta(prompt_meta)
+        await (_await_shielded(set_coro) if shield_cancel else await_owned(set_coro))
         return True
 
     async def _put_prompt_tag(
@@ -504,13 +511,10 @@ class PromptPublication:
                     return False
                 self._verify_row_tags(tags, required_row_keys)
         had_prompt = state == "ok" and bool(prior and prior.get("is_prompt"))
+        if not claiming and required_row_keys:
+            self._commit_dispatched = True
         put_coro = tq_mod.async_kv_put(key=self.uid, partition_id=self.partition_id, tag=stamped)
-        if shield_cancel:
-            put_meta, put_err = await _settle(put_coro, shield_cancel=True)
-            if put_err is not None:
-                raise put_err
-        else:
-            put_meta = await await_owned(put_coro)
+        put_meta = await (_await_shielded(put_coro) if shield_cancel else await_owned(put_coro))
         post = getattr(put_meta, "tags", None)
         if post and isinstance(post[0], Mapping):
             if had_prompt and not post[0].get("is_prompt"):
@@ -522,23 +526,49 @@ class PromptPublication:
                 self._note_prior_tag(post[0], from_post_put=True)
         return True
 
+    async def _read_owned_live_meta(self, client: Any, keys: list[str], *, fatal: bool) -> Any | None:
+        meta, err = await _settle(
+            client.async_kv_retrieve_meta(keys=[self.uid, *keys], partition_id=self.partition_id, create=False),
+            shield_cancel=True,
+        )
+        if err is not None or meta is None:
+            raise err if err is not None else RuntimeError(f"Failed to read metadata for uid={self.uid!r}")
+        size = getattr(meta, "size", 0)
+        first = meta.custom_meta[0] if size > 0 and isinstance(meta.custom_meta[0], Mapping) else None
+        if not self._matches_owner(first) or TAG_PUBLICATION_SESSION_ID in (first or {}):
+            if fatal:
+                raise SupersededPublicationError
+            return None
+        return meta
+
     async def _clear_owned_keys(self, tq_mod: Any, keys: list[str], *, fatal: bool) -> bool:
         if _use_live_tq(tq_mod) and tq_mod.async_kv_clear is _DEFAULT_ASYNC_KV_CLEAR:
             client = tq_mod.get_client()
-            meta, err = await _settle(
-                client.async_kv_retrieve_meta(keys=[self.uid, *keys], partition_id=self.partition_id, create=False),
-                shield_cancel=True,
-            )
-            if err is not None or meta is None:
-                raise err if err is not None else RuntimeError(f"Failed to read metadata for uid={self.uid!r}")
-            size = getattr(meta, "size", 0)
-            first = meta.custom_meta[0] if size > 0 and isinstance(meta.custom_meta[0], Mapping) else None
-            if not self._matches_owner(first) or TAG_PUBLICATION_SESSION_ID in (first or {}):
-                if fatal:
-                    raise SupersededPublicationError
+            meta = await self._read_owned_live_meta(client, keys, fatal=fatal)
+            if meta is None:
                 return False
-            if size > 1:
-                await client.async_clear_samples(meta.select_samples(list(range(1, size))))
+            size = getattr(meta, "size", 0)
+            if size > 1 and keys:
+                snap = set(getattr(meta, "global_indexes", ())[1:size])
+                fresh = await self._read_owned_live_meta(client, keys, fatal=fatal)
+                if fresh is None:
+                    return False
+                fresh_size = getattr(fresh, "size", 0)
+                fresh_indexes = getattr(fresh, "global_indexes", ())
+                keep = [
+                    idx
+                    for idx in range(1, fresh_size)
+                    if idx < len(fresh_indexes)
+                    and fresh_indexes[idx] in snap
+                    and (
+                        fatal
+                        or self.is_retry
+                        or not isinstance(fresh.custom_meta[idx], Mapping)
+                        or fresh.custom_meta[idx].get(TAG_PUBLICATION_ATTEMPT_ID) in (None, self.attempt_id)
+                    )
+                ]
+                if keep:
+                    await _await_shielded(client.async_clear_samples(fresh.select_samples(keep)))
             return True
         state, tags = await _read_partition_tags(tq_mod, [self.uid], self.partition_id, shield_cancel=True)
         if state == "error":
@@ -548,7 +578,7 @@ class PromptPublication:
                 raise SupersededPublicationError
             return False
         if keys and (tq_mod.async_kv_clear is not _DEFAULT_ASYNC_KV_CLEAR or ray.is_initialized()):
-            await tq_mod.async_kv_clear(keys=keys, partition_id=self.partition_id)
+            await _await_shielded(tq_mod.async_kv_clear(keys=keys, partition_id=self.partition_id))
         return True
 
     async def clear_retry_keys(self, tq_mod: Any = tq, keys: list[str] | None = None) -> None:
@@ -606,12 +636,15 @@ class PromptPublication:
         pending_keys: Sequence[str] = (),
         mark_failure: bool,
         stamp_attempt: bool,
-    ) -> None:
+    ) -> bool:
         """Best-effort roll back uncommitted rows and mark ``status='failure'`` if still owned."""
         if not mark_failure:
             self.abort_tag()
         target = list(pending_keys)
         still_owned, err = await _settle(self._clear_owned_keys(tq_mod, target, fatal=False), shield_cancel=True)
+        if not mark_failure:
+            return True
+        fallback_put = not self._commit_dispatched
         if err is not None:
             logger.warning(
                 "Failed to roll back uncommitted trajectory keys %s in partition=%s: %s",
@@ -619,14 +652,49 @@ class PromptPublication:
                 self.partition_id,
                 err,
             )
-            still_owned = await self.owns_prompt(tq_mod, on_lookup_error=False, shield_cancel=True)
-        if still_owned and mark_failure:
-            await self._put_prompt_tag(
+            still_owned = await self.owns_prompt(tq_mod, on_lookup_error=fallback_put, shield_cancel=True)
+            if not still_owned and self._commit_dispatched:
+                state, _tags = await _read_partition_tags(tq_mod, [self.uid], self.partition_id, shield_cancel=True)
+                return state != "error"
+        if not still_owned:
+            return True
+        _put_ok, put_err = await _settle(
+            self._put_prompt_tag(
                 tq_mod,
                 self.abort_tag(stamp_attempt=stamp_attempt),
-                on_lookup_error=False,
+                on_lookup_error=fallback_put,
                 shield_cancel=True,
+            ),
+            shield_cancel=True,
+        )
+        if put_err is not None:
+            logger.warning(
+                "Failed to record failure tag for uid=%s in partition=%s: %s", self.uid, self.partition_id, put_err
             )
+            return False
+        return True
+
+    async def reconcile_abort(
+        self,
+        tq_mod: Any = tq,
+        *,
+        pending_keys: Sequence[str] = (),
+        stamp_attempt: bool = True,
+        retry_delay_s: float = 0.05,
+        max_delay_s: float = 1.0,
+    ) -> None:
+        """Retry unresolved failure reconciliation after transient TransferQueue errors."""
+        delay = retry_delay_s
+        while not await await_owned(
+            self.abort(
+                tq_mod,
+                pending_keys=pending_keys,
+                mark_failure=True,
+                stamp_attempt=stamp_attempt,
+            )
+        ):
+            await asyncio.sleep(delay)
+            delay = min(max_delay_s, delay * 2.0)
 
     @classmethod
     async def abort_unclaimed(cls, uid: str, partition_id: str, *, tq_mod: Any = tq) -> None:
@@ -646,11 +714,9 @@ class PromptPublication:
             if err is None and meta is not None and getattr(meta, "size", 0) == 1:
                 if isinstance(meta.custom_meta[0], Mapping) and meta.custom_meta[0].get("status") == "pending":
                     meta.update_custom_meta([{"status": "failure"}])
-                    await _settle(client.async_set_custom_meta(meta), shield_cancel=True)
+                    await _await_shielded(client.async_set_custom_meta(meta))
             return
-        await _settle(
-            tq_mod.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"}), shield_cancel=True
-        )
+        await _await_shielded(tq_mod.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"}))
 
 
 def _expected_manifest_sessions(prompt_tag: Mapping[str, Any], *, allow_partial: bool) -> list[int] | None:

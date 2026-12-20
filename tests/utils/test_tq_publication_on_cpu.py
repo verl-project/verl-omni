@@ -716,18 +716,36 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     assert fake_tq.tags["train"]["p3"]["status"] == "running" and "p3_0_0" not in fake_tq.fields["train"]
 
     live_in_read, release_live_read = asyncio.Event(), asyncio.Event()
-    set_calls, cleared_batches = 0, []
+    set_calls, retrieved_keys, cleared_indexes = 0, [], []
+    row_index = 11
+
+    class _FakeMeta:
+        def __init__(self, global_indexes: list[int], custom_meta: list[dict[str, Any]]) -> None:
+            self.global_indexes = global_indexes
+            self.custom_meta = custom_meta
+            self.size = len(global_indexes)
+
+        def select_samples(self, sample_indices: list[int]) -> _FakeMeta:
+            return _FakeMeta(
+                [self.global_indexes[i] for i in sample_indices],
+                [self.custom_meta[i] for i in sample_indices],
+            )
+
+        def update_custom_meta(self, custom_meta: list[dict[str, Any]]) -> None:
+            self.custom_meta = list(custom_meta)
 
     class _FakeLiveClient:
         async def async_kv_retrieve_meta(self, *, keys, partition_id, create=False):
-            del keys, partition_id, create
+            del partition_id, create
+            retrieved_keys.append(list(keys))
             live_in_read.set()
             await release_live_read.wait()
-            return SimpleNamespace(
-                size=2,
-                custom_meta=[{"status": "running", TAG_PUBLICATION_WRITER_ID: "a1"}, {"status": "success"}],
-                select_samples=lambda idxs: idxs,
-            )
+            if keys == ["p4", "p4_0_0"]:
+                return _FakeMeta(
+                    [10, row_index],
+                    [{"status": "running", TAG_PUBLICATION_WRITER_ID: "a1"}, {"status": "success"}],
+                )
+            return _FakeMeta(list(range(len(keys))), [{"status": "pending"} for _ in keys])
 
         async def async_set_custom_meta(self, meta):
             nonlocal set_calls
@@ -735,14 +753,15 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
             set_calls += 1
 
         async def async_clear_samples(self, meta):
-            cleared_batches.append(meta)
+            cleared_indexes.append(list(meta.global_indexes))
 
     live_client = _FakeLiveClient()
+    monkeypatch.setattr(tq_publication.tq.interface, "_TQ_CLIENT", live_client)
     live_mod = SimpleNamespace(
         async_kv_put=tq_publication._DEFAULT_ASYNC_KV_PUT,
         async_kv_list=tq_publication._DEFAULT_ASYNC_KV_LIST,
         async_kv_clear=tq_publication._DEFAULT_ASYNC_KV_CLEAR,
-        interface=SimpleNamespace(_TQ_CLIENT=live_client),
+        interface=tq_publication.tq.interface,
         get_client=lambda: live_client,
     )
     live_pub = PromptPublication("p4", 1, attempt_id="a1")
@@ -755,7 +774,94 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     assert set_calls == 0 and not live_pub.writer_claimed
     live_pub.writer_claimed = True
     await live_pub.clear_retry_keys(live_mod)
-    assert cleared_batches == [[1]]
+    assert retrieved_keys[-2:] == [["p4", "p4_0_0"], ["p4", "p4_0_0"]] and cleared_indexes == [[11]]
+
+    orig_retrieve = live_client.async_kv_retrieve_meta
+    calls = 0
+
+    async def recycled_retrieve(*, keys, partition_id, create=False):
+        nonlocal calls, row_index
+        calls += 1
+        row_index = 11 if calls == 1 else 99
+        return await orig_retrieve(keys=keys, partition_id=partition_id, create=create)
+
+    live_client.async_kv_retrieve_meta = recycled_retrieve
+    await live_pub.clear_retry_keys(live_mod)
+    assert cleared_indexes == [[11]]
+    live_client.async_kv_retrieve_meta = orig_retrieve
+
+    async def fail_set_meta(meta):
+        del meta
+        raise RuntimeError("failure write boom")
+
+    live_client.async_set_custom_meta = fail_set_meta
+    with pytest.raises(RuntimeError, match="failure write boom"):
+        await PromptPublication.abort_unclaimed("p_pending", "train", tq_mod=live_mod)
+    monkeypatch.setattr(tq_publication.tq.interface, "_TQ_CLIENT", None)
+
+
+@pytest.mark.asyncio
+async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_outage(monkeypatch, tmp_path):
+    from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV
+
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    monkeypatch.setenv(CAPTURE_DIR_ENV, str(tmp_path))
+    fake_tq.seed_prompt("p1", step=1)
+    fake_tq.fields["train"]["p1_0_0"] = {"stale_field": torch.tensor([1.0])}
+
+    async def probe_session(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, session_id, kwargs
+        out = _output(step=1, reward=None)
+        out.response_logprobs = torch.tensor([[0.1]], dtype=torch.float32)
+        out.extra_fields = {
+            "all_latents": torch.tensor([[[0.2, 0.5]]], dtype=torch.bfloat16),
+            "all_timesteps": torch.tensor([[10, 9]], dtype=torch.int64),
+        }
+        return out
+
+    await _run(_make_worker(probe_session, n=1), "p1", step=1)
+    assert fake_tq.tags["train"]["p1"]["status"] == "failure"
+    assert "p1_0_0" not in fake_tq.fields["train"]
+    monkeypatch.delenv(CAPTURE_DIR_ENV, raising=False)
+
+    async def _check_reconcile(applied: bool) -> None:
+        uid = "rec1" if applied else "rec0"
+        fake_tq.seed_prompt(uid, step=1)
+        outage = False
+        orig_put = fake_tq.async_kv_put
+        orig_list = fake_tq.async_kv_list
+
+        async def flaky_put(*, key, partition_id, tag=None, fields=None):
+            nonlocal outage
+            if key == uid and tag is not None and tag.get("status") == "finished":
+                if applied:
+                    await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
+                outage = True
+                raise TimeoutError("commit timed out")
+            return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
+
+        async def flaky_list(partition_id=None):
+            if outage:
+                raise ConnectionError("controller unreachable")
+            return await orig_list(partition_id)
+
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", flaky_put)
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", flaky_list)
+        worker = _make_worker(lambda s, *a, **kw: asyncio.sleep(0, result=_output(step=1)), n=1)
+        await _run(worker, uid, step=1)
+        assert len(worker.background_tasks) == 1 and f"{uid}_0_0" in fake_tq.fields["train"]
+        outage = False
+        await asyncio.gather(*tuple(worker.background_tasks))
+        assert not worker.background_tasks
+        if applied:
+            assert fake_tq.tags["train"][uid]["status"] == "finished" and f"{uid}_0_0" in fake_tq.fields["train"]
+        else:
+            assert fake_tq.tags["train"][uid]["status"] == "failure" and f"{uid}_0_0" not in fake_tq.fields["train"]
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", orig_put)
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", orig_list)
+
+    await _check_reconcile(False)
+    await _check_reconcile(True)
 
 
 @pytest.mark.asyncio

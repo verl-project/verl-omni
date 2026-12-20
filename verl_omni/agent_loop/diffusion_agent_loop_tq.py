@@ -246,12 +246,22 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             if mark_failure:
                 await PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
             return
-        await publication.abort(
+        resolved = await publication.abort(
             tq,
             pending_keys=pending_keys,
             mark_failure=mark_failure,
             stamp_attempt=stamp_attempt,
         )
+        if not resolved and isinstance((bg := getattr(self, "background_tasks", None)), set):
+            task = asyncio.create_task(
+                publication.reconcile_abort(
+                    tq,
+                    pending_keys=tuple(pending_keys),
+                    stamp_attempt=stamp_attempt,
+                )
+            )
+            bg.add(task)
+            task.add_done_callback(bg.discard)
 
     @staticmethod
     def _derive_session_sampling_params(
