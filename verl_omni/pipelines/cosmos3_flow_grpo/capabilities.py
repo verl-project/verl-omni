@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -147,7 +148,17 @@ def inspect_cosmos3_checkpoint(model_path: str | Path) -> Cosmos3CheckpointCapab
     backbone_type = COSMOS3_EDGE_BACKBONE_TYPE if is_edge else COSMOS3_QWEN3_BACKBONE_TYPE
     num_hidden_layers = int(transformer_cfg.get("num_hidden_layers", 36))
     hidden_size = int(transformer_cfg.get("hidden_size", 4096))
+    if num_hidden_layers <= 0 or hidden_size <= 0:
+        raise ValueError(
+            f"Cosmos3 transformer num_hidden_layers ({num_hidden_layers}) and hidden_size ({hidden_size}) "
+            f"must be positive in {root / 'transformer' / 'config.json'}."
+        )
     base_fps = float(transformer_cfg.get("base_fps", 24.0))
+    if not math.isfinite(base_fps) or base_fps <= 0:
+        raise ValueError(
+            f"Cosmos3 transformer base_fps must be finite and positive, got {base_fps!r} "
+            f"in {root / 'transformer' / 'config.json'}."
+        )
     action_gen = bool(transformer_cfg.get("action_gen", False))
     sound_gen = bool(transformer_cfg.get("sound_gen", False))
     is_tiny_random = num_hidden_layers < 28 or hidden_size < 2048
@@ -218,14 +229,17 @@ def resolve_cosmos3_tokenizer_dir(model_path: str | Path) -> Path:
             "Set actor_rollout_ref.model.tokenizer_path=<checkpoint>/text_tokenizer."
         )
 
-    has_jinja = (tokenizer_dir / "chat_template.jinja").is_file()
+    jinja_file = tokenizer_dir / "chat_template.jinja"
+    has_jinja = jinja_file.is_file() and bool(jinja_file.read_text(encoding="utf-8").strip())
     has_config_template = False
     config_file = tokenizer_dir / "tokenizer_config.json"
     if config_file.is_file():
         with config_file.open(encoding="utf-8") as handle:
             tokenizer_cfg = json.load(handle)
-        if isinstance(tokenizer_cfg, dict) and bool(tokenizer_cfg.get("chat_template")):
-            has_config_template = True
+        if isinstance(tokenizer_cfg, dict):
+            raw_template = tokenizer_cfg.get("chat_template")
+            if isinstance(raw_template, str) and bool(raw_template.strip()):
+                has_config_template = True
 
     if not has_jinja and not has_config_template:
         raise ValueError(

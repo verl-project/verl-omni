@@ -32,7 +32,10 @@ from verl_omni.pipelines.cosmos3_flow_grpo.capabilities import (
     validate_cosmos3_task_and_media,
 )
 from verl_omni.pipelines.cosmos3_flow_grpo.common import (
+    COSMOS3_I2V_DEFAULT_FLOW_SHIFT,
+    COSMOS3_T2I_DEFAULT_FLOW_SHIFT,
     COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL,
+    apply_cosmos3_metadata_templates,
     build_cosmos3_transformer_inputs,
     configure_cosmos3_scheduler,
     format_cosmos3_prompts,
@@ -41,6 +44,8 @@ from verl_omni.pipelines.cosmos3_flow_grpo.common import (
     map_cosmos3_lora_tensors,
     map_cosmos3_lora_update_to_engine,
     pad_token_ids_to_length,
+    resolve_cosmos3_flow_shift,
+    resolve_cosmos3_guidance_interval,
     snap_cosmos3_geometry,
     tokenize_cosmos3_prompt,
     unpad_token_ids,
@@ -437,3 +442,93 @@ def test_build_transformer_inputs_shapes_for_t2i_and_i2v():
     assert i2v["vision_noisy_frame_indexes"][0].tolist() == [1, 2]
     assert i2v["vision_mse_loss_indexes"].tolist() == list(range(8, 16))
     assert i2v["vision_timesteps"].shape == (8,)
+
+
+def test_capabilities_reject_non_positive_dims_invalid_base_fps_and_blank_templates(tmp_path: Path):
+    for bad_dims in (
+        {"num_hidden_layers": 0, "hidden_size": 4096},
+        {"num_hidden_layers": -2, "hidden_size": 4096},
+        {"num_hidden_layers": 36, "hidden_size": 0},
+        {"num_hidden_layers": 36, "hidden_size": -64},
+    ):
+        bad_dir = _write_checkpoint_metadata(
+            tmp_path / f"dims_{bad_dims['num_hidden_layers']}_{bad_dims['hidden_size']}",
+            transformer_cfg=bad_dims,
+        )
+        with pytest.raises(ValueError, match="must be positive"):
+            inspect_cosmos3_checkpoint(bad_dir)
+
+    for idx, bad_fps in enumerate((0, -24.0, float("nan"), float("inf"))):
+        bad_dir = _write_checkpoint_metadata(
+            tmp_path / f"fps_{idx}",
+            transformer_cfg={"base_fps": bad_fps},
+        )
+        with pytest.raises(ValueError, match="base_fps must be finite and positive"):
+            inspect_cosmos3_checkpoint(bad_dir)
+
+    blank_jinja = _write_checkpoint_metadata(tmp_path / "blank_jinja", with_chat_template=False)
+    (blank_jinja / "text_tokenizer" / "chat_template.jinja").write_text("   \n\t  ", encoding="utf-8")
+    with pytest.raises(ValueError, match="chat template"):
+        resolve_cosmos3_tokenizer_dir(blank_jinja)
+
+    blank_cfg_tmpl = _write_checkpoint_metadata(tmp_path / "blank_cfg_tmpl", with_chat_template=False)
+    (blank_cfg_tmpl / "text_tokenizer" / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "   "}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="chat template"):
+        resolve_cosmos3_tokenizer_dir(blank_cfg_tmpl)
+
+    non_str_cfg_tmpl = _write_checkpoint_metadata(tmp_path / "non_str_cfg_tmpl", with_chat_template=False)
+    (non_str_cfg_tmpl / "text_tokenizer" / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": ["{{ messages }}"]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="chat template"):
+        resolve_cosmos3_tokenizer_dir(non_str_cfg_tmpl)
+
+    valid_cfg_tmpl = _write_checkpoint_metadata(tmp_path / "valid_cfg_tmpl", with_chat_template=False)
+    (valid_cfg_tmpl / "text_tokenizer" / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "{{ messages }}"}), encoding="utf-8"
+    )
+    assert resolve_cosmos3_tokenizer_dir(valid_cfg_tmpl) == valid_cfg_tmpl / "text_tokenizer"
+
+
+def test_flow_shift_guidance_interval_metadata_and_mrope_validation():
+    assert resolve_cosmos3_flow_shift({}, task="t2i") == COSMOS3_T2I_DEFAULT_FLOW_SHIFT
+    assert resolve_cosmos3_flow_shift({}, task="i2v") == COSMOS3_I2V_DEFAULT_FLOW_SHIFT
+    assert resolve_cosmos3_flow_shift({"flow_shift": 4.5, "video_flow_shift": 12.0}, task="t2i") == 4.5
+    assert resolve_cosmos3_flow_shift({"flow_shift": 8.0, "video_flow_shift": 12.0}, task="i2v") == 8.0
+    assert resolve_cosmos3_flow_shift({"video_flow_shift": 3.0}, task="t2i") == 3.0
+    assert resolve_cosmos3_flow_shift(SimpleNamespace(video_flow_shift=12.0), task="i2v") == 12.0
+
+    for bad_shift in (0.0, -3.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="must be finite and positive"):
+            resolve_cosmos3_flow_shift({"flow_shift": bad_shift}, task="t2i")
+        with pytest.raises(ValueError, match="must be finite and positive"):
+            resolve_cosmos3_flow_shift({"video_flow_shift": bad_shift}, task="i2v")
+
+    assert resolve_cosmos3_guidance_interval("t2i", None, explicitly_set=False) == COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL
+    assert resolve_cosmos3_guidance_interval("t2i", None, explicitly_set=True) is None
+    assert resolve_cosmos3_guidance_interval("i2v", None, explicitly_set=False) is None
+    assert resolve_cosmos3_guidance_interval("t2i", [200.0, 900.0]) == (200.0, 900.0)
+    for bad_interval in (
+        [float("nan"), 1000.0],
+        [400.0, float("nan")],
+        [float("-inf"), 1000.0],
+        [400.0, float("inf")],
+        [800.0, 400.0],
+    ):
+        with pytest.raises(ValueError, match="guidance_interval"):
+            resolve_cosmos3_guidance_interval("t2i", bad_interval)
+
+    for bad_fps in (0.0, -24.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="frame_rate must be finite and positive"):
+            apply_cosmos3_metadata_templates("A rolling ball", 9, bad_fps, 64, 64)
+        with pytest.raises(ValueError, match="fps must be finite and positive"):
+            get_3d_mrope_ids_vae_tokens(grid_t=3, grid_h=2, grid_w=2, temporal_offset=10, fps=bad_fps, base_fps=24.0)
+        with pytest.raises(ValueError, match="base_fps must be finite and positive"):
+            get_3d_mrope_ids_vae_tokens(grid_t=3, grid_h=2, grid_w=2, temporal_offset=10, fps=24.0, base_fps=bad_fps)
+
+    with pytest.raises(ValueError, match="temporal_compression_factor must be positive"):
+        get_3d_mrope_ids_vae_tokens(
+            grid_t=3, grid_h=2, grid_w=2, temporal_offset=10, fps=24.0, base_fps=24.0, temporal_compression_factor=0
+        )

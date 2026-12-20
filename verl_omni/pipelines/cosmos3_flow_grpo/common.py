@@ -213,13 +213,25 @@ def configure_cosmos3_scheduler(
 
 
 def resolve_cosmos3_flow_shift(pipeline_config: Any, *, task: str) -> float:
-    """Resolve explicit flow shift from pipeline config or sampling extra args."""
+    """Resolve flow shift from pipeline config or sampling extra args.
+
+    Reads ``flow_shift`` first and falls back to ``video_flow_shift`` for both
+    ``t2i`` and ``i2v`` because ``DiffusionPipelineConfig`` exposes
+    ``video_flow_shift`` (default ``12.0``) as its Hydra schema field. T2I
+    recipes must explicitly set ``video_flow_shift=3.0`` to override that
+    schema default; standalone callers omitting both fields fall back to
+    ``COSMOS3_T2I_DEFAULT_FLOW_SHIFT`` (3.0) or
+    ``COSMOS3_I2V_DEFAULT_FLOW_SHIFT`` (10.0).
+    """
     for attr in ("flow_shift", "video_flow_shift"):
         value = (
             pipeline_config.get(attr) if isinstance(pipeline_config, Mapping) else getattr(pipeline_config, attr, None)
         )
         if value is not None:
-            return float(value)
+            shift = float(value)
+            if not math.isfinite(shift) or shift <= 0:
+                raise ValueError(f"Cosmos3 {attr} must be finite and positive, got {value!r}.")
+            return shift
     return COSMOS3_T2I_DEFAULT_FLOW_SHIFT if task == "t2i" else COSMOS3_I2V_DEFAULT_FLOW_SHIFT
 
 
@@ -254,8 +266,8 @@ def resolve_cosmos3_guidance_interval(
             return None
         if len(configured) == 2:
             lo, hi = float(configured[0]), float(configured[1])
-            if lo > hi:
-                raise ValueError(f"Cosmos3 guidance_interval must satisfy lo <= hi, got {(lo, hi)}.")
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                raise ValueError(f"Cosmos3 guidance_interval bounds must be finite with lo <= hi, got {(lo, hi)}.")
             return (lo, hi)
     raise ValueError(f"Cosmos3 guidance_interval must be None or a 2-element sequence, got {configured!r}.")
 
@@ -296,8 +308,11 @@ def apply_cosmos3_metadata_templates(
     if head:
         parts.append(head)
     if duration_template is not None and (num_frames > 1 or force_duration_template):
-        duration = float(num_frames) / float(frame_rate)
-        parts.append(duration_template.format(duration=duration, fps=float(frame_rate)).rstrip("."))
+        fps_value = float(frame_rate)
+        if not math.isfinite(fps_value) or fps_value <= 0:
+            raise ValueError(f"Cosmos3 frame_rate must be finite and positive, got {frame_rate!r}.")
+        duration = float(num_frames) / fps_value
+        parts.append(duration_template.format(duration=duration, fps=fps_value).rstrip("."))
     if resolution_template is not None:
         parts.append(resolution_template.format(height=int(height), width=int(width)).rstrip("."))
     if not parts:
@@ -522,10 +537,20 @@ def get_3d_mrope_ids_vae_tokens(
     start_frame_offset: int = 0,
 ) -> tuple[torch.Tensor, int | float]:
     """Generate ``[3, grid_t * grid_h * grid_w]`` 3D mRoPE position IDs for Cosmos3 VAE patches."""
+    if int(temporal_compression_factor) <= 0:
+        raise ValueError(f"Cosmos3 temporal_compression_factor must be positive, got {temporal_compression_factor!r}.")
     fps_modulation_enabled = bool(enable_fps_modulation) and fps is not None and int(grid_t) > 1
     if fps_modulation_enabled:
-        tps = float(fps) / float(temporal_compression_factor)
-        base_tps = float(base_fps) / float(temporal_compression_factor)
+        fps_value = float(fps)
+        base_fps_value = float(base_fps)
+        if not math.isfinite(fps_value) or fps_value <= 0:
+            raise ValueError(f"Cosmos3 fps must be finite and positive when fps modulation is enabled, got {fps!r}.")
+        if not math.isfinite(base_fps_value) or base_fps_value <= 0:
+            raise ValueError(
+                f"Cosmos3 base_fps must be finite and positive when fps modulation is enabled, got {base_fps!r}."
+            )
+        tps = fps_value / float(temporal_compression_factor)
+        base_tps = base_fps_value / float(temporal_compression_factor)
         frame_indices = torch.arange(grid_t, dtype=torch.float32)
         scaled_t = (frame_indices + float(start_frame_offset)) / tps * base_tps + float(temporal_offset)
         t_index = scaled_t.view(-1, 1).expand(-1, grid_h * grid_w).flatten()
