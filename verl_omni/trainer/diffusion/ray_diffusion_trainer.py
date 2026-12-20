@@ -54,6 +54,7 @@ from verl.utils.skip import SkipManager
 from verl.utils.tracking import ValidationGenerationsLogger
 
 from verl_omni.pipelines.rollout_media import (
+    MediaArtifact,
     previews_from_batch,
     resolve_batch_media_kind,
     resolve_is_video,
@@ -90,6 +91,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.media_storage import media_value_for_save
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import (
@@ -250,6 +252,55 @@ def _resolve_rollout_media_field(batch: DataProto, tool_extra, key: str):
     return values
 
 
+def _dump_video_sample(
+    video: torch.Tensor | MediaArtifact,
+    video_path: str,
+    *,
+    fps: int,
+    audio: Any,
+    audio_sample_rate: Any,
+    step: int,
+    index: int,
+) -> tuple[str | None, str | None, str | None]:
+    try:
+        _export_video(video, video_path, fps=fps, audio=audio, audio_sample_rate=audio_sample_rate)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        error_message = f"{type(error).__name__}: {error}"
+    else:
+        return video_path, None, None
+
+    fallback_path: str | None = os.path.splitext(video_path)[0] + ".pt"
+    try:
+        torch.save(
+            {
+                "video": media_value_for_save(video.data if isinstance(video, MediaArtifact) else video),
+                "audio": media_value_for_save(audio),
+                "audio_sample_rate": media_value_for_save(audio_sample_rate),
+            },
+            fallback_path,
+        )
+    except Exception as fallback_error:
+        fallback_path = None
+        error_message = f"{error_message}; fallback save failed: {type(fallback_error).__name__}: {fallback_error}"
+
+    sys_logger.warning("Failed to export rollout video at step %s sample %s: %s", step, index, error_message)
+    return None, fallback_path, error_message
+
+
+def _dump_image_sample(
+    image: torch.Tensor | MediaArtifact, image_path: str, *, step: int, index: int
+) -> tuple[str | None, str | None]:
+    try:
+        pixels = image.data if isinstance(image, MediaArtifact) else image
+        pixels = pixels.detach().cpu().permute(1, 2, 0).numpy()
+        Image.fromarray(pixels.squeeze(-1) if pixels.shape[-1] == 1 else pixels).convert("RGB").save(image_path)
+    except (OSError, TypeError, ValueError, RuntimeError) as error:
+        error_message = f"{type(error).__name__}: {error}"
+        sys_logger.warning("Failed to export rollout image at step %s sample %s: %s", step, index, error_message)
+        return None, error_message
+    return image_path, None
+
+
 def dump_generations(
     global_steps,
     inputs,
@@ -307,61 +358,25 @@ def dump_generations(
     output_fallback_paths = [None] * n
     video_export_errors = [None] * n
     image_export_errors = [None] * n
+    media = previews if previews is not None else outputs
     if is_video:
         for i in range(n):
-            video_path = os.path.join(visual_folder, f"{i}.mp4")
-            try:
-                _export_video(
-                    previews[i] if previews is not None else outputs[i],
-                    video_path,
-                    fps=fps,
-                    audio=audios[i],
-                    audio_sample_rate=audio_sample_rates[i],
-                )
-            except (OSError, subprocess.SubprocessError, ValueError) as error:
-                error_message = f"{type(error).__name__}: {error}"
-                fallback_path = os.path.join(visual_folder, f"{i}.pt")
-                fallback_audio = audios[i]
-                if isinstance(fallback_audio, torch.Tensor):
-                    fallback_audio = fallback_audio.detach().cpu()
-                fallback = {
-                    "video": (previews[i].data if previews is not None else outputs[i]).detach().cpu(),
-                    "audio": fallback_audio,
-                    "audio_sample_rate": audio_sample_rates[i],
-                }
-                try:
-                    torch.save(fallback, fallback_path)
-                except Exception as fallback_error:
-                    fallback_path = None
-                    error_message = (
-                        f"{error_message}; fallback save failed: {type(fallback_error).__name__}: {fallback_error}"
-                    )
-                else:
-                    output_fallback_paths[i] = fallback_path
-                video_export_errors[i] = error_message
-                sys_logger.warning(
-                    "Failed to export rollout video at step %s sample %s: %s",
-                    global_steps,
-                    i,
-                    error_message,
-                )
-                output_paths.append(None)
-            else:
-                output_paths.append(video_path)
+            output_path, output_fallback_paths[i], video_export_errors[i] = _dump_video_sample(
+                media[i],
+                os.path.join(visual_folder, f"{i}.mp4"),
+                fps=fps,
+                audio=audios[i],
+                audio_sample_rate=audio_sample_rates[i],
+                step=global_steps,
+                index=i,
+            )
+            output_paths.append(output_path)
     else:
         for i in range(n):
-            image_path = os.path.join(visual_folder, f"{i}.jpg")
-            try:
-                pixels = previews[i].data if previews is not None else outputs[i]
-                image = pixels.detach().cpu().permute(1, 2, 0).numpy()
-                image = Image.fromarray(image.squeeze(-1) if image.shape[-1] == 1 else image)
-                image.convert("RGB").save(image_path)
-            except (OSError, TypeError, ValueError, RuntimeError) as error:
-                image_export_errors[i] = f"{type(error).__name__}: {error}"
-                sys_logger.warning("Failed to export rollout image at step %s sample %s: %s", global_steps, i, error)
-                output_paths.append(None)
-            else:
-                output_paths.append(image_path)
+            output_path, image_export_errors[i] = _dump_image_sample(
+                media[i], os.path.join(visual_folder, f"{i}.jpg"), step=global_steps, index=i
+            )
+            output_paths.append(output_path)
 
     filename = os.path.join(dump_path, f"{global_steps}.jsonl")
     base_data = {
