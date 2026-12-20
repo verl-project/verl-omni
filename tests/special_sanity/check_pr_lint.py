@@ -62,6 +62,7 @@ _NAMED_TABLE_INDEXES = tuple(
     DEPENDENCY_TABLES.index(table) for table in (("project", "optional-dependencies"), ("dependency-groups",))
 )
 WORKER_DIFF_BUDGET = 60
+PR_LINE_BUDGET = 5000
 _MOVED_LINE_MINIMUM = 10
 ENGINE_BACKEND_PREFIXES = tuple(f"verl_omni/workers/engine/{backend}/" for backend in ("fsdp", "megatron", "veomni"))
 SHARED_CORE_EXEMPT_PREFIXES = ("verl_omni/workers/config/", "verl_omni/trainer/config/")
@@ -69,7 +70,54 @@ SHARED_CORE_EXEMPT_FILES = {
     "verl_omni/trainer/diffusion/diffusion_algos.py",
     "verl_omni/trainer/omni/omni_algos.py",
 }
+BINARY_ASSET_ALLOWLIST = ("docs/assets/",)
+BINARY_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+        ".avi",
+        ".mpeg",
+        ".wav",
+        ".mp3",
+        ".flac",
+        ".ogg",
+        ".m4a",
+        ".aac",
+        ".npy",
+        ".npz",
+        ".pkl",
+        ".pickle",
+        ".joblib",
+        ".pt",
+        ".pth",
+        ".safetensors",
+        ".ckpt",
+        ".onnx",
+        ".pdf",
+        ".parquet",
+        ".h5",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".7z",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+    }
+)
 _TITLE_CORE_RE = re.compile(r"^\[(?P<modules>[a-z_,\s]+)\]\s+(?P<type>[a-z]+)\s*:", re.IGNORECASE)
+_PINNED_MEMBER_RE = re.compile(r"^\s*[\w.\-]+(?:\[[^\]]*\])?\s*[=<>!~@]")
 
 
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -480,11 +528,28 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
     return tuple(tables)
 
 
+def _pinned_members(entry: object) -> set[str]:
+    """Return the version-pinned requirements of a dependency list — specifier or direct reference — without markers."""
+    pinned = set()
+    for member in entry if isinstance(entry, list) else []:
+        requirement = member.split(";", 1)[0].strip() if isinstance(member, str) else ""
+        if _PINNED_MEMBER_RE.match(requirement):
+            pinned.add(requirement)
+    return pinned
+
+
 def _named_table_changed(before: tuple, after: tuple, index: int) -> bool:
-    """True when an entry present in both revisions of a named dependency table differs."""
+    """True when an entry present in both revisions of a named dependency table changes a pinned member.
+
+    Adding or removing an unpinned member of an existing extra or group is the feature's own dependency
+    set; only a changed version specifier or direct reference makes the PR a pin bump.
+    """
     before_table = before[index] if isinstance(before[index], dict) else {}
     after_table = after[index] if isinstance(after[index], dict) else {}
-    return any(before_table[name] != after_table[name] for name in set(before_table) & set(after_table))
+    return any(
+        _pinned_members(before_table[name]) != _pinned_members(after_table[name])
+        for name in set(before_table) & set(after_table)
+    )
 
 
 def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
@@ -558,14 +623,37 @@ def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
     return len(added), len(deleted), moved
 
 
-def _worker_numstat(ancestor: str, head: str, root: str | None = None) -> dict[str, int]:
-    raw = _git("diff", "--numstat", "--no-renames", ancestor, head, "--", *WORKER_FILES, root=root)
+def _numstat(
+    ancestor: str, head: str, paths: tuple[str, ...] = (), find_renames: bool = False, root: str | None = None
+) -> dict[str, int]:
+    """Return changed-line counts per head path; a binary counts nothing and a rename keeps its new path."""
+    raw = _git(
+        "diff",
+        "--numstat",
+        "--find-renames" if find_renames else "--no-renames",
+        "-z",
+        ancestor,
+        head,
+        "--",
+        *paths,
+        root=root,
+    )
+    fields = iter(os.fsdecode(raw).split("\0"))
     totals: dict[str, int] = {}
-    for line in os.fsdecode(raw).splitlines():
-        added, deleted, path = line.split("\t", 2)
+    for field in fields:
+        if not field:
+            continue
+        added, deleted, path = field.split("\t", 2)
+        if not path:
+            next(fields)
+            path = next(fields)
         if added != "-" and deleted != "-":
             totals[path] = int(added) + int(deleted)
     return totals
+
+
+def _worker_numstat(ancestor: str, head: str, root: str | None = None) -> dict[str, int]:
+    return _numstat(ancestor, head, WORKER_FILES, root=root)
 
 
 def _worker_scope_findings(
@@ -634,7 +722,7 @@ def _baseline_key(finding: Finding) -> tuple[str, str, tuple[str, ...]]:
 def _is_file_level_finding(finding: Finding) -> bool:
     if finding.line != 1:
         return False
-    if finding.code in {"EX003", "EX004", "EX005", "VO007"}:
+    if finding.code in {"EX004", "EX005", "VO007"}:
         return True
     if finding.code == "EX002":
         return finding.message.startswith("Forward caller")
@@ -707,7 +795,24 @@ def _adapter_paths(paths: list[str]) -> list[str]:
     ]
 
 
-def _pr_scope_findings(paths: list[str]) -> Iterator[tuple[str, Finding]]:
+def _exempt_config_module(path: str, head: str, root: str | None = None) -> bool:
+    """True when a path under a config directory holds dataclasses and re-exports only.
+
+    YAML is exempt as is. A ``.py`` module stays exempt while it defines no top-level ``def``: a free
+    function under a config directory is shared logic and rides in its own PR. A deleted module is core.
+    """
+    if path.endswith((".yaml", ".yml")):
+        return True
+    if not path.endswith(".py") or _tree_object_id(head, path, root=root) is None:
+        return False
+    try:
+        tree = ast.parse(_git("show", f"{head}:{path}", root=root))
+    except SyntaxError:
+        return False
+    return not any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) for node in tree.body)
+
+
+def _pr_scope_findings(head: str, paths: list[str], root: str | None = None) -> Iterator[tuple[str, Finding]]:
     """Yield the rules that keep backend engines, adapters and the shared core in separate PRs."""
     backend_files = [path for path in paths if path.startswith(ENGINE_BACKEND_PREFIXES)]
     if len({PurePosixPath(path).parts[3] for path in backend_files}) >= 2:
@@ -729,8 +834,8 @@ def _pr_scope_findings(paths: list[str]) -> Iterator[tuple[str, Finding]]:
         path
         for path in paths
         if path.startswith(CORE_DIRECTORIES)
-        and not path.startswith(SHARED_CORE_EXEMPT_PREFIXES)
         and path not in SHARED_CORE_EXEMPT_FILES
+        and not (path.startswith(SHARED_CORE_EXEMPT_PREFIXES) and _exempt_config_module(path, head, root=root))
     ]
     for path in core_files:
         yield (
@@ -754,6 +859,41 @@ def _pr_scope_findings(paths: list[str]) -> Iterator[tuple[str, Finding]]:
                     "ships as that model's own PR without the perf module.",
                 ),
             )
+
+
+def _pr_shape_findings(
+    ancestor: str, head: str, exempt: bool, root: str | None = None
+) -> Iterator[tuple[str, Finding]]:
+    """Yield the rules every PR shape obeys: no committed binary assets, a bounded diff."""
+    present = _git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", ancestor, head, root=root)
+    for path in os.fsdecode(present).split("\0"):
+        if (
+            path
+            and PurePosixPath(path).suffix.lower() in BINARY_SUFFIXES
+            and not path.startswith(BINARY_ASSET_ALLOWLIST)
+        ):
+            yield (
+                path,
+                Finding(
+                    1,
+                    "EX003",
+                    "Keep figures, videos, arrays and weights in PR evidence — upload with gh pr comment or the web "
+                    "UI — instead of committing them.",
+                ),
+            )
+    if exempt:
+        return
+    totals = _numstat(ancestor, head, (), find_renames=True, root=root)
+    if sum(totals.values()) > PR_LINE_BUDGET:
+        yield (
+            max(totals, key=totals.get),
+            Finding(
+                1,
+                "VO030",
+                f"A PR changes at most {PR_LINE_BUDGET} lines: split along the tests, recipe or tooling seam; each "
+                "[N/N] member stays under the cap.",
+            ),
+        )
 
 
 def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator[tuple[str, Finding]]:
@@ -781,11 +921,13 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
     paths = _changed_paths(ancestor, head, root=root)
-    if is_exempt_pr(ancestor, head, root=root):
+    exempt = is_exempt_pr(ancestor, head, root=root)
+    yield from _pr_shape_findings(ancestor, head, exempt, root=root)
+    if exempt:
         return
     if any(path in WORKER_FILES for path in paths):
         yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
-    yield from _pr_scope_findings(paths)
+    yield from _pr_scope_findings(head, paths, root=root)
 
 
 def main() -> int:

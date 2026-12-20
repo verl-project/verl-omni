@@ -130,7 +130,7 @@ Project roles, module ownership, and the committer nomination process are docume
 
 Thanks for submitting a PR! To streamline reviews:
 
-- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format and checklist.
+- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format, checklist, and the evidence each PR kind carries (a convergence curve for an algorithm or model integration, a matched baseline comparison for `perf`, a root cause for a fix).
 - Format the PR title as `[{modules}] {type}: {description}`. The
   [PR-title CI check](tests/special_sanity/check_pr_title.py) is the source of
   truth for accepted modules and types; the pull request template mirrors the

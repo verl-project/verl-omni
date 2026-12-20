@@ -14,9 +14,16 @@
 
 ### Test
 
-> For changes that can not be tested by CI (e.g., algorithm implementation, new model support), validate by experiment(s) and show results like training curve plots, evaluation results, etc.
-
 > List the test commands you ran and their results. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
+
+> Attach figures with `gh pr comment <pr> --body-file <file>` or drag-and-drop in the web UI; never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
+
+> Fill the block that matches this PR and delete the others.
+
+- **Algorithm or model integration**: a reward curve on GPU/NPU showing convergence over a long run (hardware and step count in the heading), a baseline-vs-this-PR table, a precision or agreement check, and before/after samples when the output is media. A convergence curve is required before review; if the run does not exist yet, say so under **Known gaps** and the review waits for it.
+- **Performance** (`perf` in the title): matched baseline vs candidate on the affected stage and the end-to-end step, on a named accelerator; a numerical comparison against the baseline; a chart over a table over prose.
+- **Bug fix**: the root cause and how it was identified; a regression test that fails on the base and passes here, or the exact repro; a chart of the failing behavior before and after when one exists.
+- **Known gaps** (any kind): what the evidence does not yet show — for example, the convergence run exists only as a short smoke — so the reviewer knows before reading.
 
 ### API and Usage Example
 

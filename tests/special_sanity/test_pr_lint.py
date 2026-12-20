@@ -28,7 +28,14 @@ from check_ast_rules import findings as ast_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
-from check_pr_lint import _dead_function_candidates, _has_external_reference, _ruff_findings
+from check_pr_lint import (
+    _EMPTY_TREE_SHA,
+    PR_LINE_BUDGET,
+    _dead_function_candidates,
+    _has_external_reference,
+    _pr_shape_findings,
+    _ruff_findings,
+)
 
 CHECKER = Path(__file__).with_name("check_pr_lint.py").resolve()
 CORE_PATH = "verl_omni/trainer/diffusion/example.py"
@@ -101,12 +108,16 @@ def _write_files(repo: Path, files: dict[str, bytes]) -> None:
         target.write_bytes(source)
 
 
-def _scope_pr(repo: Path, files: dict[str, bytes], changes: dict[str, bytes]) -> tuple[str, str]:
-    """Commit ``files`` as the base, then ``changes`` on top; return (base, head)."""
+def _scope_pr(
+    repo: Path, files: dict[str, bytes], changes: dict[str, bytes], remove: tuple[str, ...] = ()
+) -> tuple[str, str]:
+    """Commit ``files`` as the base, then ``changes`` on top with ``remove`` deleted; return (base, head)."""
     _git(repo, "init", "-q")
     _write_files(repo, files)
     base = _commit(repo)
     _write_files(repo, changes)
+    for name in remove:
+        (repo / name).unlink()
     return base, _commit(repo)
 
 
@@ -513,12 +524,17 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
         "CM004",
         "EX001",
         "EX002",
-        "EX003",
         "EX004",
         "EX007",
     }
     unexpected = {code: counts[code] for code in sorted(zero_false_positive_rules) if counts[code]}
     assert not unexpected, f"Unexpected live-repo hits: {unexpected}"
+    committed_binaries = {
+        path
+        for path, finding in _pr_shape_findings(_EMPTY_TREE_SHA, "HEAD", True, root=str(root))
+        if finding.code == "EX003"
+    }
+    assert not committed_binaries, f"Committed binary assets outside docs/assets/: {committed_binaries}"
     assert counts["VO001"] <= 2
     assert counts["VO011"] <= 3
     assert counts["VO015"] <= 6
@@ -717,6 +733,7 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
     "VO027": (FSDP_ENGINE_PATH, b"FSDP = 2\n", VEOMNI_ENGINE_PATH, b"VEOMNI = 1\n"),
     "VO028": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", CORE_PATH, b"TRAINER = 1\n"),
     "VO029": (ALGORITHM_PIPELINE, b"ADAPTER = 2\n", ALGORITHM_PIPELINE, b"ADAPTER = 1\n"),
+    "VO030": ("tools/big.txt", b"x\n" * (PR_LINE_BUDGET + 1), "tools/big.txt", b"x\n" * PR_LINE_BUDGET),
     "CM001": (
         CORE_PATH,
         b"# Added handling for input\nvalue = 1\n",
@@ -754,7 +771,7 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         "examples/demo/run_train.sh",
         b'#!/usr/bin/env bash\nset -euo pipefail\nexec python train.py "$@"\n',
     ),
-    "EX003": ("examples/demo/sample.png", b"\x89PNG\r\n", "examples/demo/train.py", b"x = 1\n"),
+    "EX003": ("examples/demo/sample.png", b"\x89PNG\r\n", "examples/demo/sample.png", None),
     "EX004": ("examples/demo/README_en.md", b"# Demo\n", "examples/demo/README.md", b"# Demo\n"),
     "EX005": (
         "examples/demo/run_train.sh",
@@ -800,13 +817,17 @@ _SCOPE_PR_BASE: dict[str, dict[str, bytes]] = {
     "VO027": {FSDP_ENGINE_PATH: b"FSDP = 1\n", VEOMNI_ENGINE_PATH: b"VEOMNI = 1\n"},
     "VO028": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"},
     "VO029": {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"},
+    "VO030": {"tools/keep.txt": b"k\n"},
+    "EX003": {"examples/demo/train.py": b"x = 1\n"},
 }
 _SCOPE_PR_HEAD: dict[str, dict[str, bytes]] = {
     "VO027": {VEOMNI_ENGINE_PATH: b"VEOMNI = 2\n"},
     "VO028": {CORE_PATH: b"TRAINER = 2\n"},
     "VO029": {},
+    "VO030": {},
+    "EX003": {},
 }
-_SCOPE_PR_TITLE = {"VO027": "", "VO028": "", "VO029": "[trainer, perf] feat: faster rollout"}
+_SCOPE_PR_TITLE = {"VO027": "", "VO028": "", "VO029": "[trainer, perf] feat: faster rollout", "VO030": "", "EX003": ""}
 
 
 def _declared_rule_codes() -> set[str]:
@@ -879,7 +900,10 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         bad_run = _run_checker(tmp_path, base, head, title)
         assert bad_run.returncode == 1, bad_run.stdout + bad_run.stderr
         assert code in bad_run.stdout
-        (tmp_path / good_path).write_bytes(good_bytes)
+        if good_bytes is None:
+            (tmp_path / good_path).unlink()
+        else:
+            (tmp_path / good_path).write_bytes(good_bytes)
         head = _commit(tmp_path)
         good_run = _run_checker(tmp_path, base, head, title)
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
@@ -1354,6 +1378,114 @@ def test_scope_rules_follow_the_perf_module_and_the_pr_exemptions(
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
+    ("changes", "title", "expected"),
+    [
+        ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1)}, "", {"tools/big.txt"}),
+        ({"tools/big.txt": b"x\n" * PR_LINE_BUDGET}, "", set()),
+        ({"tools/a.txt": b"x\n" * 3000, "tools/b.txt": b"y\n" * (PR_LINE_BUDGET - 2999)}, "", {"tools/a.txt"}),
+        ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1), PIN_FILE: b"verl==2\n"}, "", set()),
+        ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1)}, "[tool] refactor: rename things", set()),
+    ],
+)
+def test_vo030_bounds_the_whole_diff_and_spares_exempt_prs(
+    tmp_path: Path, changes: dict[str, bytes], title: str, expected: set[str]
+) -> None:
+    base, head = _scope_pr(tmp_path, {"tools/keep.txt": b"k\n"}, changes)
+    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO030") == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+def test_vo030_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path: Path) -> None:
+    lines = [b"x\n"] * (PR_LINE_BUDGET // 2 + 1)
+    base, head = _scope_pr(
+        tmp_path,
+        {"tools/old.txt": b"".join(lines)},
+        {"tools/new.txt": b"".join(lines[:-1]) + b"y\n", "tools/figure.bin": b"\x00\n" * (PR_LINE_BUDGET + 1)},
+        remove=("tools/old.txt",),
+    )
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("changes", "title", "expected"),
+    [
+        ({"tests/fixtures/sample.npy": b"\x93NUMPY"}, "", {"tests/fixtures/sample.npy"}),
+        ({"verl_omni/reward_loop/curve.png": b"\x89PNG"}, "", {"verl_omni/reward_loop/curve.png"}),
+        ({"examples/demo/clip.WEBM": b"\x00\x00"}, "", {"examples/demo/clip.WEBM"}),
+        ({"docs/assets/arch.png": b"\x89PNG"}, "", set()),
+        ({"docs/other/arch.svg": b"<svg/>"}, "", set()),
+        ({"tests/fixtures/model.pt": b"\x00"}, "[omni] refactor: fold the loop", {"tests/fixtures/model.pt"}),
+        ({"examples/demo/weights.ckpt": b"\x00", PIN_FILE: b"verl==2\n"}, "", {"examples/demo/weights.ckpt"}),
+    ],
+)
+def test_ex003_flags_binary_assets_on_every_path_but_docs_assets_even_in_exempt_prs(
+    tmp_path: Path, changes: dict[str, bytes], title: str, expected: set[str]
+) -> None:
+    base, head = _scope_pr(tmp_path, {"tools/keep.txt": b"k\n"}, changes)
+    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "EX003") == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+def test_ex003_ignores_a_deleted_binary(tmp_path: Path) -> None:
+    base, head = _scope_pr(
+        tmp_path, {"tests/fixtures/sample.npy": b"\x93NUMPY"}, {}, remove=("tests/fixtures/sample.npy",)
+    )
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
+    ("module_source", "expected"),
+    [
+        (
+            b'__all__ = ["ActorConfig"]\nfrom dataclasses import dataclass\n\n'
+            b"@dataclass\nclass ActorConfig(BaseConfig):\n    lr: float = 1e-6\n"
+            b"\n    def __post_init__(self):\n        super().__post_init__()\n        self.lr = float(self.lr)\n",
+            set(),
+        ),
+        (b"from .actor import ActorConfig\n\n__all__ = ['ActorConfig']\n", set()),
+        (
+            b"def validate_reward_weight_sum(weights):\n    return sum(weights) == 1\n",
+            {"verl_omni/workers/config/reward.py"},
+        ),
+    ],
+)
+def test_vo028_exempts_a_config_module_only_while_it_defines_no_top_level_function(
+    tmp_path: Path, module_source: bytes, expected: set[str]
+) -> None:
+    changes = {ALGORITHM_PIPELINE: b"ADAPTER = 2\n", "verl_omni/workers/config/reward.py": module_source}
+    base, head = _scope_pr(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"}, changes)
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == int(bool(expected)), res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO028") == expected
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+def test_vo028_counts_a_deleted_config_module_as_core(tmp_path: Path) -> None:
+    module = "verl_omni/workers/config/omni/model.py"
+    base, head = _scope_pr(
+        tmp_path,
+        {
+            ALGORITHM_PIPELINE: b"ADAPTER = 1\n",
+            module: b'__all__ = ["Cfg"]\n@dataclass\nclass Cfg(BaseConfig):\n    pass\n',
+        },
+        {ALGORITHM_PIPELINE: b"ADAPTER = 2\n"},
+        remove=(module,),
+    )
+    res = _run_checker(tmp_path, base, head)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert _reported_codes(res.stdout, "VO028") == {module}
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
+@pytest.mark.parametrize(
     ("base_worker", "head_worker", "expected"),
     [
         (ALPHA + BETA, BETA + ALPHA, {"VO025"}),
@@ -1523,12 +1655,30 @@ def test_a_new_named_dependency_entry_is_not_a_pin_bump(tmp_path: Path, header: 
     write_pyproject('veomni = ["veomni==0.1.12"]', 'squim = ["torchaudio"]')
     entry = _commit(tmp_path)
     assert is_pin_bump(base, entry, root=str(tmp_path)) is False, kind
-    write_pyproject('veomni = ["veomni==0.1.14"]', 'squim = ["torchaudio"]')
+    write_pyproject('veomni = ["veomni==0.1.12", "rich"]', 'squim = ["torchaudio"]')
+    member = _commit(tmp_path)
+    assert is_pin_bump(entry, member, root=str(tmp_path)) is False, kind
+    write_pyproject('veomni = ["veomni==0.1.12", "rich"]', "squim = [\"torchaudio; sys_platform != 'darwin'\"]")
+    marker = _commit(tmp_path)
+    assert is_pin_bump(member, marker, root=str(tmp_path)) is False, kind
+    write_pyproject('veomni = ["veomni==0.1.12; python_version >= \'3.12\'", "rich"]', 'squim = ["torchaudio"]')
+    pinned_marker = _commit(tmp_path)
+    assert is_pin_bump(marker, pinned_marker, root=str(tmp_path)) is False, kind
+    write_pyproject('veomni = ["veomni==0.1.12", "rich==13.0"]', 'squim = ["torchaudio"]')
+    pinned_member = _commit(tmp_path)
+    assert is_pin_bump(pinned_marker, pinned_member, root=str(tmp_path)) is True
+    write_pyproject('veomni = ["veomni==0.1.14", "rich==13.0"]', 'squim = ["torchaudio"]')
     bumped = _commit(tmp_path)
-    assert is_pin_bump(entry, bumped, root=str(tmp_path)) is True
-    write_pyproject('veomni = ["veomni==0.1.16"]', 'squim = ["torchaudio"]', 'npu = ["torch-npu"]')
+    assert is_pin_bump(pinned_member, bumped, root=str(tmp_path)) is True
+    write_pyproject('veomni = ["veomni[extra]==0.1.16"]', 'squim = ["torchaudio"]', 'npu = ["torch-npu"]')
     with_new_entry = _commit(tmp_path)
     assert is_pin_bump(bumped, with_new_entry, root=str(tmp_path)) is True
+    write_pyproject('plugin = ["plugin @ git+https://github.com/org/plugin.git@53c4de2"]')
+    git_ref = _commit(tmp_path)
+    assert is_pin_bump(with_new_entry, git_ref, root=str(tmp_path)) is False, kind
+    write_pyproject('plugin = ["plugin @ git+https://github.com/org/plugin.git@1c740e0"]')
+    git_ref_bumped = _commit(tmp_path)
+    assert is_pin_bump(git_ref, git_ref_bumped, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")

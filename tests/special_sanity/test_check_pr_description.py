@@ -18,42 +18,213 @@ from pathlib import Path
 
 import pytest
 from check_pr_description import (
-    NUM_LINES,
     OVERVIEW_HEADING,
     PRDescriptionError,
+    Template,
     check_pr_description,
+    evidence_content,
     load_template,
     overview_content,
 )
 
 TEMPLATE = Path(__file__).resolve().parents[2] / ".github" / "PULL_REQUEST_TEMPLATE.md"
+OVERVIEW = "Closes the reward loop under a stopped rollout server."
+TESTS = "Ran `pytest tests/special_sanity -q`."
+AI = "AI assistance (Codex) was used."
 
 
-def _template_lines() -> list[str]:
+def _template() -> Template:
     return load_template(TEMPLATE)
+
+
+def _body(
+    template: Template,
+    overview: str = OVERVIEW,
+    test: str = TESTS,
+    ai: str = AI,
+    drop: tuple[str, ...] = (),
+    headingless: bool = False,
+) -> str:
+    """Build a body with every template section; the test section may carry a whole section including its heading."""
+    sections = []
+    for index, title in enumerate(template.section_titles):
+        if title in drop:
+            continue
+        heading = "" if headingless and index == 0 else f"### {title}\n\n"
+        if title == "Test":
+            sections.append(test if test.lstrip().startswith(("#", "<")) else f"{heading}{test}")
+            continue
+        sections.append(f"{heading}{overview if index == 0 else 'N/A'}")
+    return "\n\n".join(sections) + f"\n\n{ai}\n"
+
+
+def test_template_loads_its_parts() -> None:
+    template = _template()
+    assert template.overview_lines[0] == OVERVIEW_HEADING
+    assert template.section_titles[0] == OVERVIEW_HEADING.removeprefix("### ")
+    assert "Test" in template.section_titles
+    assert "Checklist Before Submitting" in template.section_titles
+    assert any(line.startswith(">") for line in template.test_lines)
+    assert template.ai_checkbox.startswith("State whether AI assistance was used")
 
 
 def test_empty_body_fails() -> None:
     with pytest.raises(PRDescriptionError, match="empty"):
-        check_pr_description("", _template_lines())
-
-
-def test_placeholder_only_overview_fails() -> None:
-    template_lines = _template_lines()
-    body = "\n" + "\n".join(template_lines) + "\n\n### Test\n\nRan `pytest tests/special_sanity -q`.\n"
-    assert [line.strip() for line in body.splitlines()[:NUM_LINES]] != template_lines
-    with pytest.raises(PRDescriptionError, match="placeholder"):
-        check_pr_description(body, template_lines)
-
-
-def test_subsection_inside_the_overview_passes() -> None:
-    body = f"{OVERVIEW_HEADING}\n\n#### Summary\n\nFixes rollout recovery.\n\n### Checklist Before Starting\n"
-    template_lines = _template_lines()
-    check_pr_description(body, template_lines)
-    assert overview_content(body, template_lines) == ["#### Summary", "Fixes rollout recovery."]
+        check_pr_description("", _template())
 
 
 def test_real_description_passes() -> None:
-    check_pr_description(
-        f"{OVERVIEW_HEADING}\n\nCloses the reward loop under a stopped rollout server.\n", _template_lines()
-    )
+    template = _template()
+    check_pr_description(_body(template), template)
+
+
+@pytest.mark.parametrize(
+    "section", ["Checklist Before Starting", "Test", "API and Usage Example", "Checklist Before Submitting"]
+)
+def test_a_dropped_template_section_fails_by_name(section: str) -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match=f"drops template sections: {section}"):
+        check_pr_description(_body(template, drop=(section,)), template)
+
+
+def test_a_body_without_the_overview_heading_fails() -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="drops template sections: What does this PR do"):
+        check_pr_description(_body(template, headingless=True), template)
+
+
+def test_placeholder_only_overview_fails() -> None:
+    template = _template()
+    placeholder = next(line for line in template.overview_lines if line.startswith(">"))
+    with pytest.raises(PRDescriptionError, match="placeholder"):
+        check_pr_description(_body(template, overview=placeholder), template)
+    unchanged_head = "\n".join(template.overview_lines) + "\n" + _body(template, drop=("What does this PR do?",))
+    with pytest.raises(PRDescriptionError, match="haven't updated"):
+        check_pr_description(unchanged_head, template)
+
+
+def test_subsection_inside_the_overview_passes() -> None:
+    template = _template()
+    body = _body(template, overview="#### Summary\n\nFixes rollout recovery.")
+    check_pr_description(body, template)
+    assert overview_content(body, template) == ["#### Summary", "Fixes rollout recovery."]
+
+
+def test_a_hash_without_a_space_is_text_not_a_heading() -> None:
+    template = _template()
+    body = _body(template, overview="#1123 lands the loop; #training stays intact.")
+    check_pr_description(body, template)
+    assert overview_content(body, template) == ["#1123 lands the loop; #training stays intact."]
+
+
+@pytest.mark.parametrize(
+    "test_section",
+    [
+        "### Tests\n\npytest -q tests/trainer\n",
+        "## Validation\n\n```\npytest -q\n43 passed\n```\n",
+        "### Verification\n\n#### CPU\n\npytest\n\n#### GPU\n\n8xH100, 300 steps, reward curve attached\n",
+        "<details>\n<summary>Tests</summary>\n\n### Test\n\npytest\n\n</details>\n",
+    ],
+)
+def test_test_section_accepts_heading_aliases_and_nested_subsections(test_section: str) -> None:
+    template = _template()
+    check_pr_description(_body(template, test=test_section), template)
+
+
+def test_template_text_kept_beside_real_evidence_passes() -> None:
+    template = _template()
+    check_pr_description(_body(template, test=f"### Test\n\n{template.test_lines[0]}\n\npytest\n"), template)
+
+
+@pytest.mark.parametrize(
+    "test_section",
+    [
+        "### Test\n\n",
+        "<details>\n\n### Test\n\n</details>\n",
+    ],
+)
+def test_placeholder_only_test_section_fails(test_section: str) -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="test evidence"):
+        check_pr_description(_body(template, test=test_section), template)
+
+
+def test_a_kept_template_line_without_evidence_fails() -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="test evidence"):
+        check_pr_description(_body(template, test=f"### Test\n\n{template.test_lines[0]}\n"), template)
+
+
+def test_the_whole_template_test_section_without_evidence_fails() -> None:
+    template = _template()
+    section = "### Test\n\n" + "\n\n".join(template.test_lines)
+    with pytest.raises(PRDescriptionError, match="test evidence"):
+        check_pr_description(_body(template, test=section), template)
+
+
+def test_a_heading_inside_a_code_fence_does_not_end_the_section() -> None:
+    template = _template()
+    body = _body(template, test="### Test\n\n```markdown\n### Design\n```\n")
+    check_pr_description(body, template)
+    assert evidence_content(body, template) == ["```markdown", "### Design", "```"]
+
+
+@pytest.mark.parametrize(
+    "ai",
+    [
+        "### AI assistance\n\nCodex drafted the adapter; the author reviewed every line.",
+        "AI-assisted: Claude wrote the tests.",
+        "No AI assistance was used.",
+        "OpenAI Codex assisted with the config plumbing.",
+        "Drafted with Cursor; reviewed by hand.",
+        "Claude wrote the tests.",
+        "State whether AI assistance was used — Cursor wrote the tests.",
+    ],
+)
+def test_ai_statement_forms_that_pass(ai: str) -> None:
+    template = _template()
+    check_pr_description(_body(template, ai=ai), template)
+
+
+def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
+    template = _template()
+    ai = f"- [x] {template.ai_checkbox}: AI assistance (Antigravity) was used to draft the docs."
+    check_pr_description(_body(template, ai=ai), template)
+
+
+@pytest.mark.parametrize(
+    "ai",
+    [
+        "",
+        "Extends the agent_loop so the rollout stays model-agnostic.",
+        "See examples/alphagrpo_trainer/run.sh for the recipe.",
+        "Before/after AI-generated samples attached.",
+        "The distillation is assisted by the teacher policy.",
+        "## AI-generated samples\n\nAttached below.",
+    ],
+)
+def test_ai_statement_forms_that_fail(ai: str) -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="AI assistance"):
+        check_pr_description(_body(template, ai=ai), template)
+
+
+def test_a_lowercased_restated_checklist_item_is_not_a_statement() -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="AI assistance"):
+        check_pr_description(_body(template, ai=template.ai_checkbox.lower()), template)
+
+
+@pytest.mark.parametrize("tick", [" ", "x"])
+def test_the_checklist_item_alone_is_not_a_statement(tick: str) -> None:
+    template = _template()
+    with pytest.raises(PRDescriptionError, match="AI assistance"):
+        check_pr_description(_body(template, ai=f"- [{tick}] {template.ai_checkbox}"), template)
+
+
+def test_a_restated_checklist_item_is_not_a_statement() -> None:
+    template = _template()
+    core = template.ai_checkbox.partition(",")[0]
+    for line in (core, template.ai_checkbox.rstrip(".") + " N/A", f"- [x] **{template.ai_checkbox}**", f"* [ ] {core}"):
+        with pytest.raises(PRDescriptionError, match="AI assistance"):
+            check_pr_description(_body(template, ai=line), template)
