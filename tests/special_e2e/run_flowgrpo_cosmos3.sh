@@ -133,7 +133,10 @@ run_case() {
         actor_rollout_ref.rollout.val_kwargs.pipeline.height=${HEIGHT} \
         actor_rollout_ref.rollout.val_kwargs.pipeline.width=${WIDTH} \
         actor_rollout_ref.rollout.val_kwargs.pipeline.num_frames=${num_frames} \
+        actor_rollout_ref.rollout.val_kwargs.pipeline.frame_rate=24.0 \
         actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=${NUM_INFERENCE_STEPS} \
+        actor_rollout_ref.rollout.val_kwargs.pipeline.guidance_scale=4.0 \
+        actor_rollout_ref.rollout.val_kwargs.pipeline.video_flow_shift=${flow_shift} \
         +actor_rollout_ref.rollout.val_kwargs.pipeline.output_type="${output_type}" \
         actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
         actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
@@ -164,6 +167,7 @@ if [[ "${VARIANT}" == "all" ]]; then
         run_case edge t2i
         run_case edge i2v
         run_case qwen3 t2i
+        run_case qwen3 i2v
     else
         run_case edge "${TASK}"
         run_case qwen3 "${TASK}"

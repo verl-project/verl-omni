@@ -201,6 +201,7 @@ def _metadata_payload(
     hidden_size: int,
     num_layers: int,
     base_fps: int,
+    seed: int,
     dtype_name: str,
 ) -> dict[str, Any]:
     return {
@@ -209,6 +210,7 @@ def _metadata_payload(
         "hidden_size": int(hidden_size),
         "num_layers": int(num_layers),
         "base_fps": int(base_fps),
+        "seed": int(seed),
         "dtype": dtype_name,
         "chat_template": _CHAT_TEMPLATE,
     }
@@ -315,6 +317,7 @@ def build(
         hidden_size=hidden_size,
         num_layers=num_layers,
         base_fps=base_fps,
+        seed=seed,
         dtype_name=dtype_name,
     )
     (root / _CHECKPOINT_METADATA_FILE).write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
@@ -340,6 +343,7 @@ def ensure_tiny_cosmos3_checkpoint(
         hidden_size=hidden_size,
         num_layers=num_layers,
         base_fps=base_fps,
+        seed=seed,
         dtype_name=dtype_name,
     )
     if skip_if_exists and _checkpoint_is_current(root, expected):
