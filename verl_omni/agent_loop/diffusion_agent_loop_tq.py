@@ -73,6 +73,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+        self._closing = False
         self._fatal_reward_error: str | None = None
         self._attempted_prompts: OrderedDict[tuple[str, str], None] = OrderedDict()
 
@@ -83,11 +84,32 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
 
     async def close_reward_streaming(self) -> None:
         """Cancel unfinished prompts and drain accepted reward work before teardown."""
+        self._closing = True
         tasks = tuple(self.background_tasks)
         for task in tasks:
             task.cancel()
-        await super().close_reward_streaming()
-        await await_owned(asyncio.gather(*tasks, return_exceptions=True))
+        cancel: asyncio.CancelledError | None = None
+        failed = False
+        try:
+            await super().close_reward_streaming()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            tasks = tuple(dict.fromkeys((*tasks, *(t for t in self.background_tasks if not t.done()))))
+            for task in tasks:
+                task.cancel()
+            while tasks:
+                _res, _err, step_cancel = await settle_owned(asyncio.gather(*tasks, return_exceptions=True))
+                if cancel is None and step_cancel is not None:
+                    cancel = step_cancel
+                self.background_tasks.difference_update(tasks)
+                tasks = tuple(t for t in self.background_tasks if not t.done())
+                for task in tasks:
+                    task.cancel()
+            self.background_tasks.clear()
+            if cancel is not None and not failed:
+                raise cancel
 
     async def close(self):
         """Cancel and settle owned prompt tasks before TransferQueue closes."""
@@ -244,15 +266,23 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         if publication is None:
             await rollback_trajectory_keys(pending_keys, partition_id, tq_mod=tq)
             if mark_failure:
-                await PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
+                await await_owned(
+                    PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq), propagate=(Exception,)
+                )
             return
-        resolved = await publication.abort(
-            tq,
-            pending_keys=pending_keys,
-            mark_failure=mark_failure,
-            stamp_attempt=stamp_attempt,
+        resolved = await await_owned(
+            publication.abort(
+                tq,
+                pending_keys=pending_keys,
+                mark_failure=mark_failure,
+                stamp_attempt=stamp_attempt,
+            )
         )
-        if not resolved and isinstance((bg := getattr(self, "background_tasks", None)), set):
+        if (
+            not resolved
+            and not getattr(self, "_closing", False)
+            and isinstance((bg := getattr(self, "background_tasks", None)), set)
+        ):
             task = asyncio.create_task(
                 publication.reconcile_abort(
                     tq,

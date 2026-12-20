@@ -732,7 +732,8 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
             )
 
         def update_custom_meta(self, custom_meta: list[dict[str, Any]]) -> None:
-            self.custom_meta = list(custom_meta)
+            for idx, item in enumerate(custom_meta):
+                self.custom_meta[idx].update(item)
 
     class _FakeLiveClient:
         async def async_kv_retrieve_meta(self, *, keys, partition_id, create=False):
@@ -788,6 +789,21 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     live_client.async_kv_retrieve_meta = recycled_retrieve
     await live_pub.clear_retry_keys(live_mod)
     assert cleared_indexes == [[11]]
+
+    live_pub._commit_dispatched = True
+    abort_reads = 0
+
+    async def fail_put_lookup(*, keys, partition_id, create=False):
+        nonlocal abort_reads
+        del partition_id, create
+        abort_reads += 1
+        if abort_reads == 2:
+            raise ConnectionError("lookup failed before failure tag write")
+        return _FakeMeta([10], [{"status": "running", TAG_PUBLICATION_WRITER_ID: "a1"}])
+
+    live_client.async_kv_retrieve_meta = fail_put_lookup
+    assert await live_pub.abort(live_mod, pending_keys=(), mark_failure=True, stamp_attempt=True) is False
+    assert await live_pub.abort(live_mod, pending_keys=(), mark_failure=True, stamp_attempt=True) is True
     live_client.async_kv_retrieve_meta = orig_retrieve
 
     async def fail_set_meta(meta):
@@ -824,10 +840,13 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
     assert "p1_0_0" not in fake_tq.fields["train"]
     monkeypatch.delenv(CAPTURE_DIR_ENV, raising=False)
 
-    async def _check_reconcile(applied: bool) -> None:
-        uid = "rec1" if applied else "rec0"
+    async def _check_reconcile(applied: bool, *, fail_list_budget: int | None = None, fail_after_clear: bool = False):
+        tag_budget = "n" if fail_list_budget is None else str(fail_list_budget)
+        uid = f"rec{int(applied)}{tag_budget}{int(fail_after_clear)}"
         fake_tq.seed_prompt(uid, step=1)
         outage = False
+        remaining_failures = fail_list_budget
+        post_clear_failed = False
         orig_put = fake_tq.async_kv_put
         orig_list = fake_tq.async_kv_list
 
@@ -841,16 +860,31 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
             return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
 
         async def flaky_list(partition_id=None):
+            nonlocal remaining_failures, post_clear_failed
             if outage:
-                raise ConnectionError("controller unreachable")
+                if fail_after_clear:
+                    if f"{uid}_0_0" not in fake_tq.fields["train"] and not post_clear_failed:
+                        post_clear_failed = True
+                        raise ConnectionError("lookup failed after row clear")
+                    return await orig_list(partition_id)
+                if remaining_failures is None:
+                    raise ConnectionError("controller unreachable")
+                if remaining_failures > 0:
+                    remaining_failures -= 1
+                    raise ConnectionError("transient read error")
             return await orig_list(partition_id)
 
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", flaky_put)
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", flaky_list)
         worker = _make_worker(lambda s, *a, **kw: asyncio.sleep(0, result=_output(step=1)), n=1)
         await _run(worker, uid, step=1)
-        assert len(worker.background_tasks) == 1 and f"{uid}_0_0" in fake_tq.fields["train"]
-        outage = False
+        assert len(worker.background_tasks) == 1
+        if fail_after_clear:
+            assert fake_tq.tags["train"][uid]["status"] == "running" and f"{uid}_0_0" not in fake_tq.fields["train"]
+        else:
+            assert f"{uid}_0_0" in fake_tq.fields["train"]
+        if fail_list_budget is None:
+            outage = False
         await asyncio.gather(*tuple(worker.background_tasks))
         assert not worker.background_tasks
         if applied:
@@ -862,6 +896,39 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
 
     await _check_reconcile(False)
     await _check_reconcile(True)
+    await _check_reconcile(False, fail_list_budget=2)
+    await _check_reconcile(False, fail_after_clear=True)
+
+    fake_tq.seed_prompt("shut", step=1)
+    in_failure_put, release_failure_put = asyncio.Event(), asyncio.Event()
+    orig_put2 = fake_tq.async_kv_put
+
+    async def slow_failing_put(*, key, partition_id, tag=None, fields=None):
+        if key == "shut" and tag is not None and tag.get("status") == "failure":
+            in_failure_put.set()
+            await release_failure_put.wait()
+            raise ConnectionError("put failed during shutdown")
+        return await orig_put2(key=key, partition_id=partition_id, tag=tag, fields=fields)
+
+    async def boom_session(self, *args, **kwargs):
+        del self, args, kwargs
+        raise RuntimeError("session boom")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", slow_failing_put)
+    shut_worker = _make_worker(boom_session, n=1)
+    prompt_task = asyncio.create_task(_run(shut_worker, "shut", step=1))
+    shut_worker.background_tasks.add(prompt_task)
+    prompt_task.add_done_callback(shut_worker.background_tasks.discard)
+    await in_failure_put.wait()
+    close_task = asyncio.create_task(shut_worker.close_reward_streaming())
+    await asyncio.sleep(0)
+    late_task = asyncio.create_task(asyncio.sleep(60))
+    shut_worker.background_tasks.add(late_task)
+    late_task.add_done_callback(shut_worker.background_tasks.discard)
+    release_failure_put.set()
+    await close_task
+    assert not shut_worker.background_tasks and late_task.cancelled()
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", orig_put2)
 
 
 @pytest.mark.asyncio

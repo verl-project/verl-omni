@@ -644,7 +644,6 @@ class PromptPublication:
         still_owned, err = await _settle(self._clear_owned_keys(tq_mod, target, fatal=False), shield_cancel=True)
         if not mark_failure:
             return True
-        fallback_put = not self._commit_dispatched
         if err is not None:
             logger.warning(
                 "Failed to roll back uncommitted trajectory keys %s in partition=%s: %s",
@@ -652,17 +651,16 @@ class PromptPublication:
                 self.partition_id,
                 err,
             )
-            still_owned = await self.owns_prompt(tq_mod, on_lookup_error=fallback_put, shield_cancel=True)
-            if not still_owned and self._commit_dispatched:
-                state, _tags = await _read_partition_tags(tq_mod, [self.uid], self.partition_id, shield_cancel=True)
-                return state != "error"
-        if not still_owned:
+            if self._commit_dispatched:
+                return False
+        elif not still_owned:
             return True
         _put_ok, put_err = await _settle(
             self._put_prompt_tag(
                 tq_mod,
-                self.abort_tag(stamp_attempt=stamp_attempt),
-                on_lookup_error=fallback_put,
+                self.abort_tag(stamp_attempt=stamp_attempt or bool(target)),
+                on_lookup_error=False,
+                raise_on_lookup_error=True,
                 shield_cancel=True,
             ),
             shield_cancel=True,
@@ -701,20 +699,21 @@ class PromptPublication:
         """Mark a prompt ``status='failure'`` on pre-claim setup error only if still ``pending``."""
         if not isinstance(uid, str) or not uid:
             return
-        state, tags = await _read_partition_tags(tq_mod, [uid], partition_id, shield_cancel=True)
-        prior = tags.get(uid)
-        if state == "error" or (state == "ok" and (prior is None or prior.get("status") != "pending")):
-            return
         if _use_live_tq(tq_mod):
             client = tq_mod.get_client()
-            meta, err = await _settle(
-                client.async_kv_retrieve_meta(keys=[uid], partition_id=partition_id, create=False),
-                shield_cancel=True,
+            meta = await _await_shielded(
+                client.async_kv_retrieve_meta(keys=[uid], partition_id=partition_id, create=False)
             )
-            if err is None and meta is not None and getattr(meta, "size", 0) == 1:
+            if meta is not None and getattr(meta, "size", 0) == 1:
                 if isinstance(meta.custom_meta[0], Mapping) and meta.custom_meta[0].get("status") == "pending":
                     meta.update_custom_meta([{"status": "failure"}])
                     await _await_shielded(client.async_set_custom_meta(meta))
+            return
+        state, tags = await _read_partition_tags(tq_mod, [uid], partition_id, shield_cancel=True)
+        if state == "error":
+            raise RuntimeError(f"Failed to read prompt state for uid={uid!r}")
+        prior = tags.get(uid)
+        if state == "ok" and (prior is None or prior.get("status") != "pending"):
             return
         await _await_shielded(tq_mod.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"}))
 
