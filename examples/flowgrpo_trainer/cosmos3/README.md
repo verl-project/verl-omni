@@ -133,5 +133,7 @@ Verified on `nvidia/Cosmos3-Edge@09e9b1216e26`:
   `fsdp_layer_prefixes="['layers.']"` so LoRA never attaches to frozen
   understanding projections or `Edge`'s `relu2` MLP (which has no `gate_proj`).
 - **Attention pairing:** Recipes default to `attn_backend=native` paired with
-  `rollout_attn_backend=TORCH_SDPA` for deterministic parity; Hopper/Blackwell
-  runs may override to `_flash_3_varlen_hub` + `FLASH_ATTN_3_HUB`.
+  `rollout_attn_backend=TORCH_SDPA` for deterministic parity. Hopper (`sm_90`)
+  runs may override to `attn_backend=_flash_3_varlen_hub` +
+  `rollout_attn_backend=FLASH_ATTN_3_HUB`; Blackwell (`sm_100` / B200) runs
+  must use `attn_backend=native` + `rollout_attn_backend=TORCH_SDPA`.

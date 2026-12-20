@@ -57,16 +57,16 @@ def convert_split(
         raise FileNotFoundError(f"Expected JSONL split at {jsonl_path}")
 
     with jsonl_path.open(encoding="utf-8") as source:
-        for index, line in enumerate(source):
-            if max_samples >= 0 and index >= max_samples:
-                break
+        for line_number, line in enumerate(source, start=1):
             line = line.strip()
             if not line:
                 continue
+            if max_samples >= 0 and len(rows) >= max_samples:
+                break
             example = json.loads(line)
             prompt = str(example["prompt"]).strip()
             if not prompt:
-                raise ValueError(f"Empty prompt at {split} row {index}.")
+                raise ValueError(f"Empty prompt at {split} line {line_number}.")
             image_name = _resolve_image_name(example)
             image_path = Path(image_name)
             if not image_path.is_absolute():
@@ -74,6 +74,7 @@ def convert_split(
             if not image_path.is_file():
                 raise FileNotFoundError(f"Condition image not found: {image_path}")
 
+            row_index = len(rows)
             row_negative = str(example.get("negative_prompt", negative_prompt))
             rows.append(
                 {
@@ -85,7 +86,7 @@ def convert_split(
                     "reward_model": {"style": "model", "ground_truth": prompt},
                     "extra_info": {
                         "split": split,
-                        "index": index,
+                        "index": row_index,
                         "source_image": image_name,
                         "raw_prompt": prompt,
                     },

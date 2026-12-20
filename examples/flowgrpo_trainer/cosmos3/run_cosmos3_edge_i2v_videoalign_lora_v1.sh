@@ -45,6 +45,7 @@ HEIGHT=${HEIGHT:-480}
 WIDTH=${WIDTH:-832}
 NUM_FRAMES=${NUM_FRAMES:-25}
 FRAME_RATE=${FRAME_RATE:-24.0}
+VIDEO_FPS=${VIDEO_FPS:-${FRAME_RATE%.*}}
 NUM_INFERENCE_STEPS=${NUM_INFERENCE_STEPS:-12}
 VAL_INFERENCE_STEPS=${VAL_INFERENCE_STEPS:-20}
 SAVE_FREQ=${SAVE_FREQ:-20}
@@ -183,7 +184,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     "trainer.default_local_dir=$checkpoint_dir" \
     "trainer.validation_data_dir=$validation_dir" \
     trainer.log_val_generations=8 \
-    trainer.video_fps=24 \
+    trainer.video_fps=$VIDEO_FPS \
     trainer.val_before_train=True \
     trainer.n_gpus_per_node=$NUM_GPUS \
     trainer.nnodes=1 \

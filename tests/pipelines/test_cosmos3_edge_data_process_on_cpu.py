@@ -94,3 +94,30 @@ def test_cosmos3_i2v_convert_split_and_validation(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="exactly one reference image"):
         mod.convert_split(tmp_path, "bad")
+
+
+def test_cosmos3_i2v_blank_lines_do_not_consume_max_samples_and_indices_are_sequential(tmp_path: Path):
+    mod = _load_script("cosmos3_i2v")
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    img_path = img_dir / "frame.png"
+    Image.new("RGB", (32, 32), color=(90, 80, 70)).save(img_path)
+
+    jsonl = tmp_path / "train.jsonl"
+    jsonl.write_text(
+        "\n"
+        + "   \n"
+        + json.dumps({"prompt": "First prompt", "image": "images/frame.png"})
+        + "\n\n"
+        + json.dumps({"prompt": "Second prompt", "image": "images/frame.png"})
+        + "\n"
+        + json.dumps({"prompt": "Third prompt", "image": "images/frame.png"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    df = mod.convert_split(tmp_path, "train", max_samples=2)
+    assert len(df) == 2
+    assert [row["extra_info"]["index"] for _, row in df.iterrows()] == [0, 1]
+    assert [row["extra_info"]["raw_prompt"] for _, row in df.iterrows()] == ["First prompt", "Second prompt"]
