@@ -18,6 +18,7 @@ import math
 import os
 import tempfile
 from argparse import Namespace
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import yaml
@@ -183,6 +184,9 @@ class ARStrategy(OmniStrategyBase):
         # TODO (mike): drop this later. It should be inferred from the model config.
         pipeline_name = engine_kwargs.pop("pipeline_name", None)
         pipeline_mode = engine_kwargs.pop("pipeline_mode", "thinker_only")
+        # Explicit weight-sync stages for a deploy config with no rollout adapter, whose
+        # stage topology the adapter would otherwise declare.
+        weight_sync_stage_ids = engine_kwargs.pop("weight_sync_stage_ids", None)
 
         adapter_cls = OmniRolloutPipelineBase.get_class(pipeline_name)
         if adapter_cls is None and self.server.model_config.true_on_policy:
@@ -190,6 +194,23 @@ class ARStrategy(OmniStrategyBase):
                 "actor_rollout_ref.model.true_on_policy=true requires a registered rollout pipeline, got "
                 f"actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name={pipeline_name!r}."
             )
+        if weight_sync_stage_ids is not None:
+            if adapter_cls is not None:
+                raise ValueError(
+                    f"weight_sync_stage_ids is declared by {adapter_cls.__name__}.weight_sync_stage_ids(); "
+                    "do not also pass it as an engine kwarg."
+                )
+            if (
+                not isinstance(weight_sync_stage_ids, Sequence)
+                or isinstance(weight_sync_stage_ids, str | bytes | bytearray)
+                or not weight_sync_stage_ids
+                or not all(
+                    (type(stage) is int and stage >= 0) or (isinstance(stage, str) and stage.isdecimal())
+                    for stage in weight_sync_stage_ids
+                )
+            ):
+                raise ValueError("weight_sync_stage_ids must be a nonempty sequence of nonnegative integer IDs")
+            self._weight_sync_stage_ids = [int(stage_id) for stage_id in weight_sync_stage_ids]
         if adapter_cls is not None:
             async_chunk = engine_kwargs.get("async_chunk", engine_kwargs.get("async-chunk", True))
             if not isinstance(async_chunk, bool):
@@ -377,7 +398,12 @@ class ARStrategy(OmniStrategyBase):
             engine_args["compilation_config"] = _drop_none_mapping_values(engine_args["compilation_config"])
 
     def collective_rpc_stage_ids(self, method: Any) -> list[int] | None:
-        if method in {"set_pending_lora_peft_config", "update_weights_from_ipc", "monkey_patch_model"}:
+        if method in {
+            "set_pending_lora_peft_config",
+            "update_weights_from_ipc",
+            "monkey_patch_model",
+            "policy_param_checksum",
+        }:
             return self._weight_sync_stage_ids
         return None
 
@@ -507,9 +533,8 @@ class ARStrategy(OmniStrategyBase):
             request_id=request_id,
             lora_request=lora_request,
             priority=priority,
+            output_modalities=self._rollout_output_modalities,
         )
-        if self._rollout_output_modalities is not None:
-            generate_kwargs["output_modalities"] = self._rollout_output_modalities
         generator = self.server.engine.generate(**generate_kwargs)
         if self._rollout_output_modalities is None:
             final_res = await self._collect_last_output(generator)
@@ -553,6 +578,7 @@ class ARStrategy(OmniStrategyBase):
 
         extra_fields = {"global_steps": self.server.global_steps}
         extra_fields.update(rollout_fields)
+        extra_fields.update(self.observed_rollout_provenance(final_res))
 
         # Teacher hidden states ride CompletionOutput.multimodal_output when the
         # request opted in via sampling_params["return_hidden_states"].

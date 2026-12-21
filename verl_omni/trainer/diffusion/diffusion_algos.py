@@ -15,6 +15,7 @@
 
 import hashlib
 import logging
+import math
 import random
 import zlib
 from abc import ABC, abstractmethod
@@ -326,6 +327,8 @@ class FlowGRPOLoss(DiffusionLossFn):
         advantages: torch.Tensor,
         config: DiffusionActorConfig,
         rollout_is_weights: Optional[torch.Tensor] = None,
+        unit_weights: Optional[torch.Tensor] = None,
+        loss_normalizer: Optional[float] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the clipped policy objective and related metrics for FlowGRPO.
 
@@ -348,6 +351,30 @@ class FlowGRPOLoss(DiffusionLossFn):
                 the mean reduction.
         """
         assert config is not None, "config is required for FlowGRPOLoss!"
+        if log_prob.shape != old_log_prob.shape or log_prob.shape != advantages.shape:
+            raise ValueError(
+                f"FlowGRPO shape mismatch: new={tuple(log_prob.shape)}, old={tuple(old_log_prob.shape)}, "
+                f"advantages={tuple(advantages.shape)}; broadcasting across rows/timesteps is forbidden"
+            )
+        if rollout_is_weights is not None and rollout_is_weights.shape != log_prob.shape:
+            raise ValueError("FlowGRPO rollout IS weights shape must match log probabilities")
+        if unit_weights is not None:
+            if (
+                unit_weights.shape != log_prob.shape
+                or not torch.isfinite(unit_weights).all()
+                or (unit_weights < 0).any()
+            ):
+                raise ValueError("FlowGRPO unit weights shape/values invalid")
+            valid = unit_weights > 0
+            log_prob = log_prob.masked_fill(~valid, 0.0)
+            old_log_prob = old_log_prob.masked_fill(~valid, 0.0)
+            advantages = advantages.masked_fill(~valid, 0.0)
+            if rollout_is_weights is not None:
+                rollout_is_weights = rollout_is_weights.masked_fill(~valid, 0.0)
+        else:
+            valid = torch.ones_like(log_prob, dtype=torch.bool)
+        if loss_normalizer is not None and (not math.isfinite(loss_normalizer) or loss_normalizer <= 0):
+            raise ValueError("FlowGRPO loss_normalizer must be finite and positive")
         loss_cfg = config.diffusion_loss
         advantages = torch.clamp(
             advantages,
@@ -365,9 +392,18 @@ class FlowGRPOLoss(DiffusionLossFn):
         per_elem_loss = torch.maximum(unclipped_loss, clipped_loss)
         if rollout_is_weights is not None:
             per_elem_loss = per_elem_loss * rollout_is_weights.detach()
-        pg_loss = torch.mean(per_elem_loss)
+        if unit_weights is not None:
+            per_elem_loss = per_elem_loss * unit_weights
+        if loss_normalizer is not None:
+            pg_loss = per_elem_loss.sum() / loss_normalizer
+        elif unit_weights is not None:
+            pg_loss = per_elem_loss.sum() / unit_weights.sum().clamp_min(1)
+        else:
+            pg_loss = per_elem_loss.mean()
 
         with torch.no_grad():
+            ratio = ratio[valid] if valid.any() else ratio.new_ones(1)
+            log_ratio = log_ratio[valid] if valid.any() else log_ratio.new_zeros(1)
             ppo_kl = torch.mean(-log_ratio)
             pg_clipfrac = torch.mean((torch.abs(ratio - 1.0) > loss_cfg.clip_ratio).float())
             pg_clipfrac_higher = torch.mean((ratio - 1.0 > loss_cfg.clip_ratio).float())
@@ -381,6 +417,7 @@ class FlowGRPOLoss(DiffusionLossFn):
             "actor/pg_clipfrac_higher": pg_clipfrac_higher.detach().item(),
             "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
             "actor/ratio_mean": ratio_mean.detach().item(),
+            "actor/ratio_square_mean": ratio.square().mean().detach().item(),
             "actor/ratio_std": ratio_std.detach().item(),
         }
         return pg_loss, pg_metrics
@@ -398,6 +435,8 @@ class FlowGRPOLoss(DiffusionLossFn):
             advantages=data["advantages"],
             config=config,
             rollout_is_weights=data.get("rollout_is_weights", None),
+            unit_weights=data.get("loss_unit_weight", None),
+            loss_normalizer=tu.get_non_tensor_data(data, "loss_normalizer", default=None),
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
@@ -2967,6 +3006,8 @@ class KLLoss(DiffusionLossFn):
         prev_sample_mean: torch.Tensor,
         ref_prev_sample_mean: torch.Tensor,
         std_dev_t: torch.Tensor,
+        unit_weights: torch.Tensor | None = None,
+        loss_normalizer: float | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute KL divergence given previous sample mean and reference previous sample mean (for images or videos).
 
@@ -2975,6 +3016,34 @@ class KLLoss(DiffusionLossFn):
             ref_prev_sample_mean: (torch.Tensor) shape is (bs, s, c)
             std_dev_t: (torch.Tensor) shape is (bs, 1, 1)
         """
+        if unit_weights is not None or loss_normalizer is not None:
+            if prev_sample_mean.shape != ref_prev_sample_mean.shape or prev_sample_mean.ndim < 2:
+                raise ValueError("GEN reference means must have identical (batch, ...) shapes")
+            weights = torch.ones_like(prev_sample_mean[:, 0].reshape(len(prev_sample_mean), -1)[:, 0])
+            if unit_weights is not None:
+                if unit_weights.shape != weights.shape:
+                    raise ValueError("GEN reference unit weight shape must match batch")
+                weights = unit_weights.to(device=weights.device, dtype=weights.dtype)
+            if not torch.isfinite(weights).all() or (weights < 0).any():
+                raise ValueError("GEN reference unit weights must be finite and nonnegative")
+            mask = (weights > 0).reshape(-1, *([1] * (prev_sample_mean.ndim - 1)))
+            # Mask before subtraction/division; invalid dummy transitions may carry NaNs or sigma=0.
+            current = torch.where(mask, prev_sample_mean, 0.0)
+            reference = torch.where(mask, ref_prev_sample_mean, 0.0)
+            if std_dev_t.ndim == 1:
+                std_dev_t = std_dev_t.reshape(-1, *([1] * (prev_sample_mean.ndim - 1)))
+            sigma = torch.where(mask, torch.broadcast_to(std_dev_t, current.shape), 1.0)
+            if not torch.isfinite(current).all() or not torch.isfinite(reference).all():
+                raise ValueError("GEN reference means must be finite on valid transitions")
+            if not torch.isfinite(sigma).all() or (sigma <= 0).any():
+                raise ValueError("GEN reference sigma must be finite and positive on valid transitions")
+            per_unit = ((current - reference).square() / (2 * sigma.square())).flatten(1).mean(1)
+            weighted = (per_unit * weights).sum()
+            count = weights.sum().clamp_min(1)
+            denominator = loss_normalizer if loss_normalizer is not None else count
+            if not torch.isfinite(torch.as_tensor(denominator)) or denominator <= 0:
+                raise ValueError("GEN reference loss normalizer must be finite and positive")
+            return weighted / denominator, {"actor/kl_loss": (weighted / count).detach().item()}
         _require_positive_std_dev_t(std_dev_t, "KLLoss")
         kl_loss = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1, 2), keepdim=True) / (2 * std_dev_t**2)
         metrics = {"actor/kl_loss": kl_loss.mean().detach().item()}
@@ -2991,6 +3060,8 @@ class KLLoss(DiffusionLossFn):
             prev_sample_mean=model_output["prev_sample_mean"],
             ref_prev_sample_mean=data["ref_prev_sample_mean"],
             std_dev_t=model_output["std_dev_t"],
+            unit_weights=data.get("loss_unit_weight", None),
+            loss_normalizer=tu.get_non_tensor_data(data, "loss_normalizer", default=None),
         )
         return DiffusionLossResult(loss=kl_loss, metrics=metrics)
 

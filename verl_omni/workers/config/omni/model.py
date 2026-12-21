@@ -66,6 +66,8 @@ class OmniModelConfig(BaseConfig):
     # model type
     model_type: str = "omni_model"
 
+    composite_mode: Optional[str] = None
+
     # HF config architectures[0] (auto-detected from config.json if unset)
     architecture: Optional[str] = None
     architectures: Optional[list[str]] = None
