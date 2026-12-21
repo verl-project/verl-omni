@@ -14,6 +14,7 @@
 """Ascend ports of the GPU visual-reward manager integration cases."""
 
 import os
+import platform
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,13 +24,42 @@ import pytest
 _CANN_BATCH_INVARIANT_FLOOR = (9, 2, 0)
 
 
-def _cann_version() -> tuple[int, ...] | None:
-    """Return the installed CANN toolkit version, or None when its version file is absent."""
-    version_info = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")) / "version.info"
-    if not version_info.is_file():
+def _cann_roots() -> list[Path]:
+    """Return candidate CANN install roots, mirroring vllm-ascend's cmake lookup order."""
+    roots: list[Path] = []
+    for var in ("ASCEND_HOME_PATH", "ASCEND_OPP_PATH"):
+        value = os.environ.get(var)
+        if value:
+            roots.append(Path(value))
+    if os.environ.get("ASCEND_OPP_PATH"):
+        roots.append(Path(os.environ["ASCEND_OPP_PATH"]).parent)
+    return roots or [Path("/usr/local/Ascend/ascend-toolkit/latest")]
+
+
+def _read_cann_version(path: Path) -> tuple[int, ...] | None:
+    if not path.is_file():
         return None
-    match = re.search(r"^version\s*=\s*(\d+(?:\.\d+)*)", version_info.read_text(), flags=re.MULTILINE)
+    match = re.search(
+        r"^version\s*=\s*(\d+(?:\.\d+)*)", path.read_text(errors="replace"), flags=re.MULTILINE | re.IGNORECASE
+    )
     return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def _cann_version() -> tuple[int, ...] | None:
+    """Return the installed CANN toolkit version, or None when no version source is found."""
+    arch_dir = f"{platform.machine()}-linux"
+    for root in _cann_roots():
+        for name in ("version.info", "ascend_toolkit_install.info"):
+            for path in (root / name, root / "latest" / name, root / arch_dir / name):
+                version = _read_cann_version(path)
+                if version is not None:
+                    return version
+    # Image layouts that name the install root after the toolkit version.
+    for root in _cann_roots():
+        match = re.search(r"cann-(\d+(?:\.\d+)+)", str(root))
+        if match:
+            return tuple(int(part) for part in match.group(1).split("."))
+    return None
 
 
 def _below_cann_floor(version: tuple[int, ...] | None) -> bool:
