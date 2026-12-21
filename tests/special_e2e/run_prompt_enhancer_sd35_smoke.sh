@@ -3,9 +3,10 @@ set -euo pipefail
 
 e2e="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONPATH="$e2e${PYTHONPATH:+:$PYTHONPATH}"
+smoke_id=$("${PYTHON:-python}" -c 'import uuid; print(uuid.uuid4().hex)')
 
 exec bash "$e2e/../../examples/grpo_trainer/prompt_enhancer/run_sd35.sh" \
-    "trainer.experiment_name=smoke_$(python -c 'import uuid; print(uuid.uuid4().hex)')" \
+    "trainer.experiment_name=smoke_$smoke_id" \
     trainer.resume_mode=disable \
     trainer.total_training_steps=2 \
     trainer.test_freq=1 \

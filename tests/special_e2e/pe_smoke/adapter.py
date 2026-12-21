@@ -22,20 +22,29 @@ from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 
 class PromptEnhancerSmokeExtension(vLLMColocateWorkerExtension):
     def pe_adapter_digest(self, adapter_id: int) -> tuple[int, str]:
-        manager = self.model_runner.lora_manager._adapter_manager
-        if adapter_id not in manager.lora_index_to_id or not manager.modules:
-            raise RuntimeError(f"Missing active AR adapter {adapter_id} or its inference layers")
-        slot = manager.lora_index_to_id.index(adapter_id)
+        # vLLM 0.33 exposes resident inference weights only through the worker's adapter manager.
+        runner = getattr(self, "model_runner", None)
+        manager = getattr(getattr(runner, "lora_manager", None), "_adapter_manager", None)
+        slots = getattr(manager, "lora_index_to_id", None)
+        modules = getattr(manager, "modules", None)
+        if slots is None or not modules:
+            raise RuntimeError("Cannot inspect LoRA slots or layers. Check the vLLM version and AR LoRA setup.")
+        if adapter_id not in slots:
+            raise RuntimeError(f"Missing active AR adapter {adapter_id}")
+        slot = slots.index(adapter_id)
         digest = hashlib.sha256()
-        for name, layer in sorted(manager.modules.items()):
+        for name, layer in sorted(modules.items()):
             digest.update(name.encode())
-            for weights in (layer.lora_a_stacked, layer.lora_b_stacked):
+            for field in ("lora_a_stacked", "lora_b_stacked"):
+                weights = getattr(layer, field, None)
                 buffers = (weights,) if isinstance(weights, torch.Tensor) else weights
                 if not buffers:
-                    raise RuntimeError(f"Missing LoRA inference buffers for {name}")
+                    raise RuntimeError(f"Missing LoRA inference buffers for {name}.{field}")
                 for buffer in buffers:
+                    if not isinstance(buffer, torch.Tensor) or not buffer.ndim or slot >= buffer.shape[0]:
+                        raise RuntimeError(f"Missing LoRA slot {slot} in {name}.{field}")
                     tensor = buffer[slot].detach().cpu().contiguous()
-                    if not tensor.numel():
-                        raise RuntimeError(f"Empty LoRA inference buffer for {name}")
+                    if not tensor.numel() or not torch.isfinite(tensor).all():
+                        raise RuntimeError(f"Empty or non-finite LoRA weights in {name}.{field} slot {slot}")
                     digest.update(tensor.view(torch.uint8).numpy())
         return get_tensor_model_parallel_rank(), digest.hexdigest()

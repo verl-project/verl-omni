@@ -25,18 +25,21 @@ from verl_omni.trainer.omni.ray_prompt_enhancer_trainer import PromptEnhancerTas
 from verl_omni.utils.config import resolve_lora_config
 
 
-def verify_scores(config: DictConfig, uids: list[str], partition: str) -> list[int]:
+def verify_scores(config: DictConfig, prompts: TensorDict, partition: str) -> list[int]:
     """Count real single-turn writes before V1 consumes or pads the group."""
     rollout = config.actor_rollout_ref.rollout
-    expected = rollout.val_kwargs.n if partition == "val" else rollout.n
-    counts = dict.fromkeys(uids, 0)
-    for key, tag in tq.kv_list(partition)[partition].items():
+    default_n = rollout.val_kwargs.n if partition == "val" else rollout.n
+    expected = dict.fromkeys(prompts["uid"], default_n)
+    if "__rollout_n__" in prompts:
+        expected = {row["uid"]: int(row["__rollout_n__"]) for row in prompts}
+    counts = dict.fromkeys(expected, 0)
+    for key, tag in tq.kv_list(partition).get(partition, {}).items():
         uid = key.rsplit("_", 2)[0]
         if uid in counts and tag.get("status") == "success":
             counts[uid] += 1
     print(f"PE {partition} scored trajectories per prompt: {counts}", flush=True)
-    if not counts or any(count != expected for count in counts.values()):
-        raise RuntimeError(f"Expected {expected} scored trajectories per prompt, got {counts}")
+    if not counts or counts != expected:
+        raise RuntimeError(f"Expected scored trajectories {expected}, got {counts}")
     return list(counts.values())
 
 
@@ -90,15 +93,19 @@ class SmokeAgentLoopManager(PromptEnhancerAgentLoopManager):
         self.previous = step, policy
 
     def generate_sequences(self, prompts: TensorDict) -> None:
+        if len(prompts) == 0:
+            return
         validate = "validate" in prompts and prompts["validate"]
         partition = "val" if validate else "train"
         # Validation follows the update. The next training batch uses that same policy.
         step = prompts["global_steps"] if validate else prompts["global_steps"] - 1
         self._check_adapters(step)
         super().generate_sequences(prompts)
-        counts = verify_scores(self.config, list(prompts["uid"]), partition)
+        counts = verify_scores(self.config, prompts, partition)
+        # V1 drains metrics once per training step or full validation pass.
+        if partition not in self.pending_counts:
+            self.observed.append((partition, step))
         self.pending_counts.setdefault(partition, []).extend(counts)
-        self.observed.append((partition, step))
 
     def pop_metrics(self, partition: str) -> dict[str, float]:
         """Compare the trainer's rollout counters with TQ writes observed before sampling."""
@@ -129,8 +136,19 @@ class SmokeTaskRunner(PromptEnhancerTaskRunnerBase):
         lora = resolve_lora_config(config.actor_rollout_ref.model)
         if not lora.enabled or lora.merge:
             raise ValueError("The PE smoke run requires unmerged AR LoRA")
-        if config.actor_rollout_ref.rollout.data_parallel_size != 1:
-            raise ValueError("vLLM 0.33 collective_rpc does not report every DP result. Run smoke with AR DP=1.")
+        rollout = config.actor_rollout_ref.rollout
+        if rollout.data_parallel_size != 1 or rollout.pipeline_model_parallel_size != 1:
+            raise ValueError("The smoke check needs AR DP=1 and PP=1 to collect one adapter digest per TP rank")
+        trainer = config.trainer
+        if trainer.critic_warmup > 0 or trainer.resume_mode != "disable":
+            raise ValueError("The smoke check requires a fresh run with no critic warmup")
+        if (
+            trainer.total_training_steps != 2
+            or trainer.test_freq != 1
+            or not trainer.val_before_train
+            or trainer.val_only
+        ):
+            raise ValueError("Smoke requires two training steps with validation before training and after each update")
         super().run(config)
         expected = [("val", 0), ("train", 0), ("val", 1), ("train", 1), ("val", 2)]
         if self.agent_loop_manager.observed != expected:

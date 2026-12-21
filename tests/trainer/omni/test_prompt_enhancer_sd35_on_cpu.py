@@ -27,27 +27,87 @@ from PIL import Image
 from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
-from verl.trainer.ppo.utils import need_critic, need_reference_policy
+from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1 import PPOTrainerSync, get_trainer_cls
 from verl.utils.config import omega_conf_to_dataclass, validate_config
 from verl.utils.import_utils import load_class_from_fqn
 
 from verl_omni.trainer.main_omni import validate_omni_config
+from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config.reward import reward_role_required, validate_reward_model_terms
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.fixture(scope="module")
-def recipe():
-    launcher = ROOT / "examples/grpo_trainer/prompt_enhancer/run_sd35.sh"
+def _resolve_launcher(launcher, *overrides):
+    env = os.environ.copy()
+    for name in ("DATA_DIR", "AR_MODEL", "GENERATOR_MODEL", "PICKSCORE_MODEL"):
+        env.pop(name, None)
+    env.setdefault("HOME", str(ROOT))
+    env["PYTHON"] = sys.executable
     output = subprocess.check_output(
-        ["bash", str(launcher), "--cfg", "job", "--resolve"],
+        ["bash", str(launcher), *overrides, "--cfg", "job", "--resolve"],
         cwd=ROOT,
-        env={**os.environ, "PYTHON": sys.executable},
+        env=env,
         text=True,
     )
     return OmegaConf.create(output)
+
+
+@pytest.fixture(scope="module")
+def recipe():
+    return _resolve_launcher(ROOT / "examples/grpo_trainer/prompt_enhancer/run_sd35.sh")
+
+
+def test_sd35_recipe_defaults(recipe):
+    model = recipe.actor_rollout_ref.model
+    lora = resolve_lora_config(model)
+    data_dir = Path(os.environ.get("HOME", ROOT)) / "data/r2i_bench/qwen_image"
+    assert recipe.data.train_files == str(data_dir / "train.parquet")
+    assert recipe.data.val_files == str(data_dir / "test.parquet")
+    assert model.path == "Qwen/Qwen3-VL-4B-Instruct"
+    assert (lora.rank, lora.alpha, lora.merge) == (16, 32, False)
+    assert model.target_modules == "all-linear"
+    assert model.exclude_modules == ".*visual.*"
+    assert recipe.actor_rollout_ref.rollout.load_format == "auto"
+    assert recipe.generator.model.path == "stabilityai/stable-diffusion-3.5-medium"
+    sampling = recipe.generator.sampling
+    assert (sampling.size, sampling.num_inference_steps, sampling.guidance_scale) == ("1024x1024", 28, 7.0)
+    assert recipe.reward.models.pickscore.model_path == "yuvalkirstain/PickScore_v1"
+    assert recipe.trainer.default_local_dir == "checkpoints/prompt_enhancer/qwen3_vl_4b_sd35_pickscore"
+
+
+def test_two_gpu_smoke_config_and_entrypoints(monkeypatch):
+    from verl_omni.trainer.omni.ray_prompt_enhancer_trainer import PromptEnhancerTrainerSync, validate_visual_rewards
+
+    e2e = ROOT / "tests/special_e2e"
+    config = _resolve_launcher(
+        e2e / "run_prompt_enhancer_sd35_smoke.sh", "reward.reward_model.enable_resource_pool=false"
+    )
+    assert re.fullmatch(r"smoke_[0-9a-f]{32}", config.trainer.experiment_name)
+    assert config.trainer.resume_mode == "disable"
+    assert config.trainer.total_training_steps == 2 and config.trainer.test_freq == 1
+    assert config.trainer.val_before_train and config.data.val_max_samples == 1
+    assert config.data.train_batch_size == config.actor_rollout_ref.actor.ppo_mini_batch_size == 2
+    sampling = config.generator.sampling
+    assert (sampling.size, sampling.num_inference_steps) == ("384x384", 12)
+    rollout = config.actor_rollout_ref.rollout
+    assert sampling.seed == rollout.seed
+    assert rollout.load_format == "auto"
+    assert config.ray_kwargs.ray_init.runtime_env.py_modules == [str(e2e / "pe_smoke")]
+    monkeypatch.syspath_prepend(str(e2e))
+    import pe_smoke
+    from pe_smoke.adapter import PromptEnhancerSmokeExtension
+
+    assert load_class_from_fqn(config.trainer.task_runner_class) is pe_smoke.SmokeTaskRunner
+    assert load_class_from_fqn(rollout.agent.agent_loop_manager_class) is pe_smoke.SmokeAgentLoopManager
+    assert load_class_from_fqn(rollout.engine_kwargs.vllm.worker_extension_cls) is PromptEnhancerSmokeExtension
+    validate_visual_rewards(config)
+    assert reward_role_required(config)
+    trainer = PromptEnhancerTrainerSync(config)
+    trainer._init_resource_pool_mgr()
+    assert trainer.resource_pool_manager.resource_pool_spec == {"global_pool": [1], "generator_pool_0": [1]}
+    assert trainer.mapping[Role.RewardModel] == "global_pool"
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,7 @@ CLIP processor available to PickScore.
 | 1 | SD3.5 Medium | Keep the frozen image generator resident in a separate Ray pool |
 | 1 | PickScore | Score images in a dedicated reward pool |
 
-From the repository root, prepare the [R2I-Bench prompts](https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts)
+From the repository root, prepare the [R2I-Bench prompts](https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts)
 and launch training.
 
 ```bash
@@ -34,8 +34,14 @@ Append `--cfg job --resolve` to inspect the configuration without starting Ray.
 
 `run_sd35.sh` sets LoRA rank 16 and alpha 32 and targets linear layers
 outside Qwen3-VL's visual tower. The shared `prompt_enhancer` configuration
-leaves adapter selection to the recipe. If vLLM fails to import `start_reload`
-during AR initialization, append `actor_rollout_ref.rollout.load_format=auto`.
+leaves adapter selection to the recipe. Both launchers set
+`actor_rollout_ref.rollout.load_format=auto` so vLLM loads the base model
+directly. The dummy loading path in the pinned verl version calls
+`start_reload`, which vLLM 0.33 does not provide.
+
+Training uses `trainer.experiment_name=qwen3_vl_4b_sd35_pickscore` by default.
+Choose a new experiment name for an independent run to avoid automatically
+resuming an existing checkpoint.
 
 ## How one prompt becomes a GRPO group
 
@@ -146,8 +152,16 @@ requests overlap, so adding request durations does not give batch wall time.
   The default GPU scorer has a dedicated pool. Disabling that pool for GPU
   scoring places the resident scorer on the AR pool. Allow memory for both
   workloads during rollout and training because PE keeps the scorer awake.
-  For CPU scoring, disable `reward.reward_model.enable_resource_pool` and
-  configure CPU placement without accelerator device indices.
+  For CPU scoring, remove the launcher's device list and request a CPU replica.
+
+  ```bash
+  bash examples/grpo_trainer/prompt_enhancer/run_sd35.sh \
+      reward.reward_model.enable_resource_pool=false \
+      '~reward.models.pickscore.placement.devices' \
+      +reward.models.pickscore.placement.resource=cpu \
+      +reward.models.pickscore.placement.num_replicas=1
+  ```
+
 - Validation uses one greedy rewrite per prompt and evaluates the full split
   in batches of eight (`data.val_batch_size`). To compare shorter runs, set
   `data.val_max_samples` and fix `data.seed` for unchanged shuffled data, or
@@ -208,19 +222,29 @@ For a three-GPU smoke run, use the same data and weights.
 bash tests/special_e2e/run_prompt_enhancer_sd35_smoke.sh
 ```
 
+On two GPUs, share the AR GPU with PickScore and keep SD3.5 on the other GPU.
+
+```bash
+bash tests/special_e2e/run_prompt_enhancer_sd35_smoke.sh \
+    reward.reward_model.enable_resource_pool=false
+```
+
 The script calls the same recipe in a fresh experiment directory with resume
 disabled. It uses 384×384 images, 12 steps, guidance 7.0 and a fixed image seed.
-It checks four scored rewrites per training prompt before padding, validates
-one prompt before training and after each of two updates, and checks that
+By default it checks four scored rewrites per training prompt before padding
+and validates one prompt before training and after each of two updates.
+Multiple batches can form one validation pass. The script checks that
 only AR replicas participate in checkpoint synchronization. It compares the
 training and validation counters with successful TQ writes and checks that
 the rollout and request durations are positive and finite.
 
 Only this script loads `tests/special_e2e/pe_smoke` through Ray. Keep that
-directory on the launch host. The vLLM worker extension hashes the active LoRA
-slot on each TP rank. It requires AR DP=1 because vLLM 0.33 returns only
-one DP result for this RPC. Corresponding TP ranks must agree across replicas.
+directory on the launch host. The vLLM worker extension checks for finite
+weights and hashes the active LoRA slot on each TP rank. Use AR DP=1 and PP=1.
+vLLM 0.33 returns only one DP result for this RPC, and the check expects one
+digest per TP rank. Corresponding TP ranks must agree across replicas.
 At least one rank must change after each update. All ranks must stay the
 same between validation and the next rollout. Check the logs for finite
 gradients and the final checkpoint. Two updates exercise synchronization
-without establishing convergence.
+without establishing convergence. Use `run_sd35.sh` for longer runs, critic
+warmup or a different validation schedule.
