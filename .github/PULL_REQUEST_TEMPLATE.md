@@ -14,9 +14,17 @@
 
 ### Test
 
-> For changes that can not be tested by CI (e.g., algorithm implementation, new model support), validate by experiment(s) and show results like training curve plots, evaluation results, etc.
-
 > List the test commands you ran and their results. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
+
+> Attach figures with `gh pr comment <pr> --body-file <notes.md> --attach '<figure.png#Alt text>'` (GitHub CLI 2.99 or newer; a `![alt](./figure.png)` reference in the notes is rewritten to the hosted asset, and `gh pr edit --attach` attaches to the description) or by dragging them into the web UI. Never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
+
+> Fill every block that matches this PR and delete the rest; keep **Known gaps** whenever something is missing.
+
+- **Algorithm or model integration** (a new model, algorithm, or the recipe that proves one): a reward curve on GPU/NPU showing convergence over a long run (hardware and step count in the heading), a baseline-vs-this-PR table, a precision or agreement check, and before/after samples when the output is media. A convergence curve is required before review; if the run does not exist yet, say so under **Known gaps** and the review waits for it.
+- **Performance** (`perf` in the title): matched baseline vs candidate on the affected stage and the end-to-end step, on a named accelerator; a numerical comparison against the baseline; a chart over a table over prose.
+- **Bug fix**: the root cause and how it was identified; a regression test that fails on the base and passes here, or the exact repro; a chart of the failing behavior before and after when one exists.
+- **Refactor, reward scorer, data processing, docs, CI, tests, pin bump**: the check that proves the change did what it claims and nothing else — the test suite or checker regression that covers it with its counts, the doc build, the scorer's outputs on named samples, the parity check that shows a refactor changed no number — and its result.
+- **Known gaps** (any kind): what the evidence does not yet show — for example, the convergence run exists only as a short smoke — so the reviewer knows before reading.
 
 ### API and Usage Example
 
@@ -38,5 +46,5 @@
 - [ ] Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md).
 - [ ] Apply [pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting): `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`
 - [ ] Add / Update the documentation.
-- [ ] Add unit or end-to-end test(s) to [the CI workflow](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) to cover all the code. If not feasible, explain why: ...
+- [ ] Add unit test(s) to [the CI workflow](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) to cover the code. A GPU/NPU smoke test is not required with an integration: add one when a reviewer asks, since every registered script spends accelerator time on each smoke run. If tests are not feasible, explain why: ...
 - [ ] State whether AI assistance was used, which tool, and what it did.

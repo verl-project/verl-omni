@@ -1,6 +1,6 @@
 # How to Integrate an Image-to-Image Diffusion Model
 
-Last updated: 12/18/2026.
+Last updated: 12/20/2026.
 
 This guide explains the image-to-image (I2I) contracts required to add a new
 image-edit diffusion model to VeRL-Omni. It builds on
@@ -499,11 +499,12 @@ Add CPU tests for the model-specific contracts:
 - Sequence-parallel alignment rejects incompatible token counts.
 - Supported square and non-square aspect ratios behave as documented.
 
-Add a direct special E2E script under `tests/special_e2e/` that runs at least
-one training step with a tiny checkpoint and synthetic condition images. It
-must exercise rollout and training, not only upstream inference.
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it, as a direct special E2E script under `tests/special_e2e/` that runs
+at least one training step with a tiny checkpoint and synthetic condition
+images. It must exercise rollout and training, not only upstream inference.
 
-Then register the script in
+When asked, register the script in
 [`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh)
 as a new numbered `run_test` entry, as in the diffusers guide's Step 6. Smoke
 runs select whole groups through
@@ -528,4 +529,5 @@ there is no per-test registration.
 - [ ] The example launcher documents model, data, GPU, reward, and resolution overrides.
 - [ ] The registered pipeline declares `diffusion_io_spec.artifacts` and returns
       `rollout_output(...)` through `with_visual_artifacts`.
-- [ ] CPU contract tests and a one-step E2E test pass.
+- [ ] CPU contract tests pass; if a reviewer asked for the one-step E2E script, it
+      passes too.
