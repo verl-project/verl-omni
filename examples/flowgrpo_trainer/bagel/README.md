@@ -1,6 +1,6 @@
 # BAGEL-7B-MoT FlowGRPO training
 
-Last updated: 11/10/2026
+Last updated: 12/18/2026
 
 [BAGEL-7B-MoT](https://github.com/ByteDance-Seed/BAGEL) is a
 Mixture-of-Transformers model supporting both image understanding and
@@ -46,6 +46,9 @@ This produces ``$WORKSPACE/data/ocr/bagel/train.parquet`` and
 ``test.parquet``.
 
 ### Run training
+
+All launchers run the legacy v0 diffusion trainer (`main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch; BAGEL has no V1 recipe yet.
 
 For GPU:
 ```bash

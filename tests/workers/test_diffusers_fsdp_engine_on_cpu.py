@@ -15,9 +15,11 @@
 
 import ast
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from verl.workers.engine.base import EngineRegistry
 
 from verl_omni.workers.engine.fsdp import diffusers_impl
@@ -119,3 +121,219 @@ def test_engine_get_engine_cls_resolves_to_diffusers_fsdp_engine(model_type, exp
             assert cls.__name__ == expected_class_name, (
                 f"get_engine_cls('{model_type}', '{backend}') returned {cls.__name__}, expected {expected_class_name}"
             )
+
+
+class _DummyScheduler:
+    def __init__(self):
+        self.steps = 0
+
+    def step(self):
+        self.steps += 1
+
+    def get_last_lr(self):
+        return [0.1]
+
+    def state_dict(self):
+        return {"steps": self.steps}
+
+    def load_state_dict(self, state):
+        self.steps = state["steps"]
+
+
+def _aux_engine():
+    engine = object.__new__(diffusers_impl.PPODiffusersFSDPEngine)
+    engine.module = torch.nn.Linear(2, 2)
+    engine._aux_param = torch.nn.Parameter(torch.ones(1))
+    engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.1)
+    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
+    engine.aux_optimizers = {}
+    engine.aux_lr_schedulers = {}
+    engine.expected_aux_optimizers = ()
+    engine._pending_aux_optimizer_state = None
+    engine._uses_fsdp2_cpu_offload_policy = True
+    engine.raise_on_non_finite_optimizer_step = False
+    return engine
+
+
+def test_optimizer_zero_grad_clears_aux_optimizer():
+    engine = _aux_engine()
+    engine.aux_optimizers["fake"] = torch.optim.SGD([engine._aux_param], lr=0.1)
+    engine._aux_param.grad = torch.ones_like(engine._aux_param)
+
+    engine.optimizer_zero_grad()
+
+    assert engine._aux_param.grad is None
+
+
+def test_aux_optimizer_step_updates_and_zeros():
+    engine = _aux_engine()
+    engine.aux_optimizers["fake"] = torch.optim.SGD([engine._aux_param], lr=0.1)
+    before = engine._aux_param.detach().clone()
+    engine._aux_param.grad = torch.ones_like(engine._aux_param)
+
+    grad_norm = engine.aux_optimizer_step("fake", 1.0)
+
+    assert grad_norm > 0
+    assert not torch.equal(engine._aux_param, before)
+    assert engine._aux_param.grad is None
+
+
+def test_aux_optimizer_step_rejects_non_finite_gradients():
+    engine = _aux_engine()
+    engine.aux_optimizers["fake"] = torch.optim.SGD([engine._aux_param], lr=0.1)
+    engine._aux_param.grad = torch.full_like(engine._aux_param, float("nan"))
+
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        engine.aux_optimizer_step("fake", 1.0)
+
+
+def test_primary_optimizer_step_can_fail_closed():
+    engine = _aux_engine()
+    engine.raise_on_non_finite_optimizer_step = True
+    for parameter in engine.module.parameters():
+        parameter.grad = torch.full_like(parameter, float("nan"))
+
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        engine.optimizer_step()
+
+
+def test_lr_scheduler_step_advances_aux_scheduler():
+    engine = _aux_engine()
+    engine.lr_scheduler = _DummyScheduler()
+    engine.aux_lr_schedulers["fake"] = _DummyScheduler()
+
+    assert engine.lr_scheduler_step() == 0.1
+    assert engine.lr_scheduler.steps == 1
+    assert engine.aux_lr_schedulers["fake"].steps == 1
+
+
+def test_aux_optimizer_checkpoint_sidecar(tmp_path, monkeypatch):
+    engine = _aux_engine()
+    engine.aux_optimizers["fake"] = torch.optim.SGD([engine._aux_param], lr=0.1, momentum=0.9)
+    engine.aux_lr_schedulers["fake"] = _DummyScheduler()
+    engine.aux_lr_schedulers["fake"].step()
+    engine._aux_param.grad = torch.ones_like(engine._aux_param)
+    engine.aux_optimizers["fake"].step()
+    engine.checkpoint_manager = MagicMock()
+    engine._is_offload_param = False
+    engine._is_offload_optimizer = False
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(diffusers_impl, "aggressive_empty_cache", lambda **kwargs: None)
+
+    engine.save_checkpoint(str(tmp_path))
+
+    assert (tmp_path / "aux_optim_world_size_1_rank_0.pt").exists()
+    restored = _aux_engine()
+    restored.checkpoint_manager = MagicMock()
+    restored.checkpoint_manager.should_load_optimizer = True
+    restored.checkpoint_manager.should_load_extra = True
+    restored._is_offload_param = False
+    restored._is_offload_optimizer = False
+    restored.load_checkpoint(str(tmp_path))
+    assert restored._pending_aux_optimizer_state["fake"]["optimizer"] is not None
+    assert restored._pending_aux_optimizer_state["fake"]["lr_scheduler"] == {"steps": 1}
+
+    already_built = _aux_engine()
+    already_built.checkpoint_manager = MagicMock()
+    already_built.checkpoint_manager.should_load_optimizer = True
+    already_built.checkpoint_manager.should_load_extra = True
+    already_built._is_offload_param = False
+    already_built._is_offload_optimizer = False
+    already_built.aux_optimizers["fake"] = torch.optim.SGD([already_built._aux_param], lr=0.1, momentum=0.9)
+    already_built.aux_lr_schedulers["fake"] = _DummyScheduler()
+    already_built.load_checkpoint(str(tmp_path))
+    assert already_built.aux_optimizers["fake"].state_dict()["state"]
+    assert already_built.aux_lr_schedulers["fake"].steps == 1
+
+
+def test_ensure_aux_optimizer_restores_pending_state(monkeypatch):
+    engine = _aux_engine()
+    source = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=0.1, momentum=0.9)
+    source.param_groups[0]["params"][0].grad = torch.ones(1)
+    source.step()
+    engine._pending_aux_optimizer_state = {"fake": {"optimizer": source.state_dict(), "lr_scheduler": {"steps": 3}}}
+    engine._build_lr_scheduler = lambda optimizer: _DummyScheduler()
+    monkeypatch.setattr(
+        "verl.workers.config.optimizer.build_optimizer",
+        lambda params, config: torch.optim.SGD(params, lr=0.1, momentum=0.9),
+    )
+
+    engine.ensure_aux_optimizer("fake", [engine._aux_param], None)
+
+    assert engine.aux_optimizers["fake"].state_dict()["state"]
+    assert engine.aux_lr_schedulers["fake"].steps == 3
+    assert engine._pending_aux_optimizer_state is None
+
+
+def test_save_checkpoint_skips_aux_sidecar_when_contents_exclude_aux(tmp_path, monkeypatch):
+    engine = _aux_engine()
+    engine.aux_optimizers["fake"] = torch.optim.SGD([engine._aux_param], lr=0.1)
+    engine.aux_lr_schedulers["fake"] = _DummyScheduler()
+    engine.checkpoint_manager = MagicMock()
+    engine.checkpoint_manager.should_save_optimizer = False
+    engine.checkpoint_manager.should_save_extra = False
+    engine._is_offload_param = False
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(diffusers_impl, "aggressive_empty_cache", lambda **kwargs: None)
+
+    engine.save_checkpoint(str(tmp_path))
+
+    assert not (tmp_path / "aux_optim_world_size_1_rank_0.pt").exists()
+
+
+def test_load_checkpoint_fails_closed_when_aux_sidecar_is_missing(tmp_path, monkeypatch):
+    engine = _aux_engine()
+    engine.expected_aux_optimizers = ("fake",)
+    engine.checkpoint_manager = MagicMock()
+    engine.checkpoint_manager.should_load_optimizer = True
+    engine._is_offload_param = False
+    engine._is_offload_optimizer = False
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    with pytest.raises(FileNotFoundError):
+        engine.load_checkpoint(str(tmp_path))
+
+
+def test_load_checkpoint_without_aux_optimizers_ignores_missing_sidecar(tmp_path, monkeypatch):
+    engine = _aux_engine()
+    engine.checkpoint_manager = MagicMock()
+    engine.checkpoint_manager.should_load_optimizer = True
+    engine._is_offload_param = False
+    engine._is_offload_optimizer = False
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    engine.load_checkpoint(str(tmp_path))
+    assert engine._pending_aux_optimizer_state is None
+
+
+def test_train_batch_runs_after_optimizer_step(monkeypatch):
+    from verl.workers.engine.base import BaseEngine
+
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
+    calls = []
+    monkeypatch.setattr(
+        BaseEngine,
+        "train_batch",
+        lambda self, data, loss_function: calls.append("step") or {"metrics": {}},
+    )
+
+    class Adapter:
+        @classmethod
+        def after_optimizer_step(cls, engine, data):
+            calls.append("after")
+
+    monkeypatch.setattr(DiffusionModelBase, "get_class", lambda config: Adapter)
+    engine = object.__new__(diffusers_impl.PPODiffusersFSDPEngine)
+    engine.model_config = None
+
+    assert engine.train_batch({}, None) == {"metrics": {}}
+    assert calls == ["step", "after"]

@@ -38,7 +38,6 @@ from verl.experimental.agent_loop.agent_loop import (
     auto_await,
 )
 from verl.protocol import DataProto
-from verl.utils.skip import SkipManager
 from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.diffusion_agent_loop import (
@@ -537,7 +536,6 @@ class CompositeAgentLoopManager(AgentLoopManager):
         super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
 
     @auto_await
-    @SkipManager.annotate(role="rollout")
     async def generate_sequences(self, prompts: DataProto) -> tuple[DataProto, DataProto]:
         """Gather ``(ar_batch, diffusion_batch)`` tuples from composite workers."""
 

@@ -24,7 +24,14 @@ number of architectures through the adapter pair, and vice versa.
 Read `## Classify the Algorithm First` at the top of the direct-preference guide
 even if you land on the policy-gradient one: it also splits offline vs online and
 maps each family to its trainer (`PolicyGradientRayTrainer` /
-`DirectPreferenceRayTrainer`) and FSDP engine. That decides
+`DirectPreferenceRayTrainer`) and FSDP engine. A new algorithm's differences live
+in the training adapter's `DiffusionModelBase` hooks the engine dispatches, not
+in a new engine: `NFTDiffusersFSDPEngine` dispatches all four
+`DiffusionModelBase` hooks, while `DPODiffusersFSDPEngine` (offline and online
+diffusion DPO) dispatches only `prepare_model_inputs` and builds its pair
+inputs and outputs in the engine
+([trainer](../../rules/trainer.md) says when a new engine class is warranted).
+That decides
 `algorithm.trainer_type` and `algorithm.sample_source`, which nothing else in the
 repo infers for you.
 
@@ -74,7 +81,7 @@ Every guide ends in a `- [ ]` checklist — work it item by item; between them t
 checklists cover what is most often missed: the star-import in `verl_omni/pipelines/__init__.py`
 (without it the adapter is invisible and nothing errors at import time), mirroring a
 new pipeline config field in **both** `diffusion_rollout.yaml` and
-`diffusion_model.yaml`, and wiring a smoke test into `tests/gpu_smoke/`.
+`diffusion_model.yaml`, and, when a reviewer asks for it, wiring a smoke test into `tests/gpu_smoke/`.
 
 ## Step 3 — When the run is wrong rather than broken
 

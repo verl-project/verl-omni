@@ -20,6 +20,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
+from verl.single_controller.base.worker import DispatchInfo
 from verl.utils import tensordict_utils as tu
 from verl.utils.config import omega_conf_to_dataclass
 
@@ -139,7 +140,10 @@ class TestV1TrainerSkipBranch:
         def fail_infer(_batch):
             raise AssertionError("distill_kl must not recompute old_log_probs")
 
-        trainer.actor_rollout_wg = SimpleNamespace(infer_actor_batch=fail_infer)
+        trainer.actor_rollout_wg = SimpleNamespace(
+            infer_actor_batch=fail_infer,
+            _query_dispatch_info=lambda _mesh_name: [DispatchInfo(dp_rank=0, is_mp_src=True)],
+        )
         trainer.teacher_model_manager = SimpleNamespace(
             compute_prev_sample_mean=lambda batch: DataProto.from_tensordict(
                 tu.get_tensordict({"teacher_prev_sample_mean": torch.zeros(len(batch), 2, 16, 3)})

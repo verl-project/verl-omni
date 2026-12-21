@@ -40,12 +40,15 @@ pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
 Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
-sanity hooks, and incremental `check-pr-lint`), while
+sanity hooks, CI-policy enforcement, and incremental `check-pr-lint`), while
 the persistent `auto-lint` label re-runs it automatically on every push;
 labeled GPU or NPU workflows also run `Lint` before allocating accelerator
 runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
 baseline semantics, and checker regression command.
+
+The test workflows start only after a maintainer applies a CI label such as
+`ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
 
 ## Testing
 
@@ -58,13 +61,15 @@ If possible, please add CI test(s) for your new feature:
 1. CPU unit tests: add `tests/<module>/test_*_on_cpu.py` (auto-collected by
    the CPU CI job) or a check under `tests/special_sanity/` — no workflow edit
    needed.
-2. GPU/NPU smoke: register the script in `tests/gpu_smoke/run_gpu_smoke_*.sh`
-   (GPU) or `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
+2. GPU/NPU smoke, only when a reviewer asks for it (every registered script
+   spends accelerator time on each smoke run): register the script in
+   `tests/gpu_smoke/run_gpu_smoke_*.sh` (GPU) or
+   `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
    GPU group patterns in
    `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
-   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Edits to
-   `.github/workflows/` need maintainer approval and may ship in the same PR.
+   [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
+   `.github/workflows/` — CI infrastructure changes need maintainer approval.
 3. Minimize the workload of the test script(s) (see existing scripts for examples).
 
 ## Building the Docs
@@ -127,7 +132,7 @@ Project roles, module ownership, and the committer nomination process are docume
 
 Thanks for submitting a PR! To streamline reviews:
 
-- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format and checklist.
+- Follow our [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) for title format, checklist, and the evidence each PR kind carries (a convergence curve for an algorithm or model integration, a matched baseline comparison for `perf`, a root cause for a fix, the proving check for every other kind).
 - Format the PR title as `[{modules}] {type}: {description}`. The
   [PR-title CI check](tests/special_sanity/check_pr_title.py) is the source of
   truth for accepted modules and types; the pull request template mirrors the

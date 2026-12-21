@@ -269,6 +269,7 @@ def test_explicit_file_does_not_initialize_an_unrelated_shadow_package(scorer_pa
 def test_failed_plugin_registration_is_not_published_and_can_retry(
     tmp_path, monkeypatch, package_import, alias_registration
 ):
+    import importlib
     import sys
     from uuid import uuid4
 
@@ -308,6 +309,7 @@ def test_failed_plugin_registration_is_not_published_and_can_retry(
         with pytest.raises(ValueError, match="Unknown reward scorer"):
             registry.get_scorer_cls(name)
         (tmp_path / (missing + ".py")).write_text("ready = True\n")
+        importlib.invalidate_caches()
         cls = registry.import_from_spec(ref)
         assert registry.get_scorer_cls(name) is cls
         assert registry.get_scorer_cls(good) is successful

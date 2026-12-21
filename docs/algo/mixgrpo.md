@@ -1,6 +1,6 @@
 # Mix-GRPO
 
-Last updated: 05/12/2026.
+Last updated: 12/18/2026.
 
 Mix-GRPO ([paper](https://arxiv.org/abs/2507.21802),
 [code](https://github.com/Tencent-Hunyuan/MixGRPO)) extends Flow-GRPO with a
@@ -84,10 +84,11 @@ Setting `actor_rollout_ref.model.algorithm=mix_grpo` therefore propagates
 are registered under `algorithm="mix_grpo"`. The other two points fail at
 runtime because:
 
-* `DiffusionAdvantageEstimator` only enumerates `flow_grpo`, so
-  `compute_advantage` raises when it tries to look up `mix_grpo`.
-* `DiffusionLossConfig.__post_init__` checks `loss_mode in ["flow_grpo"]`
-  and raises `ValueError: Invalid diffusion loss_mode: mix_grpo`.
+* `DiffusionAdvantageEstimator` does not enumerate `mix_grpo`, so
+  `compute_advantage` raises when it tries to look it up.
+* `DiffusionLossConfig.__post_init__` checks `loss_mode` against its
+  `valid_modes` list, which does not include `mix_grpo`, and raises
+  `ValueError: Invalid diffusion loss_mode: mix_grpo`.
 
 Pinning `algorithm.adv_estimator=flow_grpo` and
 `actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_grpo` keeps the
@@ -132,7 +133,10 @@ the sliding-window settings are irrelevant there.
 ## Reference recipe
 
 A ready-to-run script is provided at
-`examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh`. The default
+`examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh`. It runs
+on the legacy v0 trainer (`trainer.use_v1=false`, entrypoint `main_diffusion`)
+and emits a `DeprecationWarning` at launch; no V1 Mix-GRPO recipe exists yet.
+The default
 config uses a **10-step trajectory with a 2-step window** (`random` strategy),
 matching the FlowGRPO baseline's inference budget:
 

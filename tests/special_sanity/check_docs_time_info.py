@@ -13,10 +13,11 @@
 # limitations under the License.
 
 """
-Check that every .md and .rst file under docs/ contains the substring "Last updated",
-with an allow-list for exceptions.
+Check that every .md and .rst file under docs/ has a "Last updated: MM/DD/YYYY" line
+or a line that starts with "Last updated: |today|", with an allow-list for exceptions.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -28,7 +29,14 @@ ALLOW_LIST = set()
 # The folder to scan
 DOCS_DIR = Path("docs")
 
+LAST_UPDATED = re.compile(r"^Last updated: (?:\d{2}/\d{2}/\d{4}\.?$|\|today\|)")
+
 # === SCRIPT ===
+
+
+def has_last_updated(text: str) -> bool:
+    """A line must read `Last updated: MM/DD/YYYY` (trailing period allowed) or start with `Last updated: |today|`."""
+    return any(LAST_UPDATED.match(line) for line in text.splitlines())
 
 
 def is_allowed(path: Path) -> bool:
@@ -56,21 +64,21 @@ def main():
                 continue
 
             text = path.read_text(encoding="utf-8", errors="ignore")
-            if "Last updated" not in text:
+            if not has_last_updated(text):
                 missing.append(path)
 
     # Report
     if missing:
-        print("\nThe following files are missing the 'Last updated' string:\n")
+        print("\nThe following files are missing the 'Last updated' line:\n")
         for p in missing:
             print(f"  - {p}")
         print(f"\nTotal missing: {len(missing)}\n", file=sys.stderr)
         raise AssertionError(
-            "Some documentation files lack a 'Last updated' line. Please include info such as "
+            "Some documentation files lack a 'Last updated' line. Please include a line such as "
             "'Last updated: mm/dd/yyyy' to indicate the last update time of the document."
         )
     else:
-        print("✅ All checked files contain 'Last updated'.")
+        print("✅ All checked files have a 'Last updated: MM/DD/YYYY' line.")
 
 
 if __name__ == "__main__":

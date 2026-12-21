@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import ClassVar, Optional
 
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
@@ -127,6 +127,7 @@ class DiffusionRolloutConfig(BaseConfig):
         "full_determinism",
         "seed",
         "max_num_seqs",
+        "prefix_cache_namespace",
     }
 
     name: Optional[str] = MISSING
@@ -222,6 +223,10 @@ class DiffusionRolloutConfig(BaseConfig):
 
     # Diffusion models generate latents without autoregressive token prefix caching; keep False.
     enable_prefix_caching: bool = False
+    # vLLM-Omni clears cached prefixes on weight sync.
+    external_kv_cache_invalidation: ClassVar[str] = "reset"
+    # Assigned by verl when the rollout replica starts.
+    prefix_cache_namespace: Optional[str] = None
 
     load_format: str = "dummy"
 
