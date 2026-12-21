@@ -75,7 +75,7 @@ def _in_engine_parallel_state(method):
     return wrapper
 
 
-@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda"])
+@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
 
@@ -306,6 +306,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             optim = OptimizerConfig(
                 type=self.optimizer_config.optimizer,
                 lr=self.optimizer_config.lr,
+                betas=tuple(self.optimizer_config.betas),
                 lr_min=self.optimizer_config.lr_min,
                 lr_start=self.optimizer_config.lr_start,
                 lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
@@ -319,7 +320,8 @@ class VeOmniDiffusionEngine(BaseEngine):
                 lr=optim.lr,
                 betas=optim.betas,
                 weight_decay=optim.weight_decay,
-                fused=True,
+                eps=self.optimizer_config.eps,
+                fused=self.optimizer_config.fused,
                 optimizer_type=optim.type,
                 no_decay_modules=optim.no_decay_modules,
                 no_decay_params=optim.no_decay_params,
@@ -407,8 +409,8 @@ class VeOmniDiffusionEngine(BaseEngine):
         timesteps = micro_batch["all_timesteps"]
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
-        negative_prompt_embeds = micro_batch["negative_prompt_embeds"]
-        negative_prompt_embeds_mask = micro_batch["negative_prompt_embeds_mask"]
+        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
+        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
         sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
 
         if prompt_embeds.is_nested:
@@ -490,6 +492,9 @@ class VeOmniDiffusionEngine(BaseEngine):
             if micro_batch.get("old_prev_sample_mean", None) is not None:
                 data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
 
+            if micro_batch.get("rollout_is_weights", None) is not None:
+                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
+
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -509,6 +514,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
         num_timesteps = int(data["all_timesteps"].shape[1])
+        return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
@@ -532,6 +538,9 @@ class VeOmniDiffusionEngine(BaseEngine):
 
                     if not forward_only:
                         loss.backward()
+                        if not return_model_output:
+                            # Training consumers only need metrics; do not retain every timestep's latents.
+                            meta_info.pop("model_output", None)
 
                     for key, val in meta_info.items():
                         meta_info_lst[key].append(val)

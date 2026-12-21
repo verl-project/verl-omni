@@ -1,6 +1,6 @@
 # Profiling diffusion and Omni V1 training in VeRL-Omni
 
-Last updated: 12/20/2026.
+Last updated: 12/21/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -661,8 +661,9 @@ recipe's own values, minding two couplings:
 
 - **Denoising steps vs. SDE window**: a window reaching past the last
   denoising step produces ragged per-sample tensors and fails rollout
-  post-processing. Pin `sde_window_range=[0,<num_inference_steps>]` and keep
-  `num_inference_steps >= sde_window_size` (the SD3.5 recipe's window —
+  post-processing, and the final step is not a training timestep. Pin
+  `sde_window_range=[0,<num_inference_steps - 1>]` and keep
+  `num_inference_steps > sde_window_size` (the SD3.5 recipe's window —
   size 3, range `[0,5]` — assumes 10 steps).
 - **Batch vs. micro batch**: the diffusion engine chunks batches statically,
   so the per-GPU sample count (`train_batch_size * rollout.n / num actor

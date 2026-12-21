@@ -7,7 +7,7 @@
 #   parquet load (with condition_image) -> vllm_omni rollout -> visual reward
 #   (jpeg_compressibility, no reward model) -> flow_grpo -> FSDP LoRA -> sync.
 #
-# Requires: vllm-omni>=0.22, diffusers>=0.37,
+# Requires: vllm-omni>=0.22, diffusers>=0.43.0,
 #   tiny qwen-image-edit-plus at ~/models/tiny-random/qwen-image-edit-plus
 set -xeuo pipefail
 
@@ -102,7 +102,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
