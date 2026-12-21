@@ -119,6 +119,14 @@ def _engine(algorithm, staging):
         engine.module.weight.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]], dtype=torch.float64))
     engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.01)
     engine.optimizer_config = SimpleNamespace(clip_grad=1000.0)
+    engine.model_config = SimpleNamespace(
+        architecture="StableDiffusion3Pipeline", algorithm="flow_grpo", external_lib=None
+    )
+    engine.aux_optimizers = {}
+    engine.aux_lr_schedulers = {}
+    engine.expected_aux_optimizers = ()
+    engine._pending_aux_optimizer_state = None
+    engine.raise_on_non_finite_optimizer_step = False
     observed = SimpleNamespace(steps=[], prompts=[], prior_inputs=[], previous=[], backward=0)
 
     def forward_step(data, loss_function, forward_only, step):

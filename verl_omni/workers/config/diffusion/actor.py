@@ -79,6 +79,7 @@ class DiffusionLossConfig(BaseConfig):
             "diffusion_art",
             "dpo",
             "dmd2",
+            "tdm",
             "dance_grpo",
             "dual_grpo",
             "distill_kl",
