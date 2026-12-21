@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/18/2026.
+Last updated: 12/20/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -582,7 +582,7 @@ model-specific — verify each against your own model's architecture.
 - [ ] Reward source wired (§7) and a smoke run yields nonzero scores.
 - [ ] Adapter-boundary CPU tests under `tests/<module>/test_*_on_cpu.py`
   ([testing guide](testing_guide.md)).
-- [ ] End-to-end smoke wired into the omni smoke group and its path patterns
-  ([GPU smoke tests](gpu_smoke_tests.md)).
+- [ ] If a reviewer asked for an end-to-end smoke, it is wired into the omni
+  smoke group and its path patterns ([GPU smoke tests](gpu_smoke_tests.md)).
 - [ ] `docs/start/models.md` entry added and the example README symlinked
   under `docs/examples/` with an index toctree entry.

@@ -81,7 +81,7 @@ Every guide ends in a `- [ ]` checklist — work it item by item; between them t
 checklists cover what is most often missed: the star-import in `verl_omni/pipelines/__init__.py`
 (without it the adapter is invisible and nothing errors at import time), mirroring a
 new pipeline config field in **both** `diffusion_rollout.yaml` and
-`diffusion_model.yaml`, and wiring a smoke test into `tests/gpu_smoke/`.
+`diffusion_model.yaml`, and, when a reviewer asks for it, wiring a smoke test into `tests/gpu_smoke/`.
 
 ## Step 3 — When the run is wrong rather than broken
 
