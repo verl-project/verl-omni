@@ -11,7 +11,7 @@
 #   Total visible GPUs must be >= NUM_GPUS_ACTOR + NUM_GPUS_STANDALONE.
 #   Defaults split the 4-GPU diffusion smoke allocation 2+2.
 #
-# Requires: vllm-omni, diffusers>=0.37, cupy+pyzmq (NCCL checkpoint engine),
+# Requires: vllm-omni, diffusers>=0.43.0, cupy+pyzmq (NCCL checkpoint engine),
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image.
 set -euo pipefail
 
