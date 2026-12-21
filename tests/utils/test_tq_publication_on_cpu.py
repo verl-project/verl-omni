@@ -222,6 +222,7 @@ async def test_candidate_sealing_waits_for_straggler_before_atomic_group_readine
     sync_default._sync_metadata_from_transfer_queue()
     assert "Rejecting incomplete or mismatched group" not in caplog.text
     assert replay.partitions["train"] == {}
+    assert _rows(fake_tq, "p1") == ["p1_99_0"] and fake_tq.tags()["p1"]["status"] == "running"
 
     release_slow.set()
     await asyncio.wait_for(task, _WAIT_S)
@@ -1005,4 +1006,5 @@ async def test_default_sync_single_survivor_readiness_and_zero_group_advantage(m
         sample_level_rewards=torch.tensor([[4.5, 4.5]]),
         index=np.array(["p1"], dtype=object),
     )
-    assert torch.equal(adv, torch.zeros_like(adv)) and torch.equal(ret, torch.zeros_like(ret))
+    torch.testing.assert_close(adv, torch.zeros_like(adv), rtol=0, atol=0)
+    torch.testing.assert_close(ret, torch.zeros_like(ret), rtol=0, atol=0)
