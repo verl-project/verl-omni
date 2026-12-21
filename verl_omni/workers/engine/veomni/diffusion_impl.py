@@ -490,6 +490,9 @@ class VeOmniDiffusionEngine(BaseEngine):
             if micro_batch.get("old_prev_sample_mean", None) is not None:
                 data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
 
+            if micro_batch.get("rollout_is_weights", None) is not None:
+                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
+
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -509,6 +512,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
         num_timesteps = int(data["all_timesteps"].shape[1])
+        return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
@@ -532,6 +536,9 @@ class VeOmniDiffusionEngine(BaseEngine):
 
                     if not forward_only:
                         loss.backward()
+                        if not return_model_output:
+                            # Training consumers only need metrics; do not retain every timestep's latents.
+                            meta_info.pop("model_output", None)
 
                     for key, val in meta_info.items():
                         meta_info_lst[key].append(val)
