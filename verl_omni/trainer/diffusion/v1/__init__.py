@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     put_dataproto_fields_to_tq,
@@ -28,6 +30,20 @@ from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
 )
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
+
+def resolve_diffusion_trainer_cls(config: Any) -> type:
+    """Return the v1 trainer class for a composed diffusion config."""
+    algorithm = config.get("algorithm") or {}
+    if algorithm.get("trainer_type", "policy_gradient") == "distillation":
+        trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
+        if trainer_mode != "sync":
+            raise NotImplementedError(
+                f"TDM reuses the v1 sync trainer; got trainer.v1.trainer_mode={trainer_mode!r}, expected 'sync'."
+            )
+        return get_diffusion_trainer_cls("sync")
+    return get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
+
+
 __all__ = [
     "DIFFUSION_TRAINER_REGISTRY",
     "PolicyGradientDiffusionTrainerV1",
@@ -36,6 +52,7 @@ __all__ = [
     "PolicyGradientDiffusionTrainerV1Sync",
     "get_diffusion_trainer_cls",
     "register_diffusion_trainer",
+    "resolve_diffusion_trainer_cls",
     "diffusion_tq_batch_to_dataproto",
     "put_dataproto_fields_to_tq",
 ]

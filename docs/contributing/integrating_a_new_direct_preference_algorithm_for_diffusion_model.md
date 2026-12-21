@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 12/17/2026.
+Last updated: 12/20/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -64,7 +64,7 @@ A new direct-preference algorithm usually needs **five pieces**:
 4. **No new engine**: the algorithm runs on an existing direct-preference
    engine and carries what differs in the training adapter's `DiffusionModelBase`
    hooks the engine dispatches (all four on `NFTDiffusersFSDPEngine`, only
-   `prepare_model_inputs` on offline DPO's `DPODiffusersFSDPEngine`). A new
+   `prepare_model_inputs` on `DPODiffusersFSDPEngine`). A new
    engine class is for a new actor-batch and forward-pass contract or a new
    model topology only.
 5. **Model and rollout adapters** only when the algorithm changes the
@@ -132,11 +132,15 @@ samples remain together. The reference DPO path uses:
   pair.
 - `DPOLoss` to compare model and reference prediction errors pairwise.
 
-For online algorithms such as DiffusionNFT, keep:
+For unpaired online algorithms such as DiffusionNFT, keep:
 
 ```bash
 algorithm.paired_preference=false
 ```
+
+Online DPO sets `paired_preference=true` as well: `_update_actor` then disables
+the actor shuffle so adjacent chosen and rejected rows stay in one mini batch.
+The launchers under `examples/dpo_trainer/qwen_image/` show the setting.
 
 The rollout batch should contain final clean samples rather than reverse
 trajectories. The reference DiffusionNFT path uses:
@@ -194,7 +198,7 @@ DGPO, AWM and DiffusionART use `NFTDiffusersFSDPEngine`
 (`model_type=diffusion_nft_model`), which dispatches the training adapter's
 `DiffusionModelBase` hooks `prepare_training_inputs`, `prepare_model_inputs`,
 `prepare_model_outputs` and `prepare_loss_inputs`; each carries what differs
-there. Offline DPO uses `DPODiffusersFSDPEngine`
+there. Offline and online DPO use `DPODiffusersFSDPEngine`
 (`model_type=diffusion_dpo_model`), which builds its pair inputs and outputs in
 the engine and dispatches only the adapter's `prepare_model_inputs`, so an
 override of the other three hooks has no effect there. Do not register an engine
@@ -205,8 +209,8 @@ algorithm-agnostic ([trainer rules](../../.agents/rules/trainer.md)).
 Set, for the family you extend:
 
 ```bash
-actor_rollout_ref.model.model_type=diffusion_nft_model   # online algorithms
-actor_rollout_ref.model.model_type=diffusion_dpo_model   # offline DPO
+actor_rollout_ref.model.model_type=diffusion_nft_model   # DiffusionNFT, DGPO, CRD, AWM, DiffusionART
+actor_rollout_ref.model.model_type=diffusion_dpo_model   # DPO, offline and online
 ```
 
 ---
@@ -305,9 +309,11 @@ under `algorithm`.
 
 ---
 
-## Step 8 — Add Smoke Tests
+## Step 8 — Smoke Tests (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/`:
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it, as an end-to-end smoke test under
+`tests/special_e2e/`:
 
 - Use [`tests/special_e2e/run_offline_dpo_sd35.sh`](../../tests/special_e2e/run_offline_dpo_sd35.sh)
   as the reference for offline pair training.
@@ -343,5 +349,5 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       `rollout_adapter=old`.
 - [ ] Example README documents whether the algorithm is offline or online and
       lists the key config flags.
-- [ ] Smoke test covers the selected data source, trainer, loss, engine, and
-      adapter path.
+- [ ] If a reviewer asked for a smoke test, it covers the selected data source,
+      trainer, loss, engine, and adapter path.
