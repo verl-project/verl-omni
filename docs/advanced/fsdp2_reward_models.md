@@ -1,6 +1,6 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 12/18/2026.
+Last updated: 12/21/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
@@ -63,21 +63,25 @@ legacy trainer and before allocating actors.
 ```mermaid
 flowchart LR
     dispatcher[Named reward dispatcher] --> owner[Deployment owner]
-    owner --> facade[CPU scoring facade]
-    facade --> rank0[FSDP2 rank 0]
-    facade --> rank1[FSDP2 rank 1]
+    owner --> a[CPU scoring facade 0]
+    owner --> b[CPU scoring facade 1]
+    a --> a0[Replica 0, rank 0]
+    a --> a1[Replica 0, rank 1]
+    b --> b0[Replica 1, rank 0]
+    b --> b1[Replica 1, rank 1]
 ```
 
-The facade presents one logical scoring worker to the existing dispatcher. It serializes complete batches across
-the rank pair, so both ranks enter the same collective sequence. Each rank executes the same preprocessed inputs;
-only rank zero publishes raw features. Existing reward functions retain score calculation and weighting.
+Each replica has its own CPU scoring facade and two FSDP2 ranks. The dispatcher splits the batch across
+replicas and restores the original sample order. Each facade serializes requests for its rank pair so both
+ranks run the same collectives on the same inputs. Only rank zero in each pair returns raw features.
+The reward functions compute and weight the scores.
 
 The rank adapter uses the existing FSDP2 loading utilities and DTensor parameters. CLIP feature methods run inside
 one managed forward boundary; root parameters are explicitly reshared after inference. Wake reloads the immutable
 checkpoint. Sleep waits for accepted scoring to finish, then releases weights on both ranks.
 
-The deployment owner retains rank handles and records the facade before its readiness RPC. This lets construction
-rollback terminate actors even when the facade constructor or readiness check fails.
+The deployment owner tracks all ranks and registers each facade before checking its readiness.
+If any replica fails to start, the owner shuts down all facades and ranks created so far.
 
 ## Failure and shutdown contract
 
@@ -85,7 +89,7 @@ A rank error, timeout, partial submission or facade failure invalidates the whol
 facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.
-The failed replica is not retried or reused.
+The owner never retries a failed request or reuses any replica from the failed deployment.
 
 Concurrent close callers wait for the same owned termination to settle and observe its retained error. Cancelling
 a caller does not release accepted work early. Waiting for the termination lock runs outside the event loop.

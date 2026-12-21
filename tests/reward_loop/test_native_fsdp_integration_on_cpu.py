@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -231,6 +232,25 @@ def test_trainer_cleanup_closes_fsdp_and_queue_even_on_fit_or_close_failure():
         finish_training_resources(trainer, config(), queue, ValueError("fit failed"), close_agent_loops)
     assert [str(exc) for exc in error.value.exceptions] == ["fit failed", "agent close failed", "model close failed"]
     assert calls == ["agent loops", "models", "queue"]
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_reaches_both_replica_facades(monkeypatch):
+    cfg = config()
+    cfg.reward.models.pickscore.placement.replica_groups = [[3, 1], [0, 2]]
+    owner = MultiRewardModelManager(cfg, SimpleNamespace(world_size=4)).models["pickscore"]
+    facades = [AsyncMock(), AsyncMock()]
+    owner.bind_workers(facades)
+    monkeypatch.setattr(native_fsdp, "terminate_ranks", Mock())
+
+    await owner.wake_up()
+    await owner.sleep()
+    await owner.close()
+
+    for facade in facades:
+        facade.wake_up_reward_model.remote.assert_awaited_once_with("pickscore")
+        facade.sleep_reward_model.remote.assert_awaited_once_with("pickscore")
+        facade.close_reward_model.remote.assert_awaited_once_with("pickscore")
 
 
 @pytest.mark.asyncio
