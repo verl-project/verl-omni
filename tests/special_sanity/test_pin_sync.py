@@ -40,13 +40,16 @@ PIN_FILES = {
     "vllm-omni": ".github/vllm_omni_pin.txt",
     "verl": ".github/verl_pin.txt",
 }
+# A PEP 440 release or pre-release version, without epoch or local segment; a dot only counts
+# when more of the version follows, so a sentence period never joins the token.
+VERSION_PATTERN = r"([0-9][0-9A-Za-z]*(?:\.[0-9A-Za-z]+)*)"
 # pyproject requirement -> (regexes whose group 1 is the restated version, files that restate it).
 RESTATED_PINS: dict[str, tuple[str | tuple[str, ...], tuple[str, ...]]] = {
     "vllm==": (
         (
-            r'(?:vllm==|vllm-openai-(?:rocm|xpu):v|VLLM_(?:REF="|VERSION=)v)([0-9.]+)',
-            r"-b v([0-9.]+) https://github\.com/vllm-project/vllm\.git",
-            r"`VLLM_VERSION`\s*\|\s*`v([0-9.]+)",
+            rf'(?:vllm==|vllm-openai-(?:rocm|xpu):v|VLLM_(?:REF="|VERSION=)v){VERSION_PATTERN}',
+            rf"-b v{VERSION_PATTERN} https://github\.com/vllm-project/vllm\.git",
+            rf"`VLLM_VERSION`\s*\|\s*`v{VERSION_PATTERN}",
         ),
         (
             "AGENTS.md",
@@ -62,7 +65,7 @@ RESTATED_PINS: dict[str, tuple[str | tuple[str, ...], tuple[str, ...]]] = {
             "docs/start/install_xpu.md",
         ),
     ),
-    "flash-attn==": (r"`flash-attn` ([0-9.]+)", ("docs/start/install.md",)),
+    "flash-attn==": (rf"`flash-attn` {VERSION_PATTERN}", ("docs/start/install.md",)),
 }
 DIFFUSERS_PINNED_SURFACES = (
     "docker/Dockerfile.npu",
@@ -81,8 +84,6 @@ DIFFUSERS_FLOOR_LAUNCHERS = (
     "run_flowgrpo_qwen_image_v1_separate_async.sh",
     "run_online_dpo_qwen_image.sh",
 )
-# A PEP 440 version, pre-release suffixes included, so that 0.43.0rc1 never reads as 0.43.0.
-VERSION_PATTERN = r"([0-9][0-9A-Za-z.]*)"
 DIFFUSERS_PIN_PATTERN = rf"diffusers=={VERSION_PATTERN}"
 DIFFUSERS_FLOOR_PATTERN = rf"diffusers\s*>=\s*{VERSION_PATTERN}"
 
@@ -262,7 +263,7 @@ def _pyproject_floor(prefix: str) -> str:
 
 def _meets_floor(version: str, floor: str) -> bool:
     """PEP 440 ordering: 0.43 equals 0.43.0, and 0.43.0rc1 is below it."""
-    return Version(version.rstrip(".")) >= Version(floor)
+    return Version(version) >= Version(floor)
 
 
 def _check_restated_pin(requirement: str, rel_path: str) -> None:
@@ -318,6 +319,25 @@ def test_e2e_launcher_states_the_diffusers_floor(name: str) -> None:
     rel_path = f"tests/special_e2e/{name}"
     stated = _restated_versions(rel_path, DIFFUSERS_FLOOR_PATTERN)
     assert all(_meets_floor(v, floor) for v in stated), f"{rel_path} is below pyproject's diffusers>={floor}"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "vllm==0.33.0rc1",
+        "vllm-openai-rocm:v0.33.0rc1",
+        "vllm-openai-xpu:v0.33.0rc1",
+        'VLLM_REF="v0.33.0rc1"',
+        "ARG VLLM_VERSION=v0.33.0rc1",
+        "-b v0.33.0rc1 https://github.com/vllm-project/vllm.git",
+        "`VLLM_VERSION` | `v0.33.0rc1`",
+        "pins vllm==0.33.0.",
+    ],
+)
+def test_vllm_patterns_keep_the_whole_version(sample: str) -> None:
+    """A pre-release suffix is part of the version; a sentence period is not."""
+    versions = {v for pattern in RESTATED_PINS["vllm=="][0] for v in re.findall(pattern, sample)}
+    assert versions == {"0.33.0rc1" if "rc1" in sample else "0.33.0"}, versions
 
 
 @pytest.mark.parametrize(
