@@ -32,7 +32,7 @@ SYSTEM_PROMPT = (
     "Please think about this question as if you were a human pondering deeply, carefully considering the "
     "visual information before answering, engaging in an internal dialogue using expressions such as "
     "let me think, wait, hmm, oh I see, or let's break it down, including self-reflection or verification in the "
-    "reasoning process, providing the detailed reasoning between the <thinkator> </thinkator> tags, and finally giving "
+    "reasoning process, providing the detailed reasoning between the <think> </think> tags, and finally giving "
     "only the single option letter (e.g., A, B, C, D, etc.) as the final answer within the <answer> </answer> tags."
 )
 
@@ -66,10 +66,12 @@ def synthesize_clip(path: Path, digit: int, seed: int, *, seconds: int = 4, sour
             container.mux(packet)
 
 
-def build_rl_row(video: Path, question: str, options: list[str], answer: int, index: int, split: str) -> dict | None:
+def build_rl_row(video: Path, question: str, options: list[str], answer: int, index: int, split: str) -> dict:
     """Validate one record and emit the RL parquet row."""
-    if len(options) != 4 or len(set(options)) != 4 or not (0 <= answer < 4):
-        return None
+    if len(options) != 4 or len(set(options)) != 4:
+        raise ValueError(f"record {index} ({split}) needs four distinct options, got {options!r}")
+    if isinstance(answer, bool) or not isinstance(answer, int) or not 0 <= answer < 4:
+        raise ValueError(f"record {index} ({split}) needs an integer answer in [0, 3], got {answer!r}")
     lines = "\n".join(f"{'ABCD'[i]}. {text}" for i, text in enumerate(options))
     content = f"<video>{question.strip()}\nOptions:\n{lines}"
     return {
@@ -130,7 +132,12 @@ def convert_synthetic(output_dir: Path, num_train: int, num_val: int, seed: int)
             # parquet is written only after the whole split renders.
             video = clips / f"{split}_{index:04d}_d{digit}_s{render_seed:08x}.mp4"
             if not video.is_file():
-                synthesize_clip(video, digit, seed=render_seed)
+                # Render to a staging name and rename only after the encode
+                # finishes, so a retry never mistakes a partial file for a
+                # complete clip.
+                staging = video.with_name(video.stem + ".staging.mp4")
+                synthesize_clip(staging, digit, seed=render_seed)
+                staging.replace(video)
             distract = rng.sample([d for d in range(10) if d != digit], 3)
             options = [str(digit)] + [str(d) for d in distract]
             rng.shuffle(options)

@@ -520,6 +520,13 @@ def _expand_video_slots(
     have_videos = tokens.count_video_slots(normalized)
     if have_videos > len(frame_counts):
         raise ValueError(f"Text carries {have_videos} video slots but only {len(frame_counts)} videos were given.")
+    if have_videos == 0 and normalized.count(MINICPM_IMAGE_SLOT) == sum(frame_counts):
+        # Already-expanded form: the agent-loop recompute passes the text back
+        # with its video slots rendered as image slots. When that count equals
+        # the frames given, the text is already the expansion — pass through
+        # untouched instead of appending video slots that would double the
+        # image count. Any other slot-less text takes the append path below.
+        return _parity_normalize_text(tokens, normalized, None, audios)
     normalized += MINICPM_VIDEO_SLOT * (len(frame_counts) - have_videos)
     pieces = normalized.split(MINICPM_VIDEO_SLOT)
     expanded = pieces[0]

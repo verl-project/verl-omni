@@ -762,7 +762,8 @@ image span on both sides — the rollout expands vLLM-Omni's own video
 placeholder and the actor recompute routes the frames through the remote
 processor's images channel under the same `max_slice_nums=1,
 use_image_id=False` budget, so the two token streams stay identical. Budget
-`max_prompt_length` for roughly one thousand tokens per sampled frame. A
+`max_prompt_length` for roughly 64 tokens per sampled frame plus the image start/end
+markers (one 448×448 single-slice span per frame through the resampler). A
 request cannot mix real images with video frames yet — both expand to image
 spans, and the engine-slot collapse cannot tell them apart; the loader raises
 instead of guessing.

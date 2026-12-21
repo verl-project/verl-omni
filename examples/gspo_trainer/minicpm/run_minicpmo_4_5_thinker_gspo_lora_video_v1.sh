@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # MiniCPM-o 4.5 Thinker GSPO + LoRA training on video QA (video -> text) with omni V1 trainer.
-# Hyperparameters are copied verbatim from the proven image+audio AVQA recipe
-# (run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh); only the data and the video
-# frame budget differ.
+# Hyperparameters start from the proven image+audio AVQA recipe
+# (run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh) and are re-budgeted for
+# video rows: shorter responses (4096 vs 12288), batch 64 with n=8
+# completions, and the per-frame prompt budget below.
 #
 # Data preparation (run once):
 #   # synthetic digit clips for an end-to-end smoke of the video path:
@@ -20,7 +21,9 @@
 # every Ray worker); the loader samples one frame per second up to 32 frames —
 # the engine caps any video at 64 frames, so keep max_frames <= 64 in the
 # parquet. Each sampled frame costs one 448x448 single-slice image span, so
-# budget max_prompt_length for ~1k tokens per sampled frame.
+# budget max_prompt_length for ~64 tokens per sampled frame plus the image
+# start/end markers (one 448x448 single-slice span per frame through the
+# resampler).
 #
 # Runtime dependencies (all Ray worker nodes): PyAV/av (video decode) and
 # Pillow; both ship with the usual verl-omni GPU environment. flash_attention_2

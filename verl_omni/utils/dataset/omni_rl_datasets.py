@@ -168,10 +168,8 @@ def load_minicpm_video(
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError(f"MiniCPM video fps must be a positive finite number, got {fps}.")
     cap = block.get("max_frames", max_frames)
-    try:
-        cap = int(cap)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"MiniCPM video block has a non-integer max_frames {block.get('max_frames')!r}.") from exc
+    if isinstance(cap, bool) or not isinstance(cap, int):
+        raise ValueError(f"MiniCPM video block has a non-integer max_frames {block.get('max_frames')!r}.")
     if cap <= 0 or cap > 64:
         raise ValueError(f"MiniCPM video max_frames must be in [1, 64] (the engine's frame limit), got {cap}.")
 
@@ -285,6 +283,11 @@ def _load_minicpm_media(messages: list[dict], sampling_rate: int) -> tuple[list[
             if not isinstance(block, dict):
                 continue
             kind = block.get("type")
+            if (kind == "image" and videos) or (kind == "video" and images):
+                raise ValueError(
+                    "MiniCPM-o requests cannot mix real images with video frames: both expand to image "
+                    "spans the engine-slot collapse cannot tell apart. Use image-only or video-only rows."
+                )
             if kind == "image":
                 if isinstance(block.get("image"), Image.Image):  # verl decodes inline-bytes rows itself
                     images.append(block["image"].convert("RGB"))
