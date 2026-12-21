@@ -442,18 +442,17 @@ def _select_sde_steps(
         return list(range(num_steps - 1))
 
     window_size = int(sde_window_size)
-    max_selectable_end = num_steps - 1 if num_steps > 1 else num_steps
     low = int(sde_window_range[0]) if sde_window_range is not None else 0
     if sde_window_range is not None:
         raw_high = int(sde_window_range[1])
-        if sde_type == "cps" and num_steps > 1 and raw_high >= num_steps:
+        if sde_type == "cps" and raw_high >= num_steps:
             raise ValueError(
                 "The final CPS denoising step adds no noise and cannot be a training timestep: "
                 f"sde_window_range[1] ({raw_high}) must be < num_inference_steps ({num_steps})."
             )
         high = min(raw_high, num_steps)
     else:
-        high = max_selectable_end
+        high = num_steps - 1 if sde_type == "cps" else num_steps
     if low < 0 or window_size <= 0 or high - low < window_size:
         raise ValueError(
             f"Invalid Cosmos3 SDE window: size={window_size}, range={sde_window_range}, num_steps={num_steps}."

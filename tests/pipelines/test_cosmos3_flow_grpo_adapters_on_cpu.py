@@ -299,12 +299,19 @@ def test_sparse_sde_selection_and_i2v_frame0_exclusion_matches_manual_logprob():
     assert len(sparse) == 3
     assert sparse == sorted(set(sparse))
 
+    full_sde = _select_sde_steps(
+        8, sde_window_size=8, sde_window_range=None, sde_contiguous=True, seed=123, sde_type="sde"
+    )
+    assert full_sde == list(range(8))
+
     default_cps = _select_sde_steps(
         8, sde_window_size=3, sde_window_range=None, sde_contiguous=False, seed=123, sde_type="cps"
     )
     assert all(step < 7 for step in default_cps)
     with pytest.raises(ValueError, match="final CPS denoising step"):
         _select_sde_steps(8, sde_window_size=3, sde_window_range=[0, 8], sde_contiguous=False, seed=123, sde_type="cps")
+    with pytest.raises(ValueError, match="final CPS denoising step"):
+        _select_sde_steps(1, sde_window_size=1, sde_window_range=[0, 1], sde_contiguous=True, seed=123, sde_type="cps")
 
     # Build a minimal rollout pipeline instance without running heavy __init__.
     pipe = object.__new__(Cosmos3FlowGRPOPipeline)
@@ -400,7 +407,7 @@ def test_preprocessor_and_postprocessor_wrapping():
     seen: dict[str, Any] = {}
 
     def _fake_upstream_pre(req):
-        seen["image"] = req.prompt["multi_modal_data"].get("image")
+        seen["image"] = (req.prompt.get("multi_modal_data") or {}).get("image")
         seen["guardrails"] = req.sampling_params.extra_args.get("guardrails")
         seen["hw"] = (req.sampling_params.height, req.sampling_params.width)
         return req
