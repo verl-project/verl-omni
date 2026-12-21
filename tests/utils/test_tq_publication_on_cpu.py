@@ -465,6 +465,46 @@ async def test_rows_are_cleared_when_prompt_leaves_before_commit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_failed_orphan_row_clear_is_retried_until_teardown(monkeypatch):
+    fake_tq = FakeTQClient().install(monkeypatch)
+    clear_samples = fake_tq.async_clear_samples
+    failures_left = 2.0
+
+    async def flaky_clear(metadata):
+        nonlocal failures_left
+        if failures_left:
+            failures_left -= 1
+            raise ConnectionError("clear failed")
+        await clear_samples(metadata)
+
+    async def prompt_removed_mid_rollout(self, sampling_params, *, session_id, uid, **kwargs):
+        if session_id == 0:
+            fake_tq.async_clear_samples = clear_samples
+            await tq.async_kv_clear(keys=uid, partition_id="train")
+            fake_tq.async_clear_samples = flaky_clear
+        return _output(step=1)
+
+    worker = _make_worker(prompt_removed_mid_rollout, n=2)
+    try:
+        fake_tq.seed_prompt("p1", step=1)
+        await _run(worker, "p1", step=1)
+        assert _rows(fake_tq, "p1") == ["p1_0_0", "p1_1_0"] and len(worker.background_tasks) == 1
+        await _bounded(asyncio.gather(*worker.background_tasks))
+        assert _rows(fake_tq, "p1") == [] and failures_left == 0
+
+        fake_tq.seed_prompt("p2", step=1)
+        failures_left = float("inf")
+        await _run(worker, "p2", step=1)
+        assert len(worker.background_tasks) == 1
+        await _bounded(worker.close_reward_streaming())
+        assert not worker.background_tasks and _rows(fake_tq, "p2") == ["p2_0_0", "p2_1_0"]
+    finally:
+        for bg_task in tuple(worker.background_tasks):
+            bg_task.cancel()
+        await _bounded(asyncio.gather(*tuple(worker.background_tasks), return_exceptions=True))
+
+
+@pytest.mark.asyncio
 async def test_abort_marks_failure_when_row_clear_fails_and_replay_clears_leftovers(monkeypatch):
     fake_tq = FakeTQClient().install(monkeypatch)
     fake_tq.seed_prompt("p1", step=1)

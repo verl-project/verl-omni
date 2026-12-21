@@ -294,6 +294,19 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             raise err
 
     @staticmethod
+    async def _retry_orphaned_row_clear(keys: tuple[str, ...], partition_id: str) -> None:
+        delay = 0.05
+        while True:
+            await asyncio.sleep(delay)
+            _res, err, cancel = await settle_owned(tq.async_kv_clear(keys=list(keys), partition_id=partition_id))
+            if cancel is not None:
+                raise cancel
+            if err is None:
+                return
+            logger.warning("Retry failed to clear orphaned rows %s in partition=%s: %s", keys, partition_id, err)
+            delay = min(1.0, delay * 2.0)
+
+    @staticmethod
     def _derive_session_sampling_params(
         sampling_params: Mapping[str, Any],
         *,
@@ -434,6 +447,10 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                     logger.warning(
                         "Failed to clear orphaned rows %s in partition=%s: %s", pending_keys, partition_id, err
                     )
+                    if cancel is None and not self._closing:
+                        task = asyncio.create_task(self._retry_orphaned_row_clear(tuple(pending_keys), partition_id))
+                        self.background_tasks.add(task)
+                        task.add_done_callback(self.background_tasks.discard)
                 if cancel is not None:
                     raise cancel from None
         except asyncio.CancelledError:

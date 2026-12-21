@@ -615,8 +615,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   so a lone survivor gets zero advantage. Direct-preference losses skip the
   padding: Online DPO keeps one pair from each group with at least two rows
   and raises if no pair is left, while DiffusionNFT, OmniNFT and AWM keep
-  every surviving row. Their update fails when the row count does not divide
-  the actor data-parallel size. DGPO, CRD and DiffusionART require
+  every surviving row. Their update fails when the actor data-parallel size
+  does not divide the row count. DGPO, CRD and DiffusionART require
   `drop_incomplete_groups=true`.
 - `transfer_queue.backend.SimpleStorage.total_storage_size` controls the
   maximum number of experience samples held by the default backend.
