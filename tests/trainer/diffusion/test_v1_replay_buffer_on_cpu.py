@@ -532,6 +532,7 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
     monkeypatch.setattr(tq, "async_kv_put", put)
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
     worker._fatal_reward_error = None
+    worker.config = SimpleNamespace(algorithm={})
     worker.rollout_config = SimpleNamespace(n=2)
     worker.async_reward_client = SimpleNamespace(
         requires_drain=True, compute_score=AsyncMock(side_effect=RuntimeError("Required sub-reward 'ocr' failed"))
