@@ -11,7 +11,11 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -20,6 +24,8 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
   pull_request:
     branches:
       - main
@@ -31,7 +37,11 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -40,6 +50,8 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:

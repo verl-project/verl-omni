@@ -25,6 +25,7 @@ import os
 from typing import Any
 
 import numpy as np
+import torch
 
 from verl_omni.pipelines.model_base import OmniModelBase
 
@@ -40,6 +41,8 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
     to the thinker component, and processor/tokenizer configuration.
     """
 
+    supports_proximal_anchor_reuse = True
+
     @classmethod
     def setup_veomni(cls, model_config, engine_config) -> None:
         from .veomni import setup_backend
@@ -53,11 +56,21 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
         return prepare_inputs(model_inputs, micro_batch, model_config)
 
     @classmethod
+    def get_veomni_loss_module(cls, module: torch.nn.Module) -> torch.nn.Module:
+        """The speech model delegates the forward and its loss to the Thinker."""
+        return module.thinker
+
+    @classmethod
     def configure_veomni_trainable_params(cls, module, model_config) -> None:
         from .veomni import freeze_modality_towers, validate_thinker_only
 
         validate_thinker_only(module, cls.get_strip_modules(model_config))
-        frozen = freeze_modality_towers(module)
+        overrides = getattr(model_config, "override_config", None) or {}
+        frozen = freeze_modality_towers(
+            module,
+            freeze_vision=overrides.get("freeze_vision_tower", True),
+            freeze_audio=overrides.get("freeze_audio_tower", True),
+        )
         logger.info("Frozen Qwen3-Omni modality towers before optimizer creation: %s", frozen)
 
     @classmethod
@@ -106,7 +119,16 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
             forward/embedding accessors redirected to thinker.
         """
         module = super().configure_model(module, model_config)
-        if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
+        overrides = getattr(model_config, "override_config", None) or {}
+        if "freeze_vision_tower" in overrides or "freeze_audio_tower" in overrides:
+            from .veomni import freeze_modality_towers
+
+            freeze_modality_towers(
+                module,
+                freeze_vision=overrides.get("freeze_vision_tower", False),
+                freeze_audio=overrides.get("freeze_audio_tower", False),
+            )
+        if overrides.get("experts_implementation") == "ascend_grouped_mm":
             from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
 
             enable_ascend_grouped_mm(module.thinker.model)

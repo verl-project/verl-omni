@@ -121,6 +121,7 @@ def test_megatron_pinned_keys_are_tolerated():
 def test_policy_state_adapters_default_forced_first():
     assert resolve_lora_config(_model_config(policy_state_adapters=["old", "default"])).adapters == ("default", "old")
     assert resolve_lora_config(_model_config(policy_state_adapters=["old"])).adapters == ("default", "old")
+    assert resolve_lora_config(_model_config(policy_state_adapters=["ema"])).adapters == ("default", "ema")
     assert resolve_lora_config(_model_config(policy_state_adapters=["old", "old", "reference"])).adapters == (
         "default",
         "old",
@@ -161,10 +162,14 @@ def test_generated_omni_configs_carry_exactly_the_pinned_megatron_keys(generated
     config = OmegaConf.load(_CONFIG_DIR / generated_yaml)
     model = config.actor_rollout_ref.model
     assert set(model.lora.keys()) == MEGATRON_PINNED_LORA_KEYS | NESTED_LORA_READ_KEYS
+    assert model.lora.resync_base is False
     settings = resolve_lora_config(model)
     assert settings.enabled is False
     assert settings.merge is False
     assert model.lora_rank == 0
+    model.lora.resync_base = True
+    with pytest.raises(ValueError, match="resync_base=true is unsupported"):
+        resolve_lora_config(model)
 
 
 @pytest.mark.parametrize(

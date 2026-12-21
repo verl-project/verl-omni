@@ -24,6 +24,6 @@ file path, so importing this package registers nothing.
 Per-rollout state (which sample owns which PNG, the "judge said YES" flag) lives in
 ``trajectory/``, scoped per rollout rather than per thread because the shared thread
 pool is reused across samples. ``agent_helper/`` holds the agent-loop-side readers.
-``consistency_capture`` provides opt-in diffusion trainer diagnostics; it is not an
-agent-callable tool.
+``consistency_capture`` and ``tq_rollout_probe`` provide opt-in diffusion trainer
+diagnostics outside the agent-callable tool set.
 """

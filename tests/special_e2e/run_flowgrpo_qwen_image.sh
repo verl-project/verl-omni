@@ -6,7 +6,7 @@
 #   parquet load -> vllm_omni rollout -> multi-reward (jpeg_compressibility rule
 #   reward + vLLM OCR reward model, weighted sum) -> flow_grpo -> FSDP LoRA -> sync.
 #
-# Requires: vllm-omni, diffusers>=0.37,
+# Requires: vllm-omni, diffusers>=0.43.0,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 set -euo pipefail

@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 11/15/2026
+Last updated: 12/18/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -13,19 +13,84 @@ defaults and accept CLI overrides.
 | GSM8K full-parameter, true on-policy log-probs | FSDP2 / GPU | [Thinker true on-policy](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh) |
 | MMK12 LoRA | FSDP2 / GPU | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh) |
 | MMK12 LoRA, separate-async | FSDP2 / GPU | [MMK12 separate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_separate_async_v1.sh) |
+| MMK12 LoRA, colocate-async | FSDP2 / GPU | [MMK12 colocate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh) |
 | MMK12 LoRA | FSDP2 / NPU | [MMK12 NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_npu.sh) |
 | MMK12 LoRA with on-policy distillation | FSDP2 / NPU | [MMK12 OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_opd_npu.sh) |
 | AVQA LoRA | FSDP2 / GPU | [AVQA LoRA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh) |
 | AVQA full-parameter | FSDP2 / NPU | [AVQA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh) |
 | NExT-QA full-parameter | FSDP2 / NPU | [NExT-QA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh) |
+| NExT-QA full-parameter | VeOmni / NPU | [NExT-QA VeOmni NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh) |
 | AudioMCQ full-parameter, separate-async | Megatron / GPU | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
 | AVQA image+audio full-parameter, separate-async | Megatron / GPU | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
 | Original AVQA video+audio full-parameter, separate-async | Megatron / GPU | [AVQA video](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
 | Geo3K full-parameter, separate-async | Megatron / GPU | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
 
-The following sections describe the **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
+The following sections describe the **NExT-QA VeOmni NPU**, **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
 their dependency prerequisites and validation limits. For model-adapter development, see the
 [Megatron integration notes](../../../docs/contributing/integrating_an_omni_model.md#21-megatron-training-adapters).
+
+## NExT-QA with VeOmni on Ascend NPU
+
+[`run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh)
+trains all Thinker parameters with the VeOmni backend using the existing NExT-QA
+dataset (`NextQARLHFDataset`) and reward scorer (`choice_reward.py`).
+
+Install the [NPU training stack](../../../docs/start/install_npu.md), then
+VeOmni 0.1.14 following its
+[Ascend guide](https://github.com/ByteDance-Seed/VeOmni/blob/v0.1.14/docs/hardware_support/get_started_npu.md).
+Source CANN/ATB on every Ray node before launching:
+
+```bash
+MODEL_PATH=/models/Qwen3-Omni-30B-A3B-Instruct \
+TRAIN_FILE=/datasets/NextQA/train.parquet \
+VAL_FILE=/datasets/NextQA/validation.parquet \
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh
+```
+
+Defaults are 16 NPUs, rollout TP=4, actor EP=1, prompt batch 32, validation
+batch 128, eight samples per prompt, dynamic micro-batching (12288 actor tokens
+/ 16384 log-prob tokens per NPU), LR `1e-6`, and 500 training steps.
+Prompt/response limits are 8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
+`ROLLOUT_TP` and `ACTOR_EP`; trailing Hydra arguments take precedence.
+
+The launcher selects packed FlashAttention (`flash_attention_2`), fused NPU MoE
+(`fused_npu`), chunked CE (`chunk_loss`), and `torch_npu` RMSNorm and text/vision
+RoPE kernels. Reference operators inherit
+actor settings through Hydra interpolation. `MULTI_STREAM_MEMORY_REUSE=2` and
+`VERL_USE_EXTERNAL_MODULES` (preserving any preset hardware plugin prefix) are
+forwarded to Ray workers as strings. Rollout uses `PIECEWISE` graphs and
+`weight_nz_mode=0`. Combined stdout/stderr is saved to a timestamped log;
+`LOG_FILE` and `RUN_TIME` are overridable.
+
+For backend comparisons against FSDP2, match FP32 parameter storage with BF16
+compute precision, hardware, data, and training settings (VeOmni's default
+mixed precision stores FP32 parameters with BF16 compute), and use separate
+output directories rather than resuming across backends. On 16 NPUs through
+step 120 (`val-core/nextqa/reward/mean@1`, performance averaged over steps
+5–120 with fixed micro-batch 1 on both backends for an apples-to-apples
+comparison):
+
+| Metric | FSDP2 FP32 | VeOmni (mbs=1) |
+| --- | ---: | ---: |
+| Validation reward at step 120 | 0.8377 | 0.8397 |
+| Best validation reward (step 100) | 0.8391 | 0.8401 |
+| Mean step time (s) | 333.44 | 236.02 |
+| Mean actor update time (s) | 169.63 | 95.37 |
+| Max logged actor reserved memory (GB) | 55.01 | 44.46 |
+
+With the launcher's shipped `use_dynamic_bsz=true` defaults (12288 actor /
+16384 log-prob tokens per NPU) over the same steps 5–120 on 16 NPUs, VeOmni
+reduces mean step time to 144.63 s (-56.62% vs. FSDP2 FP32, 2.31× speedup;
+median 146.36 s vs. 320.38 s), mean actor update time to 46.71 s (-72.46%),
+and mean old-log-prob time to 16.67 s (vs. 56.94 s), while maintaining
+comparable actor-rollout probability agreement
+(`training/rollout_probs_diff_mean` 0.010896 vs. 0.011239;
+`training/rollout_actor_probs_pearson_corr` 0.998422 vs. 0.998273).
+
+Validation limits: this recipe keeps `use_audio_in_video=false` (explicit
+separate video and audio items) and does not establish joint audio/video
+interleaving correctness. Talker training and LoRA are not supported on the
+VeOmni backend.
 
 ## AudioMCQ with Megatron and V1 separate-async rollout
 
@@ -357,6 +422,32 @@ They do not establish a real-video optimizer update or quality gain. Before GPU
 acceptance, compare actor/rollout prompt IDs, sampled video clock, gradients,
 weight synchronization and official reward on real clips. Image/audio training
 results are not video acceptance evidence.
+
+## MMK12 colocate-async (FSDP2)
+
+[This launcher](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh)
+keeps the MMK12 GSPO+LoRA recipe of the sync reference but selects
+`trainer.v1.trainer_mode=omni_colocate_async` on a single colocated pool.
+Unfinished generations stay in the rollout backlog across steps. At each
+step boundary the engine aborts in-flight requests and sleeps at level 1,
+which offloads weights. The actor update then runs on those GPUs. After the
+update the engine reloads weights, wakes, and resumes. Aborted generations
+continue from the tokens already produced.
+Use it when long-tail completions leave GPUs idle in `omni_sync` but a separate
+rollout pool is not available.
+
+`trainer.v1.colocate_async.num_warmup_batches` is the number of prompt batches
+submitted before the first update. This launcher sets it to 2, so training
+starts with that prefetch window already in flight.
+
+Two rollout overrides are deliberate for this mode:
+
+- `engine_kwargs.vllm_omni.mm_processor_cache_gb=0` — the frontend
+  multimodal-processor cache is cleared at every abort/sleep boundary, so a
+  non-zero cache mostly reserves memory (4 GB by default) for hits that the
+  per-step clear makes rare in colocate-async.
+- `enable_prefix_caching=False` — set explicitly because the AR engine's
+  default is silently on; the sleep/wake cycle discards KV anyway.
 
 ## Geo3K image-conditioned Megatron separate-async
 

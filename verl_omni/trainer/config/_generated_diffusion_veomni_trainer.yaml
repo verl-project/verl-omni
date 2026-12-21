@@ -117,6 +117,9 @@ actor_rollout_ref:
       dgpo_clip_range: 0.01
       awm_clip_range: 0.0001
       awm_kl_coef: 0.1
+      art_guidance_gain: 1.0
+      art_mask_threshold: 1.0e-05
+      art_reference_noise_level: 0.8
       video_weight: 1.0
       audio_weight: 1.0
       video_ref_kl_coef: 0.0
@@ -637,6 +640,12 @@ reward:
     nnodes: 0
     model_path: null
   num_workers: 8
+  streaming:
+    _target_: verl_omni.workers.config.reward.StreamingRewardConfig
+    enabled: null
+    max_inflight: 8
+    timeout: null
+    extra_fields: null
   custom_reward_function:
     path: null
     name: compute_score
@@ -702,9 +711,24 @@ dmd:
   ema_decay: 0.999
   ema_start_step: 0
   export_role: student
+tdm:
+  _target_: verl_omni.workers.config.DiffusionTDMConfig
+  objective_variant: norm_huber
+  student_lr: 1.0e-06
+  fake_score_lr: 5.0e-06
+  fake_score_betas:
+  - 0.0
+  - 0.999
+  max_grad_norm: 1.0
+  huber_c: null
+  teacher_guidance_scale: 8.0
+  ema_decay: null
+  score_weight: 1.0
+  normalization_epsilon: 1.0e-06
 algorithm:
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
   trainer_type: policy_gradient
+  distillation_method: tdm
   sample_source: online
   adv_estimator: ${oc.select:actor_rollout_ref.model.algorithm,flow_grpo}
   norm_adv_by_std_in_grpo: true
@@ -719,6 +743,11 @@ algorithm:
   train_timestep_range: null
   train_timestep_count: null
   adv_mode: continuous
+  art_pairwise_reward: false
+  art_exclude_final_step: true
+  art_split_groups_across_updates: true
+  art_restore_zero_signal: false
+  art_timestep_selection: configured
   paired_preference: false
   rollout_correction:
     _target_: verl.trainer.config.algorithm.RolloutCorrectionConfig
@@ -769,6 +798,9 @@ trainer:
       window_size: 3
       warmup_steps: 5
       cooldown_steps: 20
+      enable_nonfinite_grad: true
+      enable_reward_zero_grad: null
+      enable_ratio_out_of_bounds: null
       reward_std_max: 1.0e-08
       grad_norm_max: 1.0e-12
       ratio_lower: 0.5
@@ -805,6 +837,8 @@ global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null
   steps: null
+  perf_profiler_trigger:
+    enabled: false
   profile_continuous_steps: false
   save_path: outputs/profile
   relocate_results: false
@@ -862,11 +896,6 @@ skip:
     steps: []
     action: cache
   rollout_tq:
-    enable: false
-    dump_dir: ~/.verl/rollout_dump
-    steps: []
-    action: cache
-  async_rollout:
     enable: false
     dump_dir: ~/.verl/rollout_dump
     steps: []

@@ -2,7 +2,7 @@ name: Lint
 
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened, edited]
   workflow_call:
     inputs:
       bypass_label_gate:
@@ -33,6 +33,7 @@ jobs:
   lint:
     if: >-
       inputs.bypass_label_gate == true ||
+      github.event.action == 'edited' ||
       (github.event.action == 'labeled' &&
        (github.event.label.name == 'auto-lint' ||
         github.event.label.name == 'ready-for-ci')) ||
@@ -42,7 +43,7 @@ jobs:
       group: pr-lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -55,12 +56,16 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           status=0
           uv run --no-project --python 3.12 python tests/special_sanity/check_ci_policy.py "$BASE_SHA" "$HEAD_SHA" || status=1
           uvx --python 3.12 pre-commit run check-pr-lint --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA" || status=1
           uvx --python 3.12 pre-commit run ruff --all-files --show-diff-on-failure || status=1
           uvx --python 3.12 pre-commit run ruff-format --all-files --show-diff-on-failure || status=1
+          uvx --python 3.12 pre-commit run mypy --all-files || status=1
+          uvx --python 3.12 pre-commit run check-docs-time-info --all-files || status=1
+          uvx --python 3.12 pre-commit run check-docstrings --all-files || status=1
           uvx --python 3.12 pre-commit run check-license --all-files || status=1
           uvx --python 3.12 pre-commit run validate-structure --all-files || status=1
           uvx --python 3.12 pre-commit run check-device-api-usage --all-files || status=1
@@ -74,3 +79,5 @@ jobs:
           tests/special_sanity/test_ci_policy.py tests/special_sanity/test_pr_lint.py
           tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py
           tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
+          tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py
+          tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py

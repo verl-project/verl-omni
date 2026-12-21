@@ -44,6 +44,20 @@ SPEC_NAME = "__delta_spec__"
 POSITIONS_NAME = "__positions__"
 VALUES_NAME = "__values__"
 
+
+@pytest.fixture(autouse=True)
+def _force_non_npu_host(monkeypatch):
+    """Pin the delta path to the non-NPU routing these cases describe.
+
+    ``_apply_delta_bucket`` fails closed on Ascend, so on an NPU host the cases
+    below would raise before reaching the code under test. Detection is patched
+    rather than mocked per case so the module also runs on the A3 machines.
+    """
+    from verl_omni.workers.rollout.vllm_rollout import npu_utils
+
+    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+
+
 # ---------------------------------------------------------------------------
 # Trainer side: real diffusers engine export over a toy DiT
 # ---------------------------------------------------------------------------

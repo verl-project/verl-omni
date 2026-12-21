@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,33 @@ def _select(config: Any, path: str, default: Any = None) -> Any:
         else:
             value = getattr(value, part, default)
     return default if value is None else value
+
+
+def is_diffusion_step_execution_enabled(rollout_config: Any) -> bool:
+    """Detect rollout or engine options that select diffusion step execution."""
+    if _select(rollout_config, "step_execution", False):
+        return True
+
+    omni_kwargs = _select(rollout_config, "engine_kwargs.vllm_omni")
+    if not hasattr(omni_kwargs, "items"):
+        return False
+
+    mode_keys = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+    for key, value in omni_kwargs.items():
+        if not isinstance(key, str):
+            continue
+        key = key.replace("-", "_")
+        if re.sub(r"^stage_[0-9]+_", "", key) in mode_keys and value:
+            return True
+        if key == "stage_overrides" and isinstance(value, Mapping):
+            if any(
+                isinstance(stage_key, str) and stage_key.replace("-", "_") in mode_keys and enabled
+                for stage in value.values()
+                if isinstance(stage, Mapping)
+                for stage_key, enabled in stage.items()
+            ):
+                return True
+    return False
 
 
 def _validate_delta_sharded(config: Any) -> None:
@@ -283,8 +311,59 @@ def _validate_true_on_policy(config: Any) -> None:
         raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
 
 
+def _validate_omni_colocate_async(config: Any) -> None:
+    # main_omni sets trainer.use_v1 after this check, so the mode name is the gate.
+    if _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async":
+        return
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError(
+            "omni_colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive"
+        )
+
+
+def _validate_diffusion_colocate_async(config: Any) -> None:
+    if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
+        return
+
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError("colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive")
+    if not _select(rollout, "free_cache_engine") and _select(rollout, "step_execution"):
+        raise ValueError("resident colocate_async requires request-level execution (step_execution=false)")
+    colocate = _select(config, "trainer.v1.colocate_async", {})
+    sync_step = (
+        colocate.get("parameter_sync_step", 1)
+        if isinstance(colocate, Mapping)
+        else getattr(colocate, "parameter_sync_step", 1)
+    )
+    if sync_step != 1:
+        raise ValueError("colocate_async supports one parameter sync per step (parameter_sync_step=1)")
+    warmup = _select(colocate, "num_warmup_batches")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError("colocate_async.num_warmup_batches must be a nonnegative integer")
+    if (
+        _select(config, "algorithm.trainer_type") != "policy_gradient"
+        or _select(config, "actor_rollout_ref.model.algorithm") != "flow_grpo"
+    ):
+        raise ValueError("colocate_async currently supports FlowGRPO policy-gradient training")
+    train_batch_size = _select(config, "data.train_batch_size")
+    mini_batch_size = _select(config, "actor_rollout_ref.actor.ppo_mini_batch_size")
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size <= 0 for size in (train_batch_size, mini_batch_size)
+    ):
+        raise ValueError("colocate_async requires positive integer train_batch_size and ppo_mini_batch_size")
+    if train_batch_size % mini_batch_size:
+        raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
+    if _select(config, "reward.streaming") is not None:
+        from verl_omni.workers.config.reward import streaming_reward_enabled
+
+        streaming_reward_enabled(config)
+
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
         sp_size = _select(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", 1)
         if sp_size != 1:
@@ -293,6 +372,10 @@ def validate_config(config: Any) -> None:
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)
+
+    _validate_omni_colocate_async(config)
+
+    _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):
         strategy = _select(config, "actor_rollout_ref.actor.strategy")
@@ -347,9 +430,9 @@ def _validate_dynamic_resource_scheduling(config: Any) -> None:
 # LoRA config surface
 # ---------------------------------------------------------------------------
 
-# The only nested model.lora keys verl-omni reads. Everything else nested is
+# Nested model.lora keys consumed by the resolver or the upstream rollout. Other keys are
 # either Megatron grammar (below) or a mistake.
-NESTED_LORA_READ_KEYS = frozenset({"rank", "merge"})
+NESTED_LORA_READ_KEYS = frozenset({"rank", "merge", "resync_base", "enable_tower_connector_lora"})
 
 # Nested model.lora keys that verl's pinned default config tree injects into
 # every composed config (origin: verl/trainer/config/model/hf_model.yaml).
@@ -367,6 +450,10 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
         "dropout_position",
         "lora_A_init_method",
         "lora_B_init_method",
+        "normalize_moe_lora",
+        "share_expert_adapters",
+        "experts_shared_outer_loras",
+        "lora_plus_ratio",
         "a2a_experimental",
         "dtype",
         "adapter_path",
@@ -376,7 +463,8 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
     }
 )
 
-KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference")
+# "fake" is TDM's trainable fake-score adapter; "ema" covers EMA snapshots.
+KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference", "ema", "fake")
 
 
 @dataclass(frozen=True)
@@ -426,6 +514,9 @@ def resolve_lora_config(model_config: Any) -> LoRASettings:
                 "Remove the override; if the key comes from a newer verl default config, "
                 "this build needs a verl pin bump."
             )
+
+    if nested.get("resync_base", False):
+        raise ValueError("actor_rollout_ref.model.lora.resync_base=true is unsupported by verl-omni weight sync.")
 
     # A CLI override can arrive as the string "8"; compare ints, not the raw values.
     rank = int(_select(model_config, "lora_rank", 0) or 0)

@@ -165,12 +165,13 @@ def _to_rgb_image(value: Image.Image | np.ndarray | torch.Tensor) -> Image.Image
     if not np.isfinite(array).all():
         raise ValueError("Image contains non-finite values")
 
+    is_integer_pixels = np.issubdtype(array.dtype, np.integer)
     array = array.astype(np.float32, copy=False)
     minimum = float(array.min())
     maximum = float(array.max())
     if minimum < 0 or maximum > 255:
         raise ValueError(f"Image values must be in [0, 1] or [0, 255], got [{minimum}, {maximum}]")
-    if maximum <= 1:
+    if maximum <= 1 and not is_integer_pixels:
         array = array * 255
     array = np.rint(array).astype(np.uint8)
     if array.ndim == 3 and array.shape[-1] == 1:

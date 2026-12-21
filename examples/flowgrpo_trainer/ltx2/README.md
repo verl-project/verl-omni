@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 11/26/2026
+Last updated: 12/18/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -66,7 +66,8 @@ python3 examples/flowgrpo_trainer/ltx2/prepare_ti2va_data.py \
 ```
 
 The converter embeds exactly one image in each parquet row. The shared
-`RLHFDataset` and LTX agent loop transport the image separately without a HF
+`RLHFDataset` and the LTX prompt preparer (`LTX2Pipeline` on
+`diffusion_single_turn_agent`) transport the image separately without a HF
 processor, keeping it out of the Gemma-3 text-token stream. The rollout keeps its
 first latent frame fixed, stores only generated video rows plus audio in each
 trajectory state, and transports the fixed frame once for Actor replay.
@@ -148,13 +149,17 @@ environment variables. The NPU script additionally accepts `ASCEND_HOME_PATH`,
 `CLAP_MODEL_PATH`, `IMAGEBIND_MODEL_PATH`, `REWARD_DEVICE`, and
 `REWARD_NUM_WORKERS`. Extra Hydra overrides can be appended to either command.
 
-The current scripts use a training batch size of 32, eight rollouts per prompt,
-a PPO mini-batch size of 16, and 100 total training steps by default. Outputs
-are written below `OUTPUT_DIR`, including checkpoints and timestamped logs.
+The current scripts use a training batch size of 32 and a PPO mini-batch size of
+16. Rollouts per prompt and the step budget depend on the recipe: the T2AV v0
+and NPU launchers use eight rollouts per prompt and 100 total training steps,
+the T2AV V1 launcher 16 rollouts and 100 steps, and both TI2VA launchers 16
+rollouts and 1000 steps. Outputs are written below `OUTPUT_DIR`, including
+checkpoints and timestamped logs.
 
 For each rollout, the recipe samples three non-contiguous SDE transitions from
-the step range `[0, 10)`. This is configured with `sde_window_size=3`,
-`sde_window_range=[0,10]`, and `sde_contiguous=False`. The default
+the step range `[0, 10)` (`[0, 12)` in the T2AV V1 launcher). This is configured
+with `sde_window_size=3`, `sde_window_range=[0,10]` (`[0,12]` in T2AV V1), and
+`sde_contiguous=False`. The default
 `sde_contiguous=True` retains the consecutive-window behavior used by existing
 diffusion recipes.
 

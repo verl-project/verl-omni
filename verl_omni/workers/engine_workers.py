@@ -44,7 +44,6 @@ from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.metric.utils import Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 from verl.utils.torch_functional import allgather_dict_into_dict
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import (
@@ -74,12 +73,13 @@ from verl_omni.workers.config import (
     OmniModelConfig,
 )
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig
-from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES
+from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES, is_self_distillation_enabled
 from verl_omni.workers.diffusion_tq import materialize_diffusion_trajectory
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
+from verl_omni.workers.utils.padding import normalize_position_ids
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -135,9 +135,8 @@ def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     def get_peft_model_from_engine(engine: BaseEngine) -> torch.nn.Module | None:
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
-        if peft_model is not None and getattr(peft_model, "peft_config", None):
-            if peft_model.peft_config.get(adapter_name) is not None:
-                return peft_model
+        if peft_model is not None and _get_engine_lora_config(engine, adapter_name) is not None:
+            return peft_model
         return None
 
     if engine is None:
@@ -397,7 +396,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Returns:
 
         """
-        maybe_fix_3d_position_ids(data)
+        normalize_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
@@ -493,6 +492,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
         return_model_output = tu.get(data, key="return_model_output", default=False)
@@ -559,6 +559,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def infer_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         # add mfu calculator
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
@@ -728,6 +729,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Manual control of load/offload"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
+    @staticmethod
+    def _uses_omni_distillation_loss(distillation_config: Optional[DistillationConfig]) -> bool:
+        loss_mode = distillation_config.distillation_loss.loss_mode
+        return loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config)
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
         model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
@@ -869,8 +875,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ):
                 self.loss_fn = partial(omni_loss, config=actor_config)
             elif self.distillation_enabled:
-                loss_mode = distillation_config.distillation_loss.loss_mode
-                if loss_mode in HIDDEN_STATE_LOSS_MODES:
+                if self._uses_omni_distillation_loss(distillation_config):
                     from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
 
                     self.loss_fn = partial(
@@ -983,7 +988,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # starts False (the rollout never loaded real base weights).
         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
         self.layered_summon = self.config.rollout.get("layered_summon", False)
-        # diffusion-only dual-adapter knob; the omni rollout config has no such field
+        # Named actor LoRA adapter exported on rollout weight sync.
         self.rollout_adapter: str = self.config.rollout.get("rollout_adapter", "default")
         self.lora_settings: LoRASettings = resolve_lora_config(model_config)
         self._zmq_update_seq = 0
@@ -1145,6 +1150,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def ema_update_adapter(self, source: str = "default", target: str = "old", decay: float = 0.0):
         assert "actor" in self.role, "ema_update_adapter only supports actor role"
         self.actor.ema_update_adapter(source=source, target=target, decay=decay)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_rollout_adapter(self, adapter_name: str = "default") -> None:
+        """Select which named actor LoRA adapter rollout weight sync exports.
+
+        Callers switching away from the default adapter must restore the previous
+        adapter name in a ``finally`` block.
+        """
+        assert "actor" in self.role, "set_rollout_adapter only supports actor role"
+        if adapter_name not in self.lora_settings.adapters:
+            raise ValueError(
+                f"Unknown rollout_adapter {adapter_name!r}; "
+                f"configured adapters are {list(self.lora_settings.adapters)}."
+            )
+        self.rollout_adapter = adapter_name
 
     def _offload_actor_and_empty_cache(self, timings: Optional[dict] = None, device_index: Optional[int] = None):
         """Offload actor params to CPU and free cached GPU memory.

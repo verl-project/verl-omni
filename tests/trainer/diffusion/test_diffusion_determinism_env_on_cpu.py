@@ -221,15 +221,19 @@ def test_named_engine_determinism_matches_prepare_engine_config(
         assert "VLLM_BATCH_INVARIANT" not in os.environ
 
 
-def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
+@pytest.mark.parametrize("ray_initialized", [False, True])
+def test_run_diffusion_v1_exports_determinism_env(monkeypatch, ray_initialized):
     _clear_determinism_env(monkeypatch)
 
     ray_init_env: dict[str, str] = {}
 
+    runner_env: dict[str, str] = {}
+
     class _FakeRunner:
         @staticmethod
-        def remote():
-            return SimpleNamespace(run=SimpleNamespace(remote=lambda _cfg: "done"))
+        def options(*, runtime_env):
+            runner_env.update(runtime_env["env_vars"])
+            return SimpleNamespace(remote=lambda: SimpleNamespace(run=SimpleNamespace(remote=lambda _cfg: "done")))
 
     def fake_ray_init(**kwargs):
         ray_init_env.update(kwargs["runtime_env"]["env_vars"])
@@ -237,7 +241,7 @@ def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
     monkeypatch.setattr(main_diffusion_v1, "normalize_reward_config", lambda cfg: cfg)
     monkeypatch.setattr(main_diffusion_v1, "warn_deprecated_reward_config", lambda _cfg: None)
     monkeypatch.setattr(main_diffusion_v1, "enable_rl_insight", lambda _cfg: None)
-    monkeypatch.setattr(main_diffusion_v1.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(main_diffusion_v1.ray, "is_initialized", lambda: ray_initialized)
     monkeypatch.setattr(main_diffusion_v1.ray, "init", fake_ray_init)
     monkeypatch.setattr(main_diffusion_v1.ray, "get", lambda _ref: None)
 
@@ -248,10 +252,12 @@ def test_run_diffusion_v1_exports_determinism_env_before_ray_init(monkeypatch):
     )
     main_diffusion_v1.run_diffusion_v1(config, task_runner_class=_FakeRunner)
 
-    assert ray_init_env["VERL_FULL_DETERMINISM"] == "1"
-    assert ray_init_env["PYTHONHASHSEED"] == "314"
-    assert ray_init_env["VLLM_BATCH_INVARIANT"] == "0"
-    assert "VERL_SEED" not in ray_init_env
+    assert runner_env["VERL_FULL_DETERMINISM"] == "1"
+    assert runner_env["PYTHONHASHSEED"] == "314"
+    assert runner_env["VLLM_BATCH_INVARIANT"] == "0"
+    assert runner_env["TRANSFER_QUEUE_ENABLE"] == "1"
+    assert "VERL_SEED" not in runner_env
+    assert ray_init_env == ({} if ray_initialized else runner_env)
 
 
 @pytest.mark.parametrize(

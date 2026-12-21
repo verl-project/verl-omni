@@ -19,9 +19,10 @@ for name in N_GPUS_PER_NODE NNODES ROLLOUT_TP; do
 done
 WORLD_SIZE_NPU=$((N_GPUS_PER_NODE * NNODES))
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-$((WORLD_SIZE_NPU * 2))}
+VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-128}
 ROLLOUT_N=${ROLLOUT_N:-8}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-500}
-for name in TRAIN_BATCH_SIZE ROLLOUT_N TOTAL_TRAINING_STEPS; do
+for name in TRAIN_BATCH_SIZE VAL_BATCH_SIZE ROLLOUT_N TOTAL_TRAINING_STEPS; do
     if [[ ! ${!name} =~ ^[1-9][0-9]*$ ]]; then
         echo "$name must be a positive integer, got '${!name}'." >&2
         exit 2
@@ -71,6 +72,7 @@ exec python3 -m verl_omni.trainer.main_omni \
     data.custom_cls.path=pkg://verl_omni.utils.dataset.nextqa_rl_dataset \
     data.custom_cls.name=NextQARLHFDataset \
     data.train_batch_size="${TRAIN_BATCH_SIZE}" \
+    data.val_batch_size="${VAL_BATCH_SIZE}" \
     data.train_max_samples=-1 \
     data.val_max_samples=-1 \
     data.max_prompt_length=8192 \
@@ -96,7 +98,7 @@ exec python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.actor.freeze_vision_tower=false \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.use_torch_compile=false \
-    actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
+    actor_rollout_ref.actor.fsdp_config.model_dtype=float32 \
     actor_rollout_ref.actor.fsdp_config.param_offload=true \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=true \
     actor_rollout_ref.actor.fsdp_config.use_torch_compile=false \
