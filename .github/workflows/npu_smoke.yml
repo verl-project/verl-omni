@@ -21,6 +21,8 @@ on:
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
       - .github/qwen_tts_pin.txt
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
   pull_request:
     branches:
       - main
@@ -42,6 +44,8 @@ on:
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
       - .github/qwen_tts_pin.txt
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
