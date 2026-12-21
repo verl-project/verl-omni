@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/17/2026
+Last updated: 12/18/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -495,7 +495,7 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 - `reward.custom_reward_function.path` / `name`: Single custom score function.
 - `reward.reward_functions`: Multi-reward dict (`{name: {path, name, weight}}`). A term uses a same-name entry in `reward.models` automatically; set `model` only when the names differ.
 - `reward.models`: Optional named `engine` and `native` reward models. See {doc}`../algo/named_reward_models` for lifecycle, pool, placement, and extension details.
-- `reward.aggregation`: Multi-reward aggregation (`weighted_sum` only).
+- `reward.aggregation`: Multi-reward aggregation — `weighted_sum` (default) or `preserve_components`, which keeps per-term rewards and requires named `reward.models` plus the OmniNFT direct-preference trainer.
 - `reward.reward_manager`: Defaults to `VisualRewardManager` from `pkg://verl_omni.reward_loop.reward_manager`.
 - `reward.reward_model.*`: Optional model-based RM (resource pool, rollout engine knobs). See {doc}`../algo/async_reward` and {doc}`../start/http_scorer`.
 
@@ -510,18 +510,18 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 ```yaml
 algorithm:
   _target_: verl_omni.trainer.config.OmniAlgoConfig
-  trainer_type: direct_preference
-  sample_source: offline
-  paired_preference: true
-  adv_estimator: dpo
+  trainer_type: policy_gradient
+  sample_source: online
+  paired_preference: false
+  adv_estimator: grpo
   norm_adv_by_std_in_grpo: true
   global_std: true
 ```
 
-- `algorithm.trainer_type`: `policy_gradient` (online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
-- `algorithm.sample_source`: `online` or `offline`.
-- `algorithm.paired_preference`: `true` for pair-based algorithms such as offline DPO.
-- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `dpo` on the omni trainer YAML).
+- `algorithm.trainer_type`: `policy_gradient` (default; online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
+- `algorithm.sample_source`: `online` (default) or `offline`.
+- `algorithm.paired_preference`: `false` by default; `true` for pair-based algorithms such as offline DPO.
+- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `grpo` on the omni trainer YAML).
 - `algorithm.norm_adv_by_std_in_grpo` / `global_std`: Same meaning as diffusion; mainly relevant for policy-gradient omni runs.
 
 ### `actor_rollout_ref.model` — `OmniModelConfig`

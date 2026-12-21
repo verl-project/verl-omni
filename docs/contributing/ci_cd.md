@@ -1,6 +1,6 @@
 # CI/CD Layers
 
-Last updated: 12/16/2026.
+Last updated: 12/18/2026.
 
 VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or convergence validation can evolve independently.
 
@@ -8,10 +8,16 @@ VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or co
 | --- | --- | --- | --- | --- | --- |
 | L1 CPU API tests | Validate CPU-only APIs, configs, data utilities, adapters, rewards, and unit behavior | Pull requests with a label whose name contains `ci`; pushes to `main` and `v0.*` | CPU | Required before merge | Pass/fail and coverage artifacts |
 | L2 GPU smoke tests | Validate tiny-random GPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-core`, `ci-e2e-omni`, or `ci-e2e-diffusion`; pushes to `main` and `v0.*` | GPU | Required before merge for GPU-touching changes | Smoke logs and summaries |
-| L3 nightly regression | Detect numerical drift and performance regressions | Scheduled or manual | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
+| L3 nightly regression | Detect numerical drift and performance regressions | Scheduled, manual, or the `L3-nightly-ci` label on a pull request | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
 | L4 convergence tests | Validate real recipe convergence | Weekly, release candidate, or manual | Production GPU cluster | Release readiness gate | Reward/loss curves and convergence reports |
 
 L3 has one runnable scheduled workflow. It runs different algorithm cases on the v1 sync trainer. L4 remains a planned layer.
+
+## Test CI Starts Only After a Maintainer Opts In
+
+The test workflows (CPU tests, GPU smoke and NPU smoke) do not run on a pull request by themselves. A maintainer applies `ready-for-ci` once per pull request, after reading the diff, and they run on that commit. A narrower `ci-*` label from the table in `docs/index.md` runs a subset. Unreviewed pull-request code therefore never reaches the CPU, GPU or NPU test runners, and a spam pull request cannot spend accelerator quota. Two lint jobs do run on an unlabelled pull request: the commit-trailer check on every pull request event, and the lint job after a title or body edit. Both run the pull request's own checker scripts on a standard GitHub runner with a read-only token.
+
+`.github/workflows/drop-ci-labels.yml` removes every label containing `ci` on each push, so a result always belongs to one commit. A later push does not need a second run when it is a small trivial change, such as a wording fix from review, or a merge of `main` into the branch; any other change gets the label again. The maintainer who merges judges which case a push is.
 
 ## L1 CPU API Tests
 
@@ -61,9 +67,7 @@ Run one case manually with:
 bash tests/nightly/model_name_my_algo/run_model_name_my_algo.sh
 ```
 
-The GitHub workflow is `.github/workflows/l3_nightly.yml`. The job runs the
-all cases in `ALL_L3_CASES` sequentially in strict nightly mode every day at 22:00
-Asia/Shanghai and can also be triggered manually with `workflow_dispatch`.
+The GitHub workflow is `.github/workflows/l3_nightly.yml`. The job runs all the cases in `ALL_L3_CASES` sequentially in strict nightly mode every day at 22:00 Asia/Shanghai and can also be triggered manually with `workflow_dispatch`. On a pull request, the label `L3-nightly-ci` runs the nightly cases on the pull request's head; like every label containing `ci`, it is removed on the next push.
 For a new case, add the case name to `ALL_L3_CASES` and to the `case` input options.
 
 Nightly jobs run with `BOOTSTRAP_MISSING_BASELINE=0` so missing or stale

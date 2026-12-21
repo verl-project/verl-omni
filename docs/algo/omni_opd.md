@@ -1,6 +1,6 @@
 # Qwen3-Omni On-Policy Distillation
 
-Last updated: 10/13/2026.
+Last updated: 12/18/2026.
 
 ## Background
 
@@ -171,9 +171,9 @@ routing semantics.
 - `log_prob_min_clamp` (float) — floors the student's per-token log-probs in the
   forward KL (`nitrobrew` only), capping each token's loss when the student
   assigns near-zero probability to teacher mass. The backward differentiates
-  the floored loss, matching the top-k path's autograd behaviour. `None`
-  disables it; the default `-10.0` caps a token's KL contribution at 10 nats
-  from the student side. The reverse KL is not clamped.
+  the floored loss, matching the top-k path's autograd behaviour. The default
+  `None` disables it; `-10.0`, for example, caps a token's KL contribution at
+  10 nats from the student side. The reverse KL is not clamped.
 
 ## Full-Vocabulary OPD (nitrobrew)
 

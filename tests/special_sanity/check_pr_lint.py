@@ -29,7 +29,7 @@ from importlib.util import resolve_name
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from check_ast_rules import SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
+from check_ast_rules import CORE_DIRECTORIES, SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
 from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
@@ -58,10 +58,64 @@ DEPENDENCY_TABLES = (
     ("tool", "uv", "override-dependencies"),
     ("tool", "uv", "constraint-dependencies"),
 )
+_NAMED_TABLE_INDEXES = tuple(
+    DEPENDENCY_TABLES.index(table) for table in (("project", "optional-dependencies"), ("dependency-groups",))
+)
 WORKER_DIFF_BUDGET = 60
+PR_LINE_BUDGET = 5000
 _MOVED_LINE_MINIMUM = 10
-
-
+ENGINE_BACKEND_PREFIXES = tuple(f"verl_omni/workers/engine/{backend}/" for backend in ("fsdp", "megatron", "veomni"))
+SHARED_CORE_EXEMPT_PREFIXES = ("verl_omni/workers/config/", "verl_omni/trainer/config/")
+SHARED_CORE_EXEMPT_FILES = {
+    "verl_omni/trainer/diffusion/diffusion_algos.py",
+    "verl_omni/trainer/omni/omni_algos.py",
+}
+BINARY_ASSET_ALLOWLIST = ("docs/assets/",)
+BINARY_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+        ".avi",
+        ".mpeg",
+        ".wav",
+        ".mp3",
+        ".flac",
+        ".ogg",
+        ".m4a",
+        ".aac",
+        ".npy",
+        ".npz",
+        ".pkl",
+        ".pickle",
+        ".joblib",
+        ".pt",
+        ".pth",
+        ".safetensors",
+        ".ckpt",
+        ".onnx",
+        ".pdf",
+        ".parquet",
+        ".h5",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".7z",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+    }
+)
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _LINE_NUMBER_RE = re.compile(r"\bline \d+\b")
 _VO019_NON_CALLER_PREFIXES = ("tests/special_sanity/", ".agents/", ".github/")
@@ -98,6 +152,8 @@ def _changed_files(ancestor: str, head: str, root: str | None = None) -> Iterato
         ":(top)tests/",
         ":(top)examples/",
         ":(top)docs/",
+        ":(top)scripts/",
+        ":(top)tools/",
         ":(glob,top)*.md",
         root=root,
     )
@@ -468,12 +524,23 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
     return tuple(tables)
 
 
+def _named_table_changed(before: tuple, after: tuple, index: int) -> bool:
+    """True when an entry present in both revisions of a named dependency table differs.
+
+    Adding or removing an extra or group is the feature's own dependency set; only a change inside an entry
+    present in both revisions makes the PR a pin bump.
+    """
+    before_table = before[index] if isinstance(before[index], dict) else {}
+    after_table = after[index] if isinstance(after[index], dict) else {}
+    return any(before_table[name] != after_table[name] for name in set(before_table) & set(after_table))
+
+
 def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     """True when a dependency table differs; lint and tool configuration changes do not count.
 
-    A new or removed optional-dependency extra is a feature's own dependency group, not a pin
-    bump: the table is compared over the extras present in both revisions, so a version change
-    inside an existing extra still counts next to an added or removed one.
+    A new or removed optional-dependency extra or dependency group is a feature's own dependency set, not a
+    pin bump: those tables are compared over the entries present in both revisions, so a change inside an
+    existing entry still counts next to an added or removed one.
     """
     before = _dependency_tables(ancestor, root)
     if before is None:
@@ -481,13 +548,10 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     after = _dependency_tables(head, root)
     if after is None:
         return False
-    before_extras = before[1] if isinstance(before[1], dict) else {}
-    after_extras = after[1] if isinstance(after[1], dict) else {}
-    common = sorted(set(before_extras) & set(after_extras))
-    if any(before_extras[name] != after_extras[name] for name in common):
+    if any(_named_table_changed(before, after, index) for index in _NAMED_TABLE_INDEXES):
         return True
-    before = (*before[:1], None, *before[2:])
-    after = (*after[:1], None, *after[2:])
+    before = tuple(None if index in _NAMED_TABLE_INDEXES else table for index, table in enumerate(before))
+    after = tuple(None if index in _NAMED_TABLE_INDEXES else table for index, table in enumerate(after))
     return before != after
 
 
@@ -534,14 +598,48 @@ def _moved_lines(old_source: bytes, new_source: bytes) -> tuple[int, int, int]:
     return len(added), len(deleted), moved
 
 
-def _worker_numstat(ancestor: str, head: str, root: str | None = None) -> dict[str, int]:
-    raw = _git("diff", "--numstat", "--no-renames", ancestor, head, "--", *WORKER_FILES, root=root)
+def _numstat(
+    ancestor: str,
+    head: str,
+    paths: tuple[str, ...] = (),
+    find_renames: bool = False,
+    root: str | None = None,
+    binary_paths: set[str] | None = None,
+) -> dict[str, int]:
+    """Return changed-line counts per head path, collecting Git-classified binaries into ``binary_paths``.
+
+    A binary counts nothing and a rename keeps its new path.
+    """
+    raw = _git(
+        "diff",
+        "--numstat",
+        "--find-renames" if find_renames else "--no-renames",
+        "-z",
+        ancestor,
+        head,
+        "--",
+        *paths,
+        root=root,
+    )
+    fields = iter(os.fsdecode(raw).split("\0"))
     totals: dict[str, int] = {}
-    for line in os.fsdecode(raw).splitlines():
-        added, deleted, path = line.split("\t", 2)
-        if added != "-" and deleted != "-":
+    for field in fields:
+        if not field:
+            continue
+        added, deleted, path = field.split("\t", 2)
+        if not path:
+            next(fields)
+            path = next(fields)
+        if added == "-" or deleted == "-":
+            if binary_paths is not None:
+                binary_paths.add(path)
+        else:
             totals[path] = int(added) + int(deleted)
     return totals
+
+
+def _worker_numstat(ancestor: str, head: str, root: str | None = None) -> dict[str, int]:
+    return _numstat(ancestor, head, WORKER_FILES, root=root)
 
 
 def _worker_scope_findings(
@@ -559,15 +657,9 @@ def _worker_scope_findings(
     bundled = any(
         path.startswith("verl_omni/") and path not in WORKER_FILES and path not in renamed_workers for path in paths
     )
-    algorithm_pipelines = {
-        PurePosixPath(path).parts[2]
-        for path in paths
-        if path.startswith("verl_omni/pipelines/")
-        and len(PurePosixPath(path).parts) > 3
-        and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
-    }
+    adapters = _adapter_paths(paths)
     for path in touched:
-        if algorithm_pipelines:
+        if adapters:
             yield (
                 path,
                 Finding(
@@ -616,7 +708,7 @@ def _baseline_key(finding: Finding) -> tuple[str, str, tuple[str, ...]]:
 def _is_file_level_finding(finding: Finding) -> bool:
     if finding.line != 1:
         return False
-    if finding.code in {"EX003", "EX004", "EX005", "VO007"}:
+    if finding.code in {"EX004", "EX005", "VO007"}:
         return True
     if finding.code == "EX002":
         return finding.message.startswith("Forward caller")
@@ -678,6 +770,106 @@ def _new_file_findings(
             yield path, finding
 
 
+def _adapter_paths(paths: list[str]) -> list[str]:
+    """Return the changed files inside pipeline packages that hold model or algorithm adapters."""
+    return [
+        path
+        for path in paths
+        if path.startswith("verl_omni/pipelines/")
+        and len(PurePosixPath(path).parts) > 3
+        and PurePosixPath(path).parts[2] not in SHARED_PIPELINE_MODULES
+    ]
+
+
+def _exempt_config_module(path: str, head: str, root: str | None = None) -> bool:
+    """True when a path under a config directory holds dataclasses and re-exports only.
+
+    YAML is exempt as is. A ``.py`` module stays exempt while it defines no top-level ``def``: a free
+    function under a config directory is shared logic and rides in its own PR. A deleted module is core.
+    """
+    if path.endswith((".yaml", ".yml")):
+        return True
+    if not path.endswith(".py") or _tree_object_id(head, path, root=root) is None:
+        return False
+    try:
+        tree = ast.parse(_git("show", f"{head}:{path}", root=root))
+    except SyntaxError:
+        return False
+    return not any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) for node in tree.body)
+
+
+def _pr_scope_findings(head: str, paths: list[str], root: str | None = None) -> Iterator[tuple[str, Finding]]:
+    """Yield the rules that keep backend engines, adapters and the shared core in separate PRs."""
+    backend_files = [path for path in paths if path.startswith(ENGINE_BACKEND_PREFIXES)]
+    if len({PurePosixPath(path).parts[3] for path in backend_files}) >= 2:
+        for path in backend_files:
+            yield (
+                path,
+                Finding(
+                    1,
+                    "VO027",
+                    "Backend engines are decoupled: a PR edits at most one of workers/engine/{fsdp, megatron, "
+                    "veomni}. Put what they share in a shared engine module or a DiffusionModelBase hook and land "
+                    "that in its own PR; a change that must span backends is a refactor PR with an RFC.",
+                ),
+            )
+    adapters = _adapter_paths(paths)
+    if not adapters:
+        return
+    core_files = [
+        path
+        for path in paths
+        if path.startswith(CORE_DIRECTORIES)
+        and path not in SHARED_CORE_EXEMPT_FILES
+        and not (path.startswith(SHARED_CORE_EXEMPT_PREFIXES) and _exempt_config_module(path, head, root=root))
+    ]
+    for path in core_files:
+        yield (
+            path,
+            Finding(
+                1,
+                "VO028",
+                "A model or algorithm PR edits its adapter package without the shared core: land the core "
+                "change first as its own generic, default-off PR that names the models and algorithms exercising "
+                "it, then build the adapter on it.",
+            ),
+        )
+
+
+def _pr_shape_findings(
+    ancestor: str, head: str, exempt: bool, root: str | None = None
+) -> Iterator[tuple[str, Finding]]:
+    """Yield the rules every PR shape obeys: no committed binary assets, a bounded diff."""
+    binaries: set[str] = set()
+    totals = _numstat(ancestor, head, (), find_renames=True, root=root, binary_paths=binaries)
+    present = _git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", ancestor, head, root=root)
+    for path in os.fsdecode(present).split("\0"):
+        if not path or path.startswith(BINARY_ASSET_ALLOWLIST):
+            continue
+        if path in binaries or PurePosixPath(path).suffix.lower() in BINARY_SUFFIXES:
+            yield (
+                path,
+                Finding(
+                    1,
+                    "EX003",
+                    "Keep figures, videos, arrays and weights in PR evidence — attach them with gh pr comment --attach "
+                    "or in the web UI — instead of committing them.",
+                ),
+            )
+    if exempt:
+        return
+    if sum(totals.values()) > PR_LINE_BUDGET:
+        yield (
+            max(totals, key=totals.get),
+            Finding(
+                1,
+                "VO029",
+                f"A PR changes at most {PR_LINE_BUDGET} lines: split along the tests, recipe or tooling seam; each "
+                "[N/N] member stays under the cap.",
+            ),
+        )
+
+
 def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator[tuple[str, Finding]]:
     changed = list(_changed_files(ancestor, head, root=root))
     for previous, path in changed:
@@ -703,8 +895,13 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
     paths = _changed_paths(ancestor, head, root=root)
-    if any(path in WORKER_FILES for path in paths) and not is_exempt_pr(ancestor, head, root=root):
+    exempt = is_exempt_pr(ancestor, head, root=root)
+    yield from _pr_shape_findings(ancestor, head, exempt, root=root)
+    if exempt:
+        return
+    if any(path in WORKER_FILES for path in paths):
         yield from _worker_scope_findings(ancestor, head, changed, paths, root=root)
+    yield from _pr_scope_findings(head, paths, root=root)
 
 
 def main() -> int:

@@ -89,6 +89,7 @@ jobs:
     if: always()
     steps:
       - id: destroy-runner
+        if: needs.setup.outputs.mlp-task-id != ''
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"
