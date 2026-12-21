@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -874,6 +874,7 @@ reward:
     max_inflight: 8
     timeout: null
     extra_fields: null
+    extra_fields_by_scorer: {}
 ```
 
 With the defaults above, streaming runs when all of the following hold.
@@ -890,7 +891,9 @@ workers. Legacy rewards keep their existing routing.
 
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`
-and `close_reward_streaming`.
+and `close_reward_streaming`. Named worker handles remain a dictionary of
+replica tuples. Forward the supplied agent config along with the handles so
+the built-in client can apply per-scorer field selection.
 
 For `backend: engine`, the reward manager uses the same router and sampling
 settings as batch scoring. The engine batches requests as they arrive.
@@ -905,7 +908,27 @@ failures propagate to the caller.
 `extra_fields: null` forwards all generated metadata. A list selects additional
 fields. Even an empty list retains named artifact tensors, declarations,
 selectors, context, `media_kind`, `audio`, `audio_sample_rate`, `audio_layout`
-and `img_shapes`. See the [media contract](../advanced/diffusion_media_artifacts.md).
+and `img_shapes`. Both global and per-scorer lists preserve `fps` and
+`frame_interval` when present so video scoring keeps the original frame rate
+and sampling interval. See the [media contract](../advanced/diffusion_media_artifacts.md).
+
+Use `extra_fields_by_scorer` to override `extra_fields` for individual terms.
+Keys are names from `reward.reward_functions` or `reward.scorers`. For example,
+a native PickScore group needs only media, while an HTTP latent scorer in
+the shared group also needs the prompt embeddings.
+
+```yaml
+reward:
+  streaming:
+    extra_fields_by_scorer:
+      pickscore: []
+      drm: [prompt_embeds, pooled_prompt_embeds]
+```
+
+Each worker group receives one request with the union of its terms' fields.
+An unlisted term inherits `extra_fields`, so with the default `null` its entire
+group receives all generated fields. Filtering applies only to named streaming
+requests and leaves the rollout available for training.
 
 ## PickScore validation recipe
 
