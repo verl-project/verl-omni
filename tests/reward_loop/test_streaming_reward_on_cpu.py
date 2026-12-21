@@ -77,6 +77,11 @@ async def _score(client, data):
         ({"extra_fields": ["audio", "audio"]}, True, "extra_fields"),
         ({"extra_fields": [1]}, True, "extra_fields"),
         ({"extra_fields": [["audio"]]}, True, "extra_fields"),
+        ({"prefer_local_workers": 1}, True, "prefer_local_workers.*boolean"),
+        ({"prefer_local_workers": "true"}, True, "prefer_local_workers.*boolean"),
+        ({"prefer_local_workers": True, "enabled": False}, True, "requires named reward streaming"),
+        ({"prefer_local_workers": True}, False, "requires named reward.models"),
+        ({"prefer_local_workers": True}, True, None),
         ({"enabled": True}, False, "named reward.models"),
         ({}, True, None),
         ({"enabled": None}, True, None),
@@ -351,6 +356,61 @@ async def test_group_fanout_and_merge():
         assert result == {"reward_score": i + 0.5, "reward_extra_info": {"reward/a": i + 1, "reward/combined": i + 0.5}}
     with pytest.raises(ValueError, match="Duplicate"):
         merge_reward_outputs([results[0]] * 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_local", [False, True])
+async def test_local_routing_spills_while_busy_then_reuses_local_replica(monkeypatch, fail_local):
+    from verl_omni.reward_loop import streaming
+
+    monkeypatch.setattr(streaming.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "agent-node"))
+    local_started, release_local = asyncio.Event(), asyncio.Event()
+    calls = {"local": [], "remote": [], "other": []}
+
+    async def score(replica, data):
+        index = data.batch["responses"].item()
+        calls[replica].append(index)
+        if replica == "local" and index == 1:
+            local_started.set()
+            await release_local.wait()
+            if fail_local:
+                raise RuntimeError("local scorer failed")
+        return {"reward_score": index}
+
+    def worker(name, node):
+        replica = _worker(lambda data: score(name, data))
+        replica.get_score_node_id = SimpleNamespace(remote=AsyncMock(return_value=node))
+        return replica
+
+    local, remote = worker("local", "agent-node"), worker("remote", "other-node")
+    singleton = worker("other", "other-node")
+    client = create_async_reward_client(
+        {"model": (remote, local), "other": (singleton,)},
+        StreamingRewardConfig(prefer_local_workers=True, max_inflight=2),
+    )
+    first = asyncio.create_task(_score(client, _sample(1)))
+    try:
+        async with asyncio.timeout(5):
+            await local_started.wait()
+            assert (await _score(client, _sample(2)))["reward_score"] == 4
+            release_local.set()
+            if fail_local:
+                with pytest.raises(RuntimeError, match="local scorer failed"):
+                    await first
+            else:
+                assert (await first)["reward_score"] == 2
+            assert (await _score(client, _sample(3)))["reward_score"] == 6
+    finally:
+        release_local.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await client.close()
+
+    assert calls["local"] == [1, 3]
+    assert calls["remote"] == [2]
+    assert sorted(calls["other"]) == [1, 2, 3]
+    local.get_score_node_id.remote.assert_awaited_once()
+    remote.get_score_node_id.remote.assert_awaited_once()
+    singleton.get_score_node_id.remote.assert_not_called()
 
 
 @pytest.mark.asyncio

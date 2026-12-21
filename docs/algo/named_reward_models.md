@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/16/2026
+Last updated: 12/21/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -874,6 +874,7 @@ reward:
     max_inflight: 8
     timeout: null
     extra_fields: null
+    prefer_local_workers: false
 ```
 
 With the defaults above, streaming runs when all of the following hold.
@@ -887,6 +888,12 @@ With the defaults above, streaming runs when all of the following hold.
 Other named configurations use batch scoring. Set `enabled=false` to force batch
 scoring or `true` to require streaming and check eligibility before allocating
 workers. Legacy rewards keep their existing routing.
+
+Set `prefer_local_workers=true` to require named streaming and use the submitting
+agent's Ray node to route reward payloads. Each scorer group receives one request
+per sample. The agent selects a replica with the fewest scoring requests outstanding
+from that agent and prefers its own node among ties. When the local replicas have
+more outstanding requests, a remote replica can score the sample.
 
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`

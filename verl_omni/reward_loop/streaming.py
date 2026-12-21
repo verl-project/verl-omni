@@ -16,9 +16,13 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 
 import numpy as np
+import ray
+from ray.actor import ActorHandle
+from ray.exceptions import RayActorError
 from verl.protocol import DataProto
 
 from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
@@ -28,6 +32,59 @@ from verl_omni.workers.config.reward import StreamingRewardConfig
 from .replica_dispatch import dispatch_reward_groups
 
 __all__ = ["AsyncRewardClient", "create_async_reward_client", "merge_reward_outputs"]
+
+
+@dataclass
+class _RewardReplica:
+    worker: ActorHandle
+    is_local: bool = False
+    pending: int = 0
+
+    async def discover_locality(self, source_node: str) -> None:
+        try:
+            self.is_local = await self.worker.get_score_node_id.remote() == source_node
+        except RayActorError:
+            self.is_local = False
+
+    def priority(self) -> tuple[int, bool]:
+        return self.pending, not self.is_local
+
+
+class _LocalRewardRouter:
+    """Prefer local replicas among workers with the same outstanding work from this agent."""
+
+    def __init__(self, handles: dict[str, tuple[ActorHandle, ...]]):
+        self._groups = {name: [_RewardReplica(worker) for worker in workers] for name, workers in handles.items()}
+        self._discovery: asyncio.Task | None = None
+
+    async def _discover(self) -> None:
+        source_node = ray.get_runtime_context().get_node_id()
+        await asyncio.gather(
+            *(
+                replica.discover_locality(source_node)
+                for replicas in self._groups.values()
+                if len(replicas) > 1
+                for replica in replicas
+            )
+        )
+
+    @asynccontextmanager
+    async def reserve(self):
+        if self._discovery is None:
+            self._discovery = asyncio.create_task(self._discover())
+        await self._discovery
+
+        selected = {}
+        for name, replicas in self._groups.items():
+            best = min(replica.priority() for replica in replicas)
+            selected[name] = random.choice([replica for replica in replicas if replica.priority() == best])
+        for replica in selected.values():
+            replica.pending += 1
+        try:
+            yield {name: (replica.worker,) for name, replica in selected.items()}
+        finally:
+            for replica in selected.values():
+                replica.pending -= 1
 
 
 def merge_reward_outputs(outputs: list[dict]) -> dict:
@@ -55,6 +112,7 @@ def create_async_reward_client(
     if isinstance(handles, list):
         return AsyncRewardClient(lambda data: random.choice(handles).compute_score.remote(data))
 
+    router = _LocalRewardRouter(handles) if config.prefer_local_workers else None
     retained = None
     if config.extra_fields is not None:
         retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
@@ -70,8 +128,13 @@ def create_async_reward_client(
                 non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array([projected], dtype=object)},
                 meta_info=data.meta_info,
             )
-        selected = {name: (random.choice(workers),) for name, workers in handles.items()}
-        outputs = await dispatch_reward_groups(data, selected, {})
+        selection = (
+            nullcontext({name: (random.choice(workers),) for name, workers in handles.items()})
+            if router is None
+            else router.reserve()
+        )
+        async with selection as selected:
+            outputs = await dispatch_reward_groups(data, selected, {})
         return merge_reward_outputs([values[0] for values in outputs.values()])
 
     return AsyncRewardClient(score, config)
