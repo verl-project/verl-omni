@@ -250,32 +250,6 @@ def test_base_sync_exports_plain_transformer_keys(monkeypatch):
     assert peft_config is not None
 
 
-def test_export_hook_renames_both_base_and_lora_weights(monkeypatch):
-    model = torch.nn.Module()
-    model.dit = _ToyTransformer()
-    config = veomni_lora.VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=["to_q"])
-    engine = make_veomni_engine(veomni_lora.VeOmniLoraModel(model, config), lora_rank=4, target_modules=["to_q"])
-    engine._fp32_modules = ("dit.proj_out",)
-    adapter = SimpleNamespace(
-        veomni_export_weight_keys=lambda params, module: {k.removeprefix("dit."): v for k, v in params.items()},
-    )
-    monkeypatch.setattr(veomni_impl.DiffusionModelBase, "get_class", lambda _: adapter)
-
-    base, _ = export_veomni_params(engine, monkeypatch, base_sync_done=False, export_dtype=torch.bfloat16)
-    assert {key: tensor.dtype for key, tensor in base.items()} == {
-        "transformer.proj_out.weight": torch.float32,
-        "transformer.transformer_blocks.0.to_q.weight": torch.bfloat16,
-        "transformer.transformer_blocks.0.to_k.weight": torch.bfloat16,
-    }
-
-    updates, _ = export_veomni_params(engine, monkeypatch, base_sync_done=True, export_dtype=torch.bfloat16)
-    assert set(updates) == {
-        "transformer.transformer_blocks.0.to_q.lora_A.weight",
-        "transformer.transformer_blocks.0.to_q.lora_B.weight",
-    }
-    assert all(tensor.dtype == torch.bfloat16 for tensor in updates.values())
-
-
 def test_export_fails_closed_when_the_adapter_was_never_injected(monkeypatch):
     """A plain module with LoRA configured means the sync would ship base weights."""
     engine = make_veomni_engine(_ToyTransformer(), lora_rank=4, target_modules=["to_q"])

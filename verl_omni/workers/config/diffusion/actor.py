@@ -79,6 +79,7 @@ class DiffusionLossConfig(BaseConfig):
             "diffusion_art",
             "dpo",
             "dmd2",
+            "tdm",
             "dance_grpo",
             "dual_grpo",
             "distill_kl",
@@ -165,7 +166,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
         if self.strategy != "veomni":
             raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
         if self.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
+            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
 
 
 @dataclass
@@ -175,10 +176,8 @@ class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
-    # Match the diffusion engine's original AdamW settings unless a recipe overrides them.
-    betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    fused: bool = True
+    fused: bool = False
 
     def __post_init__(self):
         super().__post_init__()

@@ -17,7 +17,6 @@ import json
 import os
 import socket
 from contextlib import nullcontext
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -85,7 +84,6 @@ def _build(
     enable_gradient_checkpointing=True,
     config_path=None,
     recorder=None,
-    parallel_state=None,
 ):
     recorder = recorder or _Recorder(model if model is not None else _ToyTransformer())
     monkeypatch.setattr(veomni_impl, "build_foundation_model", recorder.build_foundation_model)
@@ -97,7 +95,6 @@ def _build(
         target_modules=target_modules,
         lora_adapter_path=lora_adapter_path,
     )
-    engine._parallel_state = parallel_state
     (tmp_path / "transformer").mkdir(exist_ok=True)
     for name, value in {
         "architecture": "StableDiffusion3Pipeline",
@@ -366,37 +363,6 @@ def test_lora_wraps_the_model_before_parallelization(monkeypatch, tmp_path):
     assert optimized == {id(param) for param in engine.module.parameters() if param.requires_grad}
 
 
-def test_lora_shards_fp32_projection_on_the_base_model_before_parallelization(monkeypatch, tmp_path):
-    class Adapter(veomni_impl.DiffusionModelBase):
-        veomni_fp32_modules = ("proj_out",)
-
-    model = _ToyTransformer()
-    recorder = _Recorder(model)
-    state = SimpleNamespace(fsdp_mesh=object())
-
-    def shard(module, *, mesh, mp_policy, reshard_after_forward):
-        assert module is model.proj_out
-        assert mesh is state.fsdp_mesh
-        assert mp_policy.param_dtype == torch.float32
-        assert mp_policy.cast_forward_inputs
-        assert not reshard_after_forward
-        recorder.calls.append("shard_proj_out")
-
-    monkeypatch.setattr(veomni_impl.DiffusionModelBase, "get_class", lambda _: Adapter)
-    monkeypatch.setattr("torch.distributed.fsdp.fully_shard", shard)
-    _build(
-        monkeypatch,
-        tmp_path,
-        lora_rank=4,
-        target_modules=["to_q"],
-        recorder=recorder,
-        parallel_state=state,
-        engine_overrides={"reshard_after_forward": False, "forward_only": True},
-    )
-    assert recorder.calls == ["build_foundation_model", "shard_proj_out", "build_parallelize_model"]
-    assert recorder.parallelized_module.get_base_model() is model
-
-
 def test_lora_resume_rebuilds_the_adapter_from_its_config(monkeypatch, tmp_path):
     adapter_dir = tmp_path / "adapter"
     adapter_dir.mkdir()
@@ -434,14 +400,6 @@ def test_optimizer_uses_the_configured_lr_and_veomni_betas(monkeypatch, tmp_path
     assert group["eps"] == pytest.approx(1e-8)
     assert group["fused"] is True
     assert engine.lr_scheduler.get_last_lr()[0] == pytest.approx(1e-3)
-
-
-def test_optimizer_respects_recipe_overrides(monkeypatch, tmp_path):
-    engine, _ = _build(monkeypatch, tmp_path, optim_overrides={"betas": (0.9, 0.999), "eps": 1e-7, "fused": False})
-    for group in engine.optimizer.param_groups:
-        assert group["betas"] == (0.9, 0.999)
-        assert group["eps"] == pytest.approx(1e-7)
-        assert group["fused"] is False
 
 
 def test_lr_scheduler_decays_to_lr_min_over_total_training_steps(monkeypatch, tmp_path):

@@ -23,7 +23,7 @@ total_training_steps: -1
 weight_decay: 0.01
 
 # Betas for Adam optimizer
-betas: [0.9, 0.95]
+betas: [0.9, 0.999]
 
 # Adam epsilon
 eps: 1e-8
@@ -38,4 +38,4 @@ lr_scheduler_type: constant
 lr_decay_ratio: 1.0
 
 # Whether to use fused AdamW where supported.
-fused: true
+fused: false

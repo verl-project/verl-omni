@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -67,7 +67,7 @@ algorithm:
   rollout_correction: { ... }   # mirrors upstream RolloutCorrectionConfig
 ```
 
-- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …) or `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART).
+- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (TDM via `algorithm.distillation_method=tdm`).
 - `algorithm.sample_source`: `online` (rollout + reward engines) or `offline` (actor-only, precomputed batches).
 - `algorithm.adv_estimator`: Advantage estimator name; defaults to `actor_rollout_ref.model.algorithm` (e.g. `flow_grpo`).
 - `algorithm.norm_adv_by_std_in_grpo`: Normalize advantages by within-group std (GRPO-style).
@@ -158,7 +158,6 @@ actor_rollout_ref:
     model_type: diffusion_model
     path: ~/models/Qwen/Qwen-Image
     algorithm: flow_grpo
-    training_backend: ${oc.select:actor_rollout_ref.actor.strategy,null}
     tokenizer_path: null
     config_path: null
     transformer_subfolder: transformer
@@ -185,7 +184,6 @@ actor_rollout_ref:
 
 - `actor_rollout_ref.model.model_type`: Dispatch key; must be `diffusion_model` for the diffusion agent loop.
 - `actor_rollout_ref.model.path`: HuggingFace / local diffusion pipeline root.
-- `actor_rollout_ref.model.training_backend`: Inherits the actor strategy for LoRA target validation. Each engine uses its own strategy during replay. Select the engine through `diffusion/model_engine`.
 - `actor_rollout_ref.model.algorithm`: RL algorithm name (also drives default `diffusion_loss.loss_mode` / `adv_estimator`). Examples: `flow_grpo`, `mix_grpo`, `flow_dppo`, `diffusion_nft`, `dgpo`, `awm`, `diffusion_art`, `dpo`, `dance_grpo`.
 - `actor_rollout_ref.model.tokenizer_path`: Optional tokenizer path if not under `path` (falls back to `<path>/tokenizer` or `path`).
 - `actor_rollout_ref.model.config_path`: Optional transformer config path. If null, backends use `<path>/<transformer_subfolder>`.
@@ -196,7 +194,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.model.lora_rank`: LoRA rank; `> 0` enables LoRA.
 - `actor_rollout_ref.model.lora_alpha`: LoRA scaling factor.
 - `actor_rollout_ref.model.lora_init_weights`: LoRA init method (default `gaussian`).
-- `actor_rollout_ref.model.target_modules`: LoRA targets (default `all-linear`). For a new VeOmni adapter, list the modules explicitly. The H3 T2VA VeOmni launchers select `qkv_proj`, `out_proj`, `fc1` and `fc2`.
+- `actor_rollout_ref.model.target_modules`: LoRA targets (`all-linear` or a list of module name patterns).
 - `actor_rollout_ref.model.target_parameters`: Optional list of `nn.Parameter` names for LoRA.
 - `actor_rollout_ref.model.exclude_modules`: Modules excluded from LoRA.
 - `actor_rollout_ref.model.lora_adapter_path`: Pre-trained LoRA adapter for continued training.
@@ -305,14 +303,7 @@ actor_rollout_ref:
 
 Shared PPO / FSDP / optim fields (`ppo_mini_batch_size`, `ppo_epochs`, `optim.lr`, `fsdp_config`, …) follow upstream verl — see the [verl Config Explanation](https://verl.readthedocs.io/en/latest/examples/config.html).
 
-The VeOmni diffusion engine reads `betas`, `eps` and `fused` from `actor_rollout_ref.actor.optim`.
-The defaults are `betas=[0.9, 0.95]`, `eps=1e-8` and `fused=true` on both CUDA and NPU.
-The [H3 T2VA launchers on Ascend](minimax_h3/flowgrpo_trainer_minimax_h3.md#ascend-npu)
-set `betas=[0.9, 0.999]` and `fused=false` when `TRAIN_ENGINE=veomni`.
-They also set `veomni_config.mixed_precision_cast_forward_inputs=false` under
-both `actor_rollout_ref.actor` and `actor_rollout_ref.ref` to preserve FP32
-position and timestep inputs.
-For installation, see {doc}`../start/engine_backends`.
+For VeOmni settings, see {doc}`../start/engine_backends` and the [H3 Ascend recipe](minimax_h3/flowgrpo_trainer_minimax_h3.md#ascend-npu).
 
 ### `actor_rollout_ref.rollout` — `DiffusionRolloutConfig`
 
@@ -504,7 +495,7 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 - `reward.custom_reward_function.path` / `name`: Single custom score function.
 - `reward.reward_functions`: Multi-reward dict (`{name: {path, name, weight}}`). A term uses a same-name entry in `reward.models` automatically; set `model` only when the names differ.
 - `reward.models`: Optional named `engine` and `native` reward models. See {doc}`../algo/named_reward_models` for lifecycle, pool, placement, and extension details.
-- `reward.aggregation`: Multi-reward aggregation (`weighted_sum` only).
+- `reward.aggregation`: Multi-reward aggregation — `weighted_sum` (default) or `preserve_components`, which keeps per-term rewards and requires named `reward.models` plus the OmniNFT direct-preference trainer.
 - `reward.reward_manager`: Defaults to `VisualRewardManager` from `pkg://verl_omni.reward_loop.reward_manager`.
 - `reward.reward_model.*`: Optional model-based RM (resource pool, rollout engine knobs). See {doc}`../algo/async_reward` and {doc}`../start/http_scorer`.
 
@@ -519,18 +510,18 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 ```yaml
 algorithm:
   _target_: verl_omni.trainer.config.OmniAlgoConfig
-  trainer_type: direct_preference
-  sample_source: offline
-  paired_preference: true
-  adv_estimator: dpo
+  trainer_type: policy_gradient
+  sample_source: online
+  paired_preference: false
+  adv_estimator: grpo
   norm_adv_by_std_in_grpo: true
   global_std: true
 ```
 
-- `algorithm.trainer_type`: `policy_gradient` (online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
-- `algorithm.sample_source`: `online` or `offline`.
-- `algorithm.paired_preference`: `true` for pair-based algorithms such as offline DPO.
-- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `dpo` on the omni trainer YAML).
+- `algorithm.trainer_type`: `policy_gradient` (default; online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
+- `algorithm.sample_source`: `online` (default) or `offline`.
+- `algorithm.paired_preference`: `false` by default; `true` for pair-based algorithms such as offline DPO.
+- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `grpo` on the omni trainer YAML).
 - `algorithm.norm_adv_by_std_in_grpo` / `global_std`: Same meaning as diffusion; mainly relevant for policy-gradient omni runs.
 
 ### `actor_rollout_ref.model` — `OmniModelConfig`

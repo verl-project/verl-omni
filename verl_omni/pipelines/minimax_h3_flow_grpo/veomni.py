@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import torch
+from diffusers import MiniMaxH3Transformer3DModel
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import h3_ulysses_forward
 
@@ -31,14 +32,26 @@ FUSED_TARGETS = {
 class MiniMaxH3VeOmniMixin:
     """VeOmni engine hooks for the registered H3 FlowGRPO adapter."""
 
-    veomni_fp32_modules = (
-        "dit.video_patch_proj",
-        "dit.audio_patch_proj",
-        "dit.time_embedder.proj_in",
-        "dit.time_embedder.proj_out",
-        "dit.final_layer.video_out",
-        "dit.final_layer.audio_out",
-    )
+    @classmethod
+    def validate_engine_config(cls, engine_config) -> None:
+        """Keep H3 timestep and position metadata in FP32 through the native forward."""
+        if (
+            engine_config.strategy == "veomni"
+            and engine_config.mixed_precision
+            and engine_config.mixed_precision_cast_forward_inputs
+            and engine_config.mixed_precision_param_dtype in ("bfloat16", "float16", "half")
+        ):
+            raise ValueError(
+                "MiniMax H3 requires FP32 timesteps and positions. Set "
+                "veomni_config.mixed_precision_cast_forward_inputs=False for actor and ref."
+            )
+
+    @classmethod
+    def veomni_export_fp32_module_names(cls, transformer: torch.nn.Module) -> set[str]:
+        """Discover the native transformer's FP32 projections before FSDP wrapping."""
+        from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import MiniMaxH3FP32Linear
+
+        return {name for name, layer in transformer.named_modules() if isinstance(layer, MiniMaxH3FP32Linear)}
 
     @staticmethod
     def veomni_export_weight_keys(params: dict[str, torch.Tensor], module: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -50,15 +63,24 @@ class MiniMaxH3VeOmniMixin:
         module: torch.nn.Module,
         inputs: dict[str, torch.Tensor],
         *,
-        training_backend: str | None,
         sp_size: int | None,
         target_only_trajectory: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if training_backend == "veomni":
-            return predict_row_velocities(module, inputs, target_only_trajectory=target_only_trajectory)
-        if training_backend in (None, "fsdp", "fsdp2"):
+        # Inspect the base type but run the forward through the original FSDP/LoRA wrapper.
+        base = getattr(module, "_fsdp_wrapped_module", module)
+        base = getattr(base, "_orig_mod", base)
+        if hasattr(base, "get_base_model"):
+            base = base.get_base_model()
+        if isinstance(base, MiniMaxH3Transformer3DModel):
             return h3_ulysses_forward(module, inputs, sp_size)
-        raise ValueError(f"Unsupported H3 FlowGRPO training backend: {training_backend!r}")
+
+        from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.modeling_minimax_h3_transformer import (
+            MiniMaxH3DiTModel,
+        )
+
+        if isinstance(base, MiniMaxH3DiTModel):
+            return predict_row_velocities(module, inputs, target_only_trajectory=target_only_trajectory)
+        raise TypeError(f"Unsupported MiniMax H3 transformer: {type(base).__name__}")
 
 
 def predict_row_velocities(module, inputs, *, target_only_trajectory=False):
@@ -111,41 +133,51 @@ def predict_row_velocities(module, inputs, *, target_only_trajectory=False):
     return -torch.stack([patchify_video(v) for v in video_pred]), -torch.stack([pack_audio(a) for a in audio_pred])
 
 
-def validate_veomni_lora_targets(requested: set[str]) -> None:
-    """Check that native target modules can be synchronized to the rollout."""
-    if not requested or not requested <= FUSED_TARGETS.keys():
-        raise ValueError(f"VeOmni H3 LoRA supports {sorted(FUSED_TARGETS)}, got {sorted(requested)}.")
-
-
 def map_fused_lora(tensors, targets, component, arch):
     """Convert native PEFT matrices into vLLM logical Q/K/V and gate/up slices."""
     mapped = {}
     pairs = {}
     for name, tensor in tensors.items():
-        path, kind, weight = name.rsplit(".", 2)
-        if weight != "weight" or kind not in ("lora_A", "lora_B"):
+        path, _, weight = name.rpartition(".")
+        path, _, kind = path.rpartition(".")
+        if not path or weight != "weight" or kind not in ("lora_A", "lora_B"):
             raise ValueError(f"Unexpected H3 adapter tensor {name}")
         path = path.removeprefix("transformer.").removeprefix("base_model.model.").removeprefix("dit.")
-        parent, leaf = path.rsplit(".", 1)
+        parent, _, leaf = path.rpartition(".")
         if leaf not in targets or not parent.startswith(("blocks.", "token_refiner.blocks.")):
             raise ValueError(f"Unbound H3 LoRA target {name}")
-        kinds = pairs.setdefault(path, set())
-        if kind in kinds:
+        if tensor.ndim != 2:
+            raise ValueError(f"Expected a matrix for H3 LoRA tensor {name}, got {tuple(tensor.shape)}")
+        pair = pairs.setdefault(path, {})
+        if kind in pair:
             raise ValueError(f"Duplicate H3 LoRA tensor for {path}.{kind}: {name}")
-        kinds.add(kind)
-        logical = FUSED_TARGETS[leaf]
-        parts = (tensor,) * len(logical)
-        if kind == "lora_B" and leaf == "qkv_proj":
-            heads, dim = arch.num_attention_heads, arch.attention_head_dim
-            if tensor.size(0) != heads * 3 * dim:
-                raise ValueError(f"Unexpected H3 QKV LoRA B shape {tuple(tensor.shape)}")
-            parts = [p.reshape(heads * dim, -1) for p in tensor.reshape(heads, 3, dim, -1).unbind(1)]
-        elif kind == "lora_B" and leaf == "fc1":
-            if tensor.size(0) != 2 * arch.ffn_hidden_size:
-                raise ValueError(f"Unexpected H3 GEGLU LoRA B shape {tuple(tensor.shape)}")
-            parts = tensor.chunk(2, dim=0)
-        for target, part in zip(logical, parts, strict=True):
-            mapped[f"{component}.{parent}.{target}.{kind}.weight"] = part.contiguous()
-    if not mapped or any(len(pair) != 2 for pair in pairs.values()):
+        pair[kind] = tensor
+
+    heads, dim = arch.num_attention_heads, arch.attention_head_dim
+    hidden, ffn = arch.hidden_size, arch.ffn_hidden_size
+    widths = {
+        "qkv_proj": (hidden, 3 * heads * dim),
+        "out_proj": (heads * dim, hidden),
+        "fc1": (hidden, 2 * ffn),
+        "fc2": (ffn, hidden),
+    }
+    if not pairs or any(len(pair) != 2 for pair in pairs.values()):
         raise ValueError("H3 adapter sync requires an A/B pair for each supplied module.")
+    for path, pair in pairs.items():
+        parent, _, leaf = path.rpartition(".")
+        a, b = pair["lora_A"], pair["lora_B"]
+        in_features, out_features = widths[leaf]
+        rank = a.size(0)
+        if not rank or a.size(1) != in_features or b.shape != (out_features, rank):
+            raise ValueError(f"Invalid H3 LoRA shapes for {path}: A={tuple(a.shape)}, B={tuple(b.shape)}")
+        if leaf == "qkv_proj":
+            parts = [p.reshape(heads * dim, rank) for p in b.reshape(heads, 3, dim, rank).unbind(1)]
+        elif leaf == "fc1":
+            parts = b.chunk(2, dim=0)
+        else:
+            parts = (b,)
+        for target, part in zip(FUSED_TARGETS[leaf], parts, strict=True):
+            prefix = f"{component}.{parent}.{target}"
+            mapped[f"{prefix}.lora_A.weight"] = a.contiguous()
+            mapped[f"{prefix}.lora_B.weight"] = part.contiguous()
     return mapped

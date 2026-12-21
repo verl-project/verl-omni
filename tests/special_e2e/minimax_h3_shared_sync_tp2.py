@@ -55,7 +55,7 @@ class _NativePipeline(torch.nn.Module):
         self.transformer = MiniMaxH3DiTModel(config).to(device)
         self.transformers_ref = MiniMaxH3DiTModel(config).to(device)
         self.video_vae = self.audio_vae = None
-        # This fixture loads base weights with all optional checkpoint adapters disabled.
+        # The native loader reads these attributes even when we bypass pipeline construction.
         self._fasth3 = self._fasth3_checkpoint = None
         self._vdn = None
         self._regenerate = None
@@ -154,6 +154,7 @@ def main():
     rank, local_rank, tp = (int(os.environ[key]) for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     get_torch_device().set_device(local_rank)
     device = torch.device(get_device_name(), local_rank)
+    # Offline vLLM resolves model IDs against the hub cache. Use an existing local directory.
     with TemporaryDirectory(prefix="tiny-h3-") as model_dir, set_current_vllm_config(VllmConfig()):
         init_distributed_environment(local_rank=local_rank, backend=get_nccl_backend())
         initialize_model_parallel(tensor_model_parallel_size=tp)

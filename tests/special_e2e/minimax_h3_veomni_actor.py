@@ -25,7 +25,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tensordict import TensorDict
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
@@ -34,7 +34,12 @@ from verl.workers.engine.base import EngineRegistry
 
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import flatten_joint_latents
 from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import FUSED_TARGETS, predict_row_velocities
-from verl_omni.workers.config import DiffusionModelConfig, VeOmniDiffusionEngineConfig, VeOmniDiffusionOptimizerConfig
+from verl_omni.workers.config import (
+    DiffusionModelConfig,
+    DiffusionRolloutAlgoConfig,
+    VeOmniDiffusionEngineConfig,
+    VeOmniDiffusionOptimizerConfig,
+)
 from verl_omni.workers.engine.veomni import VeOmniDiffusionEngine
 
 
@@ -77,7 +82,14 @@ def make_fixture(root):
     )
     (path / "config.json").write_text(json.dumps({"_class_name": "MiniMaxH3DiTModel", **params}))
     (root / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3Pipeline"}))
-    save_file({k.removeprefix("dit."): v for k, v in model.state_dict().items()}, path / "model.safetensors")
+    weights = list(model.dit.state_dict().items())
+    weight_map = {}
+    for index in range(2):
+        filename = f"model-{index + 1:05d}-of-00002.safetensors"
+        shard = dict(weights[index::2])
+        save_file(shard, path / filename)
+        weight_map.update(dict.fromkeys(shard, filename))
+    (path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
 
 
 def make_transition(inputs, engine):
@@ -87,7 +99,7 @@ def make_transition(inputs, engine):
     def scalar(n):
         return torch.full(shape, n, dtype=torch.long, device=video.device)
 
-    video_t, audio_t = (s.timesteps[1].reshape(shape) for s in engine.scheduler)
+    video_t, audio_t = ((1.0 - s.sigmas[1]).to(video.device).reshape(shape) for s in engine.scheduler)
     batch = TensorDict(
         dict(
             all_latents=flatten_joint_latents(video, audio).unsqueeze(1),
@@ -128,7 +140,7 @@ def run(root, offload):
     model = DiffusionModelConfig(
         path=str(root),
         algorithm="flow_grpo",
-        training_backend="veomni",
+        algo=DiffusionRolloutAlgoConfig(sde_type="cps", noise_level=0.8),
         load_tokenizer=False,
         lora_init_weights=True,
         lora_rank=4,
@@ -168,10 +180,9 @@ def run(root, offload):
         video_indices=tensor([0, 1]),
         audio_indices=tensor([2, 3]),
         text_indices=tensor([4, 5]),
-        timestep=tensor([0.375, 0.75]),
-        timestep_indices=tensor([0, 0, 1, 1, 0, 0]),
     )
     batch = make_transition(inputs, engine)
+    inputs, _ = engine.prepare_model_inputs(batch, step=0)
     actor_config = VeOmniDiffusionActorConfig(rollout_n=2, ppo_micro_batch_size_per_gpu=1)
     with engine.eval_mode(), torch.no_grad():
         before = predict_row_velocities(engine.module, inputs)
@@ -191,8 +202,19 @@ def run(root, offload):
         assert any(not torch.equal(x, y) for x, y in zip(before, after, strict=True))
     params, _ = engine.get_per_tensor_param(base_sync_done=False)
     base = dict(params)
-    assert "transformer.condition_proj.weight" in base
-    assert len(engine._fp32_modules) == 6
+    frozen = {}
+    for shard in (root / "transformer").glob("*.safetensors"):
+        frozen.update(load_file(shard))
+    assert set(base) == {"transformer." + name for name in frozen}
+    for name, value in frozen.items():
+        actual = base["transformer." + name]
+        torch.testing.assert_close(actual, value.to(actual), rtol=0, atol=0, msg=name)
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import MiniMaxH3FP32Linear
+
+    expected = {
+        name for name, layer in engine.module.get_base_model().named_modules() if isinstance(layer, MiniMaxH3FP32Linear)
+    }
+    assert expected and engine._fp32_modules == expected
     for path in engine._fp32_modules:
         prefix = "transformer." + path.removeprefix("dit.")
         assert base[prefix + ".weight"].dtype == torch.float32

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Actor trajectory replay for MiniMax H3 FlowGRPO."""
+"""MiniMax H3 FlowGRPO replay for T2VA, FL2VA, and Ref2VA."""
 
 from __future__ import annotations
 
@@ -44,25 +44,11 @@ from .common import (
     sample_h3_transition,
     split_joint_latents,
 )
-from .veomni import MiniMaxH3VeOmniMixin, validate_veomni_lora_targets
+from .veomni import FUSED_TARGETS, MiniMaxH3VeOmniMixin
 
 __all__ = ["MiniMaxH3FlowGRPO"]
 
 H3SchedulerPair = tuple[FlowMatchSDEDiscreteScheduler, FlowMatchSDEDiscreteScheduler]
-
-
-def _validate_diffusers_lora_targets(requested: set[str]) -> None:
-    unsupported = {
-        target
-        for target in requested
-        if not any(target == supported or target.endswith("." + supported) for supported in H3_LORA_TARGETS)
-    }
-    if not requested or unsupported:
-        raise ValueError(
-            "MiniMax H3 LoRA supports only transformer/refiner attention and MLP projections "
-            f"{sorted(H3_LORA_TARGETS)}, got unsupported targets {sorted(unsupported or requested)}. "
-            "Other targets cannot be synchronized to the rollout model."
-        )
 
 
 def _shared_int(value: torch.Tensor, name: str) -> int:
@@ -99,13 +85,20 @@ class MiniMaxH3FlowGRPO(MiniMaxH3VeOmniMixin, DiffusionModelBase):
 
         target_modules = model_config.target_modules
         requested = {target_modules} if isinstance(target_modules, str) else set(target_modules or [])
-        backend = model_config.training_backend
-        if backend in (None, "fsdp", "fsdp2"):
-            _validate_diffusers_lora_targets(requested)
-        elif backend == "veomni":
-            validate_veomni_lora_targets(requested)
-        else:
-            raise ValueError(f"Unsupported H3 FlowGRPO training backend: {backend!r}")
+        if requested and requested <= FUSED_TARGETS.keys():
+            if isinstance(target_modules, str):
+                raise ValueError(
+                    f"VeOmni treats a string as a full-path regex. Use target_modules=[{target_modules}] instead."
+                )
+            return
+        if requested and all(
+            any(target == name or target.endswith("." + name) for name in H3_LORA_TARGETS) for target in requested
+        ):
+            return
+        raise ValueError(
+            f"MiniMax H3 LoRA supports only Diffusers targets {sorted(H3_LORA_TARGETS)} "
+            f"or VeOmni targets {sorted(FUSED_TARGETS)}, without mixing them. Got {sorted(requested)}."
+        )
 
     @classmethod
     def build_scheduler(cls, model_config: DiffusionModelConfig) -> H3SchedulerPair:
@@ -289,7 +282,6 @@ class MiniMaxH3FlowGRPO(MiniMaxH3VeOmniMixin, DiffusionModelBase):
         video_velocity, audio_velocity = cls._predict_velocities(
             module,
             model_inputs,
-            training_backend=getattr(model_config, "training_backend", None),
             sp_size=sp_size,
             target_only_trajectory=target_only_trajectory,
         )

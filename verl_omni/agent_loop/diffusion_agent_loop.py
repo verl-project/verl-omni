@@ -35,7 +35,7 @@ from verl.workers.rollout.llm_server import LLMServerClient
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
-from verl_omni.workers.config.reward import get_streaming_reward_config
+from verl_omni.workers.config.reward import get_streaming_reward_config, reward_scoring_configured
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -360,6 +360,16 @@ class DiffusionAgentLoopWorker:
 
     async def _compute_score(self, output, prompts, responses, kwargs, validate: bool = False):
         """Compute reward score for single sample."""
+        if (
+            output.reward_score is None
+            and self.config.algorithm.get("trainer_type") == "distillation"
+            and (not validate or not reward_scoring_configured(self.config))
+        ):
+            # TDM discards training rewards; validation uses its own reward path when configured.
+            output.reward_score = 0.0
+            output.extra_fields.setdefault("reward_extra_info", {})
+            return
+
         if output.reward_score is None and self.async_reward_client is not None:
             timing = {}
             with simple_timer("compute_score", timing):

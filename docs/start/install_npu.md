@@ -1,6 +1,6 @@
 # Installation (NPU)
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -144,7 +144,9 @@ separately for the H3 reward.
 ```bash
 uv pip install diffusers==0.43.0 'peft>=0.22.0' 'blobfile>=3.0.0' timm
 uv pip install --no-deps veomni==0.1.14
-uv pip install --group imagebind-reward
+uv pip install 'setuptools<82' \
+  'git+https://github.com/facebookresearch/ImageBind.git@53680b02d7e37b19b124fa37bae4b6c98c38f5be' \
+  'git+https://github.com/facebookresearch/pytorchvideo.git@6cdc929315aab1b5674b6dcf73b16ec99147735f'
 ```
 
 Follow the [H3 recipe](../examples/minimax_h3/flowgrpo_trainer_minimax_h3.md)

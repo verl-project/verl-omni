@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - linux-aarch64-a2b4-omni-karc-fed-8
+    - linux-aarch64-a2b4-8

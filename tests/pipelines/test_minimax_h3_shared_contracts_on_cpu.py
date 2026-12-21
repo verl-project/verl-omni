@@ -45,7 +45,13 @@ class _WeightOnlyDiT(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.arch = SimpleNamespace(num_attention_heads=4, attention_head_dim=2, ffn_hidden_size=8, rope_inv_freq_len=2)
+        self.arch = SimpleNamespace(
+            num_attention_heads=4,
+            attention_head_dim=2,
+            ffn_hidden_size=8,
+            rope_inv_freq_len=2,
+            hidden_size=6,
+        )
         self.blocks = nn.ModuleList([nn.Module()])
         self.token_refiner = nn.Module()
         self.token_refiner.blocks = nn.ModuleList([nn.Module()])
@@ -149,6 +155,30 @@ def test_full_sync_matches_native_parameter_values_across_buckets(pipelines, buc
             )
         for name, original in originals.items():
             torch.testing.assert_close(weights[name], original)
+
+
+@pytest.mark.parametrize("block", ["blocks.0", "token_refiner.blocks.0"])
+def test_fused_lora_updates_match_native_tp_weight_loader(pipelines, block):
+    _, flow, tp, rank = pipelines
+    a = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    payload, base = {}, {}
+    for projection, rows in (("attn.qkv_proj", 24), ("mlp.fc1", 16)):
+        prefix = f"transformer.{block}.{projection}"
+        b = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+        payload[prefix + ".lora_A.weight"] = a
+        payload[prefix + ".lora_B.weight"] = b
+        base[prefix + ".weight"] = b @ a
+    flow.load_weights(base.items())
+    mapped, cfg = flow.map_lora_update_to_engine(payload, {"r": 2, "target_modules": ["qkv_proj", "fc1"]})
+    assert set(cfg["target_modules"]) == {"to_q", "to_k", "to_v", "fc1_0", "fc1_1"}
+    for projection, leaves in (("attn.qkv_proj", ("to_q", "to_k", "to_v")), ("mlp.fc1", ("fc1_0", "fc1_1"))):
+        pieces = []
+        for leaf in leaves:
+            prefix = f"transformer.{block}.{projection.split('.')[0]}.{leaf}"
+            update = mapped[prefix + ".lora_B.weight"] @ mapped[prefix + ".lora_A.weight"]
+            pieces.append(update.chunk(tp)[rank])
+        expected = flow.transformer.get_parameter(f"{block}.{projection}.weight")
+        torch.testing.assert_close(torch.cat(pieces), expected, rtol=0, atol=0)
 
 
 def test_combined_component_policy_difference(pipelines):

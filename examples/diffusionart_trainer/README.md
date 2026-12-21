@@ -35,17 +35,20 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository
 `$WORKSPACE/data/ocr` (`WORKSPACE` defaults to `$HOME`) and preprocess it:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr"
 ```
 
 This produces `$WORKSPACE/data/ocr/train.parquet` and `$WORKSPACE/data/ocr/test.parquet`.
 
 ## Launch
 
+The launcher reads the `WORKSPACE` set in the preparation step:
+
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
 ```
 
 [`qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh)

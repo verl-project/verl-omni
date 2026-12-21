@@ -14,50 +14,145 @@
 
 """Contract tests for native H3 LoRA and packed velocity replay."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
 from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import map_fused_lora, predict_row_velocities
 
 
-@pytest.mark.parametrize(
-    ("backend", "target", "error"),
-    [
-        (None, "to_q", None),
-        ("fsdp", "attn.to_q", None),
-        ("fsdp2", "to_q", None),
-        ("fsdp2", "qkv_proj", "LoRA supports"),
-        ("veomni", "qkv_proj", None),
-        ("veomni", "to_q", "LoRA supports"),
-        ("unknown", "to_q", "Unsupported H3 FlowGRPO training backend"),
-    ],
-)
-def test_lora_targets_are_validated_for_the_selected_backend(tmp_path, backend, target, error):
-    from verl_omni.workers.config import DiffusionModelConfig
-
-    config = dict(
-        path=str(tmp_path),
-        architecture="MiniMaxH3Pipeline",
-        algorithm="flow_grpo",
-        load_tokenizer=False,
-        attn_backend="native",
-        training_backend=backend,
-        lora_rank=4,
-        target_modules=[target],
+def _arch(hidden=4, ffn=3, dim=2):
+    return SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=dim,
+        hidden_size=hidden,
+        ffn_hidden_size=ffn,
     )
-    if error is None:
-        DiffusionModelConfig(**config)
-    else:
-        with pytest.raises(ValueError, match=error):
-            DiffusionModelConfig(**config)
+
+
+@pytest.mark.parametrize("targets", [["to_q", "attn.to_k"], ["qkv_proj", "fc1"], ["out_proj"]])
+def test_lora_targets_accept_either_layout(targets):
+    MiniMaxH3FlowGRPO.validate_lora_config(SimpleNamespace(lora_rank=4, target_modules=targets))
+
+
+@pytest.mark.parametrize("targets", [[], ["to_q", "qkv_proj"], ["unknown"], "all-linear"])
+def test_lora_targets_reject_mixed_or_unsupported_layouts(targets):
+    with pytest.raises(ValueError, match="without mixing"):
+        MiniMaxH3FlowGRPO.validate_lora_config(SimpleNamespace(lora_rank=4, target_modules=targets))
+
+
+def test_veomni_lora_rejects_a_bare_regular_expression():
+    with pytest.raises(ValueError, match="target_modules=\\[out_proj\\]"):
+        MiniMaxH3FlowGRPO.validate_lora_config(SimpleNamespace(lora_rank=4, target_modules="out_proj"))
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_native_replay_rejects_low_precision_metadata(dtype):
+    config = SimpleNamespace(
+        strategy="veomni",
+        mixed_precision=True,
+        mixed_precision_cast_forward_inputs=True,
+        mixed_precision_param_dtype=dtype,
+    )
+    with pytest.raises(ValueError, match="mixed_precision_cast_forward_inputs=False"):
+        MiniMaxH3FlowGRPO.validate_engine_config(config)
+    for override in (
+        {"mixed_precision_cast_forward_inputs": False},
+        {"mixed_precision": False},
+        {"mixed_precision_param_dtype": "float32"},
+    ):
+        MiniMaxH3FlowGRPO.validate_engine_config(SimpleNamespace(**(vars(config) | override)))
+    MiniMaxH3FlowGRPO.validate_engine_config(SimpleNamespace(strategy="fsdp2"))
+
+
+def test_export_strips_only_the_leading_dit_prefix():
+    tensor = torch.ones(1)
+    for name in ("condition_proj.weight", "blocks.0.attn.qkv_proj.lora_B.weight"):
+        mapped = MiniMaxH3FlowGRPO.veomni_export_weight_keys({"dit." + name: tensor}, None)
+        assert mapped == {name: tensor}
+
+
+@pytest.mark.parametrize("block", ["blocks.0", "token_refiner.blocks.0"])
+def test_fused_lora_matches_native_loader_order(block):
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+
+    arch = _arch()
+    a = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    qkv = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+    fc1 = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+    tensors = {}
+    for path, b in (("attn.qkv_proj", qkv), ("mlp.fc1", fc1)):
+        tensors[f"{block}.{path}.lora_A.weight"] = a
+        tensors[f"{block}.{path}.lora_B.weight"] = b
+    mapped = map_fused_lora(tensors, {"qkv_proj", "fc1"}, "transformer", arch)
+    expected = {
+        "attn.to_q": qkv[[0, 1, 6, 7]],
+        "attn.to_k": qkv[[2, 3, 8, 9]],
+        "attn.to_v": qkv[[4, 5, 10, 11]],
+        "mlp.fc1_0": fc1[:3],
+        "mlp.fc1_1": fc1[3:],
+    }
+    for path, b in expected.items():
+        prefix = f"transformer.{block}.{path}"
+        torch.testing.assert_close(mapped[f"{prefix}.lora_A.weight"], a)
+        torch.testing.assert_close(mapped[f"{prefix}.lora_B.weight"], b)
+    actual = torch.cat([mapped[f"transformer.{block}.attn.to_{key}.lora_B.weight"] for key in "qkv"])
+    native = _reorder_grouped_qkv_to_qkv(qkv, num_query_groups=2, heads_per_group=1, head_dim=2)
+    torch.testing.assert_close(actual, native)
+
+
+@pytest.mark.parametrize("name", ["bad", "qkv_proj.lora_A.weight", "blocks.0.attn.qkv_proj.lora_B"])
+def test_adapter_keys_report_the_invalid_name(name):
+    with pytest.raises(ValueError, match="H3") as error:
+        map_fused_lora({name: torch.ones(2, 2)}, {"qkv_proj"}, "transformer", None)
+    assert name in str(error.value)
+
+
+@pytest.fixture
+def native_types(monkeypatch):
+    class Native(torch.nn.Module):
+        pass
+
+    class FP32Linear(torch.nn.Linear):
+        pass
+
+    prefix = "veomni.models.diffusers.minimax_h3."
+    monkeypatch.setitem(
+        sys.modules,
+        prefix + "minimax_h3_transformer.modeling_minimax_h3_transformer",
+        SimpleNamespace(MiniMaxH3DiTModel=Native),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        prefix + "minimax_h3_core.minimax_h3_dit",
+        SimpleNamespace(MiniMaxH3FP32Linear=FP32Linear, patchify_video=lambda v: v, pack_audio=lambda a: a),
+    )
+    return Native, FP32Linear
+
+
+def test_native_fp32_projections_include_optional_heads(native_types):
+    _, MiniMaxH3FP32Linear = native_types
+
+    model = torch.nn.Module()
+    model.dit = torch.nn.Module()
+    model.dit.final_layer = torch.nn.Module()
+    model.dit.final_layer.video_out = MiniMaxH3FP32Linear(2, 2)
+    model.dit.final_layer.pdd_out = torch.nn.ModuleList([MiniMaxH3FP32Linear(2, 2), MiniMaxH3FP32Linear(2, 2)])
+    model.dit.condition_proj = torch.nn.Linear(2, 2)
+    assert MiniMaxH3FlowGRPO.veomni_export_fp32_module_names(model) == {
+        "dit.final_layer.video_out",
+        "dit.final_layer.pdd_out.0",
+        "dit.final_layer.pdd_out.1",
+    }
 
 
 @pytest.mark.parametrize(("leaf", "names"), [("qkv_proj", ["to_q", "to_k", "to_v"]), ("fc1", ["fc1_0", "fc1_1"])])
 def test_logical_lora_updates_equal_native_update(leaf, names):
     heads, dim, width, rank = 2, 4, 8, 3
-    arch = SimpleNamespace(num_attention_heads=heads, attention_head_dim=dim, ffn_hidden_size=width)
+    arch = _arch(width, width, dim)
     block = "blocks.0.attn" if leaf == "qkv_proj" else "blocks.0.mlp"
     prefix = f"transformer.dit.{block}.{leaf}"
     a = torch.arange(rank * width).reshape(rank, width).float()
@@ -86,38 +181,62 @@ def test_lora_export_rejects_duplicate_normalized_key(kind):
     }
     weights[f"transformer.dit.{path}.{kind}.weight"] = torch.zeros_like(weights[f"{path}.{kind}.weight"])
     with pytest.raises(ValueError, match=rf"Duplicate H3 LoRA tensor.*{kind}"):
-        map_fused_lora(weights, {"out_proj"}, "transformer", SimpleNamespace())
+        map_fused_lora(weights, {"out_proj"}, "transformer", _arch())
 
 
-def test_replay_preserves_interleaved_rows_and_velocity_sign():
-    pytest.importorskip("veomni")
-    from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import unpack_audio, unpatchify_video
+@pytest.mark.parametrize(
+    ("path", "a_shape", "b_shape"),
+    [
+        ("blocks.0.attn.out_proj", (2, 4), (4, 3)),
+        ("blocks.0.attn.out_proj", (2, 3), (4, 2)),
+        ("token_refiner.blocks.0.mlp.fc2", (2, 3), (3, 2)),
+        ("blocks.0.mlp.fc1", (2, 4), (5, 2)),
+    ],
+)
+def test_reject_invalid_fused_lora_shapes(path, a_shape, b_shape):
+    weights = {path + ".lora_A.weight": torch.ones(a_shape), path + ".lora_B.weight": torch.ones(b_shape)}
+    with pytest.raises(ValueError, match="Invalid H3 LoRA shapes"):
+        map_fused_lora(weights, {path.split(".")[-1]}, "transformer", _arch())
 
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_wrapped_replay_preserves_interleaved_rows_and_velocity_sign(native_types, batch):
+    native, _ = native_types
     vi, ai, ti = map(torch.tensor, ([4, 0], [2, 5], [1, 3]))
-    v = torch.randn(1, 2, 96, requires_grad=True)
-    a = torch.randn(1, 2, 32, requires_grad=True)
+    v = torch.randn(batch, 2, 96, requires_grad=True)
+    a = torch.randn(batch, 2, 32, requires_grad=True)
+    text = torch.randn(batch, 2, 8)
 
-    def module(**kwargs):
-        torch.testing.assert_close(kwargs["x"][0, vi], v[0])
-        torch.testing.assert_close(kwargs["audio_x"][0, ai], a[0])
-        for key, length in (("packed_seq_params", 6), ("refiner_packed_seq_params", 2)):
-            params = kwargs[key]
-            assert params["cu_seqlens_host"] == (0, length)
-            assert params["cu_seqlens_q"].tolist() == [0, length]
-            assert params["max_seqlen_q"] == length
-        return SimpleNamespace(
-            predictions=[
-                -unpatchify_video(2 * kwargs["x"][0, vi], 2, 2, 2),
-                -unpack_audio(3 * kwargs["audio_x"][0, ai], 1, 2),
-            ]
-        )
+    class Wrapper(torch.nn.Module):
+        def forward(self, **kwargs):
+            assert kwargs["unique_timesteps"].dtype == kwargs["img_position_ids"].dtype == torch.float32
+            for key, length in (("packed_seq_params", 6), ("refiner_packed_seq_params", 2)):
+                params = kwargs[key]
+                assert params["cu_seqlens_host"] == (0, length)
+                assert params["cu_seqlens_q"].tolist() == [0, length]
+                assert params["max_seqlen_q"] == length
+            x, audio, prompt = (kwargs[key] for key in ("x", "audio_x", "prompt_embeds"))
+            if batch == 1:
+                assert isinstance(x, torch.Tensor)
+                x, audio, prompt = [x], [audio], [prompt]
+            else:
+                assert all(isinstance(values, list) for values in (x, audio, prompt))
+            torch.testing.assert_close(torch.stack(prompt), text)
+            videos = [item[0, vi] for item in x]
+            audios = [item[0, ai] for item in audio]
+            torch.testing.assert_close(torch.stack(videos), v)
+            torch.testing.assert_close(torch.stack(audios), a)
+            predictions = ([-2 * row for row in videos], [-3 * row for row in audios])
+            return SimpleNamespace(predictions=[rows[0] for rows in predictions] if batch == 1 else predictions)
 
-    video, audio = predict_row_velocities(
+    module = Wrapper()
+    module._fsdp_wrapped_module = SimpleNamespace(_orig_mod=SimpleNamespace(get_base_model=native))
+    video, audio = MiniMaxH3FlowGRPO._predict_velocities(
         module,
         dict(
             hidden_states=v,
             audio_hidden_states=a,
-            encoder_hidden_states=torch.randn(1, 2, 8),
+            encoder_hidden_states=text,
             position_ids=torch.zeros(6, 3),
             timestep=torch.tensor([0.2, 0.75]),
             timestep_indices=torch.tensor([0, 0, 1, 0, 0, 1]),
@@ -126,6 +245,8 @@ def test_replay_preserves_interleaved_rows_and_velocity_sign():
             audio_indices=ai,
             text_indices=ti,
         ),
+        sp_size=1,
+        target_only_trajectory=False,
     )
     torch.testing.assert_close(video, 2 * v)
     torch.testing.assert_close(audio, 3 * a)
@@ -153,8 +274,12 @@ def compare_fixed_t2va_replay(device, batch_size=1):
     )
 
     from tests.special_e2e.minimax_h3_checkpoint_parity import _diffusers_block_base, _diffusers_name
-    from verl_omni.pipelines.minimax_h3_flow_grpo.common import configure_flow_scheduler, flatten_joint_latents
-    from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
+    from verl_omni.pipelines.minimax_h3_flow_grpo.common import (
+        combine_log_probs,
+        configure_flow_scheduler,
+        flatten_joint_latents,
+        sample_h3_transition,
+    )
     from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
     torch.manual_seed(42)
@@ -200,8 +325,8 @@ def compare_fixed_t2va_replay(device, batch_size=1):
         hidden_states=torch.randn(batch_size, 2, 96),
         audio_hidden_states=torch.randn(batch_size, 2, 32),
         encoder_hidden_states=torch.randn(batch_size, 2, 32),
-        timestep=torch.tensor([0.65, 0.875]),
-        timestep_indices=torch.tensor([0, 0, 1, 1, 0, 0]),
+        timestep=1.0 - torch.tensor([0.875, 0.65]),
+        timestep_indices=torch.tensor([1, 1, 0, 0, 1, 1]),
         token_tags=torch.tensor([0, 0, 2, 2, 1, 1]),
         position_ids=torch.arange(18, dtype=torch.float32).view(6, 3) / 8,
         video_indices=torch.tensor([0, 1]),
@@ -221,15 +346,35 @@ def compare_fixed_t2va_replay(device, batch_size=1):
     sched = (FlowMatchSDEDiscreteScheduler(), FlowMatchSDEDiscreteScheduler())
     for scheduler, sigmas in zip(sched, ([1.0, 0.65, 0.25, 0.0], [1.0, 0.875, 0.35, 0.0]), strict=True):
         configure_flow_scheduler(scheduler, sigmas, device)
-    next_rows = (
-        flatten_joint_latents(torch.randn(batch_size, 2, 96), torch.randn(batch_size, 2, 32)).unsqueeze(1).to(device)
-    )
     algo = SimpleNamespace(noise_level=0.8, sde_type="cps")
-    native_config = SimpleNamespace(algo=algo, training_backend="veomni")
-    diffusers_config = SimpleNamespace(algo=algo, training_backend="fsdp2")
+    transitions = [
+        sample_h3_transition(scheduler, inputs[key], velocity, step=1, **vars(algo))
+        for scheduler, key, velocity in zip(sched, ("hidden_states", "audio_hidden_states"), expected, strict=True)
+    ]
+    old_log_prob = combine_log_probs(transitions[0][1], transitions[1][1])
+    next_rows = flatten_joint_latents(transitions[0][0], transitions[1][0]).unsqueeze(1)
+    config = SimpleNamespace(algo=algo)
     replay_args = (inputs, None, {"all_next_latents": next_rows}, 0)
-    native_output = MiniMaxH3FlowGRPO.forward_and_sample_previous_step(native, sched, native_config, *replay_args)
-    base_output = MiniMaxH3FlowGRPO.forward_and_sample_previous_step(baseline, sched, diffusers_config, *replay_args)
+
+    class Wrapped(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.calls = 0
+
+        def get_base_model(self):
+            return self.inner
+
+        def forward(self, **kwargs):
+            self.calls += 1
+            return self.inner(**kwargs)
+
+    wrapped = Wrapped(native)
+    native_output = MiniMaxH3FlowGRPO.forward_and_sample_previous_step(wrapped, sched, config, *replay_args)
+    assert wrapped.calls == 1
+    ratio = (native_output[0] - old_log_prob).exp()
+    torch.testing.assert_close(ratio, torch.ones_like(ratio), rtol=1e-4, atol=1e-5)
+    base_output = MiniMaxH3FlowGRPO.forward_and_sample_previous_step(baseline, sched, config, *replay_args)
     differences = {
         "video_max_abs": (observed[0] - expected[0]).abs().max().item(),
         "audio_max_abs": (observed[1] - expected[1]).abs().max().item(),

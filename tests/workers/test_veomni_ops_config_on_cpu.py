@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for VeOmni diffusion configuration, adapter hooks and backend smoke helpers."""
+"""CPU tests for VeOmni gated MLP configuration and backend smoke helpers."""
 
 import importlib.util
 import sys
@@ -21,9 +21,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-import torch
 from hydra import compose, initialize_config_dir
-from torch.distributed import fsdp
 from verl.utils.config import omega_conf_to_dataclass
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -79,7 +77,7 @@ def diffusion_actor_module(monkeypatch):
 
 
 @pytest.fixture
-def diffusion_engine_module(monkeypatch, diffusion_actor_module):
+def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
     _install_package_stubs(
         monkeypatch,
         (
@@ -158,75 +156,11 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
             prepare_micro_batches=MagicMock(),
         ),
     )
-    return _load_source(
+    impl_mod = _load_source(
         "veomni_diffusion_impl_ops_test",
         "verl_omni/workers/engine/veomni/diffusion_impl.py",
     )
-
-
-@pytest.fixture
-def diffusion_engine_cls(diffusion_engine_module):
-    return diffusion_engine_module.VeOmniDiffusionEngine
-
-
-def test_cross_backend_lora_validates_the_engine_copy(monkeypatch, diffusion_engine_module):
-    impl = diffusion_engine_module
-    config = SimpleNamespace(training_backend="fsdp2", lora_rank=4)
-    adapter = MagicMock()
-    adapter.validate_lora_config.side_effect = ValueError("incompatible targets")
-    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
-
-    with pytest.raises(ValueError, match="incompatible targets"):
-        impl.VeOmniDiffusionEngine(config, SimpleNamespace(strategy="veomni"), None, None)
-
-    validated = adapter.validate_lora_config.call_args.args[0]
-    assert validated.training_backend == "veomni"
-    assert config.training_backend == "fsdp2"
-
-
-def test_fp32_sharding_and_export_with_renamed_keys(
-    monkeypatch, tmp_path, diffusion_actor_module, diffusion_engine_module
-):
-    impl = diffusion_engine_module
-    model = torch.nn.Module()
-    model.dit = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2) for name in ("proj", "other")})
-    adapter = SimpleNamespace(
-        veomni_fp32_modules=("dit.proj",),
-        veomni_export_weight_keys=lambda params, module: {k.removeprefix("dit."): v for k, v in params.items()},
-    )
-    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
-    monkeypatch.setitem(
-        sys.modules, "veomni.arguments", SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=object)
-    )
-    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
-    impl.build_foundation_model.return_value = model
-    impl.build_activation_offloading_context.return_value = (None, None)
-    shard = MagicMock()
-    monkeypatch.setattr(fsdp, "fully_shard", shard)
-
-    def parallelize(module, **kwargs):
-        shard.assert_called_once()
-        assert shard.call_args.args[0] is module.dit.proj
-        assert shard.call_args.kwargs["mp_policy"].param_dtype == torch.float32
-        return module
-
-    impl.build_parallelize_model.side_effect = parallelize
-    engine = object.__new__(impl.VeOmniDiffusionEngine)
-    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=True, model_dtype="bfloat16")
-    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
-    engine._parallel_state = SimpleNamespace(fsdp_mesh=object())
-    engine._is_lora = engine._is_offload_param = False
-    engine._build_ops_config = lambda: None
-    engine._get_veomni_model_paths = lambda: (str(tmp_path), str(tmp_path))
-    engine._build_model_optimizer()
-
-    params, _ = engine.get_per_tensor_param()
-    assert {name: tensor.dtype for name, tensor in params} == {
-        "transformer.proj.weight": torch.float32,
-        "transformer.proj.bias": torch.float32,
-        "transformer.other.weight": torch.bfloat16,
-        "transformer.other.bias": torch.bfloat16,
-    }
+    return impl_mod.VeOmniDiffusionEngine
 
 
 @dataclass
@@ -262,25 +196,6 @@ def test_build_ops_config_resolves_gated_and_swiglu_fields(
     engine = object.__new__(diffusion_engine_cls)
     engine.engine_config = config
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected_fused"),
-    [([], True), (["actor_rollout_ref.actor.optim.fused=False"], False)],
-    ids=["default", "actor-override"],
-)
-def test_veomni_fused_adamw_default_and_actor_override(diffusion_actor_module, overrides, expected_fused):
-    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
-        cfg = compose(
-            config_name="diffusion_trainer",
-            overrides=["diffusion/model_engine=veomni_diffusion", *overrides],
-        )
-
-    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.optim)
-    ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.optim)
-    assert isinstance(actor, diffusion_actor_module.VeOmniDiffusionOptimizerConfig)
-    assert actor.fused is expected_fused
-    assert ref.fused is True
 
 
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])

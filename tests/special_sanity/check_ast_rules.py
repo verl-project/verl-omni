@@ -34,6 +34,7 @@ SHARED_PIPELINE_MODULES = {
 SHARED_AGENT_LOOP_MODULES = {
     "__init__",
     "composite_agent_loop",
+    "composite_agent_loop_tq",
     "diffusion_agent_loop",
     "diffusion_agent_loop_tq",
     "diffusion_prompt",
@@ -67,6 +68,13 @@ TRAINER_CLASSES = {
     "PolicyGradientDiffusionTrainerV1Sync",
     "PolicyGradientRayTrainer",
 }
+# Only the own-name check skips these entry-point task runners; a new subclass of one still fails VO022.
+TRAINER_NAME_EXEMPT_CLASSES = {
+    "verl_omni/trainer/main_diffusion.py": {"TaskRunner"},
+    "verl_omni/trainer/main_diffusion_v1.py": {"DiffusionTaskRunnerV1"},
+    "verl_omni/trainer/main_omni.py": {"OmniTaskRunnerV1", "RayTrainerTaskRunner"},
+}
+EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES = {"verl_omni/experimental/nitrobrew_opd_agent_loop.py"}
 WORKER_FILES = ("verl_omni/workers/engine_workers.py", "verl_omni/workers/omni_engine_workers.py")
 TRAINING_BASES = {
     "DiffusionModelBase",
@@ -100,16 +108,16 @@ MODEL_NAME = re.compile(
     re.IGNORECASE,
 )
 ALGORITHM_NAME = re.compile(
-    r"(?<![a-z0-9])(?:dpo|nft|flow[-_]?grpo|mix[-_]?grpo|dance[-_]?grpo|gspo|grpo[-_]?guard|"
+    r"(?<![a-z0-9])(?:dpo|nft|flow[-_]?grpo|mix[-_]?grpo|dance[-_]?grpo|dual[-_]?grpo|gspo|grpo[-_]?guard|"
     r"proximal[-_]?(?:reuse|anchor)|self[-_]?distillation|distillation|diffusion[-_]?art|crd|dgpo|awm|opd|"
     r"sdpo|boogu|ema[-_]?teacher)(?![a-z0-9])",
     re.IGNORECASE,
 )
 ALGORITHM_CAMEL_NAME = re.compile(
     r"(?:DPO|Dpo|NFT|Nft|CRD|Crd|DGPO|Dgpo|AWM|Awm|OPD|Opd|SDPO|Sdpo|GSPO|Gspo|GRPOGuard|GrpoGuard|"
-    r"FlowGRPO|FlowGrpo|MixGRPO|MixGrpo|DanceGRPO|DanceGrpo|DiffusionART|DiffusionArt|SelfDistillation|"
+    r"FlowGRPO|FlowGrpo|MixGRPO|MixGrpo|DanceGRPO|DanceGrpo|DualGRPO|DualGrpo|DiffusionART|DiffusionArt|SelfDistillation|"
     r"Distillation|ProximalAnchor|ProximalReuse|Boogu|EmaTeacher|EMATeacher|"
-    r"(?:nft|crd|opd|dpo|awm|sdpo|dgpo|gspo|boogu|proximalAnchor|proximalReuse|emaTeacher)[A-Z])"
+    r"(?:nft|crd|opd|dpo|awm|sdpo|dgpo|gspo|boogu|proximalAnchor|proximalReuse|emaTeacher|flowGrpo|mixGrpo|danceGrpo|dualGrpo)[A-Z])"
 )
 
 
@@ -1296,23 +1304,29 @@ def _engine_registrations(path: str, tree: ast.AST, aliases: dict[str, str]) -> 
                 break
 
 
+_VO021_MESSAGE = (
+    "Algorithm and model PRs do not add agent loops: extend the shared loop through the pipeline hooks. "
+    "A new loop is an infrastructure change with its own RFC: add its module to {allowlist} "
+    "in check_ast_rules.py in a prerequisite PR that cites the RFC."
+)
+
+
 def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    if path.startswith("verl_omni/experimental/") and path.endswith(".py"):
+        if "agent_loop" in PurePosixPath(path).name and path not in EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES:
+            yield 1, "VO021", _VO021_MESSAGE.format(allowlist="EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES")
+        return
     prefix = "verl_omni/agent_loop/"
     if not path.startswith(prefix) or not path.endswith(".py"):
         return
     if "/" not in path[len(prefix) :] and PurePosixPath(path).stem in SHARED_AGENT_LOOP_MODULES:
         return
-    yield (
-        1,
-        "VO021",
-        "Algorithm and model PRs do not add agent loops: extend the shared loop through the pipeline hooks. "
-        "A new loop is an infrastructure change with its own RFC: add its module to SHARED_AGENT_LOOP_MODULES "
-        "in check_ast_rules.py in a prerequisite PR that cites the RFC.",
-    )
+    yield 1, "VO021", _VO021_MESSAGE.format(allowlist="SHARED_AGENT_LOOP_MODULES")
 
 
 def _is_trainer_name(name: str) -> bool:
-    return re.search(r"Trainer(?:V\d+)?$", name) is not None
+    """True for the trainer naming convention: ``Trainer`` or ``TaskRunner``, then the version and mode suffixes."""
+    return re.search(r"(?:Trainer|TaskRunner)(?:V\d+)?(?:Colocate|Separate)?(?:Sync|Async)?$", name) is not None
 
 
 def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
@@ -1322,7 +1336,10 @@ def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Itera
         if not isinstance(node, ast.ClassDef) or node.name in TRAINER_CLASSES:
             continue
         bases = {aliases.get(_reference_name(base), _reference_name(base)).rsplit(".", 1)[-1] for base in node.bases}
-        if _is_trainer_name(node.name) or any(_is_trainer_name(base) or base in TRAINER_CLASSES for base in bases):
+        own_name_exempt = node.name in TRAINER_NAME_EXEMPT_CLASSES.get(path, ())
+        if (_is_trainer_name(node.name) and not own_name_exempt) or any(
+            _is_trainer_name(base) or base in TRAINER_CLASSES for base in bases
+        ):
             yield (
                 node.lineno,
                 "VO022",

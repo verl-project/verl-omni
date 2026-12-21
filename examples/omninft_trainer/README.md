@@ -1,6 +1,6 @@
 # OmniNFT Trainer
 
-Last updated: 10/16/2026
+Last updated: 12/18/2026
 
 This example post-trains audio-video generation models with OmniNFT. Independent
 reward components are routed to the video and audio branches for direct-preference
@@ -33,7 +33,9 @@ reward dependencies, and checkpoints. Run the example commands from the reposito
 
 ## Run training
 
-After preparing the assets, launch the NPU recipe:
+After preparing the assets, launch the NPU recipe. It runs the legacy v0 diffusion trainer (`main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch;
+OmniNFT has no V1 recipe yet:
 
 ```bash
 WANDB_MODE=offline \

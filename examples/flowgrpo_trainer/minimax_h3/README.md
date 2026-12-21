@@ -1,18 +1,18 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
 reference-to-audio-video (Ref2VA) generation. The launchers configure a
 Diffusers H3 Actor and vLLM-Omni rollout for joint video and audio generation,
-with CLAP and ImageBind as the default rewards. Both Ascend T2VA launchers also
-support a native VeOmni Actor.
+with CLAP and ImageBind as the default rewards. The synchronous Ascend T2VA V1
+launcher also supports a native VeOmni actor.
 
 | Platform | T2VA | FL2VA | Ref2VA |
 | --- | --- | --- | --- |
 | NVIDIA GPU | ✅ | ✅ | ✅ |
-| Ascend NPU | ✅ | — | — |
+| Ascend NPU | ✅ | ✅ (V1 sync) | ✅ (V1 sync) |
 | Cambricon MLU | ✅ | — | — |
 
 ## Install
@@ -56,7 +56,10 @@ The Diffusers T2VA scripts derive `ACTOR_CONFIG_PATH` as `$(dirname "$MODEL_PATH
 when it is not set explicitly. The VeOmni T2VA actor loads weights and config
 from `$MODEL_PATH/transformer` and ignores `ACTOR_CONFIG_PATH`. To override
 only the config directory, append `actor_rollout_ref.model.config_path=/path/to/config`
-to the launch command.
+to the launch command. Use native safetensors with bare fused keys such as
+`blocks.0.attn.qkv_proj.weight`. Diffusers weights and `dit.`-prefixed training
+weights use a different layout. VeOmni may initialize missing parameters
+without reporting a loading error.
 
 The Ref2VA launcher takes the repository root
 as `MODEL_PATH` and resolves `Ref2VA/` and `transformer_ref/` separately. Do not
@@ -144,10 +147,12 @@ a local copy.
 ImageBind is distributed separately under the
 [CC BY-NC-SA 4.0 license](https://github.com/facebookresearch/ImageBind/blob/53680b02d7e37b19b124fa37bae4b6c98c38f5be/LICENSE).
 From the repository root, install the H3 reward dependencies, including
-the matching PyTorchVideo revision. This group requires `setuptools<82`.
+the matching PyTorchVideo revision. ImageBind imports `pkg_resources`, so use `setuptools<82`.
 
 ```bash
-uv pip install --group imagebind-reward
+uv pip install 'setuptools<82' \
+  'git+https://github.com/facebookresearch/ImageBind.git@53680b02d7e37b19b124fa37bae4b6c98c38f5be' \
+  'git+https://github.com/facebookresearch/pytorchvideo.git@6cdc929315aab1b5674b6dcf73b16ec99147735f'
 ```
 
 Download `imagebind_huge.pth` and set its location:
@@ -320,13 +325,19 @@ parameter and optimizer offload. It sources the Ascend toolkit and ATB
 environments from `ASCEND_HOME_PATH`, which defaults to
 `/usr/local/Ascend/ascend-toolkit`.
 
-For T2VA, set `TRAIN_ENGINE=veomni` with either the V0 launcher above or
-`run_minimax_h3_t2va_lora_v1_npu.sh` for synchronous V1. Both use actor
-sequence parallelism 1 and target the native `qkv_proj`, `out_proj`, `fc1`
-and `fc2` projections for LoRA. The V1 launcher defaults to 16 NPUs.
-V0 defaults to eight with VeOmni and 16 with FSDP2.
-Both launchers override the VeOmni actor's AdamW defaults with
-`betas=[0.9, 0.999]` and `fused=false`.
+To use VeOmni for T2VA, set `TRAIN_ENGINE=veomni` when running
+`run_minimax_h3_t2va_lora_v1_npu.sh`. This synchronous V1 launcher defaults
+to 16 NPUs and FSDP2. With VeOmni, it uses `eager` attention and `ACTOR_SP=1`
+and targets `qkv_proj`, `out_proj`, `fc1` and `fc2` for LoRA. A pretrained
+adapter must also list these names or a subset in `adapter_config.json`.
+For a trusted checkpoint whose VAE loads Python code, explicitly pass
+`+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True`
+as in the A5 example below.
+
+The VeOmni actor sets `betas=[0.9, 0.999]` and `fused=false` for AdamW.
+The actor and reference engines both set
+`veomni_config.mixed_precision_cast_forward_inputs=false` to keep
+timesteps and positions in FP32.
 
 Follow the [six-device A5 example](../../../docs/start/install_npu.md#minimax-h3-veomni-on-a5)
 to install VeOmni and run two V1 steps. The example overrides the
@@ -350,6 +361,14 @@ bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh \
 This uses two replicas of eight shards; rollout TP remains four. The
 existing FlowGRPO reward and SDE-window defaults are unchanged.
 
+FL2VA and Ref2VA have V1-sync NPU launchers with the same environment
+variables as their GPU counterparts and the NPU settings of the T2VA recipe:
+`run_minimax_h3_fl2va_lora_v1_npu.sh` and
+`run_minimax_h3_ref2va_lora_v1_npu.sh`. Both default to 16 NPUs with
+`ROLLOUT_TP=4`. On Atlas A5, 8 NPUs with `ROLLOUT_TP=2` are enough: set
+`NUM_GPUS=8 ROLLOUT_TP=2` for the FL2VA launcher and `N_GPUS=8 ROLLOUT_TP=2`
+for the Ref2VA launcher, which reads a different variable.
+
 ### Cambricon MLU
 
 ```bash
@@ -364,8 +383,10 @@ one node with eight MLU devices. It uses Actor `native`, rollout `TORCH_SDPA`,
 and Actor parameter offload. For the V0 trainer, use `run_minimax_h3_t2va_lora_mlu.sh` with the same
 environment variables.
 
-The launchers default to online W&B logging. Set `WANDB_MODE=offline` to keep
-metrics local. Checkpoints and logs are written under
+The launchers default to online W&B logging, except the Ref2VA launchers
+(`run_minimax_h3_ref2va_lora.sh` and `run_minimax_h3_ref2va_lora_v1_npu.sh`),
+which default to offline. Set `WANDB_MODE` to override either. Checkpoints and
+logs are written under
 `outputs/<launcher-name>/` unless `OUTPUT_DIR` is set.
 
 ## Default configuration
@@ -424,7 +445,7 @@ Common environment overrides are:
 | Variable | Purpose |
 | --- | --- |
 | `WORKSPACE` | Base directory for default model and data paths |
-| `TRAIN_ENGINE` | Ascend T2VA actor backend, `fsdp2` (default) or `veomni` |
+| `TRAIN_ENGINE` | Ascend T2VA synchronous V1 actor backend, `fsdp2` (default) or `veomni` |
 | `ACTOR_SP` | Actor sequence parallelism in the Ascend T2VA V1 launcher. VeOmni requires `1` |
 | `MODEL_PATH` | Official `MiniMax-H3/FL2VA` rollout pipeline |
 | `ACTOR_CONFIG_PATH` | Diffusers Actor weights and config directory. Ignored by VeOmni. |

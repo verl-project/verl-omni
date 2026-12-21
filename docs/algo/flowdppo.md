@@ -1,6 +1,6 @@
 # Flow-DPPO
 
-Last updated: 06/12/2026.
+Last updated: 12/18/2026.
 
 Flow-DPPO ([paper](https://arxiv.org/abs/2606.11025)) is an extension of
 [Flow-GRPO](flowgrpo.md) that replaces PPO-style ratio clipping with an
@@ -57,15 +57,24 @@ the Flow-SDE log-prob variance used during Qwen-Image training.
 
 ## Example script
 
-A 4-card collocated training script is provided:
+A 4-card collocated training script is provided on the V1 trainer:
 
 ```bash
-bash examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+bash examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
-It reuses the Flow-GRPO Qwen-Image OCR setup and only flips the actor loss mode,
-the divergence threshold, and the experiment name. Dataset and model preparation
-follow the same instructions as the [Flow-GRPO quick-start](../start/flowgrpo_quickstart.md).
+It reuses the Flow-GRPO Qwen-Image OCR setup; the actor loss keys
+(`loss_mode=flow_dppo`, `kl_mask_threshold`, `add_kl_coefficient`) and the
+experiment name differ, and the Flow-GRPO V1 launcher also passes
+`engine_kwargs.vllm_omni.max_num_seqs=8` and `request_batch_max_wait_ms=10`
+(overridable), which this launcher does not set. Dataset and model preparation
+follow the [Flow-DPPO recipe](../examples/flowdppo_trainer.md): its
+preprocessing writes the parquet files under `data/ocr/qwen_image`, where this
+launcher reads them.
+
+The legacy v0 script `run_qwen_image_ocr_lora.sh` is **deprecated** and emits
+a `DeprecationWarning` at launch; it remains only until the v0 trainer is
+removed.
 
 ## References
 
