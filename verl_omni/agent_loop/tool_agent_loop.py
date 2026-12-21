@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+from contextvars import ContextVar
 from typing import Any
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput, register
@@ -203,14 +204,6 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             flag="refused_premature_judge",
         )
 
-    @staticmethod
-    def _agentic_last_tool_message(agent_data: AgentData) -> dict[str, Any] | None:
-        for message in reversed(agent_data.messages):
-            if message.get("role") != "tool":
-                return None
-            return message
-        return None
-
     def _agentic_dropped_tool_calls(self, agent_data: AgentData) -> list[Any]:
         limit = max(1, int(getattr(self, "max_parallel_calls", 1) or 1))
         return list(agent_data.tool_calls[limit:])
@@ -224,8 +217,15 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             f"{prev_names},{','.join(names)}" if prev_names else ",".join(names)
         )
 
-    async def _agentic_append_dropped_tool_notice(self, agent_data: AgentData, dropped: list[Any]) -> AgentState:
-        """Report dropped same-turn tool calls back to the actor as tool responses."""
+    _dropped_calls: ContextVar[tuple] = ContextVar("dropped_calls", default=())
+
+    async def ct_merge_context_msg(self, previous_messages, messages, *args, **kwargs):
+        dropped = self._dropped_calls.get()
+        if dropped:
+            self._append_dropped_messages(messages, dropped)
+        return await super().ct_merge_context_msg(previous_messages, messages, *args, **kwargs)
+
+    def _append_dropped_messages(self, messages, dropped):
         names = [str(getattr(call, "name", "") or "unknown") for call in dropped]
         limit = max(1, int(getattr(self, "max_parallel_calls", 1) or 1))
         joined = ", ".join(names)
@@ -235,39 +235,12 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             "Emit one tool call per turn and wait for its <tool_response> before the next call. "
             f"agentic_tool_dropped n={len(names)} names={joined}"
         )
-        previous_messages = list(agent_data.messages)
-        candidate_messages = list(previous_messages)
         for call in dropped:
             message: dict[str, Any] = {"role": "tool", "content": text}
             tool_call_id = getattr(call, "tool_call_id", None)
             if tool_call_id is not None:
                 message["tool_call_id"] = tool_call_id
-            candidate_messages.append(message)
-
-        schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
-        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
-            previous_messages,
-            candidate_messages,
-            agent_data.prompt_ids,
-            agent_data.response_mask,
-            agent_data.response_logprobs if agent_data.response_logprobs else None,
-            tools=schemas,
-        )
-        if len(response_mask) >= self.response_length:
-            return AgentState.TERMINATED
-        agent_data.messages = candidate_messages
-        agent_data.prompt_ids = merge_result.token_ids
-        agent_data.response_mask = response_mask
-        if agent_data.response_logprobs:
-            agent_data.response_logprobs = response_logprobs or []
-        logger.info(
-            "Ignored %d extra tool call(s) beyond max_parallel_calls=%s at global_step=%s: %s",
-            len(names),
-            limit,
-            getattr(self, "_agentic_step", 0),
-            joined,
-        )
-        return AgentState.GENERATING
+            messages.append(message)
 
     async def _encode_assistant_completion(self, text: str) -> list[int]:
         """Encode as a generation delta (content + EOS), matching server-sampled tokens.
@@ -522,7 +495,11 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         dropped = self._agentic_dropped_tool_calls(agent_data)
         if dropped:
             self._record_dropped_calls(agent_data, dropped)
-        state = await super()._handle_processing_tools_state(agent_data)
+        token = self._dropped_calls.set(tuple(dropped))
+        try:
+            state = await super()._handle_processing_tools_state(agent_data)
+        finally:
+            self._dropped_calls.reset(token)
         # Stamp generate-count after every tool turn so discard_invalid_rollouts
         # can run in generate_sequences before the reward manager writes keys.
         n_gen = count_successful_generates(agent_data.messages)
@@ -532,14 +509,9 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
         if state == AgentState.TERMINATED:
             return state
 
-        last_tool = self._agentic_last_tool_message(agent_data)
-        if last_tool is None:
+        executed = len(agent_data.messages) - len(dropped) - 1
+        if executed < 0 or agent_data.messages[executed].get("role") != "tool":
             return state
-
-        if dropped:
-            state = await self._agentic_append_dropped_tool_notice(agent_data, dropped)
-            if state == AgentState.TERMINATED:
-                return state
 
         gen_passes = n_gen
         max_passes = max_generate_passes()
@@ -552,7 +524,7 @@ class ImageGenToolAgentLoop(ToolAgentLoop):
             return state
 
         forced = build_forced_reflection(
-            tool_message_text(last_tool),
+            tool_message_text(agent_data.messages[executed]),
             force_done=force_done,
             generate_pass=gen_passes,
             max_passes=max_passes,

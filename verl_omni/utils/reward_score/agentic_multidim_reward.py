@@ -109,11 +109,14 @@ def compute_score(
         return result
 
     rewards = assessment.dimension_scores(task_type=task_type, expected=expected, ground_truth=gt)
-    without_improve = {key: value for key, value in weights.items() if key != "improve"}
-    score = weighted_score(rewards, without_improve)
-    if assessment.needs_improvement:
-        baseline = dict(rewards, reflect=assessment.first_pass_reflection(gt))
-        score = min(score, weighted_score(baseline, without_improve), weighted_score(rewards, weights))
+    score = weighted_score(rewards, weights)
+    if assessment.needs_improvement and weights.keys() - {"improve"}:
+        baseline = dict(rewards, reflect=assessment.first_pass_reflection(gt), improve=0.0)
+        # A first-pass YES earns the result point without a revision. A better
+        # second NO can earn lift below that ceiling without receiving result credit.
+        if task_type == "reflect":
+            baseline["result"] = 1.0
+        score = min(score, weighted_score(baseline, weights))
     result.update(
         score=score,
         **{f"reward_{dim}": float(rewards[dim]) for dim in DIMS},
@@ -657,8 +660,7 @@ def extract_plan_lines(text: str) -> list[str]:
 def reflection_text(text: str) -> str:
     """Extract policy reflection prose without its terminal ``Done`` marker."""
     prose = re.sub(r"\bDone\.?\s*$", "", assistant_prose(text), flags=re.IGNORECASE)
-    revisions = generate_prompts(extract_tool_calls(text))
-    return REFLECTION_RE.sub(" ", " ".join([prose, *revisions])).strip()
+    return REFLECTION_RE.sub(" ", prose).strip()
 
 
 def preferred_judge(judges: Sequence[JudgeHit]) -> JudgeHit:

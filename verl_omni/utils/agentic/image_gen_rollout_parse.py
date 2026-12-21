@@ -89,6 +89,14 @@ def extract_tool_calls(decoded_response: str) -> list[dict[str, Any]]:
             try:
                 _, end = decoder.raw_decode(text, pos)
             except ValueError:
+                depth = 1
+                for tag in re.finditer(r"</?tool_call>", text[pos:], re.IGNORECASE):
+                    depth += -1 if tag.group().startswith("</") else 1
+                    if depth == 0:
+                        pos += tag.end()
+                        break
+                else:
+                    break
                 continue
             close = re.compile(r"\s*</tool_call>", re.IGNORECASE).match(text, end)
             if close:

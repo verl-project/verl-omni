@@ -115,7 +115,7 @@ The training mix was 87.8% reflect and 12.2% plan. The builder applies
 New runs store each attempt under `rollout_trajectories/holdout/<attempt>/step_*/` so retries cannot mix images and transcripts.
 
 Validation ran before training and every ten steps. The holdout traces in
-`rollout_trajectories/step_*/sample_90xx.json` record images and tool calls
+`rollout_trajectories/holdout/<attempt>/step_*/sample_90xx.json` record images and tool calls
 without reward scores. The middle column counts passes that produced an image.
 
 | sample | task    | step 0 img / tool calls | passes w/ >= 1 img (of 21) | step 200 img / tool calls |

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import uuid
@@ -278,6 +279,35 @@ class OmniAgentLoopWorker(OmniAgentLoopMixin, AgentLoopWorker):
 _AgentLoopWorkerTQImpl = _unwrap_ray_actor(AgentLoopWorkerTQ)
 
 
+_MASK_DECISION: ContextVar = ContextVar("mask_decision", default=None)
+
+
+class _RolloutBatch:
+    """Coordinate masks across workers without transferring token or image payloads."""
+
+    def __init__(self, sessions: int, step):
+        self.remaining = sessions
+        self.step = step
+        self.has_tokens = False
+        self.ready = asyncio.Event()
+        self.counters = {}
+
+    async def report(self, has_tokens, counters):
+        self.remaining -= 1
+        self.has_tokens |= has_tokens
+        for key, values in counters.items():
+            self.counters.setdefault(key, []).extend(values)
+        if self.has_tokens or not self.remaining:
+            self.ready.set()
+        if not self.remaining:
+            logger.info("agentic_metrics step=%s %s", self.step, AgenticRewardMetrics.aggregate(self.counters))
+        await asyncio.wait_for(self.ready.wait(), timeout=3600)
+        return self.has_tokens
+
+
+_RolloutBatchActor = ray.remote(num_cpus=0)(_RolloutBatch)
+
+
 class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
     """V1 TransferQueue worker: bind tools, queue outputs, trace, and dump artifacts."""
 
@@ -317,12 +347,14 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
         selected = np.random.choice(unique_sample_indices, int(max_samples_per_worker), replace=False)
         return frozenset(int(value) for value in selected)
 
-    async def generate_sequences(self, batch) -> None:
+    async def generate_sequences(self, batch, decision=None) -> None:
         """Bind the per-call traced-sample selection and dispatch to the V1 parent."""
         token = _AGENTIC_TRACED_SAMPLES.set(self._agentic_select_traced_samples(batch))
+        decision_token = _MASK_DECISION.set(decision)
         try:
             await super().generate_sequences(batch)
         finally:
+            _MASK_DECISION.reset(decision_token)
             _AGENTIC_TRACED_SAMPLES.reset(token)
 
     def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
@@ -335,13 +367,41 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
                 trace = False
         return super()._run_prompt(prompt, sampling_params, trajectory=trajectory, trace=trace)
 
+    async def _run_agent_loop(self, *args, **kwargs):
+        decision = _MASK_DECISION.get()
+        try:
+            return await super()._run_agent_loop(*args, **kwargs)
+        finally:
+            # A failed session may never reach postprocessing.
+            if decision is not None and _MASK_DECISION.get() is not None:
+                decision.report.remote(False, {})
+
+    async def _compute_score(self, outputs, kwargs):
+        await super()._compute_score(outputs, kwargs)
+        fields = outputs[-1].extra_fields
+        extras = fields.get("reward_extra_info") or {}
+        fields["reward_extra_info"] = extras
+        for key in AgenticRewardMetrics.ROLLOUT_KEYS:
+            if key in fields:
+                extras[key] = float(fields[key])
+
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> None:
         """Put outputs into TransferQueue, then dump per-rollout monitoring files."""
         rows = output if isinstance(output, list) else [output]
         sampled_masks = {}
         if not validate:
+            has_tokens = any(row.extra_fields.get("rollout_valid") != 0 and any(row.response_mask) for row in rows)
+            decision = _MASK_DECISION.get()
+            if decision is not None:
+                counters = {
+                    key: [row.extra_fields[key] for row in rows if key in row.extra_fields]
+                    for key in AgenticRewardMetrics.ROLLOUT_KEYS
+                }
+                pending = decision.report.remote(has_tokens, counters)
+                _MASK_DECISION.set(None)
+                has_tokens = await pending
             for index, row in enumerate(rows):
-                if row.extra_fields.get("rollout_valid") == 0:
+                if has_tokens and row.extra_fields.get("rollout_valid") == 0:
                     sampled_masks[index] = row.response_mask
                     row.response_mask = [0] * len(row.response_mask)
         await super()._agent_loop_postprocess(output, validate, **kwargs)
@@ -472,10 +532,15 @@ class OmniAgentLoopManager(AgentLoopManager):
         if validate:
             self._maybe_run_val_viz(step, dedicated_manager=not hasattr(prompts, "meta_info"))
         if not hasattr(prompts, "meta_info"):
+            decision = None
+            if not validate:
+                default_n = self.config.actor_rollout_ref.rollout.n
+                sessions = sum(int(_unwrap_non_tensor(row.get("__rollout_n__", default_n))) for row in prompts)
+                decision = _RolloutBatchActor.options(max_concurrency=sessions + 1).remote(sessions, step)
             chunks = prompts.chunk(len(self.agent_loop_workers))
             ray.get(
                 [
-                    worker.generate_sequences.remote(chunk)
+                    worker.generate_sequences.remote(chunk, decision)
                     for worker, chunk in zip(self.agent_loop_workers, chunks, strict=False)
                 ]
             )

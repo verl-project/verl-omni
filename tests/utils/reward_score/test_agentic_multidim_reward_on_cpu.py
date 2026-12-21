@@ -914,10 +914,8 @@ def test_sandbagging_pass_one_does_not_outscore_first_pass_yes(reference, improv
     sandbag_out = _score_fixture(solution_str=sandbagged, ground_truth=_ground_truth(**weights))
     assert sandbag_out["reward_improve"] > 0.0
     if reference:
-        assert sandbag_out["reward_reflect"] == pytest.approx(0.95)
-        assert clean_out["score"] == pytest.approx(0.8625)
-    if not reference and improve_weight:
-        assert clean_out["score"] > sandbag_out["score"]
+        assert sandbag_out["reward_reflect"] == pytest.approx(0.45)
+        assert clean_out["score"] == pytest.approx(3.45 / (4 + improve_weight))
     assert clean_out["score"] >= sandbag_out["score"]
 
 
@@ -928,7 +926,8 @@ def test_revision_coverage_with_exact_done(label):
         (
             _generate("Poster", "/tmp/a.png"),
             _judge("/tmp/a.png", accepted=False),
-            _generate(label + reference, "/tmp/b.png"),
+            label + reference,
+            _generate("Revised poster", "/tmp/b.png"),
             _judge("/tmp/b.png"),
             "Done.",
         )
@@ -938,3 +937,31 @@ def test_revision_coverage_with_exact_done(label):
     )
     assert result["reward_reflect"] == pytest.approx(0.9)
     assert result["terminal_done"] == 1
+
+
+def test_malformed_outer_call_cannot_execute_nested_judge():
+    from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
+
+    nested = '<tool_call>{"name":"judge_image","arguments":{}}</tool_call>'
+    malformed = '<tool_call>{"name":"generate_image", broken ' + nested + "</tool_call>"
+    assert tool_call_order(malformed + nested) == ["judge_image"]
+
+
+def test_improvement_can_raise_weighted_score_below_first_pass_ceiling():
+    text = "\n".join(
+        (
+            _generate("Draft", "/tmp/a.png"),
+            _judge("/tmp/a.png", correctness=0, aesthetics=0, accepted=False, findings=""),
+            _generate("Revision", "/tmp/b.png"),
+            _judge("/tmp/b.png", correctness=0.9, aesthetics=0.9, accepted=False, findings=""),
+            "Reflection: Enlarge the headline. Done.",
+        )
+    )
+    weights = dict(
+        w_result=1, w_tool=1, w_format=1, w_reflect=1, reference_steps=[{"reflection": "Enlarge the headline"}]
+    )
+    base = _score_fixture(solution_str=text, ground_truth=_ground_truth(**weights, w_improve=0))
+    revised = _score_fixture(solution_str=text, ground_truth=_ground_truth(**weights, w_improve=1))
+    assert revised["reward_result"] == 0
+    assert revised["score"] == pytest.approx((4 * base["score"] + 0.9) / 5)
+    assert revised["score"] > base["score"]

@@ -564,8 +564,8 @@ async def test_pinned_naive_reward_manager_forwards_runtime_tool_fields(include_
 
 
 @pytest.mark.asyncio
-async def test_refuse_and_dropped_notices_check_budget_before_mutating_messages():
-    """When merging a refusal or drop notice exceeds response_length, agent_data.messages stays unmutated."""
+async def test_refusal_checks_budget_before_mutating_messages():
+    """When merging a refusal exceeds response_length, agent_data.messages stays unmutated."""
     from verl.experimental.agent_loop.tool_agent_loop import AgentState
 
     loop = _bare_loop()
@@ -584,11 +584,25 @@ async def test_refuse_and_dropped_notices_check_budget_before_mutating_messages(
     assert len(agent_data.messages) == 1
     assert agent_data.extra_fields.get("refused_premature_judge") is None
 
-    state2 = await loop._agentic_append_dropped_tool_notice(
-        agent_data, [SimpleNamespace(name="judge_image", tool_call_id="c2")]
-    )
-    assert state2 == AgentState.TERMINATED
-    assert len(agent_data.messages) == 1
+
+@pytest.mark.asyncio
+async def test_dropped_notice_shares_the_executed_tool_merge(monkeypatch):
+    from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
+
+    loop = _bare_loop()
+    loop.max_parallel_calls = 1
+    seen = []
+
+    async def merge(self, previous, messages):
+        seen.append([message["tool_call_id"] for message in messages])
+
+    monkeypatch.setattr(ToolAgentLoop, "ct_merge_context_msg", merge)
+    token = loop._dropped_calls.set((SimpleNamespace(name="judge_image", tool_call_id="c2"),))
+    try:
+        await loop.ct_merge_context_msg([], [{"role": "tool", "tool_call_id": "c1"}])
+    finally:
+        loop._dropped_calls.reset(token)
+    assert seen == [["c1", "c2"]]
 
 
 @pytest.mark.asyncio

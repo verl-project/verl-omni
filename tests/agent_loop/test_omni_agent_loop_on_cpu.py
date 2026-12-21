@@ -515,3 +515,27 @@ def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
     assert dumped[0][1].reward_score == 0.25
     assert [row.response_mask for row in dumped[0]] == [[1, 0], [1, 0]]
     assert seen == [[[1, 0], [1, 0]], [[1, 0], [0, 0]]]
+
+
+def test_tq_mask_decision_spans_sessions():
+    async def decisions(has_valid):
+        batch = omni_agent_loop._RolloutBatch(2, step=1)
+        first = asyncio.create_task(batch.report(False, {"rollout_valid": [0]}))
+        second = await batch.report(has_valid, {"rollout_valid": [int(has_valid)]})
+        return await first, second
+
+    assert asyncio.run(decisions(False)) == (False, False)
+    assert asyncio.run(decisions(True)) == (True, True)
+
+
+def test_tq_all_invalid_keeps_sampled_masks(monkeypatch):
+    seen = []
+
+    async def publish(self, output, validate, **kwargs):
+        seen.append(output.response_mask)
+
+    monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
+    worker = object.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    row = SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": 0})
+    asyncio.run(worker._agent_loop_postprocess(row, False))
+    assert seen == [[1, 0]]
