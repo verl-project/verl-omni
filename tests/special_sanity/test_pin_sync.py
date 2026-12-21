@@ -26,6 +26,7 @@ versions restated in Dockerfiles, docs and launcher headers equal pyproject's.
 
 import re
 import runpy
+import sys
 import tomllib
 from pathlib import Path
 from unittest.mock import patch
@@ -38,10 +39,14 @@ PIN_FILES = {
     "vllm-omni": ".github/vllm_omni_pin.txt",
     "verl": ".github/verl_pin.txt",
 }
-# pyproject requirement -> (regex whose group 1 is the restated version, files that restate it).
-RESTATED_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
+# pyproject requirement -> (regexes whose group 1 is the restated version, files that restate it).
+RESTATED_PINS: dict[str, tuple[str | tuple[str, ...], tuple[str, ...]]] = {
     "vllm==": (
-        r'(?:vllm==|vllm-openai-(?:rocm|xpu):v|VLLM_REF="v)([0-9.]+)',
+        (
+            r'(?:vllm==|vllm-openai-(?:rocm|xpu):v|VLLM_(?:REF="|VERSION=)v)([0-9.]+)',
+            r"-b v([0-9.]+) https://github\.com/vllm-project/vllm\.git",
+            r"`VLLM_VERSION`\s*\|\s*`v([0-9.]+)",
+        ),
         (
             "AGENTS.md",
             "docker/Dockerfile.npu",
@@ -51,6 +56,8 @@ RESTATED_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
             "docs/contributing/gpu_smoke_tests.md",
             "docs/start/engine_backends.md",
             "docs/start/install.md",
+            "docs/start/install_npu.md",
+            "docs/start/install_rocm.md",
             "docs/start/install_xpu.md",
         ),
     ),
@@ -62,6 +69,18 @@ DIFFUSERS_PINNED_SURFACES = (
     "docker/Dockerfile.rocm-prebuilt",
     "tests/npu_smoke/sync_npu_stack.sh",
 )
+# Launchers whose Requires header names a diffusers floor; each must keep stating it.
+DIFFUSERS_FLOOR_LAUNCHERS = (
+    "run_diffusionart_qwen_image.sh",
+    "run_diffusionnft_qwen_image.sh",
+    "run_dual_grpo_qwen_image_async_reward.sh",
+    "run_flowgrpo_qwen_image.sh",
+    "run_flowgrpo_qwen_image_edit.sh",
+    "run_flowgrpo_qwen_image_separate.sh",
+    "run_flowgrpo_qwen_image_v1_separate_async.sh",
+    "run_online_dpo_qwen_image.sh",
+)
+DIFFUSERS_FLOOR_PATTERN = r"diffusers\s*>=\s*([0-9.]+)"
 
 
 def _toml_git_pins() -> dict[str, str]:
@@ -223,8 +242,12 @@ def _pyproject_requirement(prefix: str) -> str:
     return next(r for r in reqs if r.startswith(prefix))
 
 
-def _restated_versions(rel_path: str, pattern: str) -> set[str]:
-    versions = set(re.findall(pattern, (REPO_ROOT / rel_path).read_text()))
+def _restated_versions(rel_path: str, patterns: str | tuple[str, ...]) -> set[str]:
+    """Return every version that ``rel_path`` restates under ``patterns``; at least one is required."""
+    text = (REPO_ROOT / rel_path).read_text()
+    versions = set()
+    for pattern in (patterns,) if isinstance(patterns, str) else patterns:
+        versions.update(re.findall(pattern, text))
     assert versions, f"{rel_path} no longer restates a version; update the mirror list in test_pin_sync.py"
     return versions
 
@@ -240,18 +263,40 @@ def _meets_floor(version: str, floor: str) -> bool:
     return v + (0,) * (width - len(v)) >= f + (0,) * (width - len(f))
 
 
+def _check_restated_pin(requirement: str, rel_path: str) -> None:
+    """A command, base-image tag or sentence that restates a pin must carry pyproject's version."""
+    patterns = RESTATED_PINS[requirement][0]
+    pinned = _pyproject_requirement(requirement).split("==")[1]
+    restated = _restated_versions(rel_path, patterns)
+    assert restated == {pinned}, (
+        f"{rel_path} restates {requirement}{sorted(restated)} but pyproject pins {requirement}{pinned}"
+    )
+
+
 @pytest.mark.parametrize(
     ("requirement", "rel_path"),
     [(requirement, rel_path) for requirement, (_, rel_paths) in RESTATED_PINS.items() for rel_path in rel_paths],
 )
 def test_restated_pin_matches_pyproject(requirement: str, rel_path: str) -> None:
-    """A command, base-image tag or sentence that restates a pin must carry pyproject's version."""
-    pattern = RESTATED_PINS[requirement][0]
-    pinned = _pyproject_requirement(requirement).split("==")[1]
-    restated = _restated_versions(rel_path, pattern)
-    assert restated == {pinned}, (
-        f"{rel_path} restates {requirement}{sorted(restated)} but pyproject pins {requirement}{pinned}"
-    )
+    """Every version a listed file restates equals pyproject's pin."""
+    _check_restated_pin(requirement, rel_path)
+
+
+@pytest.mark.parametrize("bumped_line", ["ARG VLLM_VERSION=v", "#     --build-arg VLLM_VERSION=v"])
+def test_vllm_guard_catches_a_rocm_build_arg_bump(
+    bumped_line: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bumping only the ROCm build arg, not the prose, must fail the vllm guard."""
+    pinned = _pyproject_requirement("vllm==").split("==")[1]
+    dockerfile = (REPO_ROOT / "docker/Dockerfile.rocm").read_text()
+    old = f"{bumped_line}{pinned}"
+    assert dockerfile.count(old) == 1, f"docker/Dockerfile.rocm no longer carries {old!r}"
+    (tmp_path / "docker").mkdir()
+    (tmp_path / "docker/Dockerfile.rocm").write_text(dockerfile.replace(old, f"{bumped_line}99.0.0"))
+    (tmp_path / "pyproject.toml").write_text((REPO_ROOT / "pyproject.toml").read_text())
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    with pytest.raises(AssertionError, match="99.0.0"):
+        _check_restated_pin("vllm==", "docker/Dockerfile.rocm")
 
 
 @pytest.mark.parametrize("rel_path", DIFFUSERS_PINNED_SURFACES)
@@ -264,14 +309,23 @@ def test_diffusers_pin_meets_pyproject_floor(rel_path: str) -> None:
     )
 
 
-def test_e2e_launchers_state_the_diffusers_floor() -> None:
-    """The special-e2e launchers' Requires headers name a diffusers floor that pyproject still allows."""
+@pytest.mark.parametrize("name", DIFFUSERS_FLOOR_LAUNCHERS)
+def test_e2e_launcher_states_the_diffusers_floor(name: str) -> None:
+    """A guarded launcher's Requires header names a diffusers floor that pyproject still allows."""
     floor = _pyproject_floor("diffusers")
-    stated = {
-        (path.name, version)
-        for path in sorted((REPO_ROOT / "tests/special_e2e").glob("run_*.sh"))
-        for version in re.findall(r"diffusers>=([0-9.]+)", path.read_text())
+    rel_path = f"tests/special_e2e/{name}"
+    stated = _restated_versions(rel_path, DIFFUSERS_FLOOR_PATTERN)
+    assert all(_meets_floor(v, floor) for v in stated), f"{rel_path} is below pyproject's diffusers>={floor}"
+
+
+def test_diffusers_floor_launchers_are_all_listed() -> None:
+    """A launcher that starts or stops stating a diffusers floor must update the guarded list."""
+    stating = {
+        path.name
+        for path in (REPO_ROOT / "tests/special_e2e").glob("run_*.sh")
+        if re.search(DIFFUSERS_FLOOR_PATTERN, path.read_text())
     }
-    assert stated, "no tests/special_e2e/run_*.sh states a diffusers>=X floor any more; drop this test"
-    below = sorted(entry for entry in stated if not _meets_floor(entry[1], floor))
-    assert not below, f"below pyproject's diffusers>={floor}: {below}"
+    assert stating == set(DIFFUSERS_FLOOR_LAUNCHERS), (
+        f"tests/special_e2e launchers stating a diffusers>= floor {sorted(stating)} != "
+        f"DIFFUSERS_FLOOR_LAUNCHERS {sorted(DIFFUSERS_FLOOR_LAUNCHERS)}"
+    )
