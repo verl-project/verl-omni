@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 import torch
 from diffusers import ModelMixin, SchedulerMixin
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.config import DiffusionModelConfig
 
@@ -79,7 +79,7 @@ class DiffusionModelBase(ABC):
         """Resolve an adapter before a full ``DiffusionModelConfig`` exists."""
         key = (architecture, algorithm)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -626,7 +626,7 @@ class VllmOmniPipelineBase:
         M-RoPE) override this as a ``@staticmethod`` on the registered pipeline
         class; :meth:`resolve_ar_position_ids` dispatches to that override.
         """
-        from verl.utils.model import compute_position_id_with_mask
+        from verl.utils.tensor.model import compute_position_id_with_mask
 
         return compute_position_id_with_mask(attention_mask)
 
@@ -768,7 +768,7 @@ class OmniModelBase(ABC):
         """
         key = (architecture, stage)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -929,10 +929,10 @@ class OmniModelBase(ABC):
 
     @classmethod
     def get_megatron_forward(cls) -> Callable:
-        """Return the pipeline's model-forward callable for the BSHD LM engine.
+        """Return the pipeline's model-forward callable for the packed THD LM engine.
 
         The callable consumes the prepared token and multimodal inputs plus
-        verl's logits-processing arguments, and returns BSHD-postprocessed
+        verl's logits-processing arguments, and returns THD-postprocessed
         output. Import optional Megatron dependencies inside the override.
         """
         raise NotImplementedError(f"{cls.__name__} does not provide a Megatron forward.")
@@ -1219,7 +1219,7 @@ class DiffusionModelARBase:
         """Return the registered AR adapter, or ``None`` when AR is not trained."""
         external_lib: Optional[str] = getattr(model_config, "external_lib", None)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         return cls._registry.get((model_config.architecture, model_config.algorithm))

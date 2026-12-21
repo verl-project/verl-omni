@@ -25,7 +25,7 @@ pytest.importorskip("verl")
 pytest.importorskip("vllm_omni")
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 from vllm import SamplingParams
 
 from verl_omni.agent_loop.single_turn_agent_loop import OmniSingleTurnAgentLoop

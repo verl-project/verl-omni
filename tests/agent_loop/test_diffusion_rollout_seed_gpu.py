@@ -161,9 +161,10 @@ def run_rollout_without_seed(multi_worker_seed_rollout_config):
     """Check unseeded multi-worker latent diversity on the selected accelerator."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=multi_worker_seed_rollout_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=multi_worker_seed_rollout_config))
     agent_loop_manager = AgentLoopManager.create(
         config=multi_worker_seed_rollout_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, multi_worker_seed_rollout_config),
     )
 
     n = multi_worker_seed_rollout_config.actor_rollout_ref.rollout.n
@@ -213,9 +214,10 @@ def run_rollout_seed_reproducibility(multi_worker_seed_rollout_config):
     """Check seeded multi-worker reproducibility and per-rollout latent diversity."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=multi_worker_seed_rollout_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=multi_worker_seed_rollout_config))
     agent_loop_manager = AgentLoopManager.create(
         config=multi_worker_seed_rollout_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, multi_worker_seed_rollout_config),
     )
 
     n = multi_worker_seed_rollout_config.actor_rollout_ref.rollout.n
@@ -284,9 +286,10 @@ def _run_full_determinism_rollout_once(config: DictConfig) -> tuple[torch.Tensor
     try:
         AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
         llm_server_manager = LLMServerManager.create(config=config)
+        ray.get(llm_server_manager.init_standalone_pool.remote(config=config))
         agent_loop_manager = AgentLoopManager.create(
             config=config,
-            llm_client=llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(llm_server_manager, config),
         )
 
         n = config.actor_rollout_ref.rollout.n

@@ -116,7 +116,7 @@ the Intel counterpart of `CUDA_VISIBLE_DEVICES`.
 ```bash
 xpu-smi discovery
 python -c "import torch; print('torch', torch.__version__, '| XPU', torch.xpu.is_available(), torch.xpu.device_count())"
-python -c "from verl.utils.device import get_device_name, get_nccl_backend; print('verl', get_device_name(), get_nccl_backend())"
+python -c "from verl.utils.distributed.device import get_device_name, get_nccl_backend; print('verl', get_device_name(), get_nccl_backend())"
 python -c "from vllm.platforms import current_platform; print('vllm', current_platform.device_type)"
 python -c "from vllm_omni.platforms import current_omni_platform; print('vllm-omni', current_omni_platform.device_type)"
 python -c "import verl_omni; print('VeRL-Omni ready')"

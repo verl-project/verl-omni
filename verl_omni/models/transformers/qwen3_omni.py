@@ -57,7 +57,7 @@ def _ascend_grouped_mm(
         raise ValueError("ascend_grouped_mm requires BF16 Thinker activations on an Ascend NPU.")
 
     import torch_npu
-    from verl.models.transformers.npu_patch import NPUGmmFunction
+    from verl.workers.engine.fsdp.models.npu_patch import NPUGmmFunction
 
     gate_up_weight = experts.gate_up_proj.transpose(1, 2)
     down_weight = experts.down_proj.transpose(1, 2)
@@ -85,7 +85,7 @@ def enable_ascend_grouped_mm(text_model: Qwen3OmniMoeThinkerTextModel) -> None:
 
 
 def enable_ascend_rmsnorm_rope() -> None:
-    from verl.models.transformers.npu_patch import apply_rotary_pos_emb_npu, rms_norm_forward_npu
+    from verl.workers.engine.fsdp.models.npu_patch import apply_rotary_pos_emb_npu, rms_norm_forward_npu
 
     if modeling.Qwen3OmniMoeThinkerTextRMSNorm.forward is rms_norm_forward_npu:
         return

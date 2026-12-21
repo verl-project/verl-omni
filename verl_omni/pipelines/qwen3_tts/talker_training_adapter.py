@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 from transformers import AutoModelForTextToWaveform
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.pipelines.qwen3_tts.rollout_utils import QWEN3_TTS_REPLAY_KEY

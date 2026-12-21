@@ -15,9 +15,9 @@
 import torch
 from tensordict import TensorDict
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
-from verl.utils import tensordict_utils as tu
-from verl.utils.metric import AggregationType, Metric
-from verl.workers.utils.padding import response_from_nested
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import response_from_nested
 
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.omni.omni_algos import get_omni_loss_fn
@@ -93,7 +93,7 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
     # Rollout Correction bypass mode only applies to log-prob policy-gradient losses.
     if "log_probs" in loss_func.required_model_output_keys:
         if model_output["log_probs"].is_nested or data["old_log_probs"].is_nested:  # for trainable AR
-            from verl.workers.utils.padding import no_padding_2_padding
+            from verl.utils.tensor.padding import no_padding_2_padding
 
             if model_output["log_probs"].is_nested:
                 model_output["log_probs"] = no_padding_2_padding(model_output["log_probs"], data)

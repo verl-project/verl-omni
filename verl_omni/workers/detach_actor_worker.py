@@ -16,15 +16,15 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 from omegaconf import DictConfig
 from torch.distributed.tensor import DTensor
-from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.single_controller.base.decorator import Dispatch, register
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from verl.workers.config.distillation import DistillationConfig
+from verl.workers.engine_workers import DetachActorWorker
 
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -86,6 +86,41 @@ def _restore_local_shards(module: torch.nn.Module, state: dict, target_spec=None
         local.copy_(tensor.to(local.device))
 
 
+def _strategy_handlers(strategy: str) -> tuple[Callable, Callable]:
+    """Sharded save/restore helpers for the actor's training strategy.
+
+    FSDP1 shards parameters as flat tensors and FSDP2 (also VeOmni and TorchTitan) as DTensors, so
+    each needs its own helpers; TorchTitan's engine module is the list of model parts.
+    """
+    if strategy == "fsdp":
+        from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp1_sharded_load_from_cpu, fsdp1_sharded_save_to_cpu
+
+        return fsdp1_sharded_save_to_cpu, fsdp1_sharded_load_from_cpu
+    if strategy in ("fsdp2", "veomni"):
+        from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_sharded_load_from_cpu, fsdp2_sharded_save_to_cpu
+
+        return fsdp2_sharded_save_to_cpu, fsdp2_sharded_load_from_cpu
+    if strategy == "megatron":
+        from verl.workers.engine.megatron.utils.megatron_utils import (
+            copy_megatron_model_to_cpu,
+            restore_megatron_model_from_cpu,
+        )
+
+        return copy_megatron_model_to_cpu, restore_megatron_model_from_cpu
+    if strategy == "torchtitan":
+        from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_sharded_load_from_cpu, fsdp2_sharded_save_to_cpu
+
+        def save_model_parts(model_parts):
+            return [fsdp2_sharded_save_to_cpu(part) for part in model_parts]
+
+        def restore_model_parts(model_parts, saved):
+            for part, (cpu_sharded_state, global_spec) in zip(model_parts, saved, strict=True):
+                fsdp2_sharded_load_from_cpu(part, cpu_sharded_state, global_spec)
+
+        return save_model_parts, restore_model_parts
+    raise NotImplementedError(f"Unsupported strategy: {strategy}")
+
+
 @dataclass
 class _TrainableSnapshot:
     """Rank-local payload and the parameter mapping required to restore it."""
@@ -109,11 +144,19 @@ class DiffusionDetachActorWorker(ActorRolloutRefWorker, DetachActorWorker):
 
     def _get_strategy_handlers(self):
         if self._strategy_handlers is None:
-            copy_handler, restore_handler = super()._get_strategy_handlers()
+            copy_handler, restore_handler = _strategy_handlers(self.config.actor.strategy)
             if self.config.actor.strategy in ("fsdp", "fsdp2", "veomni"):
                 restore_handler = _restore_local_shards
             self._strategy_handlers = (copy_handler, restore_handler)
         return self._strategy_handlers
+
+    @property
+    def copy_handler(self) -> Callable:
+        return self._get_strategy_handlers()[0]
+
+    @property
+    def restore_handler(self) -> Callable:
+        return self._get_strategy_handlers()[1]
 
     @contextmanager
     def _actor_model_for_snapshot(self) -> Iterator[Any]:

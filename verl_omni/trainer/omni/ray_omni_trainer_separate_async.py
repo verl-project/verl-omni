@@ -14,7 +14,6 @@
 """Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
 
 import logging
-from copy import deepcopy
 
 import numpy as np
 import ray
@@ -27,17 +26,16 @@ from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.utils import compute_advantage_for_multi_trajectories
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug.metrics import calculate_debug_metrics
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
+from verl.trainer.utils.debug.metrics import calculate_debug_metrics
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.workers.rollout.llm_server import LLMServerManager
-from verl.workers.rollout.utils import update_prometheus_config
-from verl.workers.utils.padding import response_from_nested, response_to_nested
 
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
+from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
 
@@ -217,27 +215,11 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
     def _setup(self):
         # Faithful copy of verl's PPOTrainerSeparateAsync._setup; super() lands on
         # OmniPPOTrainer._setup (rendezvous port ranges) instead of PPOTrainer._setup.
+        # Every setup creates a new manager; a request kept from an earlier one would not reach it.
+        self._standalone_pool_ref = None
         super()._setup()
 
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
-        # Standalone replicas have dedicated GPUs; keep their memory budget
-        # separate from the hybrid replicas that share GPUs with training.
-        standalone_config = deepcopy(self.config)
-        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
-        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
-        if standalone_memory is not None:
-            standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
-        )
-        rollout_config = self.config.actor_rollout_ref.rollout
-        if rollout_config.prometheus.enable:
-            server_addresses = (
-                self.llm_server_manager.server_addresses + self.standalone_server_manager.server_addresses
-            )
-            update_prometheus_config(rollout_config.prometheus, server_addresses, rollout_config.name)
+        num_standalone_replicas = ray.get(self._standalone_pool_ref)
 
         # create checkpoint engine manager for trainer and standalone rollout
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
@@ -245,13 +227,12 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         self.standalone_checkpoint_manager = OmniCheckpointEngineManager(
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.standalone_server_manager.get_replicas(),
+            rollout=OmniRolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
         )
 
         # hybrid engine is in rollout mode after initialization
         if self._enable_hybrid_replicas:
             self.current_mode = HybridEngineMode.ROLLOUT
-            self.add_replicas_to_balancer()
         else:
             # No colocated replicas exist on the training GPUs (the default;
             # they are only created when hybrid_rollout.enable_switch=True):
@@ -261,5 +242,5 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             logger.info(
                 "[V1SepAsync] no hybrid replicas on the training GPUs "
                 "(trainer.v1.separate_async.hybrid_rollout.enable_switch=False): "
-                f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only"
+                f"rollout served by {num_standalone_replicas} standalone replicas only"
             )

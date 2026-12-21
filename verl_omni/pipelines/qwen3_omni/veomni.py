@@ -214,7 +214,7 @@ def setup_backend(model_config, engine_config) -> None:
     if lora_settings.enabled:
         raise NotImplementedError(veomni_lora_error)
 
-    from verl.workers.engine.veomni.utils import MOE_PARAM_HANDERS
+    from verl.workers.engine.veomni.utils.veomni_utils import MOE_PARAM_HANDERS
 
     MOE_PARAM_HANDERS[_MODEL_TYPE] = map_qwen3_omni_moe_param
 

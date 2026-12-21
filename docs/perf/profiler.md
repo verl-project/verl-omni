@@ -662,7 +662,7 @@ recipe's own values, minding two couplings:
 * Workers are wrapped with `verl.utils.profiler.DistProfilerExtension`, which
   exposes `start_profile`/`stop_profile` Ray methods. The diffusion trainer
   invokes them around each profiled step, mirroring
-  [`verl/trainer/ppo/v1/trainer_base.py`](https://github.com/verl-project/verl/blob/f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c/verl/trainer/ppo/v1/trainer_base.py#L1516-L1580).
+  [`verl/trainer/ppo/v1/trainer_base.py`](https://github.com/verl-project/verl/blob/5e329f303d5a35ee6626137141befac52c0e8a06/verl/trainer/ppo/v1/trainer_base.py#L1481-L1545).
   The nested actor/reference training workers receive the typed per-role profiler
   config. Actor updates label and advance each mini-batch following the pinned
   `verl/workers/engine_workers.py`, so PyTorch schedules can sub-sample updates.

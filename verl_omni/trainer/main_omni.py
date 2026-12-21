@@ -32,12 +32,12 @@ from typing import Any
 import hydra
 import ray
 from omegaconf import OmegaConf, open_dict
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import batch_invariant_requested, export_batch_invariant_env, get_ppo_ray_runtime_env
 from verl.trainer.main_ppo import TaskRunnerV1
 from verl.trainer.ppo.utils import need_reference_policy
-from verl.utils.device import auto_set_device, is_cuda_available
-from verl.utils.import_utils import load_class_from_fqn
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
 
 import verl_omni.trainer.omni  # noqa: F401  — registers @register_trainer("omni_sync")
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
@@ -103,16 +103,12 @@ _TaskRunnerV1Base = getattr(getattr(TaskRunnerV1, "__ray_metadata__", None), "mo
 class OmniTaskRunnerV1(_TaskRunnerV1Base):
     """``TaskRunnerV1`` subclass that keeps agent loops teacher-free during self-distillation."""
 
-    def init_agent_loop_manager(self):
-        """Initialize the agent loop manager without wiring external teacher lookups for self-distillation."""
-        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+    def init_streaming_dataloader(self):
+        """Spawn the data actor; self-distillation keeps its agent loops teacher-free.
 
-        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-        else:
-            agent_loop_manager_cls = AgentLoopManagerTQ
-
+        The actor builds the agent loop manager from the config it is created with, so the
+        teacher-free copy is passed here instead of to a manager constructor.
+        """
         agent_config = self.config
         if is_self_distillation_enabled(self.config.get("distillation")):
             # DIFF vs upstream: verl AgentLoop gates external teacher lookup on
@@ -121,11 +117,19 @@ class OmniTaskRunnerV1(_TaskRunnerV1Base):
             with open_dict(agent_config):
                 agent_config.distillation.enabled = False
 
-        self.agent_loop_manager = agent_loop_manager_cls.create(
+        from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
+
+        dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
+        self.streaming_dataloader = dataloader_cls.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(),
+                soft=False,
+            )
+        ).remote(
             config=agent_config,
-            llm_client=self.trainer.get_llm_client(),
-            teacher_client=self.trainer.get_teacher_client(),
-            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+            tokenizer=self.trainer.tokenizer,
+            processor=self.trainer.processor,
+            filter_groups_metric=self.trainer.filter_groups_metric,
         )
 
 
@@ -210,7 +214,7 @@ class RayTrainerTaskRunner:
         """Hook invoked before tokenizer/processor loading."""
         external_lib = config.actor_rollout_ref.model.get("external_lib", None)
         if external_lib:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
 
@@ -222,7 +226,7 @@ class RayTrainerTaskRunner:
         trust_remote_code = model_cfg.get("trust_remote_code", False) or config.data.get("trust_remote_code", False)
 
         if model_type == "omni_model":
-            from verl.utils.config import omega_conf_to_dataclass
+            from verl.utils.misc.config import omega_conf_to_dataclass
 
             from verl_omni.workers.config import OmniModelConfig
 
@@ -363,7 +367,7 @@ def launch_ray_task_runner(
         and OmegaConf.select(config, "global_profiler.steps") is not None
         and len(OmegaConf.select(config, "global_profiler.steps")) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
         nsight_options = OmegaConf.to_container(
@@ -423,7 +427,7 @@ def main(config):
     validate_omni_config(config)
     if uses_v1_trainer(config):
         from verl.trainer.ppo.utils import need_critic, need_reference_policy
-        from verl.utils.config import validate_config
+        from verl.trainer.utils.config import validate_config
 
         validate_config(
             config=config,

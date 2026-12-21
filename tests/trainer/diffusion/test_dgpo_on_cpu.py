@@ -26,7 +26,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.config.algorithm import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import DGPOLoss, get_diffusion_loss_fn

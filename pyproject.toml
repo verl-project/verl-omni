@@ -51,7 +51,7 @@ dependencies = [
     "TransferQueue==0.1.12",
     "vllm==0.33.0",
     "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@6039984e397d3b4b28afd4538fa0207594e3ecba",
-    "verl @ git+https://github.com/verl-project/verl.git@f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c",
+    "verl @ git+https://github.com/verl-project/verl.git@5e329f303d5a35ee6626137141befac52c0e8a06",
 ]
 
 [project.optional-dependencies]

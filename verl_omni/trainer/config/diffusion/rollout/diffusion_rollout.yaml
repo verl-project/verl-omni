@@ -448,6 +448,30 @@ prometheus:
   # Whether to enable prometheus metrics
   enable: false
 
+# trace rollout data
+trace:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.TraceConfig
+
+  # Project name for experiment tracking (e.g., wandb)
+  project_name: ${oc.select:trainer.project_name,null}
+
+  # Experiment name for run identification in tracking tools
+  experiment_name: ${oc.select:trainer.experiment_name,null}
+
+  # trace backend, support mlflow, weave, trackio
+  backend: null
+
+  # whether translate token id to text in output
+  token2text: False
+
+  # Maximum number of unique samples to trace per agent worker per training step.
+  max_samples_per_step_per_worker: null
+
+  # Export vLLM request spans to the RL-Insight OTLP endpoint (vLLM only).
+  enable_otel: false
+
 # type of quantization in vllm-omni
 quantization: null
 

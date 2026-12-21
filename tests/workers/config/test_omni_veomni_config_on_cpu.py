@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 from hydra import compose, initialize_config_dir
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import VeOmniActorConfig
 
 ROOT = Path(__file__).resolve().parents[3]

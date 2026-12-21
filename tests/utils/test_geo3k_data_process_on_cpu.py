@@ -101,7 +101,7 @@ def test_build_rl_row_rejects_image_placeholder_mismatch(problem, images):
 
 def test_converted_row_routes_to_real_geo3k_reward():
     """Validate actual reward dispatch and its accuracy/format components."""
-    from verl.utils.reward_score import default_compute_score
+    from verl.experimental.reward_loop.reward_score import default_compute_score
 
     row = geo3k.build_rl_row(
         {"problem": "<image>Find x.", "answer": "4", "images": [{"bytes": b"png", "path": None}]},

@@ -36,10 +36,10 @@ import ray
 import torch
 from tensordict import TensorDict
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
-from verl.utils.model import create_random_mask
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import TrainingWorkerConfig
-from verl.workers.utils.padding import left_right_2_no_padding
 
 from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
@@ -77,7 +77,7 @@ def create_composite_training_config(
     tokenizer_path = os.path.join(path, "tokenizer")
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     model_overrides = [
         "path=" + path,

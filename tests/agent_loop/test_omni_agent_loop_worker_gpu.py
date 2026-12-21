@@ -237,9 +237,10 @@ def run_omni_agent_loop_image_gen(config, ray_runtime_env, *, ray_init_kwargs: d
         ray.init(runtime_env=ray_runtime_env, **(ray_init_kwargs or {}))
         try:
             llm_server_manager = LLMServerManager.create(config=config)
+            ray.get(llm_server_manager.init_standalone_pool.remote(config=config))
             agent_loop_manager = OmniAgentLoopManager.create(
                 config=config,
-                llm_client=llm_server_manager.get_client(),
+                llm_client=LLMServerManager.build_client(llm_server_manager, config),
             )
 
             assert getattr(agent_loop_manager, "_monitor_tokenizer", None) is not None

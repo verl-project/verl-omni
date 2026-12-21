@@ -234,9 +234,10 @@ def test_single_turn(init_config, agent_reward_loop: bool):
     try:
         dit_reward_handle = _FakeRewardLoopWorkerHandle()
         llm_server_manager = LLMServerManager.create(config=init_config)
+        ray.get(llm_server_manager.init_standalone_pool.remote(config=init_config))
         agent_loop_manager = CompositeAgentLoopManager.create(
             config=init_config,
-            llm_client=llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(llm_server_manager, init_config),
             reward_loop_worker_handles=[dit_reward_handle] if agent_reward_loop else None,
         )
 

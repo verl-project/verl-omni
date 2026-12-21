@@ -24,6 +24,7 @@ from verl.workers.config.rollout import (
     CheckpointEngineConfig,
     MultiTurnConfig,
     PrometheusConfig,
+    TraceConfig,
 )
 
 __all__ = [
@@ -227,6 +228,8 @@ class DiffusionRolloutConfig(BaseConfig):
     external_kv_cache_invalidation: ClassVar[str] = "reset"
     # Assigned by verl when the rollout replica starts.
     prefix_cache_namespace: Optional[str] = None
+
+    trace: TraceConfig = field(default_factory=TraceConfig)
 
     load_format: str = "dummy"
 

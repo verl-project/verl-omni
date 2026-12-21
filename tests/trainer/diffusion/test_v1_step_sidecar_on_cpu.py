@@ -25,7 +25,7 @@ from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 from verl import DataProto
 from verl.single_controller.base.worker import DispatchInfo
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
@@ -444,7 +444,11 @@ def _configure_fit(trainer, monkeypatch, *, steps):
     trainer.total_training_steps = trainer.steps_per_epoch = steps
     trainer.checkpoint_manager = SimpleNamespace(update_weights=Mock(), sleep_replicas=Mock())
     trainer._init_profile_state()
-    trainer._reissue_inflight_prompts = Mock()
+    trainer._resume_checkpoint_dir = None
+    trainer.streaming_dataloader = SimpleNamespace(
+        load_checkpoint=SimpleNamespace(remote=Mock(return_value={})),
+        save_checkpoint=SimpleNamespace(remote=Mock(return_value={})),
+    )
     trainer._shutdown_dump_executor = Mock()
     trainer._shutdown_dataloaders = Mock()
     trainer.prepare_step = lambda: {}
@@ -452,6 +456,7 @@ def _configure_fit(trainer, monkeypatch, *, steps):
     monkeypatch.setattr(trainer_base_module, "Tracking", lambda **kwargs: logger)
     monkeypatch.setattr(trainer_base_module, "init_skip_manager", Mock())
     monkeypatch.setattr(trainer_base_module, "log_skip_summary", Mock())
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value, **kwargs: value)
     return logger
 
 
@@ -471,7 +476,7 @@ def test_fit_evicts_step_rows_after_queue_clear(queue, monkeypatch):
     queue.clear.side_effect = clear
     logger.log.side_effect = lambda **kwargs: sidecar_sizes_at_log.append(len(trainer._step_sidecar))
 
-    trainer.fit(object())
+    trainer.fit(trainer.streaming_dataloader)
 
     assert sidecar_sizes_at_clear == [2, 2, 2]
     assert sidecar_sizes_at_log == [0, 0, 0]
@@ -491,7 +496,7 @@ def test_fit_clears_sidecar_when_post_step_metrics_raise(queue, monkeypatch):
     trainer._compute_metrics = fail_metrics
 
     with pytest.raises(RuntimeError, match="metric failure"):
-        trainer.fit(object())
+        trainer.fit(trainer.streaming_dataloader)
 
     assert len(trainer._step_sidecar) == 0
     queue.clear.assert_not_called()

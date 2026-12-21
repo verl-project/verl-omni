@@ -32,8 +32,10 @@ def _trainer(monkeypatch, overrides=()):
     config_dir = Path(verl_omni.__file__).parent / "trainer/config"
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
         config = compose(config_name="diffusion_trainer", overrides=list(overrides))
-    monkeypatch.setattr(PolicyGradientDiffusionTrainerV1Sync, "_build_replay_buffer", lambda self: None)
-    return PolicyGradientDiffusionTrainerV1Sync(config)
+    trainer = PolicyGradientDiffusionTrainerV1Sync(config)
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {}))
+    monkeypatch.setattr(trainer_base.ray, "get", lambda value, **kwargs: value)
+    return trainer
 
 
 @pytest.mark.parametrize(
@@ -173,7 +175,6 @@ def _run_fit(monkeypatch, *, enabled, initial_step=0):
         "on_step_begin",
         "on_step_end",
         "on_train_end",
-        "_reissue_inflight_prompts",
         "_shutdown_dump_executor",
         "_shutdown_dataloaders",
     ):
@@ -184,7 +185,7 @@ def _run_fit(monkeypatch, *, enabled, initial_step=0):
     monkeypatch.setattr(trainer_base.SkipManager, "init", lambda config: None)
     monkeypatch.setattr(trainer_base.SkipManager, "set_step", lambda step: None)
     monkeypatch.setattr(trainer_base.tq, "kv_clear", lambda **kw: events.append(("clear", trainer.global_steps)))
-    trainer.fit(None)
+    trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
     return parameter.detach().clone(), deepcopy(optimizer.state_dict()), torch.get_rng_state(), rows, events
 
 

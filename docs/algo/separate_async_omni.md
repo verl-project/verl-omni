@@ -117,7 +117,7 @@ Full-parameter Megatron uses the same
 bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh
 ```
 
-That launcher is Thinker-only, BSHD, PP=CP=1, AudioMCQ. It is experimental and
+That launcher is Thinker-only, packed THD, PP=CP=1, AudioMCQ. It is experimental and
 not clean-checkout reproducible yet; see
 [`examples/gspo_trainer/qwen3_omni/README.md`](../examples/qwen3_omni/gspo_trainer_qwen3_omni.md).
 The same trainer mode also has an image+audio AVQA Megatron launcher using

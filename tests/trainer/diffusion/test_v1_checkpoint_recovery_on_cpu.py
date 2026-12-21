@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU regression tests for diffusion V1 async checkpoint recovery."""
+"""Checkpoint round-trip and in-flight recovery of the diffusion data actor."""
 
 import logging
+import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,88 +22,76 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from omegaconf import OmegaConf
+import transfer_queue as tq
+from omegaconf import OmegaConf, open_dict
 from tensordict import NonTensorData
-from verl.utils import tensordict_utils as tu
+from verl.trainer.utils.skip import SkipManager
+from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
-from verl_omni.trainer.diffusion.v1 import trainer_separate_async as separate_async_module
-from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
-from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
+    DiffusionStreamingDataloaderAsync,
+    resolve_watermark_batches,
+)
 
-
-def test_transfer_queue_checkpoint_guard(monkeypatch):
-    checkpoint_api = lambda *args, **kwargs: None
-    monkeypatch.setattr(trainer_base_module.tq, "save_checkpoint", checkpoint_api, raising=False)
-    monkeypatch.setattr(trainer_base_module.tq, "load_checkpoint", checkpoint_api, raising=False)
-
-    monkeypatch.setattr(trainer_base_module.tq, "__version__", "0.1.8", raising=False)
-    assert trainer_base_module._tq_supports_checkpoint() is False
-
-    monkeypatch.setattr(trainer_base_module.tq, "__version__", "0.1.9", raising=False)
-    assert trainer_base_module._tq_supports_checkpoint() is True
-
-    monkeypatch.setattr(trainer_base_module.tq, "load_checkpoint", None)
-    assert trainer_base_module._tq_supports_checkpoint() is False
+ASYNC_MODES = ["separate_async", "colocate_async"]
 
 
-@pytest.mark.parametrize("trainer_mode", ["separate_async", "colocate_async"])
-def test_async_checkpoint_saves_and_loads_transfer_queue(monkeypatch, tmp_path, caplog, trainer_mode):
-    trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
+def _async_actor(trainer_mode="colocate_async", **config) -> DiffusionStreamingDataloaderAsync:
+    """Build the async diffusion data actor without a dataset or coordinator."""
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.config = OmegaConf.create({"data": {}, "trainer": {"v1": {"sampler": {}}}, **config})
+    actor.trainer_mode = trainer_mode
+    actor.global_steps = 0
+    actor._sample_refill_deadline = None
+    actor._init_replay_state(
+        max_off_policy_threshold=8,
+        max_off_policy_strategy="drop",
+        sampler_kwargs={},
+        poll_interval=2.0,
+    )
+    return actor
+
+
+@pytest.mark.parametrize("trainer_mode", ASYNC_MODES)
+def test_async_checkpoint_round_trips_dataloader_and_transfer_queue(monkeypatch, tmp_path, caplog, trainer_mode):
+    actor = _async_actor(trainer_mode)
     checkpoint_dir = tmp_path / "global_step_4"
-    trainer.global_steps = 4
-    trainer.trainer_mode = trainer_mode
-    trainer.config = OmegaConf.create(
-        {
-            "trainer": {
-                "default_local_dir": str(tmp_path),
-                "default_hdfs_dir": None,
-                "max_actor_ckpt_to_keep": None,
-                "resume_mode": "resume_path",
-                "resume_from_path": str(checkpoint_dir),
-                "del_local_ckpt_after_load": False,
-            }
-        }
-    )
-    trainer.actor_rollout_wg = SimpleNamespace(
-        save_checkpoint=lambda *args, **kwargs: None,
-        load_checkpoint=lambda *args, **kwargs: None,
-    )
-    loaded_dataloader_states = []
-    trainer.train_dataloader = SimpleNamespace(
-        state_dict=lambda: {"cursor": 2},
-        load_state_dict=loaded_dataloader_states.append,
-    )
-
-    saved = []
-    loaded = []
+    restored_cursors = []
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 2}, load_state_dict=restored_cursors.append)
+    saved, loaded, reissued = [], [], []
 
     def save_transfer_queue(path, **kwargs):
         Path(path).mkdir(parents=True)
         saved.append((path, kwargs))
 
-    monkeypatch.setattr(trainer_base_module, "_tq_supports_checkpoint", lambda: True)
-    monkeypatch.setattr(trainer_base_module.tq, "save_checkpoint", save_transfer_queue, raising=False)
-    monkeypatch.setattr(trainer_base_module.tq, "load_checkpoint", loaded.append, raising=False)
+    monkeypatch.setattr(tq, "save_checkpoint", save_transfer_queue, raising=False)
+    monkeypatch.setattr(tq, "load_checkpoint", loaded.append, raising=False)
+    monkeypatch.setattr(SkipManager, "set_step", lambda step: None)
+    actor._reissue_inflight_prompts = lambda partition_id="train": reissued.append(partition_id) or 0
+    actor._ensure_coordinator = lambda: None  # the background coordinator loop is not under test
 
-    trainer._save_checkpoint()
-    trainer._load_checkpoint()
+    actor.save_checkpoint(str(checkpoint_dir), 4)
+    assert actor.load_checkpoint(str(checkpoint_dir), 4) == {"streaming_dataloader/reissued_groups": 0.0}
 
-    tq_checkpoint = str(checkpoint_dir / "transfer_queue")
+    tq_checkpoint = os.path.join(os.path.abspath(str(checkpoint_dir)), "transfer_queue")
     assert saved == [(tq_checkpoint, {"metadata": {"global_steps": 4}})]
     assert loaded == [tq_checkpoint]
-    assert loaded_dataloader_states == [{"cursor": 2}]
+    assert restored_cursors == [{"cursor": 2}]
+    assert actor.global_steps == 4
+    assert reissued == ["train"]
 
+    # A missing TransferQueue checkpoint only warns: the cursor is restored, in-flight state is not.
     Path(tq_checkpoint).rmdir()
-    with caplog.at_level(logging.WARNING, logger=trainer_base_module.logger.name):
-        trainer._load_checkpoint()
-    assert "No TransferQueue state at" in caplog.text
-
     caplog.clear()
-    monkeypatch.setattr(trainer_base_module, "_tq_supports_checkpoint", lambda: False)
-    with caplog.at_level(logging.WARNING, logger=trainer_base_module.logger.name):
-        trainer._load_checkpoint()
-    assert "TransferQueue checkpoint recovery is unavailable" in caplog.text
+    with caplog.at_level(logging.WARNING, logger="verl.trainer.ppo.v1.streaming_dataloader"):
+        actor.load_checkpoint(str(checkpoint_dir), 4)
+    assert "Skipping TransferQueue restore because" in caplog.text
+    assert loaded == [tq_checkpoint]
+
+    # A missing dataloader cursor is fatal for an async restore.
+    Path(checkpoint_dir, "data.pt").unlink()
+    with pytest.raises(RuntimeError, match="StreamingDataloader restore requires"):
+        actor.load_checkpoint(str(checkpoint_dir), 4)
 
 
 def test_reissue_restarts_only_inflight_prompt_groups(monkeypatch):
@@ -126,39 +115,18 @@ def test_reissue_restarts_only_inflight_prompt_groups(monkeypatch):
         }
     )
     tu.assign_non_tensor_data(prompt_batch, "global_steps", 2)
-    cleared = []
-    updated = []
-    submitted = []
+    cleared, updated, submitted = [], [], []
 
-    monkeypatch.setattr(trainer_base_module, "_tq_supports_checkpoint", lambda: True)
-    monkeypatch.setattr(
-        trainer_base_module.tq,
-        "kv_list",
-        lambda partition_id: {partition_id: deepcopy(items)},
-    )
-    monkeypatch.setattr(
-        trainer_base_module.tq,
-        "kv_batch_get",
-        lambda *, keys, partition_id: prompt_batch,
-    )
-    monkeypatch.setattr(
-        trainer_base_module.tq,
-        "kv_clear",
-        lambda *, keys, partition_id: cleared.extend(keys),
-    )
-    monkeypatch.setattr(
-        trainer_base_module.tq,
-        "kv_batch_put",
-        lambda **kwargs: updated.append(kwargs),
-    )
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: deepcopy(items)})
+    monkeypatch.setattr(tq, "kv_batch_get", lambda *, keys, partition_id: prompt_batch)
+    monkeypatch.setattr(tq, "kv_clear", lambda *, keys, partition_id: cleared.extend(keys))
+    monkeypatch.setattr(tq, "kv_batch_put", lambda **kwargs: updated.append(kwargs))
 
-    trainer = object.__new__(PolicyGradientDiffusionTrainerV1ColocateAsync)
-    trainer.trainer_mode = "colocate_async"
-    trainer.global_steps = 8
-    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"seed": None}}})
-    trainer.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
+    actor = _async_actor(actor_rollout_ref={"rollout": {"seed": None}})
+    actor.global_steps = 8
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
 
-    assert trainer._reissue_inflight_prompts() == 2
+    assert actor._reissue_inflight_prompts() == 2
     assert set(cleared) == {f"{pending}_0_0", f"{running}_0_0", "consumed_0_0"}
     assert f"{finished}_0_0" not in cleared
     assert len(updated) == 1
@@ -171,15 +139,8 @@ def test_reissue_restarts_only_inflight_prompt_groups(monkeypatch):
     assert submitted == [prompt_batch]
 
 
-@pytest.mark.parametrize(
-    ("trainer_cls", "mode"),
-    [
-        (PolicyGradientDiffusionTrainerV1SeparateAsync, "separate_async"),
-        (PolicyGradientDiffusionTrainerV1ColocateAsync, "colocate_async"),
-    ],
-)
 @pytest.mark.parametrize("seed", [None, 7])
-def test_reissue_uses_the_resumed_steps_rollout_seed(monkeypatch, trainer_cls, mode, seed):
+def test_reissue_uses_the_resumed_steps_rollout_seed(monkeypatch, seed):
     inflight = ["pending", "running"]
     items = {uid: {"is_prompt": True, "status": "pending", "global_steps": 2} for uid in inflight}
     prompt_batch = tu.get_tensordict(
@@ -191,25 +152,19 @@ def test_reissue_uses_the_resumed_steps_rollout_seed(monkeypatch, trainer_cls, m
             "rollout_seed": torch.tensor([40, 41]),
         }
     )
-    updated = []
-    submitted = []
+    updated, submitted = [], []
 
-    monkeypatch.setattr(trainer_base_module, "_tq_supports_checkpoint", lambda: True)
-    monkeypatch.setattr(trainer_base_module.tq, "kv_list", lambda partition_id: {partition_id: deepcopy(items)})
-    monkeypatch.setattr(trainer_base_module.tq, "kv_batch_get", lambda *, keys, partition_id: prompt_batch)
-    monkeypatch.setattr(trainer_base_module.tq, "kv_batch_put", lambda **kwargs: updated.append(kwargs))
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: deepcopy(items)})
+    monkeypatch.setattr(tq, "kv_batch_get", lambda *, keys, partition_id: prompt_batch)
+    monkeypatch.setattr(tq, "kv_batch_put", lambda **kwargs: updated.append(kwargs))
 
-    trainer = object.__new__(trainer_cls)
-    trainer.trainer_mode = mode
-    trainer.global_steps = 8
-    trainer.config = OmegaConf.create(
-        {"data": {"train_batch_size": 2}, "actor_rollout_ref": {"rollout": {"seed": seed}}}
-    )
-    trainer._rollout_seed_step = None
-    trainer._rollout_seed_next_index = 0
-    trainer.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
+    actor = _async_actor(data={"train_batch_size": 2}, actor_rollout_ref={"rollout": {"seed": seed}})
+    actor.global_steps = 8
+    actor._rollout_seed_step = None
+    actor._rollout_seed_next_index = 0
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
 
-    assert trainer._reissue_inflight_prompts() == 2
+    assert actor._reissue_inflight_prompts() == 2
     assert "rollout_seed" not in updated[0]["fields"].keys()
     if seed is None:
         assert "rollout_seed" not in submitted[0].keys()
@@ -220,47 +175,41 @@ def test_reissue_uses_the_resumed_steps_rollout_seed(monkeypatch, trainer_cls, m
     assert [int(v) for v in submitted[0]["rollout_seed_index"]] == [0, 1]
     assert [int(v) for v in updated[0]["fields"]["rollout_seed_index"]] == [0, 1]
 
-    # Warmup prompts submitted after the reissue in the same step take the next positions.
-    trainer.train_dataloader_it = iter([{"raw_prompt": np.array(["p0", "p1"], dtype=object)}])
-    trainer._gen_batch_seq = 0
-    trainer._effective_generation_batch_size = 2
-    warmup = trainer._next_train_batch()
+    # Watermark prompts submitted after the reissue in the same step take the next positions.
+    actor.train_dataloader_it = iter([{"raw_prompt": np.array(["p0", "p1"], dtype=object)}])
+    actor._gen_batch_seq = 0
+    actor._effective_generation_batch_size = 2
+    actor.gen_batch_size = 2
+    warmup = actor._next_train_batch(2)
     assert warmup["rollout_seed"] == resumed_seed.data
     assert [int(v) for v in warmup["rollout_seed_index"]] == [2, 3]
 
 
+@pytest.mark.parametrize("trainer_mode", ASYNC_MODES)
 @pytest.mark.parametrize(
-    ("statuses", "expected_submissions"),
-    [
-        ([], {"separate_async": [("batch", 2), ("batch", 2)], "colocate_async": [("prompts", 4)]}),
-        (["finished"], {"separate_async": [("batch", 2), ("prompts", 1)], "colocate_async": [("prompts", 3)]}),
-        (["pending"] * 4, {"separate_async": [], "colocate_async": []}),
-    ],
+    ("statuses", "expected_prompts"),
+    [([], 4), (["finished"], 4), (["running", "finished"], 3), (["pending"] * 4, 0)],
 )
-@pytest.mark.parametrize("trainer_mode", ["separate_async", "colocate_async"])
-def test_warmup_tops_up_restored_prompt_groups(monkeypatch, statuses, expected_submissions, trainer_mode):
-    """Finished groups count toward warmup in both async modes."""
-    cls = (
-        PolicyGradientDiffusionTrainerV1SeparateAsync
-        if trainer_mode == "separate_async"
-        else PolicyGradientDiffusionTrainerV1ColocateAsync
+def test_watermark_refill_counts_unfinished_sessions_only(monkeypatch, trainer_mode, statuses, expected_prompts):
+    """The watermark tracks pending/running sessions; finished groups awaiting sampling do not reduce it."""
+    actor = _async_actor(
+        trainer_mode,
+        data={"train_batch_size": 2},
+        algorithm={},
+        actor_rollout_ref={"rollout": {"n": 1}},
+        trainer={"v1": {trainer_mode: {"num_warmup_batches": 2}, "sampler": {}}},
     )
-    trainer = object.__new__(cls)
-    trainer.config = OmegaConf.create(
-        {
-            "data": {"train_batch_size": 2},
-            "trainer": {"v1": {trainer_mode: {"num_warmup_batches": 2}}},
-        }
-    )
-    # Skip the hybrid reclaim branch; this test only covers warmup top-up math.
-    trainer.hybrid_rollout_config = SimpleNamespace(enable_switch=True)
-    submitted = []
-    trainer._add_batch_to_generate = lambda: submitted.append(("batch", 2))
-    trainer._add_prompts_to_generate = lambda count: submitted.append(("prompts", count))
+    with open_dict(actor.config):
+        # __init__ resolves the diffusion num_warmup_batches fallback before verl reads watermark_batches.
+        mode_cfg = actor.config.trainer.v1[trainer_mode]
+        mode_cfg.watermark_batches = resolve_watermark_batches(mode_cfg)
+    actor._init_refill_policy()
+    assert actor.watermark_sessions == 4
+    for index, status in enumerate(statuses):
+        getattr(actor, f"{status}_keys")["train"].add(f"prompt-{index}")
 
-    queue_items = {
-        f"prompt-{idx}": {"is_prompt": True, "status": status, "global_steps": 3} for idx, status in enumerate(statuses)
-    }
-    monkeypatch.setattr(separate_async_module.tq, "kv_list", lambda partition_id: {partition_id: queue_items})
-    trainer.on_train_begin()
-    assert submitted == expected_submissions[trainer_mode]
+    dispatched = []
+    actor._refill_exact = lambda count: dispatched.append(count) or count
+
+    assert actor._refill_to_watermark() == expected_prompts
+    assert dispatched == ([expected_prompts] if expected_prompts else [])

@@ -22,7 +22,7 @@ import pytest
 import torch
 from peft import PeftModel, get_peft_model_state_dict
 from torch.distributed.fsdp import FullyShardedDataParallel
-from verl.utils import device as device_utils
+from verl.utils.distributed import device as device_utils
 
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import build_image_layout
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapter import (

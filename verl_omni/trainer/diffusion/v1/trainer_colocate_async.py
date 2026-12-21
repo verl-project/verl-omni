@@ -13,12 +13,9 @@
 # limitations under the License.
 """Colocated asynchronous FlowGRPO with whole-sample diffusion retries."""
 
-import time
-
 import ray
-import transfer_queue as tq
-from omegaconf import OmegaConf
-from verl.utils.debug import marked_timer
+from verl.utils.profiler import marked_timer
+from verl.workers.rollout.llm_server import LLMServerManager
 
 from verl_omni.trainer.diffusion.v1.trainer_base import register_diffusion_trainer
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
@@ -46,28 +43,15 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
             request_timeout_s=self.config.trainer.v1.colocate_async.get("request_timeout_s", DEFAULT_REQUEST_TIMEOUT_S),
         )
 
-    def on_train_begin(self):
-        """Top up warmup without duplicating restored or replayed prompt groups."""
-        if OmegaConf.select(self.config, "skip.rollout_tq.enable", default=False):
-            return
-        # Restored terminal groups count toward warmup as well as in-flight groups.
-        items = (tq.kv_list("train") or {}).get("train", {})
-        queued = sum(tag.get("is_prompt", False) for tag in items.values())
-        target = self.config.trainer.v1.colocate_async.num_warmup_batches * self.config.data.train_batch_size
-        if target > queued:
-            self._add_prompts_to_generate(target - queued)
-
     def on_sample_end(self):
         """Close routing and reclaim rollout resources before actor computation."""
-        # Remove routing before aborting: retries wait until committed weights are ready.
         manager = self.llm_server_manager
         with marked_timer("colocate_handoff_to_actor", self.timing_raw):
-            with marked_timer("colocate_route_close", self.timing_raw):
-                ray.get(manager.global_load_balancer.remove_servers.remote(manager.server_addresses))
-            with marked_timer("colocate_abort", self.timing_raw):
-                self.checkpoint_manager.abort_replicas()
-            with marked_timer("colocate_sleep", self.timing_raw):
-                super().on_sample_end()
+            # disable_pool removes the servers, aborts their requests and sleeps their engines in one
+            # RPC; retries wait outside the servers until on_step_end routes to them again.
+            ray.get(manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
+        if self.curr_step_profile:
+            self._stop_rollout_profiling()
 
     def on_step_end(self):
         """Reopen routing only after committing weights and resuming generation."""
@@ -77,52 +61,34 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
             with marked_timer("colocate_resume", self.timing_raw):
                 self.checkpoint_manager.resume_generation_replicas()
             manager = self.llm_server_manager
-            servers = dict(zip(manager.server_addresses, manager.server_handles, strict=True))
             with marked_timer("colocate_route_open", self.timing_raw):
-                ray.get(manager.global_load_balancer.add_servers.remote(servers))
+                ray.get(manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
 
     def _compute_validation_reward(self, data):
         if reward_pool_is_separate(self.config):
             return super()._compute_validation_reward(data)
 
         manager = self.llm_server_manager
-        timeout = self.config.trainer.v1.colocate_async.get("request_timeout_s", DEFAULT_REQUEST_TIMEOUT_S)
-        ray.get(manager.global_load_balancer.remove_servers.remote(manager.server_addresses))
-        ray.get([server.quiesce_generation.remote(timeout) for server in manager.server_handles], timeout=timeout)
-        self.checkpoint_manager.sleep_replicas()
+        # In-flight hybrid requests are aborted rather than drained (the manager has no quiesce RPC).
+        ray.get(manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
 
         reward = self._compute_reward_colocate(data)
         if self.config.actor_rollout_ref.rollout.free_cache_engine:
             self.checkpoint_manager.wake_up_replicas()
         self.checkpoint_manager.resume_generation_replicas()
-        servers = dict(zip(manager.server_addresses, manager.server_handles, strict=True))
-        ray.get(manager.global_load_balancer.add_servers.remote(servers))
+        ray.get(manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
         return reward
 
     def prepare_step(self) -> dict:
-        """Feed normally and observe group counts from the existing replay snapshot."""
+        """Observe the sampleable depth from the data actor without consuming."""
         metrics = super().prepare_step()
-        replay = self.replay_buffer
-        metrics["rollout/queue/sampleable_groups"] = replay.get_sampleable_count(self.global_steps, "train")
-        for name in ("pending", "running", "finished", "failure"):
-            metrics[f"rollout/queue/{name}_groups"] = len(getattr(replay, f"{name}_keys")["train"])
+        count = ray.get(self.streaming_dataloader.count_sampleable.remote(self.global_steps))
+        metrics["rollout/queue/sampleable_groups"] = count
         return metrics
 
     def _sample_training_batch(self, batch_size):
-        refill = self.replay_buffer.refill_fn
-        timeout_s = self.config.trainer.v1.colocate_async.get("request_timeout_s", DEFAULT_REQUEST_TIMEOUT_S)
-        deadline = time.monotonic() + timeout_s
-
-        def refill_before_deadline(num_prompts):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("colocate_async sampling exhausted its rollout refill deadline")
-            return refill(num_prompts)
-
-        self.replay_buffer.refill_fn = refill_before_deadline
-        try:
-            batch, metrics = super()._sample_training_batch(batch_size)
-        finally:
-            self.replay_buffer.refill_fn = refill
+        # The data actor enforces the colocate refill deadline (request_timeout_s) while serving this sample.
+        batch, metrics = super()._sample_training_batch(batch_size)
         tags = [tag for tag in batch.tags if not tag.get("is_padding", False)]
         metrics["rollout/trained_trajectories/retries"] = sum(tag.get("rollout_retries", 0) for tag in tags)
         metrics["rollout/trained_trajectories/retry_wait_s"] = sum(tag.get("rollout_retry_wait_s", 0) for tag in tags)

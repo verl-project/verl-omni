@@ -24,7 +24,7 @@ from omegaconf import OmegaConf
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.utils import need_reference_policy
-from verl.utils.device import auto_set_device, is_cuda_available
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
@@ -128,7 +128,7 @@ def _deprecate_v0_trainer(config) -> None:
     if uses_v1_trainer(config):
         warnings.warn(
             "The legacy (v0) diffusion trainer is deprecated and will be removed in a future release. "
-            "The V1 trainer (TransferQueue + ReplayBuffer) is the default since v0.3.0; launch "
+            "The V1 trainer (TransferQueue + StreamingDataloader) is the default since v0.3.0; launch "
             "`python -m verl_omni.trainer.main_diffusion_v1` to use it.",
             DeprecationWarning,
             stacklevel=2,
@@ -183,7 +183,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         and OmegaConf.select(config, "global_profiler.steps") is not None
         and len(OmegaConf.select(config, "global_profiler.steps")) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
         nsight_options = _resolve_controller_nsight_options(config)

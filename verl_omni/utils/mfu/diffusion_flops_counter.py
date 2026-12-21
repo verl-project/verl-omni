@@ -28,8 +28,8 @@ import warnings
 from typing import Any, Mapping, Optional, Sequence
 
 import torch
-from verl.utils.device import is_device_available
-from verl.utils.flops_counter import get_device_flops
+from verl.utils.distributed.device import is_device_available
+from verl.utils.profiler.flops_counter import get_device_flops
 
 __all__ = [
     "DiffusionModelFlops",
@@ -51,7 +51,7 @@ def get_device_peak_tflops() -> float:
 
     Honors the ``VERL_OMNI_DEVICE_FLOPS_TFLOPS`` env var as a manual
     override and otherwise falls back to upstream
-    :func:`verl.utils.flops_counter.get_device_flops`.
+    :func:`verl.utils.profiler.flops_counter.get_device_flops`.
     """
     raw = os.environ.get(_DEVICE_PEAK_OVERRIDE_ENV)
     if raw:
@@ -61,13 +61,13 @@ def get_device_peak_tflops() -> float:
                 return value
             warnings.warn(
                 f"{_DEVICE_PEAK_OVERRIDE_ENV}={raw!r} must be positive; falling back to "
-                "verl.utils.flops_counter.get_device_flops().",
+                "verl.utils.profiler.flops_counter.get_device_flops().",
                 stacklevel=2,
             )
         except ValueError:
             warnings.warn(
                 f"{_DEVICE_PEAK_OVERRIDE_ENV}={raw!r} is not a valid float; falling back to "
-                "verl.utils.flops_counter.get_device_flops().",
+                "verl.utils.profiler.flops_counter.get_device_flops().",
                 stacklevel=2,
             )
     # verl 0.9+ may call torch.cuda.get_device_name() on CPU-only hosts; pass device_name explicitly.
@@ -253,7 +253,7 @@ def read_latents(data: Any) -> tuple[Any, bool]:
 
 
 class DiffusionFlopsCounter:
-    """Diffusion-aware counterpart of ``verl.utils.flops_counter.FlopsCounter``."""
+    """Diffusion-aware counterpart of ``verl.utils.profiler.flops_counter.FlopsCounter``."""
 
     def __init__(self, architecture: Optional[str], transformer_config: Any):
         self.architecture = architecture

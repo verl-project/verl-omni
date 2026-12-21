@@ -14,7 +14,7 @@
 
 import os
 
-from verl.utils.fs import copy_to_local
+from verl.utils.misc.fs import copy_to_local
 
 __all__ = ["resolve_model_local_dir"]
 

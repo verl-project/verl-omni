@@ -13,8 +13,8 @@
 # limitations under the License.
 
 """CPU tests for ``OmniPPOTrainerColocateAsync``: registration,
-``_init_tokenizer`` wiring, and warmup flowing from the generic
-``trainer.v1.colocate_async`` key.
+``_init_tokenizer`` wiring, and warmup depth coming from the data actor's
+watermark rather than a trainer-side feed.
 """
 
 from pathlib import Path
@@ -25,8 +25,14 @@ import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
-from verl.trainer.ppo.v1.trainer_base import get_trainer_cls
+from verl.trainer.ppo.v1 import StreamingDataloaderAsyncActor
+from verl.trainer.ppo.v1.streaming_dataloader import (
+    StreamingDataloaderAsync,
+    create_streaming_dataloader_actor_cls,
+)
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
+from verl.trainer.utils.skip import SkipManager
 
 from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import (
     OmniPPOTrainerColocateAsync,
@@ -79,56 +85,86 @@ class TestOmniColocateAsyncInitTokenizer:
         assert to_dataclass.call_args.args[1] is OmniModelConfig
 
 
-class TestOmniColocateAsyncOnTrainBegin:
+class TestOmniColocateAsyncWarmup:
+    """Warmup is the data actor's watermark refill; the omni trainer inherits ``on_train_begin`` unchanged.
+
+    verl's ``StreamingDataloaderAsync`` reads the watermark from ``trainer.v1.<trainer_mode>``, i.e. the
+    ``omni_colocate_async`` block, and falls back to its default when the block is absent.
+    """
+
     @staticmethod
-    def _config(num_warmup_batches, skip_warmup=False):
-        # on_train_begin is inherited and reads trainer.v1.colocate_async.
-        # Warmup counting follows verl's _add_async_warmup_batches: prompts, not batches.
+    def _config(watermark_batches: int):
         return OmegaConf.create(
             {
-                "data": {"train_batch_size": 8, "gen_batch_size": 8},
-                "skip": {"rollout_tq": {"enable": skip_warmup}},
+                "data": {"train_batch_size": 8},
+                "algorithm": {},
+                "actor_rollout_ref": {"rollout": {"n": 2}},
                 "trainer": {
                     "v1": {
-                        "colocate_async": {"num_warmup_batches": num_warmup_batches},
+                        "trainer_mode": "omni_colocate_async",
+                        "omni_colocate_async": {"watermark_batches": watermark_batches},
+                        "sampler": {
+                            "max_off_policy_threshold": 8,
+                            "max_off_policy_strategy": "drop",
+                            "poll_interval": 2.0,
+                        },
                     }
                 },
             }
         )
 
     @staticmethod
-    def _make_trainer(config):
-        trainer = OmniPPOTrainerColocateAsync.__new__(OmniPPOTrainerColocateAsync)
-        trainer.config = config
-        # Set by PPOTrainer.__init__ in the real path; the __new__ shortcut skips it.
-        trainer._restored_tq_prompt_count = 0
-        return trainer
+    def _actor(config, monkeypatch, *, replay=None):
+        """Build verl's async data actor without a dataset; the test records what its refill dispatches."""
+        actor = StreamingDataloaderAsync.__new__(StreamingDataloaderAsync)
+        actor.config = config
+        actor.trainer_mode = config.trainer.v1.trainer_mode
+        actor.global_steps = 1
+        actor._init_replay_state(
+            max_off_policy_threshold=config.trainer.v1.sampler.max_off_policy_threshold,
+            max_off_policy_strategy=config.trainer.v1.sampler.max_off_policy_strategy,
+            sampler_kwargs={},
+            poll_interval=config.trainer.v1.sampler.poll_interval,
+        )
+        actor._init_refill_policy()
+        dispatched = []
+        actor._refill_exact = lambda count: dispatched.append(count) or count
+        if replay is not None:
+            skip = SimpleNamespace(is_enabled=lambda: True, is_async_replay_step=lambda step: replay)
+            monkeypatch.setattr(SkipManager, "skip_instances", {"rollout_tq": skip})
+        return actor, dispatched
 
-    def test_warmup_reads_generic_colocate_async_key(self):
-        trainer = self._make_trainer(self._config(num_warmup_batches=3))
+    def test_warmup_depth_is_the_actor_watermark_in_prompts(self, monkeypatch):
+        actor, dispatched = self._actor(self._config(watermark_batches=3), monkeypatch)
 
-        with patch.object(trainer, "_add_prompts_to_generate") as mock_add:
-            trainer.on_train_begin()
+        # 3 watermark batches of train_batch_size=8 at rollout.n=2 → one 24-prompt refill, nothing in flight.
+        assert actor.watermark_sessions == 48
+        assert actor._refill_to_watermark() == 24
+        assert dispatched == [24]
 
-        # 3 warmup batches of train_batch_size=8 → one 24-prompt submission.
-        mock_add.assert_called_once_with(24)
+    def test_former_warmup_batch_count_key_is_ignored(self, monkeypatch):
+        config = self._config(watermark_batches=3)
+        config.trainer.v1.omni_colocate_async = {"num_warmup_batches": 7}
 
-    def test_omni_key_if_present_is_ignored(self):
-        trainer = self._make_trainer(self._config(num_warmup_batches=2))
-        OmegaConf.update(trainer.config, "trainer.v1.omni_colocate_async.num_warmup_batches", 7)
+        actor, dispatched = self._actor(config, monkeypatch)
 
-        with patch.object(trainer, "_add_prompts_to_generate") as mock_add:
-            trainer.on_train_begin()
+        # The trainer-side warmup knob is gone with its feed; verl's default watermark (2 batches) applies.
+        assert actor.watermark_sessions == 32
+        assert actor._refill_to_watermark() == 16
+        assert dispatched == [16]
 
-        mock_add.assert_called_once_with(16)
+    @pytest.mark.parametrize(("replay", "expected"), [(True, []), (False, [16])], ids=["replay", "capture"])
+    def test_only_a_replay_mode_rollout_skip_suppresses_warmup(self, monkeypatch, replay, expected):
+        actor, dispatched = self._actor(self._config(watermark_batches=2), monkeypatch, replay=replay)
 
-    def test_skip_guard_disables_warmup(self):
-        trainer = self._make_trainer(self._config(num_warmup_batches=3, skip_warmup=True))
+        assert actor._refill_to_watermark() == (0 if replay else 16)
+        assert dispatched == expected
 
-        with patch.object(trainer, "_add_prompts_to_generate") as mock_add:
-            trainer.on_train_begin()
-
-        mock_add.assert_not_called()
+    def test_omni_trainer_adds_no_warmup_feed(self):
+        # The omni base only resets the watchdog there; the colocate subclass adds nothing.
+        assert OmniPPOTrainerColocateAsync.on_train_begin is OmniPPOTrainer.on_train_begin
+        assert not hasattr(OmniPPOTrainer, "_add_prompts_to_generate")
+        assert OmniPPOTrainerColocateAsync.prepare_step is PPOTrainer.prepare_step
 
 
 class TestOmniColocateAsyncConfig:
@@ -136,12 +172,27 @@ class TestOmniColocateAsyncConfig:
         trainer = OmniPPOTrainerColocateAsync(_compose_config())
 
         assert trainer.config.trainer.v1.trainer_mode == "omni_colocate_async"
-        assert trainer.config.trainer.v1.colocate_async.num_warmup_batches == 1
+        assert trainer.config.trainer.v1.colocate_async.watermark_batches == 2
         assert "omni_colocate_async" not in trainer.config.trainer.v1
         rollout = trainer.config.actor_rollout_ref.rollout
         assert rollout.nnodes == 0
         assert rollout.checkpoint_engine.backend == "naive"
         validate_config(trainer.config)
+
+    def test_composed_config_drives_verl_s_async_data_actor(self, monkeypatch):
+        trainer = OmniPPOTrainerColocateAsync(_compose_config())
+        config = trainer.config
+
+        # No omni actor subclass: verl's async actor resolves the mode block, which the composed omni
+        # config leaves absent, so its default watermark of two train batches applies.
+        actor_cls = create_streaming_dataloader_actor_cls(config)
+        assert actor_cls is StreamingDataloaderAsyncActor
+        assert issubclass(actor_cls.__ray_metadata__.modified_class, StreamingDataloaderAsync)
+        actor, dispatched = TestOmniColocateAsyncWarmup._actor(config, monkeypatch)
+        assert actor.watermark_sessions == 2 * config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+        assert actor.max_outstanding_groups is None
+        assert actor._refill_to_watermark() == 2 * config.data.train_batch_size
+        assert dispatched == [2 * config.data.train_batch_size]
 
     @pytest.mark.parametrize(
         ("overrides", "message"),

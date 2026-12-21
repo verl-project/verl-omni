@@ -25,7 +25,7 @@ from pathlib import Path
 
 import torch
 from diffusers import MiniMaxH3Transformer3DModel
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     destroy_distributed_environment,

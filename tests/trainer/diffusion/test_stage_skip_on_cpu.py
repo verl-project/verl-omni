@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -27,8 +28,8 @@ from omegaconf.errors import ConfigKeyError
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.utils.skip import SkipManager
-from verl.utils.skip.rollout_skip import RolloutTqSkip
+from verl.trainer.utils.skip import SkipManager
+from verl.trainer.utils.skip.rollout_skip import RolloutTqSkip
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
@@ -36,6 +37,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
 )
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloader
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.utils.skip import (
@@ -45,7 +47,7 @@ from verl_omni.utils.skip import (
     log_skip_summary,
     skip_stage_metrics,
 )
-from verl_omni.utils.skip.stage_skip import DiffusionRolloutSkip
+from verl_omni.utils.skip.stage_skip import DiffusionRolloutSkip, DiffusionRolloutTqSkip
 
 DUMP_DIR = "dump"
 COMPARE_SCRIPT = Path(__file__).parents[3] / "examples" / "stage_skip" / "compare_replay_metrics.py"
@@ -422,32 +424,47 @@ def test_log_skip_summary_logs_counters_only_when_enabled(tmp_path, reset_skip_m
     assert logged == [(3, {"skip/actor_update/calls": 1, "skip/actor_update/steps": 1})]
 
 
-def _tq_trainer(submitted: list) -> SimpleNamespace:
-    return SimpleNamespace(
-        _next_train_batch=lambda: {"uid": ["new-uid"]},
-        _submit_batch_to_rollout=submitted.append,
-    )
+def _tq_actor(dispatched: list) -> DiffusionStreamingDataloader:
+    """Sync data actor without a dataset: ``_execute_sample`` records the dispatch instead of rolling out."""
+
+    async def execute_sample(global_steps, batch_size, partition_id, prompts):
+        dispatched.append(batch_size)
+        return KVBatchMeta(partition_id=partition_id, keys=[], tags=[]), {}, 0
+
+    actor = DiffusionStreamingDataloader.__new__(DiffusionStreamingDataloader)
+    actor.trainer_mode = "sync"
+    actor._next_train_batch = lambda num_prompts: {"uid": ["new-uid"] * num_prompts}
+    actor._execute_sample = execute_sample
+    return actor
 
 
-def test_v1_submit_replays_rollout_tq_cache_instead_of_generating(tmp_path, reset_skip_manager, monkeypatch):
+def test_v1_sample_replays_rollout_tq_cache_instead_of_generating(tmp_path, reset_skip_manager, monkeypatch):
     skip = {"rollout_tq": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [1], "action": "cache"}}
-    config = make_config(tmp_path, skip=skip)
+    config = make_config(tmp_path, skip=skip, v1={"trainer_mode": "sync"})
     init_skip_manager(config)
     SkipManager.set_step(1)
     rollout_tq = SkipManager.skip_instances["rollout_tq"]
-    injected = []
-    monkeypatch.setattr(RolloutTqSkip, "load_dump_data", lambda self, **kwargs: injected.append(kwargs))
+    injected, captured = [], []
+    monkeypatch.setattr(
+        RolloutTqSkip,
+        "load_dump_data",
+        lambda self, **kwargs: injected.append(kwargs) or KVBatchMeta(partition_id="train", keys=[], tags=[]),
+    )
+    monkeypatch.setattr(DiffusionRolloutTqSkip, "prepare_data", lambda self, **kwargs: captured.append(kwargs["batch"]))
 
-    submitted = []
-    PolicyGradientDiffusionTrainerV1._add_batch_to_generate(_tq_trainer(submitted))
-    assert len(submitted) == 1 and injected == []  # cache miss: the prompts go to rollout
+    dispatched = []
+    actor = _tq_actor(dispatched)
+    batch, _, _ = asyncio.run(actor.sample(1, 1, "train"))
+    assert dispatched == [1] and injected == []  # cache miss: the prompts go to rollout
+    assert captured == [batch]  # ...and the sampled batch is dumped for the replay pass
 
     slot = rollout_tq._get_v1_inner_dir(1, 0)
     slot.mkdir(parents=True)
     (slot / rollout_tq.tq_batch_name).touch()
     (slot / rollout_tq.meta_name).touch()
-    PolicyGradientDiffusionTrainerV1._add_batch_to_generate(_tq_trainer(submitted))
-    assert len(submitted) == 1  # cache hit: no generation
+    asyncio.run(actor.sample(1, 1, "train"))
+    assert dispatched == [1]  # cache hit: no generation
+    assert captured == [batch]  # ...and the replayed batch is not dumped again
     assert injected[0]["new_prompt_uids"] == ["new-uid"]
 
 
@@ -460,6 +477,7 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     row_ids = {"a_0_0": 0, "a_1_0": 1, "b_0_0": 2, "b_1_0": 3}
     prompt_index = {"a": 0, "b": 1}
     injected = {}
+    injected_tags = []
 
     def kv_batch_get(keys, partition_id):
         return TensorDict({"row": torch.tensor([row_ids[key] for key in keys])}, batch_size=[len(keys)])
@@ -467,17 +485,28 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     def kv_batch_put(keys, partition_id, fields=None, tags=None):
         if fields is not None:
             injected.update(zip(keys, fields["row"].tolist(), strict=True))
+            injected_tags.extend(tags)
 
-    fake_tq = SimpleNamespace(kv_batch_get=kv_batch_get, kv_batch_put=kv_batch_put)
+    # verl's replay imports KVBatchMeta lazily, so the fake must be a module object.
+    fake_tq = ModuleType("transfer_queue")
+    fake_tq.KVBatchMeta = KVBatchMeta
+    fake_tq.kv_batch_get = kv_batch_get
+    fake_tq.kv_batch_put = kv_batch_put
     monkeypatch.setitem(sys.modules, "transfer_queue", fake_tq)
 
     storage_order = ["b_1_0", "a_0_0", "b_0_0", "a_1_0"]
-    tags = [{"gen_batch_seq": 0, "prompt_index": prompt_index[key[0]]} for key in storage_order]
+    # Every TQ trajectory row carries its model-version bounds; the replay shifts them by the step offset.
+    tags = [
+        {"gen_batch_seq": 0, "prompt_index": prompt_index[key[0]], "min_global_steps": 1, "max_global_steps": 1}
+        for key in storage_order
+    ]
     sampled = KVBatchMeta(partition_id="train", keys=storage_order, tags=tags)
     rollout_tq.prepare_data(step=1, batch=sampled, global_steps=1)
     rollout_tq.load_dump_data(step=1, new_prompt_uids=["x", "y"], n=2, global_steps=1)
 
     assert injected == {"x_0_0": 0, "x_1_0": 1, "y_0_0": 2, "y_1_0": 3}
+    assert [(tag["gen_batch_seq"], tag["prompt_index"]) for tag in injected_tags] == [(0, 0), (0, 0), (0, 1), (0, 1)]
+    assert [(tag["min_global_steps"], tag["max_global_steps"]) for tag in injected_tags] == [(1, 1)] * 4
 
 
 @pytest.mark.parametrize(("use_v1", "role"), [(False, "rollout"), (True, "rollout_tq")])

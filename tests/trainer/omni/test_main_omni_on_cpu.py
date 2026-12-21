@@ -186,7 +186,7 @@ class TestLoadTokenizerAndProcessor:
         mock_model_config.tokenizer = "tokenizer"
         mock_model_config.get_processor.return_value = "processor"
         monkeypatch.setattr(
-            "verl.utils.config.omega_conf_to_dataclass",
+            "verl.utils.misc.config.omega_conf_to_dataclass",
             lambda _cfg: mock_model_config,
         )
 

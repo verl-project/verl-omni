@@ -25,8 +25,7 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 from verl.protocol import DataProto
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
 from verl_omni.agent_loop.diffusion_agent_loop import (
@@ -45,6 +44,7 @@ from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloaderAsync
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
 
@@ -532,6 +532,10 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", put)
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", batch_put)
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "kv_list", lambda: {"train": tags})
+    # A stale group is evicted by the data actor's poll pass; mirror the queue's clear on the fake.
+    monkeypatch.setattr(
+        diffusion_agent_loop_tq.tq, "kv_clear", lambda *, partition_id, keys: [tags.pop(k, None) for k in keys]
+    )
     monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda value: value)
     worker._run_agent_loop = run_agent_loop
     await worker._run_prompt(
@@ -541,15 +545,21 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
         prompt_index=0,
     )
 
-    replay = ReplayBufferAsync(
-        trainer_mode="colocate_async",
-        trainer_config={},
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.trainer_mode = "colocate_async"
+    actor._init_replay_state(
         max_off_policy_threshold=threshold,
         max_off_policy_strategy="drop",
         sampler_kwargs={},
+        poll_interval=2.0,
     )
-    assert replay.get_sampleable_count(global_steps=5, partition_id="train") == expected_count
-    assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
+    sampleable, _, _ = actor.poll_once(5, "train", 0)
+    assert len(sampleable) == expected_count
+    if expected_count:
+        assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
+    else:
+        # The consuming poll evicts a stale group from the queue.
+        assert "sample" not in tags
 
 
 def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):

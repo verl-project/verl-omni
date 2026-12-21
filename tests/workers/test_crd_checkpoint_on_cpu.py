@@ -18,7 +18,7 @@ import torch
 from peft import LoraConfig
 from transformers import PretrainedConfig
 from verl.trainer.config import CheckpointConfig
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 from tests.workers.crd_fsdp_checkpoint import Engine, assert_adapter_updates
 

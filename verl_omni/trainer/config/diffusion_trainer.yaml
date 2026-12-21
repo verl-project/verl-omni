@@ -253,7 +253,7 @@ trainer:
   # Device to run training on (e.g., "cuda", "cpu")
   device: cuda
 
-  # Whether to use the V1 trainer (TransferQueue + ReplayBuffer architecture).
+  # Whether to use the V1 trainer (TransferQueue + streaming data actor architecture).
   # True by default since v0.3.0; False selects the deprecated legacy (v0)
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
@@ -362,7 +362,7 @@ trainer:
         # Window size for calculating average switch cost.
         switch_cost_window_size: 3
 
-    # Replay buffer sampling strategy.
+    # Data actor sampling strategy.
     sampler:
 
       # Maximum number of model versions a trajectory can span.
@@ -378,7 +378,7 @@ trainer:
       # Maximum replacement rounds for incomplete groups within one training sample call.
       max_incomplete_group_refill_rounds: 3
 
-      # ReplayBuffer TransferQueue poll cadence in seconds. null = auto: 0.05 in
+      # Data actor TransferQueue poll cadence in seconds. null = auto: 0.05 in
       # sync mode (sample() waits on this poll loop and the upstream 2.0s sleep
       # adds up to 2s of idle time per gen stage), 2.0 in separate_async mode.
       poll_interval: null
@@ -581,7 +581,7 @@ transfer_queue:
 skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
 
   # V0 diffusion rollout replay.
   rollout:

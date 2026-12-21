@@ -14,7 +14,7 @@
 
 """L1 CPU contracts for the optional SDE window seed in rollout config conversion."""
 
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.workers.config.diffusion.rollout import DiffusionRolloutConfig
 

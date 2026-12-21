@@ -26,8 +26,8 @@ import transfer_queue as tq
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.experimental.agent_loop import get_trajectory_info
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
-from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopWorker,
@@ -221,7 +221,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 logger.error("Session failed for uid=%s", uid, exc_info=error)
             # One put per prompt group instead of one per session: every TQ put
             # is a ZMQ roundtrip carrying the full image payload, and the
-            # replay buffer waits for the whole group anyway, so per-session
+            # data actor waits for the whole group anyway, so per-session
             # puts serialize the gen tail (64 -> 16 puts at rollout.n=4).
             if successes:
                 group_version = await self._write_trajectories_to_tq(

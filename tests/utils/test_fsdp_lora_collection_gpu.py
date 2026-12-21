@@ -22,7 +22,7 @@ from peft import LoraConfig
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
-from verl.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
 
 from verl_omni.utils.fsdp_utils import collect_lora_params
 

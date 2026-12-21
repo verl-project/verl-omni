@@ -94,7 +94,7 @@ except Exception as e:
     # are mutually exclusive, so probe the HCCL module before failing.
     if backend == "nccl":
         try:
-            from verl.utils.device import is_torch_npu_available
+            from verl.utils.distributed.device import is_torch_npu_available
 
             if is_torch_npu_available(check_device=True):
                 importlib.import_module("verl.checkpoint_engine.hccl_checkpoint_engine")

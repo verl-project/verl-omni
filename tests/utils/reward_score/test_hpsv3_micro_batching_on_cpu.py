@@ -29,12 +29,12 @@ def _load_module():
     if importlib.util.find_spec("verl") is None:
         verl = ModuleType("verl")
         verl_utils = ModuleType("verl.utils")
-        verl_device = ModuleType("verl.utils.device")
+        verl_device = ModuleType("verl.utils.distributed.device")
         verl_device.get_device_name = lambda: "cpu"
         stubs = {
             "verl": verl,
             "verl.utils": verl_utils,
-            "verl.utils.device": verl_device,
+            "verl.utils.distributed.device": verl_device,
         }
         sys.modules.update(stubs)
 

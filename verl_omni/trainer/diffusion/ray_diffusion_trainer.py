@@ -35,7 +35,7 @@ from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from verl import DataProto
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.plugin.platform import get_platform
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
@@ -43,15 +43,15 @@ from verl.single_controller.ray.base import create_colocated_worker_cls, split_r
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
 from verl.trainer.ppo.utils import Role, WorkerType, need_reference_policy
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
-from verl.utils.skip import SkipManager
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.trainer.utils.skip import SkipManager
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.logger.tracking import ValidationGenerationsLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.fs import find_latest_ckpt_path, should_save_ckpt_esi
+from verl.utils.misc.import_utils import load_class_from_fqn
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.rollout_media import (
     previews_from_batch,
@@ -1093,14 +1093,20 @@ class BaseRayDiffusionTrainer(ABC):
             self.reward_loop_manager.reward_loop_workers if self.enable_agent_reward_loop else None
         )
 
-        self.llm_server_manager = LLMServerManager.create(
-            config=self.config,
-            worker_group=None if self.separate else self.actor_rollout_wg,
-            rollout_resource_pool=None if self.separate else actor_rollout_resource_pool,
-        )
+        self.llm_server_manager = LLMServerManager.create(config=self.config)
+        pool = LLMServerManager.STANDALONE_POOL if self.separate else LLMServerManager.HYBRID_POOL
+        if self.separate:
+            ray.get(self.llm_server_manager.init_standalone_pool.remote(config=self.config))
+        else:
+            ray.get(
+                self.llm_server_manager.init_hybrid_pool.remote(
+                    worker_handles=self.actor_rollout_wg.workers,
+                    rollout_resource_pool=actor_rollout_resource_pool,
+                )
+            )
         self.async_rollout_manager = AgentLoopManager.create(
             config=self.config,
-            llm_client=self.llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(self.llm_server_manager, self.config),
             reward_loop_worker_handles=reward_loop_worker_handles,
         )
 
@@ -1108,7 +1114,7 @@ class BaseRayDiffusionTrainer(ABC):
         self.checkpoint_manager = CheckpointEngineManager(
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
+            rollout=RolloutPoolHandle(self.llm_server_manager, pool),
         )
 
         # sleep all replicas to load checkpoint
@@ -1130,7 +1136,7 @@ class BaseRayDiffusionTrainer(ABC):
                 self._save_checkpoint()
 
     def _save_checkpoint(self):
-        from verl.utils.fs import local_mkdir_safe
+        from verl.utils.misc.fs import local_mkdir_safe
 
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(
@@ -1375,7 +1381,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
         The light-weight advantage computation is done on the driver process.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -1807,7 +1813,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
         Online algorithms generate rollouts and compute rewards live.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -2078,7 +2084,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     @annotate_stage("old_log_prob")
     def _compute_ar_old_log_prob(self, batch: DataProto) -> tuple[DataProto, Optional[float]]:
-        from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 
         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
         # step 1: convert dataproto to tensordict.
@@ -2147,7 +2153,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
-        from verl.workers.utils.padding import left_right_2_no_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding
 
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -2454,7 +2460,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         AR and DiT may return batches with different batch sizes and shapes.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,

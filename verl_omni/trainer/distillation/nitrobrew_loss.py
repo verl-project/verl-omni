@@ -25,8 +25,8 @@ online-softmax; peak extra memory is O(N * C) per chunk instead of O(N * V).
 """
 
 import torch
-from verl.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 from verl.workers.config import DistillationConfig
+from verl.workers.engine.fsdp.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 
 _CHUNK_V: int = 1024
 

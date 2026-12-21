@@ -51,7 +51,7 @@ Design:
 import json
 import re
 
-from verl.utils.reward_score.math_verify import compute_score as _math_verify_score
+from verl.experimental.reward_loop.reward_score.geo3k import compute_score as _math_verify_score
 
 _ANGLE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:°|\^\\circ|\\circ)")
 _ANSWER_TAG_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)

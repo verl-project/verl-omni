@@ -19,7 +19,7 @@ FSDP Utilities
 ----------------
 
 VeRL-Omni's :mod:`verl_omni.utils.fsdp_utils` builds on
-:mod:`verl.utils.fsdp_utils` rather than reusing it verbatim.
+:mod:`verl.workers.engine.fsdp.utils.fsdp_utils` rather than reusing it verbatim.
 ``apply_fsdp2`` is adapted from upstream (the deltas are DIFF-marked: trainable
 ignored parameters fail fast, and wrap targets nested in ignored subtrees are
 skipped) so adapter-declared frozen subtrees stay unsharded.
@@ -73,7 +73,7 @@ See :class:`verl_omni.utils.vllm_omni.utils.OmniTensorLoRARequest` and
 Tracking Utilities
 ------------------
 
-VeRL-Omni reuses :mod:`verl.utils.tracking` and adds a helper to wrap validation
+VeRL-Omni reuses :mod:`verl.utils.logger.tracking` and adds a helper to wrap validation
 samples (images and videos) as ``wandb`` media before logging.
 
 .. autofunction:: verl_omni.utils.tracking.wrap_val_samples_for_wandb

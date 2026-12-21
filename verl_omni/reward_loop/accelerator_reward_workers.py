@@ -22,7 +22,7 @@ from typing import Any
 
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from verl.plugin.platform import get_platform
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 
 class _IndexedResourcePool:

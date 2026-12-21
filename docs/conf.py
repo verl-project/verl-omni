@@ -55,7 +55,6 @@ autosectionlabel_prefix_document = True
 suppress_warnings = ["ref.duplicate", "ref.myst"]
 
 autodoc_mock_imports = [
-    "verl.utils.vllm",
-    "verl.workers.rollout.vllm_rollout",
+    "verl.workers.rollout.vllm",
     "vllm_omni",
 ]

@@ -32,7 +32,7 @@ args=(
   data.max_response_length=3072
   data.filter_overlong_prompts=true
   actor_rollout_ref.model.model_type=omni_model
-  actor_rollout_ref.model.use_remove_padding=false
+  actor_rollout_ref.model.use_remove_padding=true
   actor_rollout_ref.actor.ppo_mini_batch_size=16
   actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1
   actor_rollout_ref.actor.use_dynamic_bsz=false
@@ -51,7 +51,7 @@ args=(
   actor_rollout_ref.actor.optim.use_precision_aware_optimizer=true
   # Offload FP32 Adam states and use precision-aware updates for the four-GPU actor.
   '+actor_rollout_ref.actor.optim.override_optimizer_config={optimizer_cpu_offload:true,optimizer_offload_fraction:1.0,overlap_cpu_optimizer_d2h_h2d:false}'
-  actor_rollout_ref.actor.megatron.use_remove_padding=false
+  actor_rollout_ref.actor.megatron.use_remove_padding=true
   actor_rollout_ref.actor.megatron.tensor_model_parallel_size=4
   actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1
   actor_rollout_ref.actor.megatron.context_parallel_size=1

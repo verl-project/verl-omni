@@ -10,7 +10,7 @@
 # Override pinned versions (defaults match pyproject.toml extras):
 #   docker build -f docker/Dockerfile.rocm -t verl-omni:rocm \
 #     --build-arg VLLM_VERSION=v0.33.0 \
-#     --build-arg VERL_GIT_REF=f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c .
+#     --build-arg VERL_GIT_REF=5e329f303d5a35ee6626137141befac52c0e8a06 .
 #
 # Run:
 #   docker run --device=/dev/kfd --device=/dev/dri --group-add video \

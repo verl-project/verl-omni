@@ -17,7 +17,7 @@ from typing import Optional
 
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.boogu_image_flow_grpo.common import (
     apply_boogu_text_cfg,

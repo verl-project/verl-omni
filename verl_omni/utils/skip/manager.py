@@ -26,10 +26,10 @@ from functools import wraps
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.trainer.ppo.utils import need_reference_policy
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.skip import SkipManager
-from verl.utils.skip.base_skip import SKIP_REGISTRY
-from verl.utils.skip.config import RolloutTqSkipConfig
+from verl.trainer.utils.skip import SkipManager
+from verl.trainer.utils.skip.base_skip import SKIP_REGISTRY
+from verl.trainer.utils.skip.config import RolloutTqSkipConfig
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.utils.skip.config import OmniSkipConfig
 from verl_omni.utils.skip.stage_skip import STAGE_SKIP_ROLES

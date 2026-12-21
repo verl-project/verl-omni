@@ -130,9 +130,10 @@ def run_diffusion_single_turn(init_config):
     """Run the shared GPU/NPU single-turn output assertions."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=init_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=init_config))
     agent_loop_manager = AgentLoopManager.create(
         config=init_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, init_config),
     )
 
     system_prompt = (

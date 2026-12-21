@@ -20,7 +20,7 @@ try:
 except ImportError:
     from vllm.lora.models import LoRAModel
 
-from verl.utils.vllm import VLLMHijack
+from verl.workers.rollout.vllm.patch.lora_patch import VLLMHijack
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm_omni.lora.manager import DiffusionLoRAManager, logger

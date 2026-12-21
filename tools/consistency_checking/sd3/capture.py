@@ -566,7 +566,7 @@ def actor(args, probe, identity: dict, manifest: dict, root: Path, weight_sha: s
     import torch
     import torch.distributed as dist
     from tensordict import TensorDict
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     rollout_root = args.rollout_root.resolve(strict=True)
     rollout_manifest = json.loads((rollout_root / "manifest.json").read_text())
