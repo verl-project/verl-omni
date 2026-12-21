@@ -358,23 +358,26 @@ class PromptEnhancerTaskRunnerBase:
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
         self.config = config
-        succeeded = False
-
-        def finish_tracking() -> None:
-            tracking = getattr(self.trainer, "logger", None)
-            if tracking is not None:
-                tracking.finish(exit_code=0 if succeeded else 1)
-
-        with _managed_services() as self._cleanup:
-            _init_transfer_queue(config.transfer_queue, self._cleanup)
-            self.trainer = PromptEnhancerTrainerSync(config)
-            self._cleanup.callback(finish_tracking)
-            self._cleanup.callback(self.trainer.close)
-            self._cleanup.callback(self.trainer.close_dataloaders)
+        with self._managed_trainer():
             self.trainer.init()
             self.init_agent_loop_manager()
             self.trainer.fit(self.agent_loop_manager)
-            succeeded = True
+
+    @contextmanager
+    def _managed_trainer(self) -> Iterator[None]:
+        def finish_tracking(exc_type, _exc, _tb) -> None:
+            tracking = getattr(self.trainer, "logger", None)
+            if tracking is not None:
+                tracking.finish(exit_code=0 if exc_type is None else 1)
+
+        # Keep tracking on the outer stack so even a failure in tq.close() affects the exit code.
+        with _managed_services() as run, _managed_services() as self._cleanup:
+            _init_transfer_queue(self.config.transfer_queue, self._cleanup)
+            self.trainer = PromptEnhancerTrainerSync(self.config)
+            run.push(finish_tracking)
+            self._cleanup.callback(self.trainer.close)
+            self._cleanup.callback(self.trainer.close_dataloaders)
+            yield
 
 
 PromptEnhancerTaskRunner = ray.remote(PromptEnhancerTaskRunnerBase)
