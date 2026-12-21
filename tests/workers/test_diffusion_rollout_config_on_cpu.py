@@ -34,7 +34,7 @@ def test_sde_window_seed_defaults_to_unset():
     assert config.algo.sde_window_seed is None
 
 
-def _windowed_rollout_config(sde_type: str, sde_window_range: list[int]) -> DiffusionRolloutConfig:
+def _windowed_rollout_config(sde_type: str, sde_window_range: list[int] | None) -> DiffusionRolloutConfig:
     return omega_conf_to_dataclass(
         {
             "name": "vllm_omni",
@@ -45,9 +45,10 @@ def _windowed_rollout_config(sde_type: str, sde_window_range: list[int]) -> Diff
     )
 
 
-def test_cps_window_reaching_final_step_is_rejected():
+@pytest.mark.parametrize("sde_window_range", [[0, 4], None])
+def test_cps_window_that_can_reach_final_step_is_rejected(sde_window_range):
     with pytest.raises(ValueError, match="final CPS denoising step"):
-        _windowed_rollout_config("cps", [0, 4])
+        _windowed_rollout_config("cps", sde_window_range)
 
 
 @pytest.mark.parametrize(("sde_type", "sde_window_range"), [("cps", [0, 3]), ("sde", [0, 4])])
