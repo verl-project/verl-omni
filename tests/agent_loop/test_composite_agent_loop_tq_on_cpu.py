@@ -14,6 +14,7 @@
 """CPU tests for the TransferQueue composite agent loop."""
 
 import asyncio
+import logging
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -335,6 +336,52 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
 
     assert status_tags == ["running", "failure"]
     assert cleared == [(["p0_0", "p0_1"], "ar")]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_publishes_failure_when_ar_clear_raises(monkeypatch, caplog):
+    worker = _make_worker(monkeypatch)
+    status_tags = []
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        status_tags.append(tag["status"])
+
+    async def fake_write_ar_rows(self, results, *, uid, validate, global_steps, prompt):
+        del self, results, uid, validate, global_steps, prompt
+
+    async def fake_write_diffusion(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("diffusion write failed")
+
+    async def fake_run_agent_loop(self, sampling_params, *, agent_name, validate, diffusion_n, **kwargs):
+        del self, sampling_params, agent_name, validate, kwargs
+        return _ar_output(score=1.0, trace_idx=0), [_diffusion_output(i) for i in range(diffusion_n)]
+
+    def fake_kv_clear(*, keys, partition_id):
+        del keys, partition_id
+        raise RuntimeError("clear failed")
+
+    worker._write_ar_rows = MethodType(fake_write_ar_rows, worker)
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
+    monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
+
+    with caplog.at_level(logging.ERROR, logger=composite_agent_loop_tq.logger.name):
+        await worker._run_prompt(
+            {"uid": "p0", "agent_name": "composite_single_turn_agent"},
+            {},
+            validate=False,
+            prompt_index=0,
+            trace_count=2,
+            images_per_trace=1,
+            rollout_base_seed=None,
+            global_steps=None,
+        )
+
+    assert status_tags == ["running", "failure"]
+    assert "Failed to clear AR rows for uid=p0" in caplog.text
+    assert "clear failed" in caplog.text
 
 
 @pytest.mark.asyncio

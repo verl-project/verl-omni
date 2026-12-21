@@ -242,10 +242,13 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         except Exception:
             logger.exception("Composite rollout failed for uid=%s", uid)
             if ar_written:
-                tq.kv_clear(
-                    keys=composite_ar_row_keys([uid], trace_count),
-                    partition_id=composite_ar_partition(partition_id),
-                )
+                try:
+                    tq.kv_clear(
+                        keys=composite_ar_row_keys([uid], trace_count),
+                        partition_id=composite_ar_partition(partition_id),
+                    )
+                except Exception:
+                    logger.exception("Failed to clear AR rows for uid=%s", uid)
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
 
     async def _run_trace(
