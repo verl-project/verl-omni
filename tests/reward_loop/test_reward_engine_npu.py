@@ -14,10 +14,37 @@
 """Ascend ports of the GPU visual-reward manager integration cases."""
 
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+
+_CANN_BATCH_INVARIANT_FLOOR = (9, 2, 0)
+
+
+def _cann_version() -> tuple[int, ...] | None:
+    """Return the installed CANN toolkit version, or None when its version file is absent."""
+    version_info = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")) / "version.info"
+    if not version_info.is_file():
+        return None
+    match = re.search(r"^version\s*=\s*(\d+(?:\.\d+)*)", version_info.read_text(), flags=re.MULTILINE)
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def _below_cann_floor(version: tuple[int, ...] | None) -> bool:
+    return version is not None and version < _CANN_BATCH_INVARIANT_FLOOR
+
+
+_CANN_VERSION = _cann_version()
+# vllm-ascend batch invariance calls set_deterministic_level(3), which CANN below the floor rejects.
+requires_cann_92 = pytest.mark.skipif(
+    _below_cann_floor(_CANN_VERSION),
+    reason=(
+        "vllm-ascend batch invariance needs CANN >= 9.2.0 for set_deterministic_level(3); found "
+        f"{'unknown' if _CANN_VERSION is None else '.'.join(map(str, _CANN_VERSION))}"
+    ),
+)
 
 
 @pytest.fixture(scope="module")
@@ -355,12 +382,14 @@ def _assert_reward_determinism(model_path: Path, *, num_replicas: int) -> None:
         )
 
 
+@requires_cann_92
 def test_deterministic_reward_reproducibility_single_replica_npu(npu_reward_checkpoint):
     """Port GPU deterministic reward scoring with one independent TP=2 replica."""
     _, model_path = npu_reward_checkpoint
     _assert_reward_determinism(model_path, num_replicas=1)
 
 
+@requires_cann_92
 def test_deterministic_reward_reproducibility_multi_replica_npu(npu_reward_checkpoint):
     """Port GPU deterministic reward scoring with two independent TP=1 replicas."""
     _, model_path = npu_reward_checkpoint

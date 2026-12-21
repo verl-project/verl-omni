@@ -8,6 +8,7 @@ For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, se
 
 * **Python**: Version >= 3.11
 * **CANN**: Version == 9.1.0
+  * Reward `full_determinism` additionally needs CANN >= 9.2.0; the NPU smoke skips its two determinism cases on 9.1.0.
 
 ## Install
 

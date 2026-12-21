@@ -472,12 +472,14 @@ def _write_offline_source(root: Path) -> None:
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(_SEED)
+        # attention_head_dim and rope_freq_dim keep the production geometry: vllm-omni's fused
+        # qkv+rope path routes NPU to MindIE, which rejects head_dim != 128.
         dit = MiniMaxH3Transformer3DModel(
             in_channels=_VIDEO_LATENT_CHANNELS,
             audio_in_channels=_AUDIO_LATENT_CHANNELS,
             hidden_size=64,
             num_attention_heads=2,
-            attention_head_dim=32,
+            attention_head_dim=128,
             num_layers=2,
             num_refiner_layers=1,
             ffn_dim=128,
@@ -485,7 +487,7 @@ def _write_offline_source(root: Path) -> None:
             freq_dim=64,
             time_embed_hidden_dim=64,
             time_embed_dim=32,
-            rope_freq_dim=4,
+            rope_freq_dim=16,
         )
         dit.save_pretrained(root / "transformer")
     _copy_tree(root / "transformer", root / "transformer_ref")
