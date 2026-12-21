@@ -1,6 +1,6 @@
 ---
 name: profile
-description: "Route a verl-omni profiling request to the right tool, recipe, and processes for the trainer actually being run — legacy diffusion (main_diffusion), diffusion V1 sync / separate_async (main_diffusion_v1), or Omni PPO V1 (main_omni). Use when asked to profile training or rollout, choose between nsys / npu / torch.profiler / torch_memory, decide which role and ranks to profile, or predict where trace artifacts will land."
+description: "Route a verl-omni profiling request to the right tool, recipe, and processes for the trainer actually being run — legacy diffusion (main_diffusion), diffusion V1 sync / colocate_async / separate_async (main_diffusion_v1), or Omni PPO V1 (main_omni). Use when asked to profile training or rollout, choose between nsys / npu / torch.profiler / torch_memory, decide which role and ranks to profile, or predict where trace artifacts will land."
 ---
 
 # Profile a run
@@ -27,7 +27,7 @@ support claims.
 | Entrypoint | Selected by | Step-based profiling support |
 | --- | --- | --- |
 | `main_diffusion` (legacy) | `main_diffusion` called directly, or `main_diffusion_v1` with an explicit `trainer.use_v1=False` — it falls back to the legacy trainer | All tools: `nsys` (incl. controller step-scoped capture), `torch`, `torch_memory`, `npu` |
-| `main_diffusion_v1` | `trainer.use_v1=True` (the default); mode `trainer.v1.trainer_mode` = `sync` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run; `torch_memory` unverified |
+| `main_diffusion_v1` | `trainer.use_v1=True` (the default); mode `trainer.v1.trainer_mode` = `sync` / `colocate_async` / `separate_async` | `torch`, `npu`, and `nsys` validated — `nsys` step-scopes the worker ranks; the controller report spans the whole run; `torch_memory` unverified. In `colocate_async` the rollout window ends at the actor handoff; read `profiler.md` before planning a capture |
 | `main_omni` (PPO V1) | every omni run except offline DPO (`algorithm.sample_source=offline` + `algorithm.trainer_type=direct_preference`) | `npu` documented (recipe 7); other tools come from upstream verl's PPO V1 — check `profiler.md` and the upstream guides before claiming them |
 
 Label every plan item **validated / unverified / unsupported**, and re-check

@@ -96,7 +96,7 @@ async def write_diffusion_trajectories_to_tq(
                 field[extra_key] = value
 
         # Non-tensor dataset fields forwarded as-is.
-        for non_tensor_key in ["reward_model", "data_source", "extra_info", "raw_prompt"]:
+        for non_tensor_key in ["reward_model", "reward_inputs", "data_source", "extra_info", "raw_prompt"]:
             if non_tensor_key in kwargs:
                 field[non_tensor_key] = kwargs[non_tensor_key]
 

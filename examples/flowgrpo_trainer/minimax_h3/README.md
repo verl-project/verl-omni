@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 11/27/2026
+Last updated: 12/18/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -11,7 +11,7 @@ with CLAP and ImageBind as the default rewards.
 | Platform | T2VA | FL2VA | Ref2VA |
 | --- | --- | --- | --- |
 | NVIDIA GPU | ✅ | ✅ | ✅ |
-| Ascend NPU | ✅ | — | — |
+| Ascend NPU | ✅ | ✅ (V1 sync) | ✅ (V1 sync) |
 | Cambricon MLU | ✅ | — | — |
 
 ## Install
@@ -331,6 +331,14 @@ bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh \
 This uses two replicas of eight shards; rollout TP remains four. The
 existing FlowGRPO reward and SDE-window defaults are unchanged.
 
+FL2VA and Ref2VA have V1-sync NPU launchers with the same environment
+variables as their GPU counterparts and the NPU settings of the T2VA recipe:
+`run_minimax_h3_fl2va_lora_v1_npu.sh` and
+`run_minimax_h3_ref2va_lora_v1_npu.sh`. Both default to 16 NPUs with
+`ROLLOUT_TP=4`. On Atlas A5, 8 NPUs with `ROLLOUT_TP=2` are enough: set
+`NUM_GPUS=8 ROLLOUT_TP=2` for the FL2VA launcher and `N_GPUS=8 ROLLOUT_TP=2`
+for the Ref2VA launcher, which reads a different variable.
+
 ### Cambricon MLU
 
 ```bash
@@ -345,8 +353,10 @@ one node with eight MLU devices. It uses Actor `native`, rollout `TORCH_SDPA`,
 and Actor parameter offload. For the V0 trainer, use `run_minimax_h3_t2va_lora_mlu.sh` with the same
 environment variables.
 
-The launchers default to online W&B logging. Set `WANDB_MODE=offline` to keep
-metrics local. Checkpoints and logs are written under
+The launchers default to online W&B logging, except the Ref2VA launchers
+(`run_minimax_h3_ref2va_lora.sh` and `run_minimax_h3_ref2va_lora_v1_npu.sh`),
+which default to offline. Set `WANDB_MODE` to override either. Checkpoints and
+logs are written under
 `outputs/<launcher-name>/` unless `OUTPUT_DIR` is set.
 
 ## Default configuration

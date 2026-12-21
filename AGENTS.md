@@ -39,16 +39,17 @@ Do not open one-off PRs for tiny edits (single typo, isolated style change, one 
 
 Never edit CI or repository infrastructure — `.github/workflows/`,
 `.github/actions/`, `.github/CODEOWNERS`, and PR/issue templates — unless the
-user explicitly asks for that exact change in the current session. If a task seems
-to require it, stop and ask instead. The Lint workflow also rejects a PR that mixes changes
-to the checks (`tests/special_sanity/`, workflows, pre-commit and lint configuration) with
-implementation changes under `verl_omni/` or `examples/`; a pin bump or a PR titled `refactor` is the
-exception, provided its Ruff, mypy and pytest configuration stay unchanged
-([PR lint checks](docs/contributing/pr_lint_checks.md)).
+user explicitly asks for that exact change in the current session; otherwise stop
+and ask. The Lint workflow also rejects a PR that mixes changes to the checks
+(`tests/special_sanity/`, workflows, pre-commit and lint configuration) with
+implementation under `verl_omni/` or `examples/`; a pin bump or a PR titled
+`refactor` is the exception, provided its Ruff, mypy and pytest configuration stay
+unchanged, and a brand-new `tests/special_sanity/{check,test}_*.py` file is not a
+check change ([PR lint checks](docs/contributing/pr_lint_checks.md)).
 
-The agent-instruction layer itself — `AGENTS.md`/`CLAUDE.md` and `.agents/`
-(rules and skills) — follows the same rule: edit it only when the user explicitly
-asks for that change, then follow
+The agent-instruction layer — `AGENTS.md`/`CLAUDE.md` and `.agents/` (rules and
+skills) — follows the same rule: edit it only when the user explicitly asks for
+that change, then follow
 [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md).
 
 The checks are protected the same way. When a pre-commit hook, a
@@ -87,7 +88,7 @@ yours beside it, following its layout. Homes that are easy to miss:
 | -------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Model kernels, modeling patches                                | `verl_omni/models/` — per model source, matching the sibling module's surface          |
 | Importable helper the trainer, a worker or an agent loop needs | `verl_omni/tools/` — the shared core cannot import a pipeline package                  |
-| Standalone CLI, diagnostic or consistency tool                 | repo-root `tools/` with a README at its folder — `examples/` holds launch recipes only |
+| Standalone CLI, diagnostic or consistency tool                 | repo-root `tools/<tool>/` with its own README — `examples/` holds launch recipes only |
 | Runnable training recipe                                       | `examples/<algo>_trainer/<model>/`                                                     |
 
 ### PR title format

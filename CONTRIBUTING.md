@@ -47,6 +47,9 @@ runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
 baseline semantics, and checker regression command.
 
+The test workflows start only after a maintainer applies a CI label such as
+`ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
+
 ## Testing
 
 Our test suites run on GitHub Actions. Check these [workflows](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) for details.

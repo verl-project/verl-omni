@@ -15,9 +15,13 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 
 # Number of lines to check
 NUM_LINES = 5
+
+OVERVIEW_HEADING = "### What does this PR do?"
+HEADING = re.compile(r"^ {0,3}#{1,3}\s")
 
 
 # Custom exception types for clear error handling
@@ -64,11 +68,32 @@ def load_pr_body(event_path):
         raise PRBodyLoadError(f"Failed to read PR body from {event_path}: {e}") from e
 
 
+def overview_content(body, template_lines):
+    """
+    Return the overview section's non-blank lines that are not template text,
+    or None when the section is absent. Subheadings deeper than level 3 stay part of the overview.
+    """
+    lines = body.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == OVERVIEW_HEADING), None)
+    if start is None:
+        return None
+    content = []
+    for line in lines[start + 1 :]:
+        if HEADING.match(line):
+            break
+        text = line.strip()
+        if text and text not in template_lines:
+            content.append(text)
+    return content
+
+
 def check_pr_description(body, template_lines):
     """
-    Compare the first NUM_LINES lines of the PR body to the template lines.
-    If they match exactly, the placeholder was not modified.
+    Fail on an empty body, on an unchanged template head, or on an overview section
+    that holds nothing but the template placeholder.
     """
+    if not body.strip():
+        raise PRDescriptionError("The PR description is empty. Fill in the '### What does this PR do?' section.")
     pr_lines = body.splitlines(keepends=True)
     pr_first = [x.strip() for x in pr_lines[:NUM_LINES]]
     if pr_first == template_lines:
@@ -76,9 +101,14 @@ def check_pr_description(body, template_lines):
             "It looks like you haven't updated the '### What does this PR do?' section. Please replace "
             "the placeholder text with a concise description of what your PR does."
         )
-    else:
-        print(pr_first)
-        print(template_lines)
+    content = overview_content(body, template_lines)
+    if content == []:
+        raise PRDescriptionError(
+            "The '### What does this PR do?' section holds only the template placeholder. Please replace "
+            "the placeholder text with a concise description of what your PR does."
+        )
+    print(pr_first)
+    print(template_lines)
 
 
 def main():

@@ -15,6 +15,10 @@ trainer drives them through a unified RPC layer.
    verl_omni.workers.engine.fsdp.diffusers_impl.DiffusersFSDPEngine
    verl_omni.workers.engine.lora_adapter_mixin.LoRAAdapterMixin
    verl_omni.workers.engine.fsdp.diffusers_impl.PPODiffusersFSDPEngine
+   verl_omni.workers.engine.fsdp.diffusers_impl.DPODiffusersFSDPEngine
+   verl_omni.workers.engine.fsdp.diffusers_impl.NFTDiffusersFSDPEngine
+   verl_omni.workers.engine.fsdp.diffusers_impl.CompositeFSDPEngine
+   verl_omni.workers.engine.fsdp.diffusers_impl.CompositeARFSDPEngineWithLMHead
    verl_omni.workers.config.DiffusionModelConfig
    verl_omni.workers.config.DiffusionActorConfig
    verl_omni.workers.config.FSDPDiffusionActorConfig
@@ -73,6 +77,47 @@ and adds PPO forward/backward and batch I/O helpers.
              get_data_parallel_rank, get_data_parallel_size, get_data_parallel_group,
              save_checkpoint, load_checkpoint, get_per_tensor_param,
              to, disable_adapter
+
+Direct-Preference FSDP Engines
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:class:`~verl_omni.workers.engine.fsdp.diffusers_impl.DPODiffusersFSDPEngine`
+serves offline and online diffusion DPO. Like the engines above it dispatches
+the adapter's ``prepare_model_inputs`` hook and the model's ``forward``; it
+builds its pair inputs and outputs inside the subclass and dispatches none
+of the four hooks listed below.
+:class:`~verl_omni.workers.engine.fsdp.diffusers_impl.NFTDiffusersFSDPEngine`
+serves forward-process direct-preference objectives (DiffusionNFT, DGPO, CRD,
+AWM, DiffusionART) and dispatches the four adapter hooks
+(``prepare_training_inputs``, ``prepare_model_outputs``,
+``prepare_loss_inputs``, ``forward_reference``) from ``forward_step``.
+
+.. autoclass:: verl_omni.workers.engine.fsdp.diffusers_impl.DPODiffusersFSDPEngine
+   :members: initialize, forward_step,
+             prepare_model_inputs, prepare_model_outputs, forward_backward_batch
+
+.. autoclass:: verl_omni.workers.engine.fsdp.diffusers_impl.NFTDiffusersFSDPEngine
+   :members: initialize, forward_step,
+             prepare_model_inputs, prepare_model_outputs, forward_backward_batch
+
+Composite FSDP Engines
+~~~~~~~~~~~~~~~~~~~~~~
+
+Composite (DualGRPO) training updates an autoregressive text encoder and a
+diffusion DiT on one worker.
+:class:`~verl_omni.workers.engine.fsdp.diffusers_impl.CompositeFSDPEngine`
+delegates to the two backends and alternates their stages through
+``next_stage``;
+:class:`~verl_omni.workers.engine.fsdp.diffusers_impl.CompositeARFSDPEngineWithLMHead`
+is the AR side, built on verl's ``FSDPEngineWithLMHead`` with pipeline setup
+through ``DiffusionModelARBase``.
+
+.. autoclass:: verl_omni.workers.engine.fsdp.diffusers_impl.CompositeFSDPEngine
+   :members: initialize, next_stage,
+             forward_backward_batch, train_batch, infer_batch,
+             save_checkpoint, load_checkpoint
+
+.. autoclass:: verl_omni.workers.engine.fsdp.diffusers_impl.CompositeARFSDPEngineWithLMHead
 
 LoRA Adapter Mixin
 ~~~~~~~~~~~~~~~~~~
