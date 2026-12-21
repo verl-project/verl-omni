@@ -45,6 +45,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, wait_for_agent_rpcs
 from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, get_collate_fn
+from verl_omni.utils.skip.manager import upstream_skip_config
 from verl_omni.workers.config.reward import named_streaming_enabled
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
 
@@ -287,7 +288,7 @@ class DiffusionStreamingDataloader(_DiffusionDataloaderMixin, StreamingDataloade
                 config.trainer.v1.trainer_mode, sampler_cfg.get("poll_interval", None)
             )
         super().__init__(
-            config=config,
+            config=upstream_skip_config(config),
             tokenizer=tokenizer,
             processor=processor,
             llm_client=llm_client,
@@ -398,7 +399,7 @@ class DiffusionStreamingDataloaderAsync(_DiffusionDataloaderMixin, StreamingData
             mode_cfg.watermark_batches = resolve_watermark_batches(mode_cfg)
         self._sample_refill_deadline: float | None = None
         super().__init__(
-            config=config,
+            config=upstream_skip_config(config),
             tokenizer=tokenizer,
             processor=processor,
             llm_client=llm_client,

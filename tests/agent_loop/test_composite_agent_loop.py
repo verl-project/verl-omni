@@ -33,9 +33,9 @@ import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopManager
+from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 
 from ..utils.gpu_test_topology import empty_gpu_cache, resolve_diffusion_agent_loop_gpu_topology
 

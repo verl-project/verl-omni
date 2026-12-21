@@ -45,6 +45,13 @@ class DiffusionOutput(BaseModel):
     """Extra fields for dynamic addition."""
 
 
+class OmniLLMServerManager(LLMServerManager):
+    """verl's manager for the ``vllm_omni`` replica.
+
+    Defined in the module that registers the replica, so the manager actor imports it.
+    """
+
+
 class DiffusionLLMServerManager(LLMServerManager):
     """Include diffusion SP ranks without changing verl's rollout lifecycle."""
 

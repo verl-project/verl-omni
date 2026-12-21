@@ -424,6 +424,37 @@ def test_diffusion_trainers_select_local_manager(module_name):
     assert trainer.LLMServerManager is DiffusionLLMServerManager
 
 
+def test_manager_classes_live_in_the_module_that_registers_the_vllm_omni_replica():
+    from verl.workers.rollout.llm_server import LLMServerManager
+    from verl.workers.rollout.replica import get_rollout_replica_class
+
+    from verl_omni.workers.rollout import replica as replica_module
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniReplica
+
+    # verl creates the manager as a Ray actor, which unpickles the class by reference: only a
+    # class defined in the registering module makes that actor import it and resolve "vllm_omni".
+    for manager_class in (replica_module.OmniLLMServerManager, replica_module.DiffusionLLMServerManager):
+        assert manager_class.__module__ == replica_module.__name__
+    assert get_rollout_replica_class("vllm_omni") is vLLMOmniReplica
+    inherited = replica_module.OmniLLMServerManager
+    for name in ("STANDALONE_POOL", "HYBRID_POOL"):
+        assert getattr(inherited, name) is getattr(LLMServerManager, name)
+    # Classmethods bind on every access; the functions are verl's and none is overridden.
+    for name in ("create", "build_client"):
+        assert name not in inherited.__dict__
+        assert getattr(inherited, name).__func__ is getattr(LLMServerManager, name).__func__
+
+
+@pytest.mark.parametrize("module_name", ["trainer_base", "ray_omni_trainer_separate_async"])
+def test_omni_trainers_select_local_manager(module_name):
+    import importlib
+
+    from verl_omni.workers.rollout.replica import OmniLLMServerManager
+
+    trainer = importlib.import_module(f"verl_omni.trainer.omni.{module_name}")
+    assert trainer.LLMServerManager is OmniLLMServerManager
+
+
 def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
     """Generate a deploy config for a two-stage AR pipeline (Thinker-like)."""
     fake_self = types.SimpleNamespace(

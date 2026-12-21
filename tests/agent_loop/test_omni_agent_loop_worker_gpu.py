@@ -38,13 +38,13 @@ import ray
 from omegaconf import DictConfig, open_dict
 from PIL import Image
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from tests.smoke_rendezvous import configure_gloo_file_store
 from tests.special_e2e.build_qwen3_omni_tiny_random import ensure_tiny_qwen3_omni_checkpoint
 from tests.utils.gpu_test_topology import empty_gpu_cache, enabled_gpu_count, resolve_requested_num_gpus
 from verl_omni.agent_loop.omni_agent_loop import OmniAgentLoopManager, OmniAgentLoopWorker
 from verl_omni.tools.trajectory import resolve_run_dir
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 
 def _register_vllm_omni_rollout_on_ray_worker() -> None:

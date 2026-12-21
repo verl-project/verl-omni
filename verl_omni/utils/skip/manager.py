@@ -35,7 +35,7 @@ from verl_omni.utils.skip.config import OmniSkipConfig
 from verl_omni.utils.skip.stage_skip import STAGE_SKIP_ROLES
 from verl_omni.workers.config.reward import streaming_reward_enabled
 
-__all__ = ["annotate_stage", "init_skip_manager"]
+__all__ = ["annotate_stage", "init_skip_manager", "upstream_skip_config"]
 
 
 def annotate_stage(role: str) -> Callable:
@@ -81,11 +81,7 @@ def init_skip_manager(config: DictConfig) -> None:
     if not use_v1 and OmegaConf.select(config, "skip.rollout_tq.enable", default=False):
         raise ValueError("skip.rollout_tq requires trainer.use_v1=true. Use skip.rollout on V0.")
 
-    upstream_config = OmegaConf.create(config)
-    for role in ("rollout", "async_rollout"):
-        if role in upstream_config.skip:
-            with open_dict(upstream_config.skip):
-                del upstream_config.skip[role]
+    upstream_config = upstream_skip_config(config)
     rollout_config = OmegaConf.select(config, "skip.rollout")
     rollout = None
     if rollout_config is not None:
@@ -106,6 +102,26 @@ def init_skip_manager(config: DictConfig) -> None:
         if stage_config.enable:
             SkipManager.skip_instances[role] = SKIP_REGISTRY[role](stage_config, config)
     _check_skip_conflicts(config)
+
+
+def upstream_skip_config(config: DictConfig) -> DictConfig:
+    """Copy ``config`` without the verl-omni-only ``skip`` keys that verl's schema rejects.
+
+    Args:
+        config: The whole trainer config; a missing ``skip`` block is copied as is.
+
+    Returns:
+        A copy of ``config`` with ``skip.rollout`` and ``skip.async_rollout`` dropped; ``config``
+        itself is left untouched.
+    """
+    upstream_config = OmegaConf.create(config)
+    skip = OmegaConf.select(upstream_config, "skip")
+    if skip is not None:
+        for role in ("rollout", "async_rollout"):
+            if role in skip:
+                with open_dict(skip):
+                    del skip[role]
+    return upstream_config
 
 
 def _check_skip_conflicts(config: DictConfig) -> None:

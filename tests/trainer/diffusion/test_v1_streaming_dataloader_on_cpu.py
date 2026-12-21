@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
@@ -472,3 +472,50 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
         await actor._execute_sample(1, 1, "train", None)
     worker._write_trajectories_to_tq.assert_not_awaited()
     assert "broken" in queue.items["train"]
+
+
+def test_upstream_skip_config_strips_the_v0_rollout_keys():
+    from omegaconf.errors import ConfigKeyError
+    from verl.trainer.utils.skip import SkipManager
+
+    from verl_omni.utils.skip.manager import upstream_skip_config
+
+    cfg = _make_config(drop_incomplete_groups=False)
+    cfg.trainer.use_v1 = True
+    cfg.skip = {
+        "rollout": {"enable": False, "steps": []},
+        "rollout_tq": {"enable": False},
+        "async_rollout": {"enable": False},
+    }
+    # verl's strict schema rejects the V0 keys the diffusion config still carries.
+    with pytest.raises(ConfigKeyError, match="rollout"):
+        SkipManager.init(cfg)
+    SkipManager.init(upstream_skip_config(cfg))
+    assert SkipManager.config.rollout_tq is not None
+    assert not hasattr(SkipManager.config, "rollout")
+    # The actor keeps the full config for its own readers; only the copy handed to verl loses the keys.
+    assert "rollout" in cfg.skip and "async_rollout" in cfg.skip
+    assert cfg.skip.rollout_tq.enable is False
+
+
+@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async"])
+def test_data_actors_hand_verl_the_skip_block_without_the_v0_rollout_keys(monkeypatch, trainer_mode):
+    cls = DiffusionStreamingDataloader if trainer_mode == "sync" else DiffusionStreamingDataloaderAsync
+    received = {}
+
+    class _Stop(BaseException):
+        pass
+
+    def verl_init(self, *, config, **kwargs):
+        received["config"] = config
+        raise _Stop
+
+    monkeypatch.setattr(StreamingDataloader, "__init__", verl_init)
+    monkeypatch.setattr(StreamingDataloaderAsync, "__init__", verl_init)
+    config = _make_config(drop_incomplete_groups=False, trainer_mode=trainer_mode)
+    with open_dict(config):
+        config.skip = {"rollout": {"enable": False}, "rollout_tq": {"enable": False}}
+    with pytest.raises(_Stop):
+        cls(config=config, tokenizer=None, processor=None)
+    assert "rollout" not in received["config"].skip
+    assert "rollout_tq" in received["config"].skip

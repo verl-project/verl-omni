@@ -51,7 +51,6 @@ from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
-from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 from verl_omni.trainer.distillation.self_distillation import (
@@ -69,6 +68,7 @@ from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 __all__ = ["OmniPPOTrainer"]
 
