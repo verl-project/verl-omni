@@ -87,8 +87,16 @@ def test_ascend_expert_dispatch_is_local_to_the_selected_thinker(monkeypatch):
     assert experts(hidden, torch.tensor([[0, 1]]), torch.tensor([[0.5, 0.5]])) is hidden
 
 
-@pytest.mark.parametrize("option,enabled", [(None, False), ("grouped_mm", False), ("ascend_grouped_mm", True)])
-def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch, option, enabled):
+@pytest.mark.parametrize(
+    "option,expected_target",
+    [
+        (None, None),
+        ("ascend_grouped_mm", "ascend"),
+        ("grouped_mm", "grouped_mm"),
+        ("frozen_grouped_mm", "frozen_grouped_mm"),
+    ],
+)
+def test_configure_model_dispatches_experts_implementation_only_when_requested(monkeypatch, option, expected_target):
     from verl_omni.models.transformers import qwen3_omni
 
     text_model = object()
@@ -99,10 +107,14 @@ def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch,
         set_input_embeddings=lambda _: None,
     )
     module = SimpleNamespace(thinker=thinker, talker=object())
-    enable_experts = Mock()
-    enable_text_fusions = Mock()
-    monkeypatch.setattr(qwen3_omni, "enable_ascend_grouped_mm", enable_experts)
-    monkeypatch.setattr(qwen3_omni, "enable_ascend_rmsnorm_rope", enable_text_fusions)
+    enable_ascend = Mock()
+    enable_ascend_fusions = Mock()
+    enable_grouped = Mock()
+    enable_frozen = Mock()
+    monkeypatch.setattr(qwen3_omni, "enable_ascend_grouped_mm", enable_ascend)
+    monkeypatch.setattr(qwen3_omni, "enable_ascend_rmsnorm_rope", enable_ascend_fusions)
+    monkeypatch.setattr(qwen3_omni, "enable_grouped_mm", enable_grouped)
+    monkeypatch.setattr(qwen3_omni, "enable_frozen_grouped_mm", enable_frozen)
 
     result = Qwen3OmniThinkerAdapter.configure_model(
         module, SimpleNamespace(override_config={"experts_implementation": option}, true_on_policy=False)
@@ -110,14 +122,33 @@ def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch,
     assert result is module
     assert result.forward is thinker.forward
     assert not hasattr(result, "talker")
-    assert enable_experts.call_args_list == ([call(text_model)] if enabled else [])
-    assert enable_text_fusions.call_args_list == ([call()] if enabled else [])
+    assert enable_ascend.call_args_list == ([call(text_model)] if expected_target == "ascend" else [])
+    assert enable_ascend_fusions.call_args_list == ([call()] if expected_target == "ascend" else [])
+    assert enable_grouped.call_args_list == ([call(text_model)] if expected_target == "grouped_mm" else [])
+    assert enable_frozen.call_args_list == ([call(text_model)] if expected_target == "frozen_grouped_mm" else [])
 
 
-def test_prepare_megatron_config_rejects_ascend_grouped_mm():
-    model_config = SimpleNamespace(override_config={"experts_implementation": "ascend_grouped_mm"})
+@pytest.mark.parametrize("option", ["ascend_grouped_mm", "grouped_mm", "frozen_grouped_mm"])
+def test_configure_model_rejects_fsdp_experts_implementation_under_true_on_policy(option):
+    thinker = SimpleNamespace(
+        model=object(),
+        forward=lambda: None,
+        get_input_embeddings=lambda: None,
+        set_input_embeddings=lambda _: None,
+    )
+    module = SimpleNamespace(thinker=thinker, talker=object())
 
-    with pytest.raises(ValueError, match="ascend_grouped_mm requires the FSDP or FSDP2 engine"):
+    with pytest.raises(ValueError, match="true_on_policy is incompatible"):
+        Qwen3OmniThinkerAdapter.configure_model(
+            module, SimpleNamespace(override_config={"experts_implementation": option}, true_on_policy=True)
+        )
+
+
+@pytest.mark.parametrize("option", ["ascend_grouped_mm", "grouped_mm", "frozen_grouped_mm"])
+def test_prepare_megatron_config_rejects_fsdp_experts_implementations(option):
+    model_config = SimpleNamespace(override_config={"experts_implementation": option})
+
+    with pytest.raises(ValueError, match=f"{option} requires the FSDP or FSDP2 engine"):
         Qwen3OmniThinkerAdapter.prepare_megatron_config(model_config, None)
 
 

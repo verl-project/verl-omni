@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -28,6 +28,24 @@ defaults and accept CLI overrides.
 The following sections describe the **NExT-QA VeOmni NPU**, **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
 their dependency prerequisites and validation limits. For model-adapter development, see the
 [Megatron integration notes](../../../docs/contributing/integrating_an_omni_model.md#21-megatron-training-adapters).
+
+## Optional FSDP2 GPU MoE expert kernels
+
+FSDP2 GPU recipes default to Transformers' eager MoE experts loop. To accelerate
+the 128-expert Thinker MoE layers on GPUs with `torch.nn.functional.grouped_mm`
+/ `torch._grouped_mm`, pass an `override_config.experts_implementation` override:
+
+- `+actor_rollout_ref.model.override_config.experts_implementation=grouped_mm` —
+  switches the Thinker experts to Transformers' `grouped_mm` implementation
+  (full-parameter or LoRA training).
+- `+actor_rollout_ref.model.override_config.experts_implementation=frozen_grouped_mm` —
+  targets LoRA runs with frozen MoE expert weights: uses vLLM `fused_experts`
+  for no-grad BF16 passes (`old_log_prob` / `ref`) when available and a 2-GEMM
+  algebraic backward saving only `gate_up` (~2.6x lower MoE activation memory),
+  falling back to `grouped_mm` when expert parameters require gradients.
+
+Both options are incompatible with `actor_rollout_ref.model.true_on_policy=true`
+and Megatron recipes.
 
 ## NExT-QA with VeOmni on Ascend NPU
 
