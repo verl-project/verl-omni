@@ -516,6 +516,69 @@ async def test_failed_orphan_row_clear_is_retried_and_flushed_at_teardown(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["write_error", "cancel"])
+async def test_abort_clears_rows_of_a_prompt_that_left_the_queue(monkeypatch, trigger):
+    fake_tq = FakeTQClient().install(monkeypatch)
+    put = fake_tq.async_put
+    clear_samples = fake_tq.async_clear_samples
+    clear_fails = False
+    uid = ""
+    second_put = asyncio.Event()
+
+    async def remove_prompt_then_break_second_put(data, metadata, **kwargs):
+        if "rm_scores" in data.keys():
+            return await put(data, metadata, **kwargs)
+        fake_tq.async_clear_samples = clear_samples
+        await tq.async_kv_clear(keys=uid, partition_id="train")
+        fake_tq.async_clear_samples = flaky_clear
+        if trigger == "write_error":
+            raise RuntimeError("injected storage put failure")
+        second_put.set()
+        await asyncio.Future()
+
+    async def flaky_clear(metadata):
+        if clear_fails:
+            raise ConnectionError("clear failed")
+        await clear_samples(metadata)
+
+    async def mixed_sig(self, sampling_params, *, session_id, **kwargs):
+        return _output(step=1, reward=1.0 if session_id == 0 else None)
+
+    async def run_until_abort(prompt_uid):
+        nonlocal uid
+        uid = prompt_uid
+        fake_tq.seed_prompt(uid, step=1)
+        if trigger == "write_error":
+            await _run(worker, uid)
+            return
+        second_put.clear()
+        task = asyncio.create_task(_run(worker, uid))
+        await _wait(second_put)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await _bounded(task)
+
+    fake_tq.async_put = remove_prompt_then_break_second_put
+    fake_tq.async_clear_samples = flaky_clear
+    worker = _make_worker(mixed_sig, n=2)
+    try:
+        await run_until_abort("p1")
+        assert fake_tq.tags() == {} and not worker._unresolved_publications
+
+        clear_fails = True
+        await run_until_abort("p2")
+        assert _rows(fake_tq, "p2") == ["p2_0_0", "p2_1_0"] and ("train", "p2") in worker._unresolved_publications
+        clear_fails = False
+        await _bounded(asyncio.gather(*worker.background_tasks))
+        assert fake_tq.tags() == {} and not worker._unresolved_publications
+        await _bounded(worker.close_reward_streaming())
+    finally:
+        for bg_task in tuple(worker.background_tasks):
+            bg_task.cancel()
+        await _bounded(asyncio.gather(*tuple(worker.background_tasks), return_exceptions=True))
+
+
+@pytest.mark.asyncio
 async def test_abort_marks_failure_when_row_clear_fails_and_replay_clears_leftovers(monkeypatch):
     fake_tq = FakeTQClient().install(monkeypatch)
     fake_tq.seed_prompt("p1", step=1)
@@ -554,6 +617,10 @@ async def test_abort_marks_failure_when_row_clear_fails_and_replay_clears_leftov
     assert fake_tq.tags()["p2"]["status"] == "running"
     await asyncio.wait_for(pub2.reconcile_abort(retry_delay_s=0), _WAIT_S)
     assert fake_tq.tags()["p2"]["status"] == "failure"
+
+    _seed_committed_group(fake_tq, "done", [0.0, 1.0])
+    assert await PromptPublication("done", 2).abort(pending_keys=["done_0_0", "done_1_0"], mark_failure=True) is True
+    assert _rows(fake_tq, "done") == ["done_0_0", "done_1_0"] and fake_tq.tags()["done"]["status"] == "finished"
 
     async def failing_set(metadata):
         raise RuntimeError("failure write boom")

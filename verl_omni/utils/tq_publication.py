@@ -176,6 +176,7 @@ class PromptPublication:
         self.allow_partial = allow_partial
         self.partition_id = partition_id
         self.failed = False
+        self._manifest_sent = False
         self._sealed_sessions: set[int] = set()
         self._failed_sessions: set[int] = set()
         self._buffered_outputs: dict[int, Any] = {}
@@ -303,6 +304,8 @@ class PromptPublication:
         # The prompt is the first requested key, so it is sample 0 of the returned metadata.
         prompt_meta = meta.select_samples([0]) if meta.size > 1 else meta
         prompt_meta.update_custom_meta([tag])
+        if required_row_keys:
+            self._manifest_sent = True
         write = tq.get_client().async_set_custom_meta(prompt_meta)
         await (_await_shielded(write) if shield_cancel else await_owned(write))
         return True
@@ -331,8 +334,13 @@ class PromptPublication:
                 "Failed to read prompt state for uid=%s in partition=%s: %s", self.uid, self.partition_id, err
             )
             return False
-        if not _is_live(read[1].get(self.uid)):
-            return True
+        prompt_tag = read[1].get(self.uid)
+        if not _is_live(prompt_tag):
+            # Replay owns rows under a settled prompt, and a sent manifest may already be sampled.
+            if prompt_tag is not None or self._manifest_sent:
+                return True
+            # With the prompt gone, replay never clears these rows and there is nothing left to mark.
+            mark_failure = False
         cleared = True
         if target:
             _res, err = await _settle(
