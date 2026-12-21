@@ -32,6 +32,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -80,7 +81,10 @@ DIFFUSERS_FLOOR_LAUNCHERS = (
     "run_flowgrpo_qwen_image_v1_separate_async.sh",
     "run_online_dpo_qwen_image.sh",
 )
-DIFFUSERS_FLOOR_PATTERN = r"diffusers\s*>=\s*([0-9.]+)"
+# A PEP 440 version, pre-release suffixes included, so that 0.43.0rc1 never reads as 0.43.0.
+VERSION_PATTERN = r"([0-9][0-9A-Za-z.]*)"
+DIFFUSERS_PIN_PATTERN = rf"diffusers=={VERSION_PATTERN}"
+DIFFUSERS_FLOOR_PATTERN = rf"diffusers\s*>=\s*{VERSION_PATTERN}"
 
 
 def _toml_git_pins() -> dict[str, str]:
@@ -218,8 +222,8 @@ def test_npu_stack_surfaces_agree() -> None:
         f"tests/npu_smoke/sync_npu_stack.sh versions {sorted(fla_sync)}"
     )
 
-    diffusers_docker = _restated_versions("docker/Dockerfile.npu", r"diffusers==([0-9.]+)")
-    diffusers_sync = _restated_versions("tests/npu_smoke/sync_npu_stack.sh", r"diffusers==([0-9.]+)")
+    diffusers_docker = _restated_versions("docker/Dockerfile.npu", DIFFUSERS_PIN_PATTERN)
+    diffusers_sync = _restated_versions("tests/npu_smoke/sync_npu_stack.sh", DIFFUSERS_PIN_PATTERN)
     assert diffusers_docker == diffusers_sync, (
         f"docker/Dockerfile.npu pins diffusers=={sorted(diffusers_docker)} but "
         f"tests/npu_smoke/sync_npu_stack.sh pins diffusers=={sorted(diffusers_sync)}"
@@ -253,14 +257,12 @@ def _restated_versions(rel_path: str, patterns: str | tuple[str, ...]) -> set[st
 
 
 def _pyproject_floor(prefix: str) -> str:
-    return re.search(r">=\s*([0-9.]+)", _pyproject_requirement(prefix)).group(1)
+    return re.search(rf">=\s*{VERSION_PATTERN}", _pyproject_requirement(prefix)).group(1)
 
 
 def _meets_floor(version: str, floor: str) -> bool:
-    """Order dotted versions of different lengths, so that 0.43 is not below 0.43.0."""
-    v, f = _version(version), _version(floor)
-    width = max(len(v), len(f))
-    return v + (0,) * (width - len(v)) >= f + (0,) * (width - len(f))
+    """PEP 440 ordering: 0.43 equals 0.43.0, and 0.43.0rc1 is below it."""
+    return Version(version.rstrip(".")) >= Version(floor)
 
 
 def _check_restated_pin(requirement: str, rel_path: str) -> None:
@@ -303,7 +305,7 @@ def test_vllm_guard_catches_a_rocm_build_arg_bump(
 def test_diffusers_pin_meets_pyproject_floor(rel_path: str) -> None:
     """The NPU and ROCm installs pin diffusers exactly; that version must satisfy pyproject's floor."""
     floor = _pyproject_floor("diffusers")
-    installed = _restated_versions(rel_path, r"diffusers==([0-9.]+)")
+    installed = _restated_versions(rel_path, DIFFUSERS_PIN_PATTERN)
     assert all(_meets_floor(v, floor) for v in installed), (
         f"{rel_path} pins diffusers {sorted(installed)} below pyproject's diffusers>={floor}"
     )
@@ -316,6 +318,19 @@ def test_e2e_launcher_states_the_diffusers_floor(name: str) -> None:
     rel_path = f"tests/special_e2e/{name}"
     stated = _restated_versions(rel_path, DIFFUSERS_FLOOR_PATTERN)
     assert all(_meets_floor(v, floor) for v in stated), f"{rel_path} is below pyproject's diffusers>={floor}"
+
+
+@pytest.mark.parametrize(
+    ("version", "floor", "meets"),
+    [
+        ("0.43", "0.43.0", True),
+        ("0.43.0", "0.43", True),
+        ("0.43.0rc1", "0.43.0", False),
+        ("0.43.0.dev1", "0.43", False),
+    ],
+)
+def test_meets_floor_orders_pep_440(version: str, floor: str, meets: bool) -> None:
+    assert _meets_floor(version, floor) is meets
 
 
 def test_diffusers_floor_launchers_are_all_listed() -> None:
