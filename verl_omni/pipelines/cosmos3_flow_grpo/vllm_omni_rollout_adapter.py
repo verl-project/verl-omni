@@ -78,14 +78,6 @@ __all__ = [
 ]
 
 
-def _is_cosmos3_flow_grpo_config(od_config: Any) -> bool:
-    custom_args = getattr(od_config, "custom_pipeline_args", None)
-    if not isinstance(custom_args, Mapping):
-        return False
-    pipeline_class = str(custom_args.get("pipeline_class") or "")
-    return pipeline_class.endswith("Cosmos3FlowGRPOPipeline")
-
-
 def _unwrap_single_condition_image(raw_image: Any) -> Any:
     if isinstance(raw_image, list | tuple):
         if len(raw_image) == 0:
@@ -94,6 +86,27 @@ def _unwrap_single_condition_image(raw_image: Any) -> Any:
             return raw_image[0]
         raise ValueError(f"Cosmos3 first-frame I2V accepts at most 1 reference image, got {len(raw_image)}.")
     return raw_image
+
+
+def _resolve_prompt_template_flags(
+    getter: Callable[[str, Any], Any],
+    *,
+    task: str,
+    capabilities: Cosmos3CheckpointCapabilities | None,
+) -> tuple[bool, bool, bool]:
+    use_system_prompt = bool(
+        getter("use_system_prompt", capabilities.default_use_system_prompt if capabilities is not None else False)
+    )
+    use_duration_template = bool(
+        getter("use_duration_template", (task == "i2v") if capabilities is not None else False)
+    )
+    use_resolution_template = bool(
+        getter(
+            "use_resolution_template",
+            capabilities.default_use_resolution_template if capabilities is not None else False,
+        )
+    )
+    return use_system_prompt, use_duration_template, use_resolution_template
 
 
 def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any], Any]:
@@ -110,8 +123,7 @@ def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any
         prompt = getattr(request, "prompt", None)
         sampling_params = getattr(request, "sampling_params", None)
         is_pretokenized = False
-        had_guardrails_override = False
-        original_guardrails_value = None
+        added_guardrails_default = False
         extra_args = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
 
         if isinstance(prompt, Mapping):
@@ -119,20 +131,22 @@ def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any
             raw_ids = prompt_ids_from_payload(prompt_copy)
             is_pretokenized = raw_ids is not None and not prompt_copy.get("prompt")
 
-            mm_data = prompt_copy.get("multi_modal_data")
-            if isinstance(mm_data, Mapping) and "image" in mm_data:
-                mm_copy = dict(mm_data)
-                unwrapped = _unwrap_single_condition_image(mm_copy["image"])
+            multimodal_data = prompt_copy.get("multi_modal_data")
+            if isinstance(multimodal_data, Mapping) and "image" in multimodal_data:
+                updated_multimodal = dict(multimodal_data)
+                unwrapped = _unwrap_single_condition_image(updated_multimodal["image"])
                 if unwrapped is None:
-                    mm_copy.pop("image", None)
+                    updated_multimodal.pop("image", None)
                 else:
-                    mm_copy["image"] = unwrapped
-                prompt_copy["multi_modal_data"] = mm_copy
+                    updated_multimodal["image"] = unwrapped
+                prompt_copy["multi_modal_data"] = updated_multimodal
             request.prompt = prompt_copy
 
             if sampling_params is not None and sampling_params.height is not None and sampling_params.width is not None:
-                mm_after = prompt_copy.get("multi_modal_data") or {}
-                has_image = isinstance(mm_after, Mapping) and mm_after.get("image") is not None
+                normalized_multimodal = prompt_copy.get("multi_modal_data") or {}
+                has_image = (
+                    isinstance(normalized_multimodal, Mapping) and normalized_multimodal.get("image") is not None
+                )
                 task_hint = (
                     extra_args.get("task")
                     if isinstance(extra_args, Mapping)
@@ -145,14 +159,14 @@ def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any
                         has_reference_image=has_image,
                     )
                     if task == "t2i" or int(getattr(sampling_params, "num_frames", None) or 1) > 1:
-                        snapped_h, snapped_w, snapped_frames = snap_cosmos3_geometry(
+                        snapped_height, snapped_width, snapped_frames = snap_cosmos3_geometry(
                             int(sampling_params.height),
                             int(sampling_params.width),
                             int(getattr(sampling_params, "num_frames", None) or (1 if task == "t2i" else 5)),
                             task=task,
                         )
-                        sampling_params.height = snapped_h
-                        sampling_params.width = snapped_w
+                        sampling_params.height = snapped_height
+                        sampling_params.width = snapped_width
                         if getattr(sampling_params, "num_frames", None) is not None:
                             sampling_params.num_frames = snapped_frames
 
@@ -160,18 +174,15 @@ def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any
             if not isinstance(extra_args, dict):
                 extra_args = dict(extra_args or {})
                 sampling_params.extra_args = extra_args
-            had_guardrails_override = "guardrails" in extra_args
-            original_guardrails_value = extra_args.get("guardrails")
-            extra_args["guardrails"] = False
+            if "guardrails" not in extra_args:
+                extra_args["guardrails"] = False
+                added_guardrails_default = True
 
         try:
             return preprocess(request)
         finally:
-            if is_pretokenized and isinstance(extra_args, dict):
-                if had_guardrails_override:
-                    extra_args["guardrails"] = original_guardrails_value
-                else:
-                    extra_args.pop("guardrails", None)
+            if added_guardrails_default and isinstance(extra_args, dict):
+                extra_args.pop("guardrails", None)
 
     return wrapped
 
@@ -183,12 +194,15 @@ def install_cosmos3_rollout_preprocessor(module: Any = pipeline_cosmos3) -> None
         return
 
     def wrapped_factory(od_config: Any) -> Callable[[Any], Any]:
+        custom_args = getattr(od_config, "custom_pipeline_args", None)
+        pipeline_class = str(custom_args.get("pipeline_class") or "") if isinstance(custom_args, Mapping) else ""
+        if not pipeline_class.endswith("Cosmos3FlowGRPOPipeline"):
+            return factory(od_config)
         # FlowGRPO rollouts run without interactive guardrail sidecars unless explicitly enabled.
-        if _is_cosmos3_flow_grpo_config(od_config):
-            model_cfg = dict(getattr(od_config, "model_config", None) or {})
-            if "guardrails" not in model_cfg:
-                model_cfg["guardrails"] = False
-                od_config.model_config = model_cfg
+        model_config = dict(getattr(od_config, "model_config", None) or {})
+        if "guardrails" not in model_config:
+            model_config["guardrails"] = False
+            od_config.model_config = model_config
         return wrap_cosmos3_preprocessor(factory(od_config))
 
     wrapped_factory._preserves_rollout_preprocess = True
@@ -236,8 +250,8 @@ def _extract_media_from_messages(messages: Any) -> dict[str, list[Any]]:
                 continue
             media_type = item.get("type")
             if media_type == "image":
-                raw_img = item.get("image") if item.get("image") is not None else item
-                media["images"].append(_coerce_pil_image(raw_img))
+                raw_image = item.get("image") if item.get("image") is not None else item
+                media["images"].append(_coerce_pil_image(raw_image))
             elif media_type == "video":
                 media["videos"].append(item.get("video", item))
             elif media_type == "audio":
@@ -309,14 +323,19 @@ async def prepare_cosmos3_prompt(request: DiffusionPromptRequest) -> DiffusionPr
     frame_rate = float(sampling_params.get("frame_rate") or 24.0)
 
     prompt_length = int(request.rollout_config.prompt_length)
-    max_seq_len = int(sampling_params.get("max_sequence_length") or prompt_length)
-    if max_seq_len > prompt_length:
+    max_sequence_length = int(sampling_params.get("max_sequence_length") or prompt_length)
+    if max_sequence_length > prompt_length:
         raise ValueError(
-            f"Cosmos3 max_sequence_length ({max_seq_len}) exceeds rollout.prompt_length ({prompt_length}). "
+            f"Cosmos3 max_sequence_length ({max_sequence_length}) exceeds rollout.prompt_length ({prompt_length}). "
             "Set rollout.pipeline.max_sequence_length <= rollout.prompt_length so EOS and <|vision_start|> "
             "framing tokens are never truncated."
         )
 
+    use_system_prompt, use_duration_template, use_resolution_template = _resolve_prompt_template_flags(
+        sampling_params.get,
+        task=task,
+        capabilities=capabilities,
+    )
     sampling_params.update(
         {
             "task": task,
@@ -324,30 +343,7 @@ async def prepare_cosmos3_prompt(request: DiffusionPromptRequest) -> DiffusionPr
             "width": width,
             "num_frames": num_frames,
             "frame_rate": frame_rate,
-            "max_sequence_length": max_seq_len,
-        }
-    )
-
-    use_system_prompt = bool(
-        sampling_params.get(
-            "use_system_prompt",
-            capabilities.default_use_system_prompt if capabilities is not None else False,
-        )
-    )
-    use_duration_template = bool(
-        sampling_params.get(
-            "use_duration_template",
-            (task == "i2v") if capabilities is not None else False,
-        )
-    )
-    use_resolution_template = bool(
-        sampling_params.get(
-            "use_resolution_template",
-            capabilities.default_use_resolution_template if capabilities is not None else False,
-        )
-    )
-    sampling_params.update(
-        {
+            "max_sequence_length": max_sequence_length,
             "use_system_prompt": use_system_prompt,
             "use_duration_template": use_duration_template,
             "use_resolution_template": use_resolution_template,
@@ -355,21 +351,34 @@ async def prepare_cosmos3_prompt(request: DiffusionPromptRequest) -> DiffusionPr
     )
     negative_metadata_mode = str(sampling_params.get("negative_metadata_mode", "inverse"))
     system_prompt = sampling_params.get("system_prompt")
+    negative_text = messages_to_text(request.raw_negative_prompt) if request.raw_negative_prompt is not None else ""
 
     pretokenized = pretokenized_prompt(request)
     if pretokenized is not None:
         prompt_ids, pretok_sampling = pretokenized
-        sampling_params = {**sampling_params, **pretok_sampling}
-        if len(prompt_ids) > max_seq_len:
+        sampling_params = {**pretok_sampling, **sampling_params}
+        if len(prompt_ids) > max_sequence_length:
             raise ValueError(
-                f"Pre-tokenized Cosmos3 prompt length {len(prompt_ids)} exceeds max_sequence_length={max_seq_len}."
+                f"Pre-tokenized Cosmos3 prompt length {len(prompt_ids)} exceeds "
+                f"max_sequence_length={max_sequence_length}."
             )
+        _, formatted_negative = format_cosmos3_prompts(
+            "",
+            negative_text,
+            task=task,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            frame_rate=frame_rate,
+            use_duration_template=use_duration_template,
+            use_resolution_template=use_resolution_template,
+            negative_metadata_mode=negative_metadata_mode,
+        )
     else:
-        pos_text = messages_to_text(request.raw_prompt)
-        neg_text = messages_to_text(request.raw_negative_prompt) if request.raw_negative_prompt is not None else ""
-        formatted_pos, _ = format_cosmos3_prompts(
-            pos_text,
-            neg_text,
+        positive_text = messages_to_text(request.raw_prompt)
+        formatted_positive, formatted_negative = format_cosmos3_prompts(
+            positive_text,
+            negative_text,
             task=task,
             height=height,
             width=width,
@@ -380,43 +389,29 @@ async def prepare_cosmos3_prompt(request: DiffusionPromptRequest) -> DiffusionPr
             negative_metadata_mode=negative_metadata_mode,
         )
 
-        def _encode_pos() -> list[int]:
+        def _encode_positive() -> list[int]:
             return tokenize_cosmos3_prompt(
                 request.tokenizer,
-                formatted_pos,
-                max_sequence_length=max_seq_len,
+                formatted_positive,
+                max_sequence_length=max_sequence_length,
                 use_system_prompt=use_system_prompt,
                 system_prompt=system_prompt,
                 is_t2i=(task == "t2i"),
             )
 
-        prompt_ids = await request.loop.run_in_executor(None, _encode_pos)
+        prompt_ids = await request.loop.run_in_executor(None, _encode_positive)
 
-    raw_neg_text = messages_to_text(request.raw_negative_prompt) if request.raw_negative_prompt is not None else ""
-    _, formatted_neg = format_cosmos3_prompts(
-        "",
-        raw_neg_text,
-        task=task,
-        height=height,
-        width=width,
-        num_frames=num_frames,
-        frame_rate=frame_rate,
-        use_duration_template=use_duration_template,
-        use_resolution_template=use_resolution_template,
-        negative_metadata_mode=negative_metadata_mode,
-    )
-
-    def _encode_neg() -> list[int]:
+    def _encode_negative() -> list[int]:
         return tokenize_cosmos3_prompt(
             request.tokenizer,
-            formatted_neg,
-            max_sequence_length=max_seq_len,
+            formatted_negative,
+            max_sequence_length=max_sequence_length,
             use_system_prompt=use_system_prompt,
             system_prompt=system_prompt,
             is_t2i=(task == "t2i"),
         )
 
-    negative_prompt_ids = await request.loop.run_in_executor(None, _encode_neg)
+    negative_prompt_ids = await request.loop.run_in_executor(None, _encode_negative)
     sampling_params[COSMOS3_TOKEN_ID_NATIVE_KEY] = True
 
     return DiffusionPreparedPrompt(
@@ -436,6 +431,7 @@ def _select_sde_steps(
     sde_window_range: list[int] | tuple[int, int] | None,
     sde_contiguous: bool,
     seed: int,
+    sde_type: str = "sde",
 ) -> list[int]:
     """Select contiguous or sparse stochastic transition step indices."""
     if num_steps <= 0:
@@ -446,8 +442,18 @@ def _select_sde_steps(
         return list(range(num_steps - 1))
 
     window_size = int(sde_window_size)
+    max_selectable_end = num_steps - 1 if num_steps > 1 else num_steps
     low = int(sde_window_range[0]) if sde_window_range is not None else 0
-    high = min(int(sde_window_range[1]), num_steps) if sde_window_range is not None else num_steps
+    if sde_window_range is not None:
+        raw_high = int(sde_window_range[1])
+        if sde_type == "cps" and num_steps > 1 and raw_high >= num_steps:
+            raise ValueError(
+                "The final CPS denoising step adds no noise and cannot be a training timestep: "
+                f"sde_window_range[1] ({raw_high}) must be < num_inference_steps ({num_steps})."
+            )
+        high = min(raw_high, num_steps)
+    else:
+        high = max_selectable_end
     if low < 0 or window_size <= 0 or high - low < window_size:
         raise ValueError(
             f"Invalid Cosmos3 SDE window: size={window_size}, range={sde_window_range}, num_steps={num_steps}."
@@ -461,14 +467,14 @@ def _select_sde_steps(
     return sorted(low + int(index) for index in order)
 
 
-def _is_dummy_request(req: Any) -> bool:
-    is_dummy = getattr(req, "is_dummy_run", None)
+def _is_dummy_request(request: Any) -> bool:
+    is_dummy = getattr(request, "is_dummy_run", None)
     if callable(is_dummy) and is_dummy():
         return True
-    request_ids = getattr(req, "request_ids", None)
+    request_ids = getattr(request, "request_ids", None)
     if isinstance(request_ids, list) and DUMMY_DIFFUSION_REQUEST_ID in request_ids:
         return True
-    return getattr(req, "request_id", None) == DUMMY_DIFFUSION_REQUEST_ID
+    return getattr(request, "request_id", None) == DUMMY_DIFFUSION_REQUEST_ID
 
 
 @VllmOmniPipelineBase.register("Cosmos3OmniPipeline", algorithm="flow_grpo")
@@ -543,7 +549,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         self,
         *,
         full_latents: torch.Tensor,
-        t: torch.Tensor,
+        timestep: torch.Tensor,
         cond_ids: torch.Tensor,
         cond_mask: torch.Tensor,
         uncond_ids: torch.Tensor,
@@ -555,12 +561,12 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         uncond_cache: tuple[Any, Any],
     ) -> tuple[torch.Tensor, tuple[Any, Any], tuple[Any, Any]]:
         """Run one Cosmos3 cond/uncond denoising step in FP32 with cached UND K/V."""
-        timestep = t.unsqueeze(0)
+        timestep_batch = timestep.unsqueeze(0)
         self.transformer.cached_kv, self.transformer.cached_freqs_gen = cond_cache
         noise_cond = self._predict_noise_via_pp_driver(
             _cache_context="cond",
             hidden_states=full_latents,
-            timestep=timestep,
+            timestep=timestep_batch,
             text_ids=cond_ids,
             text_mask=cond_mask,
             action_latents=None,
@@ -570,12 +576,12 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         if cond_cache[0] is None:
             cond_cache = (self.transformer.cached_kv, self.transformer.cached_freqs_gen)
 
-        if is_cosmos3_cfg_active(t, guidance_scale, guidance_interval):
+        if is_cosmos3_cfg_active(timestep, guidance_scale, guidance_interval):
             self.transformer.cached_kv, self.transformer.cached_freqs_gen = uncond_cache
             noise_uncond = self._predict_noise_via_pp_driver(
                 _cache_context="uncond",
                 hidden_states=full_latents,
-                timestep=timestep,
+                timestep=timestep_batch,
                 text_ids=uncond_ids,
                 text_mask=uncond_mask,
                 action_latents=None,
@@ -609,7 +615,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         sde_type: str = "sde",
         selected_steps: set[int] | None = None,
         record_logprobs: bool = False,
-        **unused_kwargs: Any,
+        **extra_kwargs: Any,
     ) -> torch.Tensor:
         """Run the FP32 FlowMatch SDE loop while isolating I2V frame 0 before stepping."""
         if scheduler is not None and not isinstance(scheduler, FlowMatchSDEDiscreteScheduler):
@@ -626,9 +632,8 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                 guidance_interval=guidance_interval,
                 scheduler=scheduler,
                 generator=generator,
-                **unused_kwargs,
+                **extra_kwargs,
             )
-        del unused_kwargs
         step_scheduler = scheduler if scheduler is not None else self.sde_scheduler
         is_i2v = image_latent is not None
         if is_i2v:
@@ -650,11 +655,11 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         uncond_cache: tuple[Any, Any] = (None, None)
 
         try:
-            for step_index, t in enumerate(timesteps):
+            for step_index, timestep in enumerate(timesteps):
                 full_latents = torch.cat([reference, x_gen], dim=2) if is_i2v else x_gen
                 velocity, cond_cache, uncond_cache = self._predict_guided_velocity(
                     full_latents=full_latents,
-                    t=t,
+                    timestep=timestep,
                     cond_ids=cond_ids,
                     cond_mask=cond_mask,
                     uncond_ids=uncond_ids,
@@ -669,10 +674,10 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
 
                 is_selected = step_index in selected and float(noise_level) > 0.0
                 step_noise_level = float(noise_level) if is_selected else 0.0
-                y_gen, log_prob, _, _ = step_scheduler.sample_previous_step(
+                next_x_gen, log_prob, _, _ = step_scheduler.sample_previous_step(
                     sample=x_gen.float(),
                     model_output=policy_velocity.float(),
-                    timestep=t.expand(x_gen.shape[0]),
+                    timestep=timestep.expand(x_gen.shape[0]),
                     generator=generator,
                     noise_level=step_noise_level,
                     sde_type=sde_type,
@@ -681,11 +686,11 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                 )
                 if is_selected:
                     recorded_latents.append(x_gen.detach().cpu())
-                    recorded_next_latents.append(y_gen.detach().cpu())
-                    recorded_timesteps.append(t.detach().cpu())
+                    recorded_next_latents.append(next_x_gen.detach().cpu())
+                    recorded_timesteps.append(timestep.detach().cpu())
                     if record_logprobs and log_prob is not None:
                         recorded_log_probs.append(log_prob.detach().cpu())
-                x_gen = y_gen
+                x_gen = next_x_gen
         finally:
             self.transformer.reset_cache()
 
@@ -713,32 +718,16 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         num_frames: int,
         frame_rate: float,
         max_sequence_length: int,
-        sp: Any,
+        sampling_params: Any,
     ) -> tuple[list[int], list[int]]:
         capabilities = getattr(self, "_cosmos3_capabilities", None)
-        use_system_prompt = bool(
-            self._get_sp_param(
-                sp,
-                "use_system_prompt",
-                capabilities.default_use_system_prompt if capabilities is not None else False,
-            )
+        use_system_prompt, use_duration_template, use_resolution_template = _resolve_prompt_template_flags(
+            lambda key, default: self._get_sp_param(sampling_params, key, default),
+            task=task,
+            capabilities=capabilities,
         )
-        use_duration_template = bool(
-            self._get_sp_param(
-                sp,
-                "use_duration_template",
-                (task == "i2v") if capabilities is not None else False,
-            )
-        )
-        use_resolution_template = bool(
-            self._get_sp_param(
-                sp,
-                "use_resolution_template",
-                capabilities.default_use_resolution_template if capabilities is not None else False,
-            )
-        )
-        negative_metadata_mode = str(self._get_sp_param(sp, "negative_metadata_mode", "inverse"))
-        system_prompt = self._get_sp_param(sp, "system_prompt", None)
+        negative_metadata_mode = str(self._get_sp_param(sampling_params, "negative_metadata_mode", "inverse"))
+        system_prompt = self._get_sp_param(sampling_params, "system_prompt", None)
 
         if isinstance(prompt_data, Mapping):
             cond_raw = prompt_ids_from_payload(prompt_data)
@@ -748,7 +737,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                 if uncond_raw is not None:
                     uncond_ids = normalize_cosmos3_token_ids(uncond_raw)
                 else:
-                    _, formatted_neg = format_cosmos3_prompts(
+                    _, formatted_negative = format_cosmos3_prompts(
                         "",
                         str(prompt_data.get("negative_prompt") or ""),
                         task=task,
@@ -762,7 +751,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                     )
                     uncond_ids = tokenize_cosmos3_prompt(
                         self.tokenizer,
-                        formatted_neg,
+                        formatted_negative,
                         max_sequence_length=max_sequence_length,
                         use_system_prompt=use_system_prompt,
                         system_prompt=system_prompt,
@@ -770,14 +759,14 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                     )
                 return cond_ids, uncond_ids
             raw_prompt = str(prompt_data.get("prompt") or "")
-            raw_neg = str(prompt_data.get("negative_prompt") or "")
+            raw_negative = str(prompt_data.get("negative_prompt") or "")
         else:
             raw_prompt = str(prompt_data or "")
-            raw_neg = ""
+            raw_negative = ""
 
-        formatted_pos, formatted_neg = format_cosmos3_prompts(
+        formatted_positive, formatted_negative = format_cosmos3_prompts(
             raw_prompt,
-            raw_neg,
+            raw_negative,
             task=task,
             height=height,
             width=width,
@@ -789,7 +778,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         )
         cond_ids = tokenize_cosmos3_prompt(
             self.tokenizer,
-            formatted_pos,
+            formatted_positive,
             max_sequence_length=max_sequence_length,
             use_system_prompt=use_system_prompt,
             system_prompt=system_prompt,
@@ -797,7 +786,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         )
         uncond_ids = tokenize_cosmos3_prompt(
             self.tokenizer,
-            formatted_neg,
+            formatted_negative,
             max_sequence_length=max_sequence_length,
             use_system_prompt=use_system_prompt,
             system_prompt=system_prompt,
@@ -806,29 +795,29 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         return cond_ids, uncond_ids
 
     @torch.no_grad()
-    def forward(self, req: OmniDiffusionRequest | DiffusionRequestBatch) -> DiffusionOutput:
+    def forward(self, request: OmniDiffusionRequest | DiffusionRequestBatch) -> DiffusionOutput:
         """Generate one Cosmos3 T2I or I2V sample and return named artifacts plus RL payload."""
-        if _is_dummy_request(req):
-            return super().forward(req)
+        if _is_dummy_request(request):
+            return super().forward(request)
 
-        prompts = getattr(req, "prompts", None)
+        prompts = getattr(request, "prompts", None)
         if prompts is not None:
             if len(prompts) != 1:
                 raise ValueError(f"Cosmos3FlowGRPOPipeline requires B=1 requests, got {len(prompts)} prompts.")
             prompt_data = prompts[0]
         else:
-            prompt_data = getattr(req, "prompt", "")
+            prompt_data = getattr(request, "prompt", "")
 
-        sp = req.sampling_params
-        extra_args = dict(getattr(sp, "extra_args", None) or {})
+        sampling_params = request.sampling_params
+        extra_args = dict(getattr(sampling_params, "extra_args", None) or {})
         additional_info = (prompt_data.get("additional_information") or {}) if isinstance(prompt_data, Mapping) else {}
         image_tensor = additional_info.get("preprocessed_image")
         video_tensor = additional_info.get("preprocessed_video")
         audio_tensor = additional_info.get("preprocessed_audio")
 
         task = resolve_cosmos3_task(
-            self._get_sp_param(sp, "task", None),
-            num_frames=int(getattr(sp, "num_frames", None) or 1),
+            self._get_sp_param(sampling_params, "task", None),
+            num_frames=int(getattr(sampling_params, "num_frames", None) or 1),
             has_reference_image=image_tensor is not None,
         )
         validate_cosmos3_task_and_media(
@@ -840,35 +829,35 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         )
         is_i2v = task == "i2v"
 
-        default_h = 640 if task == "t2i" else 480
-        default_w = 640 if task == "t2i" else 832
-        raw_height = int(sp.height or default_h)
-        raw_width = int(sp.width or default_w)
-        raw_frames = int(sp.num_frames or (1 if task == "t2i" else 5))
+        default_height = 640 if task == "t2i" else 480
+        default_width = 640 if task == "t2i" else 832
+        raw_height = int(sampling_params.height or default_height)
+        raw_width = int(sampling_params.width or default_width)
+        raw_frames = int(sampling_params.num_frames or (1 if task == "t2i" else 5))
         height, width, num_frames = snap_cosmos3_geometry(raw_height, raw_width, raw_frames, task=task)
-        frame_rate = float(self._get_sp_param(sp, "frame_rate", 24.0) or 24.0)
-        num_inference_steps = int(sp.num_inference_steps or 10)
+        frame_rate = float(self._get_sp_param(sampling_params, "frame_rate", 24.0) or 24.0)
+        num_inference_steps = int(sampling_params.num_inference_steps or 10)
         guidance_scale = resolve_cosmos3_guidance_scale(
             {
-                "guidance_scale": self._get_sp_param(sp, "guidance_scale", None),
-                "true_cfg_scale": self._get_sp_param(sp, "true_cfg_scale", None),
+                "guidance_scale": self._get_sp_param(sampling_params, "guidance_scale", None),
+                "true_cfg_scale": self._get_sp_param(sampling_params, "true_cfg_scale", None),
             },
             default=1.0,
         )
         flow_shift = resolve_cosmos3_flow_shift(
             {
-                "flow_shift": self._get_sp_param(sp, "flow_shift", None),
-                "video_flow_shift": self._get_sp_param(sp, "video_flow_shift", None),
+                "flow_shift": self._get_sp_param(sampling_params, "flow_shift", None),
+                "video_flow_shift": self._get_sp_param(sampling_params, "video_flow_shift", None),
             },
             task=task,
         )
-        has_explicit_interval = "guidance_interval" in extra_args or hasattr(sp, "guidance_interval")
+        has_explicit_interval = "guidance_interval" in extra_args or hasattr(sampling_params, "guidance_interval")
         guidance_interval = resolve_cosmos3_guidance_interval(
             task,
-            self._get_sp_param(sp, "guidance_interval", None),
+            self._get_sp_param(sampling_params, "guidance_interval", None),
             explicitly_set=has_explicit_interval,
         )
-        max_sequence_length = int(self._get_sp_param(sp, "max_sequence_length", 512) or 512)
+        max_sequence_length = int(self._get_sp_param(sampling_params, "max_sequence_length", 512) or 512)
 
         cond_list, uncond_list = self._resolve_prompt_token_lists(
             prompt_data,
@@ -878,7 +867,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             num_frames=num_frames,
             frame_rate=frame_rate,
             max_sequence_length=max_sequence_length,
-            sp=sp,
+            sampling_params=sampling_params,
         )
         cond_ids = torch.tensor([cond_list], dtype=torch.long, device=self.device)
         cond_mask = torch.ones_like(cond_ids)
@@ -893,8 +882,8 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             uncond_list, max_sequence_length, pad_token_id=pad_id
         )
 
-        generator = sp.generator
-        seed = self._resolve_seed(sp, generator)
+        generator = sampling_params.generator
+        seed = self._resolve_seed(sampling_params, generator)
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
 
@@ -912,15 +901,17 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         if velocity_mask is not None:
             shared_kwargs["noisy_frame_mask"] = velocity_mask
 
-        noise_level = float(self._get_sp_param(sp, "noise_level", 0.0) or 0.0)
-        sde_type = str(self._get_sp_param(sp, "sde_type", "cps" if is_i2v else "sde") or ("cps" if is_i2v else "sde"))
-        sde_window_size = self._get_sp_param(sp, "sde_window_size", None)
-        sde_window_range = self._get_sp_param(sp, "sde_window_range", None)
-        sde_contiguous = bool(self._get_sp_param(sp, "sde_contiguous", True))
-        record_logprobs = bool(self._get_sp_param(sp, "logprobs", False))
+        noise_level = float(self._get_sp_param(sampling_params, "noise_level", 0.0) or 0.0)
+        sde_type = str(
+            self._get_sp_param(sampling_params, "sde_type", "cps" if is_i2v else "sde") or ("cps" if is_i2v else "sde")
+        )
+        sde_window_size = self._get_sp_param(sampling_params, "sde_window_size", None)
+        sde_window_range = self._get_sp_param(sampling_params, "sde_window_range", None)
+        sde_contiguous = bool(self._get_sp_param(sampling_params, "sde_contiguous", True))
+        record_logprobs = bool(self._get_sp_param(sampling_params, "logprobs", False))
 
-        window_seed = self._get_sp_param(sp, "sde_window_seed", None)
-        global_steps = int(self._get_sp_param(sp, "global_steps", 1) or 1)
+        window_seed = self._get_sp_param(sampling_params, "sde_window_seed", None)
+        global_steps = int(self._get_sp_param(sampling_params, "global_steps", 1) or 1)
         resolved_window_seed = int(window_seed) + max(global_steps - 1, 0) if window_seed is not None else int(seed)
         selected_steps = (
             set(
@@ -930,6 +921,7 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
                     sde_window_range=sde_window_range,
                     sde_contiguous=sde_contiguous,
                     seed=resolved_window_seed,
+                    sde_type=sde_type,
                 )
             )
             if noise_level > 0.0
@@ -967,10 +959,10 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         finally:
             self._flow_grpo_trajectory = None
 
-        output_type = extra_args.get("output_type", sp.output_type) or "image"
+        output_type = extra_args.get("output_type", sampling_params.output_type) or "image"
         modality = "video" if is_i2v else "image"
         requested = extra_args.get("requested_outputs")
-        decode = wants_decoded_preview(output_type, sp, modality=modality, requested=requested)
+        decode = wants_decoded_preview(output_type, sampling_params, modality=modality, requested=requested)
 
         decoded_media: torch.Tensor | None = None
         if decode:
@@ -1002,8 +994,8 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             rl=rl_payload,
             to_cpu=False,
         )
-        request_id = getattr(req, "request_id", None) or (
-            req.request_ids[0] if getattr(req, "request_ids", None) else "unknown"
+        request_id = getattr(request, "request_id", None) or (
+            request.request_ids[0] if getattr(request, "request_ids", None) else "unknown"
         )
         return with_visual_artifacts(
             base,

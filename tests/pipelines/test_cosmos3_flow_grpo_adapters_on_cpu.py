@@ -45,6 +45,7 @@ from verl_omni.pipelines.cosmos3_flow_grpo.diffusers_training_adapter import (
 from verl_omni.pipelines.cosmos3_flow_grpo.vllm_omni_rollout_adapter import (
     Cosmos3FlowGRPOPipeline,
     _select_sde_steps,
+    install_cosmos3_rollout_preprocessor,
     prepare_cosmos3_prompt,
     wrap_cosmos3_preprocessor,
 )
@@ -182,17 +183,62 @@ def test_prepare_processor_files_resolves_text_tokenizer(tmp_path: Path):
     assert Cosmos3FlowGRPO.prepare_processor_files(str(ckpt)) == str(ckpt / "text_tokenizer")
 
 
+def _make_prompt_request(
+    tokenizer: Any,
+    *,
+    sampling_params: dict[str, Any],
+    raw_prompt: list[dict[str, Any]],
+    raw_negative_prompt: list[dict[str, Any]] | None = None,
+    prompt_token_ids: list[int] | None = None,
+    prompt_length: int = 32,
+) -> DiffusionPromptRequest:
+    return DiffusionPromptRequest(
+        sampling_params=sampling_params,
+        raw_prompt=raw_prompt,
+        raw_negative_prompt=raw_negative_prompt,
+        prompt_token_ids=prompt_token_ids,
+        tokenizer=tokenizer,
+        processor=None,
+        dataset_cls=None,
+        data_config=None,
+        rollout_config=SimpleNamespace(prompt_length=prompt_length),
+        loop=asyncio.get_running_loop(),
+        ensure_multimodal_supported=lambda _: None,
+        extract_multimodal=lambda _: None,
+    )
+
+
 def test_prepare_cosmos3_prompt_snaps_before_formatting_and_enforces_prompt_length(tmp_path: Path):
     ckpt = _write_checkpoint_metadata(
         tmp_path / "tiny_qwen3", transformer_cfg={"num_hidden_layers": 2, "hidden_size": 64}
     )
-    tok = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
+    tokenizer = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
     ref_img = Image.new("RGB", (64, 64), color=(255, 0, 0))
+    i2v_prompt = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": ref_img},
+                {"type": "text", "text": "A rolling ball"},
+            ],
+        }
+    ]
+    neg_prompt = [{"role": "user", "content": "blurry"}]
 
-    async def _run_i2v():
-        loop = asyncio.get_running_loop()
-        req = DiffusionPromptRequest(
-            sampling_params={
+    async def _prepare(sampling_params: dict[str, Any], raw_negative_prompt=neg_prompt):
+        return await prepare_cosmos3_prompt(
+            _make_prompt_request(
+                tokenizer,
+                sampling_params=sampling_params,
+                raw_prompt=i2v_prompt,
+                raw_negative_prompt=raw_negative_prompt,
+                prompt_length=32,
+            )
+        )
+
+    prepared = asyncio.run(
+        _prepare(
+            {
                 "task": "i2v",
                 "height": 50,
                 "width": 70,
@@ -201,105 +247,64 @@ def test_prepare_cosmos3_prompt_snaps_before_formatting_and_enforces_prompt_leng
                 "max_sequence_length": 32,
                 "use_duration_template": True,
                 "use_resolution_template": True,
-            },
-            raw_prompt=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": ref_img},
-                        {"type": "text", "text": "A rolling ball"},
-                    ],
-                }
-            ],
-            raw_negative_prompt=[{"role": "user", "content": "blurry"}],
-            prompt_token_ids=None,
-            tokenizer=tok,
-            processor=None,
-            dataset_cls=None,
-            data_config=None,
-            rollout_config=SimpleNamespace(prompt_length=32),
-            loop=loop,
-            ensure_multimodal_supported=lambda _: None,
-            extract_multimodal=lambda _: None,
+            }
         )
-        return await prepare_cosmos3_prompt(req)
-
-    prepared = asyncio.run(_run_i2v())
+    )
     assert prepared.sampling_params["height"] == 64
     assert prepared.sampling_params["width"] == 96
     assert prepared.sampling_params["num_frames"] == 9
     assert prepared.sampling_params[COSMOS3_TOKEN_ID_NATIVE_KEY] is True
     assert prepared.images is not None and len(prepared.images) == 1
     assert prepared.images[0].size == ref_img.size
-    assert prepared.prompt_ids[-2:] == [tok.eos_token_id, 151652]
+    assert prepared.prompt_ids[-2:] == [tokenizer.eos_token_id, 151652]
     assert prepared.negative_prompt_ids is not None
-    assert prepared.negative_prompt_ids[-2:] == [tok.eos_token_id, 151652]
+    assert prepared.negative_prompt_ids[-2:] == [tokenizer.eos_token_id, 151652]
 
-    # Omitting template flags inherits checkpoint capability defaults (duration + resolution on I2V).
-    async def _run_i2v_defaults():
-        loop = asyncio.get_running_loop()
-        req = DiffusionPromptRequest(
-            sampling_params={"task": "i2v", "height": 50, "width": 70, "num_frames": 6, "frame_rate": 24.0},
-            raw_prompt=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": ref_img},
-                        {"type": "text", "text": "A rolling ball"},
-                    ],
-                }
-            ],
-            raw_negative_prompt=[{"role": "user", "content": "blurry"}],
-            prompt_token_ids=None,
-            tokenizer=tok,
-            processor=None,
-            dataset_cls=None,
-            data_config=None,
-            rollout_config=SimpleNamespace(prompt_length=32),
-            loop=loop,
-            ensure_multimodal_supported=lambda _: None,
-            extract_multimodal=lambda _: None,
-        )
-        return await prepare_cosmos3_prompt(req)
-
-    prepared_defaults = asyncio.run(_run_i2v_defaults())
+    prepared_defaults = asyncio.run(
+        _prepare({"task": "i2v", "height": 50, "width": 70, "num_frames": 6, "frame_rate": 24.0})
+    )
     assert prepared_defaults.prompt_ids == prepared.prompt_ids
     assert prepared_defaults.negative_prompt_ids == prepared.negative_prompt_ids
 
-    async def _run_too_long():
-        loop = asyncio.get_running_loop()
-        req = DiffusionPromptRequest(
-            sampling_params={"task": "i2v", "height": 64, "width": 64, "num_frames": 9, "max_sequence_length": 64},
-            raw_prompt=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": ref_img},
-                        {"type": "text", "text": "hi"},
-                    ],
-                }
-            ],
-            raw_negative_prompt=None,
-            prompt_token_ids=None,
-            tokenizer=tok,
-            processor=None,
-            dataset_cls=None,
-            data_config=None,
-            rollout_config=SimpleNamespace(prompt_length=32),
-            loop=loop,
-            ensure_multimodal_supported=lambda _: None,
-            extract_multimodal=lambda _: None,
+    async def _prepare_pretokenized():
+        return await prepare_cosmos3_prompt(
+            _make_prompt_request(
+                tokenizer,
+                sampling_params={"task": "i2v", "height": 50, "width": 70, "num_frames": 6, "frame_rate": 24.0},
+                raw_prompt=i2v_prompt,
+                raw_negative_prompt=neg_prompt,
+                prompt_token_ids=[10, 12, 101, tokenizer.eos_token_id, 151652],
+                prompt_length=32,
+            )
         )
-        return await prepare_cosmos3_prompt(req)
+
+    prepared_pretokenized = asyncio.run(_prepare_pretokenized())
+    assert prepared_pretokenized.sampling_params["height"] == 64
+    assert prepared_pretokenized.sampling_params["width"] == 96
+    assert prepared_pretokenized.sampling_params["num_frames"] == 9
+    assert prepared_pretokenized.sampling_params["native_prompt_tokens"] is True
+    assert prepared_pretokenized.sampling_params[COSMOS3_TOKEN_ID_NATIVE_KEY] is True
 
     with pytest.raises(ValueError, match="exceeds rollout.prompt_length"):
-        asyncio.run(_run_too_long())
+        asyncio.run(
+            _prepare(
+                {"task": "i2v", "height": 64, "width": 64, "num_frames": 9, "max_sequence_length": 64},
+                raw_negative_prompt=None,
+            )
+        )
 
 
 def test_sparse_sde_selection_and_i2v_frame0_exclusion_matches_manual_logprob():
     sparse = _select_sde_steps(8, sde_window_size=3, sde_window_range=[0, 7], sde_contiguous=False, seed=123)
     assert len(sparse) == 3
     assert sparse == sorted(set(sparse))
+
+    default_cps = _select_sde_steps(
+        8, sde_window_size=3, sde_window_range=None, sde_contiguous=False, seed=123, sde_type="cps"
+    )
+    assert all(step < 7 for step in default_cps)
+    with pytest.raises(ValueError, match="final CPS denoising step"):
+        _select_sde_steps(8, sde_window_size=3, sde_window_range=[0, 8], sde_contiguous=False, seed=123, sde_type="cps")
 
     # Build a minimal rollout pipeline instance without running heavy __init__.
     pipe = object.__new__(Cosmos3FlowGRPOPipeline)
@@ -412,6 +417,27 @@ def test_preprocessor_and_postprocessor_wrapping():
     assert seen["hw"] == (64, 96)
     assert "guardrails" not in req.sampling_params.extra_args
 
+    # Explicit caller guardrails policy is preserved on pretokenized requests.
+    explicit_req = SimpleNamespace(
+        prompt={"prompt_ids": [1, 2, 3]},
+        sampling_params=SimpleNamespace(height=64, width=64, num_frames=1, extra_args={"guardrails": True}),
+    )
+    wrapped_pre(explicit_req)
+    assert seen["guardrails"] is True
+    assert explicit_req.sampling_params.extra_args["guardrails"] is True
+
+    # Preprocessor factory wraps only Cosmos3FlowGRPOPipeline, leaving native callers untouched.
+    def _native_preprocessor(request):
+        return request
+
+    fake_module = SimpleNamespace(get_cosmos3_pre_process_func=lambda od_config: _native_preprocessor)
+    install_cosmos3_rollout_preprocessor(fake_module)
+    native_cfg = SimpleNamespace(custom_pipeline_args={"pipeline_class": "Cosmos3OmniDiffusersPipeline"})
+    flow_cfg = SimpleNamespace(custom_pipeline_args={"pipeline_class": "Cosmos3FlowGRPOPipeline"}, model_config={})
+    assert fake_module.get_cosmos3_pre_process_func(native_cfg) is _native_preprocessor
+    assert fake_module.get_cosmos3_pre_process_func(flow_cfg) is not _native_preprocessor
+    assert flow_cfg.model_config["guardrails"] is False
+
     bad_req = SimpleNamespace(
         prompt={"prompt_ids": [1, 2], "multi_modal_data": {"image": [img, img]}},
         sampling_params=SimpleNamespace(height=64, width=64, num_frames=9, extra_args={"task": "i2v"}),
@@ -499,7 +525,17 @@ def test_load_weights_startup_vs_incremental_bucket(monkeypatch):
     assert torch.allclose(pipe.transformer.gen_layers[0]["cross_attention"]["to_q"].weight, new_weight)
 
 
-def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix():
+@pytest.mark.parametrize(
+    "bad_prefixes",
+    [
+        ["transformer_blocks."],
+        "layers.",
+        "transformer_blocks.",
+        None,
+        123,
+    ],
+)
+def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix(bad_prefixes):
     good_cfg = SimpleNamespace(
         lora_rank=8,
         target_modules=["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"],
@@ -510,7 +546,7 @@ def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix():
     bad_prefix_cfg = SimpleNamespace(
         lora_rank=8,
         target_modules=["add_q_proj"],
-        fsdp_layer_prefixes=["transformer_blocks."],
+        fsdp_layer_prefixes=bad_prefixes,
     )
     with pytest.raises(ValueError, match="fsdp_layer_prefixes"):
         Cosmos3FlowGRPO.validate_lora_config(bad_prefix_cfg)
@@ -694,37 +730,30 @@ def test_t2i_explicit_null_guidance_interval_agrees_between_rollout_and_actor(tm
 def test_direct_prompt_token_resolution_matches_prepare_cosmos3_prompt_defaults(tmp_path: Path):
     ckpt = _write_checkpoint_metadata(tmp_path / "defaults_ckpt")
     caps = inspect_cosmos3_checkpoint(ckpt)
-    tok = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
+    tokenizer = _FakeCosmos3Tokenizer(name_or_path=str(ckpt / "text_tokenizer"))
     ref_img = Image.new("RGB", (64, 64), color=(10, 20, 30))
 
     pipe = object.__new__(Cosmos3FlowGRPOPipeline)
-    pipe.tokenizer = tok
+    pipe.tokenizer = tokenizer
     pipe._cosmos3_capabilities = caps
 
     async def _prep(task: str, raw_prompt: list[dict[str, Any]], num_frames: int):
-        loop = asyncio.get_running_loop()
-        req = DiffusionPromptRequest(
-            sampling_params={
-                "task": task,
-                "height": 64,
-                "width": 64,
-                "num_frames": num_frames,
-                "frame_rate": 24.0,
-                "max_sequence_length": 64,
-            },
-            raw_prompt=raw_prompt,
-            raw_negative_prompt=[{"role": "user", "content": "blurry"}],
-            prompt_token_ids=None,
-            tokenizer=tok,
-            processor=None,
-            dataset_cls=None,
-            data_config=None,
-            rollout_config=SimpleNamespace(prompt_length=64),
-            loop=loop,
-            ensure_multimodal_supported=lambda _: None,
-            extract_multimodal=lambda _: None,
+        return await prepare_cosmos3_prompt(
+            _make_prompt_request(
+                tokenizer,
+                sampling_params={
+                    "task": task,
+                    "height": 64,
+                    "width": 64,
+                    "num_frames": num_frames,
+                    "frame_rate": 24.0,
+                    "max_sequence_length": 64,
+                },
+                raw_prompt=raw_prompt,
+                raw_negative_prompt=[{"role": "user", "content": "blurry"}],
+                prompt_length=64,
+            )
         )
-        return await prepare_cosmos3_prompt(req)
 
     prepared_t2i = asyncio.run(_prep("t2i", [{"role": "user", "content": "A sunlit teapot"}], 1))
     assert prepared_t2i.sampling_params["use_system_prompt"] is caps.default_use_system_prompt
@@ -739,7 +768,7 @@ def test_direct_prompt_token_resolution_matches_prepare_cosmos3_prompt_defaults(
         num_frames=1,
         frame_rate=24.0,
         max_sequence_length=64,
-        sp=SimpleNamespace(extra_args={}),
+        sampling_params=SimpleNamespace(extra_args={}),
     )
     assert direct_t2i_cond == prepared_t2i.prompt_ids
     assert direct_t2i_uncond == prepared_t2i.negative_prompt_ids
@@ -763,22 +792,13 @@ def test_direct_prompt_token_resolution_matches_prepare_cosmos3_prompt_defaults(
         num_frames=9,
         frame_rate=24.0,
         max_sequence_length=64,
-        sp=SimpleNamespace(extra_args={}),
+        sampling_params=SimpleNamespace(extra_args={}),
     )
     assert direct_i2v_cond == prepared_i2v.prompt_ids
     assert direct_i2v_uncond == prepared_i2v.negative_prompt_ids
 
 
-def test_validate_lora_config_string_prefix_nested_peft_dtype_audio_rejection_and_missing_ref(tmp_path: Path):
-    for bad_prefixes in ("layers.", "transformer_blocks.", None, 123):
-        bad_cfg = SimpleNamespace(
-            lora_rank=8,
-            target_modules=["add_q_proj"],
-            fsdp_layer_prefixes=bad_prefixes,
-        )
-        with pytest.raises(ValueError, match="fsdp_layer_prefixes"):
-            Cosmos3FlowGRPO.validate_lora_config(bad_cfg)
-
+def test_module_compute_dtype_unwraps_nested_peft_model():
     class _InnerTransformer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -793,10 +813,12 @@ def test_validate_lora_config_string_prefix_nested_peft_dtype_audio_rejection_an
 
     assert _module_compute_dtype(_PeftOuter(), torch.float32) == torch.bfloat16
 
+
+def test_forward_rejects_reference_audio_payload(tmp_path: Path):
     ckpt = _write_checkpoint_metadata(tmp_path / "audio_ckpt")
     pipe = object.__new__(Cosmos3FlowGRPOPipeline)
     pipe._cosmos3_capabilities = inspect_cosmos3_checkpoint(ckpt)
-    audio_req = SimpleNamespace(
+    audio_request = SimpleNamespace(
         prompts=[
             {
                 "prompt": "A bird singing",
@@ -806,14 +828,16 @@ def test_validate_lora_config_string_prefix_nested_peft_dtype_audio_rejection_an
         sampling_params=SimpleNamespace(num_frames=1, extra_args={"task": "t2i"}),
     )
     with pytest.raises(ValueError, match="reference video or audio"):
-        pipe.forward(audio_req)
+        pipe.forward(audio_request)
 
+
+def test_predict_single_sample_requires_i2v_reference_latent():
     with pytest.raises(ValueError, match="condition_image_latents"):
         Cosmos3FlowGRPO._predict_single_sample(
             _FakeCosmos3Transformer(),
             SimpleNamespace(),
             sample_x_gen=torch.zeros(1, 4, 2, 2, 2),
-            sample_ref=None,
+            sample_reference=None,
             timestep=torch.tensor(500.0),
             cond_ids=torch.tensor([1, 2], dtype=torch.long),
             uncond_ids=None,

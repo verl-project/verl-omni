@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from diffusers import ModelMixin
@@ -45,23 +45,20 @@ from .common import (
 
 __all__ = ["Cosmos3FlowGRPO"]
 
-_REQUIRED_ROLLOUT_FIELDS: tuple[str, ...] = (
-    "all_next_latents",
-    "cond_input_ids",
-    "cond_attention_mask",
-    "uncond_input_ids",
-    "uncond_attention_mask",
-)
-
 
 def _transformer_config(module: Any) -> Any:
     inner = getattr(module, "_fsdp_wrapped_module", module)
-    config = getattr(inner, "config", None)
-    if config is not None:
-        return config
-    base = getattr(inner, "base_model", None)
-    if base is not None and hasattr(base, "config"):
-        return base.config
+    candidates = [inner]
+    base_model = getattr(inner, "base_model", None)
+    if base_model is not None:
+        candidates.append(base_model)
+        nested_model = getattr(base_model, "model", None)
+        if nested_model is not None:
+            candidates.append(nested_model)
+    for candidate in candidates:
+        config = getattr(candidate, "config", None)
+        if config is not None:
+            return config
     raise AttributeError(f"Unable to read Cosmos3 transformer config from {type(module).__name__}.")
 
 
@@ -160,15 +157,15 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         device: str,
     ) -> None:
         """Configure the Cosmos3 shifted flow grid matching the rollout adapter."""
-        pipeline_cfg = model_config.pipeline
+        pipeline_config = model_config.pipeline
         task = resolve_cosmos3_task(
-            _cfg_get(pipeline_cfg, "task", None),
-            num_frames=int(_cfg_get(pipeline_cfg, "num_frames", 1) or 1),
+            _cfg_get(pipeline_config, "task", None),
+            num_frames=int(_cfg_get(pipeline_config, "num_frames", 1) or 1),
         )
-        flow_shift = resolve_cosmos3_flow_shift(pipeline_cfg, task=task)
+        flow_shift = resolve_cosmos3_flow_shift(pipeline_config, task=task)
         configure_cosmos3_scheduler(
             scheduler,
-            int(_cfg_get(pipeline_cfg, "num_inference_steps")),
+            int(_cfg_get(pipeline_config, "num_inference_steps")),
             flow_shift,
             device=device,
         )
@@ -180,39 +177,46 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         model_config: DiffusionModelConfig,
         latents: torch.Tensor,
         timesteps: torch.Tensor,
-        prompt_embeds: Optional[torch.Tensor],
-        prompt_embeds_mask: Optional[torch.Tensor],
-        negative_prompt_embeds: Optional[torch.Tensor],
-        negative_prompt_embeds_mask: Optional[torch.Tensor],
+        prompt_embeds: torch.Tensor | None,
+        prompt_embeds_mask: torch.Tensor | None,
+        negative_prompt_embeds: torch.Tensor | None,
+        negative_prompt_embeds_mask: torch.Tensor | None,
         micro_batch: TensorDict,
         step: int,
-    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Extract one rollout step's generated latents and padded positive/negative token IDs."""
         del module, prompt_embeds, prompt_embeds_mask, negative_prompt_embeds, negative_prompt_embeds_mask
-        missing = [key for key in _REQUIRED_ROLLOUT_FIELDS if key not in micro_batch]
+        required_fields = (
+            "all_next_latents",
+            "cond_input_ids",
+            "cond_attention_mask",
+            "uncond_input_ids",
+            "uncond_attention_mask",
+        )
+        missing = [key for key in required_fields if key not in micro_batch]
         if missing:
             raise KeyError(f"Cosmos3 FlowGRPO micro-batch is missing required rollout fields: {missing}.")
 
-        pipeline_cfg = model_config.pipeline
-        has_ref = micro_batch.get("condition_image_latents", None) is not None
+        pipeline_config = model_config.pipeline
+        has_reference = micro_batch.get("condition_image_latents", None) is not None
         task = resolve_cosmos3_task(
-            _cfg_get(pipeline_cfg, "task", None),
-            num_frames=int(_cfg_get(pipeline_cfg, "num_frames", 1) or 1),
-            has_reference_image=has_ref,
+            _cfg_get(pipeline_config, "task", None),
+            num_frames=int(_cfg_get(pipeline_config, "num_frames", 1) or 1),
+            has_reference_image=has_reference,
         )
-        guidance_scale = resolve_cosmos3_guidance_scale(pipeline_cfg, default=1.0)
-        if isinstance(pipeline_cfg, Mapping):
-            has_explicit_interval = "guidance_interval" in pipeline_cfg
-            raw_guidance_interval = pipeline_cfg.get("guidance_interval")
+        guidance_scale = resolve_cosmos3_guidance_scale(pipeline_config, default=1.0)
+        if isinstance(pipeline_config, Mapping):
+            has_explicit_interval = "guidance_interval" in pipeline_config
+            raw_guidance_interval = pipeline_config.get("guidance_interval")
         else:
-            has_explicit_interval = hasattr(pipeline_cfg, "guidance_interval")
-            raw_guidance_interval = getattr(pipeline_cfg, "guidance_interval", None)
+            has_explicit_interval = hasattr(pipeline_config, "guidance_interval")
+            raw_guidance_interval = getattr(pipeline_config, "guidance_interval", None)
         guidance_interval = resolve_cosmos3_guidance_interval(
             task,
             raw_guidance_interval,
             explicitly_set=has_explicit_interval,
         )
-        fps = float(_cfg_get(pipeline_cfg, "frame_rate", 24.0) or 24.0)
+        fps = float(_cfg_get(pipeline_config, "frame_rate", 24.0) or 24.0)
 
         current_x_gen = latents[:, step]
         step_timesteps = timesteps[:, step]
@@ -248,7 +252,7 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         micro_batch: TensorDict,
         latents: torch.Tensor,
         step: int,
-    ) -> dict[str, Optional[torch.Tensor]]:
+    ) -> dict[str, torch.Tensor | None]:
         """Read clean I2V first-frame latents when present."""
         del latents, step
         return {"condition_image_latents": micro_batch.get("condition_image_latents", None)}
@@ -257,9 +261,9 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
     def inject_condition(
         cls,
         model_inputs: dict[str, Any],
-        negative_model_inputs: Optional[dict[str, Any]],
-        condition: Optional[dict[str, Any]],
-    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+        negative_model_inputs: dict[str, Any] | None,
+        condition: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Validate and attach clean I2V frame-0 latents to cond/uncond model inputs."""
         image_latents = condition.get("condition_image_latents") if condition else None
         task = model_inputs["task"]
@@ -299,10 +303,10 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         config: Any,
         *,
         sample_x_gen: torch.Tensor,
-        sample_ref: Optional[torch.Tensor],
+        sample_reference: torch.Tensor | None,
         timestep: torch.Tensor,
         cond_ids: torch.Tensor,
-        uncond_ids: Optional[torch.Tensor],
+        uncond_ids: torch.Tensor | None,
         is_i2v: bool,
         fps: float,
         guidance_scale: float,
@@ -311,11 +315,11 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
     ) -> torch.Tensor:
         """Run one unbatched ``B=1`` guided forward and return generated-frame velocity in FP32."""
         if is_i2v:
-            if sample_ref is None:
+            if sample_reference is None:
                 raise ValueError("Cosmos3 I2V replay requires condition_image_latents.")
             full_latent = torch.cat(
                 [
-                    sample_ref.to(device=sample_x_gen.device, dtype=model_dtype),
+                    sample_reference.to(device=sample_x_gen.device, dtype=model_dtype),
                     sample_x_gen.to(dtype=model_dtype),
                 ],
                 dim=2,
@@ -358,8 +362,8 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
         scheduler: FlowMatchSDEDiscreteScheduler,
         model_config: DiffusionModelConfig,
         model_inputs: dict[str, Any],
-        negative_model_inputs: Optional[dict[str, Any]],
-        scheduler_inputs: Optional[TensorDict | dict[str, torch.Tensor]],
+        negative_model_inputs: dict[str, Any] | None,
+        scheduler_inputs: TensorDict | dict[str, torch.Tensor] | None,
         step: int,
     ):
         """Replay one selected Cosmos3 FlowMatch SDE transition per sample (unbatched ``B=1``)."""
@@ -378,27 +382,29 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
 
         policy_velocities: list[torch.Tensor] = []
         batch_size = int(x_gen.shape[0])
-        for sample_idx in range(batch_size):
+        for sample_index in range(batch_size):
             cond_ids = unpad_token_ids(
-                model_inputs["input_ids"][sample_idx],
-                model_inputs["attention_mask"][sample_idx],
+                model_inputs["input_ids"][sample_index],
+                model_inputs["attention_mask"][sample_index],
             )
             uncond_ids = (
                 unpad_token_ids(
-                    negative_model_inputs["input_ids"][sample_idx],
-                    negative_model_inputs["attention_mask"][sample_idx],
+                    negative_model_inputs["input_ids"][sample_index],
+                    negative_model_inputs["attention_mask"][sample_index],
                 )
                 if negative_model_inputs is not None
                 else None
             )
-            sample_ref = reference[sample_idx : sample_idx + 1] if (is_i2v and reference is not None) else None
+            sample_reference = (
+                reference[sample_index : sample_index + 1] if (is_i2v and reference is not None) else None
+            )
             policy_velocities.append(
                 cls._predict_single_sample(
                     module,
                     config,
-                    sample_x_gen=x_gen[sample_idx : sample_idx + 1],
-                    sample_ref=sample_ref,
-                    timestep=timesteps[sample_idx],
+                    sample_x_gen=x_gen[sample_index : sample_index + 1],
+                    sample_reference=sample_reference,
+                    timestep=timesteps[sample_index],
                     cond_ids=cond_ids,
                     uncond_ids=uncond_ids,
                     is_i2v=is_i2v,
