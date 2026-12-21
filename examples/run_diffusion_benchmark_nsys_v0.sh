@@ -164,7 +164,7 @@ bash "$base_recipe" \
     +global_profiler.global_tool_config.nsys.controller_nsight_options.python-sampling='"true"' \
     +global_profiler.global_tool_config.nsys.controller_nsight_options.python-sampling-frequency=20 \
     +global_profiler.global_tool_config.nsys.controller_nsight_options.wait=primary \
-    +global_profiler.global_tool_config.nsys.controller_nsight_options.o="\"controller.run-${profile_run_id}.%h.pid%p\"" \
+    +global_profiler.global_tool_config.nsys.controller_nsight_options.o="\"controller.run-${profile_run_id}.%h_pid%p\"" \
     global_profiler.global_tool_config.nsys.worker_nsight_options.trace='"nvtx,cuda-sw,osrt"' \
     global_profiler.global_tool_config.nsys.worker_nsight_options.cuda-memory-usage='"false"' \
     global_profiler.global_tool_config.nsys.worker_nsight_options.capture-range=cudaProfilerApi \
@@ -180,7 +180,7 @@ bash "$base_recipe" \
     +global_profiler.global_tool_config.nsys.worker_nsight_options.python-sampling='"true"' \
     +global_profiler.global_tool_config.nsys.worker_nsight_options.python-sampling-frequency=20 \
     +global_profiler.global_tool_config.nsys.worker_nsight_options.wait=primary \
-    +global_profiler.global_tool_config.nsys.worker_nsight_options.o="\"worker.run-${profile_run_id}.rank%q{RANK}.%h.pid%p\"" \
+    +global_profiler.global_tool_config.nsys.worker_nsight_options.o="\"worker.run-${profile_run_id}.rank_%q{RANK}_%h_pid%p\"" \
     "$@" || training_status=$?
 
 # Ray fixes nsys output below its current session. Copy only files created by

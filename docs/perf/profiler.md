@@ -389,8 +389,8 @@ Collection reads from `session_latest`. Avoid starting another Ray cluster
 during collection, since it can redirect that link. Reusing a Ray cluster and
 capture ID may include reports from an earlier run.
 
-Report names use dots between fields, for example
-`worker.run-trial.rank0.host.pid123.1.nsys-rep`. The `.run-trial.` field
+Report names delimit the run ID with dots, for example
+`worker.run-trial.rank_0_host_pid123.1.nsys-rep`. The `.run-trial.` field
 identifies the capture independently of role/rank prefixes added by verl or
 window numbers added by Nsight. Run IDs cannot contain dots. Collection
 selects this complete field in both `.nsys-rep` files and `.qdstrm` files

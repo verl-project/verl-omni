@@ -8,7 +8,7 @@ Internal rollout, reward, and dedicated GPU metrics helpers live in `verl_omni.u
 
 `_resolve_ray_actor_profiler_config` copies a role's config and resolves its capture window. `_build_ray_actor_nsight_launch_options` selects the role's rank and renders the options before Ray creates the process. An explicit `capture-range-end` is preserved. The manager and trainer must drive the corresponding start/stop boundaries.
 
-The `o` option is an output-name template. For independent actors, `{role}` and `{rank}` are replaced at launch, while `%q{RANK}` is replaced with the actor's profiling rank. Nsight resolves `%h` and `%p` to the hostname and process ID. An output name with no `{role}` or `{rank}` receives a `<role>.rank<rank>.` prefix; an omitted output name defaults to `<role>.rank<rank>.%h.pid%p`. Automatically generated fields use dots as separators; explicit templates keep their existing separators. Include `%p` when using automatic report relocation so each process can identify its own reports.
+The `o` option is an output-name template. For independent actors, `{role}` and `{rank}` are replaced at launch, while `%q{RANK}` is replaced with the actor's profiling rank. Nsight resolves `%h` and `%p` to the hostname and process ID. An output name with no `{role}` or `{rank}` receives a `<role>_rank_<rank>_` prefix; an omitted output name defaults to `<role>_rank_<rank>_%h_pid%p`. Explicit templates keep their existing separators. Include `%p` when using automatic report relocation so each process can identify its own reports.
 
 ## GPU metrics
 
