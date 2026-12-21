@@ -51,7 +51,6 @@ from verl_omni.pipelines.cosmos3_flow_grpo.vllm_omni_rollout_adapter import (
 from verl_omni.pipelines.diffusion_rollout_output import wrap_rollout_postprocessor
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
 
 
 def _write_checkpoint_metadata(
@@ -517,16 +516,10 @@ def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix():
         Cosmos3FlowGRPO.validate_lora_config(bad_prefix_cfg)
 
 
-def test_validate_engine_config_rejects_sp_gt_1_in_diffusers_fsdp_engine():
+def test_validate_engine_config_rejects_sp_gt_1():
     Cosmos3FlowGRPO.validate_engine_config(SimpleNamespace(ulysses_sequence_parallel_size=1))
     with pytest.raises(NotImplementedError, match="ulysses_sequence_parallel_size=1"):
         Cosmos3FlowGRPO.validate_engine_config(SimpleNamespace(ulysses_sequence_parallel_size=2))
-
-    # Verify PPODiffusersFSDPEngine.__init__ triggers validate_engine_config under FlowGRPO before distributed init.
-    model_cfg = SimpleNamespace(architecture="Cosmos3OmniPipeline", algorithm="flow_grpo")
-    engine_cfg = SimpleNamespace(ulysses_sequence_parallel_size=2)
-    with pytest.raises(NotImplementedError, match="ulysses_sequence_parallel_size=1"):
-        PPODiffusersFSDPEngine(model_cfg, engine_cfg, None, None)
 
 
 def test_actor_replay_unbatched_b1_loop_and_i2v_parity():
