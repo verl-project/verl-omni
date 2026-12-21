@@ -69,7 +69,7 @@ RUN touch verl_omni/__init__.py \
 print('\n'.join(r for r in requires('verl-omni') if 'extra ==' not in r \
 and re.split(r'[\s<>=!@;\[]', r, maxsplit=1)[0] not in ('vllm', 'vllm-omni', 'verl')))" \
         > /tmp/verl-omni-requirements.txt \
-    && pip install -r /tmp/verl-omni-requirements.txt diffusers==0.41.0 accelerate==1.15.0 "torchao>=0.16.0" \
+    && pip install -r /tmp/verl-omni-requirements.txt diffusers==0.43.0 accelerate==1.15.0 "torchao>=0.16.0" \
     && rm /tmp/verl-omni-requirements.txt
 
 # Step 4 — verl-omni source; the editable install above already points here.

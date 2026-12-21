@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -71,9 +72,9 @@ def config():
 
 def test_rank_order_is_explicit_and_flat_devices_remain_complete_replicas():
     cfg = config()
-    cfg.reward.models.pickscore.placement.replica_groups = [[3, 1]]
+    cfg.reward.models.pickscore.placement.replica_groups = [[3, 1], [0, 2]]
     model = parse_reward_model_config("pickscore", cfg.reward.models.pickscore)
-    assert model.placement.bundle_indices == [3, 1] and model.fsdp.timeout == 120
+    assert model.placement.bundle_indices == [3, 1, 0, 2] and model.fsdp.timeout == 120
     flat = OmegaConf.to_container(cfg.reward.models.pickscore)
     flat["placement"] = {"devices": [3, 1]}
     ordinary = parse_reward_model_config("pickscore", flat)
@@ -127,7 +128,8 @@ def test_mapping_and_direct_fsdp_defaults_agree(group, fields, valid):
         {"devices": [0], "replica_groups": [[0, 1]]},
         {"replica_groups": [[0, 0]]},
         {"replica_groups": [[0]]},
-        {"replica_groups": [[0, 1], [2, 3]]},
+        {"replica_groups": [[0, 1], [2, 1]]},
+        {"replica_groups": [[0, 1], [2]]},
     ],
 )
 def test_invalid_placement_is_rejected(placement):
@@ -233,6 +235,25 @@ def test_trainer_cleanup_closes_fsdp_and_queue_even_on_fit_or_close_failure():
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_reaches_both_replica_facades(monkeypatch):
+    cfg = config()
+    cfg.reward.models.pickscore.placement.replica_groups = [[3, 1], [0, 2]]
+    owner = MultiRewardModelManager(cfg, SimpleNamespace(world_size=4)).models["pickscore"]
+    facades = [AsyncMock(), AsyncMock()]
+    owner.bind_workers(facades)
+    monkeypatch.setattr(native_fsdp, "terminate_ranks", Mock())
+
+    await owner.wake_up()
+    await owner.sleep()
+    await owner.close()
+
+    for facade in facades:
+        facade.wake_up_reward_model.remote.assert_awaited_once_with("pickscore")
+        facade.sleep_reward_model.remote.assert_awaited_once_with("pickscore")
+        facade.close_reward_model.remote.assert_awaited_once_with("pickscore")
+
+
+@pytest.mark.asyncio
 async def test_facade_timeout_terminates_owned_ranks_before_return(monkeypatch):
     owner = MultiRewardModelManager(config(), SimpleNamespace(world_size=2)).models["pickscore"]
     owner.timeout = 0.01
@@ -242,13 +263,20 @@ async def test_facade_timeout_terminates_owned_ranks_before_return(monkeypatch):
         await asyncio.Future()
 
     facade = SimpleNamespace(compute_score_batch=SimpleNamespace(remote=blocked), ready=SimpleNamespace(remote=blocked))
-    owner.bind_workers([facade])
-    ranks = [object(), object()]
+
+    def unexpected(*args):
+        pytest.fail("RPC or health probe reached the wrong replica")
+
+    healthy = SimpleNamespace(
+        compute_score_batch=SimpleNamespace(remote=unexpected), ready=SimpleNamespace(remote=unexpected)
+    )
+    owner.bind_workers([healthy, facade])
+    ranks = [object() for _ in range(4)]
     owner.bind_rank_workers(ranks)
     monkeypatch.setattr(native_fsdp, "terminate_ranks", lambda workers, timeout, status_method: calls.append(workers))
     with pytest.raises(TimeoutError):
-        await owner.run_rpc("compute_score_batch", object())
-    assert calls == [[facade], ranks] and owner._closed
+        await owner.run_rpc("compute_score_batch", object(), replica_index=1)
+    assert calls == [[healthy, facade], ranks] and owner._closed
     await owner.close()
 
 
@@ -307,23 +335,30 @@ async def test_concurrent_close_waits_for_scoring_cleanup(monkeypatch, failure, 
 @pytest.mark.parametrize("phase", ["success", "submit", "ready"])
 async def test_construction_records_facade_before_readiness_and_rolls_back(monkeypatch, phase):
     cfg = config()
+    groups = [[3, 1], [0, 2]]
+    cfg.reward.models.pickscore.placement.replica_groups = groups
     manager = object.__new__(OmniRewardLoopManager)
-    manager.multi_reward_model_manager = MultiRewardModelManager(cfg, SimpleNamespace(world_size=2))
+    manager.multi_reward_model_manager = MultiRewardModelManager(cfg, SimpleNamespace(world_size=4))
     owner = manager.multi_reward_model_manager.models["pickscore"]
     model = parse_reward_model_config("pickscore", cfg.reward.models.pickscore)
     spec = manager.multi_reward_model_manager.reward_model_specs["pickscore"]
-    ranks, calls = [object(), object()], []
-    facade = SimpleNamespace(ready=SimpleNamespace(remote=lambda: "ready"))
+    ranks, facades, calls = [], [], []
     primary = RuntimeError("construction failed")
 
+    def build(*args, bundle_indices, **kwargs):
+        assert bundle_indices == groups[len(ranks) // 2]
+        ranks.extend([object(), object()])
+        return SimpleNamespace(worker_group=SimpleNamespace(workers=ranks[-2:]))
+
     def submit(*args):
-        if phase == "submit":
+        if facades and phase == "submit":
             raise primary
-        return facade
+        facades.append(SimpleNamespace(ready=SimpleNamespace(remote=lambda: "ready")))
+        return facades[-1]
 
     def ready(*args, **kwargs):
-        assert owner._workers == [facade] and owner.rank_workers == ranks
-        if phase == "ready":
+        assert owner._workers == facades and owner.rank_workers == ranks
+        if len(facades) == 2 and phase == "ready":
             raise primary
 
     def terminate(workers, timeout, status_method):
@@ -331,22 +366,20 @@ async def test_construction_records_facade_before_readiness_and_rolls_back(monke
         if phase == "ready" and status_method == "ready":
             raise TimeoutError("facade death unconfirmed")
 
-    monkeypatch.setattr(
-        native_fsdp,
-        "build_replica",
-        lambda *args, **kwargs: SimpleNamespace(worker_group=SimpleNamespace(workers=ranks)),
-    )
+    monkeypatch.setattr(native_fsdp, "build_replica", build)
     monkeypatch.setattr(reward_loop_module.ray, "remote", lambda cls: SimpleNamespace(remote=submit))
     monkeypatch.setattr(reward_loop_module.ray, "get", ready)
     monkeypatch.setattr(native_fsdp, "terminate_ranks", terminate)
     if phase == "success":
-        assert manager._create_fsdp_worker(cfg, spec, model) == [facade]
+        assert manager._create_fsdp_workers(cfg, spec, model) == facades
+        assert len(facades) == 2 and len(ranks) == 4
         assert not calls and not owner._closed
     else:
         with pytest.raises(BaseExceptionGroup) as error:
-            manager._create_fsdp_worker(cfg, spec, model)
+            manager._create_fsdp_workers(cfg, spec, model)
         assert error.value.exceptions[0] is primary and owner._closed
-        assert calls == ([[], ranks] if phase == "submit" else [[facade], ranks])
+        assert len(ranks) == 4 and calls == [facades, ranks]
+        assert len(facades) == (1 if phase == "submit" else 2)
         if phase == "ready":
             assert error.value.exceptions[1] is owner._termination_error
             with pytest.raises(BaseExceptionGroup) as repeated:

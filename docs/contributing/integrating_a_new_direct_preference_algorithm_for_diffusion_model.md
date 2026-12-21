@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 12/18/2026.
+Last updated: 12/20/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -309,9 +309,11 @@ under `algorithm`.
 
 ---
 
-## Step 8 — Add Smoke Tests
+## Step 8 — Smoke Tests (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/`:
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it, as an end-to-end smoke test under
+`tests/special_e2e/`:
 
 - Use [`tests/special_e2e/run_offline_dpo_sd35.sh`](../../tests/special_e2e/run_offline_dpo_sd35.sh)
   as the reference for offline pair training.
@@ -347,5 +349,5 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       `rollout_adapter=old`.
 - [ ] Example README documents whether the algorithm is offline or online and
       lists the key config flags.
-- [ ] Smoke test covers the selected data source, trainer, loss, engine, and
-      adapter path.
+- [ ] If a reviewer asked for a smoke test, it covers the selected data source,
+      trainer, loss, engine, and adapter path.
