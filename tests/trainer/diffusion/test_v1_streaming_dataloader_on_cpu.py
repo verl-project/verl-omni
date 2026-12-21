@@ -15,12 +15,15 @@
 import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 
+from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloader,
@@ -94,6 +97,20 @@ def _make_config(
                         "max_incomplete_group_refill_rounds": max_refill_rounds,
                     },
                 }
+            },
+        }
+    )
+
+
+def _streaming_config():
+    return OmegaConf.create(
+        {
+            "transfer_queue": {"enable": True},
+            "trainer": {"use_v1": True, "v1": {"trainer_mode": "sync"}},
+            "reward": {
+                "streaming": {"enabled": True},
+                "models": {"quality": {"backend": "native", "offload": False}},
+                "reward_model": {"enable_resource_pool": True},
             },
         }
     )
@@ -407,3 +424,51 @@ def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
         expected.append("fit")
     expected += ["shutdown", "kill", "models", "tq_close"]
     assert events == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_failure", [False, True])
+async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, media_failure):
+    queue = _FakeTransferQueue({})
+    queue.add_group("broken", status="pending", trajectories=0)
+    _patch_transfer_queue(monkeypatch, queue)
+
+    async def put(*, key, partition_id, tag):
+        queue.items[partition_id][key].update(tag)
+
+    monkeypatch.setattr(tq, "async_kv_put", put)
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker._fatal_reward_error = None
+    worker.config = SimpleNamespace(algorithm={})
+    worker.rollout_config = SimpleNamespace(n=2)
+    worker.async_reward_client = SimpleNamespace(
+        requires_drain=True, compute_score=AsyncMock(side_effect=RuntimeError("Required sub-reward 'ocr' failed"))
+    )
+
+    async def run(params, *, session_id, **kwargs):
+        if session_id == 1:
+            if media_failure:
+                raise ArtifactContractError("missing preview")
+            return SimpleNamespace(reward_score=1.0)
+        output = SimpleNamespace(reward_score=None, num_turns=1, extra_fields={})
+        await worker._compute_score(output, torch.ones(1, 2), torch.zeros(1, 3, 2, 2), {})
+
+    worker._run_agent_loop = run
+    worker._write_trajectories_to_tq = AsyncMock()
+    await worker._run_prompt({"uid": "broken"}, {}, {"validate": False}, 0)
+    assert queue.items["train"]["broken"]["status"] == "failure"
+
+    # The data actor refuses to replace the failed group while the fatal error is pending.
+    actor = _make_actor(train_batch_size=1)
+    actor.config.trainer.use_v1 = True
+    actor.config.reward = _streaming_config().reward
+    actor.config.reward.models = {"ocr": {"backend": "engine", "offload": False, "rollout": {"name": "vllm"}}}
+    actor.agent_loop_manager = worker
+    monkeypatch.setattr(
+        StreamingDataloader, "_refill_exact", lambda self, num_prompts: pytest.fail("unexpected replacement")
+    )
+    error, message = (ArtifactContractError, "missing preview") if media_failure else (RuntimeError, "ocr")
+    with pytest.raises(error, match=message):
+        await actor._execute_sample(1, 1, "train", None)
+    worker._write_trajectories_to_tq.assert_not_awaited()
+    assert "broken" in queue.items["train"]

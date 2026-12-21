@@ -129,6 +129,7 @@ class _DummyDiffusionAgentLoopWorker:
     def __init__(self, reward_loop_worker_handle: _FakeRewardLoopWorkerHandle):
         self.reward_loop_worker_handles = [reward_loop_worker_handle]
         self.async_reward_client = create_async_reward_client(self.reward_loop_worker_handles, StreamingRewardConfig())
+        self.config = OmegaConf.create({"algorithm": {"trainer_type": "policy_gradient"}})
 
 
 @pytest.mark.asyncio
@@ -805,6 +806,69 @@ async def test_agent_scoring_and_validate_metadata(mode):
         assert received is None and output.reward_score == existing
     else:
         assert received.meta_info == {"validate": mode == "validate"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_agent_scoring_reward_free_tdm_sets_zero(validate):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.reward_loop_worker_handles = None
+    worker.async_reward_client = None
+    worker.config = OmegaConf.create({"algorithm": {"trainer_type": "distillation"}, "reward": {}})
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == 0.0
+    assert output.extra_fields["reward_extra_info"] == {}
+    assert handle.compute_score.received_data is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("validate", "expected"), [(False, 0.0), (True, None)])
+async def test_agent_scoring_tdm_colocated_rm_validation_not_synthesized(validate, expected):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.reward_loop_worker_handles = None
+    worker.async_reward_client = None
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {"trainer_type": "distillation"},
+            "reward": {"reward_model": {"enable": True}},
+        }
+    )
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == expected
+    assert handle.compute_score.received_data is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("validate", "expected"), [(False, 0.0), (True, 1.0)])
+async def test_agent_scoring_tdm_multi_scorer_only_scores_validation(validate, expected):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {"trainer_type": "distillation"},
+            "reward": {"reward_functions": {"jpeg": {"path": "jpeg.py", "name": "jpeg"}}},
+        }
+    )
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == expected
+    if validate:
+        assert handle.compute_score.received_data.meta_info == {"validate": True}
+    else:
+        assert handle.compute_score.received_data is None
 
 
 def test_composite_constructor_retains_combined_reward_handle(monkeypatch):

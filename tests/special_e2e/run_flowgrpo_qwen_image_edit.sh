@@ -7,7 +7,7 @@
 #   parquet load (with condition_image) -> vllm_omni rollout -> visual reward
 #   (jpeg_compressibility, no reward model) -> flow_grpo -> FSDP LoRA -> sync.
 #
-# Requires: vllm-omni>=0.22, diffusers>=0.37,
+# Requires: vllm-omni>=0.22, diffusers>=0.43.0,
 #   tiny qwen-image-edit-plus at ~/models/tiny-random/qwen-image-edit-plus
 set -xeuo pipefail
 

@@ -12,7 +12,7 @@
 #   Total visible GPUs must be >= NUM_GPUS_ACTOR + NUM_GPUS_STANDALONE.
 #   Defaults split a 4-GPU allocation 2+2.
 #
-# Requires: vllm-omni, diffusers>=0.37, TransferQueue, cupy+pyzmq (nccl ckpt),
+# Requires: vllm-omni, diffusers>=0.43.0, TransferQueue, cupy+pyzmq (nccl ckpt),
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #
 # Override via env: NUM_GPUS, NUM_GPUS_ACTOR, NUM_GPUS_STANDALONE, MODEL_PATH,

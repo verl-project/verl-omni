@@ -4,7 +4,7 @@
 # ODE rollout with the old LoRA adapter, aggregation-first guidance, two disjoint updates per
 # rollout batch (train_batch_size = 2 * ppo_mini_batch_size prompts), old adapter copied every step.
 #
-# Requires: vllm-omni, diffusers>=0.37, and a tiny Qwen-Image checkpoint at
+# Requires: vllm-omni, diffusers>=0.43.0, and a tiny Qwen-Image checkpoint at
 #   ~/models/tiny-random/Qwen-Image
 set -xeuo pipefail
 

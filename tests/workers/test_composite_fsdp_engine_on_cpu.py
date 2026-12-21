@@ -565,9 +565,9 @@ class TestConfigureArModuleDispatch:
 
         lora_module = build_lora_module(module)
         assert lora_module.model.model.visual is module.model.visual
-        out = lora_module.model.model.visual(torch.zeros(2, 3), grid_thw=torch.zeros(1, 3))
-        torch.testing.assert_close(out, torch.tensor([0.0]))
-        assert out.device == module.device
+        out = lora_module.model.model.visual(torch.zeros(2, 3), grid_thw=torch.zeros(1, 3), return_dict=True)
+        torch.testing.assert_close(out.pooler_output, torch.tensor([0.0]))
+        assert out.pooler_output.device == module.device
 
     def test_build_module_leaves_other_adapters_unchanged(self):
         from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead

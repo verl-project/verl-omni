@@ -1,6 +1,6 @@
 # Offline diffusion model publishing
 
-Last updated: 11/16/2026
+Last updated: 12/18/2026
 
 `verl_omni.model_merger` converts an existing FSDP actor checkpoint into a local
 transformer or self-contained inference pipeline. It follows verl's
@@ -352,7 +352,7 @@ are reported explicitly as skipped when its package is unavailable.
 
 Without `boogu-image`, only its cases are skipped; this is not evidence that Boogu
 was tested. Historical validation environment (Diffusers 0.40.0; recorded before
-the project raised its minimum to 0.41.0). Local verification used Diffusers 0.40.0
+the project raised its minimum to 0.43.0). Local verification used Diffusers 0.40.0
 and canonical Boogu source revision `25f8f888298224a94e5ec2abafb98abea9031a0d` on
 PYTHONPATH, without changing the shared venv. Boogu's declared dependency ranges
 differ from that venv; source execution is not dependency-resolver or clean-install

@@ -146,14 +146,23 @@ class _DiffusionDataloaderMixin:
             wait_for_agent_rpcs(worker.close_reward_streaming.remote() for worker in manager.agent_loop_workers)
         super().shutdown()
 
+    def _raise_fatal_reward_error(self) -> None:
+        """Surface a fatal background reward error from the agent-loop workers."""
+        manager = getattr(self, "agent_loop_manager", None)
+        if manager is not None and named_streaming_enabled(self.config):
+            manager.raise_if_reward_failed()
+
+    def _refill_exact(self, num_prompts: int) -> int:
+        # A failed required reward stops the sample before any failed group is replaced.
+        self._raise_fatal_reward_error()
+        return super()._refill_exact(num_prompts)
+
     async def sample(self, global_steps: int, batch_size: int, partition_id: str = "train", prompts=None):
         """Propagate fatal background reward errors even if replay cannot materialize a batch."""
         try:
             return await super().sample(global_steps, batch_size, partition_id, prompts)
         finally:
-            manager = getattr(self, "agent_loop_manager", None)
-            if manager is not None and named_streaming_enabled(self.config):
-                manager.raise_if_reward_failed()
+            self._raise_fatal_reward_error()
 
     def _fetch_one_gen_batch(self) -> tu.TensorDict:
         if self.train_dataloader_it is None:

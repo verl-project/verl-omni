@@ -26,7 +26,7 @@ FROM nvidia/cuda:13.0.2-cudnn-devel-ubuntu${UBUNTU_VERSION} AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG VERL_GIT_REF
 
-# Python >= 3.10 (3.12 recommended), CUDA 13.0
+# Python >= 3.11 (3.12 recommended), CUDA 13.0
 ENV PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=0 \
