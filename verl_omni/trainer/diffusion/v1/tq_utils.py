@@ -172,6 +172,22 @@ def _stack_field(value: Any, padding: float = 0.0) -> torch.Tensor | None:
     return torch.as_tensor(value)
 
 
+def composite_ar_partition(diffusion_partition: str) -> str:
+    """Return the AR side partition that pairs with a diffusion partition."""
+    if diffusion_partition == "train":
+        return "ar"
+    if diffusion_partition == "val":
+        return "val_ar"
+    raise ValueError(f"Composite AR rows are stored beside train or val, got {diffusion_partition!r}.")
+
+
+def composite_ar_row_keys(prompt_uids: list[str], traces_per_prompt: int) -> list[str]:
+    """Return AR keys in prompt order, trace ``0 .. m-1`` within each prompt."""
+    if traces_per_prompt < 1:
+        raise ValueError(f"traces_per_prompt must be positive, got {traces_per_prompt}.")
+    return [f"{uid}_{trace_idx}" for uid in prompt_uids for trace_idx in range(traces_per_prompt)]
+
+
 def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
