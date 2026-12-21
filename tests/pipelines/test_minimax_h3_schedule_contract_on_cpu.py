@@ -48,6 +48,7 @@ class _FakeBranch:
 
     def __init__(self, **kwargs):
         del kwargs
+        self.static_kwargs = {}
         self.img_pos = torch.arange(VIDEO_ROWS)
         self.audio_pos = torch.arange(VIDEO_ROWS, VIDEO_ROWS + AUDIO_ROWS)
         self.update_mask = torch.ones(VIDEO_ROWS, dtype=torch.bool)
@@ -59,6 +60,9 @@ class _FakeBranch:
     def forward_kwargs(self, *, video_rows, audio_rows, **kwargs):
         del kwargs
         return {"hidden_states": video_rows, "audio_hidden_states": audio_rows}
+
+    def prepare_reference_kv_sp_padding(self, model):
+        """The fixture configures no reference isolation or KV offload, so upstream's hook is a no-op."""
 
 
 class _CountingModel:

@@ -22,8 +22,8 @@
 # - fastapi is pinned to the window vllm-ascend's requirements state; the
 #   base image may sit below its floor.
 # - torch/torch-npu are not force-reinstalled at the end: vllm-ascend's
-#   requirements pin torch==2.10.0, but --no-deps keeps it inert and the base
-#   image already carries torch 2.10.0+cpu with torch-npu installed above.
+#   requirements pin torch==2.13.0, but --no-deps keeps it inert and step 1
+#   already installed that generation with torch-npu.
 #
 # TODO (mike): drop this script and its workflow step once the registry image
 # at the current generation exists; the workflow then pins that tag directly.
@@ -35,7 +35,10 @@ SRC_ROOT="${NPU_SYNC_SRC_ROOT:-/workspace/src}"
 
 # Mirrors docker/Dockerfile.npu (test_pin_sync.py asserts the shared pins
 # stay in sync). The a2 variant matches this CI pool's 910B4 devices.
-TORCH_NPU_PIN="2.10.0.post7"
+TORCH_PIN="2.13.0+cpu"
+TORCHVISION_PIN="0.28.0+cpu"
+TORCHAUDIO_PIN="2.11.0+cpu"
+TORCH_NPU_PIN="2.13.0.post1"
 TRITON_ASCEND_PIN="3.6.0.post2"
 FLA_NPU_PIN="flash-linear-attention-npu-a2==26.9.1"
 
@@ -81,9 +84,11 @@ pip_install() {
         --extra-index-url "${PYTORCH_CPU_INDEX_URL}"
 }
 
-# 1. torch-npu: the generation the pinned vllm-ascend requires.
-log "installing torch-npu==${TORCH_NPU_PIN}"
-pip_install "torch-npu==${TORCH_NPU_PIN}"
+# 1. torch and torch-npu: the generation the pinned vllm-ascend requires; the base image may
+#    carry the previous one, so the matching torchvision/torchaudio ride along.
+log "installing torch==${TORCH_PIN} torch-npu==${TORCH_NPU_PIN}"
+pip_install "torch==${TORCH_PIN}" "torchvision==${TORCHVISION_PIN}" "torchaudio==${TORCHAUDIO_PIN}" \
+    "torch-npu==${TORCH_NPU_PIN}"
 
 # 2. vllm at the pyproject tag, empty target (no CUDA kernels on NPU).
 if [[ ! -d "${SRC_ROOT}/vllm/.git" ]]; then

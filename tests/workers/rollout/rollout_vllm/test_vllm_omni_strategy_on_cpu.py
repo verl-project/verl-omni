@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import inspect
 from argparse import Namespace
 from pathlib import Path
@@ -880,7 +881,12 @@ async def test_weight_sync_rejects_missing_stage_from_pinned_orchestrator(select
         # The pinned engine client discards result.stage_ids at this boundary.
         return result.results
 
-    omni = SimpleNamespace(engine=SimpleNamespace(collective_rpc_async=dispatch))
+    omni = SimpleNamespace(
+        engine=SimpleNamespace(collective_rpc_async=dispatch),
+        _idle_timeout_s=None,
+        _idle_transition=None,
+        _guard_control_rpc=lambda: contextlib.nullcontext(),
+    )
 
     async def collective_rpc(**kwargs):
         return await AsyncOmni.collective_rpc(omni, **kwargs)
@@ -973,7 +979,12 @@ async def test_weight_sync_rejects_pinned_stage_pool_error_envelope(error):
         kwargs.pop("stage_ids")
         return [await pool.collective_rpc(replica_id=0, **kwargs)]
 
-    omni = SimpleNamespace(engine=SimpleNamespace(collective_rpc_async=dispatch))
+    omni = SimpleNamespace(
+        engine=SimpleNamespace(collective_rpc_async=dispatch),
+        _idle_timeout_s=None,
+        _idle_transition=None,
+        _guard_control_rpc=lambda: contextlib.nullcontext(),
+    )
 
     async def collective_rpc(**kwargs):
         return await AsyncOmni.collective_rpc(omni, **kwargs)

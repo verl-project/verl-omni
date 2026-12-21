@@ -14,7 +14,7 @@ ARG MOONCAKE_INDEX_URL="https://mirrors.aliyun.com/pypi/web/simple"
 ARG MOONCAKE_TAG="0.3.11.post1"
 
 ARG VLLM_REPO="https://github.com/vllm-project/vllm.git"
-ARG VLLM_REF="v0.33.0"
+ARG VLLM_REF="v0.35.0"
 
 ARG VLLM_ASCEND_REPO="https://github.com/vllm-project/vllm-ascend.git"
 ARG VLLM_ASCEND_REF=""
@@ -107,12 +107,12 @@ RUN . /usr/local/Ascend/ascend-toolkit/set_env.sh && \
         --extra-index-url ${MOONCAKE_INDEX_URL}
 
 RUN python3 -m pip install --force-reinstall \
-        torch==2.10.0+cpu \
-        torchvision==0.25.0+cpu \
-        torchaudio==2.10.0+cpu \
+        torch==2.13.0+cpu \
+        torchvision==0.28.0+cpu \
+        torchaudio==2.11.0+cpu \
         --index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --force-reinstall \
-        torch-npu==2.10.0.post7 \
+        torch-npu==2.13.0.post1 \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL}
 
@@ -192,12 +192,12 @@ RUN python3 -m pip install \
         'TransferQueue==0.1.12'
 
 RUN python3 -m pip install --force-reinstall \
-        torch==2.10.0+cpu \
-        torchvision==0.25.0+cpu \
-        torchaudio==2.10.0+cpu \
+        torch==2.13.0+cpu \
+        torchvision==0.28.0+cpu \
+        torchaudio==2.11.0+cpu \
         --index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --force-reinstall \
-        torch-npu==2.10.0.post7 \
+        torch-npu==2.13.0.post1 \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --upgrade onnxruntime

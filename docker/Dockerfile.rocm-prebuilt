@@ -14,8 +14,8 @@
 # A checkout bind-mounted from the host is owned by the host user; trust only that path:
 #   git config --global --add safe.directory /workspace/verl-omni
 
-# Base provides torch 2.13 + ROCm 10.0, vLLM 0.33.0 (gfx90a / gfx942 / gfx950) and flash_attn.
-ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.33.0
+# Base provides torch 2.13 + ROCm 10.1, vLLM 0.35.0 (gfx90a / gfx942 / gfx950) and flash_attn.
+ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.35.0
 
 FROM ${BASE_IMAGE}
 

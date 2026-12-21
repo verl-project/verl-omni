@@ -182,8 +182,9 @@ def test_unsupported_engine_or_sequence_parallel_fails_early(strategy, sp):
     Adapter.validate_engine_config(SimpleNamespace(strategy="fsdp2", ulysses_sequence_parallel_size=1))
 
 
-def test_upstream_preprocessor_rejects_more_than_four_images(tmp_path):
+def test_upstream_preprocessor_rejects_more_than_the_max_images(tmp_path):
     from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
+        MAX_QWEN_IMAGE_21_INPUT_IMAGES,
         get_qwen_image_21_pre_process_func,
     )
 
@@ -191,10 +192,10 @@ def test_upstream_preprocessor_rejects_more_than_four_images(tmp_path):
     (tmp_path / "vae" / "config.json").write_text("{}")
     preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(tmp_path)))
     request = SimpleNamespace(
-        prompt={"multi_modal_data": {"image": [object()] * 5}},
+        prompt={"multi_modal_data": {"image": [object()] * (MAX_QWEN_IMAGE_21_INPUT_IMAGES + 1)}},
         sampling_params=SimpleNamespace(true_cfg_scale=1.0, sigmas=None, extra_args={}),
     )
-    with pytest.raises(ValueError, match="At most 4"):
+    with pytest.raises(ValueError, match=f"At most {MAX_QWEN_IMAGE_21_INPUT_IMAGES}"):
         preprocess(request)
 
 

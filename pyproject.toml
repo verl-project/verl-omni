@@ -49,8 +49,8 @@ dependencies = [
     "mathruler",
     "tensorboard",
     "TransferQueue==0.1.12",
-    "vllm==0.33.0",
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@6039984e397d3b4b28afd4538fa0207594e3ecba",
+    "vllm==0.35.0",
+    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@ddac7be129ad792780e4b4251ce073942d3dec53",
     "verl @ git+https://github.com/verl-project/verl.git@f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c",
 ]
 
