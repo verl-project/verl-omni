@@ -150,6 +150,7 @@ def _aux_engine():
     engine.aux_lr_schedulers = {}
     engine.expected_aux_optimizers = ()
     engine._pending_aux_optimizer_state = None
+    engine._uses_fsdp2_cpu_offload_policy = True
     engine.raise_on_non_finite_optimizer_step = False
     return engine
 
