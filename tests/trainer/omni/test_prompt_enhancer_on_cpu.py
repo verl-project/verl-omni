@@ -17,7 +17,7 @@ import re
 
 import pytest
 from hydra import compose, initialize_config_module
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.utils.prompt_rewrite import extract_pe_prompt
@@ -81,13 +81,26 @@ def pe_config():
         ("generator.rollout.nnodes", True),
         ("generator.rollout.tensor_model_parallel_size", -1),
         ("generator.rollout.disaggregation.enabled", True),
+        ("generator.rollout.engine_kwargs.vllm_omni.output_mode", "ar"),
+        ("generator.rollout.load_format", "dummy"),
+        ("generator.rollout.engine_kwargs.vllm_omni.load_format", "dummy"),
+        ("generator.rollout.engine_kwargs.vllm_omni.diffusion_load_format", "diffusers"),
+        (
+            "generator.rollout.engine_kwargs.vllm_omni.custom_pipeline_args",
+            {
+                "pipeline_class": (
+                    "verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter.QwenImagePipelineWithLogProb"
+                )
+            },
+        ),
     ],
 )
 def test_pe_checks_sampling_capacity_before_placement(pe_config, option, value):
     from verl_omni.trainer.omni.ray_prompt_enhancer_trainer import validate_generator_config
 
     config = pe_config.copy()
-    OmegaConf.update(config, option, value)
+    with open_dict(config.generator.rollout.engine_kwargs.vllm_omni):
+        OmegaConf.update(config, option, value)
     if option == "generator.rollout.tensor_model_parallel_size":
         # The two negative degrees cancel in the replica size.
         config.generator.rollout.data_parallel_size = -1
@@ -99,12 +112,14 @@ def test_image_endpoint_is_available_on_the_vllm_app(pe_config):
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm_omni.entrypoints.cli.serve import cmd_init
 
+    from verl_omni.trainer.omni.ray_prompt_enhancer_trainer import validate_generator_config
     from verl_omni.workers.config import DiffusionRolloutConfig
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import (
         _build_server_app,
         _TrackingCliCommand,
     )
 
+    validate_generator_config(pe_config)
     parser = FlexibleArgumentParser()
     _TrackingCliCommand(cmd_init()[0]).subparser_init(parser.add_subparsers(required=True, dest="subparser"))
     args = parser.parse_args(["serve", pe_config.generator.model.path])

@@ -186,9 +186,10 @@ class _RolloutStats:
             f"{prefix}/requested": self.requested,
             f"{prefix}/scored": self.scored,
             f"{prefix}/groups": self.groups,
-            f"{prefix}/complete_group_fraction": self.complete / self.groups,
             f"{prefix}/singleton_groups": self.singletons,
         }
+        if self.groups:
+            result[f"{prefix}/complete_group_fraction"] = self.complete / self.groups
         if self.requested:
             result[f"{prefix}/success_rate"] = self.scored / self.requested
         if self.scored:
@@ -249,6 +250,8 @@ class PromptEnhancerAgentLoopManager(AgentLoopManagerTQ):
         return stats.metrics(partition) if stats is not None else {}
 
     def generate_sequences(self, prompts: TensorDict) -> None:
+        if len(prompts) == 0:
+            return
         validate_prompt_batch(prompts)
         validate = "validate" in prompts and prompts["validate"]
         partition = "val" if validate else "train"

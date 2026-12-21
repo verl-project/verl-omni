@@ -101,6 +101,20 @@ def recipe(pe_command):
     return OmegaConf.create(output)
 
 
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("reward.reward_manager.name", "MultiAudioRewardManager"),
+        ("reward.custom_reward_function.path", "pkg://verl_omni.utils.reward_score.jpeg_compressibility"),
+    ],
+)
+def test_pe_checks_visual_reward_inputs_before_placement(recipe, option, value):
+    config = recipe.copy()
+    OmegaConf.update(config, option, value)
+    with pytest.raises(ValueError, match=re.escape(option)):
+        validate_visual_rewards(config)
+
+
 @pytest.fixture
 def prompts():
     root = Path(__file__).resolve().parents[3]
@@ -153,12 +167,19 @@ def test_second_pe_job_preserves_live_transfer_queue(recipe, prompts, tmp_path, 
 
 def test_sampling_deadline_releases_unscheduled_workers(recipe, prompts):
     # The manager must enforce its deadline even when Ray cannot schedule the worker.
-    with ray.init(address="local", num_cpus=1, include_dashboard=False):
+    with ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False):
         occupied = RayResourcePool([1], use_gpu=False, max_colocate_count=1)
         occupied.get_placement_groups(device_name=get_device_name())
         manager = PromptEnhancerAgentLoopManager.create(config=recipe, llm_client=LLMServerClient(recipe))
         (worker,) = manager.agent_loop_workers
         try:
+            # NonTensorStack cannot be sliced to zero rows directly.
+            empty = prompts.empty(batch_size=[0])
+            for key, column in prompts.to_dict().items():
+                assign_non_tensor_data(empty, key, column[:0])
+            assert len(empty) == 0
+            manager.generate_sequences(empty)
+            assert manager.pop_metrics("train") == {}
             other = prompts.clone()
             assign_non_tensor_stack(other, "agent_name", ["single_turn_agent"])
             with pytest.raises(ValueError, match="agent_name"):
@@ -179,7 +200,7 @@ def test_shutdown_releases_sampling_and_unavailable_reward_workers(recipe, caplo
     config.reward.reward_model.enable_resource_pool = False
     config.reward.models.clipscore.placement = {"resource": "cpu", "num_replicas": 2}
     validate_visual_rewards(config)
-    with ray.init(address="local", num_cpus=1, include_dashboard=False):
+    with ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False):
         occupied = RayResourcePool([1], use_gpu=False, max_colocate_count=1)
         occupied.get_placement_groups(device_name=get_device_name())
         with caplog.at_level("WARNING", logger=_close_visual_rewards.__module__), _managed_services() as cleanup:

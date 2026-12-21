@@ -31,6 +31,7 @@ from transfer_queue import KVBatchMeta
 from transfer_queue.utils.common import ray_namespace
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.constants_ppo import available_physical_cores
+from verl.trainer.ppo.reward import resolve_reward_manager_cls
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1 import PPOTrainerSync
 from verl.utils.config import omega_conf_to_dataclass
@@ -41,6 +42,7 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.prompt_enhancer_agent_loop import PE_AGENT_NAME, PromptEnhancerAgentLoopManager
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager
+from verl_omni.reward_loop.reward_manager import MultiVisualRewardManager
 from verl_omni.utils.config import resolve_lora_config, validate_timeout
 from verl_omni.workers.config.reward import (
     NativeRewardModelConfig,
@@ -62,6 +64,11 @@ def validate_visual_rewards(config: DictConfig) -> None:
         raise ValueError("Streaming visual scoring requires one replicated native reward model")
     if len(reward.reward_functions) != 1:
         raise ValueError("Expected one visual reward term")
+    if (reward.get("custom_reward_function") or {}).get("path"):
+        raise ValueError("reward.custom_reward_function.path conflicts with PE's named visual reward")
+    manager = resolve_reward_manager_cls(config)
+    if not isinstance(manager, type) or not issubclass(manager, MultiVisualRewardManager):
+        raise ValueError("reward.reward_manager.name must resolve to MultiVisualRewardManager or a subclass")
     name, term = next(iter(reward.reward_functions.items()))
     model = resolve_reward_model_name(name, term, reward.models)
     if model not in reward.models or term.get("required") is not True or term.get("weight", 1) != 1:
@@ -110,6 +117,19 @@ def validate_generator_config(config: DictConfig) -> None:
         raise ValueError("Each generator node must fit a positive whole number of frozen replicas")
     if rollout.name != "vllm_omni" or not rollout.serve_native_images:
         raise ValueError("The generator requires vllm_omni with serve_native_images enabled")
+    # verl applies non-null engine overrides after the rollout defaults when building the CLI.
+    overrides = (rollout.engine_kwargs or {}).get("vllm_omni") or {}
+    omni = {key.replace("-", "_"): value for key, value in overrides.items() if value is not None}
+    prefix = "generator.rollout.engine_kwargs.vllm_omni"
+    if omni.get("output_mode") == "ar":
+        raise ValueError(f"{prefix}.output_mode=ar disables the native image endpoint")
+    if omni.get("load_format", rollout.load_format) == "dummy":
+        source = prefix if "load_format" in omni else "generator.rollout"
+        raise ValueError(f"{source}.load_format=dummy is invalid for a frozen generator without weight sync")
+    if omni.get("diffusion_load_format", "default") != "default":
+        raise ValueError(f"{prefix}.diffusion_load_format must be default for native image serving")
+    if omni.get("custom_pipeline_args"):
+        raise ValueError(f"{prefix}.custom_pipeline_args conflicts with native image serving")
 
 
 class _VisualRewards(OmniRewardLoopManager):
