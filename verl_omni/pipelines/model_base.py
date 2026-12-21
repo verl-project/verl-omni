@@ -209,6 +209,20 @@ class DiffusionModelBase(ABC):
         return
 
     @classmethod
+    def veomni_export_fp32_module_names(cls, transformer: torch.nn.Module) -> set[str]:
+        """Return base module paths whose floating-point weights must reach rollout in FP32."""
+        return set()
+
+    @classmethod
+    def veomni_export_weight_keys(
+        cls, params: dict[str, torch.Tensor], module: torch.nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Map VeOmni base and adapter keys into the rollout checkpoint namespace."""
+        from verl.utils.model import convert_weight_keys
+
+        return convert_weight_keys(params, module)
+
+    @classmethod
     def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
         """Adapt the base transformer after VeOmni inserts LoRA layers, before parallelization."""
         return
