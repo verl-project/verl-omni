@@ -75,6 +75,13 @@ def test_a_renamed_section_fails() -> None:
         check_pr_description(_body(template).replace("### Test", "### Results"), template)
 
 
+def test_closing_hashes_on_every_heading_pass() -> None:
+    template = _template()
+    body = "\n".join(f"{line} ###" if line.startswith("### ") else line for line in _body(template).splitlines())
+    check_pr_description(body, template)
+    assert overview_content(body, template) == ["Closes the reward loop."]
+
+
 def test_a_body_with_every_section_passes_on_headings_alone() -> None:
     """Only the overview owes text; every other section passes on its heading."""
     template = _template()

@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 OVERVIEW_HEADING = "### What does this PR do?"
 OVERVIEW_TITLE = OVERVIEW_HEADING.removeprefix("### ")
-SECTION_TITLE = re.compile(r"^ {0,3}###\s+(.+?)\s*$")
+SECTION_TITLE = re.compile(r"^ {0,3}###\s+(.+?)\s*#*\s*$")
 
 
 def _title(line: str) -> str | None:
