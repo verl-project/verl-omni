@@ -298,6 +298,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         """Close unfinished windows even if the mode-specific teardown fails."""
         try:
             super().on_train_end()
+            self._on_profiling_train_end()
         finally:
             self._cleanup_active_profiling()
 

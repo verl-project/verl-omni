@@ -749,6 +749,53 @@ def test_rollout_only_closure_does_not_consume_finish_command():
     assert not controller.should_run_finish_command(1, has_active_worker_targets=True, **options)
 
 
+@pytest.mark.parametrize(
+    "slowdown_ratio, cooldown, stop_steps",
+    [(3.0, 20, [1, 10]), (1.25, 20, [1, 5]), (1.25, 0, [1, 5, 10])],
+)
+def test_deferred_finish_command_before_teardown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, slowdown_ratio: float, cooldown: int, stop_steps: list[int]
+) -> None:
+    trainer, _, _, _, events = _fit_trainer(
+        monkeypatch,
+        tmp_path,
+        enabled=True,
+        static_steps=(1,),
+        overrides=("trainer.save_freq=7",),
+        trigger_options={"min_baseline_steps": 1, "min_slowdown_ratio": slowdown_ratio, "cooldown_steps": cooldown},
+    )
+    trainer._save_checkpoint = Mock()
+    trainer._shutdown_dump_executor = lambda: events.append(("shutdown", trainer.global_steps))
+    trainer.fit(None)
+
+    assert [step for action, step in events if action == "stop"] == stop_steps
+    assert events[-1][0] == "shutdown"
+    assert trainer.actor_rollout_wg.stop_profile.call_args_list == [
+        *[call(run_command=False) for _ in stop_steps[:-1]],
+        call(run_command=True),
+    ]
+
+
+@pytest.mark.parametrize("fail_at", [3, 5])
+def test_failed_fit_discards_deferred_finish_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fail_at: int
+) -> None:
+    trainer, *_ = _fit_trainer(
+        monkeypatch,
+        tmp_path,
+        enabled=True,
+        static_steps=(1,),
+        fail_at=fail_at,
+        trigger_options={"min_baseline_steps": 1},
+    )
+    with pytest.raises(RuntimeError, match="compute failed"):
+        trainer.fit(None)
+    assert trainer.actor_rollout_wg.stop_profile.call_args_list == [call(run_command=False)] * (
+        2 if fail_at == 5 else 1
+    )
+    assert not trainer._pending_finish_targets
+
+
 def test_finish_command_runs_once_on_final_capture(monkeypatch, tmp_path):
     trainer, _, _, rows, events = _fit_trainer(
         monkeypatch,

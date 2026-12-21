@@ -745,6 +745,14 @@ class PerfProfilerTriggerController:
             return _ray_nsight_log_dir()
         return save_path
 
+    def on_train_end(self, *, has_pending_worker_targets: bool, flush_finish_command: Callable[[], None]) -> bool:
+        """Run a deferred worker finish command once after successful training."""
+        if not has_pending_worker_targets or self._profile_finish_command_ran:
+            return False
+        self._profile_finish_command_ran = True
+        flush_finish_command()
+        return True
+
     def on_cleanup(self) -> None:
         """Discard a scheduled or unfinished capture without publishing evidence."""
         self._triggered_profile_step = None
@@ -761,6 +769,7 @@ class ProfileWindowMixin:
         self._step_aborted = False
         self._active_profile_targets: list[Any] = []
         self._active_rollout_profile_targets: list[Any] = []
+        self._pending_finish_targets: list[Any] = []
 
     def _has_active_profile_targets(self) -> bool:
         return bool(self._active_profile_targets or self._active_rollout_profile_targets)
@@ -819,23 +828,52 @@ class ProfileWindowMixin:
             self._cleanup_active_profiling()
             raise
 
-    def _close_profile_window(self, *, run_command: bool, close_rollout: bool = False) -> None:
+    def _close_profile_window(
+        self, *, run_command: bool, close_rollout: bool = False, record_pending_finish: bool = True
+    ) -> None:
         """Close all targets opened for the current profiling window."""
+        worker_targets = list(self._active_profile_targets)
         groups: list[tuple[list[Any], dict[str, Any]]] = [(self._active_profile_targets, {"run_command": run_command})]
         if close_rollout or self.config.global_profiler.profile_continuous_steps:
             groups.append((self._active_rollout_profile_targets, {}))
         try:
             self._stop_profile_targets(*groups)
+            if (
+                not run_command
+                and record_pending_finish
+                and self._perf_profiler_controller is not None
+                and worker_targets
+            ):
+                if not hasattr(self, "_pending_finish_targets"):
+                    self._pending_finish_targets = []
+                seen = {id(target) for target in self._pending_finish_targets}
+                for target in worker_targets:
+                    if id(target) not in seen:
+                        self._pending_finish_targets.append(target)
+                        seen.add(id(target))
         finally:
             self._profile_window_active = False
+            if run_command:
+                self._pending_finish_targets = []
+
+    def _on_profiling_train_end(self) -> None:
+        controller = self._perf_profiler_controller
+        if controller is None or self._profile_window_active or self._has_active_profile_targets():
+            return
+        pending = getattr(self, "_pending_finish_targets", [])
+        controller.on_train_end(
+            has_pending_worker_targets=bool(pending),
+            flush_finish_command=lambda: self._stop_profile_targets((pending, {"run_command": True})),
+        )
 
     def _cleanup_active_profiling(self) -> None:
         """Best-effort cleanup of profiling targets still active when training exits."""
         try:
-            self._close_profile_window(run_command=False, close_rollout=True)
+            self._close_profile_window(run_command=False, close_rollout=True, record_pending_finish=False)
         except BaseException:
             logger.exception("Failed to stop profiling during cleanup")
         finally:
+            self._pending_finish_targets = []
             if self._perf_profiler_controller is not None:
                 self._perf_profiler_controller.on_cleanup()
 

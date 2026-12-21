@@ -15,13 +15,15 @@
 
 import json
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from hydra import compose, initialize_config_module
 from omegaconf import DictConfig
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.profiler import DistProfiler, ProfilerConfig
+from verl.utils.profiler.config import TorchProfilerToolConfig
 
 from verl_omni.trainer import main_omni
 from verl_omni.trainer.omni import trainer_base
@@ -171,6 +173,81 @@ def test_evicted_samples_interrupt_slowdown(
     assert row["perf_trigger/triggered"] == int(should_profile)
     assert trainer.curr_step_profile is should_profile
     assert _step(trainer, 5, "values")["perf_trigger/captured"] == int(should_profile)
+
+
+@pytest.mark.parametrize(
+    "slowdown_ratio, cooldown, before_end",
+    [(3.0, 20, [False]), (1.25, 20, [False, True]), (1.25, 0, [False, False])],
+)
+def test_deferred_finish_command_at_train_end(
+    trainer: OmniPPOTrainerSync, slowdown_ratio: float, cooldown: int, before_end: list[bool]
+) -> None:
+    trainer.config.global_profiler.steps = [1]
+    trainer.curr_step_profile = True
+    trainer.total_training_steps = 8
+    trigger = trainer._perf_profiler_controller.trigger
+    trigger.min_baseline_steps = 1
+    trigger.min_slowdown_ratio = slowdown_ratio
+    trigger.cooldown_steps = cooldown
+    for step in range(1, 9):
+        _step(trainer, step, "values", "save_checkpoint" if step == 7 else "")
+
+    stop = trainer.critic_wg.stop_profile
+    assert stop.call_args_list == [call(run_command=flag) for flag in before_end]
+    trainer.on_train_end()
+    assert stop.call_args_list == [call(run_command=False)] * before_end.count(False) + [call(run_command=True)]
+    assert not trainer._pending_finish_targets
+
+
+def test_unfinished_rollout_only_window_skips_deferred_finish_command(trainer: OmniPPOTrainerSync) -> None:
+    trainer.config.global_profiler.steps = [1]
+    trainer.curr_step_profile = True
+    _step(trainer, 1, "values")
+    assert trainer._pending_finish_targets
+
+    trainer.curr_step_profile = True
+    trainer._open_profile_window({"rollout"})
+    trainer.on_sample_end()
+    assert trainer._profile_window_active
+    assert not trainer._has_active_profile_targets()
+
+    trainer.on_train_end()
+    trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)
+    trainer.critic_wg.stop_profile.assert_called_once_with(run_command=False)
+    assert not trainer._profile_window_active
+    assert not trainer._pending_finish_targets
+
+
+def test_dist_profiler_runs_finish_hook_on_deferred_stop(tmp_path: Path) -> None:
+    marker = tmp_path / "finished"
+    config = ProfilerConfig(
+        tool="torch",
+        enable=True,
+        ranks=[0],
+        save_path=str(tmp_path),
+        finish_hook_cmd='echo done >> "$VERL_PROFILE_SAVE_PATH/finished"',
+    )
+    profiler = DistProfiler(rank=0, config=config, tool_config=TorchProfilerToolConfig(discrete=False))
+    with patch("torch.profiler.profile") as profile:
+        profiler.start(profile_step=1)
+        profiler.stop(run_command=False)
+        profile.return_value.stop.assert_called_once_with()
+        assert not marker.exists()
+
+        profiler.stop(run_command=True)
+        profile.return_value.stop.assert_called_once_with()
+        assert marker.read_text() == "done\n"
+
+
+def test_failed_train_end_discards_deferred_finish_command(trainer: OmniPPOTrainerSync) -> None:
+    trainer.config.global_profiler.steps = [1]
+    trainer.curr_step_profile = True
+    _step(trainer, 1, "values")
+    with patch.object(PPOTrainer, "on_train_end", side_effect=RuntimeError("train end failed")):
+        with pytest.raises(RuntimeError, match="train end failed"):
+            trainer.on_train_end()
+    trainer.critic_wg.stop_profile.assert_called_once_with(run_command=False)
+    assert not trainer._pending_finish_targets
 
 
 def test_train_end_cancels_unfinished_capture(trainer: OmniPPOTrainerSync) -> None:

@@ -1,11 +1,12 @@
-# Profiling FlowGRPO / diffusion training in VeRL-Omni
+# Profiling diffusion and Omni V1 training in VeRL-Omni
 
-Last updated: 12/18/2026.
+Last updated: 12/20/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
-the same configuration surface for the diffusion trainer. Four profiling tools
-are supported:
+the same configuration surface for both the diffusion trainers and Omni V1
+trainers (`omni_trainer.yaml` and `omni_megatron_trainer.yaml`). Four profiling
+tools are supported:
 
 | Tool          | Backend                                    | Use case                                  |
 |---------------|--------------------------------------------|-------------------------------------------|
@@ -20,18 +21,24 @@ Profiling is controlled by two layers of configuration that mirror upstream
 verl conventions:
 
 1. **Global** profiler config under `global_profiler` in
-   [`diffusion_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/diffusion_trainer.yaml).
+   [`diffusion_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/diffusion_trainer.yaml),
+   [`omni_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/omni_trainer.yaml),
+   and
+   [`omni_megatron_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/omni_megatron_trainer.yaml).
    Selects the tool, the steps to profile, the output directory, and global
    tool-specific options (e.g. nsys controller / worker options).
-2. **Per-role** profiler config under `actor_rollout_ref.{actor,ref,rollout}.profiler`.
-   Inherits defaults from
-   [`profiler/profiler.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/profiler/profiler.yaml)
-   and selects which ranks to profile and the role-local tool config.
+2. **Per-role** profiler config under
+   `actor_rollout_ref.{actor,ref,rollout}.profiler` (plus `critic.profiler` for
+   Omni V1 critics). Diffusion configs inherit defaults from
+   [`profiler/profiler.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/profiler/profiler.yaml),
+   while Omni V1 configs compose upstream verl defaults, selecting which ranks
+   to profile and the role-local tool config.
 
 Trainers automatically start and stop collection for steps selected by the
-global `steps` list. Diffusion V1 places these calls around `step()`, following
-the upstream V1 trainer structure. Non-continuous windows therefore exclude
-the subsequent checkpoint, weight-sync, and validation phases.
+global `steps` list. Both Diffusion V1 and Omni V1 keep the worker profiling
+window open across `step()`, post-step checkpoint saving, and weight
+synchronization (`on_step_end()`), and close non-continuous windows before
+validation.
 
 ### Global profiler fields
 
@@ -89,16 +96,18 @@ actor_rollout_ref:
           stack_depth: 32
 ```
 
-The same block exists under `actor_rollout_ref.ref.profiler` and
-`actor_rollout_ref.rollout.profiler`. Generation runs in separate vLLM-Omni
-server processes, not in the actor worker, so it has its own profiler driven
-by `actor_rollout_ref.rollout.profiler` (see recipe 5).
+The same block exists under `actor_rollout_ref.ref.profiler`,
+`actor_rollout_ref.rollout.profiler`, and (in Omni V1) `critic.profiler`.
+Generation runs in separate vLLM-Omni server processes, not in the actor worker,
+so it has its own profiler driven by `actor_rollout_ref.rollout.profiler` (see
+recipe 5).
 
 In diffusion V1, distillation teachers participate in the training-worker
 profiling lifecycle. Standalone teachers (`distillation.nnodes > 0`) use
 `actor_rollout_ref.ref.profiler`; teachers colocated with the actor use the
-actor's profiler configuration. Shared worker groups are started and stopped
-once per profiling window.
+actor's profiler configuration. In Omni V1 `omni_sync`, the reference policy is
+colocated with the actor worker group (`actor_rollout_ref.actor.profiler`).
+Shared worker groups are started and stopped once per profiling window.
 
 Global values for `save_path`, `relocate_results`, and `finish_hook_*` provide
 defaults for the per-role configs. Set a field under
@@ -526,8 +535,8 @@ matches the global tool and an active role.
 
 | Role | Profiler configuration |
 | --- | --- |
-| Train, colocated reference policy, and colocated Diffusion teacher | `actor_rollout_ref.actor.profiler` |
-| Dedicated Diffusion teacher (`distillation.nnodes > 0`) or standalone Omni reference policy | `actor_rollout_ref.ref.profiler` |
+| Train, reference policy, and colocated Diffusion teacher | `actor_rollout_ref.actor.profiler` |
+| Dedicated Diffusion teacher (`distillation.nnodes > 0`) | `actor_rollout_ref.ref.profiler` |
 | Omni critic | `critic.profiler` |
 | Rollout | `actor_rollout_ref.rollout.profiler` with `torch` or `npu` and `tool_config.<tool>.discrete=true` |
 
@@ -544,8 +553,9 @@ step. Slow samples stay out of the baseline, and a normal sample clears the slow
 window. Static and triggered captures are excluded from comparison. If the next
 step already has a static capture, its existing schedule takes precedence.
 With the trigger enabled, `global_profiler.finish_hook_cmd` runs at most once
-per fit, when a worker profiling window closes and no later capture can be
-scheduled.
+per fit: either when a worker profiling window closes and no later capture can
+be scheduled, or on successful training exit if a worker window already closed
+and no later capture ran.
 
 To override a built-in default, append
 `+global_profiler.perf_profiler_trigger.<key>=<value>` to the launcher.

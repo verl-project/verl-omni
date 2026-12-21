@@ -404,9 +404,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             run_command = bool(profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step))
             self._close_profile_window(run_command=run_command)
 
-    def fit(self, agent_loop_manager: AgentLoopManager):
+    def fit(self, agent_loop_manager: AgentLoopManager) -> None:
         """Run the v1 training loop, mirroring upstream ``PPOTrainer.fit``."""
         self.agent_loop_manager = agent_loop_manager
+        self._init_profile_state()
         controller = self._perf_profiler_controller
         if controller is not None:
             controller.reset()
@@ -536,6 +537,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                     break
 
             self.on_train_end()
+            self._on_profiling_train_end()
             log_skip_summary(self.logger, self.global_steps)
             self._shutdown_dump_executor()
             self._shutdown_dataloaders()
