@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DiffusionNFT diffusion e2e smoke test, V1 sync trainer, vllm_omni rollout.
 #
-# Requires: vllm-omni, diffusers>=0.37, and a tiny Qwen-Image checkpoint at
+# Requires: vllm-omni, diffusers>=0.43.0, and a tiny Qwen-Image checkpoint at
 #   ~/models/tiny-random/Qwen-Image
 set -xeuo pipefail
 

@@ -19,6 +19,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 import verl_omni
+from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
@@ -26,6 +27,24 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), 
 ENABLE = [
     "distillation.enabled=true",
     "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
+]
+
+# TDM route: distillation trainer + TDM loss + full deterministic rollout window.
+TDM = [
+    "algorithm.trainer_type=distillation",
+    "algorithm.distillation_method=tdm",
+    "actor_rollout_ref.model.algorithm=tdm",
+    "+actor_rollout_ref.model.policy_state_adapters=[default,fake,ema]",
+    "actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm",
+    "actor_rollout_ref.actor.ppo_epochs=1",
+    "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+    "actor_rollout_ref.rollout.n=1",
+    "data.train_batch_size=4",
+    "actor_rollout_ref.model.pipeline.num_inference_steps=4",
+    "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
+    "actor_rollout_ref.rollout.algo.sde_window_size=4",
+    "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
+    "actor_rollout_ref.rollout.algo.noise_level=0.0",
 ]
 
 
@@ -127,6 +146,266 @@ class TestValidateDistillationConfig:
                     ]
                 )
             )
+
+    def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
+        validate_distillation_config(compose_cfg(TDM))
+
+    def test_tdm_rejects_the_legacy_teacher_runtime(self):
+        with pytest.raises(ValueError, match="distillation.enabled=false"):
+            validate_distillation_config(compose_cfg(TDM + ENABLE))
+
+    def test_tdm_requires_the_full_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=[0,3]"]))
+
+    def test_tdm_requires_a_configured_rollout_window(self):
+        with pytest.raises(ValueError, match="sde_window_range"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
+
+    def test_tdm_requires_a_matching_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=3"]))
+
+    def test_tdm_requires_a_configured_window_size(self):
+        with pytest.raises(ValueError, match="sde_window_size"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
+
+    def test_tdm_rejects_a_scheduler_mismatched_with_the_rollout(self):
+        with pytest.raises(ValueError, match="model.pipeline.num_inference_steps"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.model.pipeline.num_inference_steps=50"]))
+
+    def test_tdm_rejects_multiple_ppo_epochs(self):
+        with pytest.raises(ValueError, match="ppo_epochs=1"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.actor.ppo_epochs=2"]))
+
+    def test_tdm_rejects_multiple_mini_batches_per_step(self):
+        with pytest.raises(ValueError, match="train_batch_size"):
+            validate_distillation_config(compose_cfg(TDM + ["data.train_batch_size=8"]))
+
+    def test_tdm_rejects_train_batch_size_scaled_by_rollout_n(self):
+        with pytest.raises(ValueError, match="train_batch_size"):
+            validate_distillation_config(
+                compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=8"])
+            )
+
+    def test_tdm_accepts_rollout_n_with_one_mini_batch(self):
+        validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=4"]))
+
+    def test_tdm_rejects_wrong_model_algorithm(self):
+        with pytest.raises(ValueError, match="model.algorithm"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.model.algorithm=flow_grpo"]))
+
+    def test_tdm_rejects_missing_fake_adapter(self):
+        with pytest.raises(ValueError, match="policy_state_adapters"):
+            validate_distillation_config(
+                compose_cfg(TDM + ["+actor_rollout_ref.model.policy_state_adapters=[default]"])
+            )
+
+    def test_tdm_rejects_missing_ema_adapter(self):
+        with pytest.raises(ValueError, match="policy_state_adapters"):
+            validate_distillation_config(
+                compose_cfg(
+                    TDM
+                    + [
+                        "+actor_rollout_ref.model.policy_state_adapters=[default,fake]",
+                        "tdm.ema_decay=0.999",
+                    ]
+                )
+            )
+
+    def test_tdm_rejects_worker_side_trajectory(self):
+        with pytest.raises(ValueError, match="worker_side_trajectory"):
+            validate_distillation_config(compose_cfg(TDM + ["trainer.v1.worker_side_trajectory=true"]))
+
+    @pytest.mark.parametrize("shape", ["height", "width"])
+    def test_tdm_rejects_a_resolution_mismatched_with_the_rollout(self, shape):
+        with pytest.raises(ValueError, match="height/width"):
+            validate_distillation_config(compose_cfg(TDM + [f"actor_rollout_ref.model.pipeline.{shape}=768"]))
+
+    def test_tdm_rejects_stochastic_student_rollout(self):
+        with pytest.raises(ValueError, match="noise_level=0.0"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.noise_level=0.5"]))
+
+    def test_tdm_rejects_guided_student_rollout(self):
+        with pytest.raises(ValueError, match="guidance_scale"):
+            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"]))
+
+    def test_tdm_loss_under_policy_gradient_raises(self):
+        with pytest.raises(ValueError, match="trainer_type=distillation"):
+            validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
+
+    def test_distillation_trainer_requires_tdm_loss(self):
+        with pytest.raises(ValueError, match="loss_mode=tdm"):
+            validate_distillation_config(
+                compose_cfg(ENABLE + ["algorithm.trainer_type=distillation", "algorithm.distillation_method=tdm"])
+            )
+
+
+class TestDiffusionAlgoConfigTrainerType:
+    def test_distillation_trainer_type_is_accepted(self):
+        config = DiffusionAlgoConfig(trainer_type="distillation", distillation_method="tdm")
+        assert config.trainer_type == "distillation"
+        assert config.distillation_method == "tdm"
+
+    def test_policy_gradient_default_is_unchanged(self):
+        config = DiffusionAlgoConfig()
+        assert config.trainer_type == "policy_gradient"
+
+    @pytest.mark.parametrize("trainer_type", ["bogus", "distill", "tdm"])
+    def test_unknown_trainer_type_is_rejected(self, trainer_type):
+        with pytest.raises(ValueError, match="trainer_type"):
+            DiffusionAlgoConfig(trainer_type=trainer_type)
+
+    @pytest.mark.parametrize("method", ["bogus", "dmd2", "opd"])
+    def test_unknown_distillation_method_is_rejected(self, method):
+        with pytest.raises(ValueError, match="distillation_method"):
+            DiffusionAlgoConfig(trainer_type="distillation", distillation_method=method)
+
+
+class TestTrainerRouting:
+    def test_tdm_config_resolves_tdm_trainer(self):
+        from verl_omni.trainer.diffusion.v1 import (
+            DIFFUSION_TRAINER_REGISTRY,
+            PolicyGradientDiffusionTrainerV1Sync,
+            resolve_diffusion_trainer_cls,
+        )
+
+        config = compose_cfg(TDM)
+        assert "tdm" not in DIFFUSION_TRAINER_REGISTRY
+        assert resolve_diffusion_trainer_cls(config) is PolicyGradientDiffusionTrainerV1Sync
+
+    def test_policy_gradient_distill_kl_still_resolves_sync(self):
+        from verl_omni.trainer.diffusion.v1 import (
+            PolicyGradientDiffusionTrainerV1Sync,
+            resolve_diffusion_trainer_cls,
+        )
+
+        config = compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
+        assert resolve_diffusion_trainer_cls(config) is PolicyGradientDiffusionTrainerV1Sync
+
+    def test_tdm_requires_sync_trainer_mode(self):
+        from verl_omni.trainer.diffusion.v1 import resolve_diffusion_trainer_cls
+
+        config = compose_cfg(TDM + ENABLE + ["trainer.v1.trainer_mode=separate_async"])
+        with pytest.raises(NotImplementedError, match="trainer_mode='separate_async'"):
+            resolve_diffusion_trainer_cls(config)
+
+    def test_v0_entry_rejects_distillation(self):
+        from verl_omni.trainer.main_diffusion import _get_trainer_cls
+
+        with pytest.raises(NotImplementedError, match="distillation"):
+            _get_trainer_cls(compose_cfg(TDM + ENABLE))
+
+    def test_tdm_uses_shared_trainer_hooks(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+        assert hasattr(PolicyGradientDiffusionTrainerV1Sync, "_train_tdm_batch")
+        assert hasattr(PolicyGradientDiffusionTrainerV1Sync, "_set_tdm_update_metadata")
+
+    def test_tdm_rejects_gpu_count_that_cannot_split_mini_batch(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+        config = compose_cfg(
+            TDM
+            + [
+                "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+                "trainer.n_gpus_per_node=3",
+                "trainer.nnodes=1",
+            ]
+        )
+        with pytest.raises(ValueError, match="data-parallel size"):
+            PolicyGradientDiffusionTrainerV1Sync(config)
+
+    def test_tdm_trainer_rejects_invalid_objective_variant(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+        config = compose_cfg(TDM + ["tdm.objective_variant=bogus"])
+        with pytest.raises(ValueError, match="objective_variant"):
+            PolicyGradientDiffusionTrainerV1Sync(config)
+
+
+class TestTDMSeedsAndRewards:
+    def test_tdm_zeroes_reward_workers_when_unconfigured(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+        config = compose_cfg(TDM)
+        PolicyGradientDiffusionTrainerV1Sync._configure_reward_workers(config)
+        assert config.reward.num_workers == 0
+
+        configured = compose_cfg(TDM + ["reward.reward_model.enable=true"])
+        PolicyGradientDiffusionTrainerV1Sync._configure_reward_workers(configured)
+        assert configured.reward.num_workers == 8
+
+    def test_reward_scoring_configured_detects_multi_scorers(self):
+        from verl_omni.workers.config.reward import normalize_reward_config, reward_scoring_configured
+
+        config = compose_cfg(
+            [
+                "+reward.scorers.jpeg={path: /tmp/jpeg.py, name: jpeg}",
+                "reward.reward_manager.name=MultiVisualRewardManager",
+            ]
+        )
+        assert reward_scoring_configured(config) is True
+        normalized = normalize_reward_config(config)
+        assert normalized.reward.reward_functions.jpeg.path == "/tmp/jpeg.py"
+        assert normalized.reward.reward_functions.jpeg.name == "jpeg"
+
+    def test_multi_scorer_list_is_rejected_before_launch(self):
+        from verl_omni.workers.config.reward import normalize_reward_config
+
+        with pytest.raises(ValueError, match="non-empty mapping"):
+            normalize_reward_config(compose_cfg(["+reward.scorers=[jpeg]"]))
+
+    def test_update_ordinal_follows_the_resumed_step(self):
+        from types import SimpleNamespace
+
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+        from verl_omni.workers.config import DiffusionTDMConfig
+
+        def metadata(global_steps):
+            trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
+            trainer.tdm_config = DiffusionTDMConfig()
+            trainer.config = compose_cfg(TDM)
+            trainer.global_steps = global_steps
+            data = SimpleNamespace(meta_info={})
+            trainer._set_tdm_update_metadata(data)
+            return data.meta_info
+
+        continuous = metadata(3)
+        resumed = metadata(3)
+        assert continuous["tdm_update_index"] == 3
+        assert resumed["tdm_update_index"] == 3
+        assert continuous["tdm_seed"] == resumed["tdm_seed"] == 42
+        assert metadata(4)["tdm_update_index"] == 4
+        assert metadata(4)["tdm_seed"] == continuous["tdm_seed"]
+
+    def test_reward_scoring_configured_detects_model_free_scorers(self):
+        from verl_omni.workers.config.reward import reward_scoring_configured
+
+        assert reward_scoring_configured(compose_cfg(["reward.reward_model.enable=false"])) is False
+        assert reward_scoring_configured(compose_cfg(["reward.reward_model.enable=true"])) is True
+        assert (
+            reward_scoring_configured(compose_cfg(["reward.custom_reward_function.path=/tmp/reward_score.py"])) is True
+        )
+
+
+class TestTDMEngineWiring:
+    def test_tdm_reuses_the_shared_diffusion_engine(self):
+        from verl.workers.engine.base import EngineRegistry
+
+        from verl_omni.workers.engine.fsdp import PPODiffusersFSDPEngine
+
+        for backend in ("fsdp", "fsdp2"):
+            entry = EngineRegistry._engines["diffusion_model"][backend].get("cuda")
+            assert entry is PPODiffusersFSDPEngine
+        assert "tdm_model" not in EngineRegistry._engines
+
+    def test_tdm_adapter_owns_the_custom_update(self):
+        from verl_omni.pipelines.model_base import DiffusionModelBase
+        from verl_omni.pipelines.sd3_tdm.diffusers_training_adapter import StableDiffusion3TDM
+
+        assert StableDiffusion3TDM.forward_backward_batch is not DiffusionModelBase.forward_backward_batch
+        assert StableDiffusion3TDM.after_optimizer_step is not DiffusionModelBase.after_optimizer_step
 
 
 class TestTeacherPoolRegistration:
