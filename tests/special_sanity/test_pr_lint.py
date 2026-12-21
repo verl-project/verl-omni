@@ -1375,17 +1375,6 @@ def test_scope_rules_follow_the_pr_exemptions(
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
-    "title", ["[trainer, perf] feat: faster rollout", "[omni, model, perf, tests] feat: fuse the thinker forward"]
-)
-def test_a_perf_titled_pr_may_edit_one_adapters_package(tmp_path: Path, title: str) -> None:
-    changes = {ALGORITHM_PIPELINE: b"ADAPTER = 2\n", "verl_omni/pipelines/dpo_demo/kernels.py": b"KERNEL = 1\n"}
-    base, head = _scope_pr(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n"}, changes)
-    res = _run_checker(tmp_path, base, head, {"PR_TITLE": title})
-    assert res.returncode == 0, res.stdout + res.stderr
-
-
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
-@pytest.mark.parametrize(
     ("changes", "title", "expected"),
     [
         ({"tools/big.txt": b"x\n" * (PR_LINE_BUDGET + 1)}, "", {"tools/big.txt"}),
@@ -1630,23 +1619,6 @@ def test_is_refactor_reads_the_pr_title_type(title: str | None, expected: bool) 
 
 
 @pytest.mark.parametrize(
-    ("title", "expected"),
-    [
-        (None, (frozenset(), "")),
-        ("[1/2][BREAKING][Omni, Trainer] FEAT: x", (frozenset({"omni", "trainer"}), "feat")),
-        ("[trainer, perf] fix: faster", (frozenset({"trainer", "perf"}), "fix")),
-        ("[trainer,\tperf] feat: x", (frozenset({"trainer", "perf"}), "feat")),
-        ("[worker] feat: refactor the engine", (frozenset({"worker"}), "feat")),
-        ("no title", (frozenset(), "")),
-    ],
-)
-def test_title_parts_reads_modules_and_type(title: str | None, expected: tuple[frozenset[str], str]) -> None:
-    from check_pr_lint import title_parts
-
-    assert title_parts(title) == expected
-
-
-@pytest.mark.parametrize(
     ("header", "kind"),
     [("[project.optional-dependencies]", "extra"), ("[dependency-groups]", "group")],
 )
@@ -1666,64 +1638,18 @@ def test_a_new_named_dependency_entry_is_not_a_pin_bump(tmp_path: Path, header: 
     write_pyproject('veomni = ["veomni==0.1.12"]', 'squim = ["torchaudio"]')
     entry = _commit(tmp_path)
     assert is_pin_bump(base, entry, root=str(tmp_path)) is False, kind
-    write_pyproject('veomni = ["veomni==0.1.12", "rich"]', 'squim = ["torchaudio"]')
-    member = _commit(tmp_path)
-    assert is_pin_bump(entry, member, root=str(tmp_path)) is False, kind
-    write_pyproject('veomni = ["veomni==0.1.12", "rich"]', "squim = [\"torchaudio; sys_platform != 'darwin'\"]")
-    marker = _commit(tmp_path)
-    assert is_pin_bump(member, marker, root=str(tmp_path)) is False, kind
-    write_pyproject('veomni = ["veomni==0.1.12; python_version >= \'3.12\'", "rich"]', 'squim = ["torchaudio"]')
-    pinned_marker = _commit(tmp_path)
-    assert is_pin_bump(marker, pinned_marker, root=str(tmp_path)) is False, kind
     write_pyproject('veomni = ["veomni==0.1.12", "rich==13.0"]', 'squim = ["torchaudio"]')
-    pinned_member = _commit(tmp_path)
-    assert is_pin_bump(pinned_marker, pinned_member, root=str(tmp_path)) is True
-    write_pyproject('veomni = ["veomni==0.1.14", "rich==13.0"]', 'squim = ["torchaudio"]')
-    bumped = _commit(tmp_path)
-    assert is_pin_bump(pinned_member, bumped, root=str(tmp_path)) is True
+    changed_entry = _commit(tmp_path)
+    assert is_pin_bump(entry, changed_entry, root=str(tmp_path)) is True
     write_pyproject('veomni = ["veomni[extra]==0.1.16"]', 'squim = ["torchaudio"]', 'npu = ["torch-npu"]')
     with_new_entry = _commit(tmp_path)
-    assert is_pin_bump(bumped, with_new_entry, root=str(tmp_path)) is True
+    assert is_pin_bump(changed_entry, with_new_entry, root=str(tmp_path)) is True
     write_pyproject('plugin = ["plugin @ git+https://github.com/org/plugin.git@53c4de2"]')
     git_ref = _commit(tmp_path)
     assert is_pin_bump(with_new_entry, git_ref, root=str(tmp_path)) is False, kind
     write_pyproject('plugin = ["plugin @ git+https://github.com/org/plugin.git@1c740e0"]')
     git_ref_bumped = _commit(tmp_path)
     assert is_pin_bump(git_ref, git_ref_bumped, root=str(tmp_path)) is True
-
-
-@pytest.mark.parametrize(
-    ("header", "kind"), [("[project.optional-dependencies]", "extra"), ("[dependency-groups]", "group")]
-)
-def test_pin_bump_parses_parenthesized_specifiers_and_reference_urls(tmp_path: Path, header: str, kind: str) -> None:
-    from check_pr_lint import is_pin_bump
-
-    def write_pyproject(*entries: str) -> None:
-        pyproject.write_text(
-            f'[project]\nname = "x"\ndependencies = ["verl==1"]\n{header}\n' + "\n".join(entries) + "\n",
-            encoding="utf-8",
-        )
-
-    _git(tmp_path, "init", "-q")
-    pyproject = tmp_path / "pyproject.toml"
-    plugin = 'plugin = ["plugin @ git+https://github.com/org/plugin.git@1c740e0"]'
-    write_pyproject(plugin)
-    base = _commit(tmp_path)
-    write_pyproject(plugin, 'torch = ["torch (>=2.0)"]')
-    parenthesized = _commit(tmp_path)
-    assert is_pin_bump(base, parenthesized, root=str(tmp_path)) is False, kind
-    write_pyproject(plugin, 'torch = ["torch (>=2.1)"]')
-    spec_bumped = _commit(tmp_path)
-    assert is_pin_bump(parenthesized, spec_bumped, root=str(tmp_path)) is True
-    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]')
-    respelled = _commit(tmp_path)
-    assert is_pin_bump(spec_bumped, respelled, root=str(tmp_path)) is False, kind
-    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]', 'ref = ["ref @ https://example.org/plugin;revision=1.whl"]')
-    url_base = _commit(tmp_path)
-    assert is_pin_bump(respelled, url_base, root=str(tmp_path)) is False, kind
-    write_pyproject(plugin, 'torch = ["torch(>=2.1)"]', 'ref = ["ref @ https://example.org/plugin;revision=2.whl"]')
-    url_bumped = _commit(tmp_path)
-    assert is_pin_bump(url_base, url_bumped, root=str(tmp_path)) is True
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")

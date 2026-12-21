@@ -116,10 +116,6 @@ BINARY_SUFFIXES = frozenset(
         ".pptx",
     }
 )
-_TITLE_CORE_RE = re.compile(r"^\[(?P<modules>[a-z_,\s]+)\]\s+(?P<type>[a-z]+)\s*:", re.IGNORECASE)
-_PINNED_MEMBER_RE = re.compile(r"^[\w.\-]+(?:\[[^\]]*\])?\(?[=<>!~@]")
-
-
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _LINE_NUMBER_RE = re.compile(r"\bline \d+\b")
 _VO019_NON_CALLER_PREFIXES = ("tests/special_sanity/", ".agents/", ".github/")
@@ -528,44 +524,23 @@ def _dependency_tables(revision: str, root: str | None) -> tuple | None:
     return tuple(tables)
 
 
-def _pinned_members(entry: object) -> set[str]:
-    """Return the version-pinned requirements of a dependency list — specifier or direct reference — without markers.
-
-    A specifier requirement drops its environment marker at the first ``;``. A direct reference keeps its
-    whole text: a ``;`` there can belong to the URL, and a marker change on a reference is rare enough to
-    count as a change.
-    """
-    pinned = set()
-    for member in entry if isinstance(entry, list) else []:
-        requirement = member.strip() if isinstance(member, str) else ""
-        head, _, _tail = requirement.partition(";")
-        requirement = head if "@" not in head else requirement
-        requirement = re.sub(r"\s+", "", requirement)
-        if _PINNED_MEMBER_RE.match(requirement):
-            pinned.add(requirement)
-    return pinned
-
-
 def _named_table_changed(before: tuple, after: tuple, index: int) -> bool:
-    """True when an entry present in both revisions of a named dependency table changes a pinned member.
+    """True when an entry present in both revisions of a named dependency table differs.
 
-    Adding or removing an unpinned member of an existing extra or group is the feature's own dependency
-    set; only a changed version specifier or direct reference makes the PR a pin bump.
+    Adding or removing an extra or group is the feature's own dependency set; only a change inside an entry
+    present in both revisions makes the PR a pin bump.
     """
     before_table = before[index] if isinstance(before[index], dict) else {}
     after_table = after[index] if isinstance(after[index], dict) else {}
-    return any(
-        _pinned_members(before_table[name]) != _pinned_members(after_table[name])
-        for name in set(before_table) & set(after_table)
-    )
+    return any(before_table[name] != after_table[name] for name in set(before_table) & set(after_table))
 
 
 def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     """True when a dependency table differs; lint and tool configuration changes do not count.
 
     A new or removed optional-dependency extra or dependency group is a feature's own dependency set, not a
-    pin bump: those tables are compared over the entries present in both revisions, so a version change
-    inside an existing entry still counts next to an added or removed one.
+    pin bump: those tables are compared over the entries present in both revisions, so a change inside an
+    existing entry still counts next to an added or removed one.
     """
     before = _dependency_tables(ancestor, root)
     if before is None:
@@ -580,19 +555,11 @@ def _dependencies_changed(ancestor: str, head: str, root: str | None) -> bool:
     return before != after
 
 
-def title_parts(title: str | None) -> tuple[frozenset[str], str]:
-    """Return the lower-cased module set and type of a ``[{modules}] {type}:`` title, or empty values."""
-    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", (title or "").strip(), count=1, flags=re.IGNORECASE)
-    core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
-    match = _TITLE_CORE_RE.match(core)
-    if match is None:
-        return frozenset(), ""
-    return frozenset(re.findall(r"[a-z_]+", match.group("modules").lower())), match.group("type").lower()
-
-
 def is_refactor(title: str | None) -> bool:
     """True when a PR title's type is ``refactor``; such a PR lands atomically like a pin bump."""
-    return title_parts(title)[1] == "refactor"
+    core = re.sub(r"^\[\d/[\dNn]\]\s*", "", (title or "").strip(), count=1, flags=re.IGNORECASE)
+    core = re.sub(r"^\[BREAKING\]\s*", "", core, count=1, flags=re.IGNORECASE)
+    return re.match(r"^\[[a-z_,\s]+\]\s+refactor\s*:", core, flags=re.IGNORECASE) is not None
 
 
 def is_exempt_pr(ancestor: str, head: str, root: str | None = None, title: str | None = None) -> bool:

@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/20/2026.
+Last updated: 12/21/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -24,9 +24,8 @@ a title or body edit reruns this lint without a label; accelerator
 runs admitted under an earlier title are not revoked by a retitle and re-evaluate it at their next
 label event. A local run without `PR_TITLE` set applies no refactor exemption).
 A pin bump is a PR that touches a dependency pin (`.github/*_pin.txt`, the dependency tables of
-`pyproject.toml`, where a new or removed optional-dependency extra or dependency group does not count,
-nor does an unpinned member added to or removed from an entry present in both revisions, but a changed
-version specifier or direct reference inside such an entry does — `docker/Dockerfile.*`,
+`pyproject.toml`, where a new or removed optional-dependency extra or dependency group does not count
+but a change inside an entry present in both revisions does — `docker/Dockerfile.*`,
 `uv.lock`, or a `requirements*.txt` at the root, under `docker/` or under `tests/`). The scope rules
 `VO023` and `VO025` to `VO029` apply the same two exemptions without the lint-configuration restriction.
 
@@ -41,12 +40,10 @@ merge of those parents. That commit only joins upstream history. The trailer
 is a self-reported declaration.
 
 The `check_pr_title` workflow also runs `check_pr_description.py`. A description fails when it
-drops any section heading of the template (the test section may be titled `Test`, `Tests`,
-`Validation`, `Verification`, `Result`, `Results` or `Evaluation`), or when the overview or the test
-section holds nothing but template text or markup (a lone heading, fence, blockquote or HTML wrapper
-is not evidence). Every template section stays in the description; write `N/A` where one does not
-apply. The AI-assistance statement is asked for by the template's checklist and enforced in review,
-not by the check.
+lacks any section heading of the template, spelled as the template spells it, or when the overview
+still holds only the template's placeholder. Every template section stays in the description; write
+`N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
+and enforced in review, not by the check.
 
 ## Running Locally
 
@@ -82,7 +79,7 @@ doc that enforces or defines it; the rules themselves stay in `AGENTS.md`,
 | --- | --- | --- |
 | Dependency pin, with the CI, docker, generated config and code adaptations it needs | one atomic PR | `is_pin_bump`; `AGENTS.md` "A pin bump is one atomic PR" |
 | Pure refactor, no behavior change | one PR, type `refactor` | `is_refactor` |
-| New engine class, agent loop or trainer | RFC first, then the allowlist change, then the user | `VO020`–`VO022` |
+| New engine class, agent loop or trainer | RFC first, then the allowlist change, then the PR that uses it | `VO020`–`VO022` |
 | The core lacks a registry entry that fits (loss, advantage estimator, adapter) | the registration, in the algorithm's PR | the registry table in `.agents/rules/trainer.md`; `VO001`, `VO008` |
 | The core lacks a worker interface (the two engine worker files) | the generic, default-off interface first; the mechanism and adapter second | `VO023`; `AGENTS.md` "worker interface lands first" |
 | The core lacks a pipeline hook and no new core call site is needed | hook, first caller and adapter in one PR (hooks live in `verl_omni/pipelines/`) | `.agents/rules/trainer.md` "never add hooks speculatively"; no core path, so `VO028` is silent |
@@ -107,7 +104,7 @@ doc that enforces or defines it; the rules themselves stay in `AGENTS.md`,
 | `VO014` | `verl_omni/`, `tests/`, `examples/` | Pass local model and data paths via configuration or test fixtures instead of hardcoded `/home/`, `/Users/`, `/user/`, `/nfs/`, `/mnt/`, or `/root/` literals. |
 | `VO015`, `VO018` | Public APIs (`__all__`, registered classes, shared pipeline contracts, `compute_score*`) | Require concise contract docstrings (`VO015`) and explicit parameter/return type annotations (`VO018`). |
 | `VO019` | Changed `verl_omni/` modules | Remove unused private or unexported top-level functions, wire a caller, or export them in `__all__`. |
-| `VO020`, `VO021`, `VO022` | Engine, agent-loop and trainer registration | Algorithm and model PRs extend the existing engine, agent loop and trainer through registered adapters and hooks; a new engine class, agent-loop module or trainer class is an infrastructure change with its own RFC, and joins the allowlist in `check_ast_rules.py` in a prerequisite PR that cites it. `VO020` sees `EngineRegistry.register` anywhere under `verl_omni/`; `VO021` sees every module under `verl_omni/agent_loop/` other than `SHARED_AGENT_LOOP_MODULES` and every `verl_omni/experimental/*agent_loop*.py` other than `EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES`; `VO022` sees `Trainer`, `TrainerV<n>`, `TaskRunner` and `TaskRunnerV<n>` names and subclasses of the listed trainers, and skips the entry-point task runners in `TRAINER_NAME_EXEMPT_CLASSES` by name only, so a subclass of one still fails. |
+| `VO020`, `VO021`, `VO022` | Engine, agent-loop and trainer registration | Algorithm and model PRs extend the existing engine, agent loop and trainer through registered adapters and hooks; a new engine class, agent-loop module or trainer class is an infrastructure change with its own RFC, and joins the allowlist in `check_ast_rules.py` in a prerequisite PR that cites it. `VO020` sees `EngineRegistry.register` anywhere under `verl_omni/`; `VO021` sees every module under `verl_omni/agent_loop/` other than `SHARED_AGENT_LOOP_MODULES` and every `verl_omni/experimental/*agent_loop*.py` other than `EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES`; `VO022` sees `Trainer` and `TaskRunner` names in the house suffixes (`V<n>`, `Sync`, `ColocateAsync`, `SeparateAsync`) and subclasses of the named trainers, and skips the entry-point task runners in `TRAINER_NAME_EXEMPT_CLASSES` by name only, so a subclass of one still fails. |
 | `VO023`, `VO024` | `verl_omni/workers/engine_workers.py`, `omni_engine_workers.py` | An algorithm or model PR does not edit the shared engine worker: a generic, opt-in worker interface lands first in its own PR (`VO023`), and worker code stays free of algorithm names (`VO024`, one finding per reference; the references already on `main` are frozen by the baseline). |
 | `VO025`, `VO026` | Shared engine worker diffs | A mostly-moved (re-indentation excluded) or large (over 60 changed lines) worker diff does not travel with other `verl_omni/` changes: it lands in its own PR, separate from the mechanism that uses it. Pin bumps and `refactor` PRs are exempt from `VO023`, `VO025` and `VO026`. |
 | `VO027`, `VO028` | PR scope across engines, adapters and the shared core | Backend engines are decoupled: a PR edits at most one of `workers/engine/{fsdp, megatron, veomni}/` (`VO027`, one finding per backend file). A model or algorithm PR edits its adapter package without the shared core — `verl_omni/workers/`, `trainer/`, `agent_loop/`, except YAML and `.py` modules that define no top-level function under `workers/config/` and `trainer/config/`, and the loss and advantage registries `diffusion_algos.py` and `omni_algos.py`; the core change lands first as its own generic, default-off PR (`VO028`, one finding per core file, deletions included). Pin bumps and `refactor` PRs are exempt. |
