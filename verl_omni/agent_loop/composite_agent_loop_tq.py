@@ -35,6 +35,7 @@ from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _config_to_sampling_dict
 from verl_omni.agent_loop.diffusion_agent_loop_tq import (
     DiffusionAgentLoopWorkerTQ,
+    wait_for_agent_rpcs,
     write_diffusion_trajectories_to_tq,
 )
 from verl_omni.agent_loop.utils import (
@@ -43,7 +44,7 @@ from verl_omni.agent_loop.utils import (
     maybe_validation_seeds,
     per_rollout_seeds_or_entropy,
 )
-from verl_omni.trainer.diffusion.v1.tq_utils import composite_ar_partition, composite_ar_row_keys
+from verl_omni.utils.asyncio_utils import await_owned
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -63,6 +64,22 @@ def composite_session_id(trace_idx: int, image_idx: int, images_per_trace: int) 
     return trace_idx * images_per_trace + image_idx
 
 
+def composite_ar_partition(diffusion_partition: str) -> str:
+    """Return the AR side partition that pairs with a diffusion partition."""
+    if diffusion_partition == "train":
+        return "ar"
+    if diffusion_partition == "val":
+        return "val_ar"
+    raise ValueError(f"Composite AR rows are stored beside train or val, got {diffusion_partition!r}.")
+
+
+def composite_ar_row_keys(prompt_uids: list[str], traces_per_prompt: int) -> list[str]:
+    """Return AR keys in prompt order, trace ``0 .. m-1`` within each prompt."""
+    if traces_per_prompt < 1:
+        raise ValueError(f"traces_per_prompt must be positive, got {traces_per_prompt}.")
+    return [f"{uid}_{trace_idx}" for uid in prompt_uids for trace_idx in range(traces_per_prompt)]
+
+
 @ray.remote
 class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
     """Composite worker that writes AR and diffusion rows to TransferQueue."""
@@ -71,6 +88,19 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+
+    async def close_reward_streaming(self) -> None:
+        """Cancel unfinished composite prompts and drain reward work before teardown."""
+        tasks = tuple(self.background_tasks)
+        for task in tasks:
+            task.cancel()
+        await super().close_reward_streaming()
+        if tasks:
+            await await_owned(asyncio.gather(*tasks, return_exceptions=True))
+
+    async def close(self):
+        """Cancel and settle owned prompt tasks before TransferQueue closes."""
+        await self.close_reward_streaming()
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Fan out ``m`` traces per prompt and return without waiting for them."""
@@ -163,6 +193,7 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         uid = prompt["uid"]
         partition_id = "val" if validate else "train"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
+        ar_written = False
         try:
             tasks = [
                 asyncio.create_task(
@@ -178,7 +209,11 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 )
                 for trace_idx in range(trace_count)
             ]
-            results = sorted(await asyncio.gather(*tasks), key=lambda item: item[0])
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            if errors:
+                raise errors[0]
+            results = sorted(outcomes, key=lambda item: item[0])
             await self._write_ar_rows(
                 results,
                 uid=uid,
@@ -186,14 +221,15 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 global_steps=global_steps,
                 prompt=prompt,
             )
+            ar_written = True
             diffusion_rows = []
             for trace_idx, _ar_output, diffusion_outputs in results:
                 for image_idx, diffusion_output in enumerate(diffusion_outputs):
                     diffusion_rows.append(
                         (composite_session_id(trace_idx, image_idx, images_per_trace), diffusion_output)
                     )
-            # Must call the module helper — ActorClass._write_trajectories_to_tq is
-            # already bound to the Ray ActorClass, so passing self again TypeErrors.
+            # ActorClass._write_trajectories_to_tq is already bound, so the module helper
+            # is the callable composite workers can invoke with this instance.
             await write_diffusion_trajectories_to_tq(
                 diffusion_rows,
                 uid=uid,
@@ -205,6 +241,11 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "finished"})
         except Exception:
             logger.exception("Composite rollout failed for uid=%s", uid)
+            if ar_written:
+                tq.kv_clear(
+                    keys=composite_ar_row_keys([uid], trace_count),
+                    partition_id=composite_ar_partition(partition_id),
+                )
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
 
     async def _run_trace(
@@ -279,8 +320,7 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
             if ar_output.ar_response_logprobs is not None:
                 field["rollout_ar_log_probs"] = _row_tensor(ar_output.ar_response_logprobs)
             if ar_output.ar_reward_score is not None:
-                # Per-row shape must be [1] so TQ stacking yields [B, 1]， otherwise,
-                # itbreaks Flow-GRPO's 2-D assert.
+                # Per-row shape must be [1] so stacking yields [B, 1].
                 field["rm_scores"] = torch.tensor([float(ar_output.ar_reward_score)], dtype=torch.float32)
             extra = {
                 "text_encoder_responses": ar_output.extra_fields.get("text_encoder_responses"),
@@ -311,3 +351,9 @@ class CompositeAgentLoopManagerTQ(AgentLoopManagerTQ):
         # AgentLoopManagerTQ.__init__ would install the diffusion-only worker.
         self.agent_loop_workers_class = CompositeAgentLoopWorkerTQ
         AgentLoopManager.__init__(self, *args, **kwargs)
+
+    def generate_sequences(self, prompts: TensorDict) -> None:
+        """Dispatch prompts and settle accepted RPCs before returning or raising."""
+        chunks = prompts.chunk(len(self.agent_loop_workers))
+        assignments = zip(self.agent_loop_workers, chunks, strict=False)
+        wait_for_agent_rpcs(worker.generate_sequences.remote(chunk) for worker, chunk in assignments)

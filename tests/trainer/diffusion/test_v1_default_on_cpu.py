@@ -15,6 +15,7 @@
 
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from hydra import compose, initialize_config_dir
@@ -216,3 +217,57 @@ def test_capture_hook_addition_rejects_an_existing_callback():
                 "verl_omni.tools.consistency_capture.install_trainer_capture",
             ]
         )
+
+
+def test_custom_manager_teardown_closes_workers_that_define_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    closed = []
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    worker = SimpleNamespace(close=SimpleNamespace(remote=lambda: "close-ref"))
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[worker],
+        agent_loop_workers_class=SimpleNamespace(close=lambda self: None),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda refs, timeout=None: closed.append((refs, timeout)),
+    )
+
+    runner._close_agent_loops()
+
+    assert closed == [(["close-ref"], 30)]
+
+
+def test_custom_manager_teardown_skips_workers_without_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[SimpleNamespace()],
+        agent_loop_workers_class=SimpleNamespace(),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda *_args, **_kwargs: pytest.fail("workers without close must not be closed"),
+    )
+
+    runner._close_agent_loops()

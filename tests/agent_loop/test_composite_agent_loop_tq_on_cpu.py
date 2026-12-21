@@ -26,9 +26,10 @@ from verl_omni.agent_loop.composite_agent_loop_tq import (
     COMPOSITE_V1_AGENT_LOOP_MANAGER,
     CompositeAgentLoopManagerTQ,
     CompositeAgentLoopWorkerTQ,
+    composite_ar_partition,
+    composite_ar_row_keys,
     composite_session_id,
 )
-from verl_omni.trainer.diffusion.v1.tq_utils import composite_ar_partition, composite_ar_row_keys
 
 
 def _worker_cls():
@@ -114,6 +115,24 @@ def test_manager_installs_composite_tq_worker(monkeypatch):
     monkeypatch.setattr(composite_agent_loop_tq.AgentLoopManager, "__init__", fake_init)
     CompositeAgentLoopManagerTQ()
     assert captured["worker_cls"] is CompositeAgentLoopWorkerTQ
+
+
+def test_manager_generate_sequences_waits_for_worker_rpcs(monkeypatch):
+    waited = []
+
+    class _Remote:
+        def remote(self, chunk):
+            return f"rpc-{chunk}"
+
+    manager = object.__new__(CompositeAgentLoopManagerTQ)
+    manager.agent_loop_workers = [SimpleNamespace(generate_sequences=_Remote())]
+    monkeypatch.setattr(
+        composite_agent_loop_tq,
+        "wait_for_agent_rpcs",
+        lambda requests: waited.extend(requests),
+    )
+    manager.generate_sequences(SimpleNamespace(chunk=lambda n: ["a"]))
+    assert waited == ["rpc-a"]
 
 
 @pytest.mark.asyncio
@@ -238,13 +257,23 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
 async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
     worker = _make_worker(monkeypatch)
     status_tags = []
+    started = []
+    sibling_finished = []
 
     async def fake_kv_put(*, key, partition_id, tag):
+        if tag["status"] == "failure":
+            assert sibling_finished == ["done"]
         status_tags.append(tag["status"])
 
     async def fake_run_agent_loop(self, sampling_params, **kwargs):
         del self, sampling_params, kwargs
-        raise RuntimeError("trace failed")
+        started.append("trace")
+        if len(started) == 1:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("trace failed")
+        await asyncio.sleep(0.05)
+        sibling_finished.append("done")
+        return _ar_output(score=1.0, trace_idx=1), [_diffusion_output(0)]
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
@@ -254,13 +283,80 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
         {},
         validate=False,
         prompt_index=0,
-        trace_count=1,
+        trace_count=2,
         images_per_trace=1,
         rollout_base_seed=None,
         global_steps=None,
     )
 
     assert status_tags == ["running", "failure"]
+    assert sibling_finished == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch):
+    worker = _make_worker(monkeypatch)
+    cleared = []
+    status_tags = []
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        status_tags.append(tag["status"])
+
+    async def fake_write_ar_rows(self, results, *, uid, validate, global_steps, prompt):
+        del self, results, uid, validate, global_steps, prompt
+
+    async def fake_write_diffusion(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("diffusion write failed")
+
+    async def fake_run_agent_loop(self, sampling_params, *, agent_name, validate, diffusion_n, **kwargs):
+        del self, sampling_params, agent_name, validate, kwargs
+        return _ar_output(score=1.0, trace_idx=0), [_diffusion_output(i) for i in range(diffusion_n)]
+
+    def fake_kv_clear(*, keys, partition_id):
+        cleared.append((keys, partition_id))
+
+    worker._write_ar_rows = MethodType(fake_write_ar_rows, worker)
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
+    monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
+
+    await worker._run_prompt(
+        {"uid": "p0", "agent_name": "composite_single_turn_agent"},
+        {},
+        validate=False,
+        prompt_index=0,
+        trace_count=2,
+        images_per_trace=1,
+        rollout_base_seed=None,
+        global_steps=None,
+    )
+
+    assert status_tags == ["running", "failure"]
+    assert cleared == [(["p0_0", "p0_1"], "ar")]
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_and_settles_background_prompts():
+    worker = object.__new__(_worker_cls())
+    worker.async_reward_client = None
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def prompt():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+
+    task = asyncio.create_task(prompt())
+    worker.background_tasks = {task}
+    task.add_done_callback(worker.background_tasks.discard)
+    await started.wait()
+    await worker.close()
+    assert cleaned.is_set() and task.cancelled() and not worker.background_tasks
 
 
 @pytest.mark.asyncio
