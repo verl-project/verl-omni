@@ -112,7 +112,7 @@ RUN python3 -m pip install --force-reinstall \
         torchaudio==2.11.0+cpu \
         --index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --force-reinstall \
-        torch-npu==2.13.0.post1 \
+        torch-npu==2.13.0 \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL}
 
@@ -197,7 +197,7 @@ RUN python3 -m pip install --force-reinstall \
         torchaudio==2.11.0+cpu \
         --index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --force-reinstall \
-        torch-npu==2.13.0.post1 \
+        torch-npu==2.13.0 \
         --extra-index-url ${ASCEND_PIP_INDEX_URL} \
         --extra-index-url ${PYTORCH_CPU_INDEX_URL} && \
     python3 -m pip install --upgrade onnxruntime
