@@ -117,4 +117,9 @@ run_test 17 "DiffusionART v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
     bash tests/special_e2e/run_diffusionart_qwen_image.sh "${diffusion_trainer_args[@]}"
 
+run_test 18 "Qwen-Image FlowGRPO with streaming vLLM OCR rewards" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+        STREAMING_OCR=1 TOTAL_TRAIN_STEPS=1 DATA_DIR="${LOG_DIR}/test18_data" \
+    bash tests/special_e2e/run_flowgrpo_qwen_image.sh "${diffusion_trainer_args[@]}"
+
 gpu_smoke_summary

@@ -559,6 +559,19 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
     assert DEFAULT_GRM_PROMPT == LEGACY_DEFAULT_GRM_PROMPT
 
 
+@pytest.mark.parametrize("devices", [4, 8])
+def test_flowgrpo_e2e_auto_streams_resident_ocr(tmp_path: Path, devices: int) -> None:
+    case = next(case for case in RECIPES if case.case_id == "special_e2e_flowgrpo_qwen_image")
+    env = {"NUM_GPUS": str(devices), "STREAMING_OCR": "1", "TOTAL_TRAIN_STEPS": "1"}
+    config = normalize_reward_config(_compose_recipe(case, tmp_path, extra_env=env))
+    validate_reward_model_terms(config)
+    assert config.trainer.total_training_steps == 1
+    assert config.trainer.n_gpus_per_node == devices // 2
+    assert config.reward.reward_model.n_gpus_per_node == config.reward.models.ocr.n_gpus_per_node == devices // 2
+    assert config.reward.streaming.enabled is None
+    assert streaming_reward_enabled(config)
+
+
 class _WordTokenizer:
     def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
         assert add_special_tokens is False

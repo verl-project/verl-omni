@@ -52,5 +52,9 @@ run_test 29 "Qwen3-TTS full-parameter GRPO" \
     env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
         WORK_DIR="${LOG_DIR}/test29_work" \
     bash tests/special_e2e/run_qwen3_tts_grpo_npu.sh
+run_test 31 "Qwen-Image FlowGRPO with streaming vLLM OCR rewards" \
+    env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
+        STREAMING_OCR=1 TOTAL_TRAIN_STEPS=1 DATA_DIR="${LOG_DIR}/test31_data" \
+    bash tests/special_e2e/run_flowgrpo_qwen_image_v1_npu.sh
 cleanup_runtime
 print_summary
