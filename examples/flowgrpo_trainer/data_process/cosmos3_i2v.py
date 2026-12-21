@@ -35,11 +35,17 @@ DEFAULT_DATA_SOURCE = "cosmos3_i2v"
 def _resolve_image_name(example: dict[str, Any]) -> str:
     image = example.get("image")
     if image is not None:
-        return str(image)
+        resolved = str(image).strip()
+        if not resolved:
+            raise ValueError("Each Cosmos3 I2V row must specify a non-empty reference image path.")
+        return resolved
     images = example.get("images")
-    if not isinstance(images, list) or len(images) != 1:
+    if not isinstance(images, list) or len(images) != 1 or images[0] is None:
         raise ValueError("Each Cosmos3 I2V row must contain exactly one reference image.")
-    return str(images[0])
+    resolved = str(images[0]).strip()
+    if not resolved:
+        raise ValueError("Each Cosmos3 I2V row must specify a non-empty reference image path.")
+    return resolved
 
 
 def convert_split(
@@ -64,7 +70,10 @@ def convert_split(
             if max_samples >= 0 and len(rows) >= max_samples:
                 break
             example = json.loads(line)
-            prompt = str(example["prompt"]).strip()
+            if not isinstance(example, dict):
+                raise ValueError(f"Expected JSON object at {split} line {line_number}.")
+            raw_prompt = example.get("prompt")
+            prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
             if not prompt:
                 raise ValueError(f"Empty prompt at {split} line {line_number}.")
             image_name = _resolve_image_name(example)
@@ -75,7 +84,8 @@ def convert_split(
                 raise FileNotFoundError(f"Condition image not found: {image_path}")
 
             row_index = len(rows)
-            row_negative = str(example.get("negative_prompt", negative_prompt))
+            raw_negative = example.get("negative_prompt")
+            row_negative = negative_prompt if raw_negative is None else str(raw_negative)
             rows.append(
                 {
                     "data_source": data_source,
@@ -113,6 +123,10 @@ def main() -> None:
     parser.add_argument("--train-size", type=int, default=-1)
     parser.add_argument("--val-size", type=int, default=-1)
     args = parser.parse_args()
+    if args.train_size < -1:
+        parser.error(f"--train-size must be >= -1, got {args.train_size}")
+    if args.val_size < -1:
+        parser.error(f"--val-size must be >= -1, got {args.val_size}")
 
     input_dir = args.input_dir.expanduser()
     output_dir = args.output_dir.expanduser()

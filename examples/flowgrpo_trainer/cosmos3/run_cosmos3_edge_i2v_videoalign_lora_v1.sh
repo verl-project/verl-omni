@@ -55,6 +55,11 @@ LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-24}
 SAVE_FREQ=${SAVE_FREQ:-20}
 TEST_FREQ=${TEST_FREQ:-10}
 
+if (( NUM_GPUS <= 0 || ROLLOUT_TP <= 0 || NUM_GPUS % ROLLOUT_TP != 0 )); then
+    echo "NUM_GPUS (${NUM_GPUS}) and ROLLOUT_TP (${ROLLOUT_TP}) must be positive with NUM_GPUS divisible by ROLLOUT_TP." >&2
+    exit 1
+fi
+
 train_path=$DATA_DIR/train.parquet
 test_path=$DATA_DIR/test.parquet
 

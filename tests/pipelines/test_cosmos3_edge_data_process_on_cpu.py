@@ -42,7 +42,7 @@ def test_cosmos3_t2i_split_and_schema(tmp_path: Path):
     captions = [
         "too short",
         "A red ceramic teacup sitting on a wooden desk",
-        "A red ceramic teacup sitting on a wooden desk",  # duplicate
+        "A red ceramic teacup sitting on a wooden desk",
         "Golden sunset over snow capped mountain peaks",
         "Vintage bicycle parked beside a cobblestone alley",
         "Macro photo of morning dew on green fern leaves",
@@ -63,6 +63,13 @@ def test_cosmos3_t2i_split_and_schema(tmp_path: Path):
     txt = tmp_path / "train.txt"
     txt.write_text("\nFirst caption here\nSecond caption here\n", encoding="utf-8")
     assert mod.read_prompt_file(txt) == ["First caption here", "Second caption here"]
+
+    with pytest.raises(ValueError, match="validation_size must be positive"):
+        mod.split_captions(captions, seed=7, validation_size=0, min_spaces=3)
+    with pytest.raises(ValueError, match="train_size must be positive"):
+        mod.split_captions(captions, seed=7, validation_size=1, min_spaces=3, train_size=0)
+    with pytest.raises(ValueError, match="min_spaces must be non-negative"):
+        mod.split_captions(captions, seed=7, validation_size=1, min_spaces=-1)
 
 
 def test_cosmos3_i2v_convert_split_and_validation(tmp_path: Path):
@@ -94,6 +101,24 @@ def test_cosmos3_i2v_convert_split_and_validation(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="exactly one reference image"):
         mod.convert_split(tmp_path, "bad")
+
+    blank_image_jsonl = tmp_path / "blank_image.jsonl"
+    blank_image_jsonl.write_text(json.dumps({"prompt": "A wave", "image": "   "}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty reference image path"):
+        mod.convert_split(tmp_path, "blank_image")
+
+    null_prompt_jsonl = tmp_path / "null_prompt.jsonl"
+    null_prompt_jsonl.write_text(json.dumps({"prompt": None, "image": "images/frame_0.png"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Empty prompt"):
+        mod.convert_split(tmp_path, "null_prompt")
+
+    null_neg_jsonl = tmp_path / "null_neg.jsonl"
+    null_neg_jsonl.write_text(
+        json.dumps({"prompt": "A wave", "image": "images/frame_0.png", "negative_prompt": None}) + "\n",
+        encoding="utf-8",
+    )
+    null_neg_df = mod.convert_split(tmp_path, "null_neg", negative_prompt="blurry")
+    assert null_neg_df.iloc[0]["negative_prompt"] == [{"role": "user", "content": "blurry"}]
 
 
 def test_cosmos3_i2v_blank_lines_do_not_consume_max_samples_and_indices_are_sequential(tmp_path: Path):

@@ -52,6 +52,13 @@ def split_captions(
     train_size: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """Normalize, deduplicate, filter, and deterministically split prompts."""
+    if validation_size <= 0:
+        raise ValueError(f"validation_size must be positive, got {validation_size}.")
+    if min_spaces < 0:
+        raise ValueError(f"min_spaces must be non-negative, got {min_spaces}.")
+    if train_size is not None and train_size <= 0:
+        raise ValueError(f"train_size must be positive when set, got {train_size}.")
+
     normalized = {
         re.sub(r"\s+", " ", caption).strip() for caption in captions if isinstance(caption, str) and caption.strip()
     }
@@ -64,8 +71,6 @@ def split_captions(
     validation = eligible[:validation_size]
     train = eligible[validation_size:]
     if train_size is not None:
-        if train_size <= 0:
-            raise ValueError(f"train_size must be positive when set, got {train_size}.")
         train = train[:train_size]
     return train, validation
 
@@ -125,6 +130,10 @@ def main() -> None:
         parser.error(f"--train-size must be non-negative, got {args.train_size}")
     if args.validation_size <= 0:
         parser.error(f"--validation-size must be positive, got {args.validation_size}")
+    if args.min_spaces < 0:
+        parser.error(f"--min-spaces must be non-negative, got {args.min_spaces}")
+    if args.num_proc <= 0:
+        parser.error(f"--num-proc must be positive, got {args.num_proc}")
 
     train_size = args.train_size or None
     if args.input_dir:
