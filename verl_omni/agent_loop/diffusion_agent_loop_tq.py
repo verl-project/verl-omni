@@ -44,6 +44,17 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+class _StreamingRewardError(RuntimeError):
+    """A named scoring failure must stop sampling even when failed rollouts can be replaced."""
+
+
+def _raise_reward_failure(errors: list[BaseException]) -> None:
+    for error_type in (ArtifactContractError, _StreamingRewardError):
+        for error in errors:
+            if isinstance(error, error_type):
+                raise error
+
+
 def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
     """Wait for submitted RPCs even if submitting a later one fails."""
     refs = []
@@ -64,12 +75,23 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
-        self._fatal_reward_error: str | None = None
+        self._fatal_reward_error: tuple[type[Exception], str] | None = None
 
     def raise_if_reward_failed(self) -> None:
         """Surface fatal background scoring errors at the trainer's sampling boundary."""
         if self._fatal_reward_error is not None:
-            raise ArtifactContractError(self._fatal_reward_error)
+            error_type, message = self._fatal_reward_error
+            raise error_type(message)
+
+    async def _compute_score(self, *args, **kwargs) -> None:
+        try:
+            await super()._compute_score(*args, **kwargs)
+        except ArtifactContractError:
+            raise
+        except Exception as exc:
+            if self.async_reward_client.requires_drain:
+                raise _StreamingRewardError(f"Streaming reward failed: {exc}") from exc
+            raise
 
     async def close_reward_streaming(self) -> None:
         """Cancel unfinished prompts and drain accepted reward work before teardown."""
@@ -215,9 +237,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 if not isinstance(result, BaseException)
             ]
             errors = [result for result in results if isinstance(result, BaseException)]
+            if named:
+                _raise_reward_failure(errors)
             for error in errors:
-                if named and isinstance(error, ArtifactContractError):
-                    raise error
                 logger.error("Session failed for uid=%s", uid, exc_info=error)
             # One put per prompt group instead of one per session: every TQ put
             # is a ZMQ roundtrip carrying the full image payload, and the
@@ -237,8 +259,13 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag=tag)
         except Exception as e:
             logger.exception(f"Error in _run_prompt for uid={uid}: {e}")
-            if named and isinstance(e, ArtifactContractError) and self._fatal_reward_error is None:
-                self._fatal_reward_error = str(e)
+            if (
+                named
+                and isinstance(e, ArtifactContractError | _StreamingRewardError)
+                and self._fatal_reward_error is None
+            ):
+                error_type = ArtifactContractError if isinstance(e, ArtifactContractError) else RuntimeError
+                self._fatal_reward_error = (error_type, str(e))
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
