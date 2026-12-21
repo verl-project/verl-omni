@@ -1,6 +1,6 @@
 # How to Integrate a New Policy-Gradient Algorithm for Diffusion Model
 
-Last updated: 10/27/2026.
+Last updated: 12/20/2026.
 
 This guide explains how to add a new PPO-like policy-gradient algorithm to
 VeRL-Omni's diffusion trainer. Policy-gradient diffusion algorithms operate on
@@ -133,7 +133,6 @@ def compute_flow_grpo_outcome_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: DiffusionAlgoConfig | None = None,
-    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group-normalised outcome advantage used by FlowGRPO."""
     ...
@@ -147,10 +146,17 @@ as full-batch tensors.
 If your new algorithm reuses an existing estimator verbatim, just set
 `algorithm.adv_estimator=<existing_name>` in your launch script.
 
-If your estimator needs additional kwargs that are not already wired by
-[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py),
-extend the `if adv_estimator == DiffusionAdvantageEstimator.<NAME>:` branch in
-`ray_diffusion_trainer.compute_advantage` to forward them.
+If your estimator needs additional settings, carry them on the algorithm's
+`DiffusionAlgoConfig`, which
+[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py)
+already forwards as `config`. Its `adv_kwargs` mapping (`sample_level_rewards`,
+`index`, `reward_baselines`, `config`) is passed to every registered estimator,
+and `compute_flow_grpo_outcome_advantage` accepts no `**kwargs`, so a key added
+there unconditionally breaks existing FlowGRPO and DanceGRPO runs with a
+`TypeError`; a new kwarg needs an estimator-specific branch like the one that
+passes `norm_adv_by_std_in_grpo` and `global_std` to
+`compute_flow_grpo_outcome_advantage`. Dispatch is by registry lookup
+(`get_diffusion_adv_estimator_fn`).
 
 ---
 
@@ -329,9 +335,11 @@ Document any algorithm-specific knobs in the example's `README.md`.
 
 ---
 
-## Step 7 — Smoke Test
+## Step 7 — Smoke Test (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/` modelled on
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it:
+add an end-to-end smoke test under `tests/special_e2e/` modelled on
 [`tests/special_e2e/run_flowgrpo_qwen_image.sh`](../../tests/special_e2e/run_flowgrpo_qwen_image.sh)
 and register it in
 [`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh)
@@ -359,8 +367,9 @@ step) against a `tiny-random/<ModelName>` checkpoint.
       and
       [`diffusion_model.yaml`](../../verl_omni/trainer/config/diffusion/model/diffusion_model.yaml).
 - [ ] Example launch script under `examples/<algo>_trainer/`.
-- [ ] Smoke test under `tests/special_e2e/run_<algo>_<model>.sh` wired
-      into `tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`.
+- [ ] If a reviewer asked for a smoke test, the script under
+      `tests/special_e2e/run_<algo>_<model>.sh` is wired into
+      `tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`.
 - [ ] If the registry or adapter contract changed, update
       [`integrating_a_diffusion_model.md`](integrating_a_diffusion_model.md)
       to match.

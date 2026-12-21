@@ -15,7 +15,6 @@
 import logging
 import math
 import os
-import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
@@ -24,7 +23,7 @@ from dataclasses import replace
 from functools import cached_property
 from numbers import Integral
 from pprint import pprint
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import ray
@@ -48,7 +47,6 @@ from verl.single_controller.ray import (
 from verl.single_controller.ray.base import split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
-from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import Role, need_reference_policy
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator
@@ -78,6 +76,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+    extract_reward,
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
@@ -102,7 +101,6 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
@@ -111,10 +109,12 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import init_skip_manager, log_skip_summary
+from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
+from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
     DIFFUSION_TQ_DRIVER_REQUIRED,
@@ -125,6 +125,7 @@ from verl_omni.workers.config.reward import (
     reward_is_enabled,
     reward_pool_is_separate,
     reward_role_required,
+    reward_scoring_configured,
     streaming_reward_enabled,
 )
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker, resolve_teacher_infer_micro_batch_size
@@ -133,6 +134,8 @@ from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_RATIO_LOSS_MODES = frozenset({"flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"})
 
 
 def _tq_supports_checkpoint() -> bool:
@@ -196,6 +199,9 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def __init__(self, config):
         self.config = config
+        self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
+        if self._is_distillation:
+            self._configure_tdm_trainer(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -262,11 +268,80 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.timing_raw = {}
         self.curr_step_profile = False
         self._init_profile_state()
-        watchdog_config = dict(config.trainer.v1.get("watchdog", {}))
-        watchdog_enabled = watchdog_config.pop("enabled", False)
-        if not isinstance(watchdog_enabled, bool):
-            raise ValueError("trainer.v1.watchdog.enabled must be a boolean")
-        self._training_watchdog = TrainingWatchdog(loss_mode=loss_mode, **watchdog_config) if watchdog_enabled else None
+        default_ratio_rules = loss_mode in _RATIO_LOSS_MODES
+        self._training_watchdog = build_training_watchdog(
+            config,
+            defaults={
+                "enable_reward_zero_grad": default_ratio_rules,
+                "enable_ratio_out_of_bounds": default_ratio_rules,
+            },
+        )
+
+    def _configure_tdm_trainer(self, config) -> None:
+        self.tdm_config = omega_conf_to_dataclass(config.tdm, DiffusionTDMConfig)
+        with open_dict(config):
+            config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
+            config.actor_rollout_ref.actor.optim.clip_grad = float(self.tdm_config.max_grad_norm)
+        self._configure_reward_workers(config)
+        self._validate_tdm_batch_geometry(config)
+
+    @staticmethod
+    def _configure_reward_workers(config) -> None:
+        if not reward_scoring_configured(config):
+            with open_dict(config):
+                config.reward.num_workers = 0
+
+    @staticmethod
+    def _validate_tdm_batch_geometry(config) -> None:
+        mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
+        world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
+        ulysses = int(config.actor_rollout_ref.actor.fsdp_config.get("ulysses_sequence_parallel_size", 1) or 1)
+        if ulysses <= 0 or world_size % ulysses != 0:
+            raise ValueError(f"Cannot derive the data-parallel size from {world_size} GPUs and ulysses={ulysses}.")
+        dp_size = world_size // ulysses
+        if mini_batch % dp_size != 0:
+            raise ValueError(
+                f"data-parallel size ({dp_size}) must divide ppo_mini_batch_size * rollout.n ({mini_batch}); "
+                "adjust NUM_GPUS or the batch size."
+            )
+
+    def _set_tdm_update_metadata(self, data) -> None:
+        tdm = self.tdm_config
+        data.meta_info.update(
+            {
+                "tdm_fake_score_lr": float(tdm.fake_score_lr),
+                "tdm_fake_score_betas": tuple(tdm.fake_score_betas),
+                "tdm_max_grad_norm": float(tdm.max_grad_norm),
+                "tdm_teacher_guidance_scale": float(tdm.teacher_guidance_scale),
+                "tdm_score_weight": float(tdm.score_weight),
+                "tdm_normalization_epsilon": float(tdm.normalization_epsilon),
+                "tdm_objective_variant": tdm.objective_variant,
+                "tdm_seed": int(self.config.actor_rollout_ref.actor.data_loader_seed),
+                "tdm_update_index": int(self.global_steps),
+            }
+        )
+        if tdm.huber_c is not None:
+            data.meta_info["tdm_huber_c"] = float(tdm.huber_c)
+        if tdm.ema_decay is not None:
+            data.meta_info["tdm_ema_decay"] = float(tdm.ema_decay)
+
+    def _train_tdm_batch(
+        self,
+        metrics: dict,
+        timing_raw: dict,
+        batch_meta: KVBatchMeta,
+        data: DataProto,
+    ) -> KVBatchMeta:
+        if "sample_level_rewards" not in data.batch:
+            data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
+        if "sample_level_scores" not in data.batch:
+            data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
+        self._set_tdm_update_metadata(data)
+        with marked_timer("update_actor", timing_raw, color="red"):
+            actor_output = self._update_actor(data)
+            metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
+        return batch_meta
 
     def _build_replay_buffer(self) -> ReplayBuffer:
         sampler_config = self.config.trainer.v1.sampler
@@ -635,23 +710,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 sidecar.clear()
             self._cleanup_active_profiling()
 
-    def _report_training_watchdog(self, metrics: dict) -> None:
+    def _report_training_watchdog(self, metrics: dict[str, Any]) -> None:
         if self._training_watchdog is None:
             return
-        started = time.perf_counter()
-        alerts, diagnostics = self._training_watchdog.observe(self.global_steps, metrics)
-        for alert in alerts:
-            logger.warning(
-                "Training watchdog rule=%s step=%d window=[%d,%d] observations=%d evidence=%s",
-                alert.rule,
-                alert.step,
-                alert.first_step,
-                alert.last_step,
-                alert.observations,
-                alert.evidence,
-            )
-        metrics.update(diagnostics)
-        metrics["watchdog/processing_time_s"] = time.perf_counter() - started
+        report_training_watchdog(self._training_watchdog, self.global_steps, metrics, logger)
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         """Feed one train batch and run ``parameter_sync_step`` local updates."""
@@ -782,6 +844,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
         if data is None:
             data = self._read_training_batch(batch_meta)
+        if getattr(self, "_is_distillation", False):
+            return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
@@ -862,7 +926,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
         return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
         """Reference transformer output and shared flow tensors for DPO."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1377,6 +1441,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def get_reward_handles(self):
         """Borrow the reward manager's per-sample worker handles, or None when disabled."""
+        if getattr(self, "_is_distillation", False) and not reward_scoring_configured(self.config):
+            return None
         return self.reward_loop_manager.reward_loop_worker_handles
 
     def _fetch_one_gen_batch(self):
@@ -1579,7 +1645,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             self.checkpoint_manager.update_weights(self.global_steps)
         return reward
 
-    @SkipManager.annotate(role="reward")
+    @annotate_stage("reward")
     def _compute_reward_colocate(self, data: DataProto, *, on_release=None) -> DataProto:
         """Compute reward score with a colocated reward model on a DataProto batch."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
@@ -1590,15 +1656,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     @cached_property
     def _actor_dp_size(self) -> int:
         """Actor DP size, queried once: the dispatch mapping is fixed for the worker group's lifetime."""
-        if not hasattr(self.actor_rollout_wg, "_query_dispatch_info"):
-            return 1
-        info = self.actor_rollout_wg._query_dispatch_info("actor")
-        if isinstance(info, dict):
-            return max(info.values()) + 1 if info else 1
-        if isinstance(info, list | tuple | set):
-            return max(info) + 1 if info else 1
-        # ONE_TO_ALL dispatch may return a scalar dp rank per worker.
-        return int(info) + 1 if info is not None else 1
+        dispatch = self.actor_rollout_wg._query_dispatch_info("actor")
+        return max(info.dp_rank for info in dispatch) + 1
 
     def _balance_batch(self, data: DataProto, metrics: dict) -> DataProto:
         dp_size = self._actor_dp_size
@@ -1630,7 +1689,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.non_tensor_batch["_balance_is_pad"] = is_pad
         return data
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1659,7 +1718,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             old_log_prob.meta_info["metrics"] = {"perf/mfu/actor_infer": mfu}
         return old_log_prob
 
-    @SkipManager.annotate(role="ref_log_prob")
+    @annotate_stage("ref_log_prob")
     def _compute_ref_log_prob(self, data: DataProto) -> DataProto:
         """Compute reference log-probs over diffusion latents."""
         batch_td = _to_diffusion_worker_tensordict(data)
@@ -1727,7 +1786,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         return data
 
-    @SkipManager.annotate(role="advantage")
+    @annotate_stage("advantage")
     def _compute_advantage(self, data: DataProto) -> DataProto:
         """Compute diffusion (Flow-GRPO) advantages on the driver.
 
@@ -1766,7 +1825,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.batch[key] = values
         return data
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_actor(self, data: DataProto) -> DataProto:
         """Update the diffusion actor network."""
         rollout_config = self.config.actor_rollout_ref.rollout
@@ -2118,6 +2177,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return metric_dict
 
     def _compute_metrics(self, batch_meta: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
+        if getattr(self, "_is_distillation", False):
+            metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
+            for key, value in timing_raw.items():
+                metrics.setdefault(f"timing/{key}", value)
+            return metrics
         sidecar = getattr(self, "_step_sidecar", None)
         data = sidecar.build_metrics_dataproto(batch_meta) if sidecar is not None else None
         if data is None:

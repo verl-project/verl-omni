@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/16/2026
+Last updated: 12/18/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -69,6 +69,11 @@ start/rl_insight.md
 
 algo/flowgrpo.md
 algo/flowdppo.md
+algo/dancegrpo.md
+algo/dualgrpo.md
+algo/awm.md
+algo/gspo.md
+algo/dapo.md
 algo/diffusion_dpo.md
 algo/diffusionnft.md
 algo/dgpo.md
@@ -108,6 +113,7 @@ examples/awm_trainer.md
 examples/dualgrpo_trainer.md
 examples/diffusionart_trainer.md
 examples/diffusionopd_trainer.md
+examples/tdm_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
@@ -203,32 +209,35 @@ Lint setup and the commands to run it are in [CONTRIBUTING.md](https://github.co
 
 ### Adding CI tests
 
-If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Workflow edits need maintainer approval and may ship in the same PR.
+If possible, please add CI test(s) for your new feature. See {doc}`contributing/testing_guide` for the L1-L4 test taxonomy, placement rules, and coverage policy. Add the test as described in [CONTRIBUTING.md](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#adding-ci-tests). Do not edit workflow YAML.
 
 | Workflow | When to use |
 |---|---|
 | `cpu_unit_tests.yml` | New tests that run without a GPU (file name must end with `_on_cpu.py`) |
 | `gpu_smoke.yml` | GPU-requiring tests for trainer, worker, rollout, or agent-loop changes |
-| `sanity.yml` | Static / import-level checks under `tests/special_sanity/` |
+| `sanity.yml` | Static / import-level checks under `tests/special_sanity/`, and a lint of the workflow files |
 
 For GPU smoke tests, see {doc}`contributing/gpu_smoke_tests` for how to register
 tests in the right group and run them locally.
 
 #### Triggering CI on pull requests
 
+Pull requests run their test workflows only after a maintainer applies a label; see {doc}`contributing/ci_cd`.
+
 Most PR workflows are label-driven. Add a label whose name contains `ci` to run
 the matching checks:
 
 | Label | Effect |
 |---|---|
-| `auto-lint` | Persistent PR lint checks (`pr-lint.yml`) on every push (not removed on push) |
+| `auto-lint` | Persistent PR lint and CI-policy checks (`pr-lint.yml`) on every push (not removed on push) |
 | `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
 | `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
 | `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
-| `ready-for-ci` | PR lint checks (`pr-lint.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
+| `ready-for-ci` | PR lint and CI-policy checks (`pr-lint.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
 | `ci-npu` | Full NPU smoke suite (8 NPUs) |
 | `ci-npu-core` | Core NPU smoke tests; currently the rollout test |
 | `ci-npu-e2e` | NPU end-to-end smoke tests for FlowGRPO and DanceGRPO |
+| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`); removed on the next push like every label containing `ci` |
 
 Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
 label after each update.

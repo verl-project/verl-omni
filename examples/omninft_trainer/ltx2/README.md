@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video OmniNFT
 
-Last updated: 10/16/2026
+Last updated: 12/18/2026
 
 This recipe trains LoRA adapters for
 `diffusers/LTX-2.3-Diffusers`
@@ -94,6 +94,10 @@ For an existing checkout at this revision, set `DESYNC_SOURCE_ROOT` to its
 location. Review the licenses of the reward repositories and checkpoints before use.
 
 ## Launch
+
+The launcher runs the legacy v0 diffusion trainer (`main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch;
+OmniNFT has no V1 recipe yet.
 
 ```bash
 WANDB_MODE=offline \

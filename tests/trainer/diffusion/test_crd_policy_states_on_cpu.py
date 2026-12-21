@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from omegaconf import OmegaConf
 
@@ -95,6 +96,52 @@ def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
     for key, value in saved.items():
         torch.testing.assert_close(resumed.actor_rollout_wg.module.state_dict()[key], value)
     assert not torch.equal(saved["lora_A.default"], saved["lora_A.old"])
+
+
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+def test_v0_old_adapter_is_initialized_only_before_checkpoint_restoration(tmp_path, monkeypatch, has_checkpoint):
+    """The v0 rollout receives the checkpointed old policy on resume and the current policy on a fresh run."""
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
+
+    engine = Engine()
+    if has_checkpoint:
+        actor_dir = tmp_path / "global_step_2" / "actor"
+        actor_dir.mkdir(parents=True)
+        torch.save({**engine.module.state_dict(), "lora_A.old": torch.tensor([3.0])}, actor_dir / "model.pt")
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("2")
+    engine.load_checkpoint = lambda path, **_: engine.module.load_state_dict(
+        torch.load(f"{path}/model.pt", weights_only=True)
+    )
+    synced_old = []
+    trainer = object.__new__(DirectPreferenceRayTrainer)
+    trainer.actor_rollout_wg = engine
+    trainer._has_old_adapter = True
+    trainer.checkpoint_manager = SimpleNamespace(
+        update_weights=lambda step: synced_old.append(engine.module.lora_A["old"].item())
+    )
+    trainer.train_dataloader = [None]
+    trainer.total_training_steps = 2
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "test",
+                "logger": [],
+                "resume_mode": "auto",
+                "default_local_dir": str(tmp_path),
+                "default_hdfs_dir": None,
+                "del_local_ckpt_after_load": False,
+                "val_before_train": False,
+                "total_epochs": 0,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    monkeypatch.setattr("verl.utils.tracking.Tracking", MagicMock())
+
+    trainer.fit()
+
+    assert synced_old == [3.0 if has_checkpoint else 4.0]
 
 
 def test_fresh_snapshots_copy_current_weights():
