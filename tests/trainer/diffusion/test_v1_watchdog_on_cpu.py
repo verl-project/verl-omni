@@ -36,11 +36,39 @@ def _trainer(monkeypatch, overrides=()):
     return PolicyGradientDiffusionTrainerV1Sync(config)
 
 
+@pytest.mark.parametrize(
+    "mode,override,reward,ratio",
+    [
+        ("flow_grpo", None, 1, 1),
+        ("dance_grpo", None, 1, 1),
+        ("flow_dppo", None, 1, 1),
+        ("grpo_guard", None, 1, 1),
+        ("diffusion_nft", None, 0, 0),
+        ("flow_grpo", "enable_ratio_out_of_bounds=false", 1, 0),
+        ("flow_grpo", "enable_reward_zero_grad=false", 0, 1),
+        ("diffusion_nft", "enable_ratio_out_of_bounds=true", 0, 1),
+        ("diffusion_nft", "enable_reward_zero_grad=true", 1, 0),
+    ],
+)
+def test_ratio_gates(monkeypatch, mode, override, reward, ratio):
+    options = ["enabled=true", "window_size=1", "warmup_steps=0"]
+    if override is not None:
+        options.append(override)
+    overrides = [f"trainer.v1.watchdog.{option}" for option in options]
+    trainer = _trainer(monkeypatch, [*overrides, f"actor_rollout_ref.actor.diffusion_loss.loss_mode={mode}"])
+    metrics = {"actor/ratio_mean": 10.0, "actor/grad_norm": 0.0}
+    metrics.update({"critic/rewards/zero_std_ratio": 1, "critic/rewards/std_mean": 0, "critic/rewards/group_size": 2})
+    trainer._report_training_watchdog(metrics)
+    assert metrics["watchdog/coverage/reward_zero_grad"] == reward
+    assert metrics["watchdog/coverage/ratio_out_of_bounds"] == ratio
+    assert metrics["watchdog/alerts"] == reward + ratio
+
+
 def test_watchdog_default_does_not_construct_or_change_metrics(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("disabled watchdog must not be constructed")
 
-    monkeypatch.setattr(trainer_base, "TrainingWatchdog", forbidden)
+    monkeypatch.setattr("verl_omni.trainer.training_watchdog.TrainingWatchdog", forbidden)
     trainer = _trainer(monkeypatch)
     metrics = {"actor/grad_norm": 0.0, "actor/ratio_mean": 10.0}
     trainer._report_training_watchdog(metrics)
