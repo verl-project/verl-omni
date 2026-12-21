@@ -119,7 +119,15 @@ def _make_trainer(
         ),
         trainer_mode=trainer_mode,
         global_steps=1,
-        replay_buffer=_make_upstream_buffer(trainer_mode),
+        replay_buffer=(SealedReplayBuffer if trainer_mode == "sync" else SealedReplayBufferAsync)(
+            trainer_mode=trainer_mode,
+            trainer_config={},
+            max_off_policy_threshold=8,
+            max_off_policy_strategy="drop",
+            sampler_kwargs={},
+            poll_interval=0,
+            require_complete_groups=trainer_mode != "sync" or drop_incomplete_groups,
+        ),
         _add_prompts_to_generate=refill_fn,
         _trajectory_uid=PolicyGradientDiffusionTrainerV1._trajectory_uid,
     )

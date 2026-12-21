@@ -77,7 +77,7 @@ async def put_with_rollout_probe(
     fields: TensorDict,
     tags: list[dict[str, Any]],
     partition_id: str,
-) -> Any:
+) -> None:
     """Record the submitted payload and order after put_batch returns normally.
 
     A normal return does not establish controller acknowledgement.
@@ -90,10 +90,9 @@ async def put_with_rollout_probe(
     except Exception:
         logger.exception("Failed to observe rollout put in %s", directory)
 
-    result = await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+    await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
     if receipt is not None:
         try:
             append_rollout_put(directory, receipt)
         except Exception:
             logger.exception("Failed to record rollout put receipt in %s", directory)
-    return result

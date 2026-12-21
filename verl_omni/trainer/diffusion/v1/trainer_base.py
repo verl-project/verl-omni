@@ -293,7 +293,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if poll_interval is None:
             poll_interval = 2.0 if self.trainer_mode == "separate_async" else 0.05
         # Default sync (drop_incomplete_groups=False) has no failed-group refill loop, so
-        # partial groups stay sampleable there; see verl_omni.utils.tq_publication.
+        # partial groups stay sampleable there; see docs/start/diffusion_v1.md.
         require_complete_groups = self.trainer_mode != "sync" or bool(
             sampler_config.get("drop_incomplete_groups", False)
         )
@@ -1515,12 +1515,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     keys.append(key)
                     tags.append(tag)
 
-            if hasattr(self.replay_buffer, "trajectory_keys_for_uids"):
-                failed_trajectory_keys = self.replay_buffer.trajectory_keys_for_uids("train", failed_uids)
-            else:
-                failed_trajectory_keys = [
-                    key for key in self.replay_buffer.partitions["train"] if self._trajectory_uid(key) in failed_uids
-                ]
+            failed_trajectory_keys = self.replay_buffer.trajectory_keys_for_uids("train", failed_uids)
             tq.kv_clear(partition_id="train", keys=[*failed_uids, *failed_trajectory_keys])
 
             refilled = self._add_prompts_to_generate(num_failed)
