@@ -28,6 +28,7 @@ from . import (
     qwen3_omni,
     qwen3_tts,
     qwen_image_21_diffusion_nft,
+    qwen_image_diffusion_art,
     qwen_image_diffusion_nft,
     qwen_image_dpo,
     qwen_image_dual_grpo,
@@ -39,6 +40,7 @@ from . import (
     sd3_dgpo,
     sd3_dpo,
     sd3_flow_grpo,
+    sd3_tdm,
     wan22_dance_grpo,
 )
 from .bagel_flow_grpo import *  # noqa: F401, F403
@@ -56,6 +58,7 @@ from .minimax_h3_image_flow_grpo import *  # noqa: F401, F403
 from .qwen3_omni import *  # noqa: F401, F403
 from .qwen3_tts import *  # noqa: F401, F403
 from .qwen_image_21_diffusion_nft import *  # noqa: F401, F403
+from .qwen_image_diffusion_art import *  # noqa: F401, F403
 from .qwen_image_diffusion_nft import *  # noqa: F401, F403
 from .qwen_image_dpo import *  # noqa: F401, F403
 from .qwen_image_dual_grpo import *  # noqa: F401, F403
@@ -67,6 +70,7 @@ from .sd3_crd import *  # noqa: F401, F403
 from .sd3_dgpo import *  # noqa: F401, F403
 from .sd3_dpo import *  # noqa: F401, F403
 from .sd3_flow_grpo import *  # noqa: F401, F403
+from .sd3_tdm import *  # noqa: F401, F403
 from .wan22_dance_grpo import *  # noqa: F401, F403
 
 __all__ = list(qwen3_omni.__all__)
@@ -74,6 +78,7 @@ __all__ += list(qwen3_tts.__all__)
 __all__ += list(qwen_image_21_diffusion_nft.__all__)
 __all__ += list(qwen_image_flow_grpo.__all__)
 __all__ += list(qwen_image_diffusion_nft.__all__)
+__all__ += list(qwen_image_diffusion_art.__all__)
 __all__ += list(qwen_image_mix_grpo.__all__)
 __all__ += list(bagel_flow_grpo.__all__)
 __all__ += list(ltx2_flow_grpo.__all__)
@@ -96,3 +101,4 @@ __all__ += list(boogu_image_flow_grpo.__all__)
 __all__ += list(boogu_image_diffusion_nft.__all__)
 __all__ += list(flux_dance_grpo.__all__)
 __all__ += list(diffusers_generic.__all__)
+__all__ += list(sd3_tdm.__all__)

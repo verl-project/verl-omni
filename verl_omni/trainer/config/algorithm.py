@@ -30,6 +30,8 @@ class DiffusionAlgoConfig(BaseConfig):
     """Diffusion-specific algorithm config."""
 
     trainer_type: str = "policy_gradient"
+    # Distillation method when trainer_type="distillation"; only "tdm" is implemented.
+    distillation_method: str = "tdm"
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
     norm_adv_by_std_in_grpo: bool = True
@@ -44,10 +46,24 @@ class DiffusionAlgoConfig(BaseConfig):
     train_timestep_range: Optional[list[int]] = None
     train_timestep_count: Optional[int] = None
     adv_mode: str = "continuous"
+    art_pairwise_reward: bool = False
+    art_exclude_final_step: bool = True
+    art_split_groups_across_updates: bool = True
+    art_restore_zero_signal: bool = False
+    art_timestep_selection: str = "configured"
     paired_preference: bool = False  # True for pair-based algorithms (e.g. DPO)
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
     def __post_init__(self):
+        valid_trainer_types = {"policy_gradient", "direct_preference", "distillation"}
+        if self.trainer_type not in valid_trainer_types:
+            raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
+        valid_distillation_methods = {"tdm"}
+        if self.distillation_method not in valid_distillation_methods:
+            raise ValueError(
+                f"Invalid distillation_method: {self.distillation_method}. "
+                f"Must be one of {sorted(valid_distillation_methods)}"
+            )
         valid_adv_modes = {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         if self.adv_mode not in valid_adv_modes:
             raise ValueError(f"Invalid adv_mode: {self.adv_mode}. Must be one of {sorted(valid_adv_modes)}")
@@ -66,6 +82,10 @@ class DiffusionAlgoConfig(BaseConfig):
             raise ValueError("reference_policy_decay must be in [0, 1].")
         if self.reference_policy_update_interval <= 0:
             raise ValueError("reference_policy_update_interval must be positive.")
+        if self.art_timestep_selection not in ("configured", "high_noise"):
+            raise ValueError(
+                f"art_timestep_selection must be configured or high_noise, got {self.art_timestep_selection!r}."
+            )
         if not 0 < self.timestep_fraction <= 1:
             raise ValueError(f"timestep_fraction must be in (0, 1], got {self.timestep_fraction}.")
         if self.train_timestep_range is not None:

@@ -600,7 +600,10 @@ class FSDPModelMerger(BaseModelMerger):
                 raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
             for target in sorted(native_shapes):
                 if target == "rope.inv_freq":
-                    value = rope_theta ** (-(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+                    # Same expression as Diffusers: theta ** -x rounds differently in float32.
+                    value = 1.0 / (
+                        rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len))
+                    )
                     if not torch.equal(value, _read_weight(native_mapping, target)):
                         raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
                 else:

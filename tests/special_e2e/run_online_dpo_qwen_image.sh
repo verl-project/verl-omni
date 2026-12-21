@@ -5,7 +5,7 @@
 # Flow: dummy OCR parquet -> vllm_omni rollout -> genrm_ocr reward (vllm Qwen3-VL) ->
 #       online DPO pairing -> ref noise pred -> FSDP LoRA actor update.
 #
-# Requires: vllm-omni, diffusers>=0.37, Levenshtein,
+# Requires: vllm-omni, diffusers>=0.43.0, Levenshtein,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 #

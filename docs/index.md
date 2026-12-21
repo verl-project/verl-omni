@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/07/2026
+Last updated: 12/18/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -69,9 +69,15 @@ start/rl_insight.md
 
 algo/flowgrpo.md
 algo/flowdppo.md
+algo/dancegrpo.md
+algo/dualgrpo.md
+algo/awm.md
+algo/gspo.md
+algo/dapo.md
 algo/diffusion_dpo.md
 algo/diffusionnft.md
 algo/dgpo.md
+algo/diffusionart.md
 algo/crd.md
 algo/grpo_guard.md
 algo/mixgrpo.md
@@ -105,7 +111,9 @@ examples/dgpo_trainer.md
 examples/crd_trainer.md
 examples/awm_trainer.md
 examples/dualgrpo_trainer.md
+examples/diffusionart_trainer.md
 examples/diffusionopd_trainer.md
+examples/tdm_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
@@ -207,12 +215,14 @@ If possible, please add CI test(s) for your new feature. See {doc}`contributing/
 |---|---|
 | `cpu_unit_tests.yml` | New tests that run without a GPU (file name must end with `_on_cpu.py`) |
 | `gpu_smoke.yml` | GPU-requiring tests for trainer, worker, rollout, or agent-loop changes |
-| `sanity.yml` | Static / import-level checks under `tests/special_sanity/` |
+| `sanity.yml` | Static / import-level checks under `tests/special_sanity/`, and a lint of the workflow files |
 
 For GPU smoke tests, see {doc}`contributing/gpu_smoke_tests` for how to register
 tests in the right group and run them locally.
 
 #### Triggering CI on pull requests
+
+Pull requests run their test workflows only after a maintainer applies a label; see {doc}`contributing/ci_cd`.
 
 Most PR workflows are label-driven. Add a label whose name contains `ci` to run
 the matching checks:
@@ -227,6 +237,7 @@ the matching checks:
 | `ci-npu` | Full NPU smoke suite (8 NPUs) |
 | `ci-npu-core` | Core NPU smoke tests; currently the rollout test |
 | `ci-npu-e2e` | NPU end-to-end smoke tests for FlowGRPO and DanceGRPO |
+| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`); removed on the next push like every label containing `ci` |
 
 Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
 label after each update.

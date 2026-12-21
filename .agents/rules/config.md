@@ -26,7 +26,9 @@ class DiffusionAlgoConfig(BaseConfig):
 ```
 
 - **Always inherit `BaseConfig`** (`from verl.base_config import BaseConfig`) or an
-  existing subclass — 16/16 do. Never a bare `@dataclass`.
+  existing subclass — every class under `verl_omni/trainer/config/` and
+  `verl_omni/workers/config/` does (`rg '^class \w+\(' <dir>` lists them). Never a
+  bare `@dataclass`.
 - **Nothing is `frozen=True`.** Mutability is controlled by `BaseConfig`'s
   `_mutable_fields` allowlist; extend it rather than replace it:
   ```python

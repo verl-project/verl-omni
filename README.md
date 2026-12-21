@@ -96,9 +96,9 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <th>Status</th>
   </tr>
   <tr>
-    <td rowspan="6">Qwen-Image</td>
-    <td rowspan="6">Diffusion generator</td>
-    <td rowspan="6">Text → Image</td>
+    <td rowspan="8">Qwen-Image</td>
+    <td rowspan="8">Diffusion generator</td>
+    <td rowspan="8">Text → Image</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
     <td>✅</td>
   </tr>
@@ -121,6 +121,14 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
   <tr>
     <td>DPO</td>
     <td>✅</td>
+  </tr>
+  <tr>
+    <td><a href="examples/dualgrpo_trainer/README.md">DualGRPO</a></td>
+    <td>Manual GPU smoke; v0 trainer</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>GPU smoke e2e</td>
   </tr>
   <tr>
     <td>Qwen-Image-Edit</td>
