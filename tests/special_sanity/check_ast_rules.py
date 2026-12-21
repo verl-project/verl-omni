@@ -34,6 +34,7 @@ SHARED_PIPELINE_MODULES = {
 SHARED_AGENT_LOOP_MODULES = {
     "__init__",
     "composite_agent_loop",
+    "composite_agent_loop_tq",
     "diffusion_agent_loop",
     "diffusion_agent_loop_tq",
     "diffusion_prompt",
@@ -1324,7 +1325,8 @@ def _agent_loop_modules(path: str, tree: ast.AST) -> Iterator[tuple[int, str, st
 
 
 def _is_trainer_name(name: str) -> bool:
-    return re.search(r"(?:Trainer|TaskRunner)(?:V\d+)?$", name) is not None
+    """True for the trainer naming convention: ``Trainer`` or ``TaskRunner``, then the version and mode suffixes."""
+    return re.search(r"(?:Trainer|TaskRunner)(?:V\d+)?(?:Colocate|Separate)?(?:Sync|Async)?$", name) is not None
 
 
 def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:

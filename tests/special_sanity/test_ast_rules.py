@@ -1007,6 +1007,9 @@ def test_trainer_name_exemptions_name_existing_classes() -> None:
         ("class DiffusionTaskRunnerV1:\n    pass\n", ["VO022"]),
         ("class OmniTaskRunnerV1(ABC):\n    pass\n", ["VO022"]),
         ("class TaskRunnerV2(ABC):\n    pass\n", ["VO022"]),
+        ("class PromptEnhancerTrainerSync(PPOTrainerSync):\n    pass\n", ["VO022"]),
+        ("class CustomAlgoTrainerV1ColocateAsync(ABC):\n    pass\n", ["VO022"]),
+        ("class PromptEnhancer(PPOTrainerSync):\n    pass\n", ["VO022"]),
     ],
 )
 def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: list[str]) -> None:
