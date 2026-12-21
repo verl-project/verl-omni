@@ -290,6 +290,32 @@ def test_same_shard_reuses_trajectory_through_colocated_reference_and_update(rag
     assert len(ragged_storage.reads) == 3
 
 
+def test_lora_reference_in_actor_reuses_trajectory_through_update(storage):
+    shard = read_training_batch(cache_bytes=4096).to_tensordict()
+    worker_reads = len(storage.reads)
+    adapter_disabled = []
+
+    def compute(batch):
+        torch.testing.assert_close(batch["all_latents"], storage.payload["all_latents"])
+        adapter_disabled.append(tu.get_non_tensor_data(batch, "no_lora_adapter", False))
+
+    worker = _actor_worker(compute)
+    ActorRolloutRefWorker.infer_actor_batch(worker, shard.clone(False))
+    assert len(storage.reads) == worker_reads + 1
+
+    reference = shard.clone(False)
+    tu.assign_non_tensor(reference, no_lora_adapter=True)
+    ActorRolloutRefWorker.infer_actor_batch(worker, reference)
+    assert len(storage.reads) == worker_reads + 1
+
+    ActorRolloutRefWorker.update_actor(worker, shard.clone(False))
+    assert len(storage.reads) == worker_reads + 1
+    assert adapter_disabled == [False, True, False]
+
+    ActorRolloutRefWorker.update_actor(worker, shard.clone(False))
+    assert len(storage.reads) == worker_reads + 2
+
+
 def test_different_reference_shard_does_not_displace_actor_trajectory(storage):
     data = read_training_batch(cache_bytes=4096)
     worker = _actor_worker(lambda batch: batch.select("all_latents"))
