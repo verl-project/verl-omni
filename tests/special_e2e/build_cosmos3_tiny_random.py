@@ -148,12 +148,12 @@ def _write_karras_unipc_scheduler(scheduler_dir: Path) -> None:
     )
     scheduler.save_pretrained(str(scheduler_dir))
     config_path = scheduler_dir / "scheduler_config.json"
-    cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    cfg["use_karras_sigmas"] = True
-    cfg["sigma_max"] = 200.0
-    cfg["sigma_min"] = 0.002
-    cfg["prediction_type"] = "flow_prediction"
-    config_path.write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["use_karras_sigmas"] = True
+    config["sigma_max"] = 200.0
+    config["sigma_min"] = 0.002
+    config["prediction_type"] = "flow_prediction"
+    config_path.write_text(json.dumps(config, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def _augment_transformer_config(
@@ -163,18 +163,18 @@ def _augment_transformer_config(
     mrope_section: list[int],
 ) -> None:
     """Add vLLM-Omni structural metadata keys onto Diffusers' saved ``transformer/config.json``."""
-    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     if spec["backbone_type"] is not None:
-        cfg["backbone_type"] = spec["backbone_type"]
-    cfg["qk_norm_for_diffusion"] = True
-    cfg["qk_norm_for_text"] = spec["qk_norm_for_text"]
-    cfg["use_und_k_norm_for_gen"] = spec["use_und_k_norm_for_gen"]
-    cfg["position_embedding_type"] = "unified_3d_mrope"
-    cfg["unified_3d_mrope_reset_spatial_ids"] = True
-    cfg["joint_attn_implementation"] = "two_way"
-    cfg["temporal_compression_factor"] = 4
-    cfg["rope_scaling"] = {"rope_type": "default", "mrope_section": list(mrope_section)}
-    config_path.write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8")
+        config["backbone_type"] = spec["backbone_type"]
+    config["qk_norm_for_diffusion"] = True
+    config["qk_norm_for_text"] = spec["qk_norm_for_text"]
+    config["use_und_k_norm_for_gen"] = spec["use_und_k_norm_for_gen"]
+    config["position_embedding_type"] = "unified_3d_mrope"
+    config["unified_3d_mrope_reset_spatial_ids"] = True
+    config["joint_attn_implementation"] = "two_way"
+    config["temporal_compression_factor"] = 4
+    config["rope_scaling"] = {"rope_type": "default", "mrope_section": list(mrope_section)}
+    config_path.write_text(json.dumps(config, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def _write_model_index(output_dir: Path, spec: dict[str, Any]) -> None:
@@ -221,11 +221,11 @@ def _checkpoint_is_current(output_dir: Path, expected: dict[str, Any]) -> bool:
         return False
     if not (output_dir / "text_tokenizer" / "chat_template.jinja").is_file():
         return False
-    meta_path = output_dir / _CHECKPOINT_METADATA_FILE
-    if not meta_path.is_file():
+    metadata_path = output_dir / _CHECKPOINT_METADATA_FILE
+    if not metadata_path.is_file():
         return False
     try:
-        return json.loads(meta_path.read_text(encoding="utf-8")) == expected
+        return json.loads(metadata_path.read_text(encoding="utf-8")) == expected
     except (OSError, json.JSONDecodeError):
         return False
 
@@ -241,6 +241,11 @@ def build(
     dtype: torch.dtype = torch.bfloat16,
 ) -> str:
     """Construct and save an offline tiny-random Cosmos3 checkpoint."""
+    if num_layers <= 0:
+        raise ValueError(f"num_layers must be positive, got {num_layers}.")
+    if base_fps <= 0:
+        raise ValueError(f"base_fps must be positive, got {base_fps}.")
+
     root = Path(output_dir).expanduser()
     root.mkdir(parents=True, exist_ok=True)
     spec = _variant_spec(variant, base_fps=base_fps)
@@ -249,12 +254,14 @@ def build(
     num_attention_heads = 4
     num_key_value_heads = 2
     head_dim = hidden_size // num_attention_heads
-    if head_dim < 16 or head_dim % 2 != 0:
-        raise ValueError(f"hidden_size must yield an even head_dim >= 16 with 4 heads, got {hidden_size}.")
+    if hidden_size % num_attention_heads != 0 or head_dim < 16 or head_dim % 2 != 0:
+        raise ValueError(
+            f"hidden_size must be divisible by {num_attention_heads} with even head_dim >= 16, got {hidden_size}."
+        )
     half = head_dim // 2
-    spatial_sec = half // 4
-    temporal_sec = half - 2 * spatial_sec
-    mrope_section = [temporal_sec, spatial_sec, spatial_sec]
+    spatial_section = half // 4
+    temporal_section = half - 2 * spatial_section
+    mrope_section = [temporal_section, spatial_section, spatial_section]
 
     torch.manual_seed(seed)
     transformer = Cosmos3OmniTransformer(

@@ -31,6 +31,29 @@ RAY_NUM_CPUS=${RAY_NUM_CPUS:-16}
 
 EXTRA_ARGS=("$@")
 
+if (( NUM_GPUS <= 0 )); then
+    echo "NUM_GPUS must be a positive integer, got ${NUM_GPUS}" >&2
+    exit 1
+fi
+if (( NUM_INFERENCE_STEPS < 4 )); then
+    echo "NUM_INFERENCE_STEPS must be >= 4 for sde_window_range=[0,3], got ${NUM_INFERENCE_STEPS}" >&2
+    exit 1
+fi
+case "${VARIANT}" in
+    all|edge|qwen3) ;;
+    *)
+        echo "Unsupported VARIANT=${VARIANT}; expected one of: all, edge, qwen3" >&2
+        exit 1
+        ;;
+esac
+case "${TASK}" in
+    all|t2i|i2v) ;;
+    *)
+        echo "Unsupported TASK=${TASK}; expected one of: all, t2i, i2v" >&2
+        exit 1
+        ;;
+esac
+
 n_resp_per_prompt=2
 micro_bsz_per_gpu=1
 micro_bsz=$((micro_bsz_per_gpu * NUM_GPUS))
@@ -58,7 +81,7 @@ run_case() {
         local sde_type="sde"
         local output_type="image"
         local traj_required='[all_latents,all_next_latents,cond_input_ids,cond_attention_mask,uncond_input_ids,uncond_attention_mask]'
-    else
+    elif [[ "${task}" == "i2v" ]]; then
         python3 "${REPO_ROOT}/tests/special_e2e/create_dummy_image_edit_data.py" \
             --local_save_dir "${data_dir}" \
             --train_size "${train_batch_size}" \
@@ -71,6 +94,9 @@ run_case() {
         local sde_type="cps"
         local output_type="pt"
         local traj_required='[all_latents,all_next_latents,cond_input_ids,cond_attention_mask,uncond_input_ids,uncond_attention_mask,condition_image_latents]'
+    else
+        echo "Unsupported task=${task}; expected 't2i' or 'i2v'" >&2
+        exit 1
     fi
 
     echo "===== Cosmos3 FlowGRPO smoke: variant=${variant}, task=${task}, num_gpus=${NUM_GPUS} ====="
