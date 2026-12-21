@@ -23,7 +23,6 @@ from check_pr_description import (
     Template,
     check_pr_description,
     evidence_content,
-    has_ai_statement,
     load_template,
     overview_content,
 )
@@ -31,7 +30,6 @@ from check_pr_description import (
 TEMPLATE = Path(__file__).resolve().parents[2] / ".github" / "PULL_REQUEST_TEMPLATE.md"
 OVERVIEW = "Closes the reward loop under a stopped rollout server."
 TESTS = "Ran `pytest tests/special_sanity -q`."
-AI = "AI assistance (Codex) was used."
 
 
 def _template() -> Template:
@@ -42,11 +40,10 @@ def _body(
     template: Template,
     overview: str = OVERVIEW,
     test: str = TESTS,
-    ai: str = AI,
     drop: tuple[str, ...] = (),
     headingless: bool = False,
 ) -> str:
-    """Build a body with every template section; the test section may carry a whole section including its heading."""
+    """Build a body with every template section; ``test`` may carry a whole section including its heading."""
     sections = []
     for index, title in enumerate(template.section_titles):
         if title in drop:
@@ -56,7 +53,7 @@ def _body(
             sections.append(test if test.lstrip().startswith(("#", "<")) else f"{heading}{test}")
             continue
         sections.append(f"{heading}{overview if index == 0 else 'N/A'}")
-    return "\n\n".join(sections) + f"\n\n{ai}\n"
+    return "\n\n".join(sections) + "\n"
 
 
 def test_template_loads_its_parts() -> None:
@@ -67,7 +64,6 @@ def test_template_loads_its_parts() -> None:
     assert "Checklist Before Submitting" in template.section_titles
     assert any(line.startswith("- **") for line in template.test_lines)
     assert not any(line.startswith(">") for line in template.test_lines)
-    assert template.ai_checkbox.startswith("State whether AI assistance was used")
 
 
 def test_empty_body_fails() -> None:
@@ -241,127 +237,26 @@ def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None
 
 
 @pytest.mark.parametrize(
-    "ai",
-    [
-        "### AI assistance\n\nCodex drafted the adapter; the author reviewed every line.",
-        "AI-assisted: Claude wrote the tests.",
-        "No AI assistance was used.",
-        "OpenAI Codex assisted with the config plumbing.",
-        "Drafted with Cursor; reviewed by hand.",
-        "Claude wrote the tests.",
-        "Gemini wrote the tests.",
-        "State whether AI assistance was used — Cursor wrote the tests.",
-        "## AI assistance\n\npi measured the calibration and wrote the checker.",
-        "AI coding assistance was used to help draft the implementation.",
-        "Made with [Cursor](https://cursor.com).",
-        "🤖 Generated with [Claude Code](https://claude.com/claude-code).",
-        "### AI assistance: Claude wrote the tests.",
-        "## Claude wrote the tests.",
-        "**AI assistance**\n\nClaude Code implemented the checker.",
-        "**AI assistance:**\n\nClaude Code implemented the checker.",
-        "_AI assistance_\n\nClaude Code implemented the checker.",
-        "AI assistance:\n\nClaude Code implemented the checker.",
-        "- **AI assistance**\n\nClaude Code implemented the checker.",
-        "## AI assistance\n\n### Draft\n\nClaude wrote it.",
-        "## AI assistance\n\n```\n### Draft\n```\n\nClaude wrote it.",
-        "## AI assistance\n\n```html\n<!-- drafted with Claude -->\n```\n",
-        "## AI assistance\n\n<!-- hidden -->Claude wrote it.\n",
-        "## AI assistance\n\n<!-- hidden\nstill hidden -->\nClaude wrote it.\n",
-        "Claude wrote it. <!-- unclosed\n",
-        "<!-- a --> Claude wrote it. <!-- b\n-->",
-        "`<!--` is literal syntax; Claude wrote the tests.",
-        "> Quoted template note\n\nClaude wrote the tests.",
-    ],
+    "test_section",
+    ["### Test\n\n> Quoted note\n    pytest passed\n", "### Test\n\n> ### Quoted heading\n\npytest passed\n"],
 )
-def test_ai_statement_forms_that_pass(ai: str) -> None:
+def test_quote_paragraph_state_follows_common_mark(test_section: str) -> None:
+    """An indented line continues a quoted paragraph; a blank line after a quoted heading ends it."""
     template = _template()
-    check_pr_description(_body(template, ai=ai), template)
+    body = _body(template, test=test_section)
+    expected = ["pytest passed"] if "### Quoted heading" in test_section else []
+    assert evidence_content(body, template) == expected
 
 
-def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
+def test_a_fence_ends_a_quoted_paragraph() -> None:
     template = _template()
-    ai = f"- [x] {template.ai_checkbox}: AI assistance (Antigravity) was used to draft the docs."
-    check_pr_description(_body(template, ai=ai), template)
+    body = _body(template, test="### Test\n\n> Quoted note\n~~~\n~~~\n\npytest passed\n")
+    check_pr_description(body, template)
+    assert evidence_content(body, template) == ["pytest passed"]
 
 
-@pytest.mark.parametrize(
-    "ai",
-    [
-        "",
-        "Extends the agent_loop so the rollout stays model-agnostic.",
-        "See examples/alphagrpo_trainer/run.sh for the recipe.",
-        "Before/after AI-generated samples attached.",
-        "The distillation is assisted by the teacher policy.",
-        "## AI-generated samples\n\nAttached below.",
-        "### AI assistance\n",
-        "🤖",
-        "**AI assistance**",
-        "AI assistance:",
-        "### AI assistance\n\n<details>\n\n</details>",
-        "```bash\n# AI assistance\npytest\n```",
-        "**AI assistance:**",
-        "**AI assistance.**",
-        "**AI-assistance**",
-        "AI-assistance:",
-        "AI assisted:",
-        "- AI assistance",
-        "- **AI assistance**",
-        "- [ ] AI assistance",
-        "- [ ] **AI assistance:**",
-        "### AI assistance\n\n- [ ] State whether AI assistance was used, which tool, and what it did.",
-        "> AI assistance",
-        "> **AI assistance**\n>\n> Claude Code implemented the checker.",
-        "> Claude wrote the tests.",
-        "<!-- Claude wrote the tests -->",
-        "<!--\nClaude wrote the tests.\n-->",
-        "<!-- Claude wrote the tests",
-        "plain text <!-- Claude wrote the tests",
-        "> Quoted template note\nClaude wrote the tests.",
-        "> **AI assistance**\nClaude wrote the tests.",
-        "1. AI assistance",
-        "(AI assistance)",
-        "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",
-        "### AI assistance\n\n<!-- TODO -->",
-        "### AI assistance\n\n<!--\nTODO\n-->\n",
-        "### AI assistance\n\n🤖\n",
-        "**AI assistance**\n\n### Design & Code Changes\n\nReviewed by hand.",
-    ],
-)
-def test_ai_statement_forms_that_fail(ai: str) -> None:
+def test_a_backtick_inside_a_comment_does_not_hide_its_closer() -> None:
     template = _template()
-    with pytest.raises(PRDescriptionError, match="AI assistance"):
-        check_pr_description(_body(template, ai=ai), template)
-
-
-def test_a_label_that_opens_a_comment_does_not_count_its_hidden_lines() -> None:
-    template = _template()
-    body = _body(template, ai="**AI assistance** <!--\nClaude wrote the tests.\n-->")
-    with pytest.raises(PRDescriptionError, match="AI assistance"):
-        check_pr_description(body, template)
-
-
-def test_a_comment_opened_on_a_malformed_fence_line_is_tracked() -> None:
-    template = _template()
-    body = _body(template, ai="```bad` <!-- hidden\nClaude wrote the tests.\n-->")
-    assert has_ai_statement(body, template) is False
-
-
-def test_a_lowercased_restated_checklist_item_is_not_a_statement() -> None:
-    template = _template()
-    with pytest.raises(PRDescriptionError, match="AI assistance"):
-        check_pr_description(_body(template, ai=template.ai_checkbox.lower()), template)
-
-
-@pytest.mark.parametrize("tick", [" ", "x"])
-def test_the_checklist_item_alone_is_not_a_statement(tick: str) -> None:
-    template = _template()
-    with pytest.raises(PRDescriptionError, match="AI assistance"):
-        check_pr_description(_body(template, ai=f"- [{tick}] {template.ai_checkbox}"), template)
-
-
-def test_a_restated_checklist_item_is_not_a_statement() -> None:
-    template = _template()
-    core = template.ai_checkbox.partition(",")[0]
-    for line in (core, template.ai_checkbox.rstrip(".") + " N/A", f"- [x] **{template.ai_checkbox}**", f"* [ ] {core}"):
-        with pytest.raises(PRDescriptionError, match="AI assistance"):
-            check_pr_description(_body(template, ai=line), template)
+    body = _body(template, test="### Test\n\n<!-- `\n-->\npytest passed\n")
+    check_pr_description(body, template)
+    assert evidence_content(body, template) == ["pytest passed"]

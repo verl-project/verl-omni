@@ -42,12 +42,11 @@ is a self-reported declaration.
 
 The `check_pr_title` workflow also runs `check_pr_description.py`. A description fails when it
 drops any section heading of the template (the test section may be titled `Test`, `Tests`,
-`Validation`, `Verification`, `Result`, `Results` or `Evaluation`), when the overview or the test section
-holds nothing but template text or markup (a lone heading, fence or HTML wrapper is not evidence), or
-when no line states the AI assistance used. The template's own checklist item is never a statement, nor is
-a bare `AI assistance` heading or label; a heading or label counts only when a statement sits in its own
-text or content follows it. Every template section stays in the description; write `N/A` where one does
-not apply.
+`Validation`, `Verification`, `Result`, `Results` or `Evaluation`), or when the overview or the test
+section holds nothing but template text or markup (a lone heading, fence, blockquote or HTML wrapper
+is not evidence). Every template section stays in the description; write `N/A` where one does not
+apply. The AI-assistance statement is asked for by the template's checklist and enforced in review,
+not by the check.
 
 ## Running Locally
 

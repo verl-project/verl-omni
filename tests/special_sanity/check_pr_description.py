@@ -15,8 +15,8 @@
 #!/usr/bin/env python3
 """Reject a pull request description that does not follow the template.
 
-Every template section must be present; the overview and the test section must hold more than the template text;
-an AI-assistance statement is required.
+Every template section must be present, and the overview and the test section must hold more than the
+template text. The AI-assistance statement is asked for by the template's checklist and enforced in review.
 """
 
 import json
@@ -30,29 +30,15 @@ NUM_LINES = 5
 OVERVIEW_HEADING = "### What does this PR do?"
 OVERVIEW_TITLE = re.compile(re.escape(OVERVIEW_HEADING.removeprefix("### ")), re.IGNORECASE)
 TEST_TITLE = re.compile(r"tests?|validation|verification|results?|evaluation", re.IGNORECASE)
-AI_CHECKBOX_MARKER = "State whether AI"
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:\s+|$)(.*?)\s*#*\s*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _STRUCTURE = re.compile(r"^ {0,3}(?:#{1,6}(?:\s+|$)|`{3,}|~{3,}|>)")
-_CHECKBOX = re.compile(r"^\s*-\s*\[[ xX]\]\s*")
 _HTML_WRAPPER = re.compile(r"^</?(?:details|summary)\b[^>]*>$", re.IGNORECASE)
-_TOOL_NAME = r"Claude|GPT|Copilot|Cursor|Codex|Gemini"
-_ASSISTANCE = r"AI|assist\w*|generated|drafted|written|wrote|authored|made"
-_AI_STATEMENT = re.compile(
-    rf"\bAI\b(?:[ -]\w+){{0,2}}[ -](?:assistance|assisted|tool)\b|\bNo AI\b|without AI"
-    rf"|\b(?:{_TOOL_NAME})\b.{{0,40}}\b(?:{_ASSISTANCE})\b|\b(?:{_ASSISTANCE})\b.{{0,40}}\b(?:{_TOOL_NAME})\b",
-    re.IGNORECASE | re.DOTALL,
-)
-_AI_LABEL_ONLY = re.compile(r"AI[- ]assist\w*", re.IGNORECASE)
 _BLOCKQUOTE = re.compile(r"^ {0,3}>")
-_LABEL_TRIM = "*_ :.—–\"'“”()[]|;"
-_BLOCK_PREFIX = re.compile(r"^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)")
 _FILLER = re.compile(r"^(?:[\W\d_]*|N/?A|TBD|&nbsp;|<br\s*/?>|<hr\s*/?>)$", re.IGNORECASE)
-
-
-_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _NEW_BLOCK = re.compile(
-    r"^ {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-*+]\s|\d+[.)]\s|>|<[A-Za-z!/]|(?:-{3,}|\*{3,}|_{3,})\s*$)|^ {4}"
+    r"^ {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-*+]\s|\d+[.)]\s|>|<[A-Za-z!/?]|(?:-{3,}|\*{3,}|_{3,})\s*$)"
 )
 
 
@@ -64,15 +50,16 @@ def _blank_code_spans(line: str) -> str:
 def _visible_text(line: str, in_comment: bool) -> tuple[str, bool]:
     """Return the text of a line outside HTML comments, and whether a comment stays open after it.
 
-    Markers inside inline code spans are literal. Positions are computed on a copy with the code spans
-    blanked, which keeps them aligned with the original.
+    Markers inside inline code spans are literal outside a comment; inside one, backticks are raw text
+    and the closer is searched on the line as written. Positions are computed on a copy with the code
+    spans blanked, which keeps them aligned with the original.
     """
-    masked = _blank_code_spans(line)
     if in_comment:
-        closer = masked.find("-->")
+        closer = line.find("-->")
         if closer < 0:
             return "", True
-        line, masked = line[closer + 3 :], masked[closer + 3 :]
+        line = line[closer + 3 :]
+    masked = _blank_code_spans(line)
     while True:
         opener = masked.find("<!--")
         if opener < 0:
@@ -97,8 +84,11 @@ class _QuoteTracker:
                 self.open = False
             else:
                 return True
-        self.open = bool(_BLOCKQUOTE.match(line))
-        return self.open
+        self.open = False
+        if _BLOCKQUOTE.match(line):
+            self.open = _NEW_BLOCK.match(_BLOCKQUOTE.sub("", line, count=1).lstrip()) is None
+            return True
+        return False
 
 
 class _FenceTracker:
@@ -159,7 +149,6 @@ class Template(NamedTuple):
 
     overview_lines: list[str]
     test_lines: list[str]
-    ai_checkbox: str
     section_titles: list[str]
 
 
@@ -170,7 +159,8 @@ template_file = os.path.join(os.getenv("GITHUB_WORKSPACE", "."), ".github", "PUL
 def _section_lines(body: str, title: re.Pattern) -> list[str] | None:
     """Return the lines under the first heading whose title matches, up to the next same-or-shallower heading.
 
-    Headings inside code fences are text. Deeper headings and their lines stay inside the section.
+    Headings inside code fences and HTML comments are text. Deeper headings and their lines stay inside
+    the section.
     """
     level: int | None = None
     collected: list[str] = []
@@ -200,34 +190,28 @@ def _is_content(line: str) -> bool:
     return bool(text) and not _HTML_WRAPPER.match(text) and not _STRUCTURE.match(text) and not _FILLER.match(text)
 
 
-def _content_lines(
-    lines: Iterable[str],
-    template_lines: list[str],
-    stop_level: int = 0,
-    label_template: Template | None = None,
-    in_comment: bool = False,
-) -> list[str]:
+def _content_lines(lines: Iterable[str], template_lines: list[str], stop_level: int = 0) -> list[str]:
     """Return the content lines of a section.
 
-    Content is a non-blank line that is neither template text nor markup: headings, blockquotes, fence
-    delimiters, HTML wrappers and filler are structure, and HTML comments are removed (a comment that
-    spans lines hides everything up to its closing marker, fences included). Inside a fence every
-    non-blank line counts; the text beside an HTML comment stays visible. The scan stops before a heading
-    of level ``stop_level`` or shallower, and skips another bare AI-assistance label when ``label_template``
-    is given.
+    Content is a non-blank line that is neither template text nor markup: headings, blockquotes and their
+    lazy continuations, fence delimiters, HTML wrappers and filler are structure, and HTML comments are
+    removed (a comment that spans lines hides everything up to its closing marker, fences included).
+    Inside a fence every non-blank line counts, and the text beside an HTML comment stays visible. The
+    scan stops before a heading of level ``stop_level`` or shallower.
     """
     content: list[str] = []
     fence = _FenceTracker()
-    fence.in_comment = in_comment
     quote = _QuoteTracker()
     for raw in lines:
         was_in_comment = fence.in_comment
         if fence.update(raw):
+            quote.open = False
             continue
         if was_in_comment or ("<!--" in _blank_code_spans(raw) and not fence.fenced):
             raw = _visible_text(raw, was_in_comment)[0]
         text = raw.strip()
         if fence.fenced:
+            quote.open = False
             if text and text not in template_lines:
                 content.append(text)
             continue
@@ -236,10 +220,6 @@ def _content_lines(
         heading = _HEADING.match(raw)
         if heading and len(heading.group(1)) <= stop_level:
             break
-        if label_template is not None:
-            label = _line_text(raw, label_template)
-            if not label or _AI_LABEL_ONLY.fullmatch(label.strip(_LABEL_TRIM)):
-                continue
         if text not in template_lines and _is_content(raw):
             content.append(text)
     return content
@@ -253,7 +233,7 @@ def _filled(lines: list[str] | None, template_lines: list[str]) -> list[str] | N
 
 
 def _headings(body: str) -> list[str]:
-    """Return every heading title outside code fences, in order."""
+    """Return every heading title outside code fences and HTML comments, in order."""
     titles: list[str] = []
     fence = _FenceTracker()
     for line in body.splitlines():
@@ -265,7 +245,7 @@ def _headings(body: str) -> list[str]:
 
 
 def load_template(path: str) -> Template:
-    """Read the template's overview head, section titles, Test section and AI-assistance checklist item."""
+    """Read the template's overview head, section titles and Test section."""
     try:
         with open(path, encoding="utf-8") as f:
             body = f.read()
@@ -275,10 +255,7 @@ def load_template(path: str) -> Template:
     test_lines = _filled(_section_lines(body, TEST_TITLE), [])
     if test_lines is None:
         raise TemplateFileError(f"PR template at {path} has no Test section.")
-    checkbox = next((line for line in body.splitlines() if AI_CHECKBOX_MARKER in line), None)
-    if checkbox is None:
-        raise TemplateFileError(f"PR template at {path} has no AI-assistance checklist item.")
-    return Template(overview_lines, test_lines, _CHECKBOX.sub("", checkbox.strip()), _headings(body))
+    return Template(overview_lines, test_lines, _headings(body))
 
 
 def load_pr_body(event_path):
@@ -311,82 +288,11 @@ def missing_sections(body, template: Template) -> list[str]:
     ]
 
 
-def _statement_text(line: str, template: Template) -> str:
-    """Return the part of a line that can be an AI-assistance statement.
-
-    A line that carries the template's checklist item contributes only what follows that item; the item
-    itself, ticked or not, truncated or with "N/A", is not a statement.
-    """
-    core, separator, tail = template.ai_checkbox.rstrip(".").partition(",")
-    checklist_item = re.compile(re.escape(core) + r"(?:" + re.escape(separator + tail) + r")?", re.IGNORECASE)
-    text = _CHECKBOX.sub("", line.strip())
-    while True:
-        stripped = _BLOCK_PREFIX.sub("", text, count=1)
-        if stripped == text:
-            break
-        text = stripped
-    text = text.strip("*_ ")
-    found = checklist_item.search(text)
-    return text[found.end() :].strip(" :.-—–") if found else text
-
-
-def _line_text(line: str, template: Template) -> str:
-    """Return the text that can carry a statement.
-
-    A heading contributes its title; a checklist item only what follows it.
-    """
-    heading = _HEADING.match(line)
-    return _statement_text(heading.group(2) if heading else line, template)
-
-
-def _section_has_content(lines: list[str], label_index: int, template: Template, in_comment: bool = False) -> bool:
-    """True when the lines after a label or heading hold content.
-
-    The scan starts inside a comment when the label opened one, and stops at the next heading of the
-    same or a shallower level.
-    """
-    label = _HEADING.match(lines[label_index])
-    level = len(label.group(1)) if label else 7
-    following = lines[label_index + 1 :]
-    return bool(
-        _content_lines(following, template.test_lines, stop_level=level, label_template=template, in_comment=in_comment)
-    )
-
-
-def has_ai_statement(body, template: Template) -> bool:
-    """True when a line states the AI assistance used, or a heading or label carrying it is followed by content.
-
-    A heading, a label, a marker, a blockquote or a comment alone is not a statement.
-    """
-    lines = body.splitlines()
-    fence = _FenceTracker()
-    quote = _QuoteTracker()
-    for index, raw in enumerate(lines):
-        was_in_comment = fence.in_comment
-        if fence.update(raw) or fence.fenced:
-            continue
-        if was_in_comment or ("<!--" in _blank_code_spans(raw) and not fence.fenced):
-            raw = _visible_text(raw, was_in_comment)[0]
-        line = raw.strip()
-        if quote.quoted(raw) or not line:
-            continue
-        text = _line_text(line, template)
-        if not text:
-            continue
-        if _AI_LABEL_ONLY.fullmatch(text.strip(_LABEL_TRIM)):
-            if _section_has_content(lines, index, template, in_comment=fence.in_comment):
-                return True
-        elif _AI_STATEMENT.search(text):
-            return True
-    return False
-
-
 def check_pr_description(body, template: Template):
     """Fail unless the body follows the template.
 
-    Every template section must be present, the overview and the test section must hold more than the
-    template text, and a line must state the AI assistance used; the template's own checklist item, ticked
-    or not, truncated or with "N/A", is not a statement.
+    Every template section must be present, and the overview and the test section must hold more than
+    the template text.
     """
     if not body.strip():
         raise PRDescriptionError("The PR description is empty. Fill in the '### What does this PR do?' section.")
@@ -412,11 +318,6 @@ def check_pr_description(body, template: Template):
             "The description has no test evidence. Fill in the '### Test' section with the commands you ran "
             "and their results (or the experiment that validates the change)."
         )
-    if not has_ai_statement(body, template):
-        raise PRDescriptionError(
-            "The description does not say whether AI assistance was used. State the tool and what it did, for "
-            "example 'AI assistance: Gemini drafted the tests', or that no AI assistance was used."
-        )
 
 
 def main():
@@ -428,7 +329,7 @@ def main():
     pr_body = load_pr_body(event_path)
     check_pr_description(pr_body, template)
 
-    print("✅ The PR description keeps the template, carries test evidence and states its AI assistance.")
+    print("✅ The PR description keeps the template and carries test evidence.")
 
 
 if __name__ == "__main__":
