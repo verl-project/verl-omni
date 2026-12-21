@@ -306,6 +306,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             optim = OptimizerConfig(
                 type=self.optimizer_config.optimizer,
                 lr=self.optimizer_config.lr,
+                betas=tuple(self.optimizer_config.betas),
                 lr_min=self.optimizer_config.lr_min,
                 lr_start=self.optimizer_config.lr_start,
                 lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
@@ -319,7 +320,8 @@ class VeOmniDiffusionEngine(BaseEngine):
                 lr=optim.lr,
                 betas=optim.betas,
                 weight_decay=optim.weight_decay,
-                fused=True,
+                eps=self.optimizer_config.eps,
+                fused=self.optimizer_config.fused,
                 optimizer_type=optim.type,
                 no_decay_modules=optim.no_decay_modules,
                 no_decay_params=optim.no_decay_params,
