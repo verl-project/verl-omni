@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/11/2026.
+Last updated: 12/18/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -17,7 +17,7 @@ The smoke suite is split by code-change coverage under `tests/gpu_smoke/`:
 |---|---|---|---|
 | [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts |
 | [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, Qwen3-Omni colocate-async) and the Qwen3-Omni true on-policy gate, which runs on Hopper GPUs and is reported as skipped elsewhere |
-| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training (Qwen-Image-Edit, FlowGRPO, online DPO, DiffusionNFT, MiniMax-H3 on the v1 sync trainer; v1 separate_async; v0 remains for Bagel and the v0 separate layout) |
+| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards; Boogu-Image DiffusionNFT; Qwen-Image VeOmni LoRA FlowGRPO; v0 Bagel PickScore LoRA FlowGRPO and the v0 separate layout; image-preview, H3 offload-placeholder and V1 checkpoint-recovery pytest cases |
 
 [`run_gpu_smoke_tests.sh`](../../tests/gpu_smoke/run_gpu_smoke_tests.sh) runs all
 groups **sequentially** for local use. 
@@ -89,6 +89,20 @@ Shared helpers live in [`lib_gpu_smoke.sh`](../../tests/gpu_smoke/lib_gpu_smoke.
    launcher) will not start GPU smoke at all, even when a selector pattern
    matches it. In that case ask a maintainer to extend the filters — that file
    is CI infrastructure.
+
+### Swallowed rollout errors fail the test
+
+A `run_test` command that exits `0` can still hide a broken rollout: the V1
+agent loops log a session error (`Session failed for uid=...` or
+`Error in _run_prompt ...`), tag the prompt group `failure`, and let the replay
+buffer pad or refill it, so the trainer finishes normally. `run_test` therefore
+scans each test log with
+[`check_gpu_smoke_log.py`](../../tests/gpu_smoke/check_gpu_smoke_log.py) and
+reports `FAIL ... exit=0 log_guard=1` when it finds such a line (`log_guard=2`
+when the log cannot be read); the traceback follows the matched line in the log.
+Aborted requests retried during weight sync do not raise and do not trip the
+guard. To cover another swallow site, add its log signature to
+`SWALLOWED_ERROR_PATTERNS` in that script.
 
 ## Run Locally
 
@@ -250,7 +264,7 @@ So adding `ci-core` triggers both the core GPU smoke group and the CPU checks.
 
 When new commits are pushed or a PR is reopened, `.github/workflows/drop-ci-labels.yml`
 removes all labels whose names contain `ci`. Re-apply the label you need after
-each push.
+each push. The reason is in {doc}`ci_cd`.
 
 ### Debugging CI failures
 

@@ -29,10 +29,11 @@ bare `torch.cuda.is_available()` skips (`VO013`), exit-status propagation for
 
 ## GPU tests are gated by scripts, not by `skipif`
 
-`tests/gpu_smoke/` and `tests/npu_smoke/` hold **no pytest files** — only shell
+`tests/gpu_smoke/` and `tests/npu_smoke/` hold **no pytest files** — shell
 scripts that invoke GPU tests living in the ordinary module directories
-(`tests/workers/test_diffusers_fsdp_engine.py`, …), because `validate-structure`
-forbids `test_*.py` under those directories. No file gates on bare
+(`tests/workers/test_diffusers_fsdp_engine.py`, …) plus non-pytest argparse
+helpers (`tests/gpu_smoke/select_gpu_smoke_groups.py`, `check_gpu_smoke_log.py`),
+because `validate-structure` forbids `test_*.py` under those directories. No file gates on bare
 `skipif(not torch.cuda.is_available())` — GPU-dependent tests skip via helpers
 (e.g. `enabled_gpu_count()` from `tests/utils/gpu_test_topology.py`). Keep GPU tests beside the CPU tests and let
 the filename keep them out of the CPU job.

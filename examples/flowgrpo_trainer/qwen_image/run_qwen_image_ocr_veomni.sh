@@ -10,14 +10,14 @@
 #
 # Requires VeOmni installed alongside the verl-omni base environment; see
 # docs/start/engine_backends.md for the install workaround
-# (veomni 0.1.12's `[gpu]` extra pins torch 2.11 and conflicts with vllm 0.33.0).
+# (veomni 0.1.14's `[gpu]` extra pins torch 2.11 and conflicts with vllm 0.33.0).
 set -x
 
 # Set WORKSPACE to any writable directory; defaults to $HOME
 WORKSPACE=${WORKSPACE:-$HOME}
 
-ocr_train_path=$WORKSPACE/data/ocr/train.parquet
-ocr_test_path=$WORKSPACE/data/ocr/test.parquet
+ocr_train_path=$WORKSPACE/data/ocr/qwen_image/train.parquet
+ocr_test_path=$WORKSPACE/data/ocr/qwen_image/test.parquet
 
 model_name=Qwen/Qwen-Image
 reward_model_name=Qwen/Qwen3-VL-8B-Instruct

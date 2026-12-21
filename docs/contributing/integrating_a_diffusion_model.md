@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/11/2026.
+Last updated: 12/20/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -47,7 +47,7 @@ algorithm is read from `actor_rollout_ref.model.algorithm`, which is the
 source-of-truth in the current trainer wiring. Register the package by importing it
 from
 [`verl_omni/pipelines/__init__.py`](../../verl_omni/pipelines/__init__.py),
-add an example launch script, and add a smoke test.
+add an example launch script; add a smoke test when a reviewer asks for one.
 
 ---
 
@@ -131,6 +131,11 @@ resolved `DiffusionModelConfig`. That config fills `architecture` from
 `algorithm` selects the registered class.
 The hook returns prompt ids, negative-prompt ids, media, and any extra sampling
 flags.
+
+Use `DiffusionPreparedPrompt.prompt_extra` to pass per-request fields to
+`prompt["extra_args"]`. The Qwen-Image 2.1 DiffusionNFT pipeline reads
+`prompt_text` from this mapping. It also requires `negative_prompt_text`
+when `true_cfg_scale > 1`.
 
 ```python
 class MyModelPipelineWithLogProb(MyModelPipeline):
@@ -434,6 +439,21 @@ so the skip cannot desync the ranks. Ignored parameters must stay frozen
 (FSDP2 does not synchronize their gradients), and a non-empty list requires
 `strategy=fsdp2`; the engine raises otherwise.
 
+### 3.7 (Optional) shared-engine update hooks
+
+`DiffusionModelBase` exposes optional hooks for algorithms that extend the
+shared diffusion engine without adding an engine class. Their defaults are
+no-ops:
+
+- `configure_optimizers(engine)` runs after the engine builds its primary
+  optimizer and scheduler. Use it to narrow the optimizer to a specific
+  adapter or to initialize auxiliary policy states.
+- `forward_backward_batch(engine, data, loss_function, forward_only=False)`
+  overrides the engine's default forward/backward loop for multi-stage
+  updates. Return `None` to keep the engine default.
+- `after_optimizer_step(engine, data)` runs after the primary
+  `optimizer_step` succeeds, for example to refresh an EMA adapter.
+
 ---
 
 ## Composite AR training adapter
@@ -625,8 +645,9 @@ class MyModelPipelineWithLogProb(MyModelPipeline):
 - Subclasses inherit the declaration when they use the same output contract.
 
 Every registered diffusion adapter declares named artifacts; see
-[`rollout_media.py`](../../verl_omni/pipelines/rollout_media.py) and the
-`test_diffusion_io_spec_on_cpu.py` completeness test.
+[`rollout_media.py`](../../verl_omni/pipelines/rollout_media.py) and
+`test_every_registered_vllm_rollout_adapter_declares_or_inherits_io_spec` in
+`test_pipeline_registry_contracts_on_cpu.py`.
 
 (request-level-batching)=
 ### 4.3 Request-level batching (optional)
@@ -771,9 +792,11 @@ See [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](../../
 
 ---
 
-## Step 6 — Add a Smoke Test
+## Step 6 — Smoke Test (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/` modelled on
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it,
+as an end-to-end smoke test under `tests/special_e2e/` modelled on
 [`tests/special_e2e/run_flowgrpo_qwen_image.sh`](../../tests/special_e2e/run_flowgrpo_qwen_image.sh).
 The script must exercise the full pipeline against a `tiny-random/<ModelName>`
 checkpoint:
@@ -843,8 +866,8 @@ Before opening the PR, confirm every box:
 - [ ] Example launch script in `examples/flowgrpo_trainer/` plus a
       matching data preprocessor under
       `examples/flowgrpo_trainer/data_process/`.
-- [ ] Smoke test `tests/special_e2e/run_<algo>_<model>.sh` exists and
-      is wired into
+- [ ] If a reviewer asked for a smoke test, `tests/special_e2e/run_<algo>_<model>.sh`
+      exists and is wired into
       [`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh).
 - [ ] Docs updated (this guide if the contract changed; the relevant
       `docs/algo/...` page if you introduce algorithm-level concepts).

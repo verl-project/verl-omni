@@ -1,6 +1,6 @@
 # DualGRPO Trainer
 
-Last updated: 11/26/2026
+Last updated: 12/18/2026
 
 This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
 
@@ -123,7 +123,9 @@ On the async scripts, `NUM_GPUS` only fills `NUM_GPUS_ACTOR_ROLLOUT` when that v
 
 ### Shared trainer settings
 
-Each script runs `python3 -m verl_omni.trainer.main_diffusion` with:
+Each script runs `python3 -m verl_omni.trainer.main_diffusion`, the legacy v0
+trainer, which is **deprecated** and emits a `DeprecationWarning` at launch; no
+V1 DualGRPO recipe exists yet. The scripts pass:
 
 - `algorithm.adv_estimator=flow_grpo` both AR and DiT use a GRPO-style advantage estimator
 - `actor_rollout_ref.model.model_type=diffusion_composite_model` two-stage AR + DiT rollout pipeline

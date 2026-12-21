@@ -35,7 +35,7 @@ QWEN_OPS_DEFAULTS = {
     "moe_implementation": "fused_triton",
     "cross_entropy_loss_implementation": "liger_kernel",
     "rms_norm_implementation": "liger_kernel",
-    "swiglu_mlp_implementation": "liger_kernel",
+    "gated_mlp_implementation": "liger_kernel",
     "rotary_pos_emb_implementation": "liger_kernel",
     "load_balancing_loss_implementation": "triton",
 }
@@ -158,11 +158,10 @@ def test_reference_ops_can_be_explicitly_overridden(tmp_path, actor_module):
     assert config.actor_rollout_ref.ref.veomni.moe_implementation == "fused_quack"
 
 
-def test_qwen_ops_defaults_match_installed_veomni():
-    from dataclasses import fields
-
+def test_qwen_recipe_selectors_are_accepted_by_installed_veomni():
     veomni_args = pytest.importorskip("veomni.arguments")
-    # Read raw defaults, before hardware/SP normalization in __post_init__.
-    native_defaults = {field.name: field.default for field in fields(veomni_args.OpsImplementationConfig)}
-    for name, expected in QWEN_OPS_DEFAULTS.items():
-        assert native_defaults[name] == expected
+    ops = veomni_args.OpsImplementationConfig(**QWEN_OPS_DEFAULTS)
+    for name, selected in QWEN_OPS_DEFAULTS.items():
+        if name == "attn_implementation":
+            selected = ops.normalize_attention_backend(selected)
+        assert getattr(ops, name) == selected

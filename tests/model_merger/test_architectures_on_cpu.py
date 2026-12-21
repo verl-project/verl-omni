@@ -25,7 +25,7 @@ from pathlib import Path
 import diffusers
 import pytest
 import torch
-from model_fixtures import run_forward, tiny_pipeline, tiny_transformer
+from model_fixtures import CONFIGS, run_forward, tiny_pipeline, tiny_transformer
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
 from verl_omni.model_merger.architectures import _PIPELINES, _TRANSFORMERS
@@ -93,8 +93,9 @@ def _h3_native_state(model):
         else:
             result[target] = values[0]
     rope_len = model.config.rope_freq_dim
-    result["rope.inv_freq"] = model.config.rope_theta ** (
-        -(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len))
+    # Native releases ship the buffer Diffusers computes, bit for bit.
+    result["rope.inv_freq"] = 1.0 / (
+        model.config.rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len))
     )
     return result
 
@@ -456,6 +457,22 @@ def test_minimax_h3_native_pipeline_conversion_is_complete(tmp_path, layout, req
         assert (result.output_dir / component / "config.json").is_file()
 
 
+def test_minimax_h3_native_pipeline_accepts_release_rope_buffer(tmp_path, monkeypatch):
+    # theta**-x and 1 / theta**x agree in float32 at the fixture's rope_freq_dim=4, not at the release value 16.
+    release_geometry = {"rope_freq_dim": 16, "attention_head_dim": 96, "hidden_size": 96}
+    monkeypatch.setitem(CONFIGS, "MiniMaxH3Pipeline", {**CONFIGS["MiniMaxH3Pipeline"], **release_geometry})
+    config, model = _h3_pipeline_case(tmp_path)
+
+    result = merge_model(config)
+
+    from safetensors.torch import load_file
+
+    actual = {}
+    for path in set(weight_files(result.output_dir / "transformer", "model.safetensors").values()):
+        actual.update(load_file(path))
+    assert torch.equal(actual["rope.inv_freq"], _h3_native_state(model)["rope.inv_freq"])
+
+
 def test_minimax_h3_custom_assets_require_explicit_trust(tmp_path):
     config, _ = _h3_pipeline_case(tmp_path)
     (Path(config.base_model) / "video_vae/native_module.py").write_text("VALUE = 1\n")
@@ -514,17 +531,23 @@ def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture
         torch.testing.assert_close(values[key], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor"])
+@pytest.mark.parametrize(
+    "fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor", "bad_sample_sigmas"]
+)
 def test_pipeline_component_contract_is_not_just_an_architecture_allowlist(tmp_path, fault):
     arch = "QwenImageEditPlusPipeline" if fault == "missing_processor" else "WanPipeline"
     if fault == "wrong_tokenizer":
         arch = "FluxPipeline"
+    elif fault == "bad_sample_sigmas":
+        arch = "QwenImage21Pipeline"
     config, _ = _case(tmp_path, arch, pipeline=True)
     root = Path(config.base_model)
     path = root / "model_index.json"
     index = read_json(path)
     if fault == "option":
         index["expand_timesteps"] = "false"
+    elif fault == "bad_sample_sigmas":
+        index["sample_sigmas"] = ["diffusers", "FlowMatchEulerDiscreteScheduler"]
     elif fault == "missing_model":
         index["text_encoder"] = [None, None]
     elif fault == "wrong_model":
