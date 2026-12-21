@@ -163,9 +163,15 @@ class OmniPPOTrainer(PPOTrainer):
             self._training_watchdog.reset()
 
     def _compute_metrics(
-        self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
+        self,
+        batch: Any,
+        metric_data: dict[str, Any],
+        metrics: dict[str, Any],
+        timing_raw: dict[str, Any],
+        global_steps: int,
+        epoch: int,
     ) -> None:
-        super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
+        super()._compute_metrics(batch, metric_data, metrics, timing_raw, global_steps, epoch)
         report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
 
     def _init_resource_pool_mgr(self) -> None:

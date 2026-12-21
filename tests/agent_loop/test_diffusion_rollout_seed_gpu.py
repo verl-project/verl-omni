@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import ray
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.protocol import DataProto
 
@@ -141,6 +141,7 @@ def _build_seed_rollout_config(tmp_dir: str, *, default_num_gpus: int, num_worke
     attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
     config.actor_rollout_ref.model.attn_backend = attn_backend
     config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+    OmegaConf.resolve(config)
     return config
 
 

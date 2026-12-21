@@ -215,6 +215,7 @@ def init_config() -> DictConfig:
         attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
         config.actor_rollout_ref.model.attn_backend = attn_backend
         config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+        OmegaConf.resolve(config)
 
         yield config
 

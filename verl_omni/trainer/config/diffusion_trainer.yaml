@@ -324,7 +324,7 @@ trainer:
     # One weight sync per trainer step; actor PPO mini-batches are unchanged.
     colocate_async:
 
-      # Number of warmup batches to add before the training loop starts.
+      # Number of warmup batches (at least 1) to add before the training loop starts.
       num_warmup_batches: 1
 
     # Asynchronous diffusion trainer with separate trainer and rollout.
@@ -332,7 +332,7 @@ trainer:
     # (nccl/nixl/mooncake/...) for trainer -> standalone rollout weight sync.
     separate_async:
 
-      # Number of warmup batches to add before the training loop starts.
+      # Number of warmup batches (at least 1) to add before the training loop starts.
       num_warmup_batches: 1
 
       # Frequency of parameter synchronization between trainer and rollout.

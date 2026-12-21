@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.protocol import DataProto
 
@@ -122,6 +122,7 @@ def init_config(request, tmp_path_factory) -> DictConfig:
     attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
     config.actor_rollout_ref.model.attn_backend = attn_backend
     config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+    OmegaConf.resolve(config)
 
     return config
 

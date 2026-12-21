@@ -281,6 +281,7 @@ class DiffusionStreamingDataloader(_DiffusionDataloaderMixin, StreamingDataloade
         llm_client=None,
         teacher_client=None,
         reward_loop_worker_handles=None,
+        filter_groups_metric: str | None = None,
     ):
         with open_dict(config):
             sampler_cfg = config.trainer.v1.sampler
@@ -294,7 +295,7 @@ class DiffusionStreamingDataloader(_DiffusionDataloaderMixin, StreamingDataloade
             llm_client=llm_client,
             teacher_client=teacher_client,
             reward_loop_worker_handles=reward_loop_worker_handles,
-            filter_groups_metric=None,
+            filter_groups_metric=filter_groups_metric,
         )
 
     def _init_refill_policy(self) -> None:
@@ -389,6 +390,7 @@ class DiffusionStreamingDataloaderAsync(_DiffusionDataloaderMixin, StreamingData
         llm_client=None,
         teacher_client=None,
         reward_loop_worker_handles=None,
+        filter_groups_metric: str | None = None,
     ):
         with open_dict(config):
             sampler_cfg = config.trainer.v1.sampler
@@ -405,7 +407,7 @@ class DiffusionStreamingDataloaderAsync(_DiffusionDataloaderMixin, StreamingData
             llm_client=llm_client,
             teacher_client=teacher_client,
             reward_loop_worker_handles=reward_loop_worker_handles,
-            filter_groups_metric=None,
+            filter_groups_metric=filter_groups_metric,
         )
 
     def _init_refill_policy(self) -> None:

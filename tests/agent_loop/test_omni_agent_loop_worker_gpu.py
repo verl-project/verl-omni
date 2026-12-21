@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 from verl.protocol import DataProto
 
@@ -194,6 +194,7 @@ def init_config(tmp_path_factory) -> tuple[DictConfig, Path]:
         config.agentic_image_gen.force_first_end_step = 200
         config.agentic_image_gen.force_reflection_after_judge = False
         config.agentic_image_gen.e2e_root = str(run_root)
+    OmegaConf.resolve(config)
 
     return config, run_root
 

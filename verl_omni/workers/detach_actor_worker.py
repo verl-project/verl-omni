@@ -233,7 +233,7 @@ class DiffusionDetachActorWorker(ActorRolloutRefWorker, DetachActorWorker):
         self._restore_snapshot_shards(view, cpu_sharded_state, global_spec)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def save_model_to_cpu(self, snapshot_id: int) -> None:
+    def save_model_to_cpu(self, n: int) -> None:
         """Save this rank's current actor parameter shard to CPU."""
         with self._actor_model_for_snapshot() as module:
             error = None
@@ -272,17 +272,17 @@ class DiffusionDetachActorWorker(ActorRolloutRefWorker, DetachActorWorker):
                 error = exc
             if not self._snapshot_agreement(error is None)[0]:
                 raise RuntimeError("Actor snapshot CPU capture failed on at least one actor rank") from error
-            self.cpu_saved_models[snapshot_id] = saved
+            self.cpu_saved_models[n] = saved
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def restore_model_from_cpu(self, snapshot_id: int) -> None:
+    def restore_model_from_cpu(self, n: int) -> None:
         """Restore this rank's actor parameter shard from a CPU snapshot."""
-        present = snapshot_id in self.cpu_saved_models
-        saved_model = self.cpu_saved_models.get(snapshot_id)
+        present = n in self.cpu_saved_models
+        saved_model = self.cpu_saved_models.get(n)
         trainable = isinstance(saved_model, _TrainableSnapshot)
         present, all_trainable, all_full = self._snapshot_agreement(present, trainable, not trainable)
         if not present:
-            raise KeyError(f"Unknown actor CPU snapshot: {snapshot_id}")
+            raise KeyError(f"Unknown actor CPU snapshot: {n}")
         if not (all_trainable or all_full):
             raise RuntimeError("Actor snapshot representation differs across actor ranks")
 
