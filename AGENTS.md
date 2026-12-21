@@ -71,7 +71,7 @@ If work is duplicate/trivial busywork, **do not proceed**. Return a short explan
 
 ```bash
 # GPU
-uv pip install "vllm==$(sed -n 's/.*"vllm==\([0-9.]*\)".*/\1/p' pyproject.toml | head -n 1)" --torch-backend=auto
+uv pip install "vllm==$(sed -n 's/.*"vllm==\([0-9][0-9A-Za-z.]*\)".*/\1/p' pyproject.toml | head -n 1)" --torch-backend=auto
 uv pip install -e ".[gpu,dev]" --torch-backend=auto
 
 pre-commit install

@@ -15,6 +15,8 @@ For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU,
 On Intel GPU the Docker image is the supported path. It builds on vLLM's official
 XPU image, which already ships torch for XPU, oneCCL, the Intel GPU user-mode
 driver and vLLM 0.35.0.
+That image runs Python 3.14, and the `tensordict<=0.10.0` pin inherited from the verl pin has no
+Python 3.14 wheels, so the verl-omni install step fails until that pin widens.
 
 ```bash
 git clone https://github.com/verl-project/verl-omni.git
