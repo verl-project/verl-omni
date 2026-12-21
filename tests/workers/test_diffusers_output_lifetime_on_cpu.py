@@ -41,6 +41,12 @@ def engine_case(request, monkeypatch):
             engine.module.weight.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]], dtype=torch.float64))
         engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.01)
         engine.optimizer_config = SimpleNamespace(clip_grad=1000.0)
+        engine.model_config = None
+        engine.aux_optimizers = {}
+        engine.aux_lr_schedulers = {}
+        engine.expected_aux_optimizers = ()
+        engine._pending_aux_optimizer_state = None
+        engine.raise_on_non_finite_optimizer_step = False
         engine.get_data_parallel_group = lambda: None
         observed = SimpleNamespace(refs=[], live_before_step=[], calls=[], backward_calls=0)
 
@@ -82,6 +88,9 @@ def engine_case(request, monkeypatch):
 
     monkeypatch.setattr(diffusers_impl, "get_device_id", lambda: "cpu")
     monkeypatch.setattr(diffusers_impl, "prepare_micro_batches", prepare_micro_batches)
+    monkeypatch.setattr(
+        diffusers_impl.DiffusionModelBase, "get_class", lambda model_config: diffusers_impl.DiffusionModelBase
+    )
     return make_engine, timesteps_key
 
 

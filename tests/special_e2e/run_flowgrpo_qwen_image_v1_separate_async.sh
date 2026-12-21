@@ -12,7 +12,7 @@
 #   Total visible GPUs must be >= NUM_GPUS_ACTOR + NUM_GPUS_STANDALONE.
 #   Defaults split a 4-GPU allocation 2+2.
 #
-# Requires: vllm-omni, diffusers>=0.37, TransferQueue, cupy+pyzmq (nccl ckpt),
+# Requires: vllm-omni, diffusers>=0.43.0, TransferQueue, cupy+pyzmq (nccl ckpt),
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #
 # Override via env: NUM_GPUS, NUM_GPUS_ACTOR, NUM_GPUS_STANDALONE, MODEL_PATH,
@@ -167,7 +167,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \

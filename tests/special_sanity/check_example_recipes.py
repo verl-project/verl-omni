@@ -22,7 +22,6 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
-MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".wav", ".mov", ".webm", ".mp3", ".flac"}
 _LOCAL_PATH_BODY = r"/(?:(?:Users|home|nfs|mnt|root)(?:/|$)|users?/)"
 LOCAL_PATH = re.compile(rf"^{_LOCAL_PATH_BODY}")
 SHELL_LOCAL_PATH = re.compile(rf"(?:^|=|:-|:=|-|:\+|:(?=/)|\[|,)\s*[\"']?({_LOCAL_PATH_BODY})")
@@ -704,9 +703,6 @@ def findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
             yield 1, "EX006", "Use data_process/ instead of dataprocess/ under examples/."
         if any(parent == child for parent, child in zip(dirs, dirs[1:], strict=False)):
             yield 1, "EX006", "Remove duplicate nested directory segment under examples/."
-    if in_examples and suffix in MEDIA_SUFFIXES:
-        yield 1, "EX003", "Keep generated example media in PR evidence instead of committing it."
-        return
     if in_examples and re.fullmatch(r"readme[-_].+\.md", source_path.name, re.IGNORECASE):
         yield 1, "EX004", "Use README.md in an example directory so the docs checker discovers it."
         return

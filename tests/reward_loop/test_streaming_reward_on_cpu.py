@@ -111,7 +111,7 @@ def test_streaming_settings_without_target(convert):
         ("trainer.v1.trainer_mode", "omni_sync", "V1 synchronous"),
         ("algorithm.trainer_type", "direct_preference", "trainer_type=policy_gradient"),
         ("reward.aggregation", "preserve_components", "aggregation=weighted_sum"),
-        ("reward.models.quality.backend", "engine", "only native"),
+        ("reward.models.quality.backend", "unknown", "native or engine"),
         ("reward.models.quality.placement.resource", "cpu", "accelerator placement"),
         ("reward.models.quality.placement.replica_groups", [[0, 1]], "Native FSDP does not support streaming"),
         ("reward.reward_model.enable_resource_pool", False, "enable_resource_pool=true"),
@@ -149,7 +149,7 @@ def test_legacy_streaming_ignores_named_switch(separate, enabled):
 @pytest.mark.parametrize(
     ("launcher", "backend", "message"),
     [
-        ("v1", "engine", "only native"),
+        ("v1", "unknown", "native or engine"),
         ("v0", "native", "V1 synchronous"),
         ("omni", "native", "Omni entrypoint"),
     ],
@@ -208,6 +208,113 @@ def test_custom_manager_and_scorer_config(monkeypatch, enabled, named, missing):
     )
     with pytest.raises(error[0], match=error[1]):
         main_diffusion_v1.run_diffusion_v1(config)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang", "vllm_omni", "???"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_engine_streaming_requires_compatible_resident_groups(engine, mixed):
+    config = _config(named=mixed)
+    config.reward.reward_model.rollout = {"name": engine}
+    config.reward.models.judge = {"backend": "engine", "offload": False}
+    assert streaming_reward_enabled(config) is (engine != "vllm_omni")
+    config.reward.models.judge.rollout = {"name": "???"}
+    assert streaming_reward_enabled(config) is (engine != "vllm_omni")
+    assert streaming_reward_enabled(OmegaConf.to_container(config)) is (engine != "vllm_omni")
+    config.reward.streaming.enabled = True
+    if engine == "vllm_omni":
+        with pytest.raises(ValueError, match="vllm or sglang"):
+            streaming_reward_enabled(config)
+    config.reward.models.judge.rollout = {"name": "sglang"}
+    assert streaming_reward_enabled(config)
+    config.reward.streaming.enabled = False
+    assert not streaming_reward_enabled(config)
+    config.reward.streaming.enabled = None
+    if mixed:
+        config.reward.models.quality.offload = True
+        assert not streaming_reward_enabled(config)
+        config.reward.models.quality.offload = False
+    del config.reward.models.judge.offload
+    assert not streaming_reward_enabled(config)
+    config.reward.models.judge.offload = True
+    assert not streaming_reward_enabled(config)
+    config.reward.streaming.enabled = True
+    with pytest.raises(ValueError, match="offload=false"):
+        streaming_reward_enabled(config)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_named_engine_uses_managed_router_and_matches_batch(monkeypatch, engine):
+    from verl_omni.reward_loop import reward_loop, reward_model
+    from verl_omni.reward_loop.reward_manager import multi
+    from verl_omni.reward_loop.reward_model_executor import build_engine_reward_executors
+
+    config = _config(named=False)
+    config.actor_rollout_ref = {"rollout": {"pipeline": {}}}
+    config.reward.num_workers = 1
+    config.reward.reward_model.rollout = {"response_length": 128}
+    config.reward.models.judge = {
+        "backend": "engine",
+        "model_path": "judge-model",
+        "offload": False,
+        "rollout": {"name": engine, "response_length": 17},
+    }
+    config.reward.reward_functions = {
+        "ocr": dict(
+            path="test", name="judge", model="judge", required=True, weight=0.75, use_rollout_sampling_params=True
+        ),
+        "rule": dict(path="test", name="rule", weight=0.25, required=True),
+    }
+    calls = []
+
+    async def judge(reward_router_address, model_name, sampling_params, ground_truth):
+        calls.append((reward_router_address, model_name, sampling_params, ground_truth))
+        return {"score": 2.0, "raw": 3.0}
+
+    async def rule():
+        return 1.0
+
+    def workers(self, group_config, specs, name_prefix):
+        async def score(sample):
+            manager = MultiVisualRewardManager(group_config, tokenizer=None, compute_score=None)
+            manager.set_reward_executors(build_engine_reward_executors(specs), {})
+            return await manager.run_single(sample)
+
+        return [_worker(score)]
+
+    server = Mock()
+    server.get_router_address.return_value = "judge-router"
+    factory = Mock(return_value=server)
+    monkeypatch.setattr(reward_model, "RewardModelManager", factory)
+    monkeypatch.setattr(reward_model, "split_resource_pool", lambda pool, sizes: ["judge-pool"])
+    monkeypatch.setattr(reward_loop, "resolve_reward_manager_cls", lambda _: MultiVisualRewardManager)
+    monkeypatch.setattr(reward_loop.OmniRewardLoopManager, "_create_node_affinity_workers", workers)
+    monkeypatch.setattr(multi, "load_extern_object", lambda path, name: rule if name == "rule" else judge)
+    owner = reward_loop.OmniRewardLoopManager(config, rm_resource_pool=SimpleNamespace(world_size=1))
+    deployment, pool = factory.call_args.args
+    assert pool == "judge-pool" and deployment.rollout.name == engine
+    assert not deployment.rollout.free_cache_engine and not deployment.rollout.enable_sleep_mode
+    assert set(owner.reward_loop_worker_handles) == {"shared"}
+    sample = DataProto.from_dict(
+        tensors={"responses": torch.zeros(1, 3, 2, 2, dtype=torch.uint8)},
+        non_tensors={"data_source": ["test"], "reward_model": [{"ground_truth": "abc"}], "media_kind": ["image"]},
+    )
+
+    async def compare():
+        client = create_async_reward_client(owner.reward_loop_worker_handles, get_streaming_reward_config(config))
+        try:
+            streamed = await _score(client, sample)
+            batch = await owner.async_compute_rm_score(sample)
+            assert streamed["reward_score"] == batch.batch["rm_scores"].item() == 1.75
+            assert streamed["reward_extra_info"] == {key: value[0] for key, value in batch.non_tensor_batch.items()}
+        finally:
+            await client.close()
+            await owner.multi_reward_model_manager.close_native_models()
+
+    asyncio.run(compare())
+    assert calls == [("judge-router", "judge-model", {"max_tokens": 17}, "abc")] * 2
+    factory.assert_called_once()
+    server.wake_up.assert_not_called()
+    server.sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["disabled", "named", "legacy", "wake_failure", "double_failure"])

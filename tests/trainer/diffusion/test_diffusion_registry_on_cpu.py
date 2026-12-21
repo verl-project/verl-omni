@@ -90,6 +90,13 @@ class TestKLPenalty:
 
         assert loss_large > loss_small
 
+    def test_zero_std_dev_t_raises(self):
+        mean = torch.randn(2, 16, 3)
+        std_dev_t = torch.tensor([0.5, 0.0]).view(2, 1, 1)
+
+        with pytest.raises(ValueError, match="KLLoss divides by std_dev_t"):
+            self.kl_loss.compute_loss(prev_sample_mean=mean, ref_prev_sample_mean=mean.clone(), std_dev_t=std_dev_t)
+
 
 # ---------------------------------------------------------------------------
 # register_diffusion_loss / get_diffusion_loss_fn
