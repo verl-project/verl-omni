@@ -30,7 +30,7 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 
 from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
-from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
+from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ, _StreamingRewardError
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.diffusion_algos import compute_flow_grpo_outcome_advantage
 from verl_omni.trainer.diffusion.v1 import tq_utils
@@ -706,6 +706,38 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     with pytest.raises(asyncio.CancelledError):
         await _bounded(t_commit)
     assert fake_tq.tags()["p3"]["status"] == "running" and _rows(fake_tq, "p3") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [("streaming",), ("streaming", "contract")])
+async def test_cancelled_named_prompt_records_reward_failure_by_precedence(monkeypatch, failures):
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("p1", step=1)
+    started = asyncio.Event()
+    running = 0
+
+    async def fail_on_cancel(self, sampling_params, *, session_id, **kwargs):
+        nonlocal running
+        running += 1
+        if running == len(failures):
+            started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as exc:
+            if failures[session_id] == "contract":
+                raise ArtifactContractError("preview artifact is absent") from exc
+            raise _StreamingRewardError("Streaming reward failed: ocr") from exc
+
+    worker = _make_worker(fail_on_cancel, n=len(failures), named=True)
+    task = asyncio.create_task(_run(worker, "p1"))
+    await _wait(started)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(task)
+    error, message = (ArtifactContractError, "preview") if "contract" in failures else (RuntimeError, "ocr")
+    with pytest.raises(error, match=message) as raised:
+        worker.raise_if_reward_failed()
+    assert type(raised.value) is error
 
 
 @pytest.mark.asyncio
