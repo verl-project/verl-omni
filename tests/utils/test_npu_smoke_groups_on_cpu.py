@@ -32,6 +32,10 @@ def shell_runtime(tmp_path):
     root = tmp_path / "repo"
     scripts = root / "tests/npu_smoke"
     shutil.copytree(REPO_ROOT / "tests/npu_smoke", scripts)
+    # lib_npu_smoke.sh judges every test log with the shared checker.
+    checker_dir = root / "tests/gpu_smoke"
+    checker_dir.mkdir()
+    shutil.copy(REPO_ROOT / "tests/gpu_smoke/check_gpu_smoke_log.py", checker_dir)
     bins = tmp_path / "bin"
     bins.mkdir()
     evidence = tmp_path / "evidence"
