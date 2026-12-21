@@ -34,6 +34,7 @@ SHARED_PIPELINE_MODULES = {
 SHARED_AGENT_LOOP_MODULES = {
     "__init__",
     "composite_agent_loop",
+    "composite_agent_loop_tq",
     "diffusion_agent_loop",
     "diffusion_agent_loop_tq",
     "diffusion_prompt",
