@@ -981,7 +981,7 @@ class DiffusionNFTLoss(DiffusionLossFn):
         rewards = rewards.detach().float()
         advantages = rewards.clone()
         id2score: dict[Any, list[torch.Tensor]] = defaultdict(list)
-        batch_std = torch.std(rewards) if global_std else None
+        batch_std = torch.std(rewards, unbiased=rewards.numel() > 1) if global_std else None
 
         for idx, group_id in enumerate(uid):
             id2score[group_id].append(rewards[idx])
