@@ -198,6 +198,53 @@ def test_build_ops_config_resolves_gated_and_swiglu_fields(
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ([], ((0.9, 0.95), 1e-8, True)),
+        (["betas=[0.9,0.999]", "eps=1e-6", "fused=False"], ((0.9, 0.999), 1e-6, False)),
+    ],
+)
+def test_veomni_adamw_options_reach_optimizer(
+    monkeypatch, tmp_path, diffusion_actor_module, diffusion_engine_cls, overrides, expected
+):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "diffusion/model_engine=veomni_diffusion",
+                "actor_rollout_ref.actor.optim.total_training_steps=2",
+                *[f"actor_rollout_ref.actor.optim.{item}" for item in overrides],
+            ],
+        )
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.optim)
+    ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.optim)
+    assert isinstance(actor, diffusion_actor_module.VeOmniDiffusionOptimizerConfig)
+    assert (tuple(ref.betas), ref.eps, ref.fused) == ((0.9, 0.95), 1e-8, True)
+
+    def optim_config(**kwargs):
+        return SimpleNamespace(no_decay_modules=[], no_decay_params=[], **kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "veomni.arguments",
+        SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=optim_config),
+    )
+    sys.modules["veomni.distributed.offloading"].build_activation_offloading_context.return_value = (None, None)
+    engine = object.__new__(diffusion_engine_cls)
+    engine.optimizer_config = actor
+    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=False)
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine._parallel_state = None
+    engine._build_veomni_lora_config = lambda: None
+    engine._build_ops_config = lambda: None
+    engine._get_veomni_model_paths = lambda: (str(tmp_path), str(tmp_path))
+    engine._build_scheduler = lambda: None
+    engine._build_model_optimizer()
+    options = sys.modules["veomni.optim"].build_optimizer.call_args.kwargs
+    assert (options["betas"], options["eps"], options["fused"]) == expected
+
+
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
 def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
