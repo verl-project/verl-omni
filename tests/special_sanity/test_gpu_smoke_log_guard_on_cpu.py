@@ -24,6 +24,7 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CHECKER = _REPO_ROOT / "tests" / "gpu_smoke" / "check_gpu_smoke_log.py"
 _LIB = _REPO_ROOT / "tests" / "gpu_smoke" / "lib_gpu_smoke.sh"
+_NPU_LIB = _REPO_ROOT / "tests" / "npu_smoke" / "lib_npu_smoke.sh"
 
 
 def _load_checker():
@@ -35,7 +36,7 @@ def _load_checker():
     return module
 
 
-def _run_stub_through_run_test(tmp_path: Path, stub_body: str) -> subprocess.CompletedProcess[str]:
+def _run_stub_through_gpu_run_test(tmp_path: Path, stub_body: str) -> subprocess.CompletedProcess[str]:
     stub = tmp_path / "stub.sh"
     stub.write_text(stub_body + "\n", encoding="utf-8")
     harness = tmp_path / "harness.sh"
@@ -55,6 +56,35 @@ def _run_stub_through_run_test(tmp_path: Path, stub_body: str) -> subprocess.Com
         text=True,
         timeout=60,
     )
+
+
+def _run_stub_through_npu_run_test(tmp_path: Path, stub_body: str) -> subprocess.CompletedProcess[str]:
+    stub = tmp_path / "stub.sh"
+    stub.write_text(stub_body + "\n", encoding="utf-8")
+    harness = tmp_path / "npu_harness.sh"
+    harness.write_text(
+        f'source "{_NPU_LIB}"\nrun_test 0 "stub" bash "{stub}"\nprint_summary\n',
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["bash", str(harness)],
+        cwd=_REPO_ROOT,
+        env={
+            **os.environ,
+            "NPU_SMOKE_GROUP": "core",
+            "LOG_DIR": str(tmp_path / "logs"),
+            # A jemalloc in LD_PRELOAD skips the library lookup, and the global cleanup
+            # would call ray and pkill on a CPU host.
+            "LD_PRELOAD": "libjemalloc.so.2",
+            "NPU_SMOKE_SKIP_GLOBAL_CLEANUP": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+_RUNNER = {"gpu": _run_stub_through_gpu_run_test, "npu": _run_stub_through_npu_run_test}
 
 
 @pytest.mark.parametrize(
@@ -97,22 +127,36 @@ def test_checker_passes_logs_that_only_retried_aborted_requests(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("stub_body", "expected_result_line", "expected_returncode"),
+    ("lib", "stub_body", "expected_result_line", "expected_returncode"),
     [
-        ("echo 'step:1 actor/loss: 0.5'", r"\[PASS\] \[0\] stub\s+\(\d+s\)", 0),
-        ("echo 'gate skipped: needs Hopper'; exit 5", r"\[SKIP\] \[0\] stub\s+\(\d+s\) \(skipped\)", 0),
+        ("gpu", "echo 'step:1 actor/loss: 0.5'", r"\[PASS\] \[0\] stub\s+\(\d+s\)", 0),
+        ("gpu", "echo 'gate skipped: needs Hopper'; exit 5", r"\[SKIP\] \[0\] stub\s+\(\d+s\) \(skipped\)", 0),
         (
+            "gpu",
+            "echo 'Error in _run_prompt for uid=7f3a-0'; exit 0",
+            r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 log_guard=1",
+            1,
+        ),
+        ("npu", "echo 'step:1 actor/loss: 0.5'", r"\[PASS\] \[0\] stub\s+\(\d+s\)", 0),
+        (
+            "npu",
             "echo 'Error in _run_prompt for uid=7f3a-0'; exit 0",
             r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 log_guard=1",
             1,
         ),
     ],
-    ids=["clean-exit-0", "self-skip-exit-5", "swallowed-error-exit-0"],
+    ids=[
+        "gpu-clean-exit-0",
+        "gpu-self-skip-exit-5",
+        "gpu-swallowed-error-exit-0",
+        "npu-clean-exit-0",
+        "npu-swallowed-error-exit-0",
+    ],
 )
 def test_run_test_judges_the_log_not_only_the_exit_status(
-    tmp_path, stub_body, expected_result_line, expected_returncode
+    tmp_path, lib, stub_body, expected_result_line, expected_returncode
 ):
-    result = _run_stub_through_run_test(tmp_path, stub_body)
+    result = _RUNNER[lib](tmp_path, stub_body)
 
     assert re.search(expected_result_line, result.stdout), result.stdout + result.stderr
     assert result.returncode == expected_returncode

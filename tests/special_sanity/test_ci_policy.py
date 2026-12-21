@@ -421,7 +421,7 @@ def test_lint_uses_persistent_auto_lint_label() -> None:
     assert "concurrency" not in lint
 
     lint_job = lint["jobs"]["lint"]
-    assert "concurrency" in lint_job
+    assert "concurrency" not in lint_job
     lint_if = lint_job["if"]
     lint_cases = [
         ("labeled", ("ci-core",), "ci-core", True, True),

@@ -66,6 +66,7 @@ jobs:
     # Pushes to main and release branches run the full suite.
     if: >-
       github.repository_owner == 'verl-project' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.state == 'open') &&
       (github.event_name != 'pull_request' ||
        contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
        contains(github.event.pull_request.labels.*.name, 'ci-npu') ||
@@ -214,12 +215,16 @@ jobs:
 
   setup_runner:
     needs: [resolve_groups, npu_smoke]
-    if: always() && needs.resolve_groups.result != 'skipped'
+    # Report the smoke verdict only when the smoke job ran; a cancelled or skipped
+    # smoke job already carries its own cause (concurrency cancel, pr_lint).
+    if: always() && (needs.npu_smoke.result == 'success' || needs.npu_smoke.result == 'failure')
     runs-on: ubuntu-latest
     steps:
-      - name: Check selected NPU smoke groups
+      - name: Report NPU smoke verdict
         env:
-          GROUP_SELECTION_RESULT: ${{ needs.resolve_groups.result }}
           NPU_SMOKE_RESULT: ${{ needs.npu_smoke.result }}
         run: |
-          [[ "${GROUP_SELECTION_RESULT}" == 'success' && "${NPU_SMOKE_RESULT}" == 'success' ]]
+          [[ "${NPU_SMOKE_RESULT}" == 'success' ]] || {
+            echo "::error::The NPU smoke job ended with '${NPU_SMOKE_RESULT}'; see its failed matrix shard."
+            exit 1
+          }

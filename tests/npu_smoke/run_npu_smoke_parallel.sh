@@ -63,6 +63,7 @@ start_group() {
 start_group core 0,1,2,3 4 10000,20000
 start_group e2e 4,5,6,7 4 26000,27000
 failed=0
+failed_groups=()
 for i in "${!pids[@]}"; do
     rc=0
     wait "${pids[$i]}" || rc=$?
@@ -72,6 +73,40 @@ for i in "${!pids[@]}"; do
     else
         fail "${names[$i]} exit=${rc}; see ${LOG_DIR}/${names[$i]}.log"
         failed=1
+        failed_groups+=("${names[$i]}")
     fi
 done
+
+# Child groups write to files, so echo the failed tests into the job log like
+# the GPU smoke workflow does; the full logs stay in the artifact.
+print_failed_test_logs() {
+    local group="$1"
+    local summary="${LOG_DIR}/${group}/summary.log"
+    local failed_log_lines=300
+    local id logfile
+    if [[ ! -f "${summary}" ]]; then
+        warn "Missing ${group} summary log; last ${failed_log_lines} lines of ${LOG_DIR}/${group}.log follow"
+        tail -n "${failed_log_lines}" "${LOG_DIR}/${group}.log"
+        return 0
+    fi
+    echo "::group::${summary}"
+    cat "${summary}"
+    echo "::endgroup::"
+    while read -r id; do
+        logfile="${LOG_DIR}/${group}/test_${id}.log"
+        if [[ ! -f "${logfile}" ]]; then
+            warn "Missing ${group} test log: ${logfile}"
+            continue
+        fi
+        echo "::group::${logfile} (last ${failed_log_lines} lines)"
+        tail -n "${failed_log_lines}" "${logfile}"
+        echo "::endgroup::"
+    done < <(awk '$2 == "FAIL" { print $1 }' "${summary}")
+}
+if [[ "${failed}" -ne 0 ]]; then
+    echo "===== NPU smoke logs (failed tests only) ====="
+    for group in "${failed_groups[@]}"; do
+        print_failed_test_logs "${group}"
+    done
+fi
 exit "${failed}"

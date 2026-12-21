@@ -157,8 +157,12 @@ run_test() {
 
     set +e
     "$@" 2>&1 | tee "${logfile}"
-    local rc="${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}" tee_rc="${PIPESTATUS[1]}"
     set -e
+    if [[ "${tee_rc}" -ne 0 ]]; then
+        fail "[${id}] Unable to write test log: tee exit=${tee_rc}"
+        [[ "${rc}" -ne 0 ]] || rc="${tee_rc}"
+    fi
 
     local end_ts; end_ts="$(date +%s)"
     local elapsed=$(( end_ts - start_ts ))
