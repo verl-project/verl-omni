@@ -61,6 +61,7 @@ def _diffusion_worker(run_agent_loop: Callable):
     worker.background_tasks = set()
     worker._closing = False
     worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
     worker.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": "colocate_async", "sampler": {}}}})
     worker.rollout_config = SimpleNamespace(n=1, val_kwargs=SimpleNamespace(n=1))
     worker.async_reward_client = None

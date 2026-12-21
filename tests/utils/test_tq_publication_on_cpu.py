@@ -97,6 +97,7 @@ def _make_worker(
     worker._closing = False
     worker._fatal_reward_error = None
     worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
     worker.rollout_config = SimpleNamespace(n=n, val_kwargs=SimpleNamespace(n=n, seed=0))
     worker.async_reward_client = SimpleNamespace(requires_drain=named) if named else None
     worker.config = OmegaConf.create(
@@ -465,7 +466,7 @@ async def test_rows_are_cleared_when_prompt_leaves_before_commit(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_orphan_row_clear_is_retried_until_teardown(monkeypatch):
+async def test_failed_orphan_row_clear_is_retried_and_flushed_at_teardown(monkeypatch):
     fake_tq = FakeTQClient().install(monkeypatch)
     clear_samples = fake_tq.async_clear_samples
     failures_left = 2.0
@@ -485,23 +486,33 @@ async def test_failed_orphan_row_clear_is_retried_until_teardown(monkeypatch):
         return _output(step=1)
 
     worker = _make_worker(prompt_removed_mid_rollout, n=2)
+    stuck_worker = _make_worker(prompt_removed_mid_rollout, n=2)
     try:
         fake_tq.seed_prompt("p1", step=1)
         await _run(worker, "p1", step=1)
         assert _rows(fake_tq, "p1") == ["p1_0_0", "p1_1_0"] and len(worker.background_tasks) == 1
         await _bounded(asyncio.gather(*worker.background_tasks))
-        assert _rows(fake_tq, "p1") == [] and failures_left == 0
+        assert _rows(fake_tq, "p1") == [] and failures_left == 0 and not worker._orphaned_rows
 
         fake_tq.seed_prompt("p2", step=1)
         failures_left = float("inf")
         await _run(worker, "p2", step=1)
         assert len(worker.background_tasks) == 1
+        failures_left = 0
         await _bounded(worker.close_reward_streaming())
-        assert not worker.background_tasks and _rows(fake_tq, "p2") == ["p2_0_0", "p2_1_0"]
+        assert not worker.background_tasks and _rows(fake_tq, "p2") == [] and not worker._orphaned_rows
+
+        fake_tq.seed_prompt("p3", step=1)
+        failures_left = float("inf")
+        await _run(stuck_worker, "p3", step=1)
+        with pytest.raises(RuntimeError, match=r"orphaned rows: \[\('train', \('p3_0_0', 'p3_1_0'\)\)\]"):
+            await _bounded(stuck_worker.close_reward_streaming())
+        assert not stuck_worker.background_tasks and _rows(fake_tq, "p3") == ["p3_0_0", "p3_1_0"]
     finally:
-        for bg_task in tuple(worker.background_tasks):
-            bg_task.cancel()
-        await _bounded(asyncio.gather(*tuple(worker.background_tasks), return_exceptions=True))
+        for w in (worker, stuck_worker):
+            for bg_task in tuple(w.background_tasks):
+                bg_task.cancel()
+            await _bounded(asyncio.gather(*tuple(w.background_tasks), return_exceptions=True))
 
 
 @pytest.mark.asyncio

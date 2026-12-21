@@ -140,6 +140,7 @@ def _bare_tq_worker(*, trainer_mode: str = "colocate_async", **config: object):
     worker._closing = False
     worker._fatal_reward_error = None
     worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
     worker.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": trainer_mode, "sampler": {}}}, **config})
     return worker
 

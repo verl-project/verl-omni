@@ -70,6 +70,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         self._unresolved_publications: dict[
             tuple[str, str], tuple[PromptPublication | None, tuple[str, ...], bool]
         ] = {}
+        self._orphaned_rows: set[tuple[str, tuple[str, ...]]] = set()
 
     def raise_if_reward_failed(self) -> None:
         """Surface fatal background scoring errors at the trainer's sampling boundary."""
@@ -94,10 +95,18 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 cancel = step_cancel
             if resolved:
                 self._unresolved_publications.pop(key, None)
+        for partition_id, keys in list(self._orphaned_rows):
+            _res, err, step_cancel = await settle_owned(tq.async_kv_clear(keys=list(keys), partition_id=partition_id))
+            if err is None:
+                self._orphaned_rows.discard((partition_id, keys))
+            else:
+                logger.warning("Teardown failed to clear orphaned rows %s in partition=%s: %s", keys, partition_id, err)
+            if cancel is None and step_cancel is not None:
+                cancel = step_cancel
         return cancel
 
     async def close_reward_streaming(self) -> None:
-        """Cancel unfinished prompts, drain reward work, and flush unresolved failure aborts."""
+        """Cancel unfinished prompts, drain reward work, and flush unresolved aborts and orphaned row clears."""
         self._closing = True
         tasks = tuple(self.background_tasks)
         for task in tasks:
@@ -127,10 +136,10 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 cancel = flush_cancel
             if cancel is not None and not failed:
                 raise cancel
-            if self._unresolved_publications and not failed:
+            if (self._unresolved_publications or self._orphaned_rows) and not failed:
                 raise RuntimeError(
                     "Unresolved TransferQueue prompt publications at worker teardown: "
-                    f"{sorted(self._unresolved_publications)}"
+                    f"{sorted(self._unresolved_publications)}; orphaned rows: {sorted(self._orphaned_rows)}"
                 )
 
     async def close(self):
@@ -293,8 +302,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         if err is not None:
             raise err
 
-    @staticmethod
-    async def _retry_orphaned_row_clear(keys: tuple[str, ...], partition_id: str) -> None:
+    async def _retry_orphaned_row_clear(self, keys: tuple[str, ...], partition_id: str) -> None:
         delay = 0.05
         while True:
             await asyncio.sleep(delay)
@@ -302,6 +310,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             if cancel is not None:
                 raise cancel
             if err is None:
+                self._orphaned_rows.discard((partition_id, keys))
                 return
             logger.warning("Retry failed to clear orphaned rows %s in partition=%s: %s", keys, partition_id, err)
             delay = min(1.0, delay * 2.0)
@@ -447,6 +456,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                     logger.warning(
                         "Failed to clear orphaned rows %s in partition=%s: %s", pending_keys, partition_id, err
                     )
+                    self._orphaned_rows.add((partition_id, tuple(pending_keys)))
                     if cancel is None and not self._closing:
                         task = asyncio.create_task(self._retry_orphaned_row_clear(tuple(pending_keys), partition_id))
                         self.background_tasks.add(task)

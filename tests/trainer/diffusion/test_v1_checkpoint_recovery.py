@@ -271,6 +271,7 @@ def test_sealed_publication_commit_sample_and_abort_on_real_tq(initialized_tq):
         w._closing = False
         w._fatal_reward_error = None
         w._unresolved_publications = {}
+        w._orphaned_rows = set()
         w.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2, seed=0))
         w.async_reward_client = None
         w.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": mode, "sampler": {}}}})
