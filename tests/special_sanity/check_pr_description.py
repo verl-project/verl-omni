@@ -50,18 +50,55 @@ _BLOCK_PREFIX = re.compile(r"^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)")
 _FILLER = re.compile(r"^(?:[\W\d_]*|N/?A|TBD|&nbsp;|<br\s*/?>|<hr\s*/?>)$", re.IGNORECASE)
 
 
+_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+_NEW_BLOCK = re.compile(
+    r"^ {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-*+]\s|\d+[.)]\s|>|<[A-Za-z!/]|(?:-{3,}|\*{3,}|_{3,})\s*$)|^ {4}"
+)
+
+
+def _blank_code_spans(line: str) -> str:
+    """Return the line with each inline code span's content blanked, so markers inside it are ignored."""
+    return _CODE_SPAN.sub(lambda m: m.group(1) + " " * len(m.group(2)) + m.group(1), line)
+
+
 def _visible_text(line: str, in_comment: bool) -> tuple[str, bool]:
-    """Return the text of a line outside HTML comments, and whether a comment stays open after it."""
+    """Return the text of a line outside HTML comments, and whether a comment stays open after it.
+
+    Markers inside inline code spans are literal. Positions are computed on a copy with the code spans
+    blanked, which keeps them aligned with the original.
+    """
+    masked = _blank_code_spans(line)
     if in_comment:
-        if "-->" not in line:
+        closer = masked.find("-->")
+        if closer < 0:
             return "", True
-        line = line.split("-->", 1)[1]
-    while "<!--" in line:
-        before, _, rest = line.partition("<!--")
-        if "-->" not in rest:
-            return before, True
-        line = before + rest.split("-->", 1)[1]
-    return line, False
+        line, masked = line[closer + 3 :], masked[closer + 3 :]
+    while True:
+        opener = masked.find("<!--")
+        if opener < 0:
+            return line, False
+        closer = masked.find("-->", opener + 4)
+        if closer < 0:
+            return line[:opener], True
+        line = line[:opener] + line[closer + 3 :]
+        masked = masked[:opener] + masked[closer + 3 :]
+
+
+class _QuoteTracker:
+    """Blockquote paragraph state: a lazy continuation line renders inside the quote."""
+
+    def __init__(self) -> None:
+        self.open = False
+
+    def quoted(self, line: str) -> bool:
+        """True when the line renders inside a blockquote: a ``>`` line or its lazy continuation."""
+        if self.open:
+            if not line.strip() or _NEW_BLOCK.match(line):
+                self.open = False
+            else:
+                return True
+        self.open = bool(_BLOCKQUOTE.match(line))
+        return self.open
 
 
 class _FenceTracker:
@@ -81,12 +118,11 @@ class _FenceTracker:
             _visible, self.in_comment = _visible_text(line, True)
             return False
         match = _FENCE.match(line)
-        if match is None:
-            if self.closer is None and "<!--" in line:
+        delimiter, info = ("", "") if match is None else (match.group(1), match.group(2))
+        malformed = delimiter.startswith("`") and "`" in info
+        if match is None or malformed:
+            if self.closer is None:
                 _visible, self.in_comment = _visible_text(line, False)
-            return False
-        delimiter, info = match.group(1), match.group(2)
-        if delimiter.startswith("`") and "`" in info:
             return False
         if self.closer is None:
             self.closer = re.compile(rf"^ {{0,3}}{re.escape(delimiter[0])}{{{len(delimiter)},}}\s*$")
@@ -165,7 +201,11 @@ def _is_content(line: str) -> bool:
 
 
 def _content_lines(
-    lines: Iterable[str], template_lines: list[str], stop_level: int = 0, label_template: Template | None = None
+    lines: Iterable[str],
+    template_lines: list[str],
+    stop_level: int = 0,
+    label_template: Template | None = None,
+    in_comment: bool = False,
 ) -> list[str]:
     """Return the content lines of a section.
 
@@ -178,18 +218,20 @@ def _content_lines(
     """
     content: list[str] = []
     fence = _FenceTracker()
+    fence.in_comment = in_comment
+    quote = _QuoteTracker()
     for raw in lines:
         was_in_comment = fence.in_comment
         if fence.update(raw):
             continue
-        if was_in_comment or ("<!--" in raw and not fence.fenced):
+        if was_in_comment or ("<!--" in _blank_code_spans(raw) and not fence.fenced):
             raw = _visible_text(raw, was_in_comment)[0]
         text = raw.strip()
         if fence.fenced:
             if text and text not in template_lines:
                 content.append(text)
             continue
-        if not text:
+        if quote.quoted(raw) or not text:
             continue
         heading = _HEADING.match(raw)
         if heading and len(heading.group(1)) <= stop_level:
@@ -297,15 +339,18 @@ def _line_text(line: str, template: Template) -> str:
     return _statement_text(heading.group(2) if heading else line, template)
 
 
-def _section_has_content(lines: list[str], label_index: int, template: Template) -> bool:
+def _section_has_content(lines: list[str], label_index: int, template: Template, in_comment: bool = False) -> bool:
     """True when the lines after a label or heading hold content.
 
-    The scan stops at the next heading of the same or a shallower level.
+    The scan starts inside a comment when the label opened one, and stops at the next heading of the
+    same or a shallower level.
     """
     label = _HEADING.match(lines[label_index])
     level = len(label.group(1)) if label else 7
     following = lines[label_index + 1 :]
-    return bool(_content_lines(following, template.test_lines, stop_level=level, label_template=template))
+    return bool(
+        _content_lines(following, template.test_lines, stop_level=level, label_template=template, in_comment=in_comment)
+    )
 
 
 def has_ai_statement(body, template: Template) -> bool:
@@ -315,20 +360,21 @@ def has_ai_statement(body, template: Template) -> bool:
     """
     lines = body.splitlines()
     fence = _FenceTracker()
+    quote = _QuoteTracker()
     for index, raw in enumerate(lines):
         was_in_comment = fence.in_comment
         if fence.update(raw) or fence.fenced:
             continue
-        if was_in_comment or ("<!--" in raw and not fence.fenced):
+        if was_in_comment or ("<!--" in _blank_code_spans(raw) and not fence.fenced):
             raw = _visible_text(raw, was_in_comment)[0]
         line = raw.strip()
-        if not line or _BLOCKQUOTE.match(line):
+        if quote.quoted(raw) or not line:
             continue
         text = _line_text(line, template)
         if not text:
             continue
         if _AI_LABEL_ONLY.fullmatch(text.strip(_LABEL_TRIM)):
-            if _section_has_content(lines, index, template):
+            if _section_has_content(lines, index, template, in_comment=fence.in_comment):
                 return True
         elif _AI_STATEMENT.search(text):
             return True

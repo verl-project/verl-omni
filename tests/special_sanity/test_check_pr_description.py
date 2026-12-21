@@ -23,6 +23,7 @@ from check_pr_description import (
     Template,
     check_pr_description,
     evidence_content,
+    has_ai_statement,
     load_template,
     overview_content,
 )
@@ -268,6 +269,8 @@ def test_structural_markup_alone_is_not_test_evidence(test_section: str) -> None
         "## AI assistance\n\n<!-- hidden\nstill hidden -->\nClaude wrote it.\n",
         "Claude wrote it. <!-- unclosed\n",
         "<!-- a --> Claude wrote it. <!-- b\n-->",
+        "`<!--` is literal syntax; Claude wrote the tests.",
+        "> Quoted template note\n\nClaude wrote the tests.",
     ],
 )
 def test_ai_statement_forms_that_pass(ai: str) -> None:
@@ -313,6 +316,8 @@ def test_an_ai_statement_appended_to_the_ticked_checklist_item_passes() -> None:
         "<!--\nClaude wrote the tests.\n-->",
         "<!-- Claude wrote the tests",
         "plain text <!-- Claude wrote the tests",
+        "> Quoted template note\nClaude wrote the tests.",
+        "> **AI assistance**\nClaude wrote the tests.",
         "1. AI assistance",
         "(AI assistance)",
         "### AI assistance\n\n---\n\nN/A\n\n**AI assistance**",
@@ -326,6 +331,19 @@ def test_ai_statement_forms_that_fail(ai: str) -> None:
     template = _template()
     with pytest.raises(PRDescriptionError, match="AI assistance"):
         check_pr_description(_body(template, ai=ai), template)
+
+
+def test_a_label_that_opens_a_comment_does_not_count_its_hidden_lines() -> None:
+    template = _template()
+    body = _body(template, ai="**AI assistance** <!--\nClaude wrote the tests.\n-->")
+    with pytest.raises(PRDescriptionError, match="AI assistance"):
+        check_pr_description(body, template)
+
+
+def test_a_comment_opened_on_a_malformed_fence_line_is_tracked() -> None:
+    template = _template()
+    body = _body(template, ai="```bad` <!-- hidden\nClaude wrote the tests.\n-->")
+    assert has_ai_statement(body, template) is False
 
 
 def test_a_lowercased_restated_checklist_item_is_not_a_statement() -> None:
