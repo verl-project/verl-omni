@@ -167,6 +167,8 @@ def make_gen(case):
 def make_engine(model, optimizer, reference, ref_optimizer, config, rank, device, micro_size, gen):
     engine = SimpleNamespace(
         model_config={"composite_mode": "bagel_corl"},
+        aux_optimizers={},
+        raise_on_non_finite_optimizer_step=False,
         module=model,
         scheduler=None,
         optimizer=optimizer,
@@ -177,7 +179,12 @@ def make_engine(model, optimizer, reference, ref_optimizer, config, rank, device
         prepare_model_inputs=lambda **kwargs: ({}, {}),
         is_mp_src_rank_with_outputs=lambda: True,
     )
-    for name in ("optimizer_zero_grad", "_run_forward_backward_batch", "postprocess_batch_func"):
+    for name in (
+        "optimizer_zero_grad",
+        "_optimizer_step_impl",
+        "_run_forward_backward_batch",
+        "postprocess_batch_func",
+    ):
         setattr(engine, name, MethodType(getattr(engine_impl.DiffusersFSDPEngine, name), engine))
     engine._reslice_per_row_non_tensors = engine_impl.DiffusersFSDPEngine._reslice_per_row_non_tensors
     for name in ("forward_backward_batch", "forward_step", "prepare_model_outputs"):

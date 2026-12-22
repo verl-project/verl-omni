@@ -553,7 +553,7 @@ def run_composite_forward_backward(
     if mode == "empty":
         return {"model_output": {}, "loss": [], "metrics": {"gen/skipped_no_groups": [1.0]}}
 
-    if has_und and (forward_only or ("old_log_probs" in data.keys() and "advantages" in data.keys())):
+    if has_und:
         parts.append(run_und_token_forward_backward(engine, data, loss_function, forward_only))
         if not forward_only:
             parts[-1]["metrics"]["actor/und/grad_norm"] = Metric(
@@ -675,7 +675,16 @@ def _bounded_sender(deadline, **kwargs):
     return BoundedSender(**kwargs)
 
 
-async def _finish_weight_transfer(weights, transfer):
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("UND publication deadline exceeded")
+    return remaining
+
+
+async def _finish_weight_transfer(weights, transfer, deadline):
+    from datetime import timedelta
+
     failed = torch.ones((), dtype=torch.int32, device=get_device_id())
     try:
         if transfer is not None:
@@ -690,7 +699,10 @@ async def _finish_weight_transfer(weights, transfer):
             for _ in weights:
                 pass
         finally:
-            torch.distributed.all_reduce(failed)
+            _remaining(deadline)
+            work = torch.distributed.all_reduce(failed, async_op=True)
+            if not work.wait(timeout=timedelta(seconds=_remaining(deadline))):
+                raise TimeoutError("UND rank agreement timed out")
     if failed.item():
         raise RuntimeError("UND weight publication failed on another rank")
 
@@ -741,7 +753,14 @@ async def update_bagel_und_ar_weights(
             check_names.add(checksum_name)
 
         def _routed():
-            for name, tensor in per_tensor_param:
+            params = iter(per_tensor_param)
+            while True:
+                _remaining(deadline)
+                item = next(params, None)
+                if item is None:
+                    return
+                name, tensor = item
+                _remaining(deadline)
                 routed = route_actor_weight_for_und_ar(name)
                 if routed in check_names:
                     stats["checksums"][routed] = weight_fingerprint(tensor)
@@ -763,7 +782,7 @@ async def update_bagel_und_ar_weights(
             future = None
             if is_lead:
                 future = server_handle.publish_ipc_weights.remote(
-                    use_shm=use_shm, zmq_update_id=zmq_update_id, timeout_s=timeout_s
+                    use_shm=use_shm, zmq_update_id=zmq_update_id, timeout_s=_remaining(deadline)
                 )
             job_id = ray.get_runtime_context().get_job_id()
             sender = _bounded_sender(
@@ -777,14 +796,16 @@ async def update_bagel_und_ar_weights(
             with RLInsightLogger.trace_state("update_und_ar_weights", state_lane_id=f"rank_{self.rank}"):
                 await sender.async_send_weights(weights)
                 if future is not None:
-                    await asyncio.wait_for(future, timeout=max(0.0, deadline - time.monotonic()))
+                    await asyncio.wait_for(future, timeout=_remaining(deadline))
 
-        await _finish_weight_transfer(weights, transfer if rank in receiver_ranks else None)
+        await _finish_weight_transfer(weights, transfer if rank in receiver_ranks else None, deadline)
         if is_lead:
-            await asyncio.wait_for(
-                server_handle.commit_ipc_weights.remote(zmq_update_id, global_steps),
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
+            remaining = _remaining(deadline)
+            commit = server_handle.commit_ipc_weights.remote(zmq_update_id, global_steps)
+            try:
+                await asyncio.wait_for(commit, timeout=remaining)
+            except TimeoutError as exc:
+                raise TimeoutError("UND commit submitted but outcome unknown") from exc
         return stats if is_lead else None
 
     finally:

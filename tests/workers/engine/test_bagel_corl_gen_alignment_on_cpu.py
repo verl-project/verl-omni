@@ -242,6 +242,9 @@ def test_masked_nonfinite_transition_cannot_poison_loss(losses):
 def test_trajectory_padding_has_explicit_valid_mask_and_safe_timesteps(losses):
     rows = [
         {
+            "rollout_policy_version": t,
+            "rollout_replica_id": "worker",
+            "serving_provenance_verified": True,
             "rollout_log_probs": torch.zeros(t),
             "rm_score": 0.7,
             "gen_group_uid": "call",
@@ -254,6 +257,9 @@ def test_trajectory_padding_has_explicit_valid_mask_and_safe_timesteps(losses):
         for t in [1, 3]
     ]
     proto = losses["build_gen_flowgrpo_proto"](rows)
+    assert proto.non_tensor_batch["rollout_policy_version"].tolist() == [1, 3]
+    with pytest.raises(ValueError, match="observed serving"):
+        losses["build_gen_flowgrpo_proto"]([dict(rows[0], serving_provenance_verified=False)], require_provenance=True)
     assert proto.batch["gen_transition_valid"].tolist() == [[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
     assert (proto.batch["all_timesteps"] > 0).all()
     assert proto.batch["all_latents"].shape == (2, 4, 2)
@@ -611,3 +617,32 @@ def test_failed_buffer_handshake_unlinks_segment(monkeypatch):
         sender._cleanup()
     with pytest.raises(FileNotFoundError):
         SharedMemory(name=name)
+
+
+@pytest.mark.parametrize("missing", ["old_log_probs", "advantages"])
+def test_rejects_incomplete_und_training(losses, missing):
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.composite import run_composite_forward_backward
+
+    batch = TensorDict(
+        {key: torch.ones(1, 1) for key in ("input_ids", "advantages", "old_log_probs") if key != missing}, [1]
+    )
+    with pytest.raises(KeyError, match="old_log_probs and advantages"):
+        run_composite_forward_backward(SimpleNamespace(model_config={}), batch, None)
+
+
+async def test_und_agreement_is_bounded(losses, monkeypatch):
+    import time
+    from unittest.mock import Mock
+
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import composite
+
+    monkeypatch.setattr(composite, "get_device_id", lambda: "cpu")
+    work = Mock()
+    work.wait.return_value = False
+    monkeypatch.setattr(torch.distributed, "all_reduce", Mock(return_value=work))
+    with pytest.raises(TimeoutError, match="rank agreement"):
+        await composite._finish_weight_transfer(iter(()), None, time.monotonic() + 3)
+    assert 0 < work.wait.call_args.kwargs["timeout"].total_seconds() <= 3
+    with pytest.raises(TimeoutError, match="deadline exceeded"):
+        await composite._finish_weight_transfer(iter(()), None, 0)
+    torch.distributed.all_reduce.assert_called_once()
