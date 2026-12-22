@@ -397,6 +397,8 @@ def test_compute_score_pickscore_rebinds_batcher_across_event_loops(monkeypatch)
     assert first == {"score": 2.0, "pickscore_raw": 2.0}
     assert second == {"score": 5.0, "pickscore_raw": 5.0}
     assert second_batcher is not first_batcher
+    assert len(runtime._batchers) == 1
+    assert next(iter(runtime._batchers.values())) is second_batcher
 
 
 def test_compute_score_pickscore_isolates_concurrent_event_loops_across_threads(monkeypatch):

@@ -23,7 +23,6 @@ import gc
 import logging
 import os
 import threading
-import weakref
 from contextlib import nullcontext
 
 import aiohttp
@@ -54,9 +53,7 @@ class _PickScoreRuntime:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.inferencer: _PickScoreInferencer | None = None
-        self._batchers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, RequestBatcher] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._batchers: dict[asyncio.AbstractEventLoop, RequestBatcher] = {}
 
     def ensure_inferencer(self, device: str | None) -> "_PickScoreInferencer":
         if self.inferencer is None:
@@ -65,14 +62,20 @@ class _PickScoreRuntime:
                     self.inferencer = _PickScoreInferencer(device=device)
         return self.inferencer
 
+    def _evict_closed_batchers(self) -> None:
+        for closed_loop in [loop for loop in self._batchers if loop.is_closed()]:
+            del self._batchers[closed_loop]
+
     def current_batcher(self) -> RequestBatcher | None:
         loop = asyncio.get_running_loop()
         with self._lock:
+            self._evict_closed_batchers()
             return self._batchers.get(loop)
 
     def loop_batcher(self, score_batch) -> RequestBatcher:
         loop = asyncio.get_running_loop()
         with self._lock:
+            self._evict_closed_batchers()
             batcher = self._batchers.get(loop)
             if batcher is None:
                 batcher = RequestBatcher(score_batch, max_batch_size=_MAX_BATCH_SIZE)
