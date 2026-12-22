@@ -25,6 +25,7 @@ import io
 import json
 import math
 import pickle
+from typing import NoReturn
 
 import aiohttp
 import torch
@@ -108,12 +109,19 @@ async def _post_with_retries(
     raise RuntimeError(f"GenEval scoring failed after {max_retries + 1} attempts: {last_error}") from last_error
 
 
+class _GenEvalUnpickler(pickle.Unpickler):
+    """GenEval replies need no class or function lookups."""
+
+    def find_class(self, module: str, name: str) -> NoReturn:
+        raise pickle.UnpicklingError("Global references are forbidden in GenEval replies")
+
+
 def _read_geneval_reply(body: bytes) -> tuple[float, float]:
     """Read one image's partial score and strict 0/1 result from the server's pickled reply."""
     try:
-        reply = pickle.loads(body)  # only for a server we run ourselves; unpickling can run code
+        reply = _GenEvalUnpickler(io.BytesIO(body)).load()
     except (pickle.UnpicklingError, EOFError) as error:
-        raise RuntimeError("GenEval server reply is not pickled data") from error
+        raise RuntimeError("GenEval server reply is not pickled data or contains global references") from error
     if not isinstance(reply, dict):
         raise RuntimeError(f"GenEval server reply must be a dict, got {type(reply).__name__}")
     values = []

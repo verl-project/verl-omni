@@ -228,6 +228,13 @@ def test_read_reply_rejects_malformed_bodies(body, reason):
         _read_geneval_reply(body)
 
 
+@pytest.mark.parametrize("reference", [len, range])
+def test_read_reply_rejects_globals_in_unused_fields(reference):
+    body = pickle.dumps({"scores": [0.5], "strict_rewards": [0.0], "extra": reference})
+    with pytest.raises(RuntimeError, match="global reference"):
+        _read_geneval_reply(body)
+
+
 def test_read_reply_keeps_negative_partial_scores():
     # Finding 5 of 2 requested objects scores 1 - |2 - 5| / 2 = -0.5; Flow-GRPO trains on it unchanged.
     assert _read_geneval_reply(_reply(-0.5, 0.0)) == (-0.5, 0.0)
