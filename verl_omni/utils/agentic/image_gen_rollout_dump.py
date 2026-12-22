@@ -43,12 +43,16 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-_TOOL_CALL_PAT = (
+_TOOL_CALL_RE = re.compile(
     r"<tool_call>\s*(?:\{.*?\"name\"\s*:\s*\"[^\"]+\".*?\}|"
-    r"<function=[^>\s]+\s*>.*?</function>)\s*</tool_call>"
+    r"<function=[^>\s]+\s*>.*?</function>)\s*</tool_call>",
+    flags=re.IGNORECASE | re.DOTALL,
 )
-_EXECUTED_TOOL_RESPONSE_PAT = r"\bagentic_(?:tool|reflect|judge)\s+ok=[01]\b"
-_IMAGE_PATH_IN_OBS_PAT = r"path=((?:/|[A-Za-z]:\\)[^\s\"']+\.(?:png|jpg|jpeg|webp))"
+_EXECUTED_TOOL_RESPONSE_RE = re.compile(r"\bagentic_(?:tool|reflect|judge)\s+ok=[01]\b", flags=re.IGNORECASE)
+_IMAGE_PATH_IN_OBS_RE = re.compile(
+    r"path=((?:/|[A-Za-z]:\\)[^\s\"']+\.(?:png|jpg|jpeg|webp))",
+    flags=re.IGNORECASE,
+)
 _SAMPLE_RELPATH_RE = re.compile(r"sample_(.+?)(?:\.(\d+))?$")
 
 
@@ -291,31 +295,17 @@ def _build_trajectory_payload(
         "rollout_turns": ordered_turns,
         "image_paths": image_paths,
         "image_paths_in_obs": sorted(
-            {
-                m.group(1)
-                for turn in ordered_turns
-                for m in re.finditer(
-                    _IMAGE_PATH_IN_OBS_PAT,
-                    turn.get("turn_obs") or "",
-                    flags=re.IGNORECASE,
-                )
-            }
+            {m.group(1) for turn in ordered_turns for m in _IMAGE_PATH_IN_OBS_RE.finditer(turn.get("turn_obs") or "")}
         ),
         "num_tool_calls_executed": sum(
-            len(re.findall(_EXECUTED_TOOL_RESPONSE_PAT, turn.get("turn_obs") or "", flags=re.IGNORECASE))
-            for turn in ordered_turns
+            len(_EXECUTED_TOOL_RESPONSE_RE.findall(turn.get("turn_obs") or "")) for turn in ordered_turns
         ),
         "num_policy_tokens": sum(int(turn.get("policy_tokens") or 0) for turn in ordered_turns),
         "num_injected_cue_turns": sum(1 for turn in ordered_turns if turn.get("injected_cue")),
         "num_forced_tool_calls": 0,
-        "num_voluntary_tool_calls": sum(
-            len(re.findall(_TOOL_CALL_PAT, turn.get("decode") or "", flags=re.IGNORECASE | re.DOTALL))
-            for turn in ordered_turns
-        ),
-        "num_voluntary_hermes": sum(
-            len(re.findall(_TOOL_CALL_PAT, turn.get("decode") or "", flags=re.IGNORECASE | re.DOTALL))
-            for turn in ordered_turns
-        ),
+        "num_voluntary_tool_calls": sum(len(_TOOL_CALL_RE.findall(turn.get("decode") or "")) for turn in ordered_turns),
+        # Legacy field name retained for downstream dashboards.
+        "num_voluntary_hermes": sum(len(_TOOL_CALL_RE.findall(turn.get("decode") or "")) for turn in ordered_turns),
     }
 
 

@@ -25,9 +25,6 @@ from verl.workers.rollout.router import GlobalRequestLoadBalancer
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-# Conservative default so shutdown / persistent failures cannot loop forever.
-DEFAULT_MAX_RETRIES = 50
-DEFAULT_RETRY_WAIT_S = 1.0
 DEFAULT_REQUEST_TIMEOUT_S = 1800.0
 
 
@@ -65,8 +62,9 @@ class DiffusionWholeSampleRetryLLMServerClient(LLMServerClient):
     def __init__(
         self,
         *args,
-        max_retries: int = DEFAULT_MAX_RETRIES,
-        retry_wait_s: float = DEFAULT_RETRY_WAIT_S,
+        # Conservative default so shutdown / persistent failures cannot loop forever.
+        max_retries: int = 50,
+        retry_wait_s: float = 1.0,
         only_hybrid: bool = False,
         request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
         **kwargs,

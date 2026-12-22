@@ -32,8 +32,6 @@ from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
 H3_VIDEO_SHIFT = 12.0
 H3_AUDIO_SHIFT = 3.0
-H3_VIDEO_LOG_PROB_WEIGHT = 0.5
-H3_AUDIO_LOG_PROB_WEIGHT = 0.5
 
 H3_VIDEO_WIDTH = VIDEO_ROW_WIDTH
 H3_AUDIO_WIDTH = AUDIO_ROW_WIDTH
@@ -125,8 +123,8 @@ def combine_log_probs(
     video_log_prob: torch.Tensor,
     audio_log_prob: torch.Tensor,
     *,
-    video_weight: float = H3_VIDEO_LOG_PROB_WEIGHT,
-    audio_weight: float = H3_AUDIO_LOG_PROB_WEIGHT,
+    video_weight: float = 0.5,
+    audio_weight: float = 0.5,
 ) -> torch.Tensor:
     """Combine per-modality mean log densities using explicit H3 weights."""
     return video_weight * video_log_prob + audio_weight * audio_log_prob

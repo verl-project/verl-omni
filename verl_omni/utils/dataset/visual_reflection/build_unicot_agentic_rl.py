@@ -70,12 +70,7 @@ from verl_omni.utils.dataset.visual_reflection.unicot_breakdown import (
     parse_unicot_breakdown_record,
 )
 
-REFLECT_ABILITY = "agentic_generate_self_reflect"
-PLAN_ABILITY = "agentic_plan_generate"
 REFLECT_DATA_SOURCE = "unicot_reflection"
-BREAKDOWN_DATA_SOURCE = "unicot_breakdown"
-# Parquet data_source follows task_type. Hub corpus stays on extra_info.unicot_source.
-PLAN_DATA_SOURCE = BREAKDOWN_DATA_SOURCE
 REWARD_DIMS = ("reflect", "plan", "format", "tool", "result", "improve")
 MANIFEST_ID = "agentic_rl_unicot_v1"
 PLAN_REFERENCE_TRANSFORM = "delta_part_v1"
@@ -149,11 +144,6 @@ Always generate before judging, judge before deciding, and use no other tools.
 The brevity note on the user turn bounds your private thinking and your reflection
 only — never let it shorten or water down a diffusion prompt."""
 
-_BREVITY_SUFFIX = (
-    " Keep any private thinking to one short paragraph; do not repeat the request, "
-    "and keep the final reflection concise (≤4 sentences)."
-)
-
 
 class _TextOnlyImageResolver:
     """Validate reflection structure without materializing source image archives."""
@@ -182,7 +172,11 @@ class _TextOnlyImageResolver:
 
 def _with_brevity(prompt: str) -> str:
     """Append the agent's response-length guidance to a source prompt."""
-    return f"{prompt.rstrip()}{_BREVITY_SUFFIX}"
+    brevity_suffix = (
+        " Keep any private thinking to one short paragraph; do not repeat the request, "
+        "and keep the final reflection concise (≤4 sentences)."
+    )
+    return f"{prompt.rstrip()}{brevity_suffix}"
 
 
 def _env_weight(dim: str) -> float:
@@ -416,12 +410,13 @@ def _build_parquet_row(row: dict[str, Any], *, split: str, index: int) -> dict[s
     prompt = row["prompt_text"]
     is_plan = row["task_type"] == "plan"
     return {
-        "data_source": (PLAN_DATA_SOURCE if is_plan else REFLECT_DATA_SOURCE),
+        # Parquet data_source follows task_type. Hub corpus stays on extra_info.unicot_source.
+        "data_source": ("unicot_breakdown" if is_plan else REFLECT_DATA_SOURCE),
         "prompt": [
             {"role": "system", "content": PLAN_SYSTEM_PROMPT if is_plan else REFLECT_SYSTEM_PROMPT},
             {"role": "user", "content": _with_brevity(prompt)},
         ],
-        "ability": PLAN_ABILITY if is_plan else REFLECT_ABILITY,
+        "ability": "agentic_plan_generate" if is_plan else "agentic_generate_self_reflect",
         "reward_model": {"style": "rule", "ground_truth": dict(row["ground_truth"])},
         "extra_info": {
             "split": split,

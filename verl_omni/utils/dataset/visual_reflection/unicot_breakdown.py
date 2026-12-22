@@ -34,7 +34,6 @@ from typing import Any
 from .contracts import RejectionReason, VisualReflectionDataError, require_nonempty_text
 
 UNICOT_BREAKDOWN_DATASET_ID = "Fr0zencr4nE/UniCoT-Breakdown-3K"
-UNICOT_BREAKDOWN_PARSER_VERSION = "subtask_structure_v1"
 DEFAULT_NO_BREAKDOWN_SENTINEL = "No breakdown needed."
 MAX_SUBTASK_SLOTS = 3
 
@@ -55,7 +54,7 @@ class UniCoTBreakdownRecord:
 def breakdown_converter_config() -> dict[str, Any]:
     """Return versioned parser settings suitable for a data manifest."""
     return {
-        "unicot_breakdown_parser": UNICOT_BREAKDOWN_PARSER_VERSION,
+        "unicot_breakdown_parser": "subtask_structure_v1",
         "unicot_breakdown_no_breakdown_sentinel": _normalize_sentinel(DEFAULT_NO_BREAKDOWN_SENTINEL),
         "unicot_breakdown_max_subtask_slots": MAX_SUBTASK_SLOTS,
     }
