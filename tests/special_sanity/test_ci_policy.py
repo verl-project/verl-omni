@@ -514,11 +514,30 @@ def test_pull_request_target_workflows_stay_on_the_base_branch(workflow: str) ->
     """A pull_request_target token acts for the base repo: run base code only, behind a label gate."""
     doc = _workflow(workflow)
     assert "pull_request_target" in doc["on"]
+    events = doc["on"]["pull_request_target"]["types"]
+    label_cases = [
+        ((), False),
+        (("bug",), False),
+        (("auto-lint",), True),
+        (("ready-for-ci",), True),
+        (("ci-core", "bug"), True),
+        (("L3-nightly-ci",), True),
+    ]
     for name, job in doc["jobs"].items():
-        assert "labels" in job.get("if", ""), f"{workflow}:{name} runs without a label"
+        gate = job.get("if")
+        assert gate, f"{workflow}:{name} has no label gate"
+        for action in events:
+            for labels, expected in label_cases:
+                assert _eval_gha_if(gate, action=action, labels=labels) is expected, (
+                    f"{workflow}:{name} gate is {expected} for action={action} labels={labels}"
+                )
         for step in job.get("steps", []):
             if str(step.get("uses", "")).startswith("actions/checkout"):
-                assert "ref" not in step.get("with", {}), f"{workflow}:{name} would check out the pull request head"
+                with_block = step.get("with", {})
+                assert "ref" not in with_block, f"{workflow}:{name} would check out the pull request head"
+                assert with_block.get("repository") in (None, "${{ github.repository }}"), (
+                    f"{workflow}:{name} would check out a repository other than the base"
+                )
 
 
 def test_lint_workflow_runs_fast_native_sanity_hooks() -> None:
