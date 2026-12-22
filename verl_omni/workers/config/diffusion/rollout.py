@@ -101,6 +101,10 @@ class DiffusionPipelineConfig(BaseConfig):
     cfg_renorm_min: float = 0.0
     cfg_interval: list[float] = field(default_factory=lambda: [0.0, 1.0])
 
+    def __post_init__(self):
+        if self.cfg_interval is None:
+            raise ValueError("cfg_interval cannot be null. Omit it to use [0.0, 1.0].")
+
 
 @dataclass
 class DiffusionARConfig(BaseConfig):

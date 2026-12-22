@@ -82,3 +82,15 @@ def test_diffusion_config_defaults_and_frozen_policy():
     with pytest.raises(ValueError, match="requires composite_mode"):
         DiffusionModelConfig(corl_no_optimizer_step=True)
     assert DiffusionPipelineConfig().cfg_interval == [0.0, 1.0]
+
+
+def test_pipeline_config_rejects_explicit_null_cfg_interval():
+    from hydra.errors import InstantiationException
+    from omegaconf import OmegaConf
+    from verl.utils.config import omega_conf_to_dataclass
+
+    config = OmegaConf.create(
+        "_target_: verl_omni.workers.config.diffusion.DiffusionPipelineConfig\ncfg_interval: null"
+    )
+    with pytest.raises(InstantiationException, match="cfg_interval cannot be null"):
+        omega_conf_to_dataclass(config)
