@@ -11,50 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bind diffusion V1 GEN hooks onto the Co-RL (Joint-Training) ``TaskRunnerV1`` owner.
-
-RFC: one job. ``OmniBagelCoRLTrainerSync`` is the PPO V1 owner.
-``PolicyGradientDiffusionTrainerV1`` methods run as a **lane** on the same
-``actor_rollout_wg`` / config. Never ``fit()``, never a second ``optimizer.step``.
-
-Import of ``trainer_base`` is deferred: some verl pins lack ``ReplayBufferAsync``.
-"""
+"""Bind the diffusion trainer hooks to the BAGEL generation lane."""
 
 from __future__ import annotations
 
 import copy
 from typing import Any
 
+from omegaconf import DictConfig, open_dict
+
 __all__ = ["DiffusionV1GenLane", "diffusion_v1_gen_hooks", "gen_norm_adv_by_std"]
 
 
-def _lane_config_with_gen_estimator(config: Any, gen_adv_estimator: str) -> Any:
+def _lane_config_with_gen_estimator(config: DictConfig, gen_adv_estimator: str) -> DictConfig:
     """Copy ``config`` with ``algorithm.adv_estimator`` set to the GEN estimator."""
     view = copy.deepcopy(config)
-    try:
-        from omegaconf import OmegaConf, open_dict
-
-        if OmegaConf.is_config(view):
-            with open_dict(view):
-                if view.get("algorithm") is None:
-                    view.algorithm = OmegaConf.create({})
-                view.algorithm.adv_estimator = gen_adv_estimator
-                gen_norm = gen_norm_adv_by_std(view.algorithm)
-                if gen_norm is not None:
-                    view.algorithm.norm_adv_by_std_in_grpo = gen_norm
-            return view
-    except ImportError:  # pragma: no cover - omegaconf is a hard dep in practice
-        pass
-
-    # Plain-namespace fallback (unit tests / non-Hydra owners).
-    algorithm = copy.copy(getattr(view, "algorithm", None))
-    if algorithm is None:
-        algorithm = copy.copy(view)
-    algorithm.adv_estimator = gen_adv_estimator
-    gen_norm = gen_norm_adv_by_std(algorithm)
-    if gen_norm is not None:
-        algorithm.norm_adv_by_std_in_grpo = gen_norm
-    view.algorithm = algorithm
+    with open_dict(view):
+        if view.get("algorithm") is None:
+            view.algorithm = {}
+        view.algorithm.adv_estimator = gen_adv_estimator
+        override = gen_norm_adv_by_std(view.algorithm)
+        if override is not None:
+            view.algorithm.norm_adv_by_std_in_grpo = override
     return view
 
 

@@ -27,15 +27,10 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import (
     fill_und_ar_sampling_params,
 )
 
-# The exact values that collapse this checkpoint: vLLM's untruncated decoding defaults,
-# which is also what ``verl``'s generic AR worker sends for ``repetition_penalty``.
 AS_TRAINED = dict(UNTRAINED_AR_SAMPLING)
 
 AR_KNOBS = tuple(UND_AR_SAMPLING_FALLBACK)
 
-# What the recipe's ``ROLLOUT_*`` knobs resolve to, and what
-# ``AgentLoopWorkerTQ.generate_sequences`` actually hands the UND route: the three AR knobs
-# from the config, plus the hardcoded ``repetition_penalty=1.0``.
 GENERIC_WORKER_PARAMS = {
     "temperature": 0.7,
     "top_p": 0.9,
@@ -137,11 +132,6 @@ def test_config_probe_returns_none_when_absent():
     assert config_sampling_value(OmegaConf.create({"temperature": 0.7}), "top_k") is None
     assert config_sampling_value(OmegaConf.create({"actor_rollout_ref": {"rollout": {}}}), "top_k") is None
     assert config_sampling_value(None, "temperature") is None
-
-
-# Call-site guards. The helper tests pin the contract; these drive the real ``generate``
-# with recording child clients, so deleting the fill from the routing path fails the
-# suite instead of silently restoring the as-trained collapse.
 
 
 def _dual_role_client_cls():

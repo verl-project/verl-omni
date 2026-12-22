@@ -11,13 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GEN FlowGRPO advantage for Bagel Co-RL (Joint-Training) (RFC flatten → GenAdv → composite update).
-
-UND token GRPO stays on verl V1 ``_compute_advantage``. This module is the GEN
-slice: same ``compute_advantage`` helper the diffusion trainers use, grouped by
-``gen_group_uid`` (the S seeds of one ``generate_image`` call) when S >= 2, and by
-task (``und_group_uid``: every image the N sibling episodes drew) when S == 1.
-"""
+"""Build FlowGRPO advantages for BAGEL generation trajectories."""
 
 from __future__ import annotations
 
@@ -36,11 +30,7 @@ __all__ = ["apply_gen_flowgrpo_advantage", "build_gen_flowgrpo_proto", "select_g
 def select_gen_advantages_for_step(
     micro_batch: Any, step: int, *, require_bagel_corl_gen: bool = False
 ) -> torch.Tensor:
-    """GEN timestep advantages: ``bagel_corl_gen['advantages'][:, step]`` only.
-
-    When ``require_bagel_corl_gen`` is True (Bagel Co-RL (Joint-Training) GEN engine path), refuse to
-    fall back to UND / poisoned ``micro_batch['advantages']``.
-    """
+    """Select the GEN advantage for this timestep from the tagged batch."""
     from verl.utils import tensordict_utils as tu
 
     lane = tu.get_non_tensor_data(micro_batch, "bagel_corl_lane", default=None)
@@ -221,11 +211,7 @@ def apply_gen_flowgrpo_advantage(
     global_std: bool = True,
     algo_config: Any = None,
 ) -> tuple[DataProto | None, dict[str, float]]:
-    """RFC GenAdv: FlowGRPO within each group of ``_flowgrpo_group_index``.
-
-    Returns ``(None, skip metrics)`` when there is no GEN view (``K=0``). Rows that
-    claim GEN without latents raise — refuse soft-skip of ``diffusion_loss``.
-    """
+    """Normalize advantages within each generation group."""
     metrics: dict[str, float] = {
         "gen/skipped_no_groups": 1.0,
         "gen/num_rows": 0.0,
@@ -249,7 +235,6 @@ def apply_gen_flowgrpo_advantage(
         global_std=global_std,
         config=algo_config,
     )
-    # Fold non-tensor traj metadata onto the batch so update_actor can materialize GEN.
     fold_gen_prompt_token_ids(proto)
     metrics["gen/skipped_no_groups"] = 0.0
     metrics["gen/num_usable_rows"] = float(len(proto))

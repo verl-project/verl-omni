@@ -179,16 +179,9 @@ class _BagelSchedulerAdapter:
         else:
             # No window: "noise on every step" is the legacy flow_grpo behaviour.
             in_window = True
-        # Always pass the *caller's* noise level explicitly, window or not.
-        # Leaving it implicit (only overriding inside a window) silently hands
-        # control to the inner scheduler's own default, which is
-        # ``noise_level=0.7`` -- so a caller asking for a deterministic decode
-        # (``noise_level=0.0``, e.g. validation) would get maximum SDE noise on
-        # every single step instead of an ODE rollout.
+        # Pass zero noise explicitly outside the SDE window.
         cur_noise_level = self._base_noise_level if in_window else 0.0
-        # A zero-noise step has no distribution to score: ``std_dev_t == 0`` makes
-        # the Gaussian log-prob ``0/0 -> nan`` (and its normalizer ``log(0)``).
-        # Never request log-probs on a step that injects no noise.
+        # Deterministic steps have no log probability.
         cur_return_logprobs = bool(self._base_return_logprobs and in_window and cur_noise_level > 0.0)
         kwargs = {
             **kwargs,
@@ -218,16 +211,7 @@ class _BagelSchedulerAdapter:
         return _AdapterStepOutput(prev_sample=prev_sample, log_prob=log_prob)
 
     def _sync_tp_sample(self, prev_sample: torch.Tensor, step: int) -> torch.Tensor:
-        """Make every tensor-parallel rank continue from TP rank 0's noisy sample.
-
-        Each TP rank runs the whole denoise loop and draws its own SDE noise. The
-        DiT's sharded attention/MLP all-reduce partial results computed from each
-        rank's *own* latent, so ranks whose noise differs feed mismatched inputs
-        into one forward and the decoded image comes out grainy (ODE steps are
-        deterministic and never diverge). Rank 0's sample, and therefore its
-        recorded log-prob, is left unchanged. Every rank must reach this call on
-        the same steps, which ``_tp_shared_sde_window`` guarantees.
-        """
+        """Synchronize the latent state across tensor-parallel ranks."""
         tp_group = _tp_tensor_parallel_group()
         if tp_group is None:
             return prev_sample
@@ -290,10 +274,6 @@ def _pick_sde_window(
 
     size = int(window_size)
     if num_denoise_steps is not None:
-        # ``setup_bagel_sigmas`` accepts ``num_steps=1`` for warmup runs, which
-        # leaves a single denoise step that *is* the terminal one; there is no
-        # earlier step to relocate the window to, so shrink to the only step
-        # rather than addressing none of them.
         size = min(size, max(int(num_denoise_steps) - 1, 1))
 
     if window_range is None:
@@ -327,13 +307,7 @@ def _tp_tensor_parallel_group():
 
 
 def _tp_shared_sde_window(sde_window: tuple[int, int]) -> tuple[int, int]:
-    """Use TP rank 0's SDE window on every tensor-parallel rank of the engine.
-
-    ``_pick_sde_window`` seeds from ``LOCAL_RANK``, which differs between the TP
-    workers of one engine. Each worker runs the full denoise loop, so differing
-    windows put noise on different steps per rank, the sharded DiT all-reduces
-    partial results computed from diverged latents, and the image comes out grainy.
-    """
+    """Share the SDE window across tensor-parallel ranks."""
     tp_group = _tp_tensor_parallel_group()
     if tp_group is None:
         return sde_window
@@ -360,9 +334,6 @@ class BagelPipelineWithLogProb(BagelPipeline):
         super().__init__(od_config=od_config, prefix=prefix)
         inner = FlowMatchSDEDiscreteScheduler()
         self.scheduler = _BagelSchedulerAdapter(inner)
-        # One-shot guard for ``_audit_und_sync``: the sync repeats every step, the
-        # verdict does not change.
-        self._und_sync_audited = False
         logger.info("BagelPipelineWithLogProb: SDE scheduler enabled for RL rollouts")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -389,63 +360,10 @@ class BagelPipelineWithLogProb(BagelPipeline):
         loaded: set[str] = set()
         if checkpoint_weights:
             loaded |= super().load_weights(checkpoint_weights)
-        accepted = set()
         for group in (actor_weights, und_head_weights):
             if group:
-                accepted.update(self.language_model.load_weights(group))
-        if actor_weights or und_head_weights:
-            loaded.update(accepted)
-            self._audit_und_sync(actor_weights + und_head_weights, accepted)
+                loaded.update(self.language_model.load_weights(group))
         return loaded
-
-    def _audit_und_sync(
-        self,
-        routed: list[tuple[str, torch.Tensor]],
-        accepted: set[str],
-    ) -> None:
-        """Report what the actor→AR weight sync actually wrote, once per process.
-
-        The sync is the only thing that rewrites the live UND replica, and it is
-        *silent*: ``BagelTransformer.load_weights`` logs a single
-        ``warning_once`` for every name it cannot place, so a systematically
-        mis-remapped sync (correct enqueue, wrong destination) leaves no trace in
-        the log at all -- the replica just starts emitting degenerate text and it
-        looks like a model-quality problem. This counts the damage and names the
-        parameters that the sync did *not* touch, so a partial or mis-targeted
-        remap is visible in one run instead of a bisect.
-
-        Args:
-            routed: ``(name, tensor)`` pairs handed to ``language_model.load_weights``.
-            accepted: the parameter names that loader reported as written.
-        """
-        if self._und_sync_audited:
-            return
-        self._und_sync_audited = True
-        try:
-            all_params = {name for name, _ in self.language_model.named_parameters()}
-        except Exception:  # pragma: no cover - audit must never break a rollout
-            return
-        untouched = sorted(all_params - set(accepted))
-        logger.info(
-            "und_sync_audit: routed=%d accepted=%d lm_params=%d untouched=%d lm_head_written=%s",
-            len(routed),
-            len(accepted),
-            len(all_params),
-            len(untouched),
-            sorted(n for n in accepted if "lm_head" in n) or "NO",
-        )
-        if untouched:
-            logger.info(
-                "und_sync_audit: %d param(s) left at their loaded checkpoint value, first 20: %s",
-                len(untouched),
-                untouched[:20],
-            )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "und_sync_audit: routed names (first 20): %s; accepted (first 20): %s",
-                [n for n, _ in routed][:20],
-                sorted(accepted)[:20],
-            )
 
     def _decode_token_prompt(self, token_ids: Any, *, native: bool = False) -> str | None:
         """Decode BAGEL token IDs to a cleaned prompt text string."""
@@ -542,37 +460,8 @@ class BagelPipelineWithLogProb(BagelPipeline):
             return_logprobs=logprobs,
         )
 
-        # The resolved window is the one number that separates a *bounded* SDE
-        # (noise + log-probs on a couple of mid-schedule steps, which later
-        # deterministic steps undo) from the ``_sde_window is None`` fallback,
-        # where ``_BagelSchedulerAdapter.step`` passes no overrides and the
-        # inner scheduler applies its own default ``noise_level=0.7`` to *every*
-        # step -- including the terminal sigma->0 step, where nothing can remove
-        # it again.  Report it once per request so a dropped ``sde_window_size``
-        # (e.g. an OpenAI body-param whitelist) is visible instead of showing up
-        # only as grainy rollout images.
         if noise_level > 0.0 and sde_window is None:
-            logger.warning(
-                "BagelPipelineWithLogProb: noise_level=%.3f but no SDE window "
-                "(sde_window_size=%r, sde_window_range=%r, denoise_steps=%d) -- falling back to "
-                "the scheduler default, i.e. noise on EVERY step including the terminal "
-                "sigma=0 step. That noise is never removed and is baked into the image. "
-                "Set rollout.algo.sde_window_size.",
-                noise_level,
-                sde_window_size,
-                sde_window_range,
-                num_denoise_steps,
-            )
-        else:
-            logger.info(
-                "BagelPipelineWithLogProb: noise_level=%.3f sde_window=%s sde_window_size=%r "
-                "sde_window_range=%r denoise_steps=%d",
-                noise_level,
-                sde_window,
-                sde_window_size,
-                sde_window_range,
-                num_denoise_steps,
-            )
+            logger.warning("No SDE window configured. Noise will affect every denoising step.")
 
         # vllm-omni >= 0.24 (#4509) matches official BAGEL: n schedule points, n-1 denoise steps.
         self._final_image_latent = None
@@ -594,20 +483,9 @@ class BagelPipelineWithLogProb(BagelPipeline):
             if traj_timesteps is not None:
                 traj_timesteps = traj_timesteps[begin:end]
             if traj_log_probs is not None:
-                # ... (see note below) only clamp when the engine handed back the whole
-                # per-step trajectory instead of the window-local vector.
                 _n_logp = int(traj_log_probs.shape[0]) if hasattr(traj_log_probs, "shape") else len(traj_log_probs)
                 if _n_logp > (end - begin):
-                    # ``latents`` / ``timesteps`` are recorded on *every* step, so they still
-                    # need this window slice.  ``log_probs`` does not: ``begin_forward`` above
-                    # gates ``return_logprobs`` to the window, so the scheduler returns a
-                    # log-prob only on in-window steps and the engine's vector is *already*
-                    # window-local (length ``end - begin``, aligned with ``traj_timesteps``).
-                    # Re-slicing it with the absolute ``[begin:end]`` would select nothing once
-                    # ``begin >= end - begin`` -- e.g. ``begin=3, end=5`` on a 2-element vector
-                    # -- emptying the GEN log-probs and dropping every GEN row downstream.
-                    # Keep the slice only as a guard for an engine that returns the full
-                    # per-step trajectory instead.
+                    # Latents and timesteps span the full trajectory. Log probabilities cover only the SDE window.
                     traj_log_probs = traj_log_probs[begin:end]
 
         # BAGEL trajectories are time-major; add a batch axis for training consumers.

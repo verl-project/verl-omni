@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bagel UND+GEN Co-RL (Joint-Training) actor surface: untied ``lm_head``, dual disjoint LoRA, UND log-probs.
-
-PR1 keeps one FSDP owner (``BagelForTraining`` + ``lm_head``) with two forwards:
-token-path UND causal log-probs and the existing GEN velocity / FlowGRPO path.
-"""
+"""BAGEL actor helpers for joint understanding and generation."""
 
 from __future__ import annotations
 
@@ -35,20 +31,11 @@ from verl_omni.pipelines.bagel_flow_grpo.bagel_model import (
     _map_checkpoint_to_training,
 )
 
-# Vocab chunk for the UND infer-pass entropy reduction: bounds the ``exp()`` transient so the
-# ``(B, L-1, V)`` log-prob grid is never duplicated in full on these memory-tight cards.
 _ENTROPY_VOCAB_CHUNK = 8192
 
 
 def und_categorical_entropy(log_probs: Tensor) -> Tensor:
-    """Token-level entropy of the categorical the log-probs describe.
-
-    Matches ``entropy_from_logits`` in verl's AR engine (``verl/verl/workers/utils/losses.py:60``
-    feeds the same quantity to ``ppo_loss``'s entropy bonus and the trainer publishes it beside
-    ``log_probs``). The vocab is reduced in chunks of ``_ENTROPY_VOCAB_CHUNK``: ``exp()`` over the
-    full vocab at once would add another ``(B, L-1, V)`` float32 transient on top of ``log_probs``,
-    which is exactly the kind of allocation that OOMed these cards before.
-    """
+    """Compute token entropy in vocabulary chunks to bound peak memory."""
     total = torch.zeros(log_probs.shape[:-1], dtype=log_probs.dtype, device=log_probs.device)
     for start in range(0, log_probs.shape[-1], _ENTROPY_VOCAB_CHUNK):
         block = log_probs[..., start : start + _ENTROPY_VOCAB_CHUNK]
@@ -56,7 +43,6 @@ def und_categorical_entropy(log_probs: Tensor) -> Tensor:
     return total
 
 
-# Text-path UND LoRA (never ``*_moe_gen``).
 UND_LORA_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
     "k_proj",
@@ -67,7 +53,6 @@ UND_LORA_TARGET_MODULES: tuple[str, ...] = (
     "mlp.down_proj",
 )
 
-# Generation-path LoRA (OCR / FlowGRPO list).
 GEN_LORA_TARGET_MODULES: tuple[str, ...] = (
     "q_proj_moe_gen",
     "k_proj_moe_gen",
@@ -82,19 +67,7 @@ DUAL_LORA_TARGET_MODULES: tuple[str, ...] = UND_LORA_TARGET_MODULES + GEN_LORA_T
 
 
 def validate_disjoint_lora_targets(target_modules: Iterable[str]) -> tuple[set[str], set[str]]:
-    """Fail if UND and GEN LoRA target sets overlap.
-
-    Args:
-        target_modules: PEFT ``target_modules`` list from config.
-
-    Returns:
-        ``(und_selected, gen_selected)`` subsets of the known target lists.
-
-    Raises:
-        ValueError: A non-sequence value, an overlap, or a name that is neither UND nor GEN."""
-    # A bare string is iterable, so "all-linear" (the shared model-config default) would
-    # be sliced into characters and reported as unknown names. The dual-lane split is
-    # only expressible as an explicit list, so reject the string up front.
+    """Reject overlapping understanding and generation LoRA targets."""
     if isinstance(target_modules, str):
         raise ValueError(
             "Bagel CoRL LoRA target_modules must be an explicit list of module names, got the "
@@ -116,13 +89,7 @@ def validate_disjoint_lora_targets(target_modules: Iterable[str]) -> tuple[set[s
 
 
 def dual_lora_param_groups(module: nn.Module, *, lr_gen: float | None = None) -> list[dict]:
-    """Split trainable parameters into UND (text-path) and GEN (``moe_gen``) groups.
-
-    Args:
-        module: The Bagel Co-RL (Joint-Training) model (FSDP-wrapped or bare).
-        lr_gen: Per-group LR override for the GEN group (UniGRPO per-expert LRs,
-            text 1e-6 vs denoise 3e-5). ``None`` keeps the optimizer's base LR.
-    """
+    """Group trainable parameters by lane for separate learning rates."""
     und_params: list[nn.Parameter] = []
     gen_params: list[nn.Parameter] = []
     other: list[nn.Parameter] = []
@@ -184,11 +151,7 @@ def map_checkpoint_to_corl(state_dict: dict[str, Tensor], config: BagelTrainingC
 
 
 def route_actor_weight_for_und_replica(name: str) -> str | None:
-    """Map FSDP actor parameter names onto the vLLM-Omni Bagel language model.
-
-    ``transformer.lm_head.*`` must reach the UND replica; GEN ``transformer.`` MoT
-    weights keep the existing ``model.`` prefix used by ``language_model.load_weights``.
-    """
+    """Map an actor parameter to its BAGEL rollout name."""
     if name.startswith("transformer.lm_head."):
         return "lm_head." + name[len("transformer.lm_head.") :]
     if name.startswith("transformer."):
@@ -201,10 +164,7 @@ _UND_AR_TOP_LEVEL_PREFIXES = ("time_embedder.", "vae2llm.", "llm2vae.", "latent_
 
 
 def route_actor_weight_for_und_ar(name: str) -> str:
-    """Map an exported actor parameter name onto the UND AR Thinker's checkpoint layout.
-
-    Raises:
-        ValueError: ``name`` does not carry the actor's ``transformer.`` export prefix."""
+    """Map an exported parameter to its understanding replica name."""
     if not name.startswith("transformer."):
         raise ValueError(f"UND AR weight sync expects actor names under 'transformer.', got {name!r}")
     inner = name[len("transformer.") :]
@@ -253,23 +213,7 @@ class BagelForCoRL(BagelForTraining):
         *,
         with_entropy: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
-        """Causal next-token log-probs on the text MoT path (no GEN / latent tokens).
-
-        Args:
-            input_ids: ``(B, L)`` token ids.
-            attention_mask: ``(B, L)`` 1 = valid.
-            response_mask: ``(B, L)`` 1 = policy tokens to score (forced reflection is 0).
-            with_entropy: also return the per-token policy entropy. The v1 trainer's
-                ``_compute_old_log_prob`` reads ``entropy`` off the TransferQueue right next to
-                ``log_probs`` (``trainer_base.py:1506,1513``), so the ``compute_log_prob`` path has
-                to publish it. The train path does not (``ppo_loss`` reads entropy from
-                ``model_output`` and we deliberately do not put it there), so it stays opt-in and
-                costs nothing on the hot path.
-
-        Returns:
-            ``(B, L-1)`` log-probs aligned with ``input_ids[:, 1:]``, zeroed where
-            ``response_mask[:, 1:]`` is 0. With ``with_entropy``, a ``(log_probs, entropy)`` pair
-            where ``entropy`` is the token-level policy entropy on the same grid and masking."""
+        """Compute causal token log probabilities on the text path."""
         if input_ids.ndim != 2:
             raise ValueError("compute_und_log_prob expects input_ids of shape (B, L)")
         attention_mask = attention_mask.to(device=input_ids.device, dtype=torch.bool)
@@ -300,8 +244,6 @@ class BagelForCoRL(BagelForTraining):
         token_logp = log_probs.gather(-1, labels).squeeze(-1)
         score_mask = response_mask[:, 1:].to(dtype=token_logp.dtype)
         if with_entropy:
-            # Same convention as ``entropy_from_logits`` in verl's AR engine: Categorical entropy
-            # per token on the ``log_probs`` grid.
             token_entropy = und_categorical_entropy(log_probs)
             return token_logp * score_mask, token_entropy * score_mask
         return token_logp * score_mask

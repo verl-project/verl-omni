@@ -13,8 +13,6 @@
 # limitations under the License.
 """GEN FlowGRPO can normalize advantages differently from UND token GRPO."""
 
-from types import SimpleNamespace
-
 import pytest
 
 
@@ -36,15 +34,4 @@ def test_gen_lane_view_takes_its_own_norm_flag(override, expected):
     view = _lane_config_with_gen_estimator(config, "flow_grpo")
     assert view.algorithm.adv_estimator == "flow_grpo"
     assert view.algorithm.norm_adv_by_std_in_grpo is expected
-    assert config.algorithm.norm_adv_by_std_in_grpo is False
-
-
-def test_gen_lane_namespace_view_takes_its_own_norm_flag():
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.diffusion import _lane_config_with_gen_estimator
-
-    config = SimpleNamespace(
-        algorithm=SimpleNamespace(adv_estimator="grpo", norm_adv_by_std_in_grpo=False, gen_norm_adv_by_std_in_grpo=True)
-    )
-    view = _lane_config_with_gen_estimator(config, "flow_grpo")
-    assert view.algorithm.norm_adv_by_std_in_grpo is True
     assert config.algorithm.norm_adv_by_std_in_grpo is False

@@ -67,10 +67,7 @@ _AR_ONLY_SAMPLING_KEYS = frozenset(
     }
 )
 
-# The values an AR request carries when nobody thought about this lane: vLLM's untruncated decoding defaults, plus the
-# ``repetition_penalty=1.0`` that ``verl``'s ``AgentLoopWorkerTQ.generate_sequences`` *hardcodes*  sampling_params =
-# dict(temperature=config.temperature, top_p=config.top_p, top_k=config.top_k, repetition_penalty=1.0, ...)  and never
-# reads ``actor_rollout_ref.rollout.repetition_penalty`` from.
+# Replace generic worker defaults only when the caller has no explicit sampling settings.
 UNTRAINED_AR_SAMPLING: dict[str, Any] = {
     "temperature": 1.0,
     "top_p": 1.0,
@@ -78,7 +75,6 @@ UNTRAINED_AR_SAMPLING: dict[str, Any] = {
     "repetition_penalty": 1.0,
 }
 
-# Minimally-mitigated UND sampling, used only for the knobs above that are unset *and* absent from the config.
 UND_AR_SAMPLING_FALLBACK: dict[str, Any] = {
     "temperature": 0.7,
     "top_p": 0.9,
@@ -87,11 +83,7 @@ UND_AR_SAMPLING_FALLBACK: dict[str, Any] = {
 }
 
 
-# Where the AR knobs can live, most specific first. ``generate`` is handed the *trainer*
-# config, and the values that actually decide the UND decode are the ones the AR engine was
-# launched with -- the recipe's ``actor_rollout_ref.rollout`` section, which
-# ``_build_und_ar_entrypoint_config`` copies into the replica config. The remaining entries
-# accept a caller that passes just the rollout section, or a bare mapping.
+# Prefer the rollout configuration used to launch the AR engine.
 _AR_SAMPLING_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("actor_rollout_ref", "rollout"),
     ("rollout",),
@@ -129,8 +121,7 @@ def config_sampling_value(config: Any, name: str) -> Any:
 
 
 def fill_und_ar_sampling_params(params: dict[str, Any], config: Any = None) -> dict[str, Any]:
-    """Pin the UND AR knobs to the configured recipe whenever the caller left them at the
-    untruncated defaults."""
+    """Fill missing understanding sampling settings from the rollout config."""
     for name, fallback in UND_AR_SAMPLING_FALLBACK.items():
         current = params.get(name)
         if current is not None and current != UNTRAINED_AR_SAMPLING[name]:
@@ -140,24 +131,15 @@ def fill_und_ar_sampling_params(params: dict[str, Any], config: Any = None) -> d
     return params
 
 
-# ``sde`` (default) keeps the trained FlowGRPO kernel from ``rollout.algo`` (``noise_level > 0`` + a bounded
-# ``sde_window_*``).
 GEN_DECODE_SDE = "sde"
 GEN_DECODE_ODE = "ode"
-# Env knob (not a Hydra key) so it cannot leak into the engine sampling params, which
-# are forwarded verbatim to vLLM-Omni. Set by the recipe as ``GEN_DECODE``.
 GEN_DECODE_ENV = "BAGEL_CORL_GEN_DECODE"
 GEN_ODE_STEPS = 50
 GEN_ODE_NOISE_LEVEL = 0.0
 
 
 def resolve_gen_decode_mode() -> str:
-    """Return the GEN decode kernel: ``sde`` (default) or ``ode``.
-
-    A typo is a hard error: silently picking ``ode`` would disable the GEN loss, and
-    silently picking ``sde`` without a window would grain the rollouts. Neither is a
-    failure mode to guess through.
-    """
+    """Resolve the generation kernel for training or validation."""
     mode = os.environ.get(GEN_DECODE_ENV, GEN_DECODE_SDE).strip().lower()
     if mode not in (GEN_DECODE_SDE, GEN_DECODE_ODE):
         raise ValueError(f"{GEN_DECODE_ENV}={mode!r} is invalid; expected {GEN_DECODE_SDE!r} or {GEN_DECODE_ODE!r}")
@@ -191,12 +173,7 @@ def build_gen_sampling_params(
     base: Optional[dict[str, Any]] = None,
     seed: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Merge diffusion ``pipeline`` + ``algo`` into GEN request sampling params.
-
-    AgentLoopWorkerTQ builds AR-only params (temperature / top_p / logprobs). GEN
-    must also carry ``num_inference_steps``, ``noise_level``, ``sde_window_*``, or
-    Bagel FlowGRPO will not stash ``trajectory_latents`` / logprobs for training.
-    """
+    """Merge pipeline defaults with per-request generation settings."""
     pipeline = getattr(rollout_config, "pipeline", None)
     if pipeline is None and isinstance(rollout_config, dict):
         pipeline = rollout_config.get("pipeline")
@@ -208,11 +185,7 @@ def build_gen_sampling_params(
     params.update(config_to_sampling_dict(pipeline))
     params.update(config_to_sampling_dict(algo))
     if base:
-        # ``base`` is the worker's per-phase sampling params; on a validation batch it
-        # carries the val overlay (``val_overlay_sampling_params``). Keep this branch
-        # *after* the train merge so the val kernel wins -- applying the training
-        # ``pipeline``/``algo`` last stamped the train steps/noise over validation.
-        # Keep non-AR keys (e.g. global_steps) from the worker; drop text-decoding knobs.
+        # Per-request validation settings override the training kernel.
         params.update({k: v for k, v in base.items() if k not in _AR_ONLY_SAMPLING_KEYS})
 
     calculate = getattr(rollout_config, "calculate_log_probs", None)
@@ -228,21 +201,15 @@ def build_gen_sampling_params(
             "bagel_corl GEN requires actor_rollout_ref.rollout.calculate_log_probs=True "
             "(refuse soft-skip of GEN diffusion_loss)."
         )
-    # Resolve the decode *after* the train/val merge, so ``base``'s per-phase
-    # ``logprobs`` (False on a validation batch) is what decides the val kernel.
     if resolve_gen_decode_mode() == GEN_DECODE_ODE:
-        # Deterministic, log-prob-free. The image is the whole output, so the row
-        # carries no trajectory and the GEN *training* lane drops it by design.
         params["num_inference_steps"] = GEN_ODE_STEPS
         params["noise_level"] = GEN_ODE_NOISE_LEVEL
-        # An ODE step has ``std_dev_t == 0``; asking for a Gaussian log-prob there is
-        # ``0/0``. FlowGRPO's SDE stash does not apply.
+        # ODE steps have zero variance and cannot supply Gaussian log probabilities.
         params["logprobs"] = False
         if seed is not None:
             params["seed"] = int(seed)
         return params
 
-    # SDE.
     wants_logprobs = (base or {}).get("logprobs") is not False
     params["logprobs"] = wants_logprobs
 
@@ -257,9 +224,7 @@ def build_gen_sampling_params(
         raise ValueError("bagel_corl GEN requires rollout.pipeline.num_inference_steps")
     window = params.get("sde_window_size")
     if (wants_logprobs and window is None) or (window is not None and int(window) <= 0):
-        # No window => the adapter's fallback applies noise on every step, the
-        # terminal one included, and that noise is never removed. Fail loud instead
-        # of training on -- and rewarding -- grainy images.
+        # Without a window, noise also reaches the final denoising step.
         raise ValueError(
             "bagel_corl GEN requires rollout.algo.sde_window_size > 0 so the SDE noise "
             "is bounded to a window the deterministic tail can undo (an unset window "
