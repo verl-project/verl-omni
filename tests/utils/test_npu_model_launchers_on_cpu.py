@@ -31,7 +31,7 @@ def run_launcher(tmp_path):
     """Exercise the shared NPU preflight and capture the TTS trainer boundary."""
     scripts = tmp_path / "repo with spaces/tests/special_e2e"
     scripts.mkdir(parents=True)
-    for path in (LAUNCHER, LAUNCHER.with_name("lib_npu_e2e.sh")):
+    for path in (LAUNCHER, LAUNCHER.with_name("lib_npu_e2e.sh"), LAUNCHER.with_name("npu_runtime.py")):
         shutil.copy2(path, scripts)
     (scripts / "run_qwen3_tts_grpo_smoke.sh").write_text(
         f'exec "{sys.executable}" - "$@" <<\'PY\'\n'
