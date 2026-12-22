@@ -1239,6 +1239,22 @@ def test_grpo_guard_mismatched_scale_batch_size_raises() -> None:
         )
 
 
+@pytest.mark.parametrize("loss_cls", [diffusion_algos.FlowDPPOLoss, diffusion_algos.GRPOGuardLoss])
+def test_losses_scaled_by_std_dev_t_reject_deterministic_step(loss_cls) -> None:
+    config = SimpleNamespace(diffusion_loss=SimpleNamespace(adv_clip_max=5.0, clip_ratio=1e-2))
+    with pytest.raises(ValueError, match=f"{loss_cls.__name__} divides by std_dev_t"):
+        loss_cls.compute_loss(
+            old_log_prob=torch.zeros(4),
+            log_prob=torch.zeros(4),
+            advantages=torch.ones(4),
+            config=config,
+            old_prev_sample_mean=torch.zeros(4, 2, 2),
+            prev_sample_mean=torch.zeros(4, 2, 2),
+            std_dev_t=torch.tensor([0.5, 0.5, 0.5, 0.0]).view(4, 1, 1),
+            sqrt_dt=torch.full((4,), 0.4),
+        )
+
+
 @pytest.mark.parametrize("norm_adv_by_std_in_grpo", [True, False])
 @pytest.mark.parametrize("global_std", [True, False])
 def test_dance_grpo_advantage_return(norm_adv_by_std_in_grpo: bool, global_std: bool) -> None:

@@ -198,17 +198,18 @@ def _special_e2e_qwen_image(
     *,
     n_gpus_per_node: int,
     terms: tuple[TermCase, ...],
+    dedicated_pool: bool = False,
 ) -> RecipeCase:
     return RecipeCase(
         case_id=case_id,
         recipe=recipe,
         model_name="ocr",
         model_path=TINY_REWARD_MODEL_PATH,
-        offload=True,
+        offload=not dedicated_pool,
         n_gpus_per_node=n_gpus_per_node,
         nnodes=1,
         tensor_parallel_size=1,
-        enable_resource_pool=False,
+        enable_resource_pool=dedicated_pool,
         parent_pool_world_size=n_gpus_per_node,
         terms=terms,
         gpu_memory_utilization=0.4,
@@ -321,7 +322,8 @@ RECIPES = (
     _special_e2e_qwen_image(
         "special_e2e_flowgrpo_qwen_image",
         "tests/special_e2e/run_flowgrpo_qwen_image.sh",
-        n_gpus_per_node=4,
+        n_gpus_per_node=2,
+        dedicated_pool=True,
         terms=(
             TermCase(
                 "jpeg",
@@ -329,7 +331,6 @@ RECIPES = (
                 "compute_score",
                 None,
                 weight=0.5,
-                required=False,
                 use_rollout_sampling_params=False,
             ),
             _ocr_term(weight=0.5),
@@ -464,6 +465,13 @@ def test_ocr_v1_recipe_preserves_effective_reward_contract(case: RecipeCase, tmp
     assert base.enable is False
     assert base.model_path is None
     assert base.enable_resource_pool == case.enable_resource_pool
+    streaming_recipes = {
+        "flowgrpo_sd35",
+        "diffusionopd_sd35_ocr_distill",
+        "diffusionopd_sd35_mopd",
+        "special_e2e_flowgrpo_qwen_image",
+    }
+    assert streaming_reward_enabled(config) is (case.case_id in streaming_recipes)
     assert config.reward.reward_manager.name == "MultiVisualRewardManager"
     assert config.reward.aggregation == "weighted_sum"
     assert config.reward.custom_reward_function.path is None
@@ -787,11 +795,17 @@ def test_special_e2e_ocr_scripts_inherit_npu_weight_nz_guard(case: RecipeCase, t
     config = _compose_recipe(
         case,
         tmp_path,
+        extra_env={"NUM_GPUS": "8"},
         extra_overrides=(
             "trainer.logger=[console]",
             "++reward.reward_model.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0",
         ),
     )
+    if case.enable_resource_pool:
+        assert config.trainer.n_gpus_per_node == 4
+        assert config.reward.reward_model.n_gpus_per_node == config.reward.models.ocr.n_gpus_per_node == 4
+        assert config.reward.streaming.enabled is None
+        assert streaming_reward_enabled(config)
     model = parse_reward_model_config(case.model_name, config.reward.models[case.model_name])
     prepared = _prepare_engine_config(model, config.reward.reward_model)
     assert prepared.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode == 0

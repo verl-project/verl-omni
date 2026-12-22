@@ -27,14 +27,6 @@ from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Any
 
-_RULES = ("nonfinite_grad", "reward_zero_grad", "ratio_out_of_bounds", "trajectory_staleness")
-_GRAD = "actor/grad_norm"
-_RATIO = "actor/ratio_mean"
-_ZERO_STD = "critic/rewards/zero_std_ratio"
-_STD_MEAN = "critic/rewards/std_mean"
-_GROUP_SIZE = "critic/rewards/group_size"
-_STALENESS = "training/off_policy/trajectory_staleness_worst/max"
-
 
 @dataclass(frozen=True)
 class WatchdogAlert:
@@ -92,6 +84,8 @@ class TrainingWatchdog:
     not prove recovery. Cooldown is measured in accepted observations.
     """
 
+    _RULES = ("nonfinite_grad", "reward_zero_grad", "ratio_out_of_bounds", "trajectory_staleness")
+
     def __init__(
         self,
         enable_nonfinite_grad: bool = True,
@@ -126,10 +120,10 @@ class TrainingWatchdog:
         self._last_step: int | None = None
         self._observations = 0
         self._windows: dict[str, deque[tuple[int, dict[str, float]]]] = {
-            rule: deque(maxlen=self.window_size) for rule in _RULES if rule != "nonfinite_grad"
+            rule: deque(maxlen=self.window_size) for rule in self._RULES if rule != "nonfinite_grad"
         }
-        self._active = dict.fromkeys(_RULES, False)
-        self._last_alert_observation: dict[str, int | None] = dict.fromkeys(_RULES)
+        self._active = dict.fromkeys(self._RULES, False)
+        self._last_alert_observation: dict[str, int | None] = dict.fromkeys(self._RULES)
 
     def _emit(self, rule: str, step: int, window: list[tuple[int, dict[str, float]]]) -> WatchdogAlert:
         self._active[rule] = True
@@ -175,7 +169,7 @@ class TrainingWatchdog:
                 "watchdog/alerts": 0.0,
                 "watchdog/ignored_step": 1.0,
                 "watchdog/warmup_remaining": float(max(0, self.warmup_steps - self._observations)),
-                **{f"watchdog/coverage/{rule}": 0.0 for rule in _RULES},
+                **{f"watchdog/coverage/{rule}": 0.0 for rule in self._RULES},
             }
         if self._last_step is not None and step > self._last_step + 1:
             for window in self._windows.values():
@@ -183,22 +177,29 @@ class TrainingWatchdog:
         self._last_step = step
         self._observations += 1
         warmup = self._observations <= self.warmup_steps
-        coverage = dict.fromkeys(_RULES, 0.0)
+        coverage = dict.fromkeys(self._RULES, 0.0)
         alerts: list[WatchdogAlert] = []
 
-        grad = _scalar(metrics, _GRAD, allow_nonfinite=True)
+        grad_key = "actor/grad_norm"
+        ratio_key = "actor/ratio_mean"
+        zero_std_key = "critic/rewards/zero_std_ratio"
+        std_mean_key = "critic/rewards/std_mean"
+        group_size_key = "critic/rewards/group_size"
+        staleness_key = "training/off_policy/trajectory_staleness_worst/max"
+
+        grad = _scalar(metrics, grad_key, allow_nonfinite=True)
         if self.enable_nonfinite_grad and grad is not None:
             coverage["nonfinite_grad"] = 1.0
             if math.isfinite(grad):
                 self._active["nonfinite_grad"] = False
             elif not self._active["nonfinite_grad"] and self._ready("nonfinite_grad"):
-                alerts.append(self._emit("nonfinite_grad", step, [(step, {_GRAD: grad})]))
+                alerts.append(self._emit("nonfinite_grad", step, [(step, {grad_key: grad})]))
 
         window_alerts: list[WatchdogAlert | None] = []
         if self.enable_reward_zero_grad:
-            zero_std = _scalar(metrics, _ZERO_STD)
-            std_mean = _scalar(metrics, _STD_MEAN)
-            group_size = _scalar(metrics, _GROUP_SIZE)
+            zero_std = _scalar(metrics, zero_std_key)
+            std_mean = _scalar(metrics, std_mean_key)
+            group_size = _scalar(metrics, group_size_key)
             if (
                 zero_std is not None
                 and 0 <= zero_std <= 1
@@ -211,7 +212,7 @@ class TrainingWatchdog:
                 and grad >= 0
             ):
                 coverage["reward_zero_grad"] = 1.0
-                evidence = {_ZERO_STD: zero_std, _STD_MEAN: std_mean, _GROUP_SIZE: group_size, _GRAD: grad}
+                evidence = {zero_std_key: zero_std, std_mean_key: std_mean, group_size_key: group_size, grad_key: grad}
                 faulty = (
                     zero_std == 1.0
                     and group_size > 1
@@ -223,10 +224,10 @@ class TrainingWatchdog:
             window_alerts.append(self._window_rule("reward_zero_grad", step, None if warmup else evidence, faulty))
 
         if self.enable_ratio_out_of_bounds:
-            ratio = _scalar(metrics, _RATIO)
+            ratio = _scalar(metrics, ratio_key)
             if ratio is not None and ratio >= 0:
                 coverage["ratio_out_of_bounds"] = 1.0
-                ratio_evidence = {_RATIO: ratio}
+                ratio_evidence = {ratio_key: ratio}
                 ratio_faulty = ratio < self.ratio_lower or ratio > self.ratio_upper
             else:
                 ratio_evidence, ratio_faulty = None, None
@@ -234,10 +235,10 @@ class TrainingWatchdog:
                 self._window_rule("ratio_out_of_bounds", step, None if warmup else ratio_evidence, ratio_faulty)
             )
 
-        staleness = _scalar(metrics, _STALENESS)
+        staleness = _scalar(metrics, staleness_key)
         if self.max_staleness is not None and staleness is not None:
             coverage["trajectory_staleness"] = 1.0
-            stale_evidence = {_STALENESS: staleness}
+            stale_evidence = {staleness_key: staleness}
             stale_faulty = staleness > self.max_staleness
         else:
             stale_evidence, stale_faulty = None, None
