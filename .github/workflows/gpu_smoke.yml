@@ -69,9 +69,11 @@ env:
 
 jobs:
   pr_lint:
+    # A skipped pr-lint on a closed pull request reports success; do not provision a runner for it.
     if: >-
       github.repository_owner == 'verl-project' &&
       github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
       (contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
        contains(github.event.pull_request.labels.*.name, 'ci-core') ||
        contains(github.event.pull_request.labels.*.name, 'ci-e2e-omni') ||
@@ -159,7 +161,11 @@ jobs:
 
   gpu_smoke:
     needs: setup_runner
-    if: needs.setup_runner.outputs.mode != 'none'
+    # pr_lint never runs on push; a job whose `if` lacks a status-check function
+    # is skipped when any earlier job in its dependency chain was skipped.
+    if: >-
+      !cancelled() && needs.setup_runner.result == 'success' &&
+      needs.setup_runner.outputs.mode != 'none'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
     timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
     env:

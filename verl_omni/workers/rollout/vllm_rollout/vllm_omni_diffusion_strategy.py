@@ -46,9 +46,6 @@ from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniS
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
-_GPU_WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension"
-_NPU_WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.npu_utils.vLLMOmniNPUColocateWorkerExtension"
-
 
 def _diffusion_ingress_allowed_fields() -> frozenset[str]:
     """Mirror vllm-omni's diffusion ingress allowlist.
@@ -226,8 +223,8 @@ class DiffusionStrategy(OmniStrategyBase):
 
     def worker_extension_cls(self, device_type: str) -> str:
         if device_type == "npu":
-            return _NPU_WORKER_EXTENSION
-        return _GPU_WORKER_EXTENSION
+            return "verl_omni.workers.rollout.vllm_rollout.npu_utils.vLLMOmniNPUColocateWorkerExtension"
+        return "verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension"
 
     def validate_configs(self) -> None:
         """Refuse expert parallelism the diffusion rollout cannot honor.
