@@ -12,6 +12,7 @@ permissions:
   contents: read
   issues: write
   pull-requests: write
+  actions: write
 
 jobs:
   drop_label:
@@ -29,3 +30,22 @@ jobs:
           done
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cancel runs of superseded heads
+        # Every label-triggered workflow skips a push, so nothing newer enters its
+        # concurrency group; cancel the previous head's runs once the labels are gone.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          branch_query="$(jq -rn --arg branch "${HEAD_BRANCH}" '$branch|@uri')"
+          for status in queued waiting pending requested in_progress; do
+            gh api "repos/${{ github.repository }}/actions/runs?branch=${branch_query}&event=pull_request&status=${status}&per_page=100" --paginate \
+              --jq '.workflow_runs[] | select(.head_repository.full_name == "'"${HEAD_REPO}"'" and .head_sha != "'"${HEAD_SHA}"'") | .id'
+          done | sort -u | while IFS= read -r run; do
+            echo "Cancelling run ${run} of a superseded head"
+            gh api --method POST "repos/${{ github.repository }}/actions/runs/${run}/cancel" \
+              || echo "Run ${run} had already finished"
+          done
