@@ -8,6 +8,10 @@ on:
     paths:
       - "verl_omni/**"
       - "tests/**/*_on_cpu.py"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
+      - "tests/gpu_smoke/lib_gpu_smoke.sh"
+      - "tests/nightly/collect_metrics.py"
+      - "tests/npu_smoke/**"
       - "tests/special_e2e/check_diffusion_numerical_health.py"
       - "pyproject.toml"
       - .github/install_vllm_cpu.py
@@ -24,6 +28,10 @@ on:
     paths:
       - "verl_omni/**"
       - "tests/**/*_on_cpu.py"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
+      - "tests/gpu_smoke/lib_gpu_smoke.sh"
+      - "tests/nightly/collect_metrics.py"
+      - "tests/npu_smoke/**"
       - "tests/special_e2e/check_diffusion_numerical_health.py"
       - "pyproject.toml"
       - .github/install_vllm_cpu.py
