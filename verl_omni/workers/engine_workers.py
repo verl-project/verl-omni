@@ -41,7 +41,7 @@ from verl.utils.distributed import initialize_global_process_group_ray, set_numa
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.torch_functional import allgather_dict_into_dict
@@ -469,15 +469,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if val and isinstance(val[0], Metric):
+                                output[key] = _aggregate_dp_metrics(val, dp_size=dp_size)
+                            elif val and isinstance(val[0], list):
+                                output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 if return_model_output:
@@ -525,6 +525,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            _prepare_loss_batch(self.loss_fn, data, self.engine.get_data_parallel_group(), self.device_name)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -593,6 +594,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
             with adapter_ctx:
+                _prepare_loss_batch(loss_function, data, self.engine.get_data_parallel_group(), self.device_name)
                 output = self.engine.infer_batch(data, loss_function=loss_function)
         delta_time = timer.last
 
@@ -1488,3 +1490,34 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _prepare_loss_batch(
+    loss_fn: Callable | None,
+    data: TensorDict,
+    dp_group: torch.distributed.ProcessGroup | None,
+    device: str,
+) -> None:
+    """Call the loss function's optional ``prepare_batch(data, dp_group, device)`` hook.
+
+    The hook runs once per mini-batch on every DP rank before micro-batch splitting
+    and may run collectives on ``dp_group``.
+    """
+    if loss_fn is None:
+        return
+    target = loss_fn
+    while isinstance(target, partial):
+        target = target.func
+    prepare_batch = getattr(target, "prepare_batch", None)
+    if prepare_batch is not None:
+        prepare_batch(data, dp_group, device)
+
+
+def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
+    merged = metric_lists[0].init_list()
+    for metric in metric_lists:
+        merged.extend(metric)
+    value = merged.aggregate()
+    if merged.aggregation == AggregationType.SUM:
+        value = value / dp_size
+    return float(value)
