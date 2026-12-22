@@ -11,13 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bagel Co-RL (Joint-Training) composite actor: UND token path + GEN diffusion path on one FSDP module.
-
-RFC: one ``update_actor`` / one ``optimizer.step``. Outer owner is
-``verl.trainer.main_ppo.TaskRunnerV1`` via ``OmniBagelCoRLTrainerSync``. GEN reuses
-diffusion V1 engine math (``PPODiffusersFSDPEngine`` timestep loop + ``diffusion_loss``)
-and bound ``PolicyGradientDiffusionTrainerV1`` hooks, not ``fit()``.
-"""
+"""Joint BAGEL understanding and generation updates."""
 
 from __future__ import annotations
 
@@ -97,11 +91,7 @@ def register_und_forward_method(engine: Any, module: torch.nn.Module) -> torch.n
 
 
 def composite_forward_mode(data: TensorDict, *, forward_only: bool) -> str:
-    """Select UND infer / GEN-only diffusion / composite train / empty.
-
-    GEN-only (``all_latents``, no ``input_ids``) is the diffusion V1
-    ``infer_actor_batch`` old-logprob path and must use the vanilla timestep loop.
-    """
+    """Select the composite dispatch mode from the batch and forward flags."""
     has_und = "input_ids" in data.keys()
     has_latents = "all_latents" in data.keys() and ("all_timesteps" in data.keys() or "timesteps" in data.keys())
     gen_view = tu.get_non_tensor_data(data, "bagel_corl_gen", default=None)
@@ -141,8 +131,6 @@ def materialize_gen_train_batch(gen_view: TensorDict, flags: dict[str, Any]) -> 
     for key, val in flags.items():
         if val is not None:
             tu.assign_non_tensor(gen_data, **{key: val})
-    # After ingress all GEN fields are row-aligned tensors, sliced by normal microbatching.
-    # Reattaching the full view here silently broadcasts one row's forward over all rewards.
     gen_data.pop("bagel_corl_gen", None)
     tu.assign_non_tensor(gen_data, bagel_corl_lane="gen")
     tu.assign_non_tensor(gen_data, skip_gen=False)
@@ -192,9 +180,7 @@ def und_jagged_rows(values: torch.Tensor, attention_mask: torch.Tensor) -> list[
     for i, length in enumerate(lengths):
         if length < 1:
             raise ValueError("Bagel Co-RL UND pass: attention_mask reports an empty sequence")
-        # ``values`` was built on the padded width; a valid row always exceeds its response, since a
-        # scored row has at least one prompt token (``response_len == L`` would make
-        # ``response_from_nested`` reach back into the previous row).
+        # Index valid response tokens using the padded row width.
         rows.append(torch.cat([values[i, : length - 1], values.new_zeros(1)]))
     return rows
 
@@ -233,10 +219,6 @@ def postprocess_und_batch(
             "Bagel Co-RL UND infer pass produced no per-row log-probs; nothing to publish to the "
             "TransferQueue for the trainer's old_log_probs."
         )
-    # Same outer shape every other engine's postprocess returns -- ``_postprocess_output`` pops ``metrics`` and
-    # ``loss`` and then folds the leftover ``model_output`` into the published TensorDict
-    # (``engine_workers.py:243,249,298``, reaching ``tu.get_tensordict`` at :300), and ``infer_actor_batch`` calls
-    # ``.cpu()`` on that result.
     return {
         "model_output": {
             "log_probs": torch.nested.as_nested_tensor(nested_log_probs, layout=torch.jagged),
@@ -364,9 +346,7 @@ def run_und_token_forward_backward(
     tu.assign_non_tensor(und, sp_size=engine.ulysses_sequence_parallel_size)
     tu.assign_non_tensor(und, use_dynamic_bsz=False)
 
-    # ``data.select`` above drops non-tensor metadata, but on the ``use_dynamic_bsz=False`` branch
-    # ``prepare_micro_batches`` reads ``micro_batch_size_per_gpu`` straight off the batch
-    # (verl/verl/workers/engine/utils.py:89).
+    # Preserve non-tensor metadata dropped by select.
     micro_batch_size_per_gpu = tu.get_non_tensor_data(data=data, key="micro_batch_size_per_gpu", default=None)
     if micro_batch_size_per_gpu is None:
         config_key = "infer_micro_batch_size_per_gpu" if forward_only else "micro_batch_size_per_gpu"
@@ -402,9 +382,6 @@ def run_und_token_forward_backward(
         data=und, dp_group=engine.get_data_parallel_group(), same_micro_num_in_dp=True
     )
     gradient_accumulation_steps = max(len(micro_batches), 1)
-    # Train mode drops ``model_output`` after the per-micro-batch token loss has run (same policy as
-    # the transformer engine); only the infer path keeps it, since that is what its postprocessor
-    # turns into the published ``log_probs``/``entropy``.
     return_model_output = forward_only or bool(
         tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
     )
@@ -425,10 +402,7 @@ def run_und_token_forward_backward(
         )
 
         with ctx:
-            # Entropy is only needed on the infer pass: ``_compute_old_log_prob`` reads it off the
-            # TransferQueue alongside ``log_probs`` (``trainer_base.py:1506,1513``). The train pass
-            # deliberately leaves it out so ``ppo_loss`` keeps skipping the entropy term, and so
-            # the log-prob grid is not duplicated on the hot path.
+            # Only inference needs entropy for the old policy.
             want_entropy = forward_only or bool(tu.get_non_tensor_data(data, "calculate_entropy", default=False))
             if want_entropy:
                 token_logp, token_entropy = und_callable.compute_und_log_prob(
@@ -443,10 +417,7 @@ def run_und_token_forward_backward(
                 token_logp = und_callable.compute_und_log_prob(input_ids, attention_mask, full_response_mask)
                 und_rows = und_jagged_rows(token_logp, attention_mask)
                 und_nested = None
-            # ``model_output["log_probs"]`` must be the *full-sequence* grid, not the response-only slice:
-            # ``ppo_loss`` re-derives the response slice itself by calling ``no_padding_2_padding`` first
-            # (``verl/workers/utils/losses.py:59`` -> ``workers/utils/padding.py:99``), which walks ``values[offset -
-            # resp_len - 1 : offset - 1]`` per row and therefore needs each row to span ``prompt + response``.
+            # The PPO loss expects full-sequence log probabilities.
             und_grid = torch.nested.as_nested_tensor(und_rows, layout=torch.jagged)
             model_output = {"und": {"log_probs": und_grid}, "modality": "und", "log_probs": und_grid}
             if want_entropy and not forward_only:
@@ -455,7 +426,6 @@ def run_und_token_forward_backward(
                 )
                 und_nested = None
 
-            # Infer (old log-prob): no token-GRPO fields yet — return log_probs only.
             infer_only = forward_only and ("old_log_probs" not in padded.keys() or "advantages" not in padded.keys())
             if infer_only or loss_function is None:
                 loss = torch.tensor(1.0, device=get_device_id())
@@ -479,11 +449,6 @@ def run_und_token_forward_backward(
             if not forward_only and not engine.model_config.get("corl_freeze_und", False):
                 loss.backward()
 
-        # ``model_output`` only survives on the lanes that need it: the transformer engine drops it
-        # for plain training (``transformer_impl.py:710``), and the diffusion postprocessor has no
-        # equivalent pop, so carrying the nested UND blob through train-mode postprocessing is what
-        # fed a dict to ``torch.stack``. On infer the payload is not ``model_output`` at all but the
-        # jagged rows the trainer's ``response_from_nested`` consumes.
         meta_info_lst = {
             "model_output": [model_output] if return_model_output else [],
             "loss": [loss.detach().item()],
@@ -508,12 +473,7 @@ def _flatten_losses(value) -> list[float]:
 
 
 def merge_composite_outputs(parts: list[dict]) -> dict:
-    """Merge UND + GEN ``postprocess_batch_func`` dicts for one train_batch metrics blob.
-
-    A single part is returned untouched, which is what carries the UND infer pass's published
-    ``log_probs``/``entropy`` up to ``infer_actor_batch``. Merging is only valid for the two
-    train-mode dicts, because the merge keeps just ``parts[-1]``'s ``model_output``.
-    """
+    """Combine lane losses and metrics for one optimizer step."""
     if not parts:
         return {"model_output": {}, "loss": [], "metrics": {}}
     if len(parts) == 1:
@@ -529,14 +489,8 @@ def merge_composite_outputs(parts: list[dict]) -> dict:
     merged_loss: list = []
     merged_metrics: dict = {}
     for part in parts:
-        # Per-lane ``loss`` shapes differ (see ``_flatten_losses``); normalize before merging or the
-        # worker's ``torch.tensor(...)`` reduction dies on "must be real number, not list".
         merged_loss.extend(_flatten_losses(part.get("loss") or []))
-        # Metrics must go through ``append_to_dict``, which is ``Metric``-aware: the UND part publishes ``Metric``
-        # objects and the GEN part (via ``diffusion_loss`` → ``Metric.from_dict``) does too, but a hand-rolled merge
-        # wraps each lane's single ``Metric`` in a **list**, so the key ends up as ``[Metric, Metric]`` and the
-        # driver's legacy reducer does ``np.mean`` over it (``TypeError: unsupported operand type(s) for +: 'Metric'
-        # and 'Metric'`` in ``reduce_metrics``).
+        # Use append_to_dict to preserve the trainer metric reduction format.
         append_to_dict(merged_metrics, part.get("metrics") or {})
     return {
         "model_output": parts[-1].get("model_output") or {},
@@ -692,18 +646,6 @@ def prepare_corl_step_loss_inputs(engine: Any, micro_batch: TensorDict, step: in
     return data
 
 
-def _bagel_composite_loss_hook(*args: Any, **kwargs: Any):
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.losses import bagel_composite_loss
-
-    return bagel_composite_loss(*args, **kwargs)
-
-
-def _route_bagel_weight_hook(name: str) -> str:
-    from verl_omni.pipelines.bagel_flow_grpo.bagel_corl import route_actor_weight_for_und_ar
-
-    return route_actor_weight_for_und_ar(name)
-
-
 def _bounded_sender(deadline, **kwargs):
     import uuid
 
@@ -762,26 +704,11 @@ async def update_bagel_und_ar_weights(
     checksum_names: list[str] | None = None,
     global_steps: int | None = None,
 ) -> dict | None:
-    """Push merged actor weights to the Bagel Co-RL UND AR (Thinker) replica.
-
-    The naive ``update_weights`` only reaches this rank's own colocated GEN server; the
-    UND AR replica is a separate colocated server that nothing else publishes to. Every
-    rank must call this, because the export gathers each FSDP shard collectively: ranks
-    in ``receiver_ranks`` stream the weights over CUDA IPC to the replica's worker at the
-    same replica-local device index, the rest drain the export.
-
-    The replica must hold its weights awake, and the trainer must carve it out of the
-    first ``len(UND pool)`` bundles of the actor pool, so actor rank ``i`` shares a GPU
-    with replica device ``i``.
-
-    Returns:
-        On the first receiver rank, tensor count and fingerprints keyed by parameter
-        name in ``checksums``; ``checksum`` retains the single-name compatibility
-        value. Every other rank returns ``None``.
-    """
+    """Publish merged weights to the colocated understanding replica. All ranks must join the FSDP export."""
     from verl.utils.device import is_support_ipc, set_expandable_segments
     from verl.utils.tracking import RLInsightLogger
 
+    from verl_omni.pipelines.bagel_flow_grpo.bagel_corl import route_actor_weight_for_und_ar
     from verl_omni.workers.rollout.vllm_rollout.weight_fingerprint import weight_fingerprint
     from verl_omni.workers.rollout.vllm_rollout.zmq_utils import (
         colocate_zmq_handle,
@@ -793,8 +720,6 @@ async def update_bagel_und_ar_weights(
         raise ValueError("UND weight publication requires global_steps")
     timeout_s = 300
     deadline = time.monotonic() + timeout_s
-
-    route_weight = _route_bagel_weight_hook
 
     set_expandable_segments(False)
     try:
@@ -817,7 +742,7 @@ async def update_bagel_und_ar_weights(
 
         def _routed():
             for name, tensor in per_tensor_param:
-                routed = route_weight(name)
+                routed = route_actor_weight_for_und_ar(name)
                 if routed in check_names:
                     stats["checksums"][routed] = weight_fingerprint(tensor)
                 if routed == checksum_name:
@@ -868,6 +793,7 @@ async def update_bagel_und_ar_weights(
 
 
 def _register_bagel_corl_hooks() -> None:
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.losses import bagel_composite_loss
     from verl_omni.workers.utils.composite_hooks import CompositeModeHooks, register_composite_mode_hooks
 
     register_composite_mode_hooks(
@@ -877,7 +803,7 @@ def _register_bagel_corl_hooks() -> None:
             skip_optimizer_step=_skip_corl_optimizer_step,
             forward_backward_batch=run_composite_forward_backward,
             prepare_step_loss_inputs=prepare_corl_step_loss_inputs,
-            loss_fn=_bagel_composite_loss_hook,
+            loss_fn=bagel_composite_loss,
             publish_weights=update_bagel_und_ar_weights,
         ),
     )

@@ -48,27 +48,10 @@ logger = logging.getLogger(__name__)
 
 
 def _as_token_id_list(ids: Any, *, index: int) -> list[int]:
-    """Coerce one row of ``prompt_token_ids`` to a flat list of python ints.
-
-    A row arrives as a list, a 1-D ``np.ndarray`` (sometimes ``dtype=object``), or a tensor.
-    The dtype is what actually breaks the adapter: ``torch.as_tensor`` rejects an object-dtype
-    array outright -- "can't convert np.ndarray of type numpy.object_" -- even when every
-    element is an int, and a row sliced out of a 2-D object matrix is 1-D, so the shape alone
-    is never the tell. Normalising here is what makes those rows usable.
-
-    A row that is still 2-D after this is a genuine upstream shape bug (the payload is a batch
-    of sequences, not one sequence) and is rejected loudly rather than silently flattened into
-    one over-long sequence.
-    """
-    if isinstance(ids, torch.Tensor):
-        ids = ids.reshape(-1).tolist()
-    elif isinstance(ids, np.ndarray):
+    """Read one flat sequence of prompt token IDs."""
+    if isinstance(ids, torch.Tensor | np.ndarray):
         if ids.ndim != 1:
-            raise ValueError(
-                f"prompt_token_ids row {index} has shape {ids.shape}; expected one flat "
-                "sequence. A 2-D object array here means the per-row lists were collapsed into "
-                "a matrix upstream (uniform prompt lengths), so build it 1-D instead."
-            )
+            raise ValueError(f"prompt_token_ids row {index} has shape {ids.shape}; expected one flat sequence")
         ids = ids.tolist()
     try:
         return [int(token) for token in ids]
@@ -89,12 +72,7 @@ class BagelDiffusion(DiffusionModelBase):
 
     @classmethod
     def get_optimizer_param_groups(cls, module, model_config: DiffusionModelConfig):
-        """Two optimizer param groups (UND LoRA vs GEN LoRA) when Co-RL (Joint-Training) dual LoRA is enabled.
-
-        ``lr_gen`` (model config) overrides the GEN group's LR — the UniGRPO
-        per-expert pattern (text 1e-6 vs denoise 3e-5); ``None`` keeps the base
-        ``actor.optim.lr`` for both groups.
-        """
+        """Use separate learning rates for understanding and generation LoRA parameters."""
         if model_config.get("composite_mode") != "bagel_corl":
             return None
         return dual_lora_param_groups(module, lr_gen=model_config.get("lr_gen"))
@@ -114,11 +92,7 @@ class BagelDiffusion(DiffusionModelBase):
 
     @classmethod
     def configure_trainable_params(cls, module, model_config):
-        """Freeze all params except the generation (``moe_gen``) pathway.
-
-        Bagel Co-RL (Joint-Training) dual LoRA is applied by PEFT; this hook is skipped when
-        ``lora_rank > 0``. Non-LoRA Co-RL (Joint-Training) is out of PR1 scope.
-        """
+        """Select trainable parameters for joint or generation-only updates."""
         if model_config.get("composite_mode") == "bagel_corl":
             targets = model_config.get("target_modules") or []
             validate_disjoint_lora_targets(targets)
@@ -190,9 +164,6 @@ class BagelDiffusion(DiffusionModelBase):
         if isinstance(prompt_token_ids, torch.Tensor) and prompt_token_ids.ndim == 1:
             prompt_token_ids = [prompt_token_ids]
 
-        # Normalise every row to a flat list of ints before touching torch, so ``max_len``
-        # below and the copy after it measure the same thing and an object-dtype row cannot
-        # reach ``torch.as_tensor``.
         prompt_token_ids = [_as_token_id_list(ids, index=index) for index, ids in enumerate(prompt_token_ids)]
 
         B = len(prompt_token_ids)
@@ -363,8 +334,7 @@ class BagelDiffusion(DiffusionModelBase):
         sigma_now = float(timesteps[0, step].item())
         in_cfg_interval = sigma_now > cfg["cfg_interval_low"] and sigma_now <= cfg["cfg_interval_high"]
         corl = model_config.get("composite_mode") == "bagel_corl"
-        # Co-RL can pad variable-length trajectories. Keep the FSDP forward count
-        # equal across ranks, then select guidance per row's actual timestep.
+        # Keep forward counts aligned across ranks with padded trajectories.
         apply_cfg = (corl or in_cfg_interval) and cfg["cfg_text_scale"] > 1.0
 
         if apply_cfg:

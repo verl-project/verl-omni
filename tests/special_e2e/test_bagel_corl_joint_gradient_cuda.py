@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Manual two-rank production engine/FSDP2 check on a tiny shared actor.
-
-Run: torchrun --standalone --nproc_per_node=2 tests/special_e2e/test_bagel_corl_joint_gradient_cuda.py
-Requires Linux/CUDA plus the production training dependencies. Exercises the real
-BaseEngine.train_batch, composite dispatch, GEN timestep/microbatch loop, loss
-routing, UND episode PPO/KL/entropy reduction, and clipped optimizer step. Only
-architecture forwards are replaced with TinyJoint adapters. This is not a real
-BAGEL model or vLLM serving/parity/convergence test.
-"""
+"""Run the two-rank FSDP2 gradient check with torchrun and a tiny CUDA actor."""
 
 import copy
 import hashlib
@@ -47,12 +39,7 @@ from verl_omni.workers.engine.fsdp import diffusers_impl as engine_impl
 
 
 def policy_parameter_digest(module) -> dict:
-    """Hash every local actor parameter without gathering FSDP shards or changing state.
-
-    Compare each rank against itself across calibration phases. This includes frozen
-    backbone and adapter parameters, but excludes gradients, buffers and optimizer
-    state; it is not a standalone receipt of what a serving engine loaded.
-    """
+    """Hash local parameter shards without gathering the full model."""
     import torch
     from torch.distributed.tensor import DTensor
 
@@ -76,8 +63,6 @@ def policy_parameter_digest(module) -> dict:
         header = json.dumps(layout, sort_keys=True).encode()
         checksum.update(len(header).to_bytes(8, "big"))
         checksum.update(header)
-        # uint8 supports bf16 without a dtype conversion; memoryview avoids copying
-        # large parameter byte strings in addition to any required CPU transfer.
         raw = value.reshape(-1).view(torch.uint8).numpy()
         checksum.update(memoryview(raw))
         count += 1
@@ -122,7 +107,6 @@ def und_loss(model, indices, config, device, dp_size):
     logits = []
     for row, episode in enumerate(indices):
         length = lengths[episode]
-        # Each rank executes the same number of architecture forwards, including rejected rows.
         values = torch.arange((length + 1) * 2, device=device).float().reshape(-1, 2) / 32
         logits.append(model(values, "und"))
         if episode < 2:
@@ -200,7 +184,6 @@ def make_engine(model, optimizer, reference, ref_optimizer, config, rank, device
         setattr(engine, name, MethodType(getattr(engine_impl.PPODiffusersFSDPEngine, name), engine))
 
     def check_and_step():
-        # Called by real BaseEngine.train_batch only after both lane backwards.
         ref_optimizer.zero_grad()
         serial_und, _ = und_loss(reference, [0, 2, 1, 3], config, device, 1)
         serial_und.backward()
@@ -304,9 +287,7 @@ def main():
                         assert optimizer.steps == minibatch + 1
                         assert ref_optimizer.steps == minibatch + 1
                         updated_digest = policy_parameter_digest(model)
-                        # Tiny output-size-one layers leave an empty FSDP shard on
-                        # one rank. The rank-tagged aggregate policy must change;
-                        # an empty local shard correctly retains its digest.
+                        # Allow empty shards for single-output layers.
                         changed = torch.tensor(
                             int(weight_digest["parameters_sha256"] != updated_digest["parameters_sha256"]),
                             device=device,

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Trace real composite dispatch, timestep extraction and loss under simulated DP.
-
-CPU collectives return precomputed global counts; this proves ownership and math,
-not real collective scheduling. The manual CUDA harness covers FSDP collectives.
-"""
+"""Check composite dispatch against a serial gradient reference."""
 
 from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
@@ -78,7 +74,6 @@ def production_engine(losses, monkeypatch, parameter, micro_size, captured):
 @pytest.mark.parametrize("k", [1, 2, 3])
 @pytest.mark.parametrize("micro_size", [1, 2])
 def test_four_tasks_eight_siblings_four_ranks_two_optimizer_minibatches(losses, monkeypatch, k, micro_size):
-    # Preserve the production ownership and normalization functions; replace collective I/O only.
     monkeypatch.setattr(batch_ops, "gradient_delta_norm", lambda *a, **kw: 0.0)
     monkeypatch.setattr(batch_ops, "gradient_snapshot", lambda *a: {})
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -102,8 +97,6 @@ def test_four_tasks_eight_siblings_four_ranks_two_optimizer_minibatches(losses, 
         active = torch.isin(parent, torch.cat(owners))
         count = float(valid[active].sum())
 
-        # all_reduce(SUM) gives the optimizer minibatch's valid transitions;
-        # all_reduce(MAX) gives the equalized number of rows on any rank.
         def reduce(tensor, op=None, group=None, count=count):
             tensor.fill_(4 * k if op == torch.distributed.ReduceOp.MAX else count)
 
@@ -118,7 +111,6 @@ def test_four_tasks_eight_siblings_four_ranks_two_optimizer_minibatches(losses, 
                 return loss / 4, metrics  # Simulate averaged DP gradients.
 
             losses["forward_backward_batch"](engine, data, objective)
-        # Independent serial objective: each minibatch is a mean of its own real transitions.
         reference = torch.zeros_like(parameter, requires_grad=True)
         serial = -(reference[active].exp() * adv[active] * valid[active]).sum() / count
         expected_loss += float(serial.detach())
