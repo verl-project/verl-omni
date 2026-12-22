@@ -127,6 +127,23 @@ class DiffusionModelBase(ABC):
         return cls.forward(module, model_config, model_inputs, negative_model_inputs)
 
     @classmethod
+    def forward_backward_batch(
+        cls, engine: Any, data: TensorDict, loss_function: Callable, forward_only: bool = False
+    ) -> Any:
+        """Optional custom actor update; return ``None`` to use the engine default."""
+        return None
+
+    @classmethod
+    def configure_optimizers(cls, engine: Any) -> None:
+        """Optionally replace the primary optimizer after the engine builds it."""
+        return None
+
+    @classmethod
+    def after_optimizer_step(cls, engine: Any, data: TensorDict) -> None:
+        """Optional hook that runs after the primary optimizer step succeeds."""
+        return None
+
+    @classmethod
     def validate_engine_config(cls, engine_config) -> None:
         """Validate adapter requirements before NFT engine initialization."""
         return

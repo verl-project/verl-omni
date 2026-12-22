@@ -13,15 +13,21 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
+"""Reject a pull request description that drops a template section or leaves the overview placeholder."""
+
 import json
 import os
 import re
-
-# Number of lines to check
-NUM_LINES = 5
+from typing import NamedTuple
 
 OVERVIEW_HEADING = "### What does this PR do?"
-HEADING = re.compile(r"^ {0,3}#{1,3}\s")
+OVERVIEW_TITLE = OVERVIEW_HEADING.removeprefix("### ")
+SECTION_TITLE = re.compile(r"^ {0,3}###\s+(.+?)\s*#*\s*$")
+
+
+def _title(line: str) -> str | None:
+    match = SECTION_TITLE.match(line)
+    return match.group(1) if match else None
 
 
 # Custom exception types for clear error handling
@@ -37,26 +43,29 @@ class PRDescriptionError(Exception):
     pass
 
 
+class Template(NamedTuple):
+    """The template's section titles, and its text lines that a description replaces."""
+
+    section_titles: list[str]
+    text: frozenset[str]
+
+
 # Path to the PR template file
 template_file = os.path.join(os.getenv("GITHUB_WORKSPACE", "."), ".github", "PULL_REQUEST_TEMPLATE.md")
 
 
-def load_template(path):
-    """
-    Load only the first NUM_LINES of the PR template file as a list of lines,
-    without stripping any characters.
-    """
-    lines = []
+def load_template(path: str) -> Template:
+    """Read the template's section titles and text; fail without the overview section."""
     try:
         with open(path, encoding="utf-8") as f:
-            for _ in range(NUM_LINES):
-                line = f.readline()
-                if not line:
-                    break
-                lines.append(line.strip())
-        return lines
-    except Exception as e:
-        raise TemplateFileError(f"Failed to read PR template (first {NUM_LINES} lines) at {path}: {e}") from e
+            body = f.read()
+    except OSError as e:
+        raise TemplateFileError(f"Failed to read PR template at {path}: {e}") from e
+    titles = [title for line in body.splitlines() if (title := _title(line))]
+    if OVERVIEW_TITLE not in titles:
+        raise TemplateFileError(f"PR template at {path} has no {OVERVIEW_HEADING!r} section.")
+    text = {line.strip() for line in body.splitlines() if line.strip() and _title(line) is None}
+    return Template(titles, frozenset(text))
 
 
 def load_pr_body(event_path):
@@ -68,47 +77,47 @@ def load_pr_body(event_path):
         raise PRBodyLoadError(f"Failed to read PR body from {event_path}: {e}") from e
 
 
-def overview_content(body, template_lines):
-    """
-    Return the overview section's non-blank lines that are not template text,
-    or None when the section is absent. Subheadings deeper than level 3 stay part of the overview.
+def overview_content(body, template: Template):
+    """Return the overview's non-blank lines that are not template text, or None when the section is absent.
+
+    The overview runs to the next ``###`` heading; deeper subheadings stay part of it.
     """
     lines = body.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == OVERVIEW_HEADING), None)
+    overview = OVERVIEW_TITLE.lower()
+    start = next((i for i, line in enumerate(lines) if (_title(line) or "").lower() == overview), None)
     if start is None:
         return None
     content = []
     for line in lines[start + 1 :]:
-        if HEADING.match(line):
+        if _title(line) is not None:
             break
         text = line.strip()
-        if text and text not in template_lines:
+        if text and text not in template.text:
             content.append(text)
     return content
 
 
-def check_pr_description(body, template_lines):
-    """
-    Fail on an empty body, on an unchanged template head, or on an overview section
-    that holds nothing but the template placeholder.
-    """
+def missing_sections(body, template: Template) -> list[str]:
+    """Return the template's section titles the body lacks, compared without case."""
+    titles = {title.lower() for line in body.splitlines() if (title := _title(line))}
+    return [title for title in template.section_titles if title.lower() not in titles]
+
+
+def check_pr_description(body, template: Template):
+    """Fail on an empty body, a dropped template section, or an overview that holds only template text."""
     if not body.strip():
         raise PRDescriptionError("The PR description is empty. Fill in the '### What does this PR do?' section.")
-    pr_lines = body.splitlines(keepends=True)
-    pr_first = [x.strip() for x in pr_lines[:NUM_LINES]]
-    if pr_first == template_lines:
+    missing = missing_sections(body, template)
+    if missing:
         raise PRDescriptionError(
-            "It looks like you haven't updated the '### What does this PR do?' section. Please replace "
-            "the placeholder text with a concise description of what your PR does."
+            f"The description drops template sections: {', '.join(missing)}. Keep every section of the template; "
+            "write 'N/A' where a section does not apply."
         )
-    content = overview_content(body, template_lines)
-    if content == []:
+    if not overview_content(body, template):
         raise PRDescriptionError(
             "The '### What does this PR do?' section holds only the template placeholder. Please replace "
             "the placeholder text with a concise description of what your PR does."
         )
-    print(pr_first)
-    print(template_lines)
 
 
 def main():
@@ -116,11 +125,11 @@ def main():
     if not event_path:
         raise OSError("GITHUB_EVENT_PATH is not set.")
 
-    template_lines = load_template(template_file)
+    template = load_template(template_file)
     pr_body = load_pr_body(event_path)
-    check_pr_description(pr_body, template_lines)
+    check_pr_description(pr_body, template)
 
-    print("✅ '### What does this PR do?' section has been filled out.")
+    print("✅ The PR description keeps every template section and fills in the overview.")
 
 
 if __name__ == "__main__":

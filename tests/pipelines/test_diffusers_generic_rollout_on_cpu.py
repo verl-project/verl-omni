@@ -634,6 +634,9 @@ def test_bf16_timestep_is_rounded_where_the_trainer_rounds_it(paths, monkeypatch
     """bf16 Qwen-Image builds the transformer timestep as ``t.to(latents.dtype) / 1000``. The trainer's FSDP2
     module casts ``t / 1000`` to bf16 instead, so the rollout must feed fp32 latents between steps."""
     monkeypatch.setattr(generic_module, "get_local_device", lambda: torch.device("cpu"))
+    # diffusers casts the fp32 latents back to the pipeline dtype behind torch.backends.mps.is_available(),
+    # a platform probe that is True on macOS even on CPU; silence it to run the Linux rollout's path.
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     pipe = QwenImageDiffusersPipelineWithLogProb(od_config=_od_config(paths[model], torch.bfloat16))
     seen = []
     pipe.transformer.register_forward_pre_hook(

@@ -322,6 +322,53 @@ def test_build_ops_config_resolves_gated_and_swiglu_fields(
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ([], ((0.9, 0.95), 1e-8, True)),
+        (["betas=[0.9,0.999]", "eps=1e-6", "fused=False"], ((0.9, 0.999), 1e-6, False)),
+    ],
+)
+def test_veomni_adamw_options_reach_optimizer(
+    monkeypatch, tmp_path, diffusion_actor_module, diffusion_engine_cls, overrides, expected
+):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "diffusion/model_engine=veomni_diffusion",
+                "actor_rollout_ref.actor.optim.total_training_steps=2",
+                *[f"actor_rollout_ref.actor.optim.{item}" for item in overrides],
+            ],
+        )
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.optim)
+    ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.optim)
+    assert isinstance(actor, diffusion_actor_module.VeOmniDiffusionOptimizerConfig)
+    assert (tuple(ref.betas), ref.eps, ref.fused) == ((0.9, 0.95), 1e-8, True)
+
+    def optim_config(**kwargs):
+        return SimpleNamespace(no_decay_modules=[], no_decay_params=[], **kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "veomni.arguments",
+        SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=optim_config),
+    )
+    sys.modules["veomni.distributed.offloading"].build_activation_offloading_context.return_value = (None, None)
+    engine = object.__new__(diffusion_engine_cls)
+    engine.optimizer_config = actor
+    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=False)
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine._parallel_state = None
+    engine._build_veomni_lora_config = lambda: None
+    engine._build_ops_config = lambda: None
+    engine._get_veomni_model_paths = lambda: (str(tmp_path), str(tmp_path))
+    engine._build_scheduler = lambda: None
+    engine._build_model_optimizer()
+    options = sys.modules["veomni.optim"].build_optimizer.call_args.kwargs
+    assert (options["betas"], options["eps"], options["fused"]) == expected
+
+
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
 def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
@@ -383,3 +430,41 @@ def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
         ),
         name=None,
     )
+
+
+def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
+    registry = sys.modules["verl.workers.engine.base"].EngineRegistry
+    registry.register.assert_called_once_with(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
+
+
+@pytest.mark.parametrize("negative", ["absent", "both", "embeds", "mask"])
+def test_optional_negative_embeddings_reach_adapter(diffusion_engine_cls, negative):
+    import torch
+    from tensordict import TensorDict, get_defaults_to_none, set_get_defaults_to_none
+
+    engine = object.__new__(diffusion_engine_cls)
+    engine.module = object()
+    engine.model_config = object()
+    engine.use_ulysses_sp = False
+    batch = TensorDict(
+        {
+            "all_latents": torch.zeros(1, 2, 4),
+            "all_timesteps": torch.ones(1, 1),
+            "prompt_embeds": torch.zeros(1, 2, 4),
+            "prompt_embeds_mask": torch.ones(1, 2, dtype=torch.bool),
+        },
+        batch_size=[1],
+    )
+    if negative in ("both", "embeds"):
+        batch["negative_prompt_embeds"] = torch.ones_like(batch["prompt_embeds"])
+    if negative in ("both", "mask"):
+        batch["negative_prompt_embeds_mask"] = torch.zeros_like(batch["prompt_embeds_mask"])
+    previous = get_defaults_to_none()
+    try:
+        set_get_defaults_to_none(False)
+        engine.prepare_model_inputs(batch, step=0)
+    finally:
+        set_get_defaults_to_none(previous)
+    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
+    assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)
