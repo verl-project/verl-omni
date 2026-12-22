@@ -436,7 +436,11 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
     torch.testing.assert_close(engines[1].module.weight, engines[0].module.weight, rtol=0, atol=0)
     torch.testing.assert_close(engines[1].module.weight.grad, engines[0].module.weight.grad, rtol=0, atol=0)
     assert len(seen_loss_data) == 16
-    for expected, actual in zip(seen_loss_data[:8], seen_loss_data[8:], strict=True):
+    for index, (expected, actual) in enumerate(zip(seen_loss_data[:8], seen_loss_data[8:], strict=True)):
+        if algorithm == "ppo":
+            mask = batch["valid_trajectory"].split(2)[index // batch["all_timesteps"].size(1)]
+            torch.testing.assert_close(expected["valid_trajectory"], mask)
+            torch.testing.assert_close(actual["valid_trajectory"], mask)
         assert set(expected.keys()) == set(actual.keys())
         for key, value in expected.items():
             if isinstance(value, torch.Tensor):
