@@ -184,11 +184,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         return None
 
     def policy_param_checksum(self, name: str) -> float | None:
-        """``weight_fingerprint`` of one loaded parameter, or ``None`` when this worker lacks it.
-
-        Lets the trainer confirm a full-weight sync actually rewrote the engine: the actor
-        fingerprints the tensor it sent under ``name`` the same way.
-        """
+        """Return the loaded parameter fingerprint, or None if the parameter is absent."""
         from verl_omni.workers.rollout.vllm_rollout.weight_fingerprint import weight_fingerprint
 
         standard = self._get_standard_weight_model_and_config()

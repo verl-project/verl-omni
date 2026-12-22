@@ -767,11 +767,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     @staticmethod
     def _reslice_per_row_non_tensors(data: TensorDict, micro_batches: list[TensorDict]) -> None:
-        """Re-attach the correct per-row slice of each row-aligned non-tensor key.
-
-        Chunking copies non-tensors verbatim. Slice row-aligned lists only,
-        since a nested TensorDict can hold an entire trajectory.
-        """
+        """Slice row-aligned non-tensor metadata using the same boundaries as the microbatches."""
         chunks = len(micro_batches)
         rows = len(data)
         if chunks <= 1 or not rows:

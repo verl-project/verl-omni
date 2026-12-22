@@ -20,12 +20,7 @@ import torch
 
 
 def weight_fingerprint(tensor: torch.Tensor) -> float:
-    """Fingerprint finite weights with bounded temporary storage.
-
-    Accumulate in float64 and weight positions to detect cancelling changes that a
-    plain sum misses. The comparison tolerates normal fp16/bf16 transport rounding;
-    changes below that tolerance are deliberately not a parity guarantee.
-    """
+    """Fingerprint finite weights using bounded temporary storage."""
     data = tensor.detach()
     flat = data.view(-1) if data.is_contiguous() else None
     total = torch.zeros((), device=data.device, dtype=torch.float64)

@@ -82,17 +82,12 @@ class OmniStrategyBase(ABC):
         self.server = server
 
     def observed_rollout_provenance(self, final_res: Any) -> dict[str, Any]:
-        """Project the serving replica's loaded version, never the request's step.
-
-        Native stage replica IDs are separate diagnostics: they are not the
-        outer physical server replica rank used by the rollout load balancer.
-        """
+        """Report the version loaded by the serving replica."""
         if final_res is None:
             return {}
         version = getattr(self.server, "global_steps", None)
         replica = getattr(self.server, "replica_rank", None)
         if replica is None:
-            # Legacy/offline server stubs have no physical identity to assert.
             return {}
         result = {
             "rollout_policy_version": version,

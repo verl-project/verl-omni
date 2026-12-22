@@ -21,12 +21,14 @@ import time
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 from typing import Any, Optional
 
 import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
+import yaml
 from omegaconf import DictConfig, OmegaConf
 from verl.utils.profiler import build_rollout_dist_profiler
 from verl.utils.tracking import RLInsightLogger
@@ -134,80 +136,32 @@ _LORA_REQUEST_CACHE_MISS = object()
 # set engine arguments (see ``_drop_defaulted_engine_args``).
 _ENGINE_ARGS_DEFAULTS: dict | None = None
 
-# Lazily-computed ``RolloutConfig`` field defaults. These are the defaults of the
-# *source* schema the engine args are read from -- a different schema from
-# ``OmniEngineArgs``, with different defaults for the keys the two share.
-_SOURCE_CONFIG_DEFAULTS: dict | None = None
 
-# ``deploy_config path -> (mtime, keys pinned by every stage block)``.
-_DEPLOY_PINNED_KEYS: dict[str, tuple[float, frozenset[str]]] = {}
-
-
+@cache
 def _source_config_defaults() -> dict:
-    """Field defaults of the rollout config the engine args are copied from.
-
-    Rollout defaults for batch size and prefix caching differ from engine
-    defaults. Forwarding them overrides stage-specific deployment settings.
-    """
-    if _SOURCE_CONFIG_DEFAULTS is not None:
-        return _SOURCE_CONFIG_DEFAULTS
-    defaults: dict = {}
-    for cls in reversed(RolloutConfig.__mro__):
-        if not dataclasses.is_dataclass(cls):
-            continue
-        for field in dataclasses.fields(cls):
-            if field.default is not dataclasses.MISSING:
-                defaults[field.name] = field.default
-            elif field.default_factory is not dataclasses.MISSING:
-                defaults[field.name] = field.default_factory()
+    """Collect rollout defaults without constructing a rollout worker."""
+    defaults = {}
+    for field in dataclasses.fields(RolloutConfig):
+        if field.default is not dataclasses.MISSING:
+            defaults[field.name] = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            defaults[field.name] = field.default_factory()
     return defaults
 
 
 def _deploy_stage_pinned_keys(deploy_config: Any) -> frozenset[str]:
-    """Keys that *every* ``stages[*]`` block of *deploy_config* pins explicitly.
-
-    Only keys pinned by all stages are returned: those are the ones whose value
-    the deploy config fully determines, so a plain global arg equal to a source
-    default cannot be carrying intent. A key pinned by *some* stages is left out
-    on purpose -- there the remaining stages would fall back to the engine's own
-    default, which is not always the safe direction (``gpu_memory_utilization``
-    is ``0.5`` in ``RolloutConfig`` and ``0.92`` in ``OmniEngineArgs``).
-
-    An unreadable or absent config returns the empty set, so callers degrade to
-    the pre-existing behaviour.
-    """
+    """Return engine keys pinned by every deployment stage."""
     if not deploy_config:
         return frozenset()
-    path = Path(deploy_config)
-    candidates = [path] if path.is_absolute() else [path, Path.cwd() / path]
-    for candidate in candidates:
-        try:
-            mtime = candidate.stat().st_mtime
-        except OSError:
-            continue
-        cached = _DEPLOY_PINNED_KEYS.get(str(candidate))
-        if cached is not None and cached[0] == mtime:
-            return cached[1]
-        try:
-            import yaml
-
-            with open(candidate, encoding="utf-8") as handle:
-                document = yaml.safe_load(handle) or {}
-        except Exception:  # noqa: BLE001 - malformed configs are reported by vllm-omni
-            return frozenset()
-        stages = document.get("stages") or []
-        blocks = [stage for stage in stages if isinstance(stage, dict)]
-        if not blocks:
-            return frozenset()
-        pinned = set(blocks[0])
-        for block in blocks[1:]:
-            pinned &= set(block)
-        # Identity/plumbing keys are not engine arguments and never travel anyway.
-        pinned -= {"stage_id", "devices", "input_connectors", "default_sampling_params"}
-        result = frozenset(pinned)
-        _DEPLOY_PINNED_KEYS[str(candidate)] = (mtime, result)
-        return result
-    return frozenset()
+    try:
+        document = yaml.safe_load(Path(deploy_config).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return frozenset()
+    stages = document.get("stages") if isinstance(document, dict) else None
+    if not isinstance(stages, list) or not stages or not all(isinstance(stage, dict) for stage in stages):
+        return frozenset()
+    pinned = frozenset.intersection(*(frozenset(stage) for stage in stages))
+    return pinned - {"stage_id", "devices", "input_connectors", "default_sampling_params"}
 
 
 def _engine_step_execution_mode(engine: Any) -> bool | None:
@@ -271,22 +225,11 @@ def _validate_collective_rpc_reply(method: str, result: Any) -> None:
 
 
 def _is_defaulted_value(key: str, value: Any, default: Any) -> bool:
-    """Return True if *value* matches the upstream default for *key*.
-
-    ``None`` counts as defaulted for every field: the vLLM-Omni CLI parser
-    emits ``None`` for the flags it declares ``bool | None`` (``enable_lora``,
-    ``mm_device_do_normalize``), so it is the parser's *unset* sentinel and can
-    never be an explicit value. The resolved dataclass defaults for those two
-    are ``False`` and ``True`` -- *not* ``None`` -- so equality alone forwards
-    them, and vllm-omni's diffusion stage ingress validates key *presence*:
-    unsupported keys fail validation even when their value is None.
-    """
+    """Compare engine defaults across CLI and JSON representations."""
     if value is None:
         return True
     if value == default:
-        if isinstance(value, bool) != isinstance(default, bool):
-            return False
-        return True
+        return isinstance(value, bool) == isinstance(default, bool)
     if default is None and value in ("", {}, []):
         return True
     if isinstance(default, str) and isinstance(value, dict | list):
@@ -314,15 +257,7 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
 
 
 def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *, explicit_keys=()) -> dict:
-    """Keep only explicitly-set engine arguments, dropping upstream defaults.
-
-    ``deploy_config`` is the vLLM-Omni deploy yaml this server is about to launch.
-    Its per-stage pins are authoritative for the keys it pins on *every* stage, so
-    a value that merely reproduces a ``RolloutConfig`` default is dropped rather
-    than forwarded on top of them (see ``_source_config_defaults`` and
-    ``_deploy_stage_pinned_keys``). Without a deploy config the filtering is
-    unchanged.
-    """
+    """Drop implicit defaults while preserving explicit overrides and deployment settings."""
     global _ENGINE_ARGS_DEFAULTS
     if _ENGINE_ARGS_DEFAULTS is None:
         model = engine_args.get("model", "")
@@ -338,9 +273,6 @@ def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *,
             return False
         if _is_defaulted_value(key, value, defaults[key]):
             return True
-        # A source-schema default is the caller saying "I never set this". It must
-        # not ride in as an explicit override and outrank the deploy config's own
-        # per-stage pin -- a plain global arg beats a per-stage value.
         return key in pinned_by_every_stage and _is_defaulted_value(key, value, source_defaults.get(key))
 
     return {
@@ -437,9 +369,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         strategy_cls = ARStrategy if omni_kwargs.get("output_mode", "diffusion") == "ar" else DiffusionStrategy
         self._generate_strategy = strategy_cls(self)
         self._rollout_flags: dict[int, dict] = {}
-        # Number of ``generate`` calls accepted but not yet returned, across *both* lanes.
-        # Used by ``wait_for_requests_to_drain`` before any sleep; see that method for why the
-        # engine's own ``request_states`` cannot answer this.
+        # Count calls because sibling generations share a routing key.
         self._inflight_generations = 0
         rollout_config = self._generate_strategy.init_config(config)
         if getattr(rollout_config, "seed", None) is None:
@@ -794,10 +724,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         await super().set_global_steps(global_steps)
 
     async def prompt_embed_cache_stats(self) -> list[Any] | None:
-        """Conditioning-cache counters from the GEN engine (RFC §4.4.4, R2).
-
-        Returns ``None`` on non-head ranks and ``[]`` when the cache is disabled.
-        """
+        """Read conditioning-cache counters from the generation engine."""
         if self.node_rank != 0:
             return None
         if not getattr(self.config, "enable_prompt_embed_cache", False):
@@ -819,9 +746,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             logger.info("skip sleep in standalone mode")
             return
         with RLInsightLogger.trace_state("vllm_sleep", state_lane_id=f"replica_{self.replica_rank}"):
-            # Never unmap engine memory under a live decode: ``AsyncOmni.sleep`` aborts in-flight
-            # requests, and doing that to a request the worker is mid-way through killed a worker
-            # outright (see ``wait_for_requests_to_drain``).
+            # Drain before sleep unmaps memory used by active requests.
             acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
             await self._reset_frontend_mm_cache()
@@ -846,8 +771,6 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
         with RLInsightLogger.trace_state("vllm_release_kv_cache", state_lane_id=f"replica_{self.replica_rank}"):
-            # Same hazard as ``sleep``: this path frees the kv_cache device memory, so it must not
-            # run while a request is still reading it.
             acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
             await self._reset_frontend_mm_cache()
@@ -901,14 +824,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         await super().resume_engine_generation()
 
     def _validate_acks(self, method: str, acks: Any) -> None:
-        """Fail closed on any non-success sleep/wake handshake.
-
-        Acks reach us in two shapes: vLLM's typed ``SleepAck`` objects, which carry
-        ``status``/``error_msg`` attributes, and plain ``dict``s once the orchestrator
-        has serialized them. Both therefore have to be judged on their ``status``,
-        because a healthy sleep's platform-audit ack is itself a ``dict`` -- treating
-        *any* ``dict`` as a failure is wrong.
-        """
+        """Validate both typed and serialized sleep and wake acknowledgements."""
         for ack in acks or []:
             if isinstance(ack, dict):
                 status = ack.get("status")
@@ -1014,14 +930,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             logger.warning("prompt-embed cache flush failed; entries may be stale: %s", exc)
 
     async def _invalidate_policy_caches(self) -> None:
-        """Invalidate everything keyed on the served weights.
-
-        The LoRA request cache is version-keyed on the *adapter*; the
-        conditioning cache is version-keyed on the *text encoder*. Both are
-        functions of the published weights, so both move together — which is why
-        this wraps the two rather than leaving each call site to remember the pair
-        (RFC §4.4.0: "the tag makes the invariant checkable rather than assumed").
-        """
+        """Invalidate caches derived from the previous weights."""
         self._invalidate_lora_request_cache()
         await self._clear_prompt_embed_cache()
 
@@ -1056,20 +965,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             return self._lora_request_cache  # type: ignore[return-value]
 
     async def wait_for_requests_to_drain(self, timeout_s: float | None = None) -> int:
-        """Block until no ``generate`` call is in flight; return how many remain.
-
-        ``AsyncOmni.sleep`` defaults to ``mode="abort"`` / ``reset_running_requests=True``, so a
-        sleep issued while a decode is still running tears that request down *and* unmaps the
-        memory the worker is reading it from.
-
-        The server admission counter covers registration and cleanup windows around
-        engine requests; the native registry's lifetime varies across serving versions.
-        Count calls rather than IDs because the GEN S-group deliberately reuses one
-        ``routing_key`` across siblings.
-
-        On timeout it logs and returns the remainder instead of raising: the caller is a sleep
-        and the engine's own abort semantics are the fallback.
-        """
+        """Wait for active calls to drain and return the number still running at timeout."""
         if timeout_s is None:
             timeout_s = float(os.getenv("VERL_OMNI_DRAIN_TIMEOUT_S", "900"))
         deadline = time.monotonic() + timeout_s

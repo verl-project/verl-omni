@@ -1536,7 +1536,6 @@ def test_diffusion_strategy_uses_runtime_header_without_static_spec(monkeypatch)
     ("strategy_cls", "priority", "expected_extra_keys", "params_key"),
     [
         (ARStrategy, 3, {"lora_request", "priority", "output_modalities"}, "sampling_params_list"),
-        # Diffusion stages always receive the per-stage sequence.
         (DiffusionStrategy, 0, set(), "sampling_params_list"),
     ],
 )
@@ -1571,13 +1570,6 @@ async def test_strategy_preserves_mode_specific_engine_call(strategy_cls, priori
 
 @pytest.mark.asyncio
 async def test_ar_strategy_switches_to_stage_list_for_multi_output_pipelines():
-    """``_rollout_output_modalities`` flips the AR call back to the per-stage form.
-
-    Set only when a pipeline declares more than one egress, and the singular
-    ``sampling_params`` form raises ``ValueError: Expected <num_stages> sampling
-    params, got a single sampling params object`` on such a server.
-    """
-
     class _Engine:
         def generate(self, **kwargs):
             self.kwargs = kwargs
@@ -1591,8 +1583,6 @@ async def test_ar_strategy_switches_to_stage_list_for_multi_output_pipelines():
     engine = _Engine()
     strategy = ARStrategy(SimpleNamespace(engine=engine))
     strategy._rollout_output_modalities = ["text"]
-    # The multi-output path retains each stage's raw output for the adapter to combine,
-    # so a stub combiner stands in for the registered pipeline adapter.
     strategy._rollout_adapter = SimpleNamespace(
         combine_engine_outputs=lambda outputs, prompt: ("combined", list(outputs))
     )
@@ -1716,16 +1706,6 @@ def test_drop_defaulted_engine_args_keeps_only_explicit_overrides():
 
 
 def test_drop_defaulted_engine_args_treats_cli_none_as_unset():
-    """CLI ``None`` is the parser's *unset* sentinel, never an explicit value.
-
-    Reproduces the 2026-10-14 ``bagel_think`` init failure: the vLLM-Omni CLI
-    declares ``enable_lora``/``mm_device_do_normalize`` as ``bool | None``, so a
-    parsed namespace carries ``None`` for both while the resolved dataclass
-    defaults are ``False``/``True``. Equality-only filtering forwards them, and
-    vllm-omni's diffusion ingress validates key *presence*, so the UND AR
-    replica's stage 1 aborts with "Unknown diffusion config field(s) for stage
-    1: 'enable_lora', 'mm_device_do_normalize'" before any decode runs.
-    """
     from dataclasses import asdict
 
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -1741,22 +1721,16 @@ def test_drop_defaulted_engine_args_treats_cli_none_as_unset():
     parsed.model = parsed.model_tag
 
     engine_args = asdict(OmniEngineArgs.from_cli_args(parsed))
-    # The parser really does hand over ``None`` for these two flags ...
     assert engine_args["enable_lora"] is None
     assert engine_args["mm_device_do_normalize"] is None
-    # ... while the resolved dataclass defaults are ``False``/``True``, never
-    # ``None``, so an equality-only comparison saw them as explicit overrides.
     assert server_module._is_defaulted_value("enable_lora", None, False)
     assert server_module._is_defaulted_value("mm_device_do_normalize", None, True)
 
     filtered = server_module._drop_defaulted_engine_args(engine_args)
     assert "enable_lora" not in filtered
     assert "mm_device_do_normalize" not in filtered
-    # The surviving mapping must pass *every* stage's ingress, not just stage 0's.
     normalize_and_validate_diffusion_engine_ingress_kwargs(filtered, stage_id=1)
 
-    # An explicitly requested value is still forwarded, so a non-merged LoRA
-    # recipe keeps reaching the engine that consumes it.
     engine_args["enable_lora"] = True
     engine_args["mm_device_do_normalize"] = False
     filtered = server_module._drop_defaulted_engine_args(engine_args)
@@ -1773,21 +1747,6 @@ def _write_deploy_config(tmp_path, stage_blocks):
 
 
 def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
-    """A RolloutConfig default must not outrank a deploy config's per-stage pin.
-
-    Reproduces the 2026-10-14 ``bagel_corl_prfix_t07`` init failure. ``RolloutConfig``
-    defaults ``max_num_seqs`` to 1024 while ``OmniEngineArgs`` defaults it to ``None``,
-    so ``_is_defaulted_value`` never saw it as unset and it travelled as a plain global
-    engine arg -- and a plain global arg beats a per-stage value. Every stage of
-    ``bagel_corl_deploy_ar.yaml`` pins ``max_num_seqs: 1``, so the DiT stage received
-    1024 and vLLM-Omni refused it:
-
-        ValueError: 'BagelPipeline' does not support request-level batching.
-        Use max_num_seqs=1 for serial request execution
-
-    which surfaced as ``StageDiffusionProc`` -> "Orchestrator initialization failed"
-    on four of the six attempts.
-    """
     from verl.workers.config import RolloutConfig
 
     source_default = RolloutConfig().max_num_seqs
@@ -1803,14 +1762,10 @@ def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
 
     engine_args = {"model": ".", "max_num_seqs": source_default, "tensor_parallel_size": 2}
     filtered = server_module._drop_defaulted_engine_args(engine_args, deploy_config=deploy_config)
-    # The unasked-for default is gone, so the stage's own ``max_num_seqs: 1`` wins ...
     assert "max_num_seqs" not in filtered
-    # ... while identity and real overrides still travel.
     assert filtered["model"] == "."
     assert filtered["tensor_parallel_size"] == 2
 
-    # An *explicit* request still rides in and overrides the pin, as documented for
-    # every plain engine arg; only a value indistinguishable from "unset" is dropped.
     explicit = server_module._drop_defaulted_engine_args(
         engine_args, deploy_config=deploy_config, explicit_keys={"max_num_seqs"}
     )
@@ -1820,13 +1775,6 @@ def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
 
 
 def test_drop_defaulted_engine_args_keeps_source_defaults_no_stage_pins(tmp_path):
-    """Only keys every stage pins may lose a source default; the rest degrade safely.
-
-    ``gpu_memory_utilization`` defaults to ``0.5`` in ``RolloutConfig`` and to ``0.92``
-    in ``OmniEngineArgs``. Dropping an unset 0.5 because *one* stage pins a budget would
-    silently re-budget every other stage upwards, so a partially-pinned key keeps
-    travelling exactly as before.
-    """
     deploy_config = _write_deploy_config(
         tmp_path,
         [

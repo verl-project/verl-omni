@@ -35,8 +35,7 @@ def _colocate_namespace(*, inherit: bool = True) -> str:
             if node_id:
                 namespace += "n" + hashlib.blake2s(str(node_id).encode(), digest_size=8).hexdigest() + "-"
     except (ImportError, RuntimeError):
-        # Non-Ray callers retain the user namespace. Never substitute a PID:
-        # colocated sender and receiver are different processes.
+        # Sender and receiver run in different processes, so their namespace cannot use a PID.
         pass
     return namespace
 
@@ -54,12 +53,7 @@ def _bounded_ipc_handle(handle: str) -> str:
 
 
 def colocate_zmq_handle(job_id: str, replica_rank: int | str, rank: int | str) -> str:
-    """Rank-local IPC handle between a trainer rank and its colocated rollout worker.
-
-    Scope by uid and Ray node identity: independent clusters under the same user
-    can both start at job ``01000000`` on one host. Colocated workers share the
-    node identity. Bound encoded paths to Linux's Unix-domain socket limit.
-    """
+    """Return the rank-local IPC handle for a colocated trainer and rollout worker."""
     return _bounded_ipc_handle(
         f"{_VERL_COLOCATE_PREFIX}{_colocate_namespace()}{job_id}-replica-{replica_rank}-rank-{rank}.sock"
     )

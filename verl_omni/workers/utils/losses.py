@@ -102,7 +102,6 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
 
         log_prob = model_output["log_probs"]
         old_log_prob = data["old_log_probs"]
-        # Composite actors may omit rollout correction.
         rc_cfg = getattr(config, "rollout_correction", None)
         # Rollout Correction bypass mode: compute IS/RS weights per-step and
         # stash ``rollout_is_weights`` into ``data`` before loss dispatch.
