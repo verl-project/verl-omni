@@ -23,6 +23,7 @@ renormalization matching the rollout pipeline exactly.
 from __future__ import annotations
 
 import logging
+from importlib.util import find_spec
 from typing import Any, Optional
 
 import numpy as np
@@ -32,11 +33,6 @@ from tensordict.tensorclass import NonTensorStack
 from verl.utils import tensordict_utils as tu
 from verl.utils.device import get_device_name
 
-from verl_omni.pipelines.bagel_flow_grpo.bagel_corl import (
-    BagelForCoRL,
-    dual_lora_param_groups,
-    validate_disjoint_lora_targets,
-)
 from verl_omni.pipelines.bagel_flow_grpo.bagel_model import BagelForTraining, get_flattened_position_ids
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -45,6 +41,11 @@ from verl_omni.workers.config import DiffusionModelConfig
 from .common import BAGEL_FLOWGRPO_CFG_DEFAULTS, setup_bagel_sigmas
 
 logger = logging.getLogger(__name__)
+
+if find_spec("verl_omni.workers.utils.composite_hooks") and find_spec(f"{__package__}.bagel_corl"):
+    from .agentic_und_gen.composite import register_bagel_corl_hooks
+
+    register_bagel_corl_hooks()
 
 
 def _as_token_id_list(ids: Any, *, index: int) -> list[int]:
@@ -67,6 +68,8 @@ class BagelDiffusion(DiffusionModelBase):
     def build_module(cls, model_config: DiffusionModelConfig, torch_dtype: torch.dtype):
         logger.info("Loading Bagel training module from %s", model_config.local_path)
         if model_config.get("composite_mode") == "bagel_corl":
+            from .bagel_corl import BagelForCoRL
+
             return BagelForCoRL.from_pretrained(model_config.local_path, torch_dtype=torch_dtype)
         return BagelForTraining.from_pretrained(model_config.local_path, torch_dtype=torch_dtype)
 
@@ -75,6 +78,8 @@ class BagelDiffusion(DiffusionModelBase):
         """Use separate learning rates for understanding and generation LoRA parameters."""
         if model_config.get("composite_mode") != "bagel_corl":
             return None
+        from .bagel_corl import dual_lora_param_groups
+
         return dual_lora_param_groups(module, lr_gen=model_config.get("lr_gen"))
 
     @classmethod
@@ -94,8 +99,7 @@ class BagelDiffusion(DiffusionModelBase):
     def configure_trainable_params(cls, module, model_config):
         """Select trainable parameters for joint or generation-only updates."""
         if model_config.get("composite_mode") == "bagel_corl":
-            targets = model_config.get("target_modules") or []
-            validate_disjoint_lora_targets(targets)
+            cls.validate_lora_config(model_config)
             raise ValueError("Bagel CoRL PR1 requires LoRA (lora_rank > 0); shared-base training is out of scope")
         for name, param in module.named_parameters():
             param.requires_grad = "moe_gen" in name
@@ -108,6 +112,8 @@ class BagelDiffusion(DiffusionModelBase):
     @classmethod
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         if model_config.get("composite_mode") == "bagel_corl":
+            from .bagel_corl import validate_disjoint_lora_targets
+
             targets = model_config.get("target_modules") or []
             validate_disjoint_lora_targets(targets)
 

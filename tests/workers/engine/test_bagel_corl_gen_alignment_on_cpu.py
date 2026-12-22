@@ -51,9 +51,23 @@ class LossConfig(SimpleNamespace):
         return getattr(self, key, default)
 
 
-@pytest.fixture
-def losses(monkeypatch):
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import advantages, composite
+def make_joint_losses(monkeypatch):
+    if importlib.util.find_spec("verl_omni.workers.utils.composite_hooks") is None:
+        pytest.skip("Joint updates require #825")
+    if importlib.util.find_spec("verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.advantages") is None:
+        pytest.skip("GEN replay requires #1165")
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import advantages
+
+    ns = make_local_losses(monkeypatch)
+    ns.update(
+        select_gen_advantages_for_step=advantages.select_gen_advantages_for_step,
+        build_gen_flowgrpo_proto=advantages.build_gen_flowgrpo_proto,
+    )
+    return ns
+
+
+def make_local_losses(monkeypatch):
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import composite
     from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.losses import bagel_composite_loss, bagel_und_episode_loss
     from verl_omni.trainer.diffusion.diffusion_algos import FlowGRPOLoss, KLLoss
 
@@ -67,13 +81,22 @@ def losses(monkeypatch):
         bagel_composite_loss=bagel_composite_loss,
         bagel_und_episode_loss=bagel_und_episode_loss,
         materialize_gen_train_batch=composite.materialize_gen_train_batch,
-        select_gen_advantages_for_step=advantages.select_gen_advantages_for_step,
-        build_gen_flowgrpo_proto=advantages.build_gen_flowgrpo_proto,
     )
     unused = ModuleType("verl.workers.utils.losses")
     unused.ppo_loss = lambda *a, **kw: pytest.fail("GEN must never enter UND loss")
     monkeypatch.setitem(sys.modules, "verl.workers.utils.losses", unused)
     return ns
+
+
+losses = pytest.fixture(make_joint_losses)
+local_losses = pytest.fixture(make_local_losses)
+
+
+def test_bagel_joint_hooks_registered(losses):
+    from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
+
+    hooks = get_composite_mode_hooks({"composite_mode": "bagel_corl"})
+    assert hooks.loss_fn is losses["bagel_composite_loss"]
 
 
 def config():
@@ -344,7 +367,7 @@ def test_composite_engine_selects_gen_rows_for_current_und_minibatch(losses, mon
 
 
 @pytest.mark.parametrize("micro_size", [1, 2])
-def test_und_episode_mean_independent_of_response_lengths(losses, monkeypatch, micro_size):
+def test_und_episode_mean_independent_of_response_lengths(local_losses, monkeypatch, micro_size):
     def ppo(config, output, data, **kwargs):
         mask = data["response_mask"].float()
         pg = -(output["log_probs"] * mask).sum() / mask.sum()
@@ -371,7 +394,7 @@ def test_und_episode_mean_independent_of_response_lengths(losses, monkeypatch, m
             gradient_accumulation_steps=2 // micro_size,
             und_episode_normalizer=2.0,
         )
-        loss, _ = losses["bagel_composite_loss"](config(), {"und": {"log_probs": x[sl]}}, data)
+        loss, _ = local_losses["bagel_composite_loss"](config(), {"und": {"log_probs": x[sl]}}, data)
         loss.backward()
     torch.testing.assert_close(x.grad, -mask / mask.sum(-1, keepdim=True) / 2)
 
@@ -393,7 +416,7 @@ def test_gen_metrics_exclude_padding_and_use_global_unit_count(losses):
 
 
 @pytest.mark.parametrize("micro_size", [1, 3])
-def test_und_real_ppo_with_jagged_outputs_kl_entropy_and_rejected_row(losses, monkeypatch, micro_size):
+def test_und_real_ppo_with_jagged_outputs_kl_entropy_and_rejected_row(local_losses, monkeypatch, micro_size):
     cfg = install_real_ppo(monkeypatch, entropy_coeff=0.05, kl_loss_coef=0.01)
     prompts = [torch.ones(n, dtype=torch.long) for n in [1, 2, 1]]
     responses = [torch.ones(n, dtype=torch.long) for n in [2, 4, 1]]
@@ -424,7 +447,7 @@ def test_und_real_ppo_with_jagged_outputs_kl_entropy_and_rejected_row(losses, mo
             "log_probs": torch.nested.as_nested_tensor(leaves[sl], layout=torch.jagged),
             "entropy": torch.nested.as_nested_tensor([x + 1 for x in leaves[sl]], layout=torch.jagged),
         }
-        loss, metrics = losses["bagel_und_episode_loss"](cfg, output, data)
+        loss, metrics = local_losses["bagel_und_episode_loss"](cfg, output, data)
         assert torch.isfinite(loss)
         assert all(
             torch.isfinite(torch.as_tensor(v.aggregate() if isinstance(v, Metric) else v)).all()
@@ -439,7 +462,7 @@ def test_und_real_ppo_with_jagged_outputs_kl_entropy_and_rejected_row(losses, mo
 
 
 @pytest.mark.parametrize("reference_key", ["ref_log_prob", "ref_prev_sample_mean"])
-def test_corl_explicit_gen_kl_requires_reverse_sde_inputs(losses, reference_key):
+def test_corl_explicit_gen_kl_requires_reverse_sde_inputs(local_losses, reference_key):
     data = TensorDict(
         {"old_log_probs": torch.zeros(1), "advantages": torch.ones(1), reference_key: torch.zeros(1)}, batch_size=[1]
     )
@@ -448,7 +471,7 @@ def test_corl_explicit_gen_kl_requires_reverse_sde_inputs(losses, reference_key)
     cfg.use_kl_loss = True  # UND reference KL remains independently supported.
     cfg.diffusion_loss.use_gen_kl_loss = True
     with pytest.raises(ValueError, match="GEN reference"):
-        losses["bagel_composite_loss"](cfg, {"log_probs": torch.zeros(1)}, data)
+        local_losses["bagel_composite_loss"](cfg, {"log_probs": torch.zeros(1)}, data)
 
 
 @pytest.mark.parametrize("micro_size", [1, 3])
@@ -534,21 +557,21 @@ def test_gen_reference_rejects_invalid_valid_units(losses, bad):
         )
 
 
-def test_unweighted_reference_kl_retains_legacy_mean(losses):
+def test_unweighted_reference_kl_retains_legacy_mean(local_losses):
     mean = torch.tensor([[[1.0, 3.0]], [[2.0, 4.0]]], requires_grad=True)
     sigma = torch.tensor([1.0, 2.0]).reshape(2, 1, 1)
-    value, _ = losses["KLLoss"].compute_loss(
+    value, _ = local_losses["KLLoss"].compute_loss(
         prev_sample_mean=mean, ref_prev_sample_mean=torch.zeros_like(mean), std_dev_t=sigma
     )
     expected = (mean.square().mean((1, 2), keepdim=True) / (2 * sigma.square())).mean()
     torch.testing.assert_close(value, expected)
 
 
-def test_corl_cfg_gates_each_rows_timestep_with_equal_forward_counts(losses):
+def test_corl_cfg_gates_each_rows_timestep_with_equal_forward_counts(local_losses):
     load_nodes(
         "verl_omni/pipelines/bagel_flow_grpo/diffusers_training_adapter.py",
         {"forward_and_sample_previous_step"},
-        losses,
+        local_losses,
         class_name="BagelDiffusion",
     )
     cfg = LossConfig(composite_mode="bagel_corl", algo=SimpleNamespace(noise_level=0.8, sde_type="sde"))
@@ -574,7 +597,7 @@ def test_corl_cfg_gates_each_rows_timestep_with_equal_forward_counts(losses):
     scheduler = SimpleNamespace(sample_previous_step=lambda **kw: (None, kw["model_output"], None, None, None))
     for times, expected in [([0.8, 0.2], [4.0, 1.0]), ([0.2, 0.2], [1.0, 1.0])]:
         inputs = {"all_latents": torch.ones(2, 2, 1), "all_timesteps": torch.tensor(times)[:, None]}
-        fn = losses["forward_and_sample_previous_step"].__func__
+        fn = local_losses["forward_and_sample_previous_step"].__func__
         result = fn(Adapter, model, scheduler, cfg, {"cond": True}, {"cond": False}, inputs, 0)
         assert result[0].flatten().tolist() == expected
     assert calls == [True, False, True, False]
@@ -630,7 +653,7 @@ def test_rejects_incomplete_und_training(losses, missing):
         run_composite_forward_backward(SimpleNamespace(model_config={}), batch, None)
 
 
-async def test_und_agreement_is_bounded(losses, monkeypatch):
+async def test_und_agreement_is_bounded(monkeypatch):
     import time
     from unittest.mock import Mock
 

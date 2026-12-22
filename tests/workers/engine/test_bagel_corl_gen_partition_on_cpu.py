@@ -15,7 +15,6 @@
 """GEN ownership, padding and globally normalized gradient regressions."""
 
 import importlib.util
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,11 +25,11 @@ from verl.utils import tensordict_utils as tu
 
 @pytest.fixture
 def batch_ops():
-    path = Path(__file__).resolve().parents[3] / "verl_omni/pipelines/bagel_flow_grpo/agentic_und_gen/batch.py"
-    spec = importlib.util.spec_from_file_location("corl_batch_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    if importlib.util.find_spec("verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.batch") is None:
+        pytest.skip("GEN partitioning requires #1165")
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import batch
+
+    return batch
 
 
 def gen_batch():

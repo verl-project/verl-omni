@@ -811,7 +811,7 @@ async def update_bagel_und_ar_weights(
         set_expandable_segments(True)
 
 
-def _register_bagel_corl_hooks() -> None:
+def register_bagel_corl_hooks() -> None:
     from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.losses import bagel_composite_loss
     from verl_omni.workers.utils.composite_hooks import CompositeModeHooks, register_composite_mode_hooks
 
@@ -826,6 +826,3 @@ def _register_bagel_corl_hooks() -> None:
             publish_weights=update_bagel_und_ar_weights,
         ),
     )
-
-
-_register_bagel_corl_hooks()

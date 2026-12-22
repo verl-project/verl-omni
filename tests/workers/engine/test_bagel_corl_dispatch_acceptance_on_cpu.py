@@ -19,18 +19,19 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
-from test_bagel_corl_gen_alignment_on_cpu import composite_dispatch, config, gen_trajectory, load_nodes, und_batch
-from test_bagel_corl_gen_alignment_on_cpu import losses as imported_loss_fixture
+from test_bagel_corl_gen_alignment_on_cpu import (
+    composite_dispatch,
+    config,
+    gen_trajectory,
+    load_nodes,
+    make_joint_losses,
+    und_batch,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.metric import Metric
 from verl.workers.engine.utils import prepare_micro_batches
 
-from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import batch as batch_ops
-
-
-@pytest.fixture
-def losses(monkeypatch):
-    return imported_loss_fixture.__wrapped__(monkeypatch)
+losses = pytest.fixture(make_joint_losses)
 
 
 def production_engine(losses, monkeypatch, parameter, micro_size, captured):
@@ -74,6 +75,8 @@ def production_engine(losses, monkeypatch, parameter, micro_size, captured):
 @pytest.mark.parametrize("k", [1, 2, 3])
 @pytest.mark.parametrize("micro_size", [1, 2])
 def test_four_tasks_eight_siblings_four_ranks_two_optimizer_minibatches(losses, monkeypatch, k, micro_size):
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import batch as batch_ops
+
     monkeypatch.setattr(batch_ops, "gradient_delta_norm", lambda *a, **kw: 0.0)
     monkeypatch.setattr(batch_ops, "gradient_snapshot", lambda *a: {})
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -123,6 +126,8 @@ def test_four_tasks_eight_siblings_four_ranks_two_optimizer_minibatches(losses, 
 
 @pytest.mark.parametrize("micro_size", [1, 2])
 def test_four_real_transitions_empty_ranks_and_padding_preserve_gradient_and_metrics(losses, monkeypatch, micro_size):
+    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen import batch as batch_ops
+
     monkeypatch.setattr(batch_ops, "gradient_delta_norm", lambda *a, **kw: 0.0)
     monkeypatch.setattr(batch_ops, "gradient_snapshot", lambda *a: {})
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
