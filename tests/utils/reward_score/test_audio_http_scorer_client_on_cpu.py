@@ -72,7 +72,7 @@ def test_invalid_request_is_rejected(solution_audio, message):
         client._serialize_request(solution_audio, "text", {})
 
 
-async def _run_retry_e2e():
+async def _run_retry_e2e(status):
     state = {"attempts": 0, "always_fail": False, "invalid_body_once": False}
 
     async def score(request):
@@ -83,7 +83,7 @@ async def _run_retry_e2e():
         if state["invalid_body_once"] and state["attempts"] == 1:
             return web.Response(body=b"\xff", status=503, content_type="text/plain")
         if state["always_fail"] or (not state["invalid_body_once"] and state["attempts"] <= 2):
-            return web.json_response({"error": "temporary"}, status=503)
+            return web.json_response({"error": "temporary"}, status=status)
         return web.json_response({"score": 3.5, "raw_score": 3.5})
 
     app = web.Application()
@@ -127,8 +127,9 @@ async def _run_retry_e2e():
         await runner.cleanup()
 
 
-def test_retryable_http_errors_are_bounded():
-    asyncio.run(_run_retry_e2e())
+@pytest.mark.parametrize("status", [408, 429, 503])
+def test_retryable_http_errors_are_bounded(status):
+    asyncio.run(_run_retry_e2e(status))
 
 
 @pytest.mark.parametrize(
