@@ -40,10 +40,12 @@ class LTX23DiffusionARTPipeline(LTX23PipelineWithLogProb):
     log-probabilities are computed; the old-policy velocity at each state is recomputed by the actor's ``old``
     LoRA adapter. A request for a non-zero noise level or log-probs is rejected.
 
-    Guidance: ``video_cfg_scale`` / ``audio_cfg_scale`` default to ``guidance_scale``, and STG, modality and
-    rescale guidance default to off instead of the official LTX-2.3 values. The training forward reproduces
-    CFG only, so the applied CFG scales are published as ``cfg_scales`` exactly when everything else is off;
-    a sampler with other guidance (validation) still runs, but its rollouts cannot be trained on.
+    Guidance: the sampler applies an explicit ``guidance_scale`` (``0.0`` included) to both modalities, so a
+    different ``video_cfg_scale`` / ``audio_cfg_scale`` next to it is rejected; without it the two scales are
+    used as given and default to 1. STG, modality and rescale guidance default to off instead of the official
+    LTX-2.3 values. The training forward reproduces CFG only, so the applied CFG scales are published as
+    ``cfg_scales`` exactly when everything else is off; a sampler with other guidance (validation) still runs,
+    but its rollouts cannot be trained on.
     """
 
     def _configure_flow_grpo(self, req: OmniDiffusionRequest) -> None:
@@ -59,10 +61,20 @@ class LTX23DiffusionARTPipeline(LTX23PipelineWithLogProb):
                 f"noise_level={noise_level}, logprobs={logprobs} (set actor_rollout_ref.rollout.algo.noise_level=0.0 "
                 "and actor_rollout_ref.rollout.calculate_log_probs=False)."
             )
-        guidance_scale = float(getattr(req.sampling_params, "guidance_scale", None) or 1.0)
+        # As the sampler resolves it: a provided guidance_scale replaces both modality scales.
+        common_scale = req.sampling_params.guidance_scale if req.sampling_params.guidance_scale_provided else None
         for key in ("video_cfg_scale", "audio_cfg_scale"):
-            if extra_args.get(key) is None:
-                extra_args[key] = guidance_scale
+            configured = extra_args.get(key)
+            if common_scale is None:
+                extra_args[key] = 1.0 if configured is None else float(configured)
+            elif configured is None or math.isclose(float(configured), float(common_scale)):
+                extra_args[key] = float(common_scale)
+            else:
+                raise ValueError(
+                    f"LTX-2.3 applies guidance_scale={common_scale} to both modalities, which conflicts with "
+                    f"{key}={configured}. Leave actor_rollout_ref.rollout.pipeline.guidance_scale unset to use "
+                    "per-modality CFG scales, or set both to the same value."
+                )
         for key, neutral in LTX_NEUTRAL_GUIDANCE.items():
             if extra_args.get(key) is None:
                 extra_args[key] = neutral

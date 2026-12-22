@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -169,9 +169,14 @@ The training forward reproduces classifier-free guidance only. The rollout
 adapter publishes the per-modality CFG scales it applied (`cfg_scales`) with
 every trajectory, and the training forward applies exactly those in
 clean-sample space, so `actor_rollout_ref.model.pipeline` needs no LTX
-guidance field. STG, modality and rescale guidance are off in a DiffusionART
-rollout unless the request sets them (the LTX-2.3 sampler's own defaults are
-STG 1, modality 3, rescale 0.7). A rollout that did use them still samples,
+guidance field. As in the sampler, the negative pass swaps the text context
+only of a modality whose scale is not 1. Set the two scales with
+`video_cfg_scale` and `audio_cfg_scale` and leave `guidance_scale` unset: the
+sampler applies an explicit `guidance_scale` to both modalities, so the rollout
+adapter rejects one that differs from either. STG, modality and rescale
+guidance are off in a DiffusionART rollout unless the request sets them (the
+LTX-2.3 sampler's own defaults are STG 1, modality 3, rescale 0.7). A rollout
+that did use them still samples,
 which is what `rollout.val_kwargs.pipeline` is for, but carries no
 `cfg_scales`, so training on it stops with an explicit error instead of a
 wrong $v_{\text{old}}$. Only text-to-audio-video is supported; the rollout
