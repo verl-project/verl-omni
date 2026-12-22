@@ -189,6 +189,9 @@ class DiffusionRolloutConfig(BaseConfig):
     # step-execution mode.
     step_execution: bool = False
 
+    # Per-worker byte limit for one GPU-resident trajectory publication. Zero disables it.
+    trajectory_gpu_publish_max_bytes: int = 0
+
     enable_prompt_embed_cache: bool = False
     prompt_embed_cache_size: int = 32
     enable_prompt_embed_cache_routing_affinity: bool = False
@@ -259,6 +262,8 @@ class DiffusionRolloutConfig(BaseConfig):
 
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        if self.trajectory_gpu_publish_max_bytes < 0:
+            raise ValueError("trajectory_gpu_publish_max_bytes must be nonnegative.")
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":
@@ -286,11 +291,10 @@ class DiffusionRolloutConfig(BaseConfig):
                     f"got sde_window_range={None if window_range is None else list(window_range)}."
                 )
 
-        if self.pipeline_model_parallel_size > 1:
-            if self.name == "vllm_omni":
-                raise NotImplementedError(
-                    f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
-                )
+        if self.pipeline_model_parallel_size > 1 and self.name == "vllm_omni":
+            raise NotImplementedError(
+                f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
+            )
 
         for name in ("ulysses_degree", "ring_degree", "vae_patch_parallel_size", "text_encoder_tp_size"):
             value = getattr(self, name)

@@ -161,6 +161,9 @@ engine_kwargs:
   # vllm-omni engine config
   vllm_omni: {}
 
+# Per-worker byte limit for one GPU-resident trajectory publication. Zero disables it.
+trajectory_gpu_publish_max_bytes: 0
+
 # Reuse text-encoder outputs for repeated diffusion prompts.
 enable_prompt_embed_cache: false
 
