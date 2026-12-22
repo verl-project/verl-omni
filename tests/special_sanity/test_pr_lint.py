@@ -2094,3 +2094,93 @@ def test_vo032_vo033_config_combined_diagnostic_and_prod_consumers(tmp_path: Pat
         [sys.executable, str(CHECKER), base, head_clean], cwd=tmp_path, capture_output=True, text=True
     )
     assert good.returncode == 0, good.stdout + good.stderr
+
+
+def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> None:
+    # Function-local asyncio import must not poison a module-level threading.Lock(),
+    # and a deferred default_factory lambda must not be treated as import-time execution.
+    clean_src = (
+        "import asyncio\n"
+        "from dataclasses import dataclass, field\n"
+        "from threading import Lock\n"
+        "_LOCK = Lock()\n"
+        "@dataclass\n"
+        "class Holder:\n"
+        "    lock: asyncio.Lock = field(default_factory=lambda: asyncio.Lock())\n"
+        "def helper() -> object:\n"
+        "    from asyncio import Lock\n"
+        "    return Lock()\n"
+    )
+    assert list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(clean_src))) == []
+
+    # Eagerly evaluated lambda default argument still triggers VO030.
+    eager_lambda_src = "import asyncio\nFACTORY = lambda lock=asyncio.Lock(): lock\n"
+    hits = list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(eager_lambda_src)))
+    assert [(ln, code) for ln, code, _msg in hits] == [(2, "VO030")]
+
+
+def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matching(tmp_path: Path) -> None:
+    if shutil.which("ruff") is None:
+        pytest.skip("The CI workflow supplies pinned Ruff.")
+    _git(tmp_path, "init", "-q")
+    for rel in (
+        "verl_omni/__init__.py",
+        "verl_omni/utils/__init__.py",
+        "verl_omni/workers/__init__.py",
+        "verl_omni/workers/config/__init__.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("", encoding="utf-8")
+
+    # Base: constants.py (no __all__) consumed via fully qualified import, plus an invalid relative import in base.
+    consts = tmp_path / "verl_omni/utils/constants.py"
+    consts.write_text("DEFAULT_SIZE = 512\nKEEP_PUBLIC = 1\n", encoding="utf-8")
+    fq_consumer = tmp_path / "verl_omni/utils/fq_consumer.py"
+    fq_consumer.write_text(
+        "import verl_omni.utils.constants\n\n"
+        "def read_size() -> int:\n"
+        "    return verl_omni.utils.constants.DEFAULT_SIZE\n",
+        encoding="utf-8",
+    )
+    bad_rel = tmp_path / "verl_omni/bad_rel.py"
+    bad_rel.write_text("from .. import nonexistent\n\n_ = nonexistent\n", encoding="utf-8")
+    (tmp_path / "verl_omni/workers/config/other.py").write_text('MODES = ("x",)\n', encoding="utf-8")
+    (tmp_path / "verl_omni/workers/config/other_consumer.py").write_text(
+        "from verl_omni.workers.config.other import MODES\n\ndef get_modes() -> tuple[str, ...]:\n    return MODES\n",
+        encoding="utf-8",
+    )
+    base = _commit(tmp_path)
+
+    fq_consumer.unlink()
+    consts.write_text("# comment\nDEFAULT_SIZE = 512\nKEEP_PUBLIC = 1\n", encoding="utf-8")
+    bad_rel.unlink()
+    (tmp_path / "verl_omni/utils/forward_ref.py").write_text(
+        'from pathlib import Path\n_Path = Path\ndef read(path: "_Path") -> str:\n    return str(path)\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "verl_omni/utils/dynamic_all.py").write_text(
+        '__all__ = list(("LIMIT", "get_limit"))\nLIMIT = 32\ndef get_limit() -> int:\n    return LIMIT\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "verl_omni/workers/config/target.py").write_text(
+        '__all__ = ["MODES", "TargetConfig"]\n'
+        'MODES = ("a", "b")\n'
+        "class TargetConfig:\n"
+        '    """Config."""\n'
+        '    mode: str = "a"\n'
+        "    def validate(self) -> None:\n"
+        '        """Validate mode."""\n'
+        "        if self.mode not in MODES:\n"
+        "            raise ValueError(self.mode)\n",
+        encoding="utf-8",
+    )
+    head = _commit(tmp_path)
+
+    res = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "verl_omni/utils/constants.py" in res.stdout and "DEFAULT_SIZE" in res.stdout and "VO031" in res.stdout
+    assert "KEEP_PUBLIC" not in res.stdout
+    assert "verl_omni/workers/config/target.py" in res.stdout and "MODES" in res.stdout and "VO032" in res.stdout
+    assert "verl_omni/utils/forward_ref.py" not in res.stdout
+    assert "verl_omni/utils/dynamic_all.py" not in res.stdout
