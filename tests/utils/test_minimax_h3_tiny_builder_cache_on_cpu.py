@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 
 _BUILDER_PATH = Path(__file__).resolve().parents[2] / "tests/special_e2e/build_minimax_h3_tiny_random.py"
 
@@ -61,3 +62,20 @@ def test_previous_format_version_is_not_reused(tmp_path, builder):
 def test_current_format_version_is_complete(tmp_path, builder):
     _write_checkpoint(tmp_path, builder._CHECKPOINT_FORMAT_VERSION)
     assert builder._checkpoint_is_complete(tmp_path) is True
+
+
+@pytest.mark.parametrize("freq_key", ["rope_freq_dim", "rope_inv_freq_len"])
+def test_expanded_transformer_carries_its_rope_frequencies(tmp_path, builder, freq_key):
+    from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
+    from safetensors.torch import load_file, save_file
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"x": torch.zeros(2, 2)}, source / "diffusion_pytorch_model.safetensors")
+    config = {"text_dim": 64, freq_key: 16, "rope_theta": 10000.0}
+    target = tmp_path / "target"
+    builder._write_expanded_transformer(source, target, config=config, seed=0)
+    written = load_file(target / "diffusion_pytorch_model.safetensors")
+    assert torch.equal(
+        written["rope.inv_freq"], MiniMaxH3RotaryPosEmbed(config[freq_key], config["rope_theta"]).inv_freq
+    )
