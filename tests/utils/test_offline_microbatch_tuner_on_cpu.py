@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,22 @@ class PlanTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 SearchPlan.parse({**self.data, **change})
 
+    def test_token_budget_schema_does_not_require_divisibility(self) -> None:
+        data = {**self.data, "candidate_kind": "token_budget", "candidates": [9, 16, 12], "baseline": 16, "steps": 1}
+        self.assertEqual(SearchPlan.parse(data).ordered(), (16, 9, 12))
+        for change in (
+            {"candidate_kind": "microbatch"},
+            {"candidate_kind": None},
+            {"steps": 2},
+            {"steps": True},
+            {"candidates": [16, 9, 9]},
+            {"candidates": [16, 0]},
+            {"candidates": [16, True]},
+            {"baseline": 8},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                SearchPlan.parse({**data, **change})
+
     def test_identity_canonical(self) -> None:
         self.assertEqual(
             WorkloadIdentity.parse({"b": "2", "a": "1"}).digest(), WorkloadIdentity.parse({"a": "1", "b": "2"}).digest()
@@ -77,6 +94,8 @@ class PlanTests(unittest.TestCase):
             SearchPlan(8, (1,), 1, 0, 2, 0, 0),
             SearchPlan(8, (1,), 1, -1, 2, 0, 0),
             SearchPlan(8, (1,), 1, 1, 0, 0, 0),
+            SearchPlan(8, (16,), 16, 1, 2, 0, 0, "token_budget"),
+            SearchPlan(8, (1,), 1, 1, 1, 0, 0, "unsupported"),
         ]
         with tempfile.TemporaryDirectory() as directory:
             for index, plan in enumerate(invalid):
@@ -93,18 +112,104 @@ class PlanTests(unittest.TestCase):
 class WorkerTests(unittest.TestCase):
     """Validate fresh workers, numerical alignment and failure exclusion."""
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
+    def test_token_budget_artifacts_are_owner_only_with_permissive_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = root / "plan.json"
+            workload = root / "workload.json"
+            output = root / "search"
+            plan.write_text(
+                json.dumps(
+                    dict(
+                        candidate_kind="token_budget",
+                        effective_batch=8,
+                        candidates=[16, 9],
+                        baseline=16,
+                        max_trials=2,
+                        steps=1,
+                        atol=1e-10,
+                        rtol=1e-10,
+                    )
+                )
+            )
+            workload.write_text(json.dumps({"mode": "ok,param_mismatch"}))
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--plan",
+                    str(plan),
+                    "--workload",
+                    str(workload),
+                    "--output",
+                    str(output),
+                    "--",
+                    sys.executable,
+                    str(WORKER),
+                ],
+                umask=0,
+                check=True,
+                capture_output=True,
+            )
+            aggregate = json.loads((output / "aggregate.json").read_text())
+            self.assertEqual([row["status"] for row in aggregate["trials"]], ["valid", "excluded"])
+            for index in range(2):
+                trial = output / f"trial-{index:03d}"
+                self.assertEqual(
+                    {path.name for path in trial.iterdir()},
+                    {"request.json", "result.json", "evaluation.json", "stdout.txt", "stderr.txt"},
+                )
+            for path in [output, *output.rglob("*")]:
+                with self.subTest(path=path.relative_to(output)):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o777, 0o700 if path.is_dir() else 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
+    def test_standalone_ar_worker_output_is_private_and_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "identity.json"
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv.pop(1)); import ar_token_budget_worker as worker; "
+                "worker._identity = lambda *_: worker.WorkloadIdentity.parse({'batch': 'fixture'}); worker.main()",
+                str(SCRIPT.parent),
+                "--mode",
+                "identity",
+                "--model",
+                "unused",
+                "--batch",
+                "unused",
+                "--result",
+                str(result),
+            ]
+            subprocess.run(command, umask=0, check=True, capture_output=True)
+            self.assertEqual(stat.S_IMODE(result.stat().st_mode) & 0o777, 0o600)
+            self.assertEqual(json.loads(result.read_text()), {"batch": "fixture"})
+            repeat = subprocess.run(command, umask=0, capture_output=True)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertIn(b"FileExistsError", repeat.stderr)
+            self.assertEqual(json.loads(result.read_text()), {"batch": "fixture"})
+
     def execute(
-        self, modes: str, *, max_trials: int = 3, candidates: list[int] | None = None, probe_marker: str | None = None
+        self,
+        modes: str,
+        *,
+        max_trials: int = 3,
+        candidates: list[int] | None = None,
+        probe_marker: str | None = None,
+        token_mode: bool = False,
     ) -> dict:
         plan = SearchPlan.parse(
             dict(
                 effective_batch=8,
-                candidates=candidates or [1, 2, 4],
-                baseline=1,
+                candidates=candidates or ([9, 16, 12, 20] if token_mode else [1, 2, 4]),
+                baseline=16 if token_mode else 1,
                 max_trials=max_trials,
-                steps=2,
+                steps=1 if token_mode else 2,
                 atol=1e-10,
                 rtol=1e-10,
+                **({"candidate_kind": "token_budget"} if token_mode else {}),
             )
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -167,6 +272,63 @@ class WorkerTests(unittest.TestCase):
     def test_element_mismatch_with_same_norm_is_rejected(self) -> None:
         result = self.execute("ok,mismatch")
         self.assertIn("mismatch", result["trials"][1]["reason"])
+
+    def test_token_budget_ranks_valid_candidates_by_latency_then_memory_then_order(self) -> None:
+        memory_tie_break = self.execute("ok,low_memory,low_memory", token_mode=True)
+        self.assertEqual([trial["status"] for trial in memory_tie_break["trials"]], ["valid"] * 3)
+        self.assertEqual([trial["token_budget"] for trial in memory_tie_break["trials"]], [16, 9, 12])
+        self.assertEqual(memory_tie_break["budget_excluded"], [20])
+        self.assertEqual(memory_tie_break["trials"][0]["evidence"]["packed_token_counts"], [16])
+        self.assertEqual(memory_tie_break["trials"][1]["evidence"]["packed_token_counts"], [8, 8])
+        self.assertEqual(
+            memory_tie_break["recommendation"], {"token_budget": 9, "per_update_seconds": 1.0, "peak_memory_bytes": 128}
+        )
+        faster = self.execute("ok,low_memory,fast", token_mode=True)
+        self.assertEqual(
+            faster["recommendation"], {"token_budget": 12, "per_update_seconds": 0.1, "peak_memory_bytes": 256}
+        )
+
+    def test_token_budget_excludes_invalid_evidence_and_numerical_witnesses(self) -> None:
+        for mode, reason in (
+            ("over_budget", "exceeds token_budget"),
+            ("empty_counts", "nonempty list"),
+            ("bad_count", "positive integer"),
+            ("too_many_packs", "inconsistent with the replay batch"),
+            ("zero_action_tokens", "positive integer"),
+            ("too_many_actions", "inconsistent with the replay batch"),
+            ("bad_digest", "lowercase SHA256"),
+            ("bad_memory", "positive integer"),
+            ("missing_evidence", "expected exactly"),
+            ("extra_evidence", "expected exactly"),
+            ("wrong_effective_batch", "effective_batch mismatch"),
+            ("wrong_budget", "token_budget mismatch"),
+            ("batch_mismatch", "batch identity or action-token mismatch"),
+            ("action_mismatch", "batch identity or action-token mismatch"),
+            ("total_token_mismatch", "total attended token count differs"),
+            ("loss_mismatch", "numerical or initial-state mismatch"),
+            ("mismatch", "numerical or initial-state mismatch"),
+            ("param_mismatch", "numerical or initial-state mismatch"),
+            ("state", "numerical or initial-state mismatch"),
+            ("oom", "declared oom"),
+            ("oom_with_evidence", "failed result has successful evidence"),
+            ("exit", "worker exited 2"),
+        ):
+            with self.subTest(mode=mode):
+                result = self.execute(f"ok,{mode},fast", token_mode=True)
+                excluded = result["trials"][1]
+                self.assertEqual(excluded["status"], "excluded")
+                self.assertIn(reason, excluded["reason"])
+                self.assertNotIn("evidence", excluded)
+                self.assertIsNone(excluded["per_update_seconds"])
+                self.assertEqual(result["recommendation"]["token_budget"], 12)
+
+    def test_invalid_token_budget_baseline_prevents_recommendation(self) -> None:
+        for mode, reason in (("over_budget", "exceeds token_budget"), ("oom", "declared oom")):
+            with self.subTest(mode=mode):
+                result = self.execute(f"{mode},fast,fast", token_mode=True)
+                self.assertIsNone(result["recommendation"])
+                self.assertIn(reason, result["trials"][0]["reason"])
+                self.assertEqual([trial["reason"] for trial in result["trials"][1:]], ["baseline unavailable"] * 2)
 
     def test_overflow_results_do_not_abort(self) -> None:
         result = self.execute("ok,overflowing_times,ok", probe_marker="MICRO_TUNER_OVERFLOW_PROBE_ENTERED")
@@ -366,6 +528,14 @@ class CLITests(unittest.TestCase):
         self.assertEqual([row["microbatch"] for row in aggregate["trials"]], [1, 2])
         self.assertEqual(aggregate["budget_excluded"], [4])
         self.assertEqual(aggregate["recommendation"]["microbatch"], 1)
+        self.assertEqual(aggregate["source"]["plan"], json.loads(self.plan.read_text()))
+        request = json.loads((self.output / "trial-000" / "request.json").read_text())
+        self.assertEqual(
+            set(request),
+            {"trial_id", "microbatch", "accumulation", "steps", "effective_batch", "workload", "workload_digest"},
+        )
+        self.assertEqual(set(aggregate["recommendation"]), {"microbatch", "per_update_seconds"})
+        self.assertNotIn("evidence", aggregate["trials"][0])
         self.assertEqual(json.loads(result.stdout), aggregate)
         self.assertTrue((self.output / "trial-000" / "stdout.txt").is_file())
         self.assertEqual(json.loads((self.output / "trial-000" / "stdout.txt").read_text())["process_calls"], 1)
@@ -373,6 +543,34 @@ class CLITests(unittest.TestCase):
         repeated = self.invoke(sys.executable, str(WORKER))
         self.assertNotEqual(repeated.returncode, 0)
         self.assertIn("FileExistsError", repeated.stderr)
+
+    def test_cli_token_budget_artifacts_have_separate_protocol(self) -> None:
+        plan = {
+            **json.loads(self.plan.read_text()),
+            "candidate_kind": "token_budget",
+            "candidates": [9, 16],
+            "baseline": 16,
+            "steps": 1,
+        }
+        self.plan.write_text(json.dumps(plan))
+        result = self.invoke(sys.executable, str(WORKER))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        aggregate = json.loads((self.output / "aggregate.json").read_text())
+        self.assertEqual(aggregate["source"]["plan"], plan)
+        trial = self.output / "trial-000"
+        request = json.loads((trial / "request.json").read_text())
+        self.assertEqual(
+            set(request), {"trial_id", "token_budget", "steps", "effective_batch", "workload", "workload_digest"}
+        )
+        report = json.loads((trial / "result.json").read_text())
+        self.assertEqual(
+            set(report),
+            set(request) | {"status", "reason", "initial_state_digest", "update_seconds", "witnesses", "evidence"},
+        )
+        evaluation = json.loads((trial / "evaluation.json").read_text())
+        self.assertEqual(evaluation, aggregate["trials"][0])
+        self.assertEqual(evaluation["evidence"], report["evidence"])
+        self.assertEqual(aggregate["recommendation"]["token_budget"], 16)
 
     def test_cli_baseline_failure_cannot_recommend_candidate(self) -> None:
         self.workload.write_text(json.dumps({"mode": "oom,fast,fast"}))
