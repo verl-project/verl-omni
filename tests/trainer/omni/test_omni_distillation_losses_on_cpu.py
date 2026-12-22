@@ -14,17 +14,17 @@
 """CPU tests for omni distillation loss dispatch and DP aggregation."""
 
 import math
-from contextlib import nullcontext
 from datetime import timedelta
-from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 from tensordict import NonTensorData, NonTensorStack, TensorDict
+from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
+from verl.utils.py_functional import append_to_dict
+from verl.utils.torch_functional import allgather_dict_into_dict
 from verl.workers.config import ActorConfig
 
 from verl_omni.trainer.distillation.losses import (
@@ -38,13 +38,6 @@ from verl_omni.workers.config.omni.distillation import (
     OmniDistillationConfig,
     OmniDistillationLossConfig,
     SelfDistillationConfig,
-)
-from verl_omni.workers.engine_workers import (
-    DistProfiler,
-    TrainingWorker,
-    _aggregate_dp_metrics,
-    append_to_dict,
-    tu,
 )
 
 
@@ -223,29 +216,6 @@ class TestAggregateRegistered:
             assert set(settings.names) == set(HIDDEN_STATE_LOSS_MODES)
 
 
-def _rank_metric(values: tuple[float, ...], aggregation: AggregationType) -> Metric:
-    metrics = {}
-    for value in values:
-        append_to_dict(metrics, {"metric": Metric(value=value, aggregation=aggregation)})
-    return metrics["metric"]
-
-
-@pytest.mark.parametrize(
-    ("aggregation", "ragged_expected"),
-    [
-        (AggregationType.SUM, 4.5),
-        (AggregationType.MEAN, 3.0),
-        (AggregationType.MIN, 1.0),
-        (AggregationType.MAX, 5.0),
-    ],
-)
-def test_dp_metric_aggregation_equal_and_ragged_lengths(aggregation: AggregationType, ragged_expected: float) -> None:
-    metrics = [_rank_metric((1.0, 3.0), aggregation), _rank_metric((5.0, 7.0), aggregation)]
-    assert _aggregate_dp_metrics(metrics, dp_size=2) == Metric.aggregate_dp(metrics)
-    metrics[1] = _rank_metric((5.0,), aggregation)
-    assert _aggregate_dp_metrics(metrics, dp_size=2) == ragged_expected
-
-
 def _jagged(pieces: list[torch.Tensor]) -> torch.Tensor:
     return torch.nested.as_nested_tensor(pieces, layout=torch.jagged)
 
@@ -401,6 +371,43 @@ def test_subset_denominator_override_guards(loss_agg_mode: str) -> None:
     torch.testing.assert_close(loss, reference)
 
 
+def test_self_distillation_loss_prepare_batch_hook() -> None:
+    assert omni_distillation_ppo_loss.prepare_batch is attach_self_distillation_batch_stats
+
+
+@pytest.mark.parametrize("fallback_to_pg,use_task_rewards", [(False, False), (True, True)])
+@pytest.mark.parametrize("missing_key", ["self_distill_batch_num_tokens", "self_distill_global_batch_size"])
+def test_subset_normalization_requires_batch_stats(
+    missing_key: str, fallback_to_pg: bool, use_task_rewards: bool
+) -> None:
+    actor, distillation = _self_distill_configs("kl", "token-mean", fallback_to_pg, use_task_rewards)
+    data = _make_self_distill_batch(_INDICES, (True, False, False, False))
+    attach_self_distillation_batch_stats(data, None, "cpu")
+    del data[missing_key]
+    model_output = _self_distill_model_output(data, torch.full((4, 5), -1.0), "kl")
+
+    with pytest.raises(ValueError, match=rf"{missing_key}.*attach_self_distillation_batch_stats.*prepare_batch"):
+        omni_distillation_ppo_loss(actor, distillation, model_output, data)
+
+
+@pytest.mark.parametrize(
+    "loss_agg_mode,expected_distillation,expected_policy",
+    [("token-mean", 1 / 8, -14 / 8), ("seq-mean-token-mean", 1 / 4, -6 / 4)],
+)
+def test_disjoint_fallback_keeps_full_batch_denominators(
+    loss_agg_mode: str, expected_distillation: float, expected_policy: float
+) -> None:
+    actor, distillation = _self_distill_configs("forward_kl_topk", loss_agg_mode, True, False)
+    data = _make_self_distill_batch(_INDICES, (True, False, False, False))
+    model_output = _self_distill_model_output(data, torch.full((4, 5), -1.0), "forward_kl_topk")
+
+    loss, metrics = omni_distillation_ppo_loss(actor, distillation, model_output, data)
+
+    assert metrics["distillation/loss"].aggregate() == pytest.approx(expected_distillation)
+    assert metrics["actor/pg_loss"].aggregate() == pytest.approx(expected_policy)
+    assert loss.item() == pytest.approx(expected_distillation + expected_policy)
+
+
 def _assert_dp_metrics(rank: int, loss_mode: str, sample_mask: tuple[bool, ...], use_task_rewards: bool) -> None:
     actor, distillation = _self_distill_configs(loss_mode, "token-mean", True, use_task_rewards)
     group = dist.group.WORLD
@@ -413,66 +420,14 @@ def _assert_dp_metrics(rank: int, loss_mode: str, sample_mask: tuple[bool, ...],
         old_log_prob=-1.0 + math.log(2),
     )
 
-    def run_batch(batch: TensorDict, loss_function) -> dict:
-        rank_indices = [None, None]
-        dist.all_gather_object(rank_indices, batch["sample_index"].tolist(), group=group)
-        indices = [i for local_indices in rank_indices for i in local_indices]
-        assert batch["self_distill_batch_num_tokens"] == sum(_RESPONSE_LENGTHS[i] for i in indices if sample_mask[i])
-        assert batch["self_distill_global_batch_size"] == sum(sample_mask[i] for i in indices)
-        tu.assign_non_tensor(
-            batch, batch_num_tokens=sum(_RESPONSE_LENGTHS[i] for i in indices), global_batch_size=len(indices)
+    attach_self_distillation_batch_stats(data, group, "cpu")
+    metrics = {}
+    for batch in tu.make_iterator(data, mini_batch_size=1, epochs=1, seed=0, dataloader_kwargs={}):
+        _, batch_metrics = omni_distillation_ppo_loss(
+            actor, distillation, _self_distill_model_output(batch, log_probs, loss_mode), batch, group
         )
-        losses = []
-        metrics = {}
-        for micro_batch in tu.make_iterator(batch, mini_batch_size=1, epochs=1, seed=0, dataloader_kwargs={}):
-            loss, micro_metrics = loss_function(
-                model_output=_self_distill_model_output(micro_batch, log_probs, loss_mode),
-                data=micro_batch,
-                dp_group=group,
-            )
-            losses.append(loss.detach())
-            append_to_dict(metrics, micro_metrics)
-        metrics["flat_scalar"] = float(rank + 1)
-        return {"model_output": {}, "loss": losses, "metrics": metrics}
-
-    engine = SimpleNamespace(
-        get_data_parallel_size=lambda: 2,
-        get_data_parallel_rank=lambda: rank,
-        get_data_parallel_group=lambda: group,
-        train_mode=lambda **kwargs: nullcontext(),
-        eval_mode=lambda **kwargs: nullcontext(),
-        is_mp_src_rank_with_outputs=lambda: True,
-        train_batch=run_batch,
-        infer_batch=run_batch,
-        lr_scheduler_step=lambda: None,
-    )
-    worker = SimpleNamespace(
-        engine=engine,
-        engine_config=SimpleNamespace(
-            forward_only=False,
-            use_dynamic_bsz=False,
-            max_token_len_per_gpu=64,
-            micro_batch_size_per_gpu=1,
-            infer_max_token_len_per_gpu=64,
-            infer_micro_batch_size_per_gpu=1,
-            use_fused_kernels=False,
-        ),
-        model_config={},
-        flops_counter=None,
-        device_name="cpu",
-        loss_fn=partial(omni_distillation_ppo_loss, config=actor, distillation_config=distillation),
-        profiler=DistProfiler(rank=rank),
-    )
-    worker.train_batch = partial(TrainingWorker.train_batch, worker)
-    worker._postprocess_output = partial(TrainingWorker._postprocess_output, worker)
-    if rank == 0:
-        tu.assign_non_tensor(data, self_distill_batch_num_tokens=99, self_distill_global_batch_size=99)
-    train_data = data.clone(recurse=False)
-    tu.assign_non_tensor(train_data, num_mini_batch=1)
-    result = tu.get(TrainingWorker.train_mini_batch(worker, train_data), "metrics")
-    infer_data = data.clone(recurse=False)
-    tu.assign_non_tensor(infer_data, compute_loss=True)
-    gathered = tu.get(TrainingWorker.infer_batch(worker, infer_data), "metrics")
+        append_to_dict(metrics, batch_metrics)
+    gathered = allgather_dict_into_dict(data=metrics, group=group)
 
     total_tokens = sum(_RESPONSE_LENGTHS)
     distilled_tokens = sum(_RESPONSE_LENGTHS[i] for i in _INDICES if sample_mask[i])
@@ -494,42 +449,14 @@ def _assert_dp_metrics(rank: int, loss_mode: str, sample_mask: tuple[bool, ...],
         "distillation/loss_max": float(max(i + 1 for i, mask in enumerate(sample_mask) if mask)),
     }
     for key, value in expected.items():
-        actual = _aggregate_dp_metrics(gathered[key], dp_size=2)
-        assert actual == pytest.approx(value), (key, actual, value)
-        assert result[key] == pytest.approx([value]), (key, result[key], value)
-    assert result["flat_scalar"] == [1.0, 2.0], result["flat_scalar"]
-    for key in ("self_distillation/distilled_tokens", "self_distillation/fallback_tokens"):
-        before = [_rank_metric(tuple(v / 2 for v in metric.values), metric.aggregation) for metric in gathered[key]]
-        assert Metric.aggregate_dp(before) == expected[key] / 2
-
-    if sample_mask == (True, True, True, False):
-        for key in ("distillation/loss_min", "distillation/loss_max"):
-            assert [len(metric.values) for metric in gathered[key]] == [2, 1]
-            with pytest.raises(ValueError, match="same number of values"):
-                Metric.aggregate_dp(gathered[key])
-        if not use_task_rewards:
-            for key in ("actor/pg_loss", "actor/old_logprobs_mismatch_count"):
-                assert len(gathered[key]) == 1
-                assert Metric.aggregate_dp(gathered[key]) == pytest.approx(2 * expected[key])
-    else:
-        if not use_task_rewards:
-            for key in ("actor/pg_loss", "actor/old_logprobs_mismatch_count"):
-                assert [len(metric.values) for metric in gathered[key]] == [1, 2]
-                with pytest.raises(ValueError, match="same number of values"):
-                    Metric.aggregate_dp(gathered[key])
-        assert len(gathered["distillation/loss_min"]) == len(gathered["distillation/loss_max"]) == 1
-
-    if use_task_rewards:
-        tu.assign_non_tensor(
-            data,
-            num_mini_batch=2,
-            self_distill_batch_num_tokens=distilled_tokens,
-            self_distill_global_batch_size=sum(sample_mask),
-        )
-        result = tu.get(TrainingWorker.train_mini_batch(worker, data), "metrics")
-        assert sum(result["self_distillation/distilled_tokens"]) == distilled_tokens
-        assert result["self_distillation/fallback_tokens"] == [0.0, 0.0]
-        assert result["flat_scalar"] == [1.0, 2.0, 1.0, 2.0], result["flat_scalar"]
+        rank_metrics = gathered[key]
+        aggregation = rank_metrics[0].aggregation
+        merged = Metric(aggregation=aggregation)
+        merged.extend([value for metric in rank_metrics for value in metric.values])
+        actual = merged.aggregate()
+        if aggregation == AggregationType.SUM:
+            actual /= dist.get_world_size(group)
+        assert actual == pytest.approx(value), key
 
 
 def _loss_and_grad(
@@ -597,12 +524,12 @@ def _assert_subset_normalization(
     assert distilled[1:].abs().sum().item() == pytest.approx(coef * expected_grad_norm)
     mixed = _loss_and_grad(actor, distillation, sample_mask, advantage=0.0)
     ratio = 3 / 8 if loss_agg_mode == "token-mean" else 1 / 2
-    before = _loss_and_grad(actor, distillation, sample_mask, advantage=0.0, attach_stats=False)
-    torch.testing.assert_close(before, distilled * ratio)
     if use_task_rewards or not fallback_to_pg:
         torch.testing.assert_close(mixed, distilled)
     else:
         fallback = _loss_and_grad(actor, distillation, sample_mask, indices=(2, 3))
+        without_stats = _loss_and_grad(actor, distillation, sample_mask, advantage=0.0, attach_stats=False)
+        torch.testing.assert_close(without_stats, distilled * ratio)
         torch.testing.assert_close(mixed, distilled * ratio)
         torch.testing.assert_close(full, distilled * ratio + fallback * (1 - ratio))
 

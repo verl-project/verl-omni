@@ -244,8 +244,18 @@ def _compute_self_distillation_ppo_loss(
         if loss_cfg.use_task_rewards or not fallback_to_pg:
             if tu.get_non_tensor_data(data, "batch_num_tokens", default=None) is not None:
                 subset_tokens = tu.get_non_tensor_data(data, "self_distill_batch_num_tokens", default=None)
+                if subset_tokens is None:
+                    raise ValueError(
+                        "self_distill_batch_num_tokens is required for subset normalization. "
+                        "Run attach_self_distillation_batch_stats via the loss prepare_batch hook."
+                    )
             if tu.get_non_tensor_data(data, "global_batch_size", default=None) is not None:
                 subset_seqs = tu.get_non_tensor_data(data, "self_distill_global_batch_size", default=None)
+                if subset_seqs is None:
+                    raise ValueError(
+                        "self_distill_global_batch_size is required for subset normalization. "
+                        "Run attach_self_distillation_batch_stats via the loss prepare_batch hook."
+                    )
         distill_data = _clone_data_with_response_mask(
             data,
             _mask_like_response_mask(raw_response_mask, distill_mask),
