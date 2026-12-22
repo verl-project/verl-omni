@@ -115,45 +115,6 @@ def _is_stall_error(exc: BaseException) -> bool:
     return any(marker in str(exc) for marker in _STALL_ERROR_MARKERS)
 
 
-_cancelled_decodes: set[asyncio.Task] = set()
-
-
-async def _cancel_decode(task):
-    def settled(done):
-        _cancelled_decodes.discard(done)
-        if not done.cancelled():
-            done.exception()
-
-    _cancelled_decodes.add(task)
-    task.add_done_callback(settled)
-    task.cancel()
-    await asyncio.wait({task}, timeout=1.0)
-
-
-async def _await_decode(task: asyncio.Task[Any], *, route: str, request_id: Any, timeout_s: float) -> Any:
-    """Await one decode call, logging heartbeats and enforcing ``timeout_s``."""
-    t0 = time.perf_counter()
-    while True:
-        wait_s = _DECODE_HEARTBEAT_S if _DECODE_HEARTBEAT_S > 0 else None
-        if timeout_s > 0:
-            remaining = max(0.0, timeout_s - (time.perf_counter() - t0))
-            wait_s = remaining if wait_s is None else min(wait_s, remaining)
-        done, _ = await asyncio.wait({task}, timeout=wait_s)
-        if done:
-            return task.result()
-        elapsed = time.perf_counter() - t0
-        if timeout_s > 0 and elapsed >= timeout_s:
-            await _cancel_decode(task)
-            raise TimeoutError(f"decode exceeded {timeout_s:.0f}s")
-        logger.warning(
-            "bagel_dual_role_waiting route=%s request_id=%s elapsed_s=%.0f timeout_s=%.0f",
-            route,
-            str(request_id)[:48],
-            elapsed,
-            timeout_s,
-        )
-
-
 class BagelDualRoleLLMServerClient:
     """Routes ``generate`` between a GEN diffusion server pool and a UND AR pool."""
 
@@ -167,8 +128,43 @@ class BagelDualRoleLLMServerClient:
         self.config = config
         self.gen_client = gen_client
         self.und_client = und_client
+        self._cancelled_decodes: set[asyncio.Task[Any]] = set()
         if _BAGEL_DUAL_ROLE_DEBUG:
             _force_info_logging()
+
+    async def _cancel_decode(self, task: asyncio.Task[Any]) -> None:
+        def settled(done):
+            self._cancelled_decodes.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        self._cancelled_decodes.add(task)
+        task.add_done_callback(settled)
+        task.cancel()
+        await asyncio.wait({task}, timeout=1.0)
+
+    async def _await_decode(self, task: asyncio.Task[Any], *, route: str, request_id: Any, timeout_s: float) -> Any:
+        """Await one decode call, logging heartbeats and enforcing ``timeout_s``."""
+        t0 = time.perf_counter()
+        while True:
+            wait_s = _DECODE_HEARTBEAT_S if _DECODE_HEARTBEAT_S > 0 else None
+            if timeout_s > 0:
+                remaining = max(0.0, timeout_s - (time.perf_counter() - t0))
+                wait_s = remaining if wait_s is None else min(wait_s, remaining)
+            done, _ = await asyncio.wait({task}, timeout=wait_s)
+            if done:
+                return task.result()
+            elapsed = time.perf_counter() - t0
+            if timeout_s > 0 and elapsed >= timeout_s:
+                await self._cancel_decode(task)
+                raise TimeoutError(f"decode exceeded {timeout_s:.0f}s")
+            logger.warning(
+                "bagel_dual_role_waiting route=%s request_id=%s elapsed_s=%.0f timeout_s=%.0f",
+                route,
+                str(request_id)[:48],
+                elapsed,
+                timeout_s,
+            )
 
     async def generate(
         self,
@@ -219,11 +215,11 @@ class BagelDualRoleLLMServerClient:
                 )
             )
             try:
-                output = await _await_decode(task, route=route, request_id=request_id, timeout_s=_DECODE_TIMEOUT_S)
+                output = await self._await_decode(task, route=route, request_id=request_id, timeout_s=_DECODE_TIMEOUT_S)
                 break
             except BaseException as exc:  # noqa: BLE001 — only stall shapes are recovered below
                 if isinstance(exc, asyncio.CancelledError):
-                    await _cancel_decode(task)
+                    await self._cancel_decode(task)
                     raise
                 recoverable = isinstance(exc, asyncio.TimeoutError) or _is_stall_error(exc)
                 if not recoverable:
