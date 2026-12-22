@@ -216,6 +216,7 @@ def run(root, offload):
         name for name, layer in engine.module.get_base_model().named_modules() if isinstance(layer, MiniMaxH3FP32Linear)
     }
     assert expected and engine._fp32_modules == expected
+    assert base["transformer.condition_proj.weight"].dtype == torch.bfloat16
     for path in engine._fp32_modules:
         prefix = "transformer." + path.removeprefix("dit.")
         assert base[prefix + ".weight"].dtype == torch.float32

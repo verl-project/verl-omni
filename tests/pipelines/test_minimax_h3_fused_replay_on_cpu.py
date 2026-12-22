@@ -70,7 +70,7 @@ def test_native_replay_rejects_low_precision_metadata(dtype):
 
 def test_export_strips_only_the_leading_dit_prefix():
     tensor = torch.ones(1)
-    for name in ("condition_proj.weight", "blocks.0.attn.qkv_proj.lora_B.weight"):
+    for name in ("condition_proj.weight", "final_layer.pdd_out.0.weight", "blocks.0.attn.qkv_proj.lora_B.weight"):
         mapped = MiniMaxH3FlowGRPO.veomni_export_weight_keys({"dit." + name: tensor}, None)
         assert mapped == {name: tensor}
 
@@ -112,11 +112,8 @@ def test_adapter_keys_report_the_invalid_name(name):
 
 
 @pytest.fixture
-def native_types(monkeypatch):
+def native_model_cls(monkeypatch):
     class Native(torch.nn.Module):
-        pass
-
-    class FP32Linear(torch.nn.Linear):
         pass
 
     prefix = "veomni.models.diffusers.minimax_h3."
@@ -128,25 +125,9 @@ def native_types(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         prefix + "minimax_h3_core.minimax_h3_dit",
-        SimpleNamespace(MiniMaxH3FP32Linear=FP32Linear, patchify_video=lambda v: v, pack_audio=lambda a: a),
+        SimpleNamespace(patchify_video=lambda v: v, pack_audio=lambda a: a),
     )
-    return Native, FP32Linear
-
-
-def test_native_fp32_projections_include_optional_heads(native_types):
-    _, MiniMaxH3FP32Linear = native_types
-
-    model = torch.nn.Module()
-    model.dit = torch.nn.Module()
-    model.dit.final_layer = torch.nn.Module()
-    model.dit.final_layer.video_out = MiniMaxH3FP32Linear(2, 2)
-    model.dit.final_layer.pdd_out = torch.nn.ModuleList([MiniMaxH3FP32Linear(2, 2), MiniMaxH3FP32Linear(2, 2)])
-    model.dit.condition_proj = torch.nn.Linear(2, 2)
-    assert MiniMaxH3FlowGRPO.veomni_export_fp32_module_names(model) == {
-        "dit.final_layer.video_out",
-        "dit.final_layer.pdd_out.0",
-        "dit.final_layer.pdd_out.1",
-    }
+    return Native
 
 
 @pytest.mark.parametrize(("leaf", "names"), [("qkv_proj", ["to_q", "to_k", "to_v"]), ("fc1", ["fc1_0", "fc1_1"])])
@@ -200,8 +181,7 @@ def test_reject_invalid_fused_lora_shapes(path, a_shape, b_shape):
 
 
 @pytest.mark.parametrize("batch", [1, 2])
-def test_wrapped_replay_preserves_interleaved_rows_and_velocity_sign(native_types, batch):
-    native, _ = native_types
+def test_wrapped_replay_preserves_interleaved_rows_and_velocity_sign(native_model_cls, batch):
     vi, ai, ti = map(torch.tensor, ([4, 0], [2, 5], [1, 3]))
     v = torch.randn(batch, 2, 96, requires_grad=True)
     a = torch.randn(batch, 2, 32, requires_grad=True)
@@ -230,7 +210,7 @@ def test_wrapped_replay_preserves_interleaved_rows_and_velocity_sign(native_type
             return SimpleNamespace(predictions=[rows[0] for rows in predictions] if batch == 1 else predictions)
 
     module = Wrapper()
-    module._fsdp_wrapped_module = SimpleNamespace(_orig_mod=SimpleNamespace(get_base_model=native))
+    module._fsdp_wrapped_module = SimpleNamespace(_orig_mod=SimpleNamespace(get_base_model=native_model_cls))
     video, audio = MiniMaxH3FlowGRPO._predict_velocities(
         module,
         dict(

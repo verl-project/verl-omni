@@ -46,13 +46,6 @@ class MiniMaxH3VeOmniMixin:
                 "veomni_config.mixed_precision_cast_forward_inputs=False for actor and ref."
             )
 
-    @classmethod
-    def veomni_export_fp32_module_names(cls, transformer: torch.nn.Module) -> set[str]:
-        """Discover the native transformer's FP32 projections before FSDP wrapping."""
-        from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import MiniMaxH3FP32Linear
-
-        return {name for name, layer in transformer.named_modules() if isinstance(layer, MiniMaxH3FP32Linear)}
-
     @staticmethod
     def veomni_export_weight_keys(params: dict[str, torch.Tensor], module: torch.nn.Module) -> dict[str, torch.Tensor]:
         """Strip the H3 training wrapper's leading ``dit.`` from rollout weight names."""
