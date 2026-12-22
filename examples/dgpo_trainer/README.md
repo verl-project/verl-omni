@@ -1,6 +1,6 @@
 # DGPO Trainer
 
-Last updated: 10/10/2026
+Last updated: 12/18/2026
 
 This example post-trains `stabilityai/stable-diffusion-3.5-medium` with
 [DGPO](../../docs/algo/dgpo.md) on the OCR task, using `vllm-omni` rollout and
@@ -49,7 +49,7 @@ divisible by the number of actor GPUs. The trainer checks both at start.
 ## Tested configuration
 
 Historical validation environment (Diffusers 0.40.0; recorded before the project raised its
-minimum to 0.41.0).
+minimum to 0.43.0).
 
 - 2x NVIDIA A800 80GB PCIe (no NVLink) with an Intel Xeon Gold 6336Y, Linux, BF16
 - Python 3.12, vllm 0.30.0, vllm-omni 0.30.1.dev29+g12e928001, torch 2.13.0+cu132,

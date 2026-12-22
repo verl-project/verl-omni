@@ -75,7 +75,7 @@ def test_profile_defaults_select_v1_and_both_collectors(launch, tmp_path):
     )
     assert samples_per_gpu % int(settings["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu"]) == 0
     assert int(settings["data.train_batch_size"]) // int(settings["actor_rollout_ref.actor.ppo_mini_batch_size"]) == 2
-    assert settings["actor_rollout_ref.rollout.algo.sde_window_range"] == "[0,4]"
+    assert settings["actor_rollout_ref.rollout.algo.sde_window_range"] == "[0,3]"
     assert settings["actor_rollout_ref.rollout.pipeline.num_inference_steps"] == "4"
 
 
