@@ -646,7 +646,7 @@ async def test_und_agreement_is_bounded(losses, monkeypatch):
 
     work.wait.return_value = True
     params = iter([1, 2, 3])
-    with pytest.raises(TimeoutError, match="deadline exceeded"):
+    with pytest.raises(RuntimeError, match="publication failed"):
         await composite._finish_weight_transfer(params, None, 0)
     assert list(params) == []
     assert torch.distributed.all_reduce.call_count == 2
@@ -664,3 +664,8 @@ async def test_und_agreement_is_bounded(losses, monkeypatch):
     assert list(params) == []
     assert torch.distributed.all_reduce.call_count == 3
     assert torch.distributed.all_reduce.call_args.args[0].item() == 1
+
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 2]
+    monkeypatch.setattr(composite, "time", clock)
+    await composite._finish_weight_transfer(iter(()), None, 1)

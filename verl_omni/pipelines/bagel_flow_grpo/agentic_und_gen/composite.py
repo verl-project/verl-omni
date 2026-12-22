@@ -701,9 +701,8 @@ async def _finish_weight_transfer(weights, transfer, deadline):
         timeout = max(0.001, deadline - time.monotonic())
         if not work.wait(timeout=timedelta(seconds=timeout)):
             raise TimeoutError("UND rank agreement timed out")
-    _remaining(deadline)
     if failed.item():
-        raise RuntimeError("UND weight publication failed on another rank")
+        raise RuntimeError("UND weight publication failed on one or more ranks")
 
 
 async def update_bagel_und_ar_weights(
@@ -799,7 +798,7 @@ async def update_bagel_und_ar_weights(
 
         await _finish_weight_transfer(params, transfer if rank in receiver_ranks else None, deadline)
         if is_lead:
-            remaining = _remaining(deadline)
+            remaining = max(0.001, deadline - time.monotonic())
             commit = server_handle.commit_ipc_weights.remote(zmq_update_id, global_steps)
             try:
                 await asyncio.wait_for(commit, timeout=remaining)
