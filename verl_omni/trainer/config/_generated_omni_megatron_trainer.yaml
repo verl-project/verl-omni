@@ -945,6 +945,7 @@ reward:
     max_inflight: 8
     timeout: null
     extra_fields: null
+    prefer_local_workers: false
   custom_reward_function:
     path: null
     name: compute_score
