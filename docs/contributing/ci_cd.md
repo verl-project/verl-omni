@@ -1,6 +1,6 @@
 # CI/CD Layers
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or convergence validation can evolve independently.
 
@@ -8,6 +8,7 @@ VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or co
 | --- | --- | --- | --- | --- | --- |
 | L1 CPU API tests | Validate CPU-only APIs, configs, data utilities, adapters, rewards, and unit behavior | Pull requests with a label whose name contains `ci`; pushes to `main` and `v0.*` | CPU | Required before merge | Pass/fail and coverage artifacts |
 | L2 GPU smoke tests | Validate tiny-random GPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-core`, `ci-e2e-omni`, or `ci-e2e-diffusion`; pushes to `main` and `v0.*` | GPU | Required before merge for GPU-touching changes | Smoke logs and summaries |
+| NPU smoke tests | Validate tiny-random NPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-npu`, `ci-npu-core`, or `ci-npu-e2e`; pushes to `main` and `v0.*` | NPU | Required before merge for NPU-supported paths | Smoke logs and summaries |
 | L3 nightly regression | Detect numerical drift and performance regressions | Scheduled, manual, or the `L3-nightly-ci` label on a pull request | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
 | L4 convergence tests | Validate real recipe convergence | Weekly, release candidate, or manual | Production GPU cluster | Release readiness gate | Reward/loss curves and convergence reports |
 
@@ -15,9 +16,11 @@ L3 has one runnable scheduled workflow. It runs different algorithm cases on the
 
 ## Test CI Starts Only After a Maintainer Opts In
 
-The test workflows (CPU tests, GPU smoke and NPU smoke) do not run on a pull request by themselves. A maintainer applies `ready-for-ci` once per pull request, after reading the diff, and they run on that commit. A narrower `ci-*` label from the table in `docs/index.md` runs a subset. Unreviewed pull-request code therefore never reaches the CPU, GPU or NPU test runners, and a spam pull request cannot spend accelerator quota. Two lint jobs do run on an unlabelled pull request: the commit-trailer check on every pull request event, and the lint job after a title or body edit. Both run the pull request's own checker scripts on a standard GitHub runner with a read-only token.
+The test workflows (CPU tests, GPU smoke and NPU smoke) do not run on a pull request by themselves. A maintainer applies `ready-for-ci` once per pull request, after reading the diff, and they run on that commit; passing it means every check the PR needs ran green. A narrower `ci-*` label from the table in `docs/index.md` runs a subset. Unreviewed pull-request code therefore never reaches the CPU, GPU or NPU test runners, and a spam pull request cannot spend accelerator quota. Two lint jobs do run on an unlabelled pull request: the commit-trailer check on every pull request event, and the lint job after a title or body edit. Both run the pull request's own checker scripts on a standard GitHub runner with a read-only token. `check_pr_format` (PR title and description) runs under the same opt-in as the other PR checks, `auto-lint` or any label containing `ci`, on every push, edit or label. It runs on `pull_request_target` from the base branch with a read-only token and executes no pull request code, so fork pull requests get the verdict without the approval a `pull_request` run needs.
 
 `.github/workflows/drop-ci-labels.yml` removes every label containing `ci` on each push, so a result always belongs to one commit. A later push does not need a second run when it is a small trivial change, such as a wording fix from review, or a merge of `main` into the branch; any other change gets the label again. The maintainer who merges judges which case a push is.
+
+`auto-lint` is persistent: `drop-ci-labels.yml` leaves it attached, so it re-runs `Lint` and the PR format check on every push instead of once per label. It does not bypass GitHub's approval for fork pull requests: a fork's `pull_request` runs still wait for a maintainer's "Approve and run" click, and the label only decides which jobs run once they are approved.
 
 ## L1 CPU API Tests
 

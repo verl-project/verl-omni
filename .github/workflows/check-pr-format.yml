@@ -1,19 +1,22 @@
-name: check_pr_title
+name: check_pr_format
 
+# The checkers come from the base branch and the inputs from the event payload, so
+# pull_request_target is safe: fork PRs get the verdict without the approval step.
 on:
-  pull_request:
-    types: [labeled, edited]
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  check_pr_title:
-    if: contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
+  check_pr_format:
+    # Same opt-in as the other PR checks: no label, no run.
+    if: contains(github.event.pull_request.labels.*.name, 'auto-lint') || contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -21,6 +24,8 @@ jobs:
         python-version: ["3.12"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:

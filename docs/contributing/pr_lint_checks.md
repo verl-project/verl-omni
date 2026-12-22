@@ -1,12 +1,13 @@
 # PR Lint Checks
 
-Last updated: 12/21/2026.
+Last updated: 12/22/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
 `drop-ci-labels.yml` removes labels containing `ci` on push), or apply the
 persistent `auto-lint` label to run it and re-run it automatically on every
-subsequent push (`auto-lint` stays attached across pushes). Labeled GPU and NPU
+subsequent push (`auto-lint` stays attached across pushes); the same label also runs
+`check_pr_format`. Labeled GPU and NPU
 workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs every hook in `.pre-commit-config.yaml`
 except `autogen-trainer-cfg`, which needs the training stack installed and runs in `pre-commit.yml`
@@ -39,10 +40,14 @@ base, its first parent is not, and the commit tree matches a conflict-free
 merge of those parents. That commit only joins upstream history. The trailer
 is a self-reported declaration.
 
-The `check_pr_title` workflow also runs `check_pr_description.py`. A description fails when it
-lacks any section heading of the template, spelled as the template spells it, or when the overview
-still holds only the template's placeholder. Every template section stays in the description; write
-`N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
+The `check_pr_format` workflow (`check-pr-format.yml`) runs `check_pr_title.py` and then
+`check_pr_description.py` on pull requests that carry `auto-lint` or a label containing `ci`, on every push,
+edit or label. It runs on `pull_request_target` from the base branch with a read-only token and
+executes no pull request code, so fork pull requests get the verdict without the maintainer approval a
+`pull_request` run needs.
+A description fails when it lacks any section heading of the template, spelled as the template spells it, or
+when the overview still holds only the template's placeholder. Every template section stays in the description;
+write `N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
 and enforced in review, not by the check.
 
 ## Running Locally

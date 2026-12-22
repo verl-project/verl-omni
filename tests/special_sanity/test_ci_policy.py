@@ -509,6 +509,18 @@ def test_accelerator_jobs_wait_for_lint(workflow: str, accelerator_job: str) -> 
     assert "needs.pr_lint.result == 'success'" in jobs[accelerator_job]["if"]
 
 
+@pytest.mark.parametrize("workflow", ["check-pr-format.yml"])
+def test_pull_request_target_workflows_stay_on_the_base_branch(workflow: str) -> None:
+    """A pull_request_target token acts for the base repo: run base code only, behind a label gate."""
+    doc = _workflow(workflow)
+    assert "pull_request_target" in doc["on"]
+    for name, job in doc["jobs"].items():
+        assert "labels" in job.get("if", ""), f"{workflow}:{name} runs without a label"
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith("actions/checkout"):
+                assert "ref" not in step.get("with", {}), f"{workflow}:{name} would check out the pull request head"
+
+
 def test_lint_workflow_runs_fast_native_sanity_hooks() -> None:
     steps = _workflow(LINT_WORKFLOW)["jobs"]["lint"]["steps"]
     lint_run = next(step["run"] for step in steps if step.get("name") == "Run pre-commit lint hooks")
