@@ -342,17 +342,21 @@ def test_empty_shard_is_not_reported_as_a_pass(shell_runtime):
         ("pull_request", ["unrelated"], [], []),
     ],
 )
-@pytest.mark.parametrize("head_ref", ["codex/npu-a2b1-a2b3-smoke", "other"])
-def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, labels, groups, jobs, head_ref):
+@pytest.mark.parametrize(
+    "head_ref,pr_runner",
+    [("codex/npu-a2b1-a2b3-smoke", "linux-aarch64-a2-8"), ("other", "linux-aarch64-a2b4-8")],
+)
+def test_workflow_label_resolution_retains_single_group_runs(
+    tmp_path, event, labels, groups, jobs, head_ref, pr_runner
+):
     """Execute the workflow's actual resolver, including label unions and rejected inputs."""
     import yaml
 
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/npu_smoke.yml").read_text())
     # Companion model-preparation steps use the stable matrix.group interface.
-    assert workflow["jobs"]["npu_smoke"]["strategy"]["matrix"] == {
-        "group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}",
-        "pool": "${{ fromJSON(needs.resolve_groups.outputs.pools) }}",
-    }
+    smoke = workflow["jobs"]["npu_smoke"]
+    assert smoke["strategy"]["matrix"] == {"group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}"}
+    assert smoke["runs-on"] == "${{ needs.resolve_groups.outputs.runner }}"
     step = workflow["jobs"]["resolve_groups"]["steps"][0]
     output = tmp_path / "github-output"
     env = dict(os.environ, EVENT_NAME=event, PR_LABELS=json.dumps(labels), GITHUB_OUTPUT=str(output))
@@ -365,5 +369,4 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
         assert json.loads(values["groups"]) == groups
         assert json.loads(values["jobs"]) == jobs
-        trial = event == "pull_request" and head_ref == "codex/npu-a2b1-a2b3-smoke"
-        assert json.loads(values["pools"]) == (["a2b1", "a2b3"] if trial else ["a2b4"])
+        assert values["runner"] == (pr_runner if event == "pull_request" else "linux-aarch64-a2b4-8")
