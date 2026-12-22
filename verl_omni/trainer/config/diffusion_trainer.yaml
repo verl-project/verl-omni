@@ -266,7 +266,7 @@ trainer:
   use_v1: true
 
   # Deprecated alias. true maps to algorithm.trainer_type=composite_policy_gradient
-  # and actor_rollout_ref.model.train_ar=true. Removed in v0.4.0.
+  # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).

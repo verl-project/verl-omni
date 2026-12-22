@@ -228,7 +228,9 @@ class DiffusionModelConfig(BaseConfig):
     # policy-gradient update, skip building the DiT training engine, and keep
     # the composite stage on AR. Weight sync then exports only text_encoder.*, so
     # rollout.load_format must be non-dummy and the rollout must load pretrained DiT weights.
-    # Resume requires a matching checkpoint layout: AR-only saves write text_encoder/ only.
+    # Resume requires a matching checkpoint layout: AR-only saves write text_encoder/ only
+    # (clearing a leftover transformer/ in the step folder). Switch modes with a new
+    # trainer.default_local_dir rather than resume_mode=disable into a joint run's dir.
     freeze_diffusion: bool = False
 
     # Trainable AR config

@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import OmegaConf
+
+_DEPRECATED_TRAINER_TRAIN_AR_MESSAGE = (
+    "trainer.train_ar is deprecated and will be removed in v0.5.0. "
+    "Set algorithm.trainer_type='composite_policy_gradient' and "
+    "actor_rollout_ref.model.train_ar=true instead."
+)
 
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
@@ -371,6 +378,57 @@ def _instantiate_algorithm_config(config: Any) -> None:
     omega_conf_to_dataclass(algorithm)
 
 
+def _set(config: Any, path: str, value: Any) -> None:
+    """Write a dotted path on an OmegaConf node or a plain nested mapping/object."""
+    if OmegaConf.is_config(config):
+        OmegaConf.update(config, path, value, merge=False)
+        return
+    parts = path.split(".")
+    node = config
+    for part in parts[:-1]:
+        if isinstance(node, Mapping):
+            node = node[part]
+        else:
+            node = getattr(node, part)
+    last = parts[-1]
+    if isinstance(node, Mapping):
+        node[last] = value
+    else:
+        setattr(node, last, value)
+
+
+def _apply_deprecated_trainer_train_ar(config: Any) -> None:
+    """Map ``trainer.train_ar=true`` onto the composite trainer keys; reject conflicts.
+
+    Old DualGRPO launches set ``trainer.train_ar=true`` to select
+    ``CompositePolicyGradientRayTrainer``. That alias now remaps to
+    ``algorithm.trainer_type=composite_policy_gradient`` and
+    ``actor_rollout_ref.model.train_ar=true``, warns, and rejects an
+    incompatible ``algorithm.trainer_type``. Removed in v0.5.0.
+    """
+    if not bool(_select(config, "trainer.train_ar", False)):
+        return
+
+    warnings.warn(_DEPRECATED_TRAINER_TRAIN_AR_MESSAGE, DeprecationWarning, stacklevel=3)
+
+    trainer_type = _select(config, "algorithm.trainer_type", "policy_gradient")
+    if trainer_type not in ("policy_gradient", "composite_policy_gradient"):
+        raise ValueError(
+            f"trainer.train_ar=true conflicts with algorithm.trainer_type={trainer_type!r}; "
+            "expected 'policy_gradient' (to be remapped) or 'composite_policy_gradient'."
+        )
+
+    model_train_ar = _select(config, "actor_rollout_ref.model.train_ar", False)
+    if model_train_ar is not None and not isinstance(model_train_ar, bool):
+        raise ValueError(
+            f"trainer.train_ar=true conflicts with actor_rollout_ref.model.train_ar={model_train_ar!r}; "
+            "expected a bool."
+        )
+
+    _set(config, "algorithm.trainer_type", "composite_policy_gradient")
+    _set(config, "actor_rollout_ref.model.train_ar", True)
+
+
 def _validate_composite_policy_gradient_config(config: Any) -> None:
     """Reject AR/DiT settings that the ordinary policy-gradient trainer would ignore.
 
@@ -521,6 +579,7 @@ def validate_config(config: Any) -> None:
 
     _validate_dynamic_resource_scheduling(config)
 
+    _apply_deprecated_trainer_train_ar(config)
     _instantiate_algorithm_config(config)
     _validate_composite_policy_gradient_config(config)
     _validate_separate_config(config)

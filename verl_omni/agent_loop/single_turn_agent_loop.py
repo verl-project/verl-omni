@@ -332,7 +332,9 @@ def _prompt_keeping_original_media(original: Any, refined: Any) -> Any:
             continue
         messages.append({**message, "content": [*media, *text_parts]})
         attached = True
-    return messages if attached else refined
+    if not attached:
+        messages.append({"role": "user", "content": list(media)})
+    return messages
 
 
 @register("composite_single_turn_agent")
@@ -341,18 +343,28 @@ class CompositeSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
 
     async def _run_ar(self, sampling_params: dict[str, Any], **kwargs) -> ARAgentLoopOutput:
         # Stage 1: AR part. A registered prompt hook owns non-Continuous-Token prompts.
+        generate_kwargs: dict[str, Any] = {}
         if self._diffusion_prompt_preparer is None:
             # TODO: (susan) add support for vision inputs for vision editing
             prompt_ids = await self.ct_build_initial_tokens(kwargs["raw_prompt"])
         else:
             prepared = await self._prepare_prompt(sampling_params, **kwargs)
+            sampling_params = prepared.sampling_params
             prompt_ids = prepared.prompt_ids
+            generate_kwargs = {
+                "image_data": prepared.images,
+                "video_data": prepared.videos,
+                "audio_data": prepared.audios,
+                "mm_processor_kwargs": self._get_mm_processor_kwargs(prepared.audios),
+                **({"prompt_extra": prepared.prompt_extra} if prepared.prompt_extra is not None else {}),
+            }
         metrics = {}
         with simple_timer("generate_sequences", metrics):
             output = await self.server_manager.generate(
                 request_id=self._get_routing_request_id(kwargs.get("uid")),
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
+                **generate_kwargs,
             )
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1

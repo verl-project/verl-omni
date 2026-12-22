@@ -52,7 +52,8 @@ train_ar: false
 # the DiT training engine, and keep the composite stage on AR. Weight sync then exports only
 # text_encoder.*, so rollout.load_format must be non-dummy (for example safetensors) and the
 # rollout must load pretrained DiT weights itself. Resume requires a matching checkpoint layout:
-# freeze_diffusion=true writes only text_encoder/; joint training also writes transformer/.
+# freeze_diffusion=true writes only text_encoder/ (and clears a leftover transformer/ in the step
+# folder); joint training also writes transformer/. Switch modes with a new trainer.default_local_dir.
 freeze_diffusion: false
 
 # Diffusers attention backend.

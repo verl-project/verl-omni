@@ -78,6 +78,48 @@ def test_composite_trainer_type_selects_composite_trainer():
     assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
 
 
+def test_deprecated_trainer_train_ar_maps_to_composite_and_selects_trainer():
+    """Old DualGRPO override trainer.train_ar=true must not keep the DiT trainer."""
+    config = _compose_config(
+        "trainer.train_ar=true",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
+    )
+    assert config.algorithm.trainer_type == "policy_gradient"
+    assert config.actor_rollout_ref.model.train_ar is False
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.PolicyGradientRayTrainer
+
+    with pytest.warns(DeprecationWarning, match="trainer.train_ar is deprecated.*v0.5.0"):
+        validate_config(config)
+
+    assert config.algorithm.trainer_type == "composite_policy_gradient"
+    assert config.actor_rollout_ref.model.train_ar is True
+    assert main_diffusion._get_trainer_cls(config) is main_diffusion.CompositePolicyGradientRayTrainer
+
+
+def test_deprecated_trainer_train_ar_compatible_with_explicit_composite_keys():
+    config = _compose_config(
+        "trainer.train_ar=true",
+        "algorithm.trainer_type=composite_policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
+        "actor_rollout_ref.model.train_ar=true",
+    )
+    with pytest.warns(DeprecationWarning, match="trainer.train_ar is deprecated"):
+        validate_config(config)
+    assert config.algorithm.trainer_type == "composite_policy_gradient"
+    assert config.actor_rollout_ref.model.train_ar is True
+
+
+@pytest.mark.parametrize("trainer_type", ["direct_preference", "distillation"])
+def test_deprecated_trainer_train_ar_rejects_incompatible_trainer_type(trainer_type):
+    config = _compose_config(
+        "trainer.train_ar=true",
+        f"algorithm.trainer_type={trainer_type}",
+        "actor_rollout_ref.model.model_type=diffusion_composite_model",
+    )
+    with pytest.raises(ValueError, match="trainer.train_ar=true conflicts with algorithm.trainer_type"):
+        validate_config(config)
+
+
 def test_composite_trainer_type_requires_train_ar():
     config = _compose_config(
         "algorithm.trainer_type=composite_policy_gradient",

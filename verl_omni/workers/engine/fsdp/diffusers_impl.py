@@ -17,6 +17,7 @@ import gc
 import json
 import logging
 import os
+import shutil
 import warnings
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
@@ -2004,6 +2005,13 @@ class CompositeFSDPEngine(BaseEngine):
                 max_ckpt_to_keep=max_ckpt_to_keep,
                 **kwargs,
             )
+        else:
+            # AR-only: clear leftover transformer/ from a prior joint step in this folder.
+            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+            if os.path.isdir(dit_path):
+                if self.rank == 0:
+                    shutil.rmtree(dit_path)
+                torch.distributed.barrier()
         ar_path = os.path.join(local_path, self.AR_CHECKPOINT_SUBDIR)
         self.ar_engine.save_checkpoint(
             local_path=ar_path,
@@ -2027,13 +2035,14 @@ class CompositeFSDPEngine(BaseEngine):
                     f"Checkpoint {local_path!r} contains {self.DIT_CHECKPOINT_SUBDIR}/ from joint "
                     "AR+DiT training, but actor_rollout_ref.model.freeze_diffusion=true skips the DiT "
                     "engine and would restore only AR state. Resume from an AR-only checkpoint, or "
-                    "set trainer.resume_mode=disable."
+                    "point trainer.default_local_dir at a new directory."
                 )
         elif not has_dit_checkpoint:
             raise ValueError(
                 f"Checkpoint {local_path!r} has no {self.DIT_CHECKPOINT_SUBDIR}/ subdirectory, but "
                 "actor_rollout_ref.model.freeze_diffusion=false requires joint AR+DiT state. Resume "
-                "from a joint checkpoint, or set freeze_diffusion=true for AR-only training."
+                "from a joint checkpoint, or set freeze_diffusion=true for AR-only training with a "
+                "new trainer.default_local_dir."
             )
         if self.dit_engine is not None:
             self.dit_engine.load_checkpoint(

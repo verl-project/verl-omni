@@ -62,6 +62,7 @@ def _make_diffusion_model_config(**ar_overrides) -> DiffusionModelConfig:
 def _make_composite_engine(*, freeze_diffusion: bool = False) -> CompositeFSDPEngine:
     engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
     engine.freeze_diffusion = freeze_diffusion
+    engine.rank = 0
     engine.ar_engine = MagicMock(name="ar_engine")
     engine.dit_engine = None if freeze_diffusion else MagicMock(name="dit_engine")
     engine.ar_stage = True
@@ -418,6 +419,27 @@ class TestCompositeEngineDelegation:
         ar_kwargs = engine.ar_engine.save_checkpoint.call_args.kwargs
         assert ar_kwargs["local_path"] == os.path.join("/tmp/ckpt", "text_encoder")
 
+    def test_save_checkpoint_freeze_diffusion_clears_leftover_transformer(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            leftover = os.path.join(ckpt_dir, "transformer")
+            os.makedirs(leftover)
+            with open(os.path.join(leftover, "dummy.pt"), "w", encoding="utf-8") as f:
+                f.write("joint")
+
+            with (
+                patch("torch.distributed.barrier"),
+                patch("verl_omni.workers.engine.fsdp.diffusers_impl.aggressive_empty_cache"),
+                patch("verl_omni.workers.engine.fsdp.diffusers_impl.gc.collect"),
+            ):
+                engine.save_checkpoint(ckpt_dir, global_step=3)
+
+            assert not os.path.exists(leftover)
+            engine.ar_engine.save_checkpoint.assert_called_once()
+            ar_kwargs = engine.ar_engine.save_checkpoint.call_args.kwargs
+            assert ar_kwargs["local_path"] == os.path.join(ckpt_dir, "text_encoder")
+
     def test_load_checkpoint_reads_split_subdirs(self):
         engine = _make_composite_engine()
 
@@ -455,7 +477,7 @@ class TestCompositeEngineDelegation:
         with tempfile.TemporaryDirectory() as ckpt_dir:
             os.makedirs(os.path.join(ckpt_dir, "transformer"))
             os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
-            with pytest.raises(ValueError, match="freeze_diffusion=true"):
+            with pytest.raises(ValueError, match="trainer.default_local_dir"):
                 engine.load_checkpoint(ckpt_dir)
 
         engine.ar_engine.load_checkpoint.assert_not_called()
@@ -465,7 +487,7 @@ class TestCompositeEngineDelegation:
 
         with tempfile.TemporaryDirectory() as ckpt_dir:
             os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
-            with pytest.raises(ValueError, match="freeze_diffusion=false"):
+            with pytest.raises(ValueError, match="trainer.default_local_dir"):
                 engine.load_checkpoint(ckpt_dir)
 
         engine.dit_engine.load_checkpoint.assert_not_called()
