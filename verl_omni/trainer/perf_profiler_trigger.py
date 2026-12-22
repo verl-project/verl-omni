@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Detect sustained step-time regressions and manage one-step Diffusion V1 captures."""
+"""Detect sustained step-time regressions and manage one-step captures for Diffusion V1 and Omni V1."""
 
 import json
 import logging
@@ -36,18 +36,25 @@ _IN_STEP_PHASES = (
     "feed",
     "gen",
     "reward",
+    "self_teacher",
     "old_log_prob",
     "rollout_corr",
     "ref",
     "wait_prev_teacher",
     "teacher",
+    "values",
     "adv",
+    "update_critic",
     "prepare_actor_batch",
     "update_actor",
 )
 _POST_STEP_PHASES = ("save_checkpoint", "update_weights", "testing")
 _POST_STEP_METRICS = tuple(f"timing_s/{phase}" for phase in _POST_STEP_PHASES)
 _MAINTENANCE_METRICS = ("timing_s/save_checkpoint", "timing_s/testing")
+_ROLLOUT_REFILL_METRICS = (
+    "training/rollout_failure/refill_rounds",
+    "training/rollout_failure/evicted_samples",
+)
 _WORKLOAD_COUNTS = (
     "num_images",
     "train_batch_size",
@@ -56,6 +63,9 @@ _WORKLOAD_COUNTS = (
     "width",
     "num_frames",
     "num_inference_steps",
+    "max_prompt_length",
+    "max_response_length",
+    "parameter_sync_step",
 )
 _TRAINER_TYPES = ("policy_gradient", "direct_preference")
 
@@ -233,8 +243,9 @@ class PerfProfilerTrigger:
         pending = self._pending_capture_step
         if pending is not None and step >= pending:
             self._pending_capture_step = None
-        refill_rounds = _finite_scalar(metrics.get("training/rollout_failure/refill_rounds"))
-        if refill_rounds is not None and refill_rounds > 0:
+        if any(
+            (value := _finite_scalar(metrics.get(key))) is not None and value > 0 for key in _ROLLOUT_REFILL_METRICS
+        ):
             self.current_window.clear()
             return PerfTriggerDecision(step, "insufficient_evidence", "rollout_failure_refill_step")
         if maintenance or any(key in metrics and metrics[key] is not None for key in _MAINTENANCE_METRICS):
@@ -384,49 +395,26 @@ def _ray_nsight_log_dir() -> str:
     return RAY_NSIGHT_LOG_DIR
 
 
-def select_target_configs(
-    config: DictConfig,
-    *,
-    tool: str,
-    use_reference_policy: bool,
-    use_teacher_policy: bool,
-    distillation_nnodes: int,
-) -> dict[str, DictConfig]:
-    """Select role profilers capable of capturing a dynamically opened window."""
-    profilers = OmegaConf.select(config, "actor_rollout_ref")
-    if profilers is None:
-        return {}
-    actor = OmegaConf.select(profilers, "actor.profiler")
-    candidates = {"train": actor}
-    if use_reference_policy:
-        candidates["ref"] = actor
-    if use_teacher_policy:
-        candidates["teacher"] = OmegaConf.select(profilers, "ref.profiler") if distillation_nnodes > 0 else actor
-    if tool in ("torch", "npu"):
-        rollout = OmegaConf.select(profilers, "rollout.profiler")
-        if rollout is not None and OmegaConf.select(rollout, f"tool_config.{tool}.discrete") is True:
-            candidates["rollout"] = rollout
-    return {
-        role: profiler
-        for role, profiler in candidates.items()
-        if profiler is not None and profiler.get("enable") and profiler.get("tool") == tool
-    }
+def select_target_configs(role_profilers: Mapping[str, DictConfig | None], *, tool: str) -> dict[str, DictConfig]:
+    """Select enabled worker profilers and rollout backends that support discrete capture."""
+    targets = {}
+    for role, profiler in role_profilers.items():
+        if profiler is None or not profiler.get("enable") or profiler.get("tool") != tool:
+            continue
+        if role == "rollout" and (
+            tool not in ("torch", "npu") or OmegaConf.select(profiler, f"tool_config.{tool}.discrete") is not True
+        ):
+            continue
+        targets[role] = profiler
+    return targets
 
 
-def build_perf_profiler_controller(
-    config: DictConfig | Mapping[str, Any],
-    *,
-    trainer_mode: str,
-    use_reference_policy: bool,
-    use_teacher_policy: bool,
-    distillation_nnodes: int,
-) -> "PerfProfilerTriggerController | None":
-    """Validate the optional trigger and bind it to the existing role profilers."""
+def _parse_trigger_config(config: DictConfig | Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
     if not isinstance(config, DictConfig):
         config = OmegaConf.create(dict(config))
     trigger_config = OmegaConf.select(config, "global_profiler.perf_profiler_trigger")
     if trigger_config is None:
-        return None
+        return False, {}
     if isinstance(trigger_config, bool):
         enabled, options = trigger_config, {}
     elif isinstance(trigger_config, DictConfig):
@@ -436,6 +424,24 @@ def build_perf_profiler_controller(
         raise ValueError("global_profiler.perf_profiler_trigger must be a boolean or a mapping")
     if not isinstance(enabled, bool):
         raise ValueError("global_profiler.perf_profiler_trigger.enabled must be a boolean")
+    return enabled, options
+
+
+def is_perf_profiler_trigger_enabled(config: DictConfig | Mapping[str, Any]) -> bool:
+    """Check the trigger flag before dispatching to a trainer."""
+    return _parse_trigger_config(config)[0]
+
+
+def build_perf_profiler_controller(
+    config: DictConfig | Mapping[str, Any],
+    *,
+    trainer_mode: str,
+    role_profilers: Mapping[str, DictConfig | None],
+) -> "PerfProfilerTriggerController | None":
+    """Validate the optional trigger and bind it to the existing role profilers."""
+    if not isinstance(config, DictConfig):
+        config = OmegaConf.create(dict(config))
+    enabled, options = _parse_trigger_config(config)
     if not enabled:
         return None
     if trainer_mode != "sync":
@@ -448,18 +454,11 @@ def build_perf_profiler_controller(
     if tool == "nsys" and not profiler.get("steps"):
         raise ValueError("perf_profiler_trigger with nsys requires nonempty global_profiler.steps")
     trigger = PerfProfilerTrigger(**options)
-    targets = select_target_configs(
-        config,
-        tool=tool,
-        use_reference_policy=use_reference_policy,
-        use_teacher_policy=use_teacher_policy,
-        distillation_nnodes=distillation_nnodes,
-    )
+    targets = select_target_configs(role_profilers, tool=tool)
     if not targets:
         raise ValueError(
-            "perf_profiler_trigger has no capturable target. Enable a matching actor_rollout_ref.actor.profiler, "
-            "actor_rollout_ref.ref.profiler (dedicated teacher), or actor_rollout_ref.rollout.profiler "
-            "(torch or npu with discrete=true). Its tool must match global_profiler.tool."
+            "perf_profiler_trigger has no capturable target. Enable a worker profiler matching global_profiler.tool "
+            "or a matching rollout profiler with torch or npu and discrete=true."
         )
     return PerfProfilerTriggerController(trigger, profiler, targets)
 
@@ -746,8 +745,151 @@ class PerfProfilerTriggerController:
             return _ray_nsight_log_dir()
         return save_path
 
+    def on_train_end(self, *, has_pending_worker_targets: bool, flush_finish_command: Callable[[], None]) -> bool:
+        """Run a deferred worker finish command once after successful training."""
+        if not has_pending_worker_targets or self._profile_finish_command_ran:
+            return False
+        self._profile_finish_command_ran = True
+        flush_finish_command()
+        return True
+
     def on_cleanup(self) -> None:
         """Discard a scheduled or unfinished capture without publishing evidence."""
         self._triggered_profile_step = None
         self._active_triggered_profile_step = None
         self._pending_report = None
+
+
+class ProfileWindowMixin:
+    """Track V1 worker and rollout targets from partial startup through window cleanup."""
+
+    def _init_profile_state(self) -> None:
+        """Initialize state for worker and rollout profiling targets."""
+        self._profile_window_active = False
+        self._step_aborted = False
+        self._active_profile_targets: list[Any] = []
+        self._active_rollout_profile_targets: list[Any] = []
+        self._pending_finish_targets: list[Any] = []
+
+    def _has_active_profile_targets(self) -> bool:
+        return bool(self._active_profile_targets or self._active_rollout_profile_targets)
+
+    def _start_profile_target(self, target: Any, **kwargs: Any) -> None:
+        """Track a target before starting so a partial start can be cleaned up."""
+        self._active_profile_targets.append(target)
+        target.start_profile(**kwargs)
+
+    @staticmethod
+    def _stop_profile_targets(*groups: tuple[list[Any], dict[str, Any]]) -> None:
+        """Drain each group in reverse startup order and propagate the first stop failure."""
+        first_error = None
+        for targets, kwargs in groups:
+            while targets:
+                target = targets.pop()
+                try:
+                    target.stop_profile(**kwargs)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                    else:
+                        logger.exception("Additional failure stopping profiler on %s", type(target).__name__)
+        if first_error is not None:
+            raise first_error
+
+    def _start_rollout_profiling(self) -> None:
+        """Start and track the rollout replicas selected by the trainer mode."""
+        for manager in self._rollout_server_managers():
+            self._active_rollout_profile_targets.append(manager)
+            manager.start_profile()
+
+    def _stop_rollout_profiling(self) -> None:
+        """Close the rollout phase unless it belongs to a continuous window."""
+        if not self.config.global_profiler.profile_continuous_steps:
+            self._stop_profile_targets((self._active_rollout_profile_targets, {}))
+
+    def _open_profile_window(self, roles: set[str] | None = None) -> None:
+        """Open one worker profiling window."""
+        if not hasattr(self, "_active_profile_targets"):
+            self._init_profile_state()
+        if self._profile_window_active:
+            raise RuntimeError("Profiling window is already active")
+
+        try:
+            for *_, worker_group, kwargs in self._profile_worker_groups(roles):
+                self._start_profile_target(worker_group, **kwargs)
+
+            if roles is None or "rollout" in roles:
+                self._start_rollout_profiling()
+
+            self._profile_window_active = roles is None or self._has_active_profile_targets()
+            if self._perf_profiler_controller is not None:
+                self._perf_profiler_controller.on_window_opened(bool(self._active_profile_targets))
+        except BaseException:
+            self._cleanup_active_profiling()
+            raise
+
+    def _close_profile_window(
+        self, *, run_command: bool, close_rollout: bool = False, record_pending_finish: bool = True
+    ) -> None:
+        """Close all targets opened for the current profiling window."""
+        worker_targets = list(self._active_profile_targets)
+        groups: list[tuple[list[Any], dict[str, Any]]] = [(self._active_profile_targets, {"run_command": run_command})]
+        if close_rollout or self.config.global_profiler.profile_continuous_steps:
+            groups.append((self._active_rollout_profile_targets, {}))
+        try:
+            self._stop_profile_targets(*groups)
+            if (
+                not run_command
+                and record_pending_finish
+                and self._perf_profiler_controller is not None
+                and worker_targets
+            ):
+                if not hasattr(self, "_pending_finish_targets"):
+                    self._pending_finish_targets = []
+                seen = {id(target) for target in self._pending_finish_targets}
+                for target in worker_targets:
+                    if id(target) not in seen:
+                        self._pending_finish_targets.append(target)
+                        seen.add(id(target))
+        finally:
+            self._profile_window_active = False
+            if run_command:
+                self._pending_finish_targets = []
+
+    def _on_profiling_train_end(self) -> None:
+        controller = self._perf_profiler_controller
+        if controller is None or self._profile_window_active or self._has_active_profile_targets():
+            return
+        pending = getattr(self, "_pending_finish_targets", [])
+        controller.on_train_end(
+            has_pending_worker_targets=bool(pending),
+            flush_finish_command=lambda: self._stop_profile_targets((pending, {"run_command": True})),
+        )
+
+    def _cleanup_active_profiling(self) -> None:
+        """Best-effort cleanup of profiling targets still active when training exits."""
+        try:
+            self._close_profile_window(run_command=False, close_rollout=True, record_pending_finish=False)
+        except BaseException:
+            logger.exception("Failed to stop profiling during cleanup")
+        finally:
+            self._pending_finish_targets = []
+            if self._perf_profiler_controller is not None:
+                self._perf_profiler_controller.on_cleanup()
+
+    def _on_profiling_step_start(self) -> None:
+        """Open a profiling window if this step starts a configured range."""
+        if not self.curr_step_profile:
+            return
+        controller = self._perf_profiler_controller
+        if controller is not None and controller.open_step_window(
+            self.global_steps,
+            open_window=self._open_profile_window,
+            has_active_targets=self._has_active_profile_targets,
+            worker_roles=self._profile_worker_roles(),
+            has_rollout_managers=bool(self._rollout_server_managers()),
+        ):
+            self.curr_step_profile = self._has_active_profile_targets()
+            return
+        if not self.config.global_profiler.profile_continuous_steps or not self.prev_step_profile:
+            self._open_profile_window()
