@@ -14,7 +14,6 @@
 """CPU tests for the TransferQueue composite agent loop."""
 
 import asyncio
-import logging
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -354,7 +353,7 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_publishes_failure_when_ar_clear_raises(monkeypatch, caplog):
+async def test_run_prompt_raises_when_ar_clear_fails(monkeypatch):
     worker = _make_worker(monkeypatch)
     status_tags = []
 
@@ -382,7 +381,7 @@ async def test_run_prompt_publishes_failure_when_ar_clear_raises(monkeypatch, ca
     monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
     monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
 
-    with caplog.at_level(logging.ERROR, logger=composite_agent_loop_tq.logger.name):
+    with pytest.raises(RuntimeError, match="clear failed"):
         await worker._run_prompt(
             {"uid": "p0", "agent_name": "composite_single_turn_agent"},
             {},
@@ -394,9 +393,7 @@ async def test_run_prompt_publishes_failure_when_ar_clear_raises(monkeypatch, ca
             global_steps=None,
         )
 
-    assert status_tags == ["running", "failure"]
-    assert "Failed to clear AR rows for uid=p0" in caplog.text
-    assert "clear failed" in caplog.text
+    assert status_tags == ["running"]
 
 
 @pytest.mark.asyncio
