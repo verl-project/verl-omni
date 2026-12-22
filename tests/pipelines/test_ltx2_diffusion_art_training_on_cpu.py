@@ -29,6 +29,12 @@ import torch
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
+from vllm_omni.diffusion.models.ltx2.ltx2_guidance import (
+    LTXGuidancePlan,
+    LTXGuidanceSpec,
+    LTXModalityGuidance,
+    combine_guided_x0,
+)
 
 from verl_omni.pipelines.ltx2_diffusion_art.diffusers_training_adapter import LTX23DiffusionART
 from verl_omni.pipelines.ltx2_flow_grpo.common import apply_x0_cfg
@@ -198,6 +204,78 @@ def test_forward_applies_the_rollout_cfg_per_modality_and_returns_the_unified_la
 def _text_inputs(model_inputs):
     keys = ("hidden_states", "audio_hidden_states", "encoder_hidden_states", "audio_encoder_hidden_states")
     return {key: model_inputs[key] for key in keys}
+
+
+class _CrossModal(torch.nn.Module):
+    """Stand-in transformer with cross-modal attention: each velocity also depends on the other modality's text."""
+
+    def forward(self, hidden_states, audio_hidden_states, encoder_hidden_states, audio_encoder_hidden_states, **_):
+        video_text = encoder_hidden_states.mean(dim=1, keepdim=True)
+        audio_text = audio_encoder_hidden_states.mean(dim=1, keepdim=True)
+        video = hidden_states * 0.5 + video_text + 3.0 * audio_text
+        audio = audio_hidden_states * 2.0 - audio_text + 5.0 * video_text
+        return video, audio
+
+
+def _sampler_velocity(module, micro_batch, row, step):
+    """One row's guided ``[video | audio]`` velocity, composed with the pinned sampler's own guidance plan."""
+    video_scale, audio_scale = (float(scale) for scale in micro_batch["cfg_scales"][row])
+    spec = LTXGuidanceSpec(
+        video=LTXModalityGuidance(cfg_scale=video_scale), audio=LTXModalityGuidance(cfg_scale=audio_scale)
+    )
+    state = micro_batch["train_latents"][row : row + 1, step]
+    video_state, audio_state = state[:, :VIDEO_TOKENS], state[:, VIDEO_TOKENS:]
+    sigma = micro_batch["train_timesteps"][row, step] / 1000
+    x0 = {}
+    for denoise_pass in LTXGuidancePlan.build(spec).passes:
+        video_key = "negative_prompt_embeds" if denoise_pass.negative_video_context else "prompt_embeds"
+        audio_key = "negative_audio_prompt_embeds" if denoise_pass.negative_audio_context else "audio_prompt_embeds"
+        video, audio = module(
+            video_state, audio_state, micro_batch[video_key][row : row + 1], micro_batch[audio_key][row : row + 1]
+        )
+        x0[denoise_pass.name] = (video_state - sigma * video, audio_state - sigma * audio)
+    guided = [
+        combine_guided_x0(
+            cond=x0["cond"][column],
+            uncond_text=x0["uncond"][column] if "uncond" in x0 else 0.0,
+            uncond_perturbed=0.0,
+            uncond_modality=0.0,
+            guidance=guidance,
+        )
+        for column, guidance in enumerate((spec.video, spec.audio))
+    ]
+    return torch.cat([(video_state - guided[0]) / sigma, (audio_state - guided[1]) / sigma], dim=1)
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_negative_pass_keeps_the_positive_context_of_a_unit_scale_modality_like_the_sampler(step):
+    """With CFG on one modality only, the other keeps its positive text in the negative pass, per sample."""
+    module = _CrossModal()
+    micro_batch = make_micro_batch()
+    micro_batch["cfg_scales"] = torch.tensor([[1.0, 3.0], [3.0, 1.0], [1.5, 3.0], [1.0, 1.0]])
+    positive, negative = build_inputs(micro_batch, step=step)
+
+    for key, column in (("encoder_hidden_states", 0), ("audio_encoder_hidden_states", 1)):
+        for row in range(B):
+            source = negative if float(micro_batch["cfg_scales"][row, column]) != 1.0 else positive
+            torch.testing.assert_close(negative[key][row], source[key][row])
+    torch.testing.assert_close(negative["encoder_hidden_states"][1], micro_batch["negative_prompt_embeds"][1])
+    torch.testing.assert_close(negative["audio_encoder_hidden_states"][1], micro_batch["audio_prompt_embeds"][1])
+
+    prediction = LTX23DiffusionART.forward(module, MODEL_CONFIG, positive, negative)
+    for row in range(B):
+        torch.testing.assert_close(
+            prediction[row : row + 1], _sampler_velocity(module, micro_batch, row, step), atol=1e-5, rtol=1e-5
+        )
+
+    # Swapping both contexts, as before, gives another velocity for the rows with one unit scale.
+    both_negative = dict(negative)
+    both_negative["encoder_hidden_states"] = micro_batch["negative_prompt_embeds"]
+    both_negative["audio_encoder_hidden_states"] = micro_batch["negative_audio_prompt_embeds"]
+    mismatched = LTX23DiffusionART.forward(module, MODEL_CONFIG, positive, both_negative)
+    assert not torch.allclose(mismatched[0], prediction[0], atol=1e-3)
+    assert not torch.allclose(mismatched[1], prediction[1], atol=1e-3)
+    torch.testing.assert_close(mismatched[2:], prediction[2:])
 
 
 def test_flow_grpo_inputs_still_follow_the_training_side_guidance_scale():

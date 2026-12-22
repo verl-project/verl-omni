@@ -20,6 +20,7 @@ would give a wrong ``v_old`` without any error, so the sampler configuration, th
 the conditions under which ``cfg_scales`` is published are pinned here.
 """
 
+import itertools
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -28,9 +29,12 @@ import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.models.ltx2.ltx2_conditioning import LTXPromptContext
 from vllm_omni.diffusion.models.ltx2.ltx2_denoise import LTXPhaseResult
+from vllm_omni.diffusion.models.ltx2.ltx2_guidance import LTXGuidanceSpec, LTXModalityGuidance
 from vllm_omni.diffusion.models.ltx2.ltx2_latents import LTXAVState
 from vllm_omni.diffusion.models.ltx2.ltx2_recipes import LTXPhaseRecipe
+from vllm_omni.diffusion.models.ltx2.ltx2_request import _resolve_guidance_spec
 from vllm_omni.diffusion.models.ltx2.pipeline_ltx2 import LTX2Pipeline
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -45,9 +49,11 @@ VIDEO_TOKENS, AUDIO_TOKENS, WIDTH = 5, 7, 8
 
 
 def make_request(guidance_scale=None, **extra_args):
-    return SimpleNamespace(
-        sampling_params=SimpleNamespace(output_type="pt", guidance_scale=guidance_scale, extra_args=extra_args)
+    # The real request marks an explicit guidance_scale (0.0 included) as provided, which the sampler reads.
+    sampling_params = OmniDiffusionSamplingParams(
+        output_type="pt", guidance_scale=guidance_scale, extra_args=extra_args
     )
+    return OmniDiffusionRequest(prompt="a dog barks", sampling_params=sampling_params, request_id="request")
 
 
 def configure(guidance_scale=None, **extra_args):
@@ -66,7 +72,7 @@ def test_rollout_adapter_is_registered_and_keeps_the_named_media_contract():
 
 
 def test_configure_runs_a_recorded_ode_with_per_modality_cfg_and_nothing_else_by_default():
-    pipeline, extra_args = configure(guidance_scale=3.0, video_cfg_scale=1.5)
+    pipeline, extra_args = configure(video_cfg_scale=1.5, audio_cfg_scale=3.0)
     assert pipeline._flow_grpo_noise_level == 0.0 and pipeline._flow_grpo_logprobs is False
     assert pipeline._select_sde_steps(20, torch.device("cpu")) == list(range(20))
     assert (extra_args["video_cfg_scale"], extra_args["audio_cfg_scale"]) == (1.5, 3.0)
@@ -77,6 +83,30 @@ def test_configure_runs_a_recorded_ode_with_per_modality_cfg_and_nothing_else_by
     _, extra_args = configure(video_stg_scale=None, audio_rescale_scale=None)
     assert (extra_args["video_cfg_scale"], extra_args["audio_cfg_scale"]) == (1.0, 1.0)
     assert extra_args["video_stg_scale"] == 0.0 and extra_args["audio_rescale_scale"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "guidance_scale, video_cfg_scale, audio_cfg_scale",
+    list(itertools.product((None, 0.0, 1.0, 3.0), (None, 1.5, 3.0), (None, 3.0))),
+)
+def test_published_cfg_scales_are_the_ones_the_sampler_resolves(guidance_scale, video_cfg_scale, audio_cfg_scale):
+    """An explicit ``guidance_scale`` replaces both modality scales in the sampler; a different one is rejected."""
+    request = make_request(guidance_scale, video_cfg_scale=video_cfg_scale, audio_cfg_scale=audio_cfg_scale)
+    pipeline = object.__new__(LTX23DiffusionARTPipeline)
+    modality_scales = [scale for scale in (video_cfg_scale, audio_cfg_scale) if scale is not None]
+    if guidance_scale is not None and any(scale != guidance_scale for scale in modality_scales):
+        with pytest.raises(ValueError, match=f"guidance_scale={guidance_scale} to both modalities"):
+            pipeline._configure_flow_grpo(request)
+        return
+
+    pipeline._configure_flow_grpo(request)
+    official = LTXGuidanceSpec(video=LTXModalityGuidance(cfg_scale=3.0), audio=LTXModalityGuidance(cfg_scale=7.0))
+    sampled = _resolve_guidance_spec(request.sampling_params, official, guidance_scale=None)
+    assert pipeline._art_cfg_scales == (sampled.video.cfg_scale, sampled.audio.cfg_scale)
+    if guidance_scale is not None:
+        assert pipeline._art_cfg_scales == (guidance_scale, guidance_scale)  # 0.0 stays 0.0
+    else:
+        assert pipeline._art_cfg_scales == (video_cfg_scale or 1.0, audio_cfg_scale or 1.0)
 
 
 @pytest.mark.parametrize(
@@ -140,7 +170,7 @@ def test_denoise_step_records_every_step_as_a_deterministic_euler_step():
 
 
 def test_run_phase_publishes_the_states_as_one_sequence_ending_at_the_clean_endpoint(monkeypatch):
-    pipeline, _ = configure(guidance_scale=3.0, video_cfg_scale=1.5)
+    pipeline, _ = configure(video_cfg_scale=1.5, audio_cfg_scale=3.0)
     pipeline.device = torch.device("cpu")
     steps = 3
     visited = [torch.randn(2, VIDEO_TOKENS + AUDIO_TOKENS, WIDTH) for _ in range(steps + 1)]

@@ -37,7 +37,8 @@ class LTX23DiffusionART(LTX23FlowGRPO):
     is the unified ``[video | audio]`` state the rollout visited at ``train_timesteps[:, step]``, so the ``old``
     adapter recomputes the rollout velocity there, and the forward returns the same unified layout for the
     per-modality loss. Classifier-free guidance is applied in clean-sample space with the per-modality scales
-    the rollout applied (``cfg_scales``), which are therefore never configured on the training side.
+    the rollout applied (``cfg_scales``), which are therefore never configured on the training side; as in the
+    sampler, the negative pass swaps the text context only of the modalities whose scale is not 1.
     DiffusionART has no KL term, hence no reference forward.
     """
 
@@ -90,6 +91,7 @@ class LTX23DiffusionART(LTX23FlowGRPO):
                 "pipeline), because the training forward reproduces CFG alone."
             )
         cfg_scales = micro_batch["cfg_scales"].float()
+        guided = cfg_scales != 1.0
         model_inputs, negative_model_inputs = cls.joint_model_inputs(
             model_config,
             latents,
@@ -98,8 +100,17 @@ class LTX23DiffusionART(LTX23FlowGRPO):
             negative_prompt_embeds,
             negative_prompt_embeds_mask,
             micro_batch,
-            use_cfg=bool((cfg_scales != 1.0).any()),
+            use_cfg=bool(guided.any()),
         )
+        if negative_model_inputs is not None and not bool(guided.all()):
+            # The sampler's negative pass keeps the positive context of a modality whose CFG scale is 1, and
+            # cross-modal attention carries that context into the other modality's prediction.
+            for column, key in enumerate(("encoder_hidden_states", "audio_encoder_hidden_states")):
+                negative_model_inputs[key] = torch.where(
+                    guided[:, column].view(-1, 1, 1).to(model_inputs[key].device),
+                    negative_model_inputs[key],
+                    model_inputs[key],
+                )
         model_inputs["_cfg_scales"] = cfg_scales
         return model_inputs, negative_model_inputs
 
