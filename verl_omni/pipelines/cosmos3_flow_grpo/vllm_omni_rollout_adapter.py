@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import io
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +109,24 @@ def _resolve_prompt_template_flags(
     return use_system_prompt, use_duration_template, use_resolution_template
 
 
+def _has_media_payload(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return len(value) > 0
+    return True
+
+
+def _reject_unsupported_multimodal_media(multimodal_data: Any) -> None:
+    if not isinstance(multimodal_data, Mapping):
+        return
+    if _has_media_payload(multimodal_data.get("video")) or _has_media_payload(multimodal_data.get("audio")):
+        raise ValueError(
+            "Cosmos3 FlowGRPO does not accept reference video or audio inputs; "
+            "only T2I (0 images) and first-frame I2V (1 image) are supported."
+        )
+
+
 def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any], Any]:
     """Wrap upstream Cosmos3 preprocessing for verl-omni image lists and pretokenized prompts.
 
@@ -132,6 +150,7 @@ def wrap_cosmos3_preprocessor(preprocess: Callable[[Any], Any]) -> Callable[[Any
             is_pretokenized = raw_ids is not None and not prompt_copy.get("prompt")
 
             multimodal_data = prompt_copy.get("multi_modal_data")
+            _reject_unsupported_multimodal_media(multimodal_data)
             if isinstance(multimodal_data, Mapping) and "image" in multimodal_data:
                 updated_multimodal = dict(multimodal_data)
                 unwrapped = _unwrap_single_condition_image(updated_multimodal["image"])
@@ -810,9 +829,12 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
         sampling_params = request.sampling_params
         extra_args = dict(getattr(sampling_params, "extra_args", None) or {})
         additional_info = (prompt_data.get("additional_information") or {}) if isinstance(prompt_data, Mapping) else {}
+        multimodal_data = prompt_data.get("multi_modal_data") if isinstance(prompt_data, Mapping) else None
         image_tensor = additional_info.get("preprocessed_image")
         video_tensor = additional_info.get("preprocessed_video")
         audio_tensor = additional_info.get("preprocessed_audio")
+        raw_video = multimodal_data.get("video") if isinstance(multimodal_data, Mapping) else None
+        raw_audio = multimodal_data.get("audio") if isinstance(multimodal_data, Mapping) else None
 
         task = resolve_cosmos3_task(
             self._get_sp_param(sampling_params, "task", None),
@@ -823,8 +845,8 @@ class Cosmos3FlowGRPOPipeline(Cosmos3OmniDiffusersPipeline):
             self._cosmos3_capabilities,
             task,
             num_images=1 if image_tensor is not None else 0,
-            has_video=video_tensor is not None,
-            has_audio=audio_tensor is not None,
+            has_video=_has_media_payload(video_tensor) or _has_media_payload(raw_video),
+            has_audio=_has_media_payload(audio_tensor) or _has_media_payload(raw_audio),
         )
         is_i2v = task == "i2v"
 

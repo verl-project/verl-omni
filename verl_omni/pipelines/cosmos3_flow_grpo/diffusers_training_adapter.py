@@ -62,6 +62,9 @@ def _transformer_config(module: Any) -> Any:
     raise AttributeError(f"Unable to read Cosmos3 transformer config from {type(module).__name__}.")
 
 
+_MISSING = object()
+
+
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     if isinstance(cfg, Mapping):
         return cfg.get(key, default)
@@ -205,15 +208,11 @@ class Cosmos3FlowGRPO(DiffusionI2IModelBase):
             has_reference_image=has_reference,
         )
         guidance_scale = resolve_cosmos3_guidance_scale(pipeline_config, default=1.0)
-        if isinstance(pipeline_config, Mapping):
-            has_explicit_interval = "guidance_interval" in pipeline_config
-            raw_guidance_interval = pipeline_config.get("guidance_interval")
-        else:
-            has_explicit_interval = hasattr(pipeline_config, "guidance_interval")
-            raw_guidance_interval = getattr(pipeline_config, "guidance_interval", None)
+        raw_guidance_interval = _cfg_get(pipeline_config, "guidance_interval", _MISSING)
+        has_explicit_interval = raw_guidance_interval is not _MISSING
         guidance_interval = resolve_cosmos3_guidance_interval(
             task,
-            raw_guidance_interval,
+            None if raw_guidance_interval is _MISSING else raw_guidance_interval,
             explicitly_set=has_explicit_interval,
         )
         fps = float(_cfg_get(pipeline_config, "frame_rate", 24.0) or 24.0)

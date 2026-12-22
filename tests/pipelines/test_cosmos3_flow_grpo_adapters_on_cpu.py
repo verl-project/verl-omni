@@ -837,6 +837,26 @@ def test_forward_rejects_reference_audio_payload(tmp_path: Path):
     with pytest.raises(ValueError, match="reference video or audio"):
         pipe.forward(audio_request)
 
+    raw_audio_request = SimpleNamespace(
+        prompts=[
+            {
+                "prompt": "A bird singing",
+                "multi_modal_data": {"audio": [b"pcm"]},
+            }
+        ],
+        sampling_params=SimpleNamespace(num_frames=1, extra_args={"task": "t2i"}),
+    )
+    with pytest.raises(ValueError, match="reference video or audio"):
+        pipe.forward(raw_audio_request)
+
+    wrapped = wrap_cosmos3_preprocessor(lambda req: req)
+    direct_audio_req = SimpleNamespace(
+        prompt={"prompt": "A bird singing", "multi_modal_data": {"audio": [b"pcm"]}},
+        sampling_params=SimpleNamespace(height=64, width=64, num_frames=1, extra_args={"task": "t2i"}),
+    )
+    with pytest.raises(ValueError, match="reference video or audio"):
+        wrapped(direct_audio_req)
+
 
 def test_predict_single_sample_requires_i2v_reference_latent():
     with pytest.raises(ValueError, match="condition_image_latents"):
@@ -854,3 +874,74 @@ def test_predict_single_sample_requires_i2v_reference_latent():
             guidance_interval=None,
             model_dtype=torch.float32,
         )
+
+
+def test_cosmos3_flow_grpo_accepts_baseconfig_diffusion_pipeline_config():
+    from verl_omni.workers.config.diffusion import DiffusionPipelineConfig
+
+    c0, cm0 = pad_token_ids_to_length([10, 12, 111, 151645, 151652], 8)
+    u0, um0 = pad_token_ids_to_length([10, 12, 151645, 151652], 8)
+    x_gen = torch.zeros(1, 2, 4, 1, 2, 2, dtype=torch.float32)
+    step_ts = torch.tensor([[800.0, 200.0]], dtype=torch.float32)
+    micro_batch = TensorDict(
+        {
+            "all_latents": x_gen,
+            "all_next_latents": x_gen.clone(),
+            "all_timesteps": step_ts,
+            "cond_input_ids": c0,
+            "cond_attention_mask": cm0,
+            "uncond_input_ids": u0,
+            "uncond_attention_mask": um0,
+        },
+        batch_size=[1],
+    )
+
+    t2i_cfg = DiffusionPipelineConfig(
+        task="t2i",
+        height=64,
+        width=64,
+        num_frames=1,
+        frame_rate=24.0,
+        num_inference_steps=4,
+        guidance_scale=5.0,
+        video_flow_shift=3.0,
+    )
+    m_t2i, neg_t2i = Cosmos3FlowGRPO.prepare_model_inputs(
+        None,
+        SimpleNamespace(pipeline=t2i_cfg),
+        x_gen,
+        step_ts,
+        None,
+        None,
+        None,
+        None,
+        micro_batch,
+        step=0,
+    )
+    assert m_t2i["guidance_interval"] == COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL
+    assert neg_t2i is not None and neg_t2i["guidance_interval"] == COSMOS3_T2I_DEFAULT_GUIDANCE_INTERVAL
+
+    i2v_cfg = DiffusionPipelineConfig(
+        task="i2v",
+        height=64,
+        width=64,
+        num_frames=9,
+        frame_rate=24.0,
+        num_inference_steps=4,
+        guidance_scale=6.0,
+        video_flow_shift=10.0,
+    )
+    m_i2v, neg_i2v = Cosmos3FlowGRPO.prepare_model_inputs(
+        None,
+        SimpleNamespace(pipeline=i2v_cfg),
+        x_gen,
+        step_ts,
+        None,
+        None,
+        None,
+        None,
+        micro_batch,
+        step=0,
+    )
+    assert m_i2v["guidance_interval"] is None
+    assert neg_i2v is not None and neg_i2v["guidance_interval"] is None
