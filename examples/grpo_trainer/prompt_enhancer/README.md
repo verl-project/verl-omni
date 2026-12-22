@@ -142,6 +142,9 @@ requests overlap, so adding request durations does not give batch wall time.
 - The recipe enables `generator.rollout.serve_native_images` to expose
   `/v1/images/generations`. This option defaults to off. Pipeline lookup
   uses the normal registry. Native image serving rejects custom pipelines.
+  Restrict access to the image servers to this job's workers. The Ray router
+  balances requests, but the HTTP endpoint does not check that a caller
+  acquired a replica through the router.
 - The SD3.5 launcher sets 1024×1024 images, 28 steps and guidance 7.0.
   For another generator, supply its own sampling settings. Leave `prompt`,
   `n` and `response_format` out of `generator.sampling`. The loop sets them.
@@ -184,8 +187,9 @@ may still be in flight during forced cleanup.
 Reward workers and image servers each share a shutdown grace period of up to
 10 seconds per service, capped by the startup timeout. If a wait times out or
 an actor has already died, the runner logs a warning and continues forced
-release. Tracking reports whether training returned successfully. Other
-cleanup errors can still fail the job.
+release. The runner finalizes tracking after service teardown and `tq.close()`.
+It reports exit code `0` only if training and cleanup both complete without
+an exception. A warning alone does not mark the run as failed.
 
 If a generator replica fails to start, PE attempts to close all acquired
 image servers within the same grace period before requesting termination.
