@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 __all__ = ["HPSv3Scorer", "compute_score_hpsv3_batched"]
 
 _MAX_REQUEST_LIMIT = 64
-_DEFAULT_FRAME_LIMIT = 4
 
 
 @register_scorer("hpsv3")
@@ -49,7 +48,7 @@ class HPSv3Scorer(RewardScorer):
         model_path: str,
         base_model_path: str | None = None,
         max_batch_size: int = _MAX_REQUEST_LIMIT,
-        max_frames_per_forward: int = _DEFAULT_FRAME_LIMIT,
+        max_frames_per_forward: int = 4,
     ) -> None:
         self.max_batch_size = self._positive_int("max_batch_size", max_batch_size)
         if self.max_batch_size > _MAX_REQUEST_LIMIT:

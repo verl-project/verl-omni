@@ -25,7 +25,7 @@ from verl_omni.workers.utils import composite_hooks
 
 @pytest.mark.asyncio
 async def test_weight_publication_requires_registered_capability(monkeypatch):
-    monkeypatch.setattr(composite_hooks, "_COMPOSITE_MODE_HOOKS", {})
+    monkeypatch.setattr(composite_hooks._registry, "hooks", {})
     model = {}
     worker = SimpleNamespace(config=SimpleNamespace(model=model, actor=SimpleNamespace()))
     publish = ActorRolloutRefWorker.publish_composite_weights
@@ -45,7 +45,7 @@ async def test_weight_publication_requires_registered_capability(monkeypatch):
 
 
 def test_composite_loss_preserves_default_and_binds_actor_config(monkeypatch):
-    monkeypatch.setattr(composite_hooks, "_COMPOSITE_MODE_HOOKS", {})
+    monkeypatch.setattr(composite_hooks._registry, "hooks", {})
     config = SimpleNamespace(model_config={})
     resolve = ActorRolloutRefWorker._composite_loss_or_default
     default = object()

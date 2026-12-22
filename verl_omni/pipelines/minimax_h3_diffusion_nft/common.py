@@ -41,14 +41,12 @@ _REF_BLOCK_ID_TO_KIND = {value: key for key, value in _REF_BLOCK_KIND_TO_ID.item
 
 _ROPE_FRAME_RESCALE = 5.0 / 3.0
 _ROPE_FRAMES_PER_LATENT = (1, 4, 4, 4, 4)
-_ROPE_SPATIAL_SCALE = 32
 _REF_IMAGE_SHAPE_LOCK = threading.RLock()
 
 __all__ = [
     "VIDEO_ROW_WIDTH",
     "AUDIO_ROW_WIDTH",
     "LATENT_META_WIDTH",
-    "REF_BLOCK_META_WIDTH",
     "MAX_REF_BLOCKS",
     "VIDEO_TAG",
     "TEXT_TAG",
@@ -74,8 +72,6 @@ __all__ = [
     "messages_to_text",
     "MiniMaxH3RolloutWeightSyncMixin",
     "validate_lora_target_modules",
-    "_LORA_STACKED_PARAMS_MAPPING",
-    "_LORA_VLLM_TARGET_MODULES",
 ]
 
 
@@ -113,7 +109,6 @@ _H3_FORWARD_PARAMETERS = (
     "attention_kwargs",
     "return_dict",
 )
-_H3_BLOCK_FORWARD_PARAMETERS = ("self", "hidden_states", "temb", "adaln_indices", "rotary_emb", "attention_mask")
 
 
 def pad_h3_layout_for_ulysses(model_inputs: dict[str, Any], sp_size: int | None) -> dict[str, Any]:
@@ -215,9 +210,10 @@ def _install_h3_attention_mask_forward(module: torch.nn.Module) -> None:
 
     if not isinstance(module, MiniMaxH3Transformer3DModel):
         raise TypeError(f"MiniMax H3 SP padding requires MiniMaxH3Transformer3DModel, got {type(module).__name__}.")
+    block_forward_parameters = ("self", "hidden_states", "temb", "adaln_indices", "rotary_emb", "attention_mask")
     forward_params = tuple(inspect.signature(MiniMaxH3Transformer3DModel.forward).parameters)
     block_params = tuple(inspect.signature(MiniMaxH3TransformerBlock.forward).parameters)
-    if forward_params != _H3_FORWARD_PARAMETERS or block_params != _H3_BLOCK_FORWARD_PARAMETERS:
+    if forward_params != _H3_FORWARD_PARAMETERS or block_params != block_forward_parameters:
         raise RuntimeError(
             "MiniMax H3 SP padding was validated against the Diffusers 0.40 and 0.41 transformer forward; "
             f"found forward={forward_params} and block={block_params}. Revalidate the masked forward."
@@ -444,7 +440,7 @@ def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tens
     """Build one aspect-normalized spatial rotary axis."""
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
-    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * _ROPE_SPATIAL_SCALE
+    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * 32
     return torch.from_numpy(grid).to(torch.float64)
 
 

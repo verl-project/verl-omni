@@ -44,7 +44,6 @@ from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniS
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
-_WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension"
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
 
 
@@ -175,7 +174,7 @@ class ARStrategy(OmniStrategyBase):
         return vLLMHttpServer._get_override_generation_config(self.server)
 
     def worker_extension_cls(self, device_type: str) -> str:
-        return _WORKER_EXTENSION
+        return "verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension"
 
     def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
         super().preprocess_engine_kwargs(engine_kwargs)

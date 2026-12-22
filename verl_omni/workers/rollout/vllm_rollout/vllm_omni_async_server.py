@@ -21,8 +21,9 @@ import time
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Optional
 
 import ray
@@ -132,9 +133,12 @@ class _RolloutAsyncOmni(AsyncOmni):
 # TODO: Move LoRA request cache resolution/invalidation upstream to AsyncOmni.
 _LORA_REQUEST_CACHE_MISS = object()
 
-# Lazily-computed upstream argument defaults, used to forward only explicitly
-# set engine arguments (see ``_drop_defaulted_engine_args``).
-_ENGINE_ARGS_DEFAULTS: dict | None = None
+
+@lru_cache(maxsize=8)
+def _engine_args_defaults(model: str) -> MappingProxyType:
+    defaults = asdict(OmniEngineArgs(model=model))
+    defaults.update(asdict(OrchestratorArgs()))
+    return MappingProxyType(defaults)
 
 
 @cache
@@ -258,13 +262,7 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
 
 def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *, explicit_keys=()) -> dict:
     """Drop implicit defaults while preserving explicit overrides and deployment settings."""
-    global _ENGINE_ARGS_DEFAULTS
-    if _ENGINE_ARGS_DEFAULTS is None:
-        model = engine_args.get("model", "")
-        defaults = asdict(OmniEngineArgs(model=model))
-        defaults.update(asdict(OrchestratorArgs()))
-        _ENGINE_ARGS_DEFAULTS = defaults
-    defaults = _ENGINE_ARGS_DEFAULTS
+    defaults = _engine_args_defaults(engine_args.get("model", ""))
     source_defaults = _source_config_defaults()
     pinned_by_every_stage = _deploy_stage_pinned_keys(deploy_config)
 

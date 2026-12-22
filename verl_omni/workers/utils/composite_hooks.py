@@ -31,12 +31,17 @@ class CompositeModeHooks:
     publish_weights: Callable[..., Any] | None = None
 
 
-_COMPOSITE_MODE_HOOKS: dict[str, CompositeModeHooks] = {}
+class _CompositeModeRegistry:
+    def __init__(self) -> None:
+        self.hooks: dict[str, CompositeModeHooks] = {}
+
+
+_registry = _CompositeModeRegistry()
 
 
 def register_composite_mode_hooks(name: str, hooks: CompositeModeHooks) -> None:
     """Register hooks for a named ``composite_mode``."""
-    _COMPOSITE_MODE_HOOKS[name] = hooks
+    _registry.hooks[name] = hooks
 
 
 def get_composite_mode_hooks(model_config: Any) -> CompositeModeHooks | None:
@@ -50,6 +55,6 @@ def get_composite_mode_hooks(model_config: Any) -> CompositeModeHooks | None:
     )
     if not mode:
         return None
-    if mode not in _COMPOSITE_MODE_HOOKS:
+    if mode not in _registry.hooks:
         raise ValueError(f"Unregistered composite_mode {mode!r}. Import its pipeline before configuring the worker.")
-    return _COMPOSITE_MODE_HOOKS[mode]
+    return _registry.hooks[mode]

@@ -14,7 +14,7 @@
 """Base class of the omni v1 trainers (``omni_sync``/``omni_separate_async``).
 
 ``PPOTrainer._setup`` exposes no rendezvous-port hook; ``_setup`` below is a faithful
-copy of the pinned verl body with the port-range wiring DIFF-marked — re-diff it
+copy of the pinned verl body with local changes DIFF-marked — re-diff it
 against the verl pin whenever the pin moves.
 """
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import uuid
 from functools import partial
 from typing import Any
@@ -30,7 +31,7 @@ import numpy as np
 import ray
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.reward_loop import RewardLoopManager
@@ -63,6 +64,11 @@ from verl_omni.trainer.distillation.self_distillation import (
     extract_sequence_rewards,
     select_teacher_contexts,
     summarize_self_distillation_metrics,
+)
+from verl_omni.trainer.perf_profiler_trigger import (
+    PerfProfilerTriggerController,
+    ProfileWindowMixin,
+    build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
@@ -143,29 +149,177 @@ def _raw_prompt_has_media_blocks(raw_prompt: Any) -> bool:
     return False
 
 
-class OmniPPOTrainer(PPOTrainer):
+class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     """``PPOTrainer`` whose worker groups get rendezvous port sub-ranges.
 
     Must be the first base so this ``_setup`` precedes ``PPOTrainer._setup`` in the MRO.
     """
 
     _training_watchdog: TrainingWatchdog | None = None
+    _perf_profiler_controller: PerfProfilerTriggerController | None = None
+    _profile_window_active: bool = False
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
         self._training_watchdog = build_training_watchdog(config)
+        self._init_profile_state()
+        trainer_mode = getattr(self, "trainer_mode", None)
+        if trainer_mode is None:
+            trainer_mode = OmegaConf.select(config, "trainer.v1.trainer_mode", default="")
+        self._perf_profiler_controller = build_perf_profiler_controller(
+            config,
+            trainer_mode=str(trainer_mode).removeprefix("omni_"),
+            role_profilers=self._profile_role_configs(),
+        )
+
+    def _profile_role_configs(self) -> dict[str, DictConfig | None]:
+        config = getattr(self, "config", None)
+        roles = OmegaConf.select(config, "actor_rollout_ref") if config is not None else None
+        if roles is None:
+            return {}
+        actor = OmegaConf.select(roles, "actor.profiler")
+        profilers = {"train": actor}
+        if getattr(self, "use_reference_policy", False):
+            model = roles.get("model")
+            ref_in_actor = model is not None and resolve_lora_config(model).enabled
+            standalone = not ref_in_actor and not getattr(self, "_enable_hybrid_replicas", True)
+            profilers["ref"] = OmegaConf.select(roles, "ref.profiler") if standalone else actor
+        if getattr(self, "use_critic", False):
+            profilers["critic"] = OmegaConf.select(config, "critic.profiler")
+        profilers["rollout"] = OmegaConf.select(roles, "rollout.profiler")
+        return profilers
+
+    def _profile_worker_groups(self, roles: set[str] | None = None) -> list[tuple[str, Any, dict[str, Any]]]:
+        groups = [("train", self.actor_rollout_wg, {"role": "train", "profile_step": self.global_steps})]
+        if self.use_reference_policy and getattr(self, "ref_policy_wg", None) is not None:
+            groups.append(("ref", self.ref_policy_wg, {"profile_step": self.global_steps}))
+        if self.use_critic and getattr(self, "critic_wg", None) is not None:
+            groups.append(("critic", self.critic_wg, {"profile_step": self.global_steps}))
+
+        distinct_groups = []
+        seen = set()
+        for role, worker_group, kwargs in groups:
+            if worker_group is None or id(worker_group) in seen or (roles is not None and role not in roles):
+                continue
+            seen.add(id(worker_group))
+            distinct_groups.append((role, worker_group, kwargs))
+        return distinct_groups
+
+    def _profile_worker_roles(self) -> set[str]:
+        return {role for role, _, _ in self._profile_worker_groups()}
+
+    def fit(self, agent_loop_manager: Any) -> Any:
+        """Close continuous windows if training exits between steps."""
+        try:
+            return super().fit(agent_loop_manager)
+        finally:
+            self._cleanup_active_profiling()
+
+    def step(self, metrics: dict[str, Any], timing_raw: dict[str, Any]) -> Any:
+        """Remember interruptions even when the training loop handles them before teardown."""
+        self._step_aborted = False
+        try:
+            return super().step(metrics, timing_raw)
+        except BaseException:
+            self._step_aborted = True
+            raise
+
+    def _start_profiling(self) -> None:
+        self._step_aborted = False
+        entry_exc = sys.exception()
+        self._step_entry_exception_id = id(entry_exc) if entry_exc is not None else None
+        self._on_profiling_step_start()
+
+    def _consume_step_failure(self) -> bool:
+        active_exc = sys.exception()
+        entry_exc_id = getattr(self, "_step_entry_exception_id", None)
+        self._step_entry_exception_id = None
+        aborted = getattr(self, "_step_aborted", False)
+        self._step_aborted = False
+        return aborted or (active_exc is not None and id(active_exc) != entry_exc_id)
+
+    def _stop_profiling(self) -> None:
+        profiler = self.config.global_profiler
+        static_steps = profiler.steps or []
+        this_step_profile = self.curr_step_profile
+        self.next_step_profile = self.global_steps + 1 in static_steps
+        is_last_step = self.global_steps >= self.total_training_steps
+        self.curr_step_profile = self.next_step_profile
+
+        # PPOTrainer catches DataLoaderExhausted before this finally hook runs.
+        if self._consume_step_failure() and this_step_profile:
+            self.prev_step_profile = False
+            self._cleanup_active_profiling()
+            return
+
+        controller = self._perf_profiler_controller
+        if controller is not None:
+            self.prev_step_profile = controller.on_step_end(
+                self.global_steps,
+                this_step_profile=this_step_profile,
+                next_step_profile=self.next_step_profile,
+                is_last_step=is_last_step,
+                step_limit=self.total_training_steps,
+                static_steps=static_steps,
+                profile_continuous_steps=profiler.profile_continuous_steps,
+                has_active_worker_targets=bool(self._active_profile_targets),
+                worker_roles=self._profile_worker_roles(),
+                has_rollout_managers=bool(self._rollout_server_managers()),
+                close_window=self._close_profile_window,
+            )
+            return
+
+        self.prev_step_profile = this_step_profile
+        if this_step_profile and (not profiler.profile_continuous_steps or not self.next_step_profile or is_last_step):
+            profiled_steps = [step for step in static_steps if step <= self.total_training_steps]
+            run_command = bool(profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step))
+            self._close_profile_window(run_command=run_command, close_rollout=True)
+
+    def _perf_trigger_workload(self) -> dict[str, object]:
+        data = self.config.data
+        return {
+            "train_batch_size": data.train_batch_size,
+            "rollout_n": self.config.actor_rollout_ref.rollout.n,
+            "max_prompt_length": data.max_prompt_length,
+            "max_response_length": data.max_response_length,
+            "parameter_sync_step": self.parameter_sync_step,
+        }
 
     def on_train_begin(self) -> None:
-        """Start each fit with fresh watchdog windows and warmup."""
+        """Reset observations and profiling windows for each fit."""
         super().on_train_begin()
         if self._training_watchdog is not None:
             self._training_watchdog.reset()
+        self._init_profile_state()
+        if self._perf_profiler_controller is not None:
+            self._perf_profiler_controller.reset()
+
+    def on_train_end(self) -> None:
+        """Close unfinished windows even if the mode-specific teardown fails."""
+        try:
+            super().on_train_end()
+            self._on_profiling_train_end()
+        finally:
+            self._cleanup_active_profiling()
 
     def _compute_metrics(
         self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
     ) -> None:
         super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
         report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
+        controller = self._perf_profiler_controller
+        if controller is not None and controller.on_step_metrics(
+            global_steps,
+            metrics,
+            workload=self._perf_trigger_workload(),
+            prev_step_profile=self.prev_step_profile,
+            next_step_profile=self.curr_step_profile,
+            step_limit=self.total_training_steps,
+            maintenance="save_checkpoint" in timing_raw or "testing" in timing_raw,
+            worker_roles=self._profile_worker_roles(),
+            has_rollout_managers=bool(self._rollout_server_managers()),
+        ):
+            self.curr_step_profile = True
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
@@ -314,6 +468,10 @@ class OmniPPOTrainer(PPOTrainer):
         self.teacher_model_manager = None
         self.distillation_config = None
 
+    def _configure_worker_nsight_options(self, wg_kwargs: dict[str, Any]) -> None:
+        if self._perf_profiler_controller is not None:
+            self._perf_profiler_controller.configure_nsight_options(wg_kwargs)
+
     def _setup(self):
         # Faithful copy of verl's PPOTrainer._setup; deltas are DIFF-marked.
         self._init_tokenizer()
@@ -391,6 +549,8 @@ class OmniPPOTrainer(PPOTrainer):
                 wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
                     OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
                 )
+                # DIFF vs upstream: reserve Nsight ranges for dynamic captures at worker launch.
+                self._configure_worker_nsight_options(wg_kwargs)
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 

@@ -48,6 +48,9 @@ _HIGHER_IS_BETTER_KEYS = {
 _PER_KEY_THRESHOLDS = {
     "timing_s/update_weights": 0.20,
 }
+# Step timings on the shared nightly runner pick up slow outliers from node
+# contention; the best observed step tracks the code, the mean tracks the node.
+_COMPARISON_STATISTIC = {"lower": "min", "higher": "max"}
 _SUPPORTED_MFU_CONFIGS = {
     ("qwen-image", "flowgrpo"),
     ("qwen-image", "diffusion-nft"),
@@ -196,14 +199,15 @@ def _compare_summary(current: dict, baseline: dict, threshold: float) -> tuple[b
             passed = False
             continue
         current_stats = current[key]
-        baseline_mean = baseline_stats.get("mean")
-        current_mean = current_stats.get("mean")
-        if baseline_mean is None or current_mean is None:
+        statistic = _COMPARISON_STATISTIC[direction]
+        baseline_value = baseline_stats.get(statistic)
+        current_value = current_stats.get(statistic)
+        if baseline_value is None or current_value is None:
             continue
-        if abs(baseline_mean) < 1e-12:
-            rel_delta = 0.0 if abs(current_mean) < 1e-12 else float("inf")
+        if abs(baseline_value) < 1e-12:
+            rel_delta = 0.0 if abs(current_value) < 1e-12 else float("inf")
         else:
-            rel_delta = (current_mean - baseline_mean) / abs(baseline_mean)
+            rel_delta = (current_value - baseline_value) / abs(baseline_value)
         effective_threshold = _threshold_for_key(key, threshold)
         if direction == "lower":
             failed = rel_delta > effective_threshold
@@ -214,8 +218,11 @@ def _compare_summary(current: dict, baseline: dict, threshold: float) -> tuple[b
         if failed:
             passed = False
         report[key] = {
-            "baseline_mean": baseline_mean,
-            "current_mean": current_mean,
+            "statistic": statistic,
+            "baseline_value": baseline_value,
+            "current_value": current_value,
+            "baseline_mean": baseline_stats.get("mean"),
+            "current_mean": current_stats.get("mean"),
             "direction": direction,
             "relative_delta": rel_delta,
             "threshold": effective_threshold,
@@ -269,7 +276,9 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
         print("=" * 80)
         return
 
-    failed_items = [(key, stats) for key, stats in compare.items() if stats.get("failed")]
+    failed_items = [
+        (key, stats) for key, stats in compare.items() if stats.get("failed") or stats.get("missing_in_current")
+    ]
     print("=" * 80)
     print(f"[PERF] PERFORMANCE COMPARISON: {'PASS' if passed else 'FAIL'}")
     print(f"[PERF] Default threshold: {output['threshold']:.2%}")
@@ -288,15 +297,18 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
             "timing_s/update_actor",
             "timing_s/update_weights",
         )
-        rows = [(key, compare[key]) for key in preferred_keys if key in compare]
+        rows = [(key, compare[key]) for key in preferred_keys if key in compare and "statistic" in compare[key]]
 
     if rows:
         print("[PERF] Key comparison rows:")
         for key, stats in rows[:10]:
+            if stats.get("missing_in_current"):
+                print(f"[PERF] {key}: missing in current, status=FAIL")
+                continue
             print(
                 "[PERF] "
-                f"{key}: baseline={stats['baseline_mean']:.6g}, "
-                f"current={stats['current_mean']:.6g}, "
+                f"{key} ({stats['statistic']}): baseline={stats['baseline_value']:.6g}, "
+                f"current={stats['current_value']:.6g}, "
                 f"delta={_format_delta(stats['relative_delta'])}, "
                 f"threshold={stats['threshold']:.2%}, "
                 f"direction={stats['direction']}, "
