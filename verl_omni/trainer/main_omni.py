@@ -44,7 +44,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
 )
 from verl_omni.utils.config import (
     resolve_lora_config,
@@ -76,15 +75,12 @@ __all__ = [
 
 
 def get_ray_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type`` and model type.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type`` and model type."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         if config.actor_rollout_ref.model.get("model_type", "language_model") == "omni_model":
             from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
@@ -92,7 +88,8 @@ def get_ray_trainer_cls(config):
             return OmniDirectPreferenceRayTrainer
         return DirectPreferenceRayTrainer
     raise ValueError(
-        f"Unsupported trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 

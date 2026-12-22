@@ -30,6 +30,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from transformers import Qwen2_5_VLConfig
+from verl.utils import tensordict_utils as tu
 from verl.workers.config import FSDPOptimizerConfig
 from verl.workers.engine.base import BaseEngine
 
@@ -58,10 +59,11 @@ def _make_diffusion_model_config(**ar_overrides) -> DiffusionModelConfig:
     return cfg
 
 
-def _make_composite_engine() -> CompositeFSDPEngine:
+def _make_composite_engine(*, freeze_diffusion: bool = False) -> CompositeFSDPEngine:
     engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
+    engine.freeze_diffusion = freeze_diffusion
     engine.ar_engine = MagicMock(name="ar_engine")
-    engine.dit_engine = MagicMock(name="dit_engine")
+    engine.dit_engine = None if freeze_diffusion else MagicMock(name="dit_engine")
     engine.ar_stage = True
     engine.current_engine = engine.ar_engine
     engine.mode = None
@@ -134,6 +136,18 @@ class TestBuildARHfModelConfig:
         assert hf_cfg.exclude_modules == ".*visual.*"
         assert hf_cfg.lora.get("merge") is True
 
+    def test_ar_target_modules_override_the_dit_list(self):
+        engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
+        dm_cfg = _make_diffusion_model_config(target_modules=["q_proj", "k_proj"])
+        object.__setattr__(dm_cfg, "local_path", self.tmp_dir)
+        object.__setattr__(dm_cfg, "target_modules", ["attn1.to_q"])
+        local_te_dir = os.path.join(self.tmp_dir, "text_encoder")
+        self.config.save_pretrained(local_te_dir)
+
+        hf_cfg = engine.build_ar_hf_model_config(dm_cfg)
+
+        assert hf_cfg.target_modules == ["q_proj", "k_proj"]
+
     def test_respects_custom_text_encoder_subfolder(self):
         engine = CompositeFSDPEngine.__new__(CompositeFSDPEngine)
         dm_cfg = _make_diffusion_model_config()
@@ -192,6 +206,35 @@ class TestNextStage:
         engine = _make_composite_engine()
         for _ in range(4):
             engine.next_stage()
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
+
+    def test_freeze_diffusion_keeps_ar_stage(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+        for _ in range(3):
+            engine.next_stage()
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
+        assert engine.dit_engine is None
+
+    def test_toggle_on_false_keeps_current_engine(self):
+        engine = _make_composite_engine()
+        ar_batch_size, _ = _dual_grpo_batch_sizes(device_count=1)
+        ar_data = create_ar_infer_batch(ar_batch_size, micro_batch_size_per_gpu=2)
+        tu.assign_non_tensor(ar_data, toggle_on=False)
+
+        with _patch_base_engine_method("infer_batch") as mock_infer:
+            mock_infer.return_value = {"log_probs": torch.zeros(1)}
+            engine.infer_batch(ar_data, loss_function=None)
+
+        assert engine.ar_stage is True
+        assert engine.current_engine is engine.ar_engine
+
+    def test_next_stage_honors_toggle_on_false(self):
+        engine = _make_composite_engine()
+        data = TensorDict({}, batch_size=[])
+        tu.assign_non_tensor(data, toggle_on=False)
+        engine.next_stage(data)
         assert engine.ar_stage is True
         assert engine.current_engine is engine.ar_engine
 
