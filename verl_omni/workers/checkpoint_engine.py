@@ -121,7 +121,14 @@ class OmniCheckpointEngineManager(CheckpointEngineManager):
                 try:
                     await self._rollout_pool.pause_generation(mode="keep")
                 except BaseException:
-                    await self._rollout_pool.resume_generation()
+                    # The rollback settles under a repeated cancellation; the pause failure is what propagates.
+                    (resume_result,) = await _gather_shielded(self._rollout_pool.resume_generation())
+                    if isinstance(resume_result, BaseException):
+                        logger.warning(
+                            "Failed to resume rollout pool %s after keep-pause failure: %r",
+                            self._rollout_pool.name,
+                            resume_result,
+                        )
                     raise
                 return
             replicas = tuple(self.replicas)

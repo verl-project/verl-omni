@@ -34,6 +34,10 @@ from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     resolve_watermark_batches,
 )
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
+from verl_omni.workers.rollout.diffusion_llm_server import (
+    DEFAULT_REQUEST_TIMEOUT_S,
+    DiffusionWholeSampleRetryLLMServerClient,
+)
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -49,6 +53,86 @@ class _Stop(Exception):
 
 def _remote(fn):
     return SimpleNamespace(remote=fn)
+
+
+class _PoolEngines:
+    """Engines of one pool: whether the balancer routes to them, they sleep and their generation gate is shut."""
+
+    def __init__(self):
+        self.routed = True
+        self.asleep = False
+        self.generation_blocked = False
+
+
+class _PoolStateMachineManager:
+    """Actor-handle fake for the one-manager pool model: each pool RPC moves its pool and is recorded."""
+
+    def __init__(self, events: list):
+        self.events = events
+        self.engines = {LLMServerManager.HYBRID_POOL: _PoolEngines(), LLMServerManager.STANDALONE_POOL: _PoolEngines()}
+        self.on_disable: dict = {}
+        self.disable_pool = _remote(self._disable_pool)
+        self.enable_pool = _remote(self._enable_pool)
+        self.unrout_pool = _remote(self._unrout_pool)
+        self.abort_pool = _remote(self._abort_pool)
+        self.resume_generation_pool = _remote(self._resume_generation_pool)
+        self.wake_up_pool = _remote(self._wake_up_pool)
+        self.clear_sticky_cache = _remote(lambda: {})
+
+    def _disable_pool(self, name):
+        engines = self.engines[name]
+        engines.routed = False
+        engines.generation_blocked = True
+        engines.asleep = True
+        self.events.append(f"disable_{name}")
+        if hook := self.on_disable.get(name):
+            hook()
+
+    def _enable_pool(self, name, clear_sticky_cache=False):
+        del clear_sticky_cache
+        self.engines[name].routed = True
+        self.events.append(f"enable_{name}")
+
+    def _unrout_pool(self, name):
+        self.engines[name].routed = False
+        self.events.append(f"unrout_{name}")
+
+    def _abort_pool(self, name, reject_request=False):
+        self.engines[name].generation_blocked = True
+        self.events.append(f"abort_{name}" + ("_rejecting" if reject_request else ""))
+
+    def _resume_generation_pool(self, name):
+        self.engines[name].generation_blocked = False
+        self.events.append(f"resume_generation_{name}")
+
+    def _wake_up_pool(self, name):
+        self.engines[name].asleep = False
+        self.events.append(f"wake_{name}")
+
+    def serving(self, name) -> bool:
+        """A request routed to the pool now finds awake engines that generate."""
+        engines = self.engines[name]
+        return engines.routed and not engines.asleep and not engines.generation_blocked
+
+
+class _NonNaiveStandaloneCheckpointManager:
+    """Stands in for the standalone checkpoint manager: its weight sync neither sleeps, wakes nor resumes engines."""
+
+    def __init__(self, manager: _PoolStateMachineManager):
+        self._manager = manager
+        self.asleep_at_sync: list[bool] = []
+
+    def update_weights(self, global_steps: int) -> dict:
+        self.asleep_at_sync.append(self._manager.engines[LLMServerManager.STANDALONE_POOL].asleep)
+        self._manager.events.append("standalone_update_weights")
+        return {}
+
+    def wait_for_weight_update(self) -> None:
+        self.asleep_at_sync.append(self._manager.engines[LLMServerManager.STANDALONE_POOL].asleep)
+        self._manager.events.append("standalone_wait_for_weight_update")
+
+    def resume_generation_replicas(self) -> None:
+        self._manager.resume_generation_pool.remote(LLMServerManager.STANDALONE_POOL)
 
 
 def test_colocate_reward_keeps_trajectory_fields(monkeypatch):
@@ -192,6 +276,35 @@ def test_routing_stays_closed_from_abort_through_weight_commit(monkeypatch):
     with pytest.raises(RuntimeError, match="sync failed"):
         trainer.on_step_end()
     assert events == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_timeout_s"),
+    [([], DEFAULT_REQUEST_TIMEOUT_S), (["+trainer.v1.colocate_async.request_timeout_s=12.5"], 12.5)],
+    ids=["default-timeout", "configured-timeout"],
+)
+def test_colocate_async_llm_client_waits_for_hybrid_routing_with_the_configured_timeout(overrides, expected_timeout_s):
+    """The client is built on the manager actor handle: whole-sample retries, hybrid-only, bounded by the timeout."""
+    trainer = PolicyGradientDiffusionTrainerV1ColocateAsync(
+        compose_cfg(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                *overrides,
+            ]
+        )
+    )
+    # The manager is a plain actor handle: it hosts no client factory of its own.
+    trainer.llm_server_manager = object()
+
+    client = trainer.get_llm_client()
+
+    assert isinstance(client, DiffusionWholeSampleRetryLLMServerClient)
+    assert client.config is trainer.config
+    assert client._load_balancer is trainer.llm_server_manager
+    assert client.only_hybrid is True
+    assert client.request_timeout_s == expected_timeout_s
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["capture", "replay"])
@@ -496,6 +609,8 @@ def test_separate_async_sync_compatible_only_resumes_standalone_after_actor_upda
 
     manager.disable_pool = _remote(disable_pool)
     manager.enable_pool = _remote(lambda name: pool_calls.append(("enable", name)))
+    manager.unrout_pool = _remote(lambda name: pool_calls.append(("unroute", name)))
+    manager.abort_pool = _remote(lambda name: pool_calls.append(("abort", name)))
     trainer.standalone_checkpoint_manager = SimpleNamespace(
         update_weights=update_standalone,
         resume_generation_replicas=lambda: calls.append("resume standalone"),
@@ -514,12 +629,80 @@ def test_separate_async_sync_compatible_only_resumes_standalone_after_actor_upda
         "update standalone",
         "resume standalone",
     ]
-    # Hybrid is reclaimed at step begin; the standalone pause and resume are pool RPCs on the same
-    # manager, in that order.
+    # Hybrid is reclaimed at step begin; the standalone pause takes its servers out of routing and aborts
+    # its requests, all through pool RPCs on the same manager.
     assert pool_calls == [
         ("disable", LLMServerManager.HYBRID_POOL),
-        ("disable", LLMServerManager.STANDALONE_POOL),
+        ("unroute", LLMServerManager.STANDALONE_POOL),
+        ("abort", LLMServerManager.STANDALONE_POOL),
         ("enable", LLMServerManager.STANDALONE_POOL),
     ]
     assert trainer.checkpoint_manager.asleep
+    assert not trainer._standalone_paused
+
+
+@pytest.mark.parametrize(
+    ("resume_hook", "expected_events"),
+    [
+        (
+            "on_step_end",
+            [
+                "disable_hybrid",  # on_step_begin reclaims the colocated replicas
+                "unrout_standalone",  # on_sample_end pauses the standalone pool
+                "abort_standalone",
+                "standalone_update_weights",
+                "resume_generation_standalone",  # resumed first, routed right after
+                "enable_standalone",
+            ],
+        ),
+        (
+            "on_validate_begin",
+            [
+                "disable_hybrid",
+                "unrout_standalone",  # on_sample_end pauses the standalone pool
+                "abort_standalone",
+                "enable_hybrid",  # on_validate_begin lends the colocated replicas to generation
+                "standalone_wait_for_weight_update",
+                "resume_generation_standalone",
+                "enable_standalone",
+            ],
+        ),
+    ],
+)
+def test_separate_async_sync_compatible_keeps_standalone_awake_and_resumes_it_before_routing(
+    monkeypatch, resume_hook, expected_events
+):
+    """The standalone engines stay awake across the pause and the weight sync, and serve before they are routed."""
+    from verl_omni.trainer.diffusion.v1.trainer_separate_async import HybridEngineMode
+
+    calls: list[str] = []
+    trainer = make_separate_async_trainer(
+        monkeypatch,
+        calls,
+        [
+            *NAMED_REWARD,
+            "trainer.v1.separate_async.sync_compatible=true",
+            "trainer.v1.separate_async.num_warmup_batches=0",
+        ],
+    )
+    trainer.sync_compatible = True
+    trainer._standalone_paused = False
+    trainer.current_mode = HybridEngineMode.ROLLOUT
+    events: list[str] = []
+    manager = _PoolStateMachineManager(events)
+    manager.on_disable[LLMServerManager.HYBRID_POOL] = trainer.checkpoint_manager.sleep_replicas
+    trainer.llm_server_manager = manager
+    standalone = _NonNaiveStandaloneCheckpointManager(manager)
+    trainer.standalone_checkpoint_manager = standalone
+
+    trainer.on_step_begin()
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    if resume_hook == "on_step_end":
+        train_one_batch(trainer)
+    getattr(trainer, resume_hook)()
+
+    assert events == expected_events
+    assert standalone.asleep_at_sync == [False]
+    assert manager.serving(LLMServerManager.STANDALONE_POOL)
     assert not trainer._standalone_paused

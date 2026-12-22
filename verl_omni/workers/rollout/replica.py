@@ -82,6 +82,11 @@ class DiffusionLLMServerManager(LLMServerManager):
         """Pause the engines of a pool while keeping its in-flight requests."""
         await self._call_pool(name, "pause_generation", mode=mode)
 
+    async def unrout_pool(self, name: str) -> None:
+        """Take a pool's servers out of routing without aborting its requests or sleeping its engines."""
+        async with self._pool_lock:
+            self.global_load_balancer.remove_servers(self._pool(name).server_addresses)
+
 
 def _load_vllm_omni():
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniReplica

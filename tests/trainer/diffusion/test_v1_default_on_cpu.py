@@ -256,3 +256,15 @@ def test_wandb_validation_logging_rejects_non_uint8_images():
             media_kinds=["image"],
         )
     assert calls == []
+
+
+def test_shutdown_dataloaders_tolerates_a_trainer_without_a_validation_loader():
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1ColocateAsync)
+
+    trainer._shutdown_dataloaders()
+
+    shutdowns = []
+    trainer.val_dataloader = SimpleNamespace(_iterator=SimpleNamespace(_shutdown_workers=lambda: shutdowns.append(1)))
+    trainer._shutdown_dataloaders()
+    assert shutdowns == [1]
+    assert trainer.val_dataloader._iterator is None

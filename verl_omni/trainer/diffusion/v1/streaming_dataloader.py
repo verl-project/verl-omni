@@ -107,7 +107,11 @@ class _DiffusionDataloaderMixin:
         if (cached := getattr(self, "_effective_generation_batch_size", None)) is not None:
             return cached
         sampler_config = self.config.trainer.v1.sampler
-        exact_refill = sampler_config.get("drop_incomplete_groups", False) or self.trainer_mode != "sync"
+        exact_refill = (
+            sampler_config.get("drop_incomplete_groups", False)
+            or sampler_config.get("sync_refill_failed_groups", False)
+            or self.trainer_mode != "sync"
+        )
         if exact_refill:
             configured_batch_size = self.config.data.get("gen_batch_size", None)
             if configured_batch_size not in (None, 1):

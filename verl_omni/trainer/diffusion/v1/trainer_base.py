@@ -134,9 +134,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 _RATIO_LOSS_MODES = frozenset({"flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"})
 
 
-_RATIO_LOSS_MODES = frozenset({"flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"})
-
-
 DIFFUSION_TRAINER_REGISTRY: dict[str, type] = {}
 
 
@@ -1247,10 +1244,13 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self._dump_futures.clear()
 
     def _shutdown_dataloaders(self):
-        iterator = getattr(self.val_dataloader, "_iterator", None)
+        loader = getattr(self, "val_dataloader", None)
+        if loader is None:
+            return
+        iterator = getattr(loader, "_iterator", None)
         if iterator is None:
             # name-mangled private iterator in some torch versions
-            iterator = getattr(self.val_dataloader, "_DataLoader__iterator", None)
+            iterator = getattr(loader, "_DataLoader__iterator", None)
         shutdown = getattr(iterator, "_shutdown_workers", None)
         if callable(shutdown):
             try:
@@ -1259,7 +1259,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 logger.debug(f"Ignoring error shutting down val_dataloader workers: {e}")
         # Drop references so the implicit __del__ during teardown is a no-op
         try:
-            self.val_dataloader._iterator = None
+            loader._iterator = None
         except Exception:
             pass
 

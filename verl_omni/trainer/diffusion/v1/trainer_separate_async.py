@@ -508,23 +508,22 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         return trainer_gpus + rollout_gpus
 
     def _pause_standalone_generation(self):
-        """Stop the standalone rollout from accepting/serving new requests.
+        """Stop the standalone rollout from serving requests while the actor trains.
 
-        ``disable_pool`` removes its servers from the load balancer, aborts in-flight
-        requests and sleeps the engines.
+        Its servers leave the load balancer and in-flight requests are aborted and held until
+        the resume; the engines keep running, so the weight sync reaches awake replicas.
         """
         logger.info("sync_compatible: pausing standalone rollout generation for actor training")
-        ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.STANDALONE_POOL))
+        manager = self.llm_server_manager
+        ray.get(manager.unrout_pool.remote(LLMServerManager.STANDALONE_POOL))
+        ray.get(manager.abort_pool.remote(LLMServerManager.STANDALONE_POOL))
         self._standalone_paused = True
 
     def _resume_standalone_generation(self):
-        """Resume standalone rollout generation after weight sync.
-
-        Routes to the standalone pool again and resumes generation on its replicas.
-        """
+        """Resume standalone rollout generation after weight sync, then route to the pool again."""
         logger.info("sync_compatible: resuming standalone rollout generation after weight sync")
-        ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.STANDALONE_POOL))
         self.standalone_checkpoint_manager.resume_generation_replicas()
+        ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.STANDALONE_POOL))
         self._standalone_paused = False
 
     def switch_to_rollout(self):

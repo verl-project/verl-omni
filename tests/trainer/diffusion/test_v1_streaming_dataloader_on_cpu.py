@@ -22,6 +22,7 @@ import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf, open_dict
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
@@ -76,6 +77,7 @@ def _make_config(
     max_refill_rounds: int = 3,
     train_batch_size: int = 3,
     request_timeout_s: float | None = None,
+    sync_refill_failed_groups: bool = False,
 ):
     mode_config = {"parameter_sync_step": 1}
     if request_timeout_s is not None:
@@ -94,6 +96,7 @@ def _make_config(
                         "max_off_policy_strategy": "drop",
                         "sampler_kwargs": {},
                         "drop_incomplete_groups": drop_incomplete_groups,
+                        "sync_refill_failed_groups": sync_refill_failed_groups,
                         "max_incomplete_group_refill_rounds": max_refill_rounds,
                     },
                 }
@@ -124,6 +127,7 @@ def _make_actor(
     train_batch_size: int = 3,
     trainer_mode: str = "sync",
     request_timeout_s: float | None = None,
+    sync_refill_failed_groups: bool = False,
 ):
     """Build a diffusion data actor without a dataset; the test's ``refill`` replaces prompt dispatch."""
     cls = DiffusionStreamingDataloader if trainer_mode == "sync" else DiffusionStreamingDataloaderAsync
@@ -134,6 +138,7 @@ def _make_actor(
         max_refill_rounds=max_refill_rounds,
         train_batch_size=train_batch_size,
         request_timeout_s=request_timeout_s,
+        sync_refill_failed_groups=sync_refill_failed_groups,
     )
     actor.trainer_mode = trainer_mode
     actor.global_steps = 1
@@ -519,3 +524,25 @@ def test_data_actors_hand_verl_the_skip_block_without_the_v0_rollout_keys(monkey
         cls(config=config, tokenizer=None, processor=None)
     assert "rollout" not in received["config"].skip
     assert "rollout_tq" in received["config"].skip
+
+
+@pytest.mark.parametrize("sync_refill_failed_groups", [True, False], ids=["per-group", "whole-batch"])
+def test_sync_refill_of_failed_groups_dispatches_single_prompt_generation_batches(sync_refill_failed_groups):
+    """``sync_refill_failed_groups`` replaces single failed groups, so one generation batch holds one prompt."""
+    actor = _make_actor(
+        sync_refill_failed_groups=sync_refill_failed_groups, drop_incomplete_groups=False, train_batch_size=4
+    )
+    actor.config.actor_rollout_ref = {"rollout": {}}
+    actor.gen_batch_size = actor._generation_batch_size()
+    actor._fetch_one_gen_batch = lambda: tu.get_tensordict({"raw_prompt": torch.zeros(1, 1)})
+    dispatched = []
+    actor._submit_batch_to_rollout = lambda batch, partition_id: dispatched.append(len(batch)) or len(batch)
+
+    assert actor.gen_batch_size == (1 if sync_refill_failed_groups else 4)
+    if sync_refill_failed_groups:
+        assert actor._refill_exact(1) == 1  # one failed group out of a four-prompt batch
+        assert dispatched == [1]
+    else:
+        with pytest.raises(ValueError, match="must be a positive multiple of gen_batch_size"):
+            actor._refill_exact(1)
+        assert dispatched == []

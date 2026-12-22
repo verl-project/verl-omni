@@ -37,7 +37,9 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
 
     def get_llm_client(self):
         """Retry whole samples while the hybrid pool is temporarily unavailable."""
-        return self.llm_server_manager.get_client(
+        return LLMServerManager.build_client(
+            self.llm_server_manager,
+            self.config,
             client_cls=DiffusionWholeSampleRetryLLMServerClient,
             only_hybrid=True,
             request_timeout_s=self.config.trainer.v1.colocate_async.get("request_timeout_s", DEFAULT_REQUEST_TIMEOUT_S),
