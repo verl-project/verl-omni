@@ -28,6 +28,8 @@ from tests.reward_loop.test_reward_engine_npu import _below_cann_floor, _cann_ve
         ("version=9.3.0\n", False),
         ("version=10.0.0\n", False),
         ("version=9.1.0RC1\n", True),
+        ("version=9.2\n", False),
+        ("version=9.1\n", True),
         ("version=\n", False),
         (None, False),
     ],
@@ -44,6 +46,7 @@ def test_batch_invariance_skip_tracks_the_cann_floor(monkeypatch, tmp_path, vers
     "env, files, expected",
     [
         ({"ASCEND_HOME_PATH": "cann-9.1.0"}, {}, (9, 1, 0)),
+        ({"ASCEND_HOME_PATH": "cann-9.2"}, {}, (9, 2, 0)),
         (
             {"ASCEND_OPP_PATH": "toolkit/9.3.0/opp"},
             {"toolkit/9.3.0/ascend_toolkit_install.info": "version=9.3.0\n"},

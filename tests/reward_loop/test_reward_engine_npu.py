@@ -42,7 +42,12 @@ def _read_cann_version(path: Path) -> tuple[int, ...] | None:
     match = re.search(
         r"^version\s*=\s*(\d+(?:\.\d+)*)", path.read_text(errors="replace"), flags=re.MULTILINE | re.IGNORECASE
     )
-    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    return _padded_version(match.group(1)) if match else None
+
+
+def _padded_version(text: str) -> tuple[int, ...]:
+    version = tuple(int(part) for part in text.split("."))
+    return version + (0,) * max(0, len(_CANN_BATCH_INVARIANT_FLOOR) - len(version))
 
 
 def _cann_version() -> tuple[int, ...] | None:
@@ -58,7 +63,7 @@ def _cann_version() -> tuple[int, ...] | None:
     for root in _cann_roots():
         match = re.search(r"cann-(\d+(?:\.\d+)+)", str(root))
         if match:
-            return tuple(int(part) for part in match.group(1).split("."))
+            return _padded_version(match.group(1))
     return None
 
 
