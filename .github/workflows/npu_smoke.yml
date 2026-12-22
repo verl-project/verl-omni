@@ -75,6 +75,7 @@ jobs:
     outputs:
       groups: ${{ steps.resolve-groups.outputs.groups }}
       jobs: ${{ steps.resolve-groups.outputs.jobs }}
+      pools: ${{ steps.resolve-groups.outputs.pools }}
     steps:
       - name: Resolve NPU CI groups
         id: resolve-groups
@@ -99,7 +100,12 @@ jobs:
           if not groups:
               raise SystemExit("No NPU smoke groups selected.")
 
+          pools = ["a2b4"]
+          if os.environ["EVENT_NAME"] == "pull_request" and os.environ.get("GITHUB_HEAD_REF") == "codex/npu-a2b1-a2b3-smoke":
+              pools = ["a2b1", "a2b3"]
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"pools={json.dumps(pools)}\n")
               output.write(f"groups={json.dumps(groups)}\n")
               jobs = ["shard-0", "shard-1"] if len(groups) == 2 else groups
               output.write(f"jobs={json.dumps(jobs)}\n")
@@ -122,7 +128,8 @@ jobs:
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: linux-aarch64-a2b4-8
+        pool: ${{ fromJSON(needs.resolve_groups.outputs.pools) }}
+    runs-on: linux-aarch64-${{ matrix.pool }}-8
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -156,6 +163,24 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
+      - name: Verify the eight-NPU trial allocation
+        if: matrix.pool != 'a2b4'
+        shell: bash
+        env:
+          NPU_POOL: ${{ matrix.pool }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import torch_npu
+
+          pool = os.environ["NPU_POOL"]
+          expected = {"a2b1": "910B1", "a2b3": "910B3"}[pool]
+          count = torch_npu.npu.device_count()
+          model = torch_npu.npu.get_device_name(0) if count else "none"
+          print(f"Requested {pool}, detected {count} NPUs, device 0 reports {model}")
+          if count != 8 or expected not in model.upper():
+              raise SystemExit(f"Expected eight NPUs on a {expected} runner")
+          PY
       - name: Prepare NPU image-edit dependency
         if: matrix.group != 'core'
         shell: bash
@@ -208,7 +233,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: npu-smoke-logs-${{ matrix.group }}
+          name: npu-smoke-logs-${{ matrix.group }}${{ matrix.pool != 'a2b4' && format('-{0}', matrix.pool) || '' }}
           path: logs/npu_smoke/**
           if-no-files-found: ignore
 
