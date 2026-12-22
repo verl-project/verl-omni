@@ -180,3 +180,72 @@ def test_the_audio_pipeline_promotes_the_talker_to_a_final_output():
     assert audio[1].final_output is True
     assert audio[1].final_output_type == "codec"
     assert adapter_module.MINICPMO_4_5_TALKER_AUDIO_PIPELINE.model_type == "minicpmo_4_5_talker_audio"
+
+
+def _postprocess(codec_ids: list[int], response_length: int, finished_naturally: bool | None = None):
+    output = _agent_output(codec_ids, [TTS_BOS, 9, TTS_EOS])
+    if finished_naturally is not None:
+        output.extra_fields["talker_finished_naturally"] = finished_naturally
+    return MiniCPMORolloutAdapter.postprocess_agent_loop_output(
+        output, tokenizer=_Tokenizer(), response_length=response_length
+    )
+
+
+def _combine_with_payload(codec_ids: list[int], terminal_flag: bool):
+    """Run combine_engine_outputs with the engine's real payload type.
+
+    The pinned output processor hands the talker stage a MultimodalPayload (a
+    Mapping, not a dict); the flag it publishes is the engine's terminal
+    scalar — True when the request finished, including when the codec budget
+    forced the stop id in — which the completion signal reads inverted.
+    """
+    from vllm_omni.outputs.mm_outputs import MultimodalPayload
+
+    talker = _stage_output(1, codec_ids)
+    talker.multimodal_output = MultimodalPayload(
+        tensors={},
+        metadata={"meta": {"finished": terminal_flag}},
+    )
+    _, fields = MiniCPMORolloutAdapter.combine_engine_outputs([talker], {})
+    return fields
+
+
+def test_a_budget_exhausted_response_does_not_count_as_ended():
+    """The engine forces the codec stop id in when its token budget runs out.
+
+    A full-length response therefore carries the stop id without having
+    stopped on its own — the ended flag must stay False so the reward
+    applies its truncation penalty. Without the engine's terminal flag the
+    response-length heuristic is the fallback.
+    """
+    # 8 codes ending on the stop id, capped at 8 response tokens: the engine
+    # forced the stop id in, not the model.
+    processed = _postprocess([10, 11, 12, 10, 11, 12, 10, CODEC_EOS], response_length=8)
+    assert processed.extra_fields["talker_ended_on_stop"] is False
+
+    # The same response with one more token of headroom: the model stopped.
+    processed = _postprocess([10, 11, 12, 10, 11, 12, 10, CODEC_EOS], response_length=16)
+    assert processed.extra_fields["talker_ended_on_stop"] is True
+
+
+def test_the_engine_terminal_flag_separates_forced_from_natural_stop():
+    """The talker's terminal flag rides a real MultimodalPayload through combine.
+
+    The engine raises it when the request finishes — including when the codec
+    budget forces the stop id in — so the completion signal reads it inverted:
+    a budget-exhausted row keeps the truncation penalty and a row the model
+    ended itself keeps the full reward, regardless of the response length.
+    """
+    forced = _combine_with_payload([10, 11, 12, 10, CODEC_EOS], terminal_flag=True)
+    assert forced["talker_finished_naturally"] is False
+
+    natural = _combine_with_payload([10, 11, 12, 10, CODEC_EOS], terminal_flag=False)
+    assert natural["talker_finished_naturally"] is True
+
+    # End to end through postprocess: the flag decides, not the length heuristic.
+    output = _agent_output([10, 11, CODEC_EOS], [TTS_BOS, 9, TTS_EOS])
+    output.extra_fields.update(_combine_with_payload(output.response_ids, terminal_flag=True))
+    processed = MiniCPMORolloutAdapter.postprocess_agent_loop_output(
+        output, tokenizer=_Tokenizer(), response_length=8
+    )
+    assert processed.extra_fields["talker_ended_on_stop"] is False

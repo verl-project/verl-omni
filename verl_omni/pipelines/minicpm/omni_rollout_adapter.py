@@ -308,6 +308,22 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
             "tts_audio_codes": torch.as_tensor(codec_ids, dtype=torch.long).detach().cpu(),
             "tts_text_response_ids": text_response_ids,
         }
+        # The V1 talker publishes its terminal scalar alongside the codes. The
+        # engine raises it when the request finishes — including when the codec
+        # budget is exhausted and the stop id is forced in — so the completion
+        # signal reads the scalar inverted: a budget-exhausted row stays False
+        # and keeps the truncation penalty, a row the model ended itself reads
+        # True. The payload is a MultimodalPayload (a Mapping, not a dict), so
+        # the read duck-types instead of isinstance-checking dict.
+        talker_meta = getattr(talker_output, "multimodal_output", None)
+        finished_flag = None
+        if talker_meta is not None:
+            inner = talker_meta.get("meta")
+            if inner is not None:
+                finished_flag = inner.get("finished")
+        if finished_flag is not None:
+            flag_value = finished_flag.item() if torch.is_tensor(finished_flag) else finished_flag
+            fields["talker_finished_naturally"] = not bool(flag_value)
         decoder_outputs = [output for output in outputs if getattr(output, "stage_id", -1) == 2]
         if decoder_outputs:
             # thinker_talker_audio: the engine's frozen Code2Wav stage decoded
@@ -385,7 +401,14 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         # the rollout length cap. The talker's stop id is the last codec id
         # (``tts_config.num_audio_tokens - 1``); deployments that arm the
         # multi-frame decode collapse the head and stop on a different marker.
-        extra["talker_ended_on_stop"] = _CODEC_EOS_TOKEN_ID in codes.tolist()
+        # The pinned talker also forces the stop id in when its own token
+        # budget is exhausted, so the stop id alone does not mean the model
+        # stopped: prefer the engine's terminal flag and fall back to the
+        # response-length heuristic when the flag is absent.
+        finished_naturally = extra.pop("talker_finished_naturally", None)
+        if finished_naturally is None:
+            finished_naturally = len(codes) < response_length
+        extra["talker_ended_on_stop"] = _CODEC_EOS_TOKEN_ID in codes.tolist() and finished_naturally
         del extra["tts_audio_codes"]
         del extra["tts_text_response_ids"]
         output.prompt_ids = [0]
