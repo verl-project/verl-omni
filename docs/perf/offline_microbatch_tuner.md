@@ -1,6 +1,6 @@
 # Offline microbatch tuner
 
-Last updated: 10/28/2026
+Last updated: 12/18/2026
 
 `scripts/tune_microbatch.py` compares a finite list of microbatch sizes for one **offline, trusted, single-process worker**. It does not change an active trainer, choose a model, construct a batch, launch Ray or distributed jobs, or perform a warmup itself. The worker owns model setup, any warmup and restore, measured updates, and the numerical witnesses. Use the same frozen workload, initial trainable state, optimizer state and random state for every candidate.
 
@@ -31,6 +31,8 @@ python scripts/tune_microbatch.py \
 ```
 
 The controller creates the output directory exclusively and starts one fresh direct child per candidate. It appends `--request` and `--result` to the worker command. Each trial has `request.json`, `result.json` when written by the worker, `evaluation.json`, `stdout.txt` and `stderr.txt`. `source.json` records the plan, workload, workload digest and worker argv; `aggregate.json` records trial verdicts, excluded budget and recommendation. Existing output paths fail. The controller does not retry a trial. When interrupted, it settles only its owned **direct child**; it does not claim to stop descendants or distributed work. Use a worker whose runtime is already controlled by its caller; the controller adds no arbitrary workload timeout.
+
+On POSIX, the controller creates the output and trial directories with permissions at most `0700` and its files with permissions at most `0600`. It sets `umask 077` for each child without changing the launcher's umask. Run under a trusted parent directory and check filesystem access controls when sharing or copying artifacts. Existing runs are not re-permissioned or deleted.
 
 ## Worker protocol
 
@@ -81,3 +83,46 @@ python scripts/tune_microbatch.py --plan /tmp/sd35-plan.json --workload /tmp/sd3
 ```
 
 Run the search in a runtime with exactly one visible CUDA device and world size one. The worker owns a one-rank NCCL group and destroys it on exit. Each fresh child starts from the same seeded LoRA, optimizer, scheduler, and random state; the warmup update is restored before two timed updates. It retains gradient references inside the engine train context and materializes full sorted gradient/parameter witnesses after timing. A failure or OOM cannot produce an `ok` result. Each success writes a separate diagnostics sidecar before its exclusive protocol result. Inspect `aggregate.json`: require **two valid trials** and a nonnull `recommendation` before using the comparison. CPU unit tests only cover contract seams, not real SD3.5 execution.
+
+## Offline text AR token-budget screening
+
+Opt in with `candidate_kind: "token_budget"`. Candidates are positive logical token budgets for `actor.ppo_max_token_len_per_gpu`, not sample counts or divisors of `effective_batch`. The worker runs one fixed optimizer mini-batch through the pinned verl FSDP2 language-model actor and vanilla `ppo_loss`, with FP32, token-mean normalization, SDPA, one CUDA rank, and no rollout, KL, entropy bonus, multimodal input, or resumed optimizer state.
+
+### Inputs
+
+- A trusted local Qwen2 directory with `config.json` and one `model.safetensors`, no attention dropout, and at most 500,000 trainable parameters. This small-model bound allows complete numerical witnesses. Record the same model revision that produced the captured actor data.
+- One frozen AR actor mini-batch from before no-padding conversion. Save a plain `torch.save` dictionary of rank-two CPU tensors, with no trainer metadata or Python objects. Capture it where the actor receives its already-selected optimizer mini-batch; do not save a whole outer batch spanning multiple optimizer steps. Keep the capture local if it includes sensitive training data.
+
+| Fields | Shape and contract |
+| --- | --- |
+| `prompts`, `responses` | int64 `(B, P)`, `(B, R)`, left- and right-padded respectively |
+| `input_ids`, `attention_mask`, `position_ids` | `(B, P+R)`; int64 IDs and positions, binary mask; positions are zero-based and contiguous on attended tokens |
+| `response_mask`, `old_log_probs`, `advantages` | `(B, R)`; binary action mask and finite FP32 log-probabilities/advantages; every row has an action and the batch has at least one nonzero advantage on an action |
+
+The input IDs must concatenate the prompts and responses. Attended lengths must vary, and an action token must be inside the attended response. This recipe assumes unit rollout temperature. Each child loads the same model bytes, starts a fresh AdamW at the same LR and seed, and performs one **cold** optimizer update; there is no warmup. This is not a way to replay a resumed optimizer.
+
+### Run and interpret
+
+Run from the repository root with the verl revision in `.github/verl_pin.txt` and exactly one visible CUDA device. The worker disables the optional FlashAttention cross-entropy kernel for this FP32 replay. Generate the identity in the same environment that runs the search. It binds the capture, model files, worker and relevant installed verl sources by digest; it does not independently attest the installation's Git revision.
+
+```bash
+python scripts/ar_token_budget_worker.py --mode identity \
+  --model /local/tiny-qwen2 --batch /local/ar-actor-batch.pt --result /tmp/ar-workload.json
+```
+
+For a four-row capture whose longest row is at most 18 attended tokens, adapt the following `/tmp/ar-plan.json` to the capture's actual lengths. The baseline should fit the entire mini-batch in one pack if the workload permits it. Use a tighter candidate that splits the batch so there is something to compare.
+
+```json
+{"candidate_kind":"token_budget","effective_batch":4,"candidates":[26,18],"baseline":26,"max_trials":2,"steps":1,"atol":1e-5,"rtol":1e-3}
+```
+
+```bash
+python scripts/tune_microbatch.py --plan /tmp/ar-plan.json --workload /tmp/ar-workload.json --output /new/ar-search -- \
+  python scripts/ar_token_budget_worker.py --mode run --model /local/tiny-qwen2 --batch /local/ar-actor-batch.pt
+```
+
+The optional token-budget protocol replaces request `microbatch`/`accumulation` with `token_budget` (and echoes `effective_batch` in the result). It adds `evidence`: `packed_token_counts`, `action_tokens`, `batch_digest`, and `peak_memory_bytes` on success, or `null` on failure. Each candidate must respect its own budget. Pack counts are **nonpadding prompt plus response tokens**; the SDPA forward still uses a rectangular padded tensor, so a token budget is not a hard device-memory cap. Every pack is checked before entering the model for overflow and checked afterwards for exact row coverage, per-row values, and action masks. The actor uses the full mini-batch action-token denominator in every microbatch, not the pack's local count.
+
+The result includes summed PPO loss, full accumulated gradients and updated parameters. The controller excludes OOM, bad packing, a changed replay batch, a changed initial-state digest, or numerical mismatches against the baseline. Valid candidates rank by synchronized update time, then peak allocated CUDA bytes for ties. Timing includes the engine train context, the single update and the scheduler step; it excludes model loading and writing witnesses. Peak allocated memory is measured over that boundary, not reserved memory or NVML process memory. Treat timings as exploratory, not steady-state throughput. Before using the recommendation, require `aggregate.json` to show at least two valid trials with different observed partitions. CPU tests cover the admission and pinned pack/loss contracts; they do not qualify the real FSDP2 CUDA run.
+
+The standalone AR worker creates its identity or result file exclusively with permissions at most `0600` on POSIX. Apply the same access and retention controls to captures, all replay artifacts and any redirected console output. Rejected trials can retain their raw `result.json`, including gradients and updated parameters. Audit permissions and retention for runs made before these defaults were in place.

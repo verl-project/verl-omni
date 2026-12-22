@@ -50,10 +50,11 @@ def _recording_worker(calls: list[list[int]]):
 async def test_group_rpc_owner_owns_submission_and_sample_order():
     calls = []
 
-    async def run_rpc(method, data):
+    async def run_rpc(method, data, *, replica_index):
         assert method == "compute_score_batch"
         values = _sample_ids(data)
-        calls.append(values)
+        calls.append((replica_index, values))
+        await asyncio.sleep(0)
         return values
 
     def unguarded(*args):
@@ -61,11 +62,11 @@ async def test_group_rpc_owner_owns_submission_and_sample_order():
 
     result = await dispatch_reward_groups(
         _data(5),
-        {"fsdp": [_worker(unguarded)]},
+        {"fsdp": [_worker(unguarded), _worker(unguarded)]},
         {"fsdp": 2},
         rpc_owners={"fsdp": SimpleNamespace(run_rpc=run_rpc)},
     )
-    assert result == {"fsdp": list(range(5))} and calls == [[0, 1], [2, 3], [4]]
+    assert result == {"fsdp": list(range(5))} and calls == [(0, [0, 1]), (1, [2, 3]), (0, [4])]
 
 
 @pytest.mark.asyncio

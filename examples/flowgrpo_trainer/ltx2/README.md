@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 12/18/2026
+Last updated: 12/20/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -159,7 +159,9 @@ checkpoints and timestamped logs.
 For each rollout, the recipe samples three non-contiguous SDE transitions from
 the step range `[0, 10)` (`[0, 12)` in the T2AV V1 launcher). This is configured
 with `sde_window_size=3`, `sde_window_range=[0,10]` (`[0,12]` in T2AV V1), and
-`sde_contiguous=False`. The default
+`sde_contiguous=False`. The TI2VA launchers run 10 denoising steps and use
+`sde_window_range=[0,9]`, so the final step, which adds no noise under CPS, is
+not a training timestep. The default
 `sde_contiguous=True` retains the consecutive-window behavior used by existing
 diffusion recipes.
 
