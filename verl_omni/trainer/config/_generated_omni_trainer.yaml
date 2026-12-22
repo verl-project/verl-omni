@@ -1157,6 +1157,8 @@ global_profiler:
       steps: null
       stages: null
       strict: false
+  perf_profiler_trigger:
+    enabled: false
 skip:
   _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout_tq:

@@ -26,17 +26,17 @@ import numpy as np
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import verl_omni
-from verl_omni.trainer.diffusion import perf_profiler_trigger
-from verl_omni.trainer.diffusion.perf_profiler_trigger import (
+from verl_omni.trainer import perf_profiler_trigger
+from verl_omni.trainer.diffusion.v1 import trainer_base
+from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+from verl_omni.trainer.perf_profiler_trigger import (
     PerfProfilerTrigger,
     PerfProfilerTriggerController,
     build_perf_profiler_controller,
 )
-from verl_omni.trainer.diffusion.v1 import trainer_base
-from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
 def test_ray_nsight_log_dir_without_nvtx(monkeypatch):
@@ -55,14 +55,14 @@ def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
     assert exc_info.value.name == module_name
 
 
-def test_trainer_base_import_without_nvtx():
+def test_trainer_base_import_without_nvtx() -> None:
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             'import sys\nsys.modules["nvtx"] = None\nimport verl_omni.trainer.diffusion.v1.trainer_base',
         ],
-        cwd=Path(__file__).resolve().parents[3],
+        cwd=Path(__file__).resolve().parents[2],
         capture_output=True,
         text=True,
         timeout=60,
@@ -350,13 +350,13 @@ def _trainer_config(overrides=()):
         return compose(config_name="diffusion_trainer", overrides=list(overrides))
 
 
-def _controller(config, *, use_reference_policy=False, use_teacher_policy=False, distillation_nnodes=0):
+def _controller(config: DictConfig, *, distillation_nnodes: int | None = None) -> PerfProfilerTriggerController | None:
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
+    trainer.config = config
+    trainer.use_reference_policy = trainer.use_teacher_policy = distillation_nnodes is not None
+    trainer.distillation_config = SimpleNamespace(nnodes=distillation_nnodes)
     return build_perf_profiler_controller(
-        config,
-        trainer_mode=config.trainer.v1.trainer_mode,
-        use_reference_policy=use_reference_policy,
-        use_teacher_policy=use_teacher_policy,
-        distillation_nnodes=distillation_nnodes,
+        config, trainer_mode=config.trainer.v1.trainer_mode, role_profilers=trainer._profile_role_configs()
     )
 
 
@@ -429,7 +429,7 @@ def test_controller_accepts_supported_tools(tool):
 
 
 @pytest.mark.parametrize("distillation_nnodes", [0, 1])
-def test_worker_targets_use_the_profiler_of_their_actual_worker_group(distillation_nnodes):
+def test_worker_targets_use_the_profiler_of_their_actual_worker_group(distillation_nnodes: int) -> None:
     config = _trainer_config(
         [
             "global_profiler.perf_profiler_trigger.enabled=true",
@@ -440,9 +440,7 @@ def test_worker_targets_use_the_profiler_of_their_actual_worker_group(distillati
             "actor_rollout_ref.ref.profiler.ranks=[1,3]",
         ],
     )
-    controller = _controller(
-        config, use_reference_policy=True, use_teacher_policy=True, distillation_nnodes=distillation_nnodes
-    )
+    controller = _controller(config, distillation_nnodes=distillation_nnodes)
     actor = config.actor_rollout_ref.actor.profiler
     teacher = config.actor_rollout_ref.ref.profiler if distillation_nnodes else actor
     assert controller.effective_target_configs({"train", "ref", "teacher"}, has_rollout_managers=False) == {
@@ -749,6 +747,53 @@ def test_rollout_only_closure_does_not_consume_finish_command():
     assert not controller.should_run_finish_command(1, has_active_worker_targets=False, **options)
     assert controller.should_run_finish_command(1, has_active_worker_targets=True, **options)
     assert not controller.should_run_finish_command(1, has_active_worker_targets=True, **options)
+
+
+@pytest.mark.parametrize(
+    "slowdown_ratio, cooldown, stop_steps",
+    [(3.0, 20, [1, 10]), (1.25, 20, [1, 5]), (1.25, 0, [1, 5, 10])],
+)
+def test_deferred_finish_command_before_teardown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, slowdown_ratio: float, cooldown: int, stop_steps: list[int]
+) -> None:
+    trainer, _, _, _, events = _fit_trainer(
+        monkeypatch,
+        tmp_path,
+        enabled=True,
+        static_steps=(1,),
+        overrides=("trainer.save_freq=7",),
+        trigger_options={"min_baseline_steps": 1, "min_slowdown_ratio": slowdown_ratio, "cooldown_steps": cooldown},
+    )
+    trainer._save_checkpoint = Mock()
+    trainer._shutdown_dump_executor = lambda: events.append(("shutdown", trainer.global_steps))
+    trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
+
+    assert [step for action, step in events if action == "stop"] == stop_steps
+    assert events[-1][0] == "shutdown"
+    assert trainer.actor_rollout_wg.stop_profile.call_args_list == [
+        *[call(run_command=False) for _ in stop_steps[:-1]],
+        call(run_command=True),
+    ]
+
+
+@pytest.mark.parametrize("fail_at", [3, 5])
+def test_failed_fit_discards_deferred_finish_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fail_at: int
+) -> None:
+    trainer, *_ = _fit_trainer(
+        monkeypatch,
+        tmp_path,
+        enabled=True,
+        static_steps=(1,),
+        fail_at=fail_at,
+        trigger_options={"min_baseline_steps": 1},
+    )
+    with pytest.raises(RuntimeError, match="compute failed"):
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
+    assert trainer.actor_rollout_wg.stop_profile.call_args_list == [call(run_command=False)] * (
+        2 if fail_at == 5 else 1
+    )
+    assert not trainer._pending_finish_targets
 
 
 def test_finish_command_runs_once_on_final_capture(monkeypatch, tmp_path):
