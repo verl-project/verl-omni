@@ -15,8 +15,6 @@
 
 # Base provides torch-xpu, oneCCL, the Intel GPU user-mode driver and vLLM 0.35.0 in /opt/venv.
 ARG BASE_IMAGE=vllm/vllm-openai-xpu:v0.35.0
-# The v0.35.0 base runs Python 3.14; the tensordict<=0.10.0 pin inherited from the verl pin has no cp314
-# wheels, so step 3 fails until that pin widens (tensordict>=0.11 ships cp314 wheels).
 # Default: read from .github/verl_pin.txt at build time (override with VERL_GIT_REF).
 ARG VERL_GIT_REF=
 
