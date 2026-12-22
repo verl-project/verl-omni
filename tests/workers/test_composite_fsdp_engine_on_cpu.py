@@ -404,20 +404,72 @@ class TestCompositeEngineDelegation:
         ar_kwargs = engine.ar_engine.save_checkpoint.call_args.kwargs
         assert ar_kwargs["local_path"] == os.path.join("/tmp/ckpt", "text_encoder")
 
+    def test_save_checkpoint_freeze_diffusion_writes_ar_only(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+
+        with (
+            patch("torch.distributed.barrier"),
+            patch("verl_omni.workers.engine.fsdp.diffusers_impl.aggressive_empty_cache"),
+            patch("verl_omni.workers.engine.fsdp.diffusers_impl.gc.collect"),
+        ):
+            engine.save_checkpoint("/tmp/ckpt", global_step=3)
+
+        engine.ar_engine.save_checkpoint.assert_called_once()
+        ar_kwargs = engine.ar_engine.save_checkpoint.call_args.kwargs
+        assert ar_kwargs["local_path"] == os.path.join("/tmp/ckpt", "text_encoder")
+
     def test_load_checkpoint_reads_split_subdirs(self):
         engine = _make_composite_engine()
 
-        with patch("os.path.isdir", return_value=True), patch("torch.distributed.barrier"):
-            engine.load_checkpoint("/tmp/ckpt")
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            os.makedirs(os.path.join(ckpt_dir, "transformer"))
+            os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
+            with patch("torch.distributed.barrier"):
+                engine.load_checkpoint(ckpt_dir)
 
-        engine.dit_engine.load_checkpoint.assert_called_once()
-        assert engine.dit_engine.load_checkpoint.call_args.kwargs["local_path"] == os.path.join(
-            "/tmp/ckpt", "transformer"
-        )
-        engine.ar_engine.load_checkpoint.assert_called_once()
-        assert engine.ar_engine.load_checkpoint.call_args.kwargs["local_path"] == os.path.join(
-            "/tmp/ckpt", "text_encoder"
-        )
+            engine.dit_engine.load_checkpoint.assert_called_once()
+            assert engine.dit_engine.load_checkpoint.call_args.kwargs["local_path"] == os.path.join(
+                ckpt_dir, "transformer"
+            )
+            engine.ar_engine.load_checkpoint.assert_called_once()
+            assert engine.ar_engine.load_checkpoint.call_args.kwargs["local_path"] == os.path.join(
+                ckpt_dir, "text_encoder"
+            )
+
+    def test_load_checkpoint_freeze_diffusion_reads_ar_only_layout(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
+            with patch("torch.distributed.barrier"):
+                engine.load_checkpoint(ckpt_dir)
+
+            engine.ar_engine.load_checkpoint.assert_called_once()
+            assert engine.ar_engine.load_checkpoint.call_args.kwargs["local_path"] == os.path.join(
+                ckpt_dir, "text_encoder"
+            )
+
+    def test_load_checkpoint_freeze_diffusion_rejects_joint_layout(self):
+        engine = _make_composite_engine(freeze_diffusion=True)
+
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            os.makedirs(os.path.join(ckpt_dir, "transformer"))
+            os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
+            with pytest.raises(ValueError, match="freeze_diffusion=true"):
+                engine.load_checkpoint(ckpt_dir)
+
+        engine.ar_engine.load_checkpoint.assert_not_called()
+
+    def test_load_checkpoint_joint_rejects_ar_only_layout(self):
+        engine = _make_composite_engine()
+
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            os.makedirs(os.path.join(ckpt_dir, "text_encoder"))
+            with pytest.raises(ValueError, match="freeze_diffusion=false"):
+                engine.load_checkpoint(ckpt_dir)
+
+        engine.dit_engine.load_checkpoint.assert_not_called()
+        engine.ar_engine.load_checkpoint.assert_not_called()
 
     def test_get_per_tensor_param_prefixes_ar_weights(self):
         engine = _make_composite_engine()

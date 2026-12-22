@@ -2108,6 +2108,8 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             reward_extra_keys = [reward_key]
             sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
             for key in all_reward_keys:
+                if key == reward_key:
+                    continue
                 if key.startswith(sub_prefix):
                     sub_scores = batch_reward.non_tensor_batch[key]
                     if detach_from_diffusion:

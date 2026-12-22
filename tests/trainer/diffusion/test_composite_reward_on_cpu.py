@@ -131,3 +131,5 @@ class TestExtractARRewardsFromColocateBatch:
         np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/combined"], combined)
         np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/clap"], clap)
         assert "reward/combined" in batch_reward.meta_info["reward_extra_keys"]
+        assert ar_batch.meta_info["reward_extra_keys"].count("reward/combined") == 1
+        assert "reward/clap" in ar_batch.meta_info["reward_extra_keys"]

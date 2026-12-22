@@ -48,10 +48,11 @@ transformer_subfolder: transformer
 # CompositePolicyGradientRayTrainer. Keep false for diffusion-only runs.
 train_ar: false
 
-# Joint training or AR-only training only (requires train_ar=true): skip DiT PG, skip building
+# AR-only training only (requires train_ar=true): skip DiT PG, skip building
 # the DiT training engine, and keep the composite stage on AR. Weight sync then exports only
 # text_encoder.*, so rollout.load_format must be non-dummy (for example safetensors) and the
-# rollout must load pretrained DiT weights itself.
+# rollout must load pretrained DiT weights itself. Resume requires a matching checkpoint layout:
+# freeze_diffusion=true writes only text_encoder/; joint training also writes transformer/.
 freeze_diffusion: false
 
 # Diffusers attention backend.

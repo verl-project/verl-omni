@@ -312,9 +312,9 @@ def _media_parts(messages: Any) -> list[dict[str, Any]]:
 
 
 def _prompt_keeping_original_media(original: Any, refined: Any) -> Any:
-    """Keep image, video, and audio parts when a rewrite replaces the prompt text."""
+    """Keep every original non-text part when a rewrite replaces the prompt text."""
     media = _media_parts(original)
-    if not media or _media_parts(refined) or not isinstance(refined, list):
+    if not media or not isinstance(refined, list):
         return refined
     messages = []
     attached = False
@@ -325,13 +325,12 @@ def _prompt_keeping_original_media(original: Any, refined: Any) -> Any:
         content = message.get("content", "")
         if isinstance(content, str):
             text_parts = [{"type": "text", "text": content}] if content else []
-            content_parts = [*media, *text_parts]
         elif isinstance(content, list):
-            content_parts = [*media, *content]
+            text_parts = [item for item in content if not (isinstance(item, dict) and item.get("type") != "text")]
         else:
             messages.append(message)
             continue
-        messages.append({**message, "content": content_parts})
+        messages.append({**message, "content": [*media, *text_parts]})
         attached = True
     return messages if attached else refined
 

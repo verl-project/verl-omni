@@ -1,6 +1,6 @@
 # DualGRPO
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 DualGRPO is the reinforcement-learning stage of
 [Think-Then-Generate](https://arxiv.org/abs/2601.10332): an LLM text encoder

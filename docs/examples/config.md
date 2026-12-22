@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/20/2026
+Last updated: 12/22/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -191,7 +191,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.model.train_ar`: Jointly train an AR text encoder with the DiT.
   Defaults to `false`. Required when `algorithm.trainer_type=composite_policy_gradient`,
   which selects `CompositePolicyGradientRayTrainer` on the v0 `main_diffusion` path.
-- `actor_rollout_ref.model.freeze_diffusion`: Joint training or AR-only training use (`train_ar=true`).
+- `actor_rollout_ref.model.freeze_diffusion`: AR-only training use (`train_ar=true`).
   When `true`, skip the DiT policy-gradient update and do not build the DiT training engine.
   Weight sync then exports only `text_encoder.*`, so `actor_rollout_ref.rollout.load_format` must be
   non-dummy (for example `safetensors`) and the rollout must load pretrained DiT weights itself.

@@ -2019,8 +2019,23 @@ class CompositeFSDPEngine(BaseEngine):
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
+        dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+        has_dit_checkpoint = os.path.isdir(dit_path)
+        if self.freeze_diffusion:
+            if has_dit_checkpoint:
+                raise ValueError(
+                    f"Checkpoint {local_path!r} contains {self.DIT_CHECKPOINT_SUBDIR}/ from joint "
+                    "AR+DiT training, but actor_rollout_ref.model.freeze_diffusion=true skips the DiT "
+                    "engine and would restore only AR state. Resume from an AR-only checkpoint, or "
+                    "set trainer.resume_mode=disable."
+                )
+        elif not has_dit_checkpoint:
+            raise ValueError(
+                f"Checkpoint {local_path!r} has no {self.DIT_CHECKPOINT_SUBDIR}/ subdirectory, but "
+                "actor_rollout_ref.model.freeze_diffusion=false requires joint AR+DiT state. Resume "
+                "from a joint checkpoint, or set freeze_diffusion=true for AR-only training."
+            )
         if self.dit_engine is not None:
-            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
             self.dit_engine.load_checkpoint(
                 local_path=dit_path,
                 hdfs_path=hdfs_path,
