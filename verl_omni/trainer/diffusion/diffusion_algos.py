@@ -34,6 +34,12 @@ from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
+from verl_omni.trainer.diffusion.distillation.tdm import (
+    effective_huber_c,
+    flow_revised_x0,
+    tdm_fake_score_loss,
+    tdm_surrogate_loss,
+)
 from verl_omni.workers.config import DiffusionActorConfig
 
 logger = logging.getLogger(__name__)
@@ -54,6 +60,15 @@ def _format_available_keys(mapping: Any) -> str:
     except AttributeError:
         return f"<{type(mapping).__name__} has no keys()>"
     return "[" + ", ".join(keys) + "]"
+
+
+def _require_positive_std_dev_t(std_dev_t: torch.Tensor, loss_name: str) -> None:
+    if (std_dev_t <= 0).any():
+        raise ValueError(
+            f"{loss_name} divides by std_dev_t, which must be positive, but a training timestep has std_dev_t <= 0. "
+            "A deterministic step, such as the final CPS step, cannot be a training timestep: keep it out of "
+            "actor_rollout_ref.rollout.algo.sde_window_range."
+        )
 
 
 class DiffusionLossFn(ABC):
@@ -430,6 +445,7 @@ class FlowDPPOLoss(DiffusionLossFn):
 
         mean_diff_sq = (prev_sample_mean - old_prev_sample_mean).pow(2)
         if getattr(loss_cfg, "add_kl_coefficient", True):
+            _require_positive_std_dev_t(std_dev_t, "FlowDPPOLoss")
             sigma_t = std_dev_t * cls._broadcast_sqrt_dt(sqrt_dt, std_dev_t)
             kl_per_elem = mean_diff_sq / (2 * sigma_t.pow(2))
         else:
@@ -567,6 +583,7 @@ class GRPOGuardLoss(DiffusionLossFn):
             loss_cfg.adv_clip_max,
         )
 
+        _require_positive_std_dev_t(std_dev_t, "GRPOGuardLoss")
         batch_size = log_prob.shape[0]
         sigma_t = cls._reduce_per_sample(std_dev_t, batch_size, "std_dev_t")
         sqrt_dt_per_sample = cls._reduce_per_sample(sqrt_dt, batch_size, "sqrt_dt")
@@ -2958,6 +2975,7 @@ class KLLoss(DiffusionLossFn):
             ref_prev_sample_mean: (torch.Tensor) shape is (bs, s, c)
             std_dev_t: (torch.Tensor) shape is (bs, 1, 1)
         """
+        _require_positive_std_dev_t(std_dev_t, "KLLoss")
         kl_loss = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1, 2), keepdim=True) / (2 * std_dev_t**2)
         metrics = {"actor/kl_loss": kl_loss.mean().detach().item()}
         return kl_loss.mean(), metrics
@@ -3046,6 +3064,143 @@ class DMDLoss(DiffusionLossFn):
             )
             metrics = {"fake_score/loss": loss.detach(), "fake_score/active_elements": active}
         return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
+
+
+@register_diffusion_loss("tdm")
+class TDMLoss(DiffusionLossFn):
+    """Trajectory Distribution Matching student and fake-score losses."""
+
+    @staticmethod
+    def _stage_required_keys(stage: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if stage == "student":
+            return ("student_x0", "teacher_x0", "fake_x0"), ("tdm_sigma",)
+        if stage == "fake_score":
+            return ("fake_x0", "target_x0"), ()
+        raise ValueError(f"Invalid tdm_stage {stage!r}; expected 'student' or 'fake_score'.")
+
+    def validate_inputs(self, *, loss_name: str, model_output: dict[str, Any], data: TensorDict) -> None:
+        """Validate the stage-specific TDM tensors without requiring PPO inputs."""
+        stage = tu.get_non_tensor_data(data, "tdm_stage", default="student")
+        model_keys, data_keys = self._stage_required_keys(stage)
+        missing_model_output = [key for key in model_keys if key not in model_output]
+        missing_data = [key for key in data_keys if tu.get_non_tensor_data(data, key, default=None) is None]
+        if not missing_model_output and not missing_data:
+            return
+        details = [f"Diffusion loss `{loss_name}` is missing required inputs."]
+        if missing_model_output:
+            details.append(f"Missing model_output keys: {missing_model_output}.")
+            details.append(f"Available model_output keys: {_format_available_keys(model_output)}.")
+        if missing_data:
+            details.append(f"Missing data keys: {missing_data}.")
+            details.append(f"Available data keys: {_format_available_keys(data)}.")
+        raise KeyError(" ".join(details))
+
+    @classmethod
+    def compute_loss(
+        cls,
+        *,
+        stage: str,
+        student_x0: Optional[torch.Tensor] = None,
+        teacher_x0: Optional[torch.Tensor] = None,
+        fake_x0: Optional[torch.Tensor] = None,
+        target_x0: Optional[torch.Tensor] = None,
+        sigma: Optional[torch.Tensor] = None,
+        weight: Optional[torch.Tensor] = None,
+        huber_c: Optional[float] = None,
+        score_weight: float | torch.Tensor = 1.0,
+        normalization_epsilon: float = 1e-6,
+        gradient_mask: Optional[torch.Tensor] = None,
+        normalize_weight: bool = True,
+        objective_variant: str = "norm_huber",
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Compute the stage-specific TDM loss from explicit tensors."""
+        if stage == "student":
+            if student_x0 is None or teacher_x0 is None or fake_x0 is None or sigma is None:
+                raise ValueError("student stage requires student_x0, teacher_x0, fake_x0 and sigma.")
+            if objective_variant == "demo":
+                weight = score_weight
+                if isinstance(weight, torch.Tensor):
+                    weight = weight.float()
+                    if weight.ndim == 1:
+                        weight = weight.reshape(-1, *([1] * (student_x0.ndim - 1)))
+                target = ((teacher_x0 - fake_x0) * weight).detach()
+                gap = (student_x0.detach() - teacher_x0).abs().flatten(1).mean(dim=1).clamp_min(1e-6)
+                delta = student_x0 - (student_x0.detach() + target)
+                demo_c = 1e-3 if huber_c is None else float(huber_c)
+                elementwise = torch.sqrt(delta.square() + demo_c**2) - demo_c
+                loss = (elementwise.flatten(1).mean(dim=1) / gap).mean()
+                return loss, {
+                    "tdm/loss": loss.detach(),
+                    "tdm/displacement": delta.norm(),
+                    "tdm/gap": gap.mean(),
+                }
+            if objective_variant != "norm_huber":
+                raise ValueError(f"Unknown TDM objective variant {objective_variant!r}.")
+            if huber_c is None:
+                huber_c = float(effective_huber_c(student_x0[0].numel()))
+            revised_x0 = flow_revised_x0(
+                student_x0=student_x0,
+                teacher_x0=teacher_x0,
+                fake_x0=fake_x0,
+                sigma=sigma,
+                score_weight=score_weight,
+                normalization_epsilon=normalization_epsilon,
+            )
+            loss, active = tdm_surrogate_loss(
+                student_x0=student_x0,
+                revised_x0=revised_x0,
+                huber_c=huber_c,
+                mask=gradient_mask,
+            )
+            return loss, {
+                "tdm/loss": loss.detach(),
+                "tdm/active_elements": active,
+                "tdm/displacement": (student_x0.detach() - revised_x0).norm(),
+            }
+        if stage == "fake_score":
+            if fake_x0 is None or target_x0 is None:
+                raise ValueError("fake_score stage requires fake_x0 and target_x0.")
+            loss, active = tdm_fake_score_loss(
+                prediction=fake_x0,
+                target=target_x0,
+                weight=weight,
+                mask=gradient_mask,
+                normalize_weight=normalize_weight,
+            )
+            return loss, {
+                "tdm/fake_score_loss": loss.detach(),
+                "tdm/fake_score_active_elements": active,
+            }
+        raise ValueError(f"Invalid tdm_stage {stage!r}; expected 'student' or 'fake_score'.")
+
+    def __call__(self, *, config: DiffusionActorConfig, model_output: dict[str, Any], data: TensorDict):
+        """Dispatch the stage-specific TDM loss from the worker batch."""
+        stage = tu.get_non_tensor_data(data, "tdm_stage", default="student")
+        self.validate_inputs(loss_name="tdm", model_output=model_output, data=data)
+        mask = model_output.get("gradient_mask", data.get("gradient_mask"))
+        if stage == "student":
+            loss, metrics = self.compute_loss(
+                stage=stage,
+                student_x0=model_output["student_x0"],
+                teacher_x0=model_output["teacher_x0"],
+                fake_x0=model_output["fake_x0"],
+                sigma=tu.get_non_tensor_data(data, "tdm_sigma", default=None),
+                huber_c=tu.get_non_tensor_data(data, "tdm_huber_c", default=None),
+                score_weight=tu.get_non_tensor_data(data, "tdm_score_weight", default=1.0),
+                normalization_epsilon=float(tu.get_non_tensor_data(data, "tdm_normalization_epsilon", default=1e-6)),
+                gradient_mask=mask,
+                objective_variant=tu.get_non_tensor_data(data, "tdm_objective_variant", default="norm_huber"),
+            )
+        else:
+            loss, metrics = self.compute_loss(
+                stage=stage,
+                fake_x0=model_output["fake_x0"],
+                target_x0=model_output["target_x0"],
+                weight=tu.get_non_tensor_data(data, "tdm_weight", default=None),
+                gradient_mask=mask,
+                normalize_weight=bool(tu.get_non_tensor_data(data, "tdm_normalize_weight", default=True)),
+            )
+        return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=stage == "student")
 
 
 @register_diffusion_loss("distill_kl")
