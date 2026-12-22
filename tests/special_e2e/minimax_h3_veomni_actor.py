@@ -189,6 +189,7 @@ def run(root, offload):
         old = engine.forward_backward_batch(batch, loss_function=None, forward_only=True)
         batch["old_log_probs"] = old["model_output"]["log_probs"].detach().clone()
     with engine.train_mode():
+        tu.assign_non_tensor(batch, return_model_output=True)
         trained = engine.forward_backward_batch(batch, loss_function=partial(diffusion_loss, actor_config))
         log_ratio = trained["model_output"]["log_probs"].detach() - batch["old_log_probs"]
         torch.testing.assert_close(log_ratio.exp(), torch.ones_like(log_ratio), atol=1e-5, rtol=1e-5)

@@ -14,6 +14,7 @@
 
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -21,6 +22,7 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 
+from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1 import trainer_colocate_async as colocate_module
@@ -515,6 +517,49 @@ def test_streaming_contract_failure_prevents_incomplete_group_refill(monkeypatch
         _sample(trainer, 1)
     assert not refill_calls
     assert "broken_0_0" in fake_tq.items["train"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_failure", [False, True])
+async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, media_failure):
+    queue = _FakeTransferQueue({})
+    queue.add_group("broken", status="pending", trajectories=0)
+    _patch_transfer_queue(monkeypatch, queue)
+
+    async def put(*, key, partition_id, tag):
+        queue.items[partition_id][key].update(tag)
+
+    monkeypatch.setattr(tq, "async_kv_put", put)
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker._fatal_reward_error = None
+    worker.rollout_config = SimpleNamespace(n=2)
+    worker.async_reward_client = SimpleNamespace(
+        requires_drain=True, compute_score=AsyncMock(side_effect=RuntimeError("Required sub-reward 'ocr' failed"))
+    )
+
+    async def run(params, *, session_id, **kwargs):
+        if session_id == 1:
+            if media_failure:
+                raise ArtifactContractError("missing preview")
+            return SimpleNamespace(reward_score=1.0)
+        output = SimpleNamespace(reward_score=None, num_turns=1, extra_fields={})
+        await worker._compute_score(output, torch.ones(1, 2), torch.zeros(1, 3, 2, 2), {})
+
+    worker._run_agent_loop = run
+    worker._write_trajectories_to_tq = AsyncMock()
+    await worker._run_prompt({"uid": "broken"}, {}, {"validate": False}, 0)
+    assert queue.items["train"]["broken"]["status"] == "failure"
+
+    trainer = _make_trainer(refill_fn=lambda n: pytest.fail("unexpected replacement"), train_batch_size=1)
+    trainer.config.trainer.use_v1 = True
+    trainer.config.reward = _streaming_config().reward
+    trainer.config.reward.models = {"ocr": {"backend": "engine", "offload": False, "rollout": {"name": "vllm"}}}
+    trainer.agent_loop_manager = worker
+    error, message = (ArtifactContractError, "missing preview") if media_failure else (RuntimeError, "ocr")
+    with pytest.raises(error, match=message):
+        _sample(trainer, 1)
+    worker._write_trajectories_to_tq.assert_not_awaited()
+    assert "broken" in queue.items["train"]
 
 
 @pytest.mark.parametrize("failure", [None, "init", "fit", "close", "models", "fit_and_close"])
