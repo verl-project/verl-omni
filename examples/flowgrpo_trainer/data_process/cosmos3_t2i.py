@@ -42,6 +42,14 @@ def read_prompt_file(path: Path) -> list[str]:
     return captions
 
 
+def extract_ocr_solution(caption: str) -> str:
+    """Extract the quoted target text expected by genrm_ocr from an OCR prompt."""
+    parts = caption.split('"')
+    if len(parts) < 3 or not parts[1].strip():
+        raise ValueError(f"OCR prompt must contain non-empty double-quoted target text, got: {caption!r}")
+    return parts[1].strip()
+
+
 def split_captions(
     captions: list[str],
     *,
@@ -81,17 +89,20 @@ def build_split(
     source: str = DEFAULT_DATASET,
     data_source: str = DEFAULT_DATA_SOURCE,
     negative_prompt: str = "",
+    ocr: bool = False,
 ) -> datasets.Dataset:
     """Build the parquet schema consumed by Cosmos3 T2I FlowGRPO training."""
     rows = []
+    ability = "ocr" if ocr else "preference_alignment"
     for index, caption in enumerate(captions):
+        ground_truth = extract_ocr_solution(caption) if ocr else caption
         rows.append(
             {
                 "data_source": data_source,
                 "prompt": [{"role": "user", "content": caption}],
                 "negative_prompt": [{"role": "user", "content": negative_prompt}],
-                "ability": "preference_alignment",
-                "reward_model": {"style": "model", "ground_truth": caption},
+                "ability": ability,
+                "reward_model": {"style": "model", "ground_truth": ground_truth},
                 "extra_info": {
                     "split": split,
                     "index": index,
@@ -116,7 +127,12 @@ def main() -> None:
     parser.add_argument("--caption-column", default="caption")
     parser.add_argument("--output-dir", default="~/data/pickapic_v1/cosmos3_t2i")
     parser.add_argument("--hdfs-dir", default=None)
-    parser.add_argument("--data-source", default=DEFAULT_DATA_SOURCE)
+    parser.add_argument("--data-source", default=None)
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help="Extract double-quoted target text into reward_model.ground_truth for genrm_ocr.",
+    )
     parser.add_argument("--negative-prompt", default="")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--min-spaces", type=int, default=3)
@@ -160,19 +176,22 @@ def main() -> None:
         source_label = args.dataset
         split_strategy = "normalized, deduplicated, filtered, and seeded shuffle"
 
+    data_source = args.data_source or ("flow_grpo/ocr" if args.ocr else DEFAULT_DATA_SOURCE)
     train_dataset = build_split(
         train_captions,
         "train",
         source=source_label,
-        data_source=args.data_source,
+        data_source=data_source,
         negative_prompt=args.negative_prompt,
+        ocr=args.ocr,
     )
     validation_dataset = build_split(
         validation_captions,
         "validation",
         source=source_label,
-        data_source=args.data_source,
+        data_source=data_source,
         negative_prompt=args.negative_prompt,
+        ocr=args.ocr,
     )
 
     output_dir = Path(args.output_dir).expanduser()
@@ -185,7 +204,7 @@ def main() -> None:
         "seed": args.seed,
         "train_samples": len(train_dataset),
         "validation_samples": len(validation_dataset),
-        "data_source": args.data_source,
+        "data_source": data_source,
     }
     (output_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(train_dataset)} train / {len(validation_dataset)} validation prompts to {output_dir}")
