@@ -28,7 +28,30 @@ from check_ast_rules import _static_exports
 
 _IGNORED_BINDINGS = frozenset({"__all__", "__version__", "TYPE_CHECKING", "logger", "LOGGER", "log", "_"})
 _ASYNCIO_PRIMITIVES = frozenset({"Queue", "Lock", "Event", "Semaphore", "BoundedSemaphore", "Condition", "Barrier"})
-_CONFIG_PREFIX = "verl_omni/workers/config/"
+_CONFIG_PREFIXES = ("verl_omni/workers/config/", "verl_omni/trainer/config/")
+NON_CALLER_PREFIXES = ("tests/special_sanity/", ".agents/", ".github/")
+
+
+def _is_config_module(path: str) -> bool:
+    return path.startswith(_CONFIG_PREFIXES)
+
+
+def git_grep_paths(snapshot: str, name: str, root: str | None = None) -> list[str]:
+    """Return repo-relative paths in *snapshot* containing whole-word *name*."""
+    cmd = ["git"]
+    if root is not None:
+        cmd.extend(["-C", root])
+    cmd.extend(["grep", "-I", "-F", "-w", "-l", "-z", "-e", name, snapshot])
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    if result.returncode == 1 or not result.stdout:
+        return []
+    prefix = f"{snapshot}:"
+    return [
+        entry.removeprefix(prefix) if entry.startswith(prefix) else entry.split(":", 1)[-1]
+        for entry in os.fsdecode(result.stdout).split("\0")[:-1]
+    ]
 
 
 @dataclass(frozen=True)
@@ -116,7 +139,7 @@ def _is_mutable_container(expr: ast.expr) -> bool:
         }
     )
     mutable_modules = frozenset({"builtins", "collections", "weakref"})
-    if isinstance(expr, ast.Dict | ast.List | ast.Set):
+    if isinstance(expr, ast.Dict | ast.List | ast.Set | ast.DictComp | ast.ListComp | ast.SetComp):
         return True
     if not isinstance(expr, ast.Call):
         return False
@@ -131,19 +154,15 @@ def _is_mutable_container(expr: ast.expr) -> bool:
     )
 
 
-def _is_immutable_simple_constant(expr: ast.expr) -> bool:
+def _is_scalar_constant_expr(expr: ast.expr) -> bool:
     if isinstance(expr, ast.Constant):
         return True
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.UAdd | ast.USub | ast.Not | ast.Invert):
-        return _is_immutable_simple_constant(expr.operand)
+        return _is_scalar_constant_expr(expr.operand)
     if isinstance(expr, ast.BinOp) and isinstance(
         expr.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.FloorDiv | ast.Mod | ast.Pow | ast.BitOr
     ):
-        return _is_immutable_simple_constant(expr.left) and _is_immutable_simple_constant(expr.right)
-    if isinstance(expr, ast.Tuple):
-        return all(_is_immutable_simple_constant(item) for item in expr.elts)
-    if isinstance(expr, ast.Call) and _attr_leaf(expr.func) in {"frozenset", "tuple"}:
-        return not expr.keywords and len(expr.args) <= 1 and all(_is_simple_constant_expr(arg) for arg in expr.args)
+        return _is_scalar_constant_expr(expr.left) and _is_scalar_constant_expr(expr.right)
     return False
 
 
@@ -218,7 +237,7 @@ def _record_asyncio_imports(stmt: ast.stmt, module_aliases: set[str], symbol_ali
     if isinstance(stmt, ast.Import):
         for alias in stmt.names:
             bound = alias.asname or alias.name.split(".", 1)[0]
-            if alias.name == "asyncio":
+            if alias.name == "asyncio" or (alias.asname is None and alias.name.startswith("asyncio.")):
                 module_aliases.add(bound)
                 symbol_aliases.pop(bound, None)
             else:
@@ -258,6 +277,13 @@ def _asyncio_primitive_in_expr(
                 return expr.lineno, func.attr
         elif isinstance(func, ast.Name) and func.id in symbol_aliases:
             return expr.lineno, symbol_aliases[func.id]
+        elif isinstance(func, ast.Lambda):
+            # Immediately invoked lambda (e.g. `(lambda: asyncio.Lock())()`) executes at import time.
+            for sub in (*_default_exprs(func.args), func.body, *expr.args, *(kw.value for kw in expr.keywords)):
+                found = _asyncio_primitive_in_expr(sub, module_aliases, symbol_aliases)
+                if found is not None:
+                    return found
+            return None
     for child in ast.iter_child_nodes(expr):
         if isinstance(child, ast.expr):
             found = _asyncio_primitive_in_expr(child, module_aliases, symbol_aliases)
@@ -399,20 +425,33 @@ def _function_scope_bindings(
     return locals_, globals_, nonlocals_
 
 
-def _direct_mutation_target(node: ast.AST) -> str | None:
+def _root_subscript_name(expr: ast.expr) -> str | None:
+    curr = expr
+    while isinstance(curr, ast.Subscript):
+        curr = curr.value
+    return curr.id if isinstance(curr, ast.Name) else None
+
+
+def _direct_mutation_targets(node: ast.AST) -> Iterator[str]:
     if isinstance(node, ast.Assign):
         for target in node.targets:
-            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                return target.value.id
+            if isinstance(target, ast.Subscript):
+                root = _root_subscript_name(target)
+                if root is not None:
+                    yield root
     elif isinstance(node, ast.AugAssign):
-        if isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
-            return node.target.value.id
-        if isinstance(node.target, ast.Name):
-            return node.target.id
+        if isinstance(node.target, ast.Subscript):
+            root = _root_subscript_name(node.target)
+            if root is not None:
+                yield root
+        elif isinstance(node.target, ast.Name):
+            yield node.target.id
     elif isinstance(node, ast.Delete):
         for target in node.targets:
-            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                return target.value.id
+            if isinstance(target, ast.Subscript):
+                root = _root_subscript_name(target)
+                if root is not None:
+                    yield root
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         mutating_methods = frozenset(
             {
@@ -439,9 +478,10 @@ def _direct_mutation_target(node: ast.AST) -> str | None:
                 "update",
             }
         )
-        if isinstance(node.func.value, ast.Name) and node.func.attr in mutating_methods:
-            return node.func.value.id
-    return None
+        if node.func.attr in mutating_methods:
+            root = _root_subscript_name(node.func.value)
+            if root is not None:
+                yield root
 
 
 def _default_exprs(args: ast.arguments) -> list[ast.expr]:
@@ -473,9 +513,9 @@ def _walk_mutations(node: ast.AST, shadowed: frozenset[str], active: bool, mutat
         _walk_comp_mutations(node, shadowed, active, mutated)
         return
     if active:
-        target = _direct_mutation_target(node)
-        if target is not None and target not in shadowed:
-            mutated.add(target)
+        for target in _direct_mutation_targets(node):
+            if target not in shadowed:
+                mutated.add(target)
     for child in ast.iter_child_nodes(node):
         _walk_mutations(child, shadowed, active, mutated)
 
@@ -505,6 +545,39 @@ def _mutated_globals(tree: ast.Module) -> set[str]:
     for stmt in tree.body:
         _walk_mutations(stmt, frozenset(), False, mutated)
     return mutated
+
+
+def _rebound_or_deleted_at_module_scope(tree: ast.Module) -> set[str]:
+    """Return names reassigned, augmented, or deleted in top-level statements or compound blocks."""
+    names: set[str] = set()
+
+    def scan_compound(node: ast.AST) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            return
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            return
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                names.update(_target_names(target))
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        else:
+            names.update(_stmt_local_names(node))
+        for child in ast.iter_child_nodes(node):
+            scan_compound(child)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AugAssign):
+            names.update(_target_names(stmt.target))
+        elif isinstance(stmt, ast.Delete):
+            for target in stmt.targets:
+                names.update(_target_names(target))
+        elif isinstance(
+            stmt,
+            ast.If | ast.Try | ast.TryStar | ast.With | ast.AsyncWith | ast.For | ast.AsyncFor | ast.While | ast.Match,
+        ):
+            scan_compound(stmt)
+    return names
 
 
 def _all_declared_globals(tree: ast.Module) -> set[str]:
@@ -707,23 +780,6 @@ def _used_only_in_membership_compare(tree: ast.Module, owner_stmt_ids: set[int],
     return found
 
 
-def _git_grep_paths(snapshot: str, name: str, root: str | None) -> list[str]:
-    cmd = ["git"]
-    if root is not None:
-        cmd.extend(["-C", root])
-    cmd.extend(["grep", "-I", "-F", "-w", "-l", "-z", "-e", name, snapshot])
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    if result.returncode not in (0, 1):
-        result.check_returncode()
-    if result.returncode == 1 or not result.stdout:
-        return []
-    prefix = f"{snapshot}:"
-    return [
-        entry.removeprefix(prefix) if entry.startswith(prefix) else entry.split(":", 1)[-1]
-        for entry in os.fsdecode(result.stdout).split("\0")[:-1]
-    ]
-
-
 def _git_show_optional(snapshot: str, rel: str, root: str | None) -> bytes | None:
     cmd = ["git"]
     if root is not None:
@@ -775,7 +831,7 @@ def _python_external_refs(rel: str, source: bytes) -> _ExternalRefs:
     package = ".".join(PurePosixPath(rel).with_suffix("").parts[:-1])
     imported_from: dict[str, set[str]] = {}
     star_from: set[str] = set()
-    module_aliases: dict[str, str] = {}
+    module_aliases: dict[str, set[str]] = {}
     module_attr_refs: dict[str, set[str]] = {}
     unqualified_attr_refs: set[str] = set()
     dynamic_names: set[str] = set()
@@ -793,20 +849,17 @@ def _python_external_refs(rel: str, source: bytes) -> _ExternalRefs:
                     star_from.add(target_mod)
                 else:
                     imported_from.setdefault(alias.name, set()).add(target_mod)
-                    module_aliases[alias.asname or alias.name] = f"{target_mod}.{alias.name}"
+                    module_aliases.setdefault(alias.asname or alias.name, set()).add(f"{target_mod}.{alias.name}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                bound = alias.asname or alias.name
-                module_aliases[bound] = alias.name
-                if alias.asname is None and "." in alias.name:
-                    module_aliases[alias.name] = alias.name
+                module_aliases.setdefault(alias.asname or alias.name, set()).add(alias.name)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             receiver = _dotted_name(node.value)
-            resolved_mod = module_aliases.get(receiver) if receiver is not None else None
-            if resolved_mod is not None:
-                module_attr_refs.setdefault(node.attr, set()).add(resolved_mod)
+            resolved_mods = module_aliases.get(receiver) if receiver is not None else None
+            if resolved_mods:
+                module_attr_refs.setdefault(node.attr, set()).update(resolved_mods)
             else:
                 unqualified_attr_refs.add(node.attr)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -858,10 +911,9 @@ def _external_reference_paths(
     ref_cache: dict[tuple[str, str], _ExternalRefs],
 ) -> list[str]:
     """Return external paths that actually reference *name* (AST-verified for Python files)."""
-    non_caller_prefixes = ("tests/special_sanity/", ".agents/", ".github/")
     matched: list[str] = []
-    for rel in _git_grep_paths(snapshot, name, root):
-        if rel == own_path or rel.startswith(non_caller_prefixes):
+    for rel in git_grep_paths(snapshot, name, root):
+        if rel == own_path or rel.startswith(NON_CALLER_PREFIXES):
             continue
         if not rel.endswith(".py"):
             matched.append(rel)
@@ -884,16 +936,18 @@ def _binding_candidate_rules(
     exported: set[str] | None,
     has_unknown_exports: bool,
     binding_count: int,
-    mutated_or_global: set[str],
+    mutated_or_reassigned: set[str],
     *,
     orphaned_by_removal: bool = False,
 ) -> list[tuple[str, str]]:
     name = binding.name
-    in_config = path.startswith(_CONFIG_PREFIX)
+    in_config = _is_config_module(path)
     is_exported = exported is not None and name in exported
     is_unexported_with_all = exported is not None and name not in exported
+    is_private_or_unexported = name.startswith("_") or is_unexported_with_all
     maybe_exported = is_exported or (has_unknown_exports and not name.startswith("_"))
     is_simple = _is_simple_constant_expr(binding.value)
+    is_scalar = _is_scalar_constant_expr(binding.value) and not _is_multiline_text_template(binding.value)
     own_ref = _is_referenced_in_module(tree, owner_stmts, name)
     rules: list[tuple[str, str]] = []
 
@@ -908,7 +962,7 @@ def _binding_candidate_rules(
         )
         rules.append(("VO031", msg))
 
-    eligible_inline = own_ref and binding_count == 1 and name not in mutated_or_global and is_simple
+    eligible_inline = own_ref and binding_count == 1 and name not in mutated_or_reassigned and is_simple
     inline_scope = _single_inline_scope(tree, owner_stmts, name) if eligible_inline else None
     if in_config and is_exported and is_simple:
         if inline_scope is not None:
@@ -922,7 +976,7 @@ def _binding_candidate_rules(
             msg = f"Remove '{name}' from __all__; no external production module consumes this config constant."
         rules.append(("VO032", msg))
 
-    if not maybe_exported and eligible_inline:
+    if not maybe_exported and eligible_inline and (in_config or is_private_or_unexported):
         if inline_scope is not None:
             scope_name, scope_kind = inline_scope
             prep = "into" if scope_kind == "class" else "inside"
@@ -944,7 +998,7 @@ def _binding_candidate_rules(
                         "instead of hoisting it to module scope.",
                     )
                 )
-            elif _name_load_count(tree, owner_stmts, name) == 1 and not _is_multiline_text_template(binding.value):
+            elif is_scalar and _name_load_count(tree, owner_stmts, name) == 1:
                 rules.append(
                     (
                         "VO033",
@@ -952,11 +1006,7 @@ def _binding_candidate_rules(
                         "instead of hoisting it to module scope.",
                     )
                 )
-        elif (
-            _name_load_count(tree, owner_stmts, name) == 1
-            and _is_immutable_simple_constant(binding.value)
-            and not _is_multiline_text_template(binding.value)
-        ):
+        elif is_scalar and _name_load_count(tree, owner_stmts, name) == 1:
             default_owner = _single_default_arg_owner(tree, owner_stmts, name)
             if default_owner is not None:
                 rules.append(
@@ -996,7 +1046,9 @@ def _snapshot_file_candidates(
 
     exported = _static_exports(tree)
     has_unknown_exports = exported is None and any(_is_all_assignment(stmt) for stmt in tree.body)
-    mutated_or_global = _mutated_globals(tree) | _all_declared_globals(tree)
+    mutated_or_reassigned = (
+        _mutated_globals(tree) | _all_declared_globals(tree) | _rebound_or_deleted_at_module_scope(tree)
+    )
     candidates: list[tuple[int, str, list[tuple[str, str]]]] = []
     for name, binding in first_by_name.items():
         if only_names is not None and name not in only_names:
@@ -1011,7 +1063,7 @@ def _snapshot_file_candidates(
             exported,
             has_unknown_exports,
             counts[name],
-            mutated_or_global,
+            mutated_or_reassigned,
             orphaned_by_removal=orphaned_names is not None and name in orphaned_names,
         )
         if rules:
@@ -1029,7 +1081,7 @@ def _candidate_is_active(code: str, own_path: str, external_paths: list[str]) ->
     if code == "VO033":
         if has_prod_consumer:
             return False
-        return True if own_path.startswith(_CONFIG_PREFIX) else not external_paths
+        return True if _is_config_module(own_path) else not external_paths
     return False
 
 
@@ -1072,7 +1124,7 @@ def _resolve_import_from(node: ast.ImportFrom, package: str) -> str | None:
 
 
 def _record_import_from_node(
-    node: ast.ImportFrom, package: str, refs: set[tuple[str, str]], module_aliases: dict[str, str]
+    node: ast.ImportFrom, package: str, refs: set[tuple[str, str]], module_aliases: dict[str, set[str]]
 ) -> None:
     target_mod = _resolve_import_from(node, package)
     if not target_mod:
@@ -1085,7 +1137,7 @@ def _record_import_from_node(
             refs.add((rel, alias.name))
         sub_rel = _module_to_rel_path(f"{target_mod}.{alias.name}")
         if sub_rel is not None:
-            module_aliases[alias.asname or alias.name] = sub_rel
+            module_aliases.setdefault(alias.asname or alias.name, set()).add(sub_rel)
 
 
 def _imported_verl_omni_symbols(path: str, source: bytes) -> set[tuple[str, str]]:
@@ -1097,7 +1149,7 @@ def _imported_verl_omni_symbols(path: str, source: bytes) -> set[tuple[str, str]
 
     package = ".".join(PurePosixPath(path).with_suffix("").parts[:-1])
     refs: set[tuple[str, str]] = set()
-    module_aliases: dict[str, str] = {}
+    module_aliases: dict[str, set[str]] = {}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -1106,14 +1158,15 @@ def _imported_verl_omni_symbols(path: str, source: bytes) -> set[tuple[str, str]
             for alias in node.names:
                 rel = _module_to_rel_path(alias.name)
                 if rel is not None:
-                    module_aliases[alias.asname or alias.name] = rel
+                    module_aliases.setdefault(alias.asname or alias.name, set()).add(rel)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             receiver = _dotted_name(node.value)
-            rel = module_aliases.get(receiver) if receiver is not None else None
-            if rel is not None:
-                refs.add((rel, node.attr))
+            rels = module_aliases.get(receiver) if receiver is not None else None
+            if rels:
+                for rel in rels:
+                    refs.add((rel, node.attr))
     return refs
 
 
@@ -1176,20 +1229,29 @@ def snapshot_findings(
     """Yield incremental (path, line, code, message) diagnostics for VO031-VO033."""
     ref_cache: dict[tuple[str, str], _ExternalRefs] = {}
     changed_list = list(changed)
-    changed_head_paths = {path for _previous, path in changed_list}
+    handled_paths: set[str] = set()
     removed_targets = _removed_import_targets(ancestor, head, git_show, root)
 
     for previous, path in changed_list:
+        handled_paths.add(path)
+        if previous is not None:
+            handled_paths.add(previous)
         if not _is_checked_prod_module(path):
             continue
-        orphaned_names = removed_targets.get(path)
+        orphaned_names: set[str] = set()
+        if path in removed_targets:
+            orphaned_names.update(removed_targets[path])
+        if previous is not None and previous in removed_targets:
+            orphaned_names.update(removed_targets[previous])
+        orphaned_arg = orphaned_names or None
         head_active = _active_snapshot_candidates(
-            head, path, git_show(head, path), git_show, root, ref_cache, orphaned_names=orphaned_names
+            head, path, git_show(head, path), git_show, root, ref_cache, orphaned_names=orphaned_arg
         )
         if not head_active:
             continue
         old_keys: set[tuple[str, str]] = set()
         if previous is not None:
+            active_names = {name for _ln, _code, name, _msg in head_active}
             old_active = _active_snapshot_candidates(
                 ancestor,
                 previous,
@@ -1197,7 +1259,8 @@ def snapshot_findings(
                 git_show,
                 root,
                 ref_cache,
-                orphaned_names=orphaned_names,
+                only_names=active_names,
+                orphaned_names=orphaned_arg,
             )
             old_keys = {(code, name) for _ln, code, name, _msg in old_active}
         for lineno, code, name, message in head_active:
@@ -1205,7 +1268,7 @@ def snapshot_findings(
                 yield path, lineno, code, message
 
     for target_rel, removed_names in removed_targets.items():
-        if target_rel in changed_head_paths:
+        if target_rel in handled_paths:
             continue
         head_source = _git_show_optional(head, target_rel, root)
         ancestor_source = _git_show_optional(ancestor, target_rel, root)
@@ -1223,6 +1286,7 @@ def snapshot_findings(
         )
         if not head_active:
             continue
+        active_names = {name for _ln, _code, name, _msg in head_active}
         old_active = _active_snapshot_candidates(
             ancestor,
             target_rel,
@@ -1230,7 +1294,7 @@ def snapshot_findings(
             git_show,
             root,
             ref_cache,
-            only_names=removed_names,
+            only_names=active_names,
             orphaned_names=removed_names,
         )
         old_keys = {(code, name) for _ln, code, name, _msg in old_active}

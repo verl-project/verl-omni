@@ -28,6 +28,7 @@ from check_ast_rules import findings as ast_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
+from check_module_globals import _active_snapshot_candidates
 from check_module_globals import file_findings as module_global_file_findings
 from check_pr_lint import (
     _EMPTY_TREE_SHA,
@@ -550,6 +551,8 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
     assert counts["EX006"] <= 5
     assert counts["EX008"] <= 1
     dead_hits = []
+    module_global_counts: Counter[str] = Counter()
+    module_global_ref_cache: dict[tuple[str, str], object] = {}
     head_tree_raw = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "-z", "HEAD", "--", "verl_omni"])
     for entry in os.fsdecode(head_tree_raw).split("\0")[:-1]:
         meta, rel = entry.split("\t", 1)
@@ -559,7 +562,19 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
         for ln, name, kind in _dead_function_candidates(blob):
             if not _has_external_reference("HEAD", rel, name, root=str(root)):
                 dead_hits.append((rel, ln, name, kind))
+        for _ln, code, _name, _msg in _active_snapshot_candidates(
+            "HEAD",
+            rel,
+            blob,
+            lambda snap, path: subprocess.check_output(["git", "-C", str(root), "show", f"{snap}:{path}"]),
+            str(root),
+            module_global_ref_cache,
+        ):
+            module_global_counts[code] += 1
     assert not dead_hits, f"Unexpected live-repo dead functions: {dead_hits}"
+    assert module_global_counts["VO031"] <= 1
+    assert module_global_counts["VO032"] <= 3
+    assert module_global_counts["VO033"] <= 47
     tracked_set = set(tracked)
     variant_copies = 0
     for rel in tracked:
@@ -2113,10 +2128,46 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
     )
     assert list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(clean_src))) == []
 
-    # Eagerly evaluated lambda default argument still triggers VO030.
-    eager_lambda_src = "import asyncio\nFACTORY = lambda lock=asyncio.Lock(): lock\n"
-    hits = list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(eager_lambda_src)))
-    assert [(ln, code) for ln, code, _msg in hits] == [(2, "VO030")]
+    # Eagerly evaluated lambda default argument, immediately invoked lambda, unaliased asyncio submodule import,
+    # nested subscript writes/mutations, multi-target assign/delete, and mutable comprehensions all trigger VO030.
+    eager_and_nested_src = (
+        "import asyncio\n"
+        "import asyncio.exceptions\n"
+        "from collections import defaultdict\n"
+        "FACTORY = lambda lock=asyncio.Lock(): lock\n"
+        "IMMEDIATE = (lambda: asyncio.Lock())()\n"
+        "AFTER_SUBMOD = asyncio.Lock()\n"
+        "_BY_KEY: defaultdict[str, list[int]] = defaultdict(list)\n"
+        "_NESTED: dict[str, dict[str, int]] = {}\n"
+        "_MULTI: dict[str, int] = {}\n"
+        "_DEL_TARGET: dict[str, int] = {}\n"
+        '_COMP_DICT = {k: 0 for k in ("a",)}\n'
+        "_COMP_LIST = [x for x in ()]\n"
+        "_COMP_SET = {x for x in ()}\n"
+        "def mutate(k: str) -> None:\n"
+        "    local: dict[str, int] = {}\n"
+        "    _BY_KEY[k].append(1)\n"
+        "    _NESTED[k][k] = 1\n"
+        '    local["a"] = _MULTI["a"] = 1\n'
+        '    del local["a"], _DEL_TARGET["a"]\n'
+        '    _COMP_DICT["a"] = 1\n'
+        "    _COMP_LIST.append(1)\n"
+        "    _COMP_SET.add(1)\n"
+    )
+    hits = list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(eager_and_nested_src)))
+    flagged = {msg.split("'")[1] for _ln, _code, msg in hits}
+    assert flagged == {
+        "FACTORY",
+        "IMMEDIATE",
+        "AFTER_SUBMOD",
+        "_BY_KEY",
+        "_NESTED",
+        "_MULTI",
+        "_DEL_TARGET",
+        "_COMP_DICT",
+        "_COMP_LIST",
+        "_COMP_SET",
+    }, hits
 
 
 def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matching(tmp_path: Path) -> None:
@@ -2184,3 +2235,87 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
     assert "verl_omni/workers/config/target.py" in res.stdout and "MODES" in res.stdout and "VO032" in res.stdout
     assert "verl_omni/utils/forward_ref.py" not in res.stdout
     assert "verl_omni/utils/dynamic_all.py" not in res.stdout
+
+
+def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config(tmp_path: Path) -> None:
+    if shutil.which("ruff") is None:
+        pytest.skip("The CI workflow supplies pinned Ruff.")
+    _git(tmp_path, "init", "-q")
+    for rel in (
+        "verl_omni/__init__.py",
+        "verl_omni/utils/__init__.py",
+        "verl_omni/trainer/__init__.py",
+        "verl_omni/trainer/config/__init__.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("", encoding="utf-8")
+
+    # Base: old_consts.py consumed by old_consumer.py; limits.py consumed via an alias reused in another function.
+    old_consts = tmp_path / "verl_omni/utils/old_consts.py"
+    old_consts.write_text("ORPHAN_AFTER_RENAME = 99\n", encoding="utf-8")
+    old_consumer = tmp_path / "verl_omni/utils/old_consumer.py"
+    old_consumer.write_text(
+        "from verl_omni.utils.old_consts import ORPHAN_AFTER_RENAME\n"
+        "def read_old() -> int:\n"
+        "    return ORPHAN_AFTER_RENAME\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "verl_omni/utils/other_mod.py").write_text("OTHER = 1\n", encoding="utf-8")
+    (tmp_path / "verl_omni/utils/alias_user.py").write_text(
+        "import verl_omni.utils.shared_limits as mod\n"
+        "def read_limit() -> int:\n"
+        "    return mod._SHARED_LIMIT\n"
+        "def read_other() -> int:\n"
+        "    import verl_omni.utils.other_mod as mod\n"
+        "    return mod.OTHER\n",
+        encoding="utf-8",
+    )
+    base = _commit(tmp_path)
+
+    # Rename defining module while deleting its last consumer -> VO031 must follow the rename.
+    old_consumer.unlink()
+    old_consts.rename(tmp_path / "verl_omni/utils/renamed_consts.py")
+    # Consumer reuses alias `mod` across functions -> _SHARED_LIMIT stays alive.
+    (tmp_path / "verl_omni/utils/shared_limits.py").write_text("_SHARED_LIMIT = 42\n", encoding="utf-8")
+    # Public non-_ constant without __all__, lookup tables, and top-level compound reassignments stay clean.
+    (tmp_path / "verl_omni/utils/safe_patterns.py").write_text(
+        "from types import MappingProxyType\n"
+        "PUBLIC_FACTOR = 28\n"
+        '_RENAMES = {"a": "b", "c": "d"}\n'
+        '_TABLE = MappingProxyType({"x": 1, "y": 2})\n'
+        '_KEYS = ("k1", "k2")\n'
+        "_HAS_EXT = False\n"
+        "try:\n"
+        "    import math as _m\n"
+        "    _HAS_EXT = bool(_m)\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "def inspect(k: str) -> object:\n"
+        "    return PUBLIC_FACTOR, _RENAMES.get(k), _TABLE.get(k), k in _KEYS, _HAS_EXT\n",
+        encoding="utf-8",
+    )
+    # verl_omni/trainer/config/ is also covered by VO032 and VO033.
+    (tmp_path / "verl_omni/trainer/config/demo.py").write_text(
+        '__all__ = ["TRAIN_MODES", "DemoTrainerConfig"]\n'
+        'TRAIN_MODES = ("a", "b")\n'
+        '_DEFAULT_MODE = "a"\n'
+        "class DemoTrainerConfig:\n"
+        '    """Config."""\n'
+        "    mode: str = _DEFAULT_MODE\n"
+        "    def validate(self) -> None:\n"
+        '        """Validate mode."""\n'
+        "        if self.mode not in TRAIN_MODES:\n"
+        "            raise ValueError(self.mode)\n",
+        encoding="utf-8",
+    )
+    head = _commit(tmp_path)
+
+    res = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "verl_omni/utils/renamed_consts.py" in res.stdout and "ORPHAN_AFTER_RENAME" in res.stdout
+    assert "VO031" in res.stdout
+    assert "verl_omni/utils/shared_limits.py" not in res.stdout
+    assert "verl_omni/utils/safe_patterns.py" not in res.stdout
+    assert "verl_omni/trainer/config/demo.py" in res.stdout and "TRAIN_MODES" in res.stdout and "VO032" in res.stdout
+    assert "verl_omni/trainer/config/demo.py" in res.stdout and "_DEFAULT_MODE" in res.stdout and "VO033" in res.stdout

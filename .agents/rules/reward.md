@@ -115,8 +115,9 @@ artifact, then forwards it without dtype conversion. Follow the
   primitives lazily on a holder object or bounded `@lru_cache(maxsize=...)`
   behind a `threading.Lock` — never instantiate `asyncio.Queue`/`Lock`/`Event`
   at import time or introduce new bare mutable module containers or `global`
-  statements (`VO030`, `PLW0603`). Heavy top-level imports remain the existing
-  norm in those files.
+  statements (`VO030`, `PLW0603`; legacy locked module caches in existing
+  scorers stay grandfathered by incremental diffing). Heavy top-level imports
+  remain the existing norm in those files.
 - `MultiVisualRewardManager` shares **one** `reward_router_address` across all
   sub-rewards — several distinct remote reward models are unsupported today.
 

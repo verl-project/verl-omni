@@ -34,6 +34,7 @@ from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
+from check_module_globals import NON_CALLER_PREFIXES, git_grep_paths
 from check_module_globals import file_findings as module_global_file_findings
 from check_module_globals import snapshot_findings as module_global_snapshot_findings
 
@@ -120,7 +121,6 @@ BINARY_SUFFIXES = frozenset(
 )
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _LINE_NUMBER_RE = re.compile(r"\bline \d+\b")
-_VO019_NON_CALLER_PREFIXES = ("tests/special_sanity/", ".agents/", ".github/")
 
 
 class Finding(NamedTuple):
@@ -434,22 +434,10 @@ def _dead_function_candidates(source: bytes) -> list[tuple[int, str, str]]:
 
 def _has_external_reference(snapshot: str, own_path: str, name: str, root: str | None = None) -> bool:
     target_root = root or _repo_root()
-    result = subprocess.run(
-        ["git", "-C", target_root, "grep", "-I", "-F", "-w", "-l", "-z", "-e", name, snapshot],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=False,
+    return any(
+        rel != own_path and not rel.startswith(NON_CALLER_PREFIXES)
+        for rel in git_grep_paths(snapshot, name, root=target_root)
     )
-    if result.returncode not in (0, 1):
-        result.check_returncode()
-    if result.returncode == 1 or not result.stdout:
-        return False
-    prefix = f"{snapshot}:"
-    for entry in os.fsdecode(result.stdout).split("\0")[:-1]:
-        rel = entry.removeprefix(prefix) if entry.startswith(prefix) else entry.split(":", 1)[-1]
-        if rel != own_path and not rel.startswith(_VO019_NON_CALLER_PREFIXES):
-            return True
-    return False
 
 
 def _dead_function_findings(
