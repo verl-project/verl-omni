@@ -687,22 +687,21 @@ async def _finish_weight_transfer(weights, transfer, deadline):
 
     failed = torch.ones((), dtype=torch.int32, device=get_device_id())
     try:
-        if transfer is not None:
-            await transfer()
-        else:
-            for _ in weights:
-                pass
-        failed.zero_()
-    finally:
-        # All ranks must finish the FSDP gather even if a sender lost its receiver.
         try:
+            if transfer is not None:
+                await transfer()
+        finally:
+            # Drain the raw FSDP iterator even if the deadline closed the routing generator.
             for _ in weights:
                 pass
-        finally:
-            _remaining(deadline)
-            work = torch.distributed.all_reduce(failed, async_op=True)
-            if not work.wait(timeout=timedelta(seconds=_remaining(deadline))):
-                raise TimeoutError("UND rank agreement timed out")
+        if time.monotonic() < deadline:
+            failed.zero_()
+    finally:
+        work = torch.distributed.all_reduce(failed, async_op=True)
+        timeout = max(0.001, deadline - time.monotonic())
+        if not work.wait(timeout=timedelta(seconds=timeout)):
+            raise TimeoutError("UND rank agreement timed out")
+    _remaining(deadline)
     if failed.item():
         raise RuntimeError("UND weight publication failed on another rank")
 
@@ -752,8 +751,9 @@ async def update_bagel_und_ar_weights(
         if checksum_name is not None:
             check_names.add(checksum_name)
 
+        params = iter(per_tensor_param)
+
         def _routed():
-            params = iter(per_tensor_param)
             while True:
                 _remaining(deadline)
                 item = next(params, None)
@@ -772,7 +772,6 @@ async def update_bagel_und_ar_weights(
         is_lead = rank == receiver_ranks[0]
         self._und_ar_update_seq = getattr(self, "_und_ar_update_seq", 0) + 1
         zmq_update_id = "und-ar-" + make_update_zmq_id(global_steps, self._und_ar_update_seq)
-        weights = _routed()
 
         async def transfer():
             import ray
@@ -794,11 +793,11 @@ async def update_bagel_und_ar_weights(
                 use_shm=use_shm,
             )
             with RLInsightLogger.trace_state("update_und_ar_weights", state_lane_id=f"rank_{self.rank}"):
-                await sender.async_send_weights(weights)
+                await sender.async_send_weights(_routed())
                 if future is not None:
                     await asyncio.wait_for(future, timeout=_remaining(deadline))
 
-        await _finish_weight_transfer(weights, transfer if rank in receiver_ranks else None, deadline)
+        await _finish_weight_transfer(params, transfer if rank in receiver_ranks else None, deadline)
         if is_lead:
             remaining = _remaining(deadline)
             commit = server_handle.commit_ipc_weights.remote(zmq_update_id, global_steps)

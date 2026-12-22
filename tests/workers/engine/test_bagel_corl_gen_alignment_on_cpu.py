@@ -643,6 +643,24 @@ async def test_und_agreement_is_bounded(losses, monkeypatch):
     with pytest.raises(TimeoutError, match="rank agreement"):
         await composite._finish_weight_transfer(iter(()), None, time.monotonic() + 3)
     assert 0 < work.wait.call_args.kwargs["timeout"].total_seconds() <= 3
+
+    work.wait.return_value = True
+    params = iter([1, 2, 3])
     with pytest.raises(TimeoutError, match="deadline exceeded"):
-        await composite._finish_weight_transfer(iter(()), None, 0)
-    torch.distributed.all_reduce.assert_called_once()
+        await composite._finish_weight_transfer(params, None, 0)
+    assert list(params) == []
+    assert torch.distributed.all_reduce.call_count == 2
+    assert torch.distributed.all_reduce.call_args.args[0].item() == 1
+    assert work.wait.call_args.kwargs["timeout"].total_seconds() > 0
+
+    params = iter([1, 2, 3])
+
+    async def interrupted_send():
+        assert next(params) == 1
+        raise TimeoutError("sender expired")
+
+    with pytest.raises(TimeoutError, match="sender expired"):
+        await composite._finish_weight_transfer(params, interrupted_send, 0)
+    assert list(params) == []
+    assert torch.distributed.all_reduce.call_count == 3
+    assert torch.distributed.all_reduce.call_args.args[0].item() == 1
