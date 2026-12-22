@@ -111,9 +111,12 @@ artifact, then forwards it without dtype conversion. Follow the
 - **Network calls belong in the scorer**, not the manager — every `aiohttp` call in
   the repo is scorer-side. Managers only forward `reward_router_address` /
   `model_name` down.
-- **Cache models in module-level globals**, not per call: `pickscore` uses a global
-  plus an `asyncio.Queue` with one consumer; `hpsv3` uses a cached inferencer behind
-  a threading lock. Heavy top-level imports are the existing norm in those files.
+- **Cache models once**, not per call: bind model caches and `asyncio`
+  primitives lazily on a holder object or bounded `@lru_cache(maxsize=...)`
+  behind a `threading.Lock` — never instantiate `asyncio.Queue`/`Lock`/`Event`
+  at import time or introduce new bare mutable module containers or `global`
+  statements (`VO030`, `PLW0603`). Heavy top-level imports remain the existing
+  norm in those files.
 - `MultiVisualRewardManager` shares **one** `reward_router_address` across all
   sub-rewards — several distinct remote reward models are unsupported today.
 
