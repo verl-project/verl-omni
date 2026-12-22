@@ -270,6 +270,9 @@ def _asyncio_primitive_in_expr(
             if found is not None:
                 return found
         return None
+    if isinstance(expr, ast.GeneratorExp):
+        # Only the outermost iterable executes when creating a generator; elt/ifs/inner loops are deferred.
+        return _asyncio_primitive_in_expr(expr.generators[0].iter, module_aliases, symbol_aliases)
     if isinstance(expr, ast.Call):
         func = expr.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -279,10 +282,15 @@ def _asyncio_primitive_in_expr(
             return expr.lineno, symbol_aliases[func.id]
         elif isinstance(func, ast.Lambda):
             # Immediately invoked lambda (e.g. `(lambda: asyncio.Lock())()`) executes at import time.
-            for sub in (*_default_exprs(func.args), func.body, *expr.args, *(kw.value for kw in expr.keywords)):
+            for sub in (*_default_exprs(func.args), *expr.args, *(kw.value for kw in expr.keywords)):
                 found = _asyncio_primitive_in_expr(sub, module_aliases, symbol_aliases)
                 if found is not None:
                     return found
+            shadowed = _param_names(func.args)
+            body_mod = module_aliases - shadowed
+            body_sym = {k: v for k, v in symbol_aliases.items() if k not in shadowed}
+            if body_mod or body_sym:
+                return _asyncio_primitive_in_expr(func.body, body_mod, body_sym)
             return None
     for child in ast.iter_child_nodes(expr):
         if isinstance(child, ast.expr):
@@ -384,6 +392,10 @@ def _stmt_local_names(node: ast.AST) -> set[str]:
         }
     if isinstance(node, ast.ExceptHandler) and node.name:
         return {node.name}
+    if isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
+        return {node.name}
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return {node.rest}
     if isinstance(node, ast.Import | ast.ImportFrom):
         return {alias.asname or alias.name.split(".", 1)[0] for alias in node.names}
     return set()
@@ -635,7 +647,41 @@ def _quoted_annotation_refs(stmt: ast.stmt, name: str) -> bool:
     return False
 
 
+def _is_namespace_dict(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Call) and _attr_leaf(expr.func) in {"globals", "vars"}:
+        return True
+    return isinstance(expr, ast.Attribute) and expr.attr == "__dict__"
+
+
+def _has_dynamic_own_file_ref(tree: ast.Module, owner_stmt_ids: set[int], name: str) -> bool:
+    """Return True if *name* is accessed via own-file reflection or quoted annotations."""
+    dynamic_attr_calls = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+    for stmt in tree.body:
+        if id(stmt) in owner_stmt_ids or _is_all_assignment(stmt):
+            continue
+        if _quoted_annotation_refs(stmt, name):
+            return True
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Subscript) and _is_namespace_dict(node.value):
+                if isinstance(node.slice, ast.Constant) and node.slice.value == name:
+                    return True
+            elif isinstance(node, ast.Call):
+                is_attr_lookup = _attr_leaf(node.func) in dynamic_attr_calls
+                is_ns_get = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"get", "pop"}
+                    and _is_namespace_dict(node.func.value)
+                )
+                if is_attr_lookup or is_ns_get:
+                    for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                        if isinstance(arg, ast.Constant) and arg.value == name:
+                            return True
+    return False
+
+
 def _is_referenced_in_module(tree: ast.Module, owner_stmt_ids: set[int], name: str) -> bool:
+    if _has_dynamic_own_file_ref(tree, owner_stmt_ids, name):
+        return True
     for stmt in tree.body:
         if id(stmt) in owner_stmt_ids or _is_all_assignment(stmt):
             continue
@@ -646,8 +692,6 @@ def _is_referenced_in_module(tree: ast.Module, owner_stmt_ids: set[int], name: s
                 for arg in (*node.args, *(kw.value for kw in node.keywords)):
                     if isinstance(arg, ast.Constant) and arg.value == name:
                         return True
-        if _quoted_annotation_refs(stmt, name):
-            return True
     return False
 
 
@@ -962,7 +1006,13 @@ def _binding_candidate_rules(
         )
         rules.append(("VO031", msg))
 
-    eligible_inline = own_ref and binding_count == 1 and name not in mutated_or_reassigned and is_simple
+    eligible_inline = (
+        own_ref
+        and binding_count == 1
+        and name not in mutated_or_reassigned
+        and is_simple
+        and not _has_dynamic_own_file_ref(tree, owner_stmts, name)
+    )
     inline_scope = _single_inline_scope(tree, owner_stmts, name) if eligible_inline else None
     if in_config and is_exported and is_simple:
         if inline_scope is not None:

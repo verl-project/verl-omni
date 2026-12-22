@@ -2113,12 +2113,16 @@ def test_vo032_vo033_config_combined_diagnostic_and_prod_consumers(tmp_path: Pat
 
 def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> None:
     # Function-local asyncio import must not poison a module-level threading.Lock(),
-    # and a deferred default_factory lambda must not be treated as import-time execution.
+    # and deferred default_factory lambdas, generator expressions, and shadowed lambda params stay clean.
     clean_src = (
         "import asyncio\n"
+        "from asyncio import Lock as AsyncLock\n"
+        "import threading\n"
         "from dataclasses import dataclass, field\n"
         "from threading import Lock\n"
         "_LOCK = Lock()\n"
+        "_DEFERRED_GEN = (asyncio.Lock() for _ in range(2))\n"
+        "_SHADOWED_IIFE = (lambda AsyncLock: AsyncLock())(threading.Lock)\n"
         "@dataclass\n"
         "class Holder:\n"
         "    lock: asyncio.Lock = field(default_factory=lambda: asyncio.Lock())\n"
@@ -2128,14 +2132,16 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
     )
     assert list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(clean_src))) == []
 
-    # Eagerly evaluated lambda default argument, immediately invoked lambda, unaliased asyncio submodule import,
-    # nested subscript writes/mutations, multi-target assign/delete, and mutable comprehensions all trigger VO030.
+    # Eagerly evaluated lambda default argument, immediately invoked lambda, generator outer iterable,
+    # unaliased asyncio submodule import, nested subscript writes/mutations, multi-target assign/delete,
+    # and mutable comprehensions all trigger VO030.
     eager_and_nested_src = (
         "import asyncio\n"
         "import asyncio.exceptions\n"
         "from collections import defaultdict\n"
         "FACTORY = lambda lock=asyncio.Lock(): lock\n"
         "IMMEDIATE = (lambda: asyncio.Lock())()\n"
+        "GEN_ITER = (x for x in (asyncio.Lock(),))\n"
         "AFTER_SUBMOD = asyncio.Lock()\n"
         "_BY_KEY: defaultdict[str, list[int]] = defaultdict(list)\n"
         "_NESTED: dict[str, dict[str, int]] = {}\n"
@@ -2159,6 +2165,7 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
     assert flagged == {
         "FACTORY",
         "IMMEDIATE",
+        "GEN_ITER",
         "AFTER_SUBMOD",
         "_BY_KEY",
         "_NESTED",
@@ -2278,21 +2285,42 @@ def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config
     old_consts.rename(tmp_path / "verl_omni/utils/renamed_consts.py")
     # Consumer reuses alias `mod` across functions -> _SHARED_LIMIT stays alive.
     (tmp_path / "verl_omni/utils/shared_limits.py").write_text("_SHARED_LIMIT = 42\n", encoding="utf-8")
-    # Public non-_ constant without __all__, lookup tables, and top-level compound reassignments stay clean.
+    # Public non-_ constants without __all__, lookup tables, top-level compound/match reassignments,
+    # and dynamically reflected own-file constants stay clean.
     (tmp_path / "verl_omni/utils/safe_patterns.py").write_text(
         "from types import MappingProxyType\n"
         "PUBLIC_FACTOR = 28\n"
+        'PUBLIC_ENGINES = {"engine"}\n'
         '_RENAMES = {"a": "b", "c": "d"}\n'
         '_TABLE = MappingProxyType({"x": 1, "y": 2})\n'
         '_KEYS = ("k1", "k2")\n'
         "_HAS_EXT = False\n"
+        "_MATCH_CAP = 0\n"
+        "_REFLECTED = 32\n"
+        "_REFLECTED_DEFAULT = 64\n"
+        "_ONLY_DYNAMIC = 128\n"
         "try:\n"
         "    import math as _m\n"
         "    _HAS_EXT = bool(_m)\n"
         "except ImportError:\n"
         "    pass\n"
-        "def inspect(k: str) -> object:\n"
-        "    return PUBLIC_FACTOR, _RENAMES.get(k), _TABLE.get(k), k in _KEYS, _HAS_EXT\n",
+        "match 1:\n"
+        "    case _MATCH_CAP:\n"
+        "        pass\n"
+        "def inspect(k: str, limit: int = _REFLECTED_DEFAULT) -> object:\n"
+        "    return (\n"
+        "        PUBLIC_FACTOR,\n"
+        "        k in PUBLIC_ENGINES,\n"
+        "        _RENAMES.get(k),\n"
+        "        _TABLE.get(k),\n"
+        "        k in _KEYS,\n"
+        "        _HAS_EXT,\n"
+        "        _MATCH_CAP,\n"
+        "        _REFLECTED,\n"
+        "        limit,\n"
+        "    )\n"
+        "def reflect() -> tuple[object, object, object]:\n"
+        '    return globals()["_REFLECTED"], globals().get("_REFLECTED_DEFAULT"), globals()["_ONLY_DYNAMIC"]\n',
         encoding="utf-8",
     )
     # verl_omni/trainer/config/ is also covered by VO032 and VO033.
