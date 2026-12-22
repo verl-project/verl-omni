@@ -219,8 +219,9 @@ list. Each entry needs a string `class` and a positive integer `count`.
 
 Use a `verl_omni.trainer.main_diffusion_v1` recipe that produces one decoded
 image per sample. Replace its data paths and reward selection with these
-overrides. Remove any existing `reward.custom_reward_function.path` or
-`reward.reward_functions` overrides.
+overrides. Remove any existing `reward.custom_reward_function.path`,
+`reward.reward_functions`, `reward.scorers.*`, and `reward.models.*`
+overrides before adding the GenEval configuration below.
 
 ```bash
 "data.train_files=$HOME/data/geneval/sd3/train.parquet" \
