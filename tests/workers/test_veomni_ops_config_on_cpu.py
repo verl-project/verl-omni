@@ -245,12 +245,13 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     model = torch.nn.Module()
     model.dit = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2) for name in ("proj", "other")})
     model.dit.proj.child = torch.nn.Linear(2, 2, bias=False)
+    model.dit.wrapped = torch.nn.ModuleDict({"base_layer": torch.nn.Linear(2, 2)})
     model.dit.register_buffer("ids", torch.arange(2))
     peft = MagicMock()
     peft.get_base_model.return_value = model
     config = MagicMock()
     config.to_peft_dict.return_value = {"r": 2}
-    state = {"base_model.model.dit.other.lora_A.weight": torch.ones(2, 2)}
+    state = {"base_model.model.dit.wrapped.lora_A.weight": torch.ones(2, 2)}
     monkeypatch.setitem(
         sys.modules, "veomni.lora.state_dict", SimpleNamespace(get_lora_state_dict=lambda *a, **kw: state)
     )
@@ -258,6 +259,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     class Adapter(impl.DiffusionModelBase):
         @classmethod
         def veomni_export_weight_keys(cls, params, module):
+            assert not any(".base_layer." in key for key in params)
             return {k.removeprefix("dit."): v for k, v in params.items()}
 
     engine = object.__new__(impl.VeOmniDiffusionEngine)
@@ -266,7 +268,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     engine._adapter = Adapter
     engine._is_lora = True
     engine._is_offload_param = False
-    engine._fp32_modules = {"dit.proj"}
+    engine._fp32_modules = {"dit.proj", "dit.wrapped.base_layer"}
     engine._get_lora_model_and_config = lambda _: (peft, config)
     base, metadata = engine.get_per_tensor_param()
     assert metadata == {"r": 2}
@@ -276,10 +278,12 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
         "transformer.proj.child.weight": torch.bfloat16,
         "transformer.other.weight": torch.bfloat16,
         "transformer.other.bias": torch.bfloat16,
+        "transformer.wrapped.weight": torch.float32,
+        "transformer.wrapped.bias": torch.float32,
         "transformer.ids": torch.int64,
     }
     update, _ = engine.get_per_tensor_param(base_sync_done=True)
-    assert {k: v.dtype for k, v in update} == {"transformer.other.lora_A.weight": torch.bfloat16}
+    assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
 
 
 def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatch, diffusion_engine_module):

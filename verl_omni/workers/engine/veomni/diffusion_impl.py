@@ -693,7 +693,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return config.to_peft_dict()
 
     def _lora_per_tensor_param(self, base_sync_done: bool, adapter_name: str | None):
-        """Export adapter (or base) weights for a rollout LoRA sync, in PEFT on-disk key format."""
+        """Return PEFT adapter weights or base weights with original module paths for FP32 selection."""
         from veomni.lora.state_dict import get_lora_state_dict
 
         peft_model, lora_config = self._get_lora_model_and_config(adapter_name)
@@ -707,11 +707,8 @@ class VeOmniDiffusionEngine(BaseEngine):
                     f"adapter={adapter_name or 'default'!r}; the rollout would keep the previous policy."
                 )
         else:
-            # First sync ships base weights; strip the wrapper so keys match the plain transformer.
             params = {
-                name.replace(".base_layer", ""): param
-                for name, param in peft_model.get_base_model().state_dict().items()
-                if "lora_" not in name
+                name: param for name, param in peft_model.get_base_model().state_dict().items() if "lora_" not in name
             }
 
         return params, lora_config.to_peft_dict()
@@ -720,21 +717,27 @@ class VeOmniDiffusionEngine(BaseEngine):
         load_model_to_gpu(self.module, get_device_id())
 
         peft_config_dict = None
+        base_sync_done = kwargs.get("base_sync_done", False)
         if self._is_lora:
             params, peft_config_dict = self._lora_per_tensor_param(
-                base_sync_done=kwargs.get("base_sync_done", False),
+                base_sync_done=base_sync_done,
                 adapter_name=kwargs.get("adapter_name"),
             )
         else:
             params = self.module.state_dict()
 
         module = getattr(self.module, "_fsdp_wrapped_module", self.module)
-        export_keys = self._adapter.veomni_export_weight_keys
+
+        def export_keys(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            if self._is_lora and not base_sync_done:
+                weights = {name.replace(".base_layer.", "."): param for name, param in weights.items()}
+            return self._adapter.veomni_export_weight_keys(weights, module)
+
         fp32_keys = set()
         if self._fp32_modules:
             projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
-            fp32_keys.update(export_keys(projections, module))
-        params = export_keys(params, module)
+            fp32_keys.update(export_keys(projections))
+        params = export_keys(params)
 
         if self._is_offload_param:
             offload_model_to_cpu(self.module)
