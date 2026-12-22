@@ -206,11 +206,11 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 
 ## Diffusion Video and Audio Models
 
-### Cosmos3-Edge
+### Cosmos3 (Edge 4B & Nano 16B)
 
 | Property | Detail |
 |----------|--------|
-| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B; shared adapter package also inspects `Cosmos3-Nano` 16B and `Cosmos3-Super*` 64B) |
+| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B) and `nvidia/Cosmos3-Nano` (16B; shared adapter package also inspects `Cosmos3-Super*` 64B) |
 | **Architecture** | Mixture-of-Transformers (`Cosmos3OmniTransformer`, Nemotron/Qwen3 understanding backbone + generation DiT stream with 3D M-RoPE) |
 | **Modality** | Text → Image and Text + First-Frame Image → Video (`Cosmos3OmniPipeline` / `Cosmos3OmniDiffusersPipeline`) |
 | **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`) |
@@ -220,8 +220,10 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
-| FlowGRPO T2I LoRA (PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
-| FlowGRPO I2V LoRA (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+| FlowGRPO T2I LoRA — Edge 4B (PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+| FlowGRPO I2V LoRA — Edge 4B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+| FlowGRPO T2I LoRA — Nano 16B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_t2i_pickscore_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` on 80 GB) |
+| FlowGRPO I2V LoRA — Nano 16B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_i2v_videoalign_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` + offload on 80 GB) |
 
 See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, B200 convergence plots, and H100 parity notes.
 
