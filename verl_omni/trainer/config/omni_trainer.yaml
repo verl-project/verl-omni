@@ -108,6 +108,9 @@ trainer:
       # Optional maximum trajectory staleness in model versions; null disables this rule.
       max_staleness: null
 
+    # Bagel UND+GEN Co-RL (Joint-Training) sync trainer configuration.
+    bagel_corl_sync: {}
+
 
 # Config for the algorithm.
 algorithm:
@@ -132,6 +135,12 @@ algorithm:
 
   # Whether to normalize advantages using global standard deviation.
   global_std: true
+
+  # Bagel Co-RL GEN-lane override of norm_adv_by_std_in_grpo; null inherits it.
+  gen_norm_adv_by_std_in_grpo: null
+
+  # Per-group std floor for adv_estimator=grpo_std_floor: A = (r - mean) / max(std, floor).
+  adv_std_floor: 0.05
 
 
 # Distillation config. Overrides the top-level, loss, and teacher _target_ so

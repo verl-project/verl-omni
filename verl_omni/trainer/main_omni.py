@@ -406,8 +406,12 @@ def run_omni(config: DictConfig, task_runner_class: Any = None) -> None:
     if uses_v1_trainer(config):
         config.trainer.use_v1 = True
         if task_runner_class is None:
+            trainer_mode = OmegaConf.select(config, "trainer.v1.trainer_mode", default=None)
             task_runner_class = (
-                OmniTaskRunnerV1 if is_self_distillation_enabled(config.get("distillation")) else TaskRunnerV1
+                OmniTaskRunnerV1
+                if is_self_distillation_enabled(config.get("distillation"))
+                or trainer_mode not in (None, "sync", "colocate_async", "separate_async")
+                else TaskRunnerV1
             )
         launch_ray_task_runner(
             config,

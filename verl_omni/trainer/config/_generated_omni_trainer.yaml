@@ -492,6 +492,7 @@ actor_rollout_ref:
       freeze_language_model: true
       enable_tower_connector_lora: true
     model_type: omni_model
+    composite_mode: null
     architecture: null
     model_stage: thinker
     hf_config_name: null
@@ -952,6 +953,8 @@ algorithm:
   sample_source: online
   paired_preference: false
   global_std: true
+  gen_norm_adv_by_std_in_grpo: null
+  adv_std_floor: 0.05
 distillation:
   _target_: verl_omni.workers.config.omni.distillation.OmniDistillationConfig
   enabled: false
@@ -1100,6 +1103,7 @@ trainer:
       cooldown_steps: 20
       enable_nonfinite_grad: true
       max_staleness: null
+    bagel_corl_sync: {}
   ray_master_port_range: null
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
