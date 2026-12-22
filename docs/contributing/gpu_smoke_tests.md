@@ -256,7 +256,7 @@ contains `ci` (including the labels above):
 - `cpu_unit_tests.yml`
 - `sanity.yml`
 - `doc.yml`
-- `check-pr-title.yml`
+- `check-pr-format.yml` (PR title and description; also under `auto-lint`)
 
 So adding `ci-core` triggers both the core GPU smoke group and the CPU checks.
 

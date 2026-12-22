@@ -7,6 +7,7 @@ on:
       - v0.*
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -30,6 +31,7 @@ on:
     types: [labeled]
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -66,6 +68,7 @@ jobs:
     # Pushes to main and release branches run the full suite.
     if: >-
       github.repository_owner == 'verl-project' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.state == 'open') &&
       (github.event_name != 'pull_request' ||
        contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
        contains(github.event.pull_request.labels.*.name, 'ci-npu') ||
@@ -214,12 +217,23 @@ jobs:
 
   setup_runner:
     needs: [resolve_groups, npu_smoke]
-    if: always() && needs.resolve_groups.result != 'skipped'
+    # Report group-selection failures and smoke failures or timeouts (a timed-out
+    # shard has result 'cancelled' while the workflow itself is not cancelled).
+    if: >-
+      !cancelled() &&
+      (needs.resolve_groups.result == 'failure' || needs.npu_smoke.result != 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Check selected NPU smoke groups
+      - name: Report NPU smoke verdict
         env:
           GROUP_SELECTION_RESULT: ${{ needs.resolve_groups.result }}
           NPU_SMOKE_RESULT: ${{ needs.npu_smoke.result }}
         run: |
-          [[ "${GROUP_SELECTION_RESULT}" == 'success' && "${NPU_SMOKE_RESULT}" == 'success' ]]
+          [[ "${GROUP_SELECTION_RESULT}" == 'success' ]] || {
+            echo "::error::NPU smoke group selection ended with '${GROUP_SELECTION_RESULT}'."
+            exit 1
+          }
+          [[ "${NPU_SMOKE_RESULT}" == 'success' ]] || {
+            echo "::error::The NPU smoke job ended with '${NPU_SMOKE_RESULT}'; see its failed or timed-out matrix shard."
+            exit 1
+          }

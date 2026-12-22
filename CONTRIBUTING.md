@@ -50,6 +50,11 @@ baseline semantics, and checker regression command.
 The test workflows start only after a maintainer applies a CI label such as
 `ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
 
+The `check_pr_format` workflow checks the PR title and description on every
+push, edit or label once a pull request carries `auto-lint` or a CI label.
+Keep every section of the PR template and write `N/A` where a section does
+not apply.
+
 ## Testing
 
 Our test suites run on GitHub Actions. Check these [workflows](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) for details.

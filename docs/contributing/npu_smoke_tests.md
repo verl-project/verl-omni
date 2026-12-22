@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/18/2026.
+Last updated: 12/21/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -385,3 +385,13 @@ full CI. A failed job does not cancel the other selected job.
 Every nonzero test exit, including native abort 134 after a pytest or training
 completion message, remains a failure. Keep the raw exit code and full log
 when reporting a failed run.
+
+A `run_test` command that exits `0` can still hide a broken rollout: the V1
+agent loops log the session error (`Session failed for uid=...` or
+`Error in _run_prompt ...`) and let the replay buffer pad or refill the prompt
+group. `run_test` scans each test log with
+[`check_gpu_smoke_log.py`](../../tests/gpu_smoke/check_gpu_smoke_log.py) and
+reports `FAIL ... exit=0 log_guard=1` when it finds such a line. Parallel
+shards write child output to files, so after a failed shard the parallel runner
+prints each failed group's `summary.log` and the last 300 lines of every failed
+test log into the job log; the artifact holds the full files.

@@ -70,9 +70,6 @@ __all__ = [
     "StableDiffusion3DiffusersPipelineWithLogProb",
 ]
 
-_TRANSFORMER_PREFIX = "transformer."
-_MODULE_NAMES = ("transformer", "vae", "text_encoder", "text_encoder_2", "text_encoder_3")
-
 
 def _extra(extra_args: dict, key: str, default: Any) -> Any:
     value = extra_args.get(key)
@@ -104,7 +101,7 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
                 f"{type(pipe.scheduler).__name__}."
             )
         # Registered as submodules so the loader's ``.to(device)`` and module discovery see them.
-        for name in _MODULE_NAMES:
+        for name in ("transformer", "vae", "text_encoder", "text_encoder_2", "text_encoder_3"):
             module = getattr(pipe, name, None)
             if isinstance(module, nn.Module):
                 setattr(self, name, module)
@@ -149,9 +146,10 @@ class DiffusersRolloutPipeline(DiffusersAdapterPipeline):
         """
         targets = dict(self.transformer.named_parameters())
         targets.update(self.transformer.named_buffers())
+        transformer_prefix = "transformer."
         copies = []
         for name, tensor in weights:
-            target = targets.get(name[len(_TRANSFORMER_PREFIX) :]) if name.startswith(_TRANSFORMER_PREFIX) else None
+            target = targets.get(name[len(transformer_prefix) :]) if name.startswith(transformer_prefix) else None
             if target is None:
                 raise KeyError(f"Synced weight {name!r} has no matching transformer parameter.")
             if target.shape != tensor.shape:
