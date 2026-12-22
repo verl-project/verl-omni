@@ -498,7 +498,13 @@ def frozen_grouped_mm_experts_forward(
     if can_use_fast_path:
         if not torch.is_grad_enabled():
             if _can_use_vllm_fused_experts(hidden_states):
-                return fused_experts(hidden_states, gate_up_proj, down_proj, top_k_index, top_k_weights)
+                return fused_experts(
+                    hidden_states.contiguous(),
+                    gate_up_proj,
+                    down_proj,
+                    top_k_index.contiguous(),
+                    top_k_weights.contiguous(),
+                )
             return _FrozenGroupedMMMoE.apply(hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj)
         if not gate_up_proj.requires_grad and not down_proj.requires_grad:
             return _FrozenGroupedMMMoE.apply(hidden_states, top_k_index, top_k_weights, gate_up_proj, down_proj)

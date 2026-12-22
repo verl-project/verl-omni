@@ -91,20 +91,31 @@ def test_frozen_grouped_mm_matches_fp32_reference_at_thinker_shapes():
 
 
 def test_frozen_grouped_mm_no_grad_uses_vllm_fused_experts_on_gpu():
-    pytest.importorskip("vllm")
     tokens = 256
     qwen3_omni.register_frozen_grouped_mm_experts()
     experts = _experts("frozen_grouped_mm", torch.bfloat16, freeze=True)
     hidden_states, top_k_index, top_k_weights = _routing(tokens, torch.bfloat16)
+    if not qwen3_omni._can_use_vllm_fused_experts(hidden_states):
+        pytest.skip("requires vLLM fused_experts fast path")
+
+    non_contiguous_hidden = hidden_states.detach().t().contiguous().t()
+    non_contiguous_index = top_k_index.t().contiguous().t()
+    non_contiguous_weights = top_k_weights.detach().t().contiguous().t()
+    assert not non_contiguous_hidden.is_contiguous()
+    assert not non_contiguous_index.is_contiguous()
+    assert not non_contiguous_weights.is_contiguous()
 
     with torch.no_grad():
         out = experts(hidden_states, top_k_index, top_k_weights)
+        non_contiguous_out = experts(non_contiguous_hidden, non_contiguous_index, non_contiguous_weights)
         kernel = qwen3_omni.fused_experts(
             hidden_states, experts.gate_up_proj, experts.down_proj, top_k_index, top_k_weights
         )
 
     assert not out.requires_grad
+    assert not non_contiguous_out.requires_grad
     assert torch.equal(out, kernel)
+    assert torch.equal(non_contiguous_out, kernel)
 
 
 def test_frozen_grouped_mm_reduces_saved_activation_memory_vs_grouped_mm():

@@ -229,6 +229,40 @@ def test_frozen_grouped_mm_no_grad_dispatches_to_vllm_fused_experts_when_availab
     assert out_fallback.shape == hidden.shape
 
 
+def test_frozen_grouped_mm_no_grad_makes_non_contiguous_inputs_contiguous_for_vllm(monkeypatch):
+    qwen3_omni.register_frozen_grouped_mm_experts()
+    experts = _build_experts("frozen_grouped_mm", dtype=torch.bfloat16, freeze_experts=True)
+    hidden, top_k_index, top_k_weights = _routing(
+        dtype=torch.bfloat16, requires_grad_hidden=False, requires_grad_weights=False
+    )
+    non_contiguous_hidden = hidden.t().contiguous().t()
+    non_contiguous_index = top_k_index.t().contiguous().t()
+    non_contiguous_weights = top_k_weights.t().contiguous().t()
+    assert not non_contiguous_hidden.is_contiguous()
+    assert not non_contiguous_index.is_contiguous()
+    assert not non_contiguous_weights.is_contiguous()
+
+    calls = []
+
+    def fake_fused_experts(h, gate_up, down, idx, weights):
+        calls.append((h, gate_up, down, idx, weights))
+        return h + 3.0
+
+    monkeypatch.setattr(qwen3_omni, "fused_experts", fake_fused_experts)
+    monkeypatch.setattr(qwen3_omni, "_can_use_vllm_fused_experts", lambda _h: True)
+    with torch.no_grad():
+        out = experts(non_contiguous_hidden, non_contiguous_index, non_contiguous_weights)
+
+    assert len(calls) == 1
+    assert calls[0][0].is_contiguous()
+    assert calls[0][3].is_contiguous()
+    assert calls[0][4].is_contiguous()
+    assert torch.equal(calls[0][0], hidden)
+    assert torch.equal(calls[0][3], top_k_index)
+    assert torch.equal(calls[0][4], top_k_weights)
+    assert torch.equal(out, hidden + 3.0)
+
+
 @pytest.mark.parametrize(
     "enabler,expected_impl",
     [

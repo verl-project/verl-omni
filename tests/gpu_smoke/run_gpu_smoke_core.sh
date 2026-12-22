@@ -55,4 +55,8 @@ run_test 10 "Qwen3-Omni vLLM fused MoE experts" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -s tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py
 
+run_test 11 "Qwen3-Omni frozen grouped_mm MoE experts" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -s tests/models/test_qwen3_omni_frozen_grouped_mm_gpu.py
+
 gpu_smoke_summary
