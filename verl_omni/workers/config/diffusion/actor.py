@@ -176,8 +176,10 @@ class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
+    # Preserve the diffusion engine's AdamW defaults when no recipe overrides them.
+    betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    fused: bool = False
+    fused: bool = True
 
     def __post_init__(self):
         super().__post_init__()
