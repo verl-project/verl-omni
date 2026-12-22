@@ -31,7 +31,6 @@ from verl_omni.trainer.training_watchdog import nonnegative_int
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-_DEFAULT_RAY_NSIGHT_LOG_DIR = "/tmp/ray/session_latest/logs/nsight"
 _IN_STEP_PHASES = (
     "feed",
     "gen",
@@ -50,7 +49,6 @@ _IN_STEP_PHASES = (
 )
 _POST_STEP_PHASES = ("save_checkpoint", "update_weights", "testing")
 _POST_STEP_METRICS = tuple(f"timing_s/{phase}" for phase in _POST_STEP_PHASES)
-_MAINTENANCE_METRICS = ("timing_s/save_checkpoint", "timing_s/testing")
 _ROLLOUT_REFILL_METRICS = (
     "training/rollout_failure/refill_rounds",
     "training/rollout_failure/evicted_samples",
@@ -67,7 +65,6 @@ _WORKLOAD_COUNTS = (
     "max_response_length",
     "parameter_sync_step",
 )
-_TRAINER_TYPES = ("policy_gradient", "direct_preference")
 
 
 @dataclass(frozen=True)
@@ -146,7 +143,7 @@ def _workload_fingerprint(workload: Mapping[str, object]) -> dict[str, int | str
             if 0 < count < 2**63:
                 fingerprint[key] = count
     trainer_type = workload.get("trainer_type")
-    if isinstance(trainer_type, str) and trainer_type in _TRAINER_TYPES:
+    if isinstance(trainer_type, str) and trainer_type in ("policy_gradient", "direct_preference"):
         fingerprint["trainer_type"] = trainer_type
     return fingerprint
 
@@ -248,7 +245,8 @@ class PerfProfilerTrigger:
         ):
             self.current_window.clear()
             return PerfTriggerDecision(step, "insufficient_evidence", "rollout_failure_refill_step")
-        if maintenance or any(key in metrics and metrics[key] is not None for key in _MAINTENANCE_METRICS):
+        maintenance_metrics = ("timing_s/save_checkpoint", "timing_s/testing")
+        if maintenance or any(key in metrics and metrics[key] is not None for key in maintenance_metrics):
             self.current_window.clear()
             return PerfTriggerDecision(step, "insufficient_evidence", "non_comparable_maintenance_step")
         if profiled or step == pending:
@@ -391,7 +389,7 @@ def _ray_nsight_log_dir() -> str:
     except ModuleNotFoundError as exc:
         if exc.name != "nvtx":
             raise
-        return _DEFAULT_RAY_NSIGHT_LOG_DIR
+        return "/tmp/ray/session_latest/logs/nsight"
     return RAY_NSIGHT_LOG_DIR
 
 

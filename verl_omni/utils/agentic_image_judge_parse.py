@@ -20,10 +20,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-# Discrete facet grid. Continuous VLM scores are snapped to nearest level
-# (ties → lower value) so good_enough flips only across 0.2 boundaries.
-_SCORE_GRID: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
-
 _CORRECTNESS_KEYS = (
     "subject_entities",
     "attributes",
@@ -108,7 +104,10 @@ def snap_score(value: Any, default: float = 0.0) -> float:
         return 1.0
     if v >= 0.9:
         return 0.8
-    return min(_SCORE_GRID, key=lambda g: (abs(g - v), g))
+    # Discrete facet grid. Continuous VLM scores are snapped to nearest level
+    # (ties -> lower value) so good_enough flips only across 0.2 boundaries.
+    score_grid: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    return min(score_grid, key=lambda g: (abs(g - v), g))
 
 
 def _mean_scores(scores: dict[str, float]) -> float:

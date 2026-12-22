@@ -35,15 +35,13 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-__all__ = ["DIMS", "REWARD_COMPONENTS", "compute_score"]
+__all__ = ["compute_score"]
 
 DIMS = ("reflect", "plan", "format", "tool", "result")
 REWARD_COMPONENTS = tuple(f"reward_{name}" for name in (*DIMS, "done", "tool_call"))
-TASK_TYPES = ("reflect", "plan")
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL)
 JUDGE_STATUS_RE = re.compile(r"^[ \t]*agentic_judge[ \t]+([^\r\n]*)$", re.IGNORECASE | re.MULTILINE)
-JUDGE_OBS_HEADER = "VL judge on the last generated image"
 TOOL_OBS_LINE_RE = re.compile(
     r"(?im)^(?!.*\bReflection\s*:).*\b("
     r"agentic_tool|agentic_reflect|agentic_judge|"
@@ -560,7 +558,7 @@ def trusted_judges(observations: Iterable[ToolObservation]) -> list[JudgeHit]:
             continue
         window = observation.content
         statuses = JUDGE_STATUS_RE.findall(window)
-        if len(statuses) != 1 or JUDGE_OBS_HEADER not in window:
+        if len(statuses) != 1 or "VL judge on the last generated image" not in window:
             continue
         status = statuses[0].lower().split()
         if any(
@@ -786,7 +784,7 @@ def require_task_type(ground_truth: Mapping[str, Any], extra_info: Mapping[str, 
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
     task_type = str(raw).strip()
-    return task_type if task_type in TASK_TYPES else None
+    return task_type if task_type in ("reflect", "plan") else None
 
 
 def expected_num_images(ground_truth: Mapping[str, Any], extra_info: Mapping[str, Any]) -> int:

@@ -463,9 +463,6 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
     }
 )
 
-# "fake" is TDM's trainable fake-score adapter; "ema" covers EMA snapshots.
-KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference", "ema", "fake")
-
 
 @dataclass(frozen=True)
 class LoRASettings:
@@ -563,10 +560,12 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
     "default" is the trained policy and must be the primary adapter; a config
     listing e.g. ["old", "default"] must not silently promote "old" to primary.
     """
+    # "fake" is TDM's trainable fake-score adapter; "ema" covers EMA snapshots.
+    known_policy_states = ("default", "old", "reference", "moving_reference", "ema", "fake")
     adapters: list[str] = []
     for adapter in value or ():
-        if adapter not in KNOWN_POLICY_STATES:
-            raise ValueError(f"Unknown policy state adapter {adapter!r}; expected one of {list(KNOWN_POLICY_STATES)}.")
+        if adapter not in known_policy_states:
+            raise ValueError(f"Unknown policy state adapter {adapter!r}; expected one of {list(known_policy_states)}.")
         if adapter not in adapters:
             adapters.append(adapter)
     return ("default", *(adapter for adapter in adapters if adapter != "default"))
