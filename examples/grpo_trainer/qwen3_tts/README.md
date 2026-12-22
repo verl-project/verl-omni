@@ -145,9 +145,10 @@ human listening evaluation.
 
 The CI-oriented wrapper at
 [`tests/special_e2e/run_qwen3_tts_grpo_smoke.sh`](../../../tests/special_e2e/run_qwen3_tts_grpo_smoke.sh)
-creates deterministic fixtures, uses an in-process CPU duration reward, and runs
-two updates with a pinned tiny-random checkpoint rebuilt for the 16-codebook
-actor contract.
+creates deterministic fixtures and runs two updates with a pinned tiny-random
+checkpoint rebuilt for the 16-codebook actor contract. The CPU reward adds
+waveform power in decibels to duration in seconds so equal-length rollouts
+can receive different scores.
 
 ## Hindi SFT-LoRA recipe
 
