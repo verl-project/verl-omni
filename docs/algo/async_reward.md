@@ -56,49 +56,32 @@ idle time inside the rollout/reward phase.
 
 ## Quickstart
 
-Run the async reward example:
+The V1 SD3.5 FlowGRPO OCR recipe uses two actor/rollout GPUs and one dedicated
+GPU for a resident named judge. Compare the default streaming run with batch scoring.
 
 ```bash
-bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_async_reward.sh
+recipe=examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh
+bash "$recipe"
+bash "$recipe" reward.streaming.enabled=false
 ```
 
-The example uses four GPUs for actor/rollout and one GPU for reward inference:
-
-```bash
-NUM_GPUS_ACTOR_ROLLOUT=4
-NUM_GPUS_REWARD=1
-ROLLOUT_TP=1
-REWARD_TP=1
-```
-
-The key overrides are:
-
-```bash
-reward.num_workers=$((NUM_GPUS_REWARD / REWARD_TP))
-reward.reward_model.enable=True
-reward.reward_model.model_path=$reward_model_name
-reward.reward_model.rollout.name=$REWARD_ENGINE
-reward.reward_model.enable_resource_pool=True
-reward.reward_model.nnodes=1
-reward.reward_model.n_gpus_per_node=$NUM_GPUS_REWARD
-reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP
-reward.custom_reward_function.path=$reward_function_path
-reward.custom_reward_function.name=compute_score_ocr
-```
+The recipe binds `reward.scorers.ocr` to `reward.models.ocr` by name.
+`reward.models.ocr.backend=engine` selects managed inference and
+`reward.models.ocr.offload=false` keeps the judge available during rollout.
+`reward.reward_model.enable_resource_pool=true` sets aside the reward GPU.
+Leave `reward.reward_model.enable=false` when using named models.
 
 ## Config reference
 
-The most important settings live under `reward`:
-
 | Config | Meaning |
 | --- | --- |
-| `reward.reward_model.enable=True` | Enables model-backed reward computation. |
-| `reward.reward_model.enable_resource_pool=True` | Allocates a separate Ray resource pool for reward-model workers. This is the setting that enables reward computation to run on dedicated GPUs. |
+| `reward.reward_model.enable=True` | Enables the legacy single reward model. |
+| `reward.reward_model.enable_resource_pool=True` | Allocates a dedicated Ray resource pool for reward workers. |
 | `reward.reward_model.n_gpus_per_node` / `reward.reward_model.nnodes` | Size of the reward-model resource pool. |
 | `reward.num_workers` | Number of reward-loop workers. Usually set to `NUM_GPUS_REWARD / REWARD_TP`. |
 | `reward.reward_model.rollout.tensor_model_parallel_size` | Tensor-parallel size for reward-model inference. Increase this when the reward model does not fit on one GPU. |
-| `reward.reward_model.rollout.response_length` | Output budget of a generative judge: the visual reward managers forward it to the scorer as `max_tokens`, and the server uses it as the default `max_new_tokens`. When it is unset the scorer's own default applies. The inherited default of 2048 is sized for reasoning judges; OCR transcription needs a few dozen tokens, and a small VLM judge occasionally falls into a repetition loop that runs to the limit at single-sequence decode speed, so the V1 OCR recipes set 256; the quickstart script above does not set it and inherits 2048. The OCR scorer raises on a ground truth that needs more tokens than the budget. |
-| `reward.custom_reward_function.path` / `name` | Reward function used by the reward manager. It may be a normal function or an `async def` coroutine. |
+| `reward.reward_model.rollout.response_length` | Token budget for a generative judge. The scorer receives `max_tokens` and the server defaults to the same `max_new_tokens`. The OCR recipe sets `reward.models.ocr.rollout.response_length=256` to cap repetitive decoding. OCR rejects references that exceed the budget. |
+| `reward.custom_reward_function.path` / `name` | Legacy custom reward function. Use `reward.scorers` for named visual rewards. |
 | `reward.reward_manager.name` / `module.path` | Optional reward manager override, for example `MultiVisualRewardManager` when combining multiple rewards. |
 
 The base reward config documents these fields in
@@ -130,7 +113,7 @@ if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
 
 ## Profiling the reward servers
 
-The reward-model servers support the same per-server torch profiler as the actor
+The legacy single-model servers support the same per-server torch profiler as the actor
 rollout servers, enabled via `reward.reward_model.rollout.profiler.*` (see the
 [profiler guide](../perf/profiler.md) for the recipe). The trainer profiles the
 phase where the servers actually score: with async reward that is the generation

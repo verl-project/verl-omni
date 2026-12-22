@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/17/2026
+Last updated: 12/21/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -43,6 +43,14 @@ optimizer updates, expert-parallel weight export, and full-weight synchronizatio
 to the rollout workers. Qwen-Image also passed its full-parameter engine check
 and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
 checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
+
+## VeOmni diffusion optimizer
+
+The diffusion engine passes `actor_rollout_ref.actor.optim.betas`, `eps` and
+`fused` to AdamW. The defaults (`[0.9, 0.95]`, `1e-8` and `true`) preserve
+the previous runtime settings. Recipes that already set these fields now
+use their overrides. For example, set `actor_rollout_ref.actor.optim.fused=false`
+to disable fused AdamW for the actor.
 
 ## Qwen3-Omni Thinker kernel dependencies
 
