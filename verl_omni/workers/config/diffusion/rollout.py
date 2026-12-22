@@ -99,7 +99,7 @@ class DiffusionPipelineConfig(BaseConfig):
     cfg_img_scale: float = 1.0
     cfg_renorm_type: str = "global"
     cfg_renorm_min: float = 0.0
-    cfg_interval: Optional[list[float]] = None
+    cfg_interval: list[float] = field(default_factory=lambda: [0.0, 1.0])
 
 
 @dataclass

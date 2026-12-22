@@ -1386,8 +1386,9 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             if composite_hooks is not None and composite_hooks.prepare_step_loss_inputs is not None:
                 data = composite_hooks.prepare_step_loss_inputs(self, micro_batch, step)
             else:
-                advantages = micro_batch["advantages"]
-                loss_inputs = {"advantages": advantages[:, step] if advantages.ndim == 2 else advantages}
+                loss_inputs = {}
+                if (advantages := micro_batch.get("advantages", None)) is not None:
+                    loss_inputs["advantages"] = advantages[:, step] if advantages.ndim == 2 else advantages
                 if micro_batch.get("old_log_probs", None) is not None:
                     loss_inputs["old_log_probs"] = micro_batch["old_log_probs"][:, step]
                 data = tu.get_tensordict(loss_inputs)

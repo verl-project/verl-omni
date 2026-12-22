@@ -1653,3 +1653,15 @@ async def test_http_drains_and_stays_closed_after_reset_refusal(request_level_se
     assert send.await_args_list[0].args[0]["status"] == 503
     await gate({"type": "websocket"}, None, send)
     assert send.await_args.args[0]["type"] == "websocket.close"
+
+
+async def test_quiesce_blocks_direct_traffic(request_level_server):
+    server = request_level_server
+    server._submission_paused = True
+    app, send = AsyncMock(), AsyncMock()
+    gate = server._publication_gate(app)
+    await gate({"type": "http"}, None, send)
+    assert send.await_args_list[0].args[0]["status"] == 503
+    await gate({"type": "websocket"}, None, send)
+    send.assert_awaited_with({"type": "websocket.close", "code": 1013})
+    app.assert_not_awaited()

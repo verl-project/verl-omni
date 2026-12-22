@@ -300,6 +300,14 @@ def _normalize_rollout_logging_level() -> None:
 # TODO (mike): drop these wrappers once vllm-omni's serve CLI accepts plain
 # argparse subparsers (it only recognizes TrackingArgumentParser, while
 # verl's launcher builds the rollout CLI with FlexibleArgumentParser).
+class _ServeParser(TrackingArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        tracked, rest = super().parse_known_args(args, namespace)
+        # argparse merges the subparser result through vars(), which unwraps TrackingNamespace.
+        tracked.unfiltered_ns.explicit_keys = tracked.explicit_keys
+        return tracked, rest
+
+
 class _TrackingSubparsers:
     """Create tracking parsers from a plain argparse subparsers action."""
 
@@ -311,7 +319,7 @@ class _TrackingSubparsers:
         # and register the tracking parser here instead.
         kwargs.pop("parser_class", None)
         kwargs.setdefault("prog", f"{self._subparsers._prog_prefix} {name}")
-        parser = TrackingArgumentParser(**kwargs)
+        parser = _ServeParser(**kwargs)
         self._subparsers._name_parser_map[name] = parser
         return parser
 
@@ -445,6 +453,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         return "vLLM-Omni CLI"
 
     def _preprocess_engine_kwargs(self, engine_kwargs: dict) -> None:
+        self._explicit_engine_keys = {key.replace("-", "_") for key in engine_kwargs}
         self._generate_strategy.preprocess_engine_kwargs(engine_kwargs)
 
     # -----------------------------------------------------------------------
@@ -469,7 +478,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         engine_args = _drop_defaulted_engine_args(
             engine_args,
             deploy_config=getattr(args, "deploy_config", None),
-            explicit_keys=getattr(args, "explicit_keys", ()),
+            explicit_keys=getattr(self, "_explicit_engine_keys", getattr(args, "explicit_keys", ())),
         )
         # This rollout setting is explicit even when its value matches the
         # OmniEngineArgs default, so restore it after default filtering.
@@ -660,7 +669,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         async def gated(scope, receive, send):
             if scope["type"] not in {"http", "websocket"}:
                 return await app(scope, receive, send)
-            if getattr(self, "_weights_unavailable", False):
+            if getattr(self, "_weights_unavailable", False) or getattr(self, "_submission_paused", False):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1013})
                 else:
@@ -718,7 +727,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         finally:
             self._publishing_weights = False
 
-    async def set_global_steps(self, global_steps: int):
+    async def set_global_steps(self, global_steps: int | None):
         if global_steps != self.global_steps:
             await self._invalidate_policy_caches()
         await super().set_global_steps(global_steps)

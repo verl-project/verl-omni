@@ -264,7 +264,7 @@ def test_validation_reclaims_rollout_only_for_colocated_reward(monkeypatch, scen
     if scenario == "drain_timeout":
         with pytest.raises(TimeoutError, match="drain timed out"):
             trainer._compute_validation_reward(data)
-        assert events == ["remove", "drain"]
+        assert events == ["remove", "drain", "resume", "add"]
     else:
         assert trainer._compute_validation_reward(data) is data
         expected = ["remove", "drain", "sleep", "reward", *(["wake"] if free_cache else []), "resume", "add"]

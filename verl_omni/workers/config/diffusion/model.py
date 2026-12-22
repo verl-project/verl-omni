@@ -225,7 +225,12 @@ class DiffusionModelConfig(BaseConfig):
     # Trainable AR config
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 
+    def _validate_optimizer_mode(self):
+        if self.corl_no_optimizer_step and not self.composite_mode:
+            raise ValueError("corl_no_optimizer_step requires composite_mode")
+
     def __post_init__(self):
+        self._validate_optimizer_mode()
         import_external_libs(self.external_lib)
 
         valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}

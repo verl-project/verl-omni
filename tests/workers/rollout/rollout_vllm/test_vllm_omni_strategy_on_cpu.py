@@ -1718,6 +1718,9 @@ def test_drop_defaulted_engine_args_treats_cli_none_as_unset():
     for command in server_module._TrackingCliModule(serve).cmd_init():
         command.subparser_init(subparsers).set_defaults(dispatch_function=command.cmd)
     parsed = parser.parse_args(args=["serve", "."])
+    assert "max_num_seqs" not in parsed.explicit_keys
+    override = parser.parse_args(args=["serve", ".", "--max-num-seqs", "32"])
+    assert "max_num_seqs" in override.explicit_keys
     parsed.model = parsed.model_tag
 
     engine_args = asdict(OmniEngineArgs.from_cli_args(parsed))

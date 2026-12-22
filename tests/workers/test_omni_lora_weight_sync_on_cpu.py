@@ -122,14 +122,12 @@ def test_lora_fast_path_stamps_global_steps_and_clears_kv_cache():
     worker.rollout.server_handle.set_global_steps.remote.assert_awaited_once_with(7)
 
 
-def test_lora_fast_path_skips_stamp_when_global_steps_none():
-    # Mirrors ServerAdapter.update_weights: cache reset still happens, but no
-    # stamp is written for an unknown step (never write a fabricated version).
+def test_lora_fast_path_clears_previous_stamp_when_global_steps_none():
     worker = _fast_path_worker()
     _run_update(worker, global_steps=None)
 
     worker.rollout.server_handle.clear_kv_cache.remote.assert_awaited_once()
-    worker.rollout.server_handle.set_global_steps.remote.assert_not_awaited()
+    worker.rollout.server_handle.set_global_steps.remote.assert_awaited_once_with(None)
 
 
 def test_lora_fast_path_stamp_gated_to_rollout_rank_zero():

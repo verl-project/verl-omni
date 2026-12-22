@@ -73,3 +73,12 @@ def test_actor_diffusion_config_is_normalized_at_construction(strategy):
     actor = cls(**args, diffusion_loss={"clip_ratio": 0.02})
     assert isinstance(actor.diffusion_loss, DiffusionLossConfig)
     assert actor.diffusion_loss.clip_ratio == 0.02
+
+
+def test_diffusion_config_defaults_and_frozen_policy():
+    from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
+    from verl_omni.workers.config.diffusion.rollout import DiffusionPipelineConfig
+
+    with pytest.raises(ValueError, match="requires composite_mode"):
+        DiffusionModelConfig(corl_no_optimizer_step=True)
+    assert DiffusionPipelineConfig().cfg_interval == [0.0, 1.0]
