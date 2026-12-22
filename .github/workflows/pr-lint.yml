@@ -15,16 +15,9 @@ permissions:
   contents: read
 
 jobs:
-  open_pull_request:
-    # A labeled or edited event on a merged pull request has no merge ref, so the
-    # base..head range the dependent jobs check cannot be resolved.
-    if: github.event.pull_request.state == 'open'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Pull request is open."
-
   comment-cleanup:
-    needs: open_pull_request
+    # Merged or closed pull requests have no merge ref for base..head checks.
+    if: github.event.pull_request.state == 'open'
     name: code-quality commit check
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -40,17 +33,17 @@ jobs:
         run: python3 tests/special_sanity/check_comment_cleanup.py "$BASE_SHA" "$HEAD_SHA"
 
   lint:
-    needs: open_pull_request
     # No job concurrency: duplicate runs for one head (a push followed by an
     # edit, or approving a fork PR's pending runs) must each report a result.
     if: >-
-      inputs.bypass_label_gate == true ||
-      github.event.action == 'edited' ||
-      (github.event.action == 'labeled' &&
-       (github.event.label.name == 'auto-lint' ||
-        github.event.label.name == 'ready-for-ci')) ||
-      (github.event.action != 'labeled' &&
-       contains(github.event.pull_request.labels.*.name, 'auto-lint'))
+      github.event.pull_request.state == 'open' &&
+      (inputs.bypass_label_gate == true ||
+       github.event.action == 'edited' ||
+       (github.event.action == 'labeled' &&
+        (github.event.label.name == 'auto-lint' ||
+         github.event.label.name == 'ready-for-ci')) ||
+       (github.event.action != 'labeled' &&
+        contains(github.event.pull_request.labels.*.name, 'auto-lint')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

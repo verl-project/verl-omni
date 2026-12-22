@@ -15,8 +15,11 @@ permissions:
 
 jobs:
   check_pr_format:
-    # Same opt-in as the other PR checks: no label, no run.
-    if: contains(github.event.pull_request.labels.*.name, 'auto-lint') || contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
+    # Same opt-in as the other PR checks: closed or unlabelled PRs do not run.
+    if: >-
+      github.event.pull_request.state == 'open' &&
+      (contains(github.event.pull_request.labels.*.name, 'auto-lint') ||
+       contains(join(github.event.pull_request.labels.*.name, ','), 'ci'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:

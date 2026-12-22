@@ -7,6 +7,7 @@ on:
       - v0.*
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -30,6 +31,7 @@ on:
     types: [labeled]
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -215,16 +217,23 @@ jobs:
 
   setup_runner:
     needs: [resolve_groups, npu_smoke]
-    # Report the smoke verdict only when the smoke job ran; a cancelled or skipped
-    # smoke job already carries its own cause (concurrency cancel, pr_lint).
-    if: always() && (needs.npu_smoke.result == 'success' || needs.npu_smoke.result == 'failure')
+    # Report group-selection failures and smoke failures or timeouts (a timed-out
+    # shard has result 'cancelled' while the workflow itself is not cancelled).
+    if: >-
+      !cancelled() &&
+      (needs.resolve_groups.result == 'failure' || needs.npu_smoke.result != 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Report NPU smoke verdict
         env:
+          GROUP_SELECTION_RESULT: ${{ needs.resolve_groups.result }}
           NPU_SMOKE_RESULT: ${{ needs.npu_smoke.result }}
         run: |
+          [[ "${GROUP_SELECTION_RESULT}" == 'success' ]] || {
+            echo "::error::NPU smoke group selection ended with '${GROUP_SELECTION_RESULT}'."
+            exit 1
+          }
           [[ "${NPU_SMOKE_RESULT}" == 'success' ]] || {
-            echo "::error::The NPU smoke job ended with '${NPU_SMOKE_RESULT}'; see its failed matrix shard."
+            echo "::error::The NPU smoke job ended with '${NPU_SMOKE_RESULT}'; see its failed or timed-out matrix shard."
             exit 1
           }

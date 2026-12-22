@@ -138,7 +138,7 @@ jobs:
           # Nightly timings are only comparable against a recent baseline; artifacts live 90 days.
           baseline_created_at="$(printf '%s' "${artifact_row}" | awk '{ print $1 }')"
           baseline_age_days=$(( ($(date -u +%s) - $(date -u -d "${baseline_created_at}" +%s)) / 86400 ))
-          if (( baseline_age_days > 28 )); then
+          if [ "${RUN_MODE}" = "nightly" ] && (( baseline_age_days > 28 )); then
             echo "::warning::${BASELINE_ARTIFACT_NAME} artifact ${artifact_id} is ${baseline_age_days} days old; refresh it with workflow_dispatch mode=baseline."
           fi
 

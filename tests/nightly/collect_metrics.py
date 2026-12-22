@@ -276,7 +276,9 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
         print("=" * 80)
         return
 
-    failed_items = [(key, stats) for key, stats in compare.items() if stats.get("failed")]
+    failed_items = [
+        (key, stats) for key, stats in compare.items() if stats.get("failed") or stats.get("missing_in_current")
+    ]
     print("=" * 80)
     print(f"[PERF] PERFORMANCE COMPARISON: {'PASS' if passed else 'FAIL'}")
     print(f"[PERF] Default threshold: {output['threshold']:.2%}")
@@ -300,6 +302,9 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
     if rows:
         print("[PERF] Key comparison rows:")
         for key, stats in rows[:10]:
+            if stats.get("missing_in_current"):
+                print(f"[PERF] {key}: missing in current, status=FAIL")
+                continue
             print(
                 "[PERF] "
                 f"{key} ({stats['statistic']}): baseline={stats['baseline_value']:.6g}, "

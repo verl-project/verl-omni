@@ -20,32 +20,80 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Remove CI labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          gh api /repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels \
-            --jq '.[].name | select(contains("ci"))' | while IFS= read -r label; do
+          live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"
+          if [[ "${live_head}" != "${HEAD_SHA}" ]]; then
+            echo "Pull request #${PR_NUMBER} already moved to ${live_head}; skipping stale label removal."
+            exit 0
+          fi
+          labels="$(gh api "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name | select(contains("ci"))')"
+          failed=0
+          while IFS= read -r label; do
+            [[ -n "${label}" ]] || continue
             encoded_label="$(jq -rn --arg label "$label" '$label|@uri')"
             echo "Removing label: ${label}"
-            gh api --method DELETE \
-              "/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/${encoded_label}"
-          done
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            if err="$(gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/${encoded_label}" 2>&1)"; then
+              continue
+            fi
+            if [[ "${err}" == *"HTTP 404"* ]]; then
+              echo "Label ${label} was already removed"
+            else
+              echo "::error::Failed to remove label ${label}: ${err}"
+              failed=1
+            fi
+          done <<< "${labels}"
+          exit "${failed}"
 
       - name: Cancel runs of superseded heads
-        # Every label-triggered workflow skips a push, so nothing newer enters its
-        # concurrency group; cancel the previous head's runs once the labels are gone.
+        # Label-triggered workflows skip pushes, so concurrency never stops old runs.
+        if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
+          if [[ -z "${HEAD_REPO}" || -z "${HEAD_BRANCH}" ]]; then
+            echo "Missing head repository or branch metadata; skipping run cancellation."
+            exit 0
+          fi
+          live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"
+          if [[ "${live_head}" != "${HEAD_SHA}" ]]; then
+            echo "Pull request #${PR_NUMBER} already moved to ${live_head}; skipping stale cancellation."
+            exit 0
+          fi
+          run_created_at="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)"
           branch_query="$(jq -rn --arg branch "${HEAD_BRANCH}" '$branch|@uri')"
-          for status in queued waiting pending requested in_progress; do
-            gh api "repos/${{ github.repository }}/actions/runs?branch=${branch_query}&event=pull_request&status=${status}&per_page=100" --paginate \
-              --jq '.workflow_runs[] | select(.head_repository.full_name == "'"${HEAD_REPO}"'" and .head_sha != "'"${HEAD_SHA}"'") | .id'
-          done | sort -u | while IFS= read -r run; do
+          runs="$(
+            set -eo pipefail
+            for status in queued waiting pending requested in_progress; do
+              gh api "repos/${GITHUB_REPOSITORY}/actions/runs?branch=${branch_query}&event=pull_request&status=${status}&per_page=100" --paginate \
+                | jq -r \
+                    --arg head_repo "${HEAD_REPO}" \
+                    --arg head_sha "${HEAD_SHA}" \
+                    --arg run_created_at "${run_created_at}" \
+                    --argjson pr_number "${PR_NUMBER}" \
+                    '.workflow_runs[] | select(.head_repository.full_name == $head_repo and .head_sha != $head_sha and .created_at != null and .created_at <= $run_created_at and ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr_number))) | .id'
+            done | sort -u
+          )"
+          failed=0
+          while IFS= read -r run; do
+            [[ -n "${run}" ]] || continue
             echo "Cancelling run ${run} of a superseded head"
-            gh api --method POST "repos/${{ github.repository }}/actions/runs/${run}/cancel" \
-              || echo "Run ${run} had already finished"
-          done
+            if err="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/cancel" 2>&1)"; then
+              continue
+            fi
+            run_status="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}" --jq .status 2>/dev/null || true)"
+            if [[ "${run_status}" == "completed" ]]; then
+              echo "Run ${run} had already completed"
+            else
+              echo "::error::Failed to cancel run ${run} (status=${run_status:-unknown}): ${err}"
+              failed=1
+            fi
+          done <<< "${runs}"
+          exit "${failed}"

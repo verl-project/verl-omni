@@ -48,6 +48,7 @@ print_header
 start_group() {
     local group=$1 devices=$2 count=$3 ports=$4
     mkdir -p "${LOG_DIR}/${group}" "${ray_root}/${group}"
+    rm -f "${LOG_DIR}/${group}/summary.log"
     log "Starting ${group} on physical NPUs ${devices}; log: ${LOG_DIR}/${group}.log"
     # Only the e2e lane performs colocated weight transfers; its trainers stay serial.
     setsid env NUM_NPUS="${count}" ASCEND_RT_VISIBLE_DEVICES="${devices}" ASCEND_VISIBLE_DEVICES="${devices}" \
@@ -82,26 +83,38 @@ done
 print_failed_test_logs() {
     local group="$1"
     local summary="${LOG_DIR}/${group}/summary.log"
+    local group_log="${LOG_DIR}/${group}.log"
     local failed_log_lines=300
-    local id logfile
+    local id logfile matched=0
     if [[ ! -f "${summary}" ]]; then
-        warn "Missing ${group} summary log; last ${failed_log_lines} lines of ${LOG_DIR}/${group}.log follow"
-        tail -n "${failed_log_lines}" "${LOG_DIR}/${group}.log"
+        warn "Missing ${group} summary log; last ${failed_log_lines} lines of ${group_log} follow"
+        if [[ -f "${group_log}" ]]; then
+            echo "::group::${group_log} (last ${failed_log_lines} lines)"
+            tail -n "${failed_log_lines}" "${group_log}" || true
+            echo "::endgroup::"
+        fi
         return 0
     fi
     echo "::group::${summary}"
-    cat "${summary}"
+    cat "${summary}" || true
     echo "::endgroup::"
-    while read -r id; do
+    while IFS= read -r id; do
+        matched=1
         logfile="${LOG_DIR}/${group}/test_${id}.log"
         if [[ ! -f "${logfile}" ]]; then
             warn "Missing ${group} test log: ${logfile}"
             continue
         fi
         echo "::group::${logfile} (last ${failed_log_lines} lines)"
-        tail -n "${failed_log_lines}" "${logfile}"
+        python3 "${REPO_ROOT}/tests/gpu_smoke/check_gpu_smoke_log.py" --log "${logfile}" || true
+        tail -n "${failed_log_lines}" "${logfile}" || true
         echo "::endgroup::"
-    done < <(awk '$2 == "FAIL" { print $1 }' "${summary}")
+    done < <(awk '$1 ~ /^[0-9]+$/ && $2 == "FAIL" { print $1 }' "${summary}")
+    if [[ "${matched}" -eq 0 && -f "${group_log}" ]]; then
+        echo "::group::${group_log} (last ${failed_log_lines} lines)"
+        tail -n "${failed_log_lines}" "${group_log}" || true
+        echo "::endgroup::"
+    fi
 }
 if [[ "${failed}" -ne 0 ]]; then
     echo "===== NPU smoke logs (failed tests only) ====="

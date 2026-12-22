@@ -15,6 +15,7 @@
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -36,7 +37,9 @@ def _load_checker():
     return module
 
 
-def _run_stub_through_gpu_run_test(tmp_path: Path, stub_body: str) -> subprocess.CompletedProcess[str]:
+def _run_stub_through_gpu_run_test(
+    tmp_path: Path, stub_body: str, *, extra_path: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     stub = tmp_path / "stub.sh"
     stub.write_text(stub_body + "\n", encoding="utf-8")
     harness = tmp_path / "harness.sh"
@@ -48,10 +51,13 @@ def _run_stub_through_gpu_run_test(tmp_path: Path, stub_body: str) -> subprocess
         "gpu_smoke_summary\n",
         encoding="utf-8",
     )
+    env = {**os.environ, "GPU_SMOKE_SKIP_RAY_STOP": "1"}
+    if extra_path is not None:
+        env["PATH"] = f"{extra_path}{os.pathsep}{env['PATH']}"
     return subprocess.run(
         ["bash", str(harness)],
         cwd=_REPO_ROOT,
-        env={**os.environ, "GPU_SMOKE_SKIP_RAY_STOP": "1"},
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -66,18 +72,21 @@ def _run_stub_through_npu_run_test(tmp_path: Path, stub_body: str) -> subprocess
         f'source "{_NPU_LIB}"\nrun_test 0 "stub" bash "{stub}"\nprint_summary\n',
         encoding="utf-8",
     )
-    return subprocess.run(
-        ["bash", str(harness)],
-        cwd=_REPO_ROOT,
-        env={
-            **os.environ,
+    env = {k: v for k, v in os.environ.items() if k not in {"NPU_SMOKE_SHARD_INDEX", "NUM_NPUS"}}
+    env.update(
+        {
             "NPU_SMOKE_GROUP": "core",
             "LOG_DIR": str(tmp_path / "logs"),
             # A jemalloc in LD_PRELOAD skips the library lookup, and the global cleanup
             # would call ray and pkill on a CPU host.
-            "LD_PRELOAD": "libjemalloc.so.2",
+            "LD_PRELOAD": "/fixture/libjemalloc.so",
             "NPU_SMOKE_SKIP_GLOBAL_CLEANUP": "1",
-        },
+        }
+    )
+    return subprocess.run(
+        ["bash", str(harness)],
+        cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -137,12 +146,19 @@ def test_checker_passes_logs_that_only_retried_aborted_requests(tmp_path):
             r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 log_guard=1",
             1,
         ),
-        ("npu", "echo 'step:1 actor/loss: 0.5'", r"\[PASS\] \[0\] stub\s+\(\d+s\)", 0),
-        (
+        pytest.param(
+            "npu",
+            "echo 'step:1 actor/loss: 0.5'",
+            r"\[PASS\] \[0\] stub\s+\(\d+s\)",
+            0,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="lib_npu_smoke.sh requires Linux Bash 4+"),
+        ),
+        pytest.param(
             "npu",
             "echo 'Error in _run_prompt for uid=7f3a-0'; exit 0",
             r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 log_guard=1",
             1,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="lib_npu_smoke.sh requires Linux Bash 4+"),
         ),
     ],
     ids=[
@@ -160,3 +176,34 @@ def test_run_test_judges_the_log_not_only_the_exit_status(
 
     assert re.search(expected_result_line, result.stdout), result.stdout + result.stderr
     assert result.returncode == expected_returncode
+
+
+@pytest.mark.parametrize(
+    ("stub_body", "tee_rc", "expected_pattern"),
+    [
+        ("echo 'gate skipped'; exit 5", 1, r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=5 tee_exit=1"),
+        ("echo 'step:1 actor/loss: 0.5'", 5, r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 tee_exit=5"),
+    ],
+    ids=["self-skip-with-broken-tee", "clean-exit-with-tee-exit-5"],
+)
+def test_gpu_run_test_fails_when_tee_fails_even_on_skip_code(tmp_path, stub_body, tee_rc, expected_pattern):
+    real_tee = shutil.which("tee")
+    assert real_tee is not None
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    tee = bins / "tee"
+    tee.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  */test_0.log) touch "$1"; cat >/dev/null; exit ' + str(tee_rc) + " ;;\n"
+        f'  *) exec "{real_tee}" "$@" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    tee.chmod(0o755)
+
+    result = _run_stub_through_gpu_run_test(tmp_path, stub_body, extra_path=bins)
+
+    assert re.search(expected_pattern, result.stdout), result.stdout + result.stderr
+    assert "Failed: 1  |  Skipped: 0" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 1

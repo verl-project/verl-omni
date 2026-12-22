@@ -80,9 +80,29 @@ def test_higher_is_better_metrics_compare_their_maximum():
 
 def test_conclusion_prints_when_a_baseline_key_is_missing_from_current(capsys):
     module = _load_collect_metrics()
-    baseline = _summary(module, "perf/throughput", [10.0] * 20)
+    baseline = {
+        **_summary(module, "perf/throughput", [10.0] * 20),
+        **_summary(module, "timing_s/gen", [1.0] * 20),
+    }
+    current = _summary(module, "timing_s/gen", [1.0] * 20)
 
-    passed, compare = module._compare_summary({}, baseline, threshold=0.15)
+    passed, compare = module._compare_summary(current, baseline, threshold=0.15)
 
     module._print_conclusion(passed, {"threshold": 0.15, "baseline_compare": compare}, Path("report.json"))
-    assert "PERF] PERFORMANCE COMPARISON: FAIL" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[PERF] PERFORMANCE COMPARISON: FAIL" in out
+    assert "[PERF] Failed metrics: 1" in out
+    assert "[PERF] perf/throughput: missing in current, status=FAIL" in out
+
+
+def test_conclusion_prints_best_step_statistic_for_compared_rows(capsys):
+    module = _load_collect_metrics()
+    baseline = _summary(module, UPDATE_WEIGHTS, [0.30] * 20)
+    current = _summary(module, UPDATE_WEIGHTS, CONTENDED_STEPS)
+
+    passed, compare = module._compare_summary(current, baseline, threshold=0.15)
+
+    module._print_conclusion(passed, {"threshold": 0.15, "baseline_compare": compare}, Path("report.json"))
+    out = capsys.readouterr().out
+    assert "[PERF] PERFORMANCE COMPARISON: PASS" in out
+    assert f"[PERF] {UPDATE_WEIGHTS} (min): baseline=0.3, current=0.3," in out

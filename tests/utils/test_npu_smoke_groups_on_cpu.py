@@ -366,3 +366,46 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
         assert json.loads(values["groups"]) == groups
         assert json.loads(values["jobs"]) == jobs
+
+
+def test_parallel_runner_dumps_failed_logs_and_ignores_stale_summaries(shell_runtime):
+    """Failed parallel shards surface failed test logs, swallowed errors, and fallback group logs."""
+    _, scripts, _, env = shell_runtime
+    log_dir = Path(env["LOG_DIR"])
+    stale_dir = log_dir / "e2e"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "summary.log").write_text("9  FAIL  1s  stale_case\n", encoding="utf-8")
+
+    (scripts / "run_npu_smoke_core.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "cat >\"${LOG_DIR}/summary.log\" <<'EOF'\n"
+        "0     PASS     1s        passing_case\n"
+        "1     FAIL     2s        failing_case\n"
+        "EOF\n"
+        'printf "passing-only-marker\\n" >"${LOG_DIR}/test_0.log"\n'
+        "{\n"
+        '  printf "Error in _run_prompt for uid=old-0\\n"\n'
+        '  seq 1 320 | sed "s/^/tail-line-/"\n'
+        '} >"${LOG_DIR}/test_1.log"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (scripts / "run_npu_smoke_e2e.sh").write_text(
+        "#!/usr/bin/env bash\necho 'fresh-e2e-crash-marker'\nexit 1\n",
+        encoding="utf-8",
+    )
+    env["NPU_SMOKE_PARALLEL"] = "1"
+    result = subprocess.run(
+        ["bash", str(scripts / "run_npu_smoke_tests.sh"), "--num-npus", "8"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 1
+    assert "failing_case" in result.stdout
+    assert "Error in _run_prompt for uid=old-0" in result.stdout
+    assert "tail-line-320" in result.stdout
+    assert "passing-only-marker" not in result.stdout
+    assert "fresh-e2e-crash-marker" in result.stdout
+    assert "stale_case" not in result.stdout

@@ -233,7 +233,7 @@ the matching checks:
 | `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
 | `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
 | `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
-| `ready-for-ci` | The whole CI for the PR: lint and CI-policy checks, CPU checks, the GPU smoke groups the diff selects (up to 8 GPUs) and the full NPU suite when the PR matches each workflow's path filter; a green `ready-for-ci` run means every check the PR needed passed |
+| `ready-for-ci` | The whole CI for the PR: lint and CI-policy checks, CPU checks, the GPU smoke groups the diff selects (up to 8 GPUs) and the full NPU suite when the PR matches each workflow's path filter; a green `ready-for-ci` run means every check the PR's changed paths trigger passed |
 | `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e |
 | `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop |
 | `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS |
