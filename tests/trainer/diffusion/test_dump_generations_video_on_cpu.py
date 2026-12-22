@@ -110,8 +110,16 @@ class TestDumpGenerations:
         probe = subprocess.run([get_ffmpeg_exe(), "-i", path], capture_output=True, text=True)
         assert "Video:" in probe.stderr and "Audio: aac" in probe.stderr
 
-    def test_video_export_failure_preserves_raw_fallback_and_writes_jsonl(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("broadcast_audio", [False, True])
+    def test_video_export_failure_preserves_raw_fallback_and_writes_jsonl(self, monkeypatch, tmp_path, broadcast_audio):
         outputs = torch.randint(256, (2, 8, 3, 16, 16), dtype=torch.uint8)
+
+        audio_slab = torch.randn(2, 1, 128)
+        if broadcast_audio:
+            audios = audio_slab[:, :, :1].expand(-1, -1, audio_slab.numel())
+        else:
+            audios = audio_slab[:, :, ::2]
+        sample_rates = torch.tensor([24_000, 48_000])
 
         def fake_export(output, output_path, **kwargs):
             if output_path.endswith("1.mp4"):
@@ -119,7 +127,7 @@ class TestDumpGenerations:
             Path(output_path).write_bytes(b"video")
 
         monkeypatch.setattr(ray_diffusion_trainer, "_export_video", fake_export)
-        _dump(tmp_path, outputs)
+        _dump(tmp_path, outputs, audios=audios, audio_sample_rates=sample_rates)
 
         rows = _read_jsonl(tmp_path)
         assert rows[0]["output"].endswith("0.mp4")
@@ -129,8 +137,10 @@ class TestDumpGenerations:
         assert fallback_path.endswith("1.pt")
         fallback = torch.load(fallback_path, weights_only=True)
         torch.testing.assert_close(fallback["video"], outputs[1])
-        assert fallback["audio"] is None
-        assert fallback["audio_sample_rate"] is None
+        torch.testing.assert_close(fallback["audio"], audios[1])
+        torch.testing.assert_close(fallback["audio_sample_rate"], sample_rates[1])
+        for tensor in fallback.values():
+            assert tensor.untyped_storage().nbytes() == tensor.nbytes
 
     def test_legacy_channels_first_video_is_not_reinterpreted(self, tmp_path):
         outputs = torch.randint(256, (1, 3, 8, 16, 16), dtype=torch.uint8)  # [N, C, T, H, W]
