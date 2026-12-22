@@ -22,9 +22,6 @@ from typing import Any
 
 from verl_omni.utils.agentic.plan_protocol import plan_lines_from_prose
 
-_QWEN_TOOL_CALL_PAT = r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function>\s*</tool_call>"
-_QWEN_PARAM_PAT = r"<parameter=([^>\s]+)\s*>\s*(.*?)\s*</parameter>"
-
 ADVANTAGE_POLICY = "policy"
 ADVANTAGE_POLICY_AND_CUE = "policy+cue"
 ADVANTAGE_CUE = "cue"
@@ -83,6 +80,10 @@ def extract_tool_calls(decoded_response: str) -> list[dict[str, Any]]:
     decoder = json.JSONDecoder()
     pos = 0
     opening = re.compile(r"<tool_call>\s*", re.IGNORECASE)
+    qwen_call = re.compile(
+        r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function>\s*</tool_call>", re.IGNORECASE | re.DOTALL
+    )
+    qwen_param = re.compile(r"<parameter=([^>\s]+)\s*>\s*(.*?)\s*</parameter>", re.IGNORECASE | re.DOTALL)
     while match := opening.search(text, pos):
         pos = match.end()
         if text.startswith("{", pos):
@@ -104,8 +105,8 @@ def extract_tool_calls(decoded_response: str) -> list[dict[str, Any]]:
                 if call is not None:
                     calls.append(call)
                 pos = close.end()
-        elif qwen := re.compile(_QWEN_TOOL_CALL_PAT, re.IGNORECASE | re.DOTALL).match(text, match.start()):
-            params = re.findall(_QWEN_PARAM_PAT, qwen.group(2), re.IGNORECASE | re.DOTALL)
+        elif qwen := qwen_call.match(text, match.start()):
+            params = qwen_param.findall(qwen.group(2))
             calls.append(
                 {"name": qwen.group(1).strip(), "arguments": {key.strip(): value.strip() for key, value in params}}
             )

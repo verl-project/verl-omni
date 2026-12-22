@@ -46,10 +46,29 @@ class _DirLockEntry:
         self.flock_depth = 0
 
 
-_traj_dir_locks: dict[str, _DirLockEntry] = {}
-_traj_dir_locks_guard = threading.Lock()
+class _DirLockRegistry:
+    def __init__(self) -> None:
+        self.entries: dict[str, _DirLockEntry] = {}
+        self.guard = threading.Lock()
 
-_LOCK_ROOT_PREFIX = "verlomni_meta_locks"
+    @contextlib.contextmanager
+    def hold(self, key: str) -> Iterator[_DirLockEntry]:
+        with self.guard:
+            entry = self.entries.get(key)
+            if entry is None:
+                entry = self.entries[key] = _DirLockEntry()
+            entry.waiters += 1
+        try:
+            with entry.rlock:
+                yield entry
+        finally:
+            with self.guard:
+                entry.waiters -= 1
+                if entry.waiters == 0:
+                    del self.entries[key]
+
+
+_traj_dir_locks = _DirLockRegistry()
 
 
 def _lock_root_dir() -> Path:
@@ -58,7 +77,7 @@ def _lock_root_dir() -> Path:
     else:
         raw_user = getpass.getuser() or "user"
         suffix = re.sub(r"[^\w.-]+", "_", raw_user)
-    base = Path(tempfile.gettempdir()) / f"{_LOCK_ROOT_PREFIX}_{suffix}"
+    base = Path(tempfile.gettempdir()) / f"verlomni_meta_locks_{suffix}"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     return base
 
@@ -92,35 +111,22 @@ def traj_dir_exclusive(traj_dir: Path) -> Iterator[None]:
         None. The folder is locked for the duration of the ``with`` block.
     """
     resolved = Path(traj_dir).resolve()
-    key = str(resolved)
-    with _traj_dir_locks_guard:
-        entry = _traj_dir_locks.get(key)
-        if entry is None:
-            entry = _DirLockEntry()
-            _traj_dir_locks[key] = entry
-        entry.waiters += 1
-    try:
-        with entry.rlock:
-            if fcntl is not None and entry.flock_depth == 0:
-                with open(meta_lock_path(resolved), "a+", encoding="utf-8") as handle:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                    entry.flock_depth += 1
-                    try:
-                        yield
-                    finally:
-                        entry.flock_depth -= 1
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            else:
+    with _traj_dir_locks.hold(str(resolved)) as entry:
+        if fcntl is not None and entry.flock_depth == 0:
+            with open(meta_lock_path(resolved), "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                 entry.flock_depth += 1
                 try:
                     yield
                 finally:
                     entry.flock_depth -= 1
-    finally:
-        with _traj_dir_locks_guard:
-            entry.waiters -= 1
-            if entry.waiters == 0 and _traj_dir_locks.get(key) is entry:
-                del _traj_dir_locks[key]
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        else:
+            entry.flock_depth += 1
+            try:
+                yield
+            finally:
+                entry.flock_depth -= 1
 
 
 def write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:

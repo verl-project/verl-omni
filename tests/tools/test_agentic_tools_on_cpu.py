@@ -237,8 +237,8 @@ def test_traj_dir_exclusive_is_reentrant_normalizes_paths_and_evicts(tmp_path):
     target.mkdir()
     with locking.traj_dir_exclusive(target):
         with locking.traj_dir_exclusive(target / "."):
-            assert str(target.resolve()) in locking._traj_dir_locks
-    assert str(target.resolve()) not in locking._traj_dir_locks
+            assert str(target.resolve()) in locking._traj_dir_locks.entries
+    assert str(target.resolve()) not in locking._traj_dir_locks.entries
 
 
 def test_write_json_atomic_writes_utf8_and_cleans_tmp_on_failure(tmp_path, monkeypatch):
