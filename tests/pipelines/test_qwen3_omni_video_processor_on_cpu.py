@@ -76,6 +76,7 @@ def test_real_hf_processor_returns_sampled_video_time(processor_module):
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
     processor.tokenizer = Tokenizer()
     processor.video_processor = VideoProcessor()
+    processor.audio_token = "<|audio_pad|>"
     processor.replace_multimodal_special_tokens = lambda text, *args, **kwargs: text
     result = processor(
         text="video",
@@ -97,6 +98,7 @@ def test_processor_preserves_nonvideo_inputs(processor_module, monkeypatch):
     calls = []
     monkeypatch.setattr(processor_module.Qwen3OmniMoeProcessor, "__call__", lambda self, **kw: calls.append(kw))
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    processor.audio_token = "<|audio_pad|>"
     images, audio = [object()], [object()]
     processor(text="question", images=images, audio=audio, return_tensors="pt")
     assert calls == [{"text": "question", "images": images, "videos": None, "audio": audio, "return_tensors": "pt"}]
@@ -115,3 +117,102 @@ def test_explicit_duration_and_nested_metadata_control_sample_clock(processor_mo
     assert forwarded["video_metadata"] == metadata
     assert kwargs["fps"] == 99
     assert kwargs["do_sample_frames"] is True
+
+
+def _audio_capturing_processor(processor_module, monkeypatch):
+    calls = []
+    monkeypatch.setattr(processor_module.Qwen3OmniMoeProcessor, "__call__", lambda self, **kw: calls.append(kw))
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    processor.audio_token = "<|audio_pad|>"
+    return processor, calls
+
+
+def test_collapses_expanded_audio_runs_to_one_placeholder_per_audio_item(processor_module, monkeypatch):
+    processor, calls = _audio_capturing_processor(processor_module, monkeypatch)
+    audios = [object(), object()]
+    expanded = [
+        "<|audio_bos|>" + "<|audio_pad|>" * 50 + "<|audio_eos|> describe <|image_pad|> then <|video_pad|>",
+        "<|audio_pad|>" * 73 + " answer",
+    ]
+    processor(text=expanded, audio=audios)
+    assert calls[0]["text"] == [
+        "<|audio_bos|><|audio_pad|><|audio_eos|> describe <|image_pad|> then <|video_pad|>",
+        "<|audio_pad|> answer",
+    ]
+    assert calls[0]["audio"] is audios
+
+    processor(text="say " + "<|audio_pad|>" * 50, audio=[object()])
+    assert calls[1]["text"] == "say <|audio_pad|>"
+
+
+@pytest.mark.parametrize(
+    "text", ["<|image_pad|> and <|video_pad|>", ["first <|image_pad|>", "second"]], ids=["str", "list"]
+)
+def test_audio_free_request_is_forwarded_unchanged(processor_module, monkeypatch, text):
+    processor, calls = _audio_capturing_processor(processor_module, monkeypatch)
+    processor(text=text, images=[object()], videos=[object()])
+    assert calls[0]["text"] is text
+
+
+@pytest.mark.parametrize(
+    ("text", "audio"),
+    [
+        ("<|audio_pad|> <|audio_pad|>", [object()]),
+        ("<|audio_pad|>", [object(), object()]),
+        ("<|audio_pad|>", None),
+    ],
+    ids=["extra-run", "extra-audio", "no-audio"],
+)
+def test_rejects_audio_runs_that_do_not_match_audio_items(processor_module, text, audio):
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    processor.audio_token = "<|audio_pad|>"
+    with pytest.raises(ValueError, match="audio placeholder runs"):
+        processor(text=text, audio=audio)
+
+
+def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
+    import torch
+
+    texts = []
+
+    class Tokenizer:
+        init_kwargs = {}
+
+        def __call__(self, text, **kwargs):
+            texts.append(text)
+            return {"input_ids": [[1, 2]]}
+
+    class FeatureExtractor:
+        def __call__(self, audio, **kwargs):
+            count = len(audio)
+            return {
+                "attention_mask": torch.ones(count, 16000, dtype=torch.long),
+                "input_features": torch.zeros(count, 128, 300),
+            }
+
+    class MediaProcessor:
+        merge_size = 2
+        temporal_patch_size = 2
+
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    processor.tokenizer = Tokenizer()
+    processor.feature_extractor = FeatureExtractor()
+    processor.image_processor = MediaProcessor()
+    processor.video_processor = MediaProcessor()
+    processor.audio_token = "<|audio_pad|>"
+    processor.image_token = "<|image_pad|>"
+    processor.video_token = "<|video_pad|>"
+    audios = [object(), object()]
+    collapsed = ["<|audio_bos|><|audio_pad|><|audio_eos|> first", "<|audio_pad|> second"]
+    expanded = [collapsed[0].replace("<|audio_pad|>", "<|audio_pad|>" * 50), "<|audio_pad|>" * 73 + " second"]
+
+    processor(text=expanded, audio=audios, return_tensors="pt")
+    processor(text=collapsed, audio=audios, return_tensors="pt")
+
+    # Both requests re-expand to the same processor text, one audio run per item.
+    assert texts[0] == texts[1]
+    assert texts[0][0].count("<|audio_pad|>") > 1
+    assert texts[0][1].count("<|audio_pad|>") == texts[0][0].count("<|audio_pad|>")
+    # The parent alone exhausts its audio lengths on the expanded runs.
+    with pytest.raises(StopIteration):
+        processor_module.Qwen3OmniMoeProcessor.__call__(processor, text=expanded, audio=audios)

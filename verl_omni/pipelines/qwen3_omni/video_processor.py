@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Preserve the sampling clock of decoded Qwen3-Omni videos."""
+"""Preserve the sampling clock of decoded Qwen3-Omni videos and re-collapse expanded audio placeholders."""
 
 import math
+import re
 
 from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessor
 
@@ -25,6 +26,10 @@ class Qwen3OmniVideoProcessor(Qwen3OmniMoeProcessor):
     Transformers computes video_second_per_grid from one scalar FPS even
     when decoded frames come with metadata. NExT-QA supplies one video per
     request. Reject mixed clocks rather than silently mis-time another video.
+
+    verl's agent loop collapses expanded image and video runs before decoding a
+    trajectory for the processor but leaves audio runs expanded, and the parent takes
+    one audio length per placeholder; collapse the audio runs here.
     """
 
     def __call__(self, text=None, images=None, videos=None, audio=None, **kwargs):
@@ -55,4 +60,26 @@ class Qwen3OmniVideoProcessor(Qwen3OmniMoeProcessor):
             kwargs.pop("do_sample_frames", None)
             video_kwargs.update(fps=rates[0], do_sample_frames=False)
             kwargs["videos_kwargs"] = video_kwargs
+        text = self._collapse_audio_placeholders(text, audio)
         return super().__call__(text=text, images=images, videos=videos, audio=audio, **kwargs)
+
+    def _collapse_audio_placeholders(self, text, audio):
+        """Shrink each run of audio placeholders to one token, one run per audio item."""
+        if isinstance(text, str):
+            texts = [text]
+        elif isinstance(text, list):
+            texts = text
+        else:
+            return text
+        run_pattern = rf"(?:{re.escape(self.audio_token)})+"
+        run_count = sum(len(re.findall(run_pattern, sample)) for sample in texts)
+        if run_count == 0:
+            return text
+        audio_count = 0 if audio is None else len(audio) if isinstance(audio, list | tuple) else 1
+        if run_count != audio_count:
+            raise ValueError(
+                f"Qwen3-Omni text carries {run_count} audio placeholder runs for {audio_count} audio items; "
+                "give each audio item exactly one placeholder."
+            )
+        collapsed = [re.sub(run_pattern, self.audio_token, sample) for sample in texts]
+        return collapsed[0] if isinstance(text, str) else collapsed

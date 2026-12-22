@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/18/2026
+Last updated: 12/22/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -442,9 +442,9 @@ continue from the tokens already produced.
 Use it when long-tail completions leave GPUs idle in `omni_sync` but a separate
 rollout pool is not available.
 
-`trainer.v1.colocate_async.num_warmup_batches` is the number of prompt batches
-submitted before the first update. This launcher sets it to 2, so training
-starts with that prefetch window already in flight.
+`trainer.v1.colocate_async.watermark_batches` is the target in-flight session inventory,
+in train batches: the actor refills the queue up to it before the first update. This
+launcher sets it to 2, so training starts with that prefetch window already in flight.
 
 Two rollout overrides are deliberate for this mode:
 
