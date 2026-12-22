@@ -1,7 +1,7 @@
 (async_reward)=
 # Async Reward for Diffusion Training
 
-Last updated: 11/14/2026
+Last updated: 12/16/2026
 
 Async reward lets VeRL-Omni score completed rollout samples through reward-loop
 workers while other samples are still being generated. It is useful when reward
@@ -56,49 +56,32 @@ idle time inside the rollout/reward phase.
 
 ## Quickstart
 
-Run the async reward example:
+The V1 SD3.5 FlowGRPO OCR recipe uses two actor/rollout GPUs and one dedicated
+GPU for a resident named judge. Compare the default streaming run with batch scoring.
 
 ```bash
-bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_async_reward.sh
+recipe=examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh
+bash "$recipe"
+bash "$recipe" reward.streaming.enabled=false
 ```
 
-The example uses four GPUs for actor/rollout and one GPU for reward inference:
-
-```bash
-NUM_GPUS_ACTOR_ROLLOUT=4
-NUM_GPUS_REWARD=1
-ROLLOUT_TP=1
-REWARD_TP=1
-```
-
-The key overrides are:
-
-```bash
-reward.num_workers=$((NUM_GPUS_REWARD / REWARD_TP))
-reward.reward_model.enable=True
-reward.reward_model.model_path=$reward_model_name
-reward.reward_model.rollout.name=$REWARD_ENGINE
-reward.reward_model.enable_resource_pool=True
-reward.reward_model.nnodes=1
-reward.reward_model.n_gpus_per_node=$NUM_GPUS_REWARD
-reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP
-reward.custom_reward_function.path=$reward_function_path
-reward.custom_reward_function.name=compute_score_ocr
-```
+The recipe binds `reward.scorers.ocr` to `reward.models.ocr` by name.
+`reward.models.ocr.backend=engine` selects managed inference and
+`reward.models.ocr.offload=false` keeps the judge available during rollout.
+`reward.reward_model.enable_resource_pool=true` sets aside the reward GPU.
+Leave `reward.reward_model.enable=false` when using named models.
 
 ## Config reference
 
-The most important settings live under `reward`:
-
 | Config | Meaning |
 | --- | --- |
-| `reward.reward_model.enable=True` | Enables model-backed reward computation. |
-| `reward.reward_model.enable_resource_pool=True` | Allocates a separate Ray resource pool for reward-model workers. This is the setting that enables reward computation to run on dedicated GPUs. |
+| `reward.reward_model.enable=True` | Enables the legacy single reward model. |
+| `reward.reward_model.enable_resource_pool=True` | Allocates a dedicated Ray resource pool for reward workers. |
 | `reward.reward_model.n_gpus_per_node` / `reward.reward_model.nnodes` | Size of the reward-model resource pool. |
 | `reward.num_workers` | Number of reward-loop workers. Usually set to `NUM_GPUS_REWARD / REWARD_TP`. |
 | `reward.reward_model.rollout.tensor_model_parallel_size` | Tensor-parallel size for reward-model inference. Increase this when the reward model does not fit on one GPU. |
-| `reward.reward_model.rollout.response_length` | Output budget of a generative judge: the visual reward managers forward it to the scorer as `max_tokens`, and the server uses it as the default `max_new_tokens`. When it is unset the scorer's own default applies. The inherited default of 2048 is sized for reasoning judges; OCR transcription needs a few dozen tokens, and a small VLM judge occasionally falls into a repetition loop that runs to the limit at single-sequence decode speed, so the V1 OCR recipes set 256; the quickstart script above does not set it and inherits 2048. The OCR scorer raises on a ground truth that needs more tokens than the budget. |
-| `reward.custom_reward_function.path` / `name` | Reward function used by the reward manager. It may be a normal function or an `async def` coroutine. |
+| `reward.reward_model.rollout.response_length` | Token budget for a generative judge. The scorer receives `max_tokens` and the server defaults to the same `max_new_tokens`. The OCR recipe sets `reward.models.ocr.rollout.response_length=256` to cap repetitive decoding. OCR rejects references that exceed the budget. |
+| `reward.custom_reward_function.path` / `name` | Legacy custom reward function. Use `reward.scorers` for named visual rewards. |
 | `reward.reward_manager.name` / `module.path` | Optional reward manager override, for example `MultiVisualRewardManager` when combining multiple rewards. |
 
 The base reward config documents these fields in
@@ -106,51 +89,31 @@ The base reward config documents these fields in
 
 ## How it plugs in
 
-Async reward is enabled by passing reward-loop worker handles into the rollout
-agent loop. This happens when either there is no reward model, or when the reward
-model has its own resource pool:
+The reward manager passes worker handles to the agent loop when streaming is
+enabled. Legacy rewards stream when there is no reward model or the model has
+a dedicated pool. V1 sync streams [eligible named rewards](named_reward_models.md#sample-level-streaming)
+by default. Set `reward.streaming.enabled=false` to batch named rewards.
+
+For each completed sample, the agent builds a `DataProto` with the prompt,
+response and reward metadata. `AsyncRewardClient` sends it to one legacy worker
+or one replica per named group and sums the weighted group scores.
 
 ```python
-enable_agent_reward_loop = (
-    not self.use_rm or self.config.reward.reward_model.enable_resource_pool
-)
-reward_loop_worker_handles = (
-    self.reward_loop_manager.reward_loop_workers
-    if enable_agent_reward_loop
-    else None
-)
-```
-
-The diffusion agent loop runs one async task per rollout sample. After a sample
-finishes generation, `_compute_score` builds a one-sample `DataProto` containing
-the prompt, visual response, and reward metadata, then sends it to a reward-loop
-worker:
-
-```python
-selected_reward_loop_worker_handle = random.choice(
-    self.reward_loop_worker_handles
-)
-result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+result = await self.async_reward_client.compute_score(data)
 output.reward_score = result["reward_score"]
 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
 ```
 
-When the rollout manager returns to the trainer, samples that were scored through
-the reward loop already contain `rm_scores`. The trainer therefore skips the
-colocated reward path:
+The V1 trainer scores the batch itself when the manager supplies no handles.
 
 ```python
-if self.use_rm and "rm_scores" not in batch.batch.keys():
-    batch_reward = self._compute_reward_colocate(batch)
-    batch = batch.union(batch_reward)
+if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
+    data = data.union(self._compute_reward_colocate(data))
 ```
-
-This is why async reward can reduce the measured `reward` section in the trainer
-timer: the reward work has already been streamed during generation.
 
 ## Profiling the reward servers
 
-The reward-model servers support the same per-server torch profiler as the actor
+The legacy single-model servers support the same per-server torch profiler as the actor
 rollout servers, enabled via `reward.reward_model.rollout.profiler.*` (see the
 [profiler guide](../perf/profiler.md) for the recipe). The trainer profiles the
 phase where the servers actually score: with async reward that is the generation

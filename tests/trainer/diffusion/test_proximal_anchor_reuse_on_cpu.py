@@ -25,6 +25,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
+from verl.single_controller.base.worker import DispatchInfo
 from verl.utils import tensordict_utils as tu
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.profiler import DistProfiler
@@ -101,12 +102,17 @@ class _ActorWorkerGroup:
         engine = object.__new__(diffusers_impl.PPODiffusersFSDPEngine)
         engine.ulysses_sequence_parallel_size = 1
         engine.ulysses_device_mesh = None
-        engine.model_config = engine.scheduler = None
+        engine.model_config = SimpleNamespace(
+            architecture="StableDiffusion3Pipeline", algorithm="flow_grpo", external_lib=None
+        )
+        engine.scheduler = None
         engine.module = torch.nn.Linear(2, 2, bias=False)
         with torch.no_grad():
             engine.module.weight.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]]))
         engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.5)
         engine.optimizer_config = SimpleNamespace(clip_grad=1000.0)
+        engine.aux_optimizers = {}
+        engine.raise_on_non_finite_optimizer_step = False
         engine.lr_scheduler_step = lambda: 0.5
         engine.prepare_model_inputs = lambda micro_batch, step: (None, None)
         engine.get_data_parallel_group = lambda: None
@@ -134,6 +140,9 @@ class _ActorWorkerGroup:
         worker.engine = engine
         self.worker = worker
         self.infer_rows = []
+
+    def _query_dispatch_info(self, _mesh_name):
+        return [DispatchInfo(dp_rank=0, is_mp_src=True)]
 
     def infer_actor_batch(self, data):
         self.infer_rows.append(data["all_latents"][:, 0, 0, 0].tolist())
@@ -276,7 +285,7 @@ def test_padded_batch_keeps_the_ordinary_stage():
 
 def test_rows_left_must_fill_the_infer_micro_batches():
     config = _config(REUSE, "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=8")
-    assert _trainer(config)._proximal_anchor_rows(_rollouts(16)) is None
+    assert _trainer(config, _ActorWorkerGroup(config))._proximal_anchor_rows(_rollouts(16)) is None
 
 
 class _SnapshotWorkerGroup(_ActorWorkerGroup):

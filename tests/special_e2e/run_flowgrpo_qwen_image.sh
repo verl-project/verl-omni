@@ -4,9 +4,9 @@
 #
 # Single pass covering:
 #   parquet load -> vllm_omni rollout -> multi-reward (jpeg_compressibility rule
-#   reward + vLLM OCR reward model, weighted sum) -> flow_grpo -> FSDP LoRA -> sync.
+#   reward + streaming vLLM OCR on a dedicated pool, weighted sum) -> flow_grpo -> FSDP LoRA -> sync.
 #
-# Requires: vllm-omni, diffusers>=0.37,
+# Requires: vllm-omni, diffusers>=0.43.0,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 set -euo pipefail
@@ -79,9 +79,16 @@ check_leak_monitor() {
     fi
 }
 
+if (( NUM_GPUS < 2 )); then
+    echo "Streaming OCR needs separate actor and reward devices." >&2
+    exit 2
+fi
+actor_gpus=$((NUM_GPUS / 2))
+reward_gpus=$((NUM_GPUS - actor_gpus))
+
 n_resp_per_prompt=2
 micro_bsz_per_gpu=1
-micro_bsz=$((micro_bsz_per_gpu * NUM_GPUS))
+micro_bsz=$((micro_bsz_per_gpu * actor_gpus))
 mini_bsz=${micro_bsz}
 train_batch_size=$((mini_bsz * n_resp_per_prompt))
 
@@ -130,18 +137,21 @@ VERL_FILE_LOGGER_PATH="${_METRICS_FILE}" python3 -m verl_omni.trainer.main_diffu
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     reward.num_workers=1 \
     reward.reward_model.enable=False \
+    reward.reward_model.enable_resource_pool=True \
+    reward.reward_model.nnodes=1 \
+    reward.reward_model.n_gpus_per_node=${reward_gpus} \
     reward.reward_manager.name=MultiVisualRewardManager \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
     +reward.models.ocr.backend=engine \
-    +reward.models.ocr.offload=True \
+    +reward.models.ocr.offload=False \
     +reward.models.ocr.model_path="${REWARD_MODEL_PATH}" \
-    +reward.models.ocr.n_gpus_per_node=${NUM_GPUS} \
+    +reward.models.ocr.n_gpus_per_node=${reward_gpus} \
     +reward.models.ocr.nnodes=1 \
     +reward.models.ocr.rollout.name=vllm \
     +reward.models.ocr.rollout.tensor_model_parallel_size=${REWARD_TP} \
@@ -151,6 +161,7 @@ VERL_FILE_LOGGER_PATH="${_METRICS_FILE}" python3 -m verl_omni.trainer.main_diffu
     "+reward.reward_functions.jpeg.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility" \
     '+reward.reward_functions.jpeg.name=compute_score' \
     '+reward.reward_functions.jpeg.weight=0.5' \
+    '+reward.reward_functions.jpeg.required=True' \
     "+reward.reward_functions.ocr.path=pkg://verl_omni.utils.reward_score.genrm_ocr" \
     '+reward.reward_functions.ocr.name=compute_score_ocr' \
     '+reward.reward_functions.ocr.weight=0.5' \
@@ -161,7 +172,7 @@ VERL_FILE_LOGGER_PATH="${_METRICS_FILE}" python3 -m verl_omni.trainer.main_diffu
     trainer.project_name=verl-test \
     trainer.experiment_name=flowgrpo-diffusion-v1-sync-e2e \
     trainer.log_val_generations=0 \
-    trainer.n_gpus_per_node=${NUM_GPUS} \
+    trainer.n_gpus_per_node=${actor_gpus} \
     trainer.nnodes=1 \
     trainer.val_before_train=False \
     trainer.test_freq=-1 \
@@ -199,6 +210,7 @@ python3 "${SCRIPT_DIR}/check_diffusion_numerical_health.py" \
     --step1-kl-tol "${STEP1_KL_TOL}" \
     --step1-rollout-logprob-diff-tol "${STEP1_ROLLOUT_LOGPROB_DIFF_TOL}" \
     --step1-rollout-kl-tol "${STEP1_ROLLOUT_KL_TOL}" \
-    --require-positive-grad-norm
+    --require-positive-grad-norm \
+    --require-streaming-ocr
 
 echo "FlowGRPO diffusion e2e test passed (training and numerical health checks succeeded)."

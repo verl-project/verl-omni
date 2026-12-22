@@ -228,208 +228,9 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         )
 
         if peft_config and base_sync_done:
-            # In async mode, make sure the old lora is removed before adding the new one
-            t0 = time.perf_counter()
-            self.remove_lora(VLLM_LORA_INT_ID)
-            t1 = time.perf_counter()
-            logger.debug("remove_lora took %.3f ms", (t1 - t0) * 1000)
-
-            # Clone: add_lora runs after receive_weights returns, past the reused IPC buffer's lifetime.
-            t_recv_start = time.perf_counter()
-            accumulated_weights: dict[str, torch.Tensor] = {}
-            receiver.receive_weights(
-                on_bucket_received=lambda weights, *args, **kwargs: accumulated_weights.update(
-                    (name, tensor.clone()) for name, tensor in weights
-                )
-            )
-            t_recv_end = time.perf_counter()
-            lora_total_bytes = sum(t.element_size() * t.numel() for t in accumulated_weights.values())
-            logger.debug(
-                "IPC receive took %.3f ms (%d params, %.2f MB)",
-                (t_recv_end - t_recv_start) * 1000,
-                len(accumulated_weights),
-                lora_total_bytes / (1024 * 1024),
-            )
-
-            # AR (standard vLLM) workers go through verl's base VLLMHijack, which
-            # dispatches on ``isinstance(req, TensorLoRARequest)``; diffusion workers
-            # go through vllm-omni's DiffusionLoRAManager, which expects the
-            # OmniLoRARequest-derived ``OmniTensorLoRARequest``. Pick by worker type.
-            if self._get_standard_weight_model_and_config() is not None:
-                from verl.utils.vllm.utils import TensorLoRARequest
-
-                lora_request = TensorLoRARequest(
-                    lora_name=VLLM_LORA_NAME,
-                    lora_int_id=VLLM_LORA_INT_ID,
-                    lora_path=VLLM_LORA_PATH,
-                    peft_config=peft_config,
-                    lora_tensors=accumulated_weights,
-                )
-            else:
-                lora_request = OmniTensorLoRARequest(
-                    lora_name=VLLM_LORA_NAME,
-                    lora_int_id=VLLM_LORA_INT_ID,
-                    lora_path=VLLM_LORA_PATH,
-                    peft_config=peft_config,
-                    lora_tensors=accumulated_weights,
-                )
-            t2 = time.perf_counter()
-            self.add_lora(lora_request)
-            t3 = time.perf_counter()
-            logger.debug("add_lora took %.3f ms", (t3 - t2) * 1000)
-            logger.debug(
-                "LoRA update total: %.3f ms (remove=%.3f, recv=%.3f, add=%.3f)",
-                (t3 - t0) * 1000,
-                (t1 - t0) * 1000,
-                (t_recv_end - t_recv_start) * 1000,
-                (t3 - t2) * 1000,
-            )
+            _apply_lora_from_ipc(self, receiver, peft_config)
         else:
-            # Full-weight path: stream bucket-by-bucket to bound GPU memory.
-            # The stream may instead carry omni_delta_sharded flush sentinels:
-            # delta_flush=None sniffs the first bucket (the stock ServerAdapter
-            # passes no flag); delta_flush=True skips the sniff and the dense
-            # preparation entirely.
-            logger.info("Loading standard weights (async)")
-            if delta_flush is True:
-                delta_state: dict = {}
-                misroute: Exception | None = None
-
-                def _delta_bucket(weights, is_last=False, *args, **kwargs):
-                    nonlocal misroute
-                    if misroute is not None:
-                        # Keep draining so the sender completes its stream and the
-                        # adapter surfaces the error below instead of blocking.
-                        return
-                    if (err := _peft_misroute(weights)) is not None:
-                        misroute = err
-                        return
-                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_state, is_last=is_last)
-
-                receiver.receive_weights(on_bucket_received=_delta_bucket)
-                if misroute is not None:
-                    raise misroute
-                self._finish_delta_stream(delta_state)
-                return
-
-            delta_ctx = {"delta": None}
-            misroute: Exception | None = None
-
-            def _route_bucket(weights, is_last=False, *args, **kwargs):
-                nonlocal misroute
-                # delta_ctx carries the sniffed routing flag and, once delta is
-                # detected, the lazy applier state (see _apply_delta_bucket).
-                # A zero-flush sync still delivers one empty terminal bucket; that
-                # must stay a no-op, not a dense load_weights([]) / post-load pass.
-                # Once a delta stream has started, an empty trailing bucket still
-                # has to reach the applier so is_last can close the flush.
-                if misroute is not None:
-                    # Keep draining so the sender completes its stream and the
-                    # adapter surfaces the error below instead of blocking.
-                    return
-                if delta_ctx["delta"] is None:
-                    if not weights:
-                        return
-                    delta_ctx["delta"] = _bucket_is_delta_flush(weights)
-                if delta_ctx["delta"]:
-                    if (err := _peft_misroute(weights)) is not None:
-                        misroute = err
-                        return
-                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_ctx, is_last=is_last)
-                elif weights:
-                    if (err := _peft_misroute(weights)) is not None:
-                        misroute = err
-                        return
-                    misroute = _bucket_load_error(dense_on_bucket, weights)
-
-            standard = self._get_standard_weight_model_and_config()
-            if standard is not None:
-                model, model_config = standard
-                # re-attach the MoE weight loader
-                if _is_moe_engine(model):
-                    patch_vllm_moe_model_weight_loader(model)
-
-                # On Ascend, process_weights_after_loading transposes w13/w2 for
-                # fused-MoE compute; revert it so load_weights sees checkpoint-shape
-                # params. The post-load process_weights_after_loading re-transposes.
-                from verl_omni.workers.rollout.vllm_rollout.npu_utils import (
-                    _is_npu_platform,
-                    restore_moe_param_layout,
-                )
-
-                is_npu = _is_npu_platform()
-                # Use checkpoint-layout restoration for packed MoE weights.
-                # Dense omni loaders may copy auxiliary encoder buffers and
-                # derive runtime tensors inside load_weights; turning those
-                # tensors into meta placeholders breaks their loading contract.
-                has_moe = not is_npu and _model_has_fused_moe(model)
-                if is_npu or not has_moe:
-                    if is_npu:
-                        restore_moe_param_layout(model, model_config.hf_text_config.hidden_size)
-
-                    def dense_on_bucket(weights):
-                        model.load_weights(weights)
-
-                    receiver.receive_weights(on_bucket_received=_route_bucket)
-                    if misroute is not None:
-                        raise misroute
-                    if delta_ctx["delta"]:
-                        self._finish_delta_stream(delta_ctx)
-                    elif delta_ctx["delta"] is False:
-                        from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-                        process_weights_after_loading(model, model_config, self.device)
-                else:
-                    # vLLM records checkpoint layouts when constructing the
-                    # model. Restore those layouts before loading, then copy
-                    # processed weights back into the original kernel storage.
-                    # A delta stream into a fused-MoE model raises fail-closed
-                    # on its first bucket (see _apply_delta_bucket). Start the
-                    # reload only after the sniff says dense, so that raise does
-                    # not leave the replica inside initialize_layerwise_reload.
-                    from vllm.model_executor.model_loader.reload import (
-                        finalize_layerwise_reload,
-                        initialize_layerwise_reload,
-                    )
-
-                    moe_reload = {"started": False}
-
-                    # Layerwise loaders can retain tensors across buckets. The
-                    # receiver reuses its IPC buffer, so retained weights must
-                    # own their storage until the layer is ready to process.
-                    def dense_on_bucket(weights):
-                        if not moe_reload["started"]:
-                            initialize_layerwise_reload(model)
-                            moe_reload["started"] = True
-                        model.load_weights([(name, tensor.clone()) for name, tensor in weights])
-
-                    receiver.receive_weights(on_bucket_received=_route_bucket)
-                    if misroute is not None:
-                        raise misroute
-                    if delta_ctx["delta"]:
-                        self._finish_delta_stream(delta_ctx)
-                    elif delta_ctx["delta"] is False:
-                        finalize_layerwise_reload(model, model_config)
-            else:
-                # Diffusion pipeline worker: load via the pipeline. vllm-omni
-                # 0.26 removed DiffusionWorker/DiffusionModelRunner.load_weights;
-                # each pipeline exposes load_weights via AutoWeightsLoader.
-                pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
-                if pipeline is not None and hasattr(pipeline, "load_weights"):
-                    load_fn = pipeline.load_weights
-                elif hasattr(self, "load_weights"):
-                    load_fn = self.load_weights
-                else:
-                    raise RuntimeError("Diffusion pipeline worker has no load_weights-capable pipeline")
-
-                def dense_on_bucket(weights):
-                    load_fn(weights)
-
-                receiver.receive_weights(on_bucket_received=_route_bucket)
-                if misroute is not None:
-                    raise misroute
-                if delta_ctx["delta"]:
-                    self._finish_delta_stream(delta_ctx)
+            _apply_full_weight_from_ipc(self, receiver, delta_flush)
 
     def _apply_delta_bucket(self, weights, state: dict, is_last: bool = False) -> None:
         """Gates + in-place apply for one bucket of the delta flush stream.
@@ -445,8 +246,9 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
 
         if "applier" not in state:
             if _is_npu_platform():
-                # The NPU full-weight path transposes fused-MoE params around the load;
-                # HF-coordinate deltas would land in the transposed layout.
+                # Ascend transposes fused-MoE params in process_weights_after_loading;
+                # this in-place delta apply skips the layerwise reload that restores
+                # the checkpoint layout, so HF-coordinate deltas would land transposed.
                 raise NotImplementedError("delta_sharded weight sync is not supported on Ascend NPU yet")
             standard = self._get_standard_weight_model_and_config()
             if standard is not None:
@@ -505,3 +307,210 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
             if 0 <= local_rank < len(stage_entries) and stage_entries[local_rank] in replica_entries:
                 local_rank = replica_entries.index(stage_entries[local_rank])
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{local_rank}.sock"
+
+
+def _apply_lora_from_ipc(self, receiver, peft_config: dict) -> None:
+    # In async mode, make sure the old lora is removed before adding the new one
+    t0 = time.perf_counter()
+    self.remove_lora(VLLM_LORA_INT_ID)
+    t1 = time.perf_counter()
+    logger.debug("remove_lora took %.3f ms", (t1 - t0) * 1000)
+
+    # Clone: add_lora runs after receive_weights returns, past the reused IPC buffer's lifetime.
+    t_recv_start = time.perf_counter()
+    accumulated_weights: dict[str, torch.Tensor] = {}
+    receiver.receive_weights(
+        on_bucket_received=lambda weights, *args, **kwargs: accumulated_weights.update(
+            (name, tensor.clone()) for name, tensor in weights
+        )
+    )
+    t_recv_end = time.perf_counter()
+    lora_total_bytes = sum(t.element_size() * t.numel() for t in accumulated_weights.values())
+    logger.debug(
+        "IPC receive took %.3f ms (%d params, %.2f MB)",
+        (t_recv_end - t_recv_start) * 1000,
+        len(accumulated_weights),
+        lora_total_bytes / (1024 * 1024),
+    )
+
+    # AR (standard vLLM) workers go through verl's base VLLMHijack, which
+    # dispatches on ``isinstance(req, TensorLoRARequest)``; diffusion workers
+    # go through vllm-omni's DiffusionLoRAManager, which expects the
+    # OmniLoRARequest-derived ``OmniTensorLoRARequest``. Pick by worker type.
+    if self._get_standard_weight_model_and_config() is not None:
+        from verl.utils.vllm.utils import TensorLoRARequest
+
+        lora_request = TensorLoRARequest(
+            lora_name=VLLM_LORA_NAME,
+            lora_int_id=VLLM_LORA_INT_ID,
+            lora_path=VLLM_LORA_PATH,
+            peft_config=peft_config,
+            lora_tensors=accumulated_weights,
+        )
+    else:
+        lora_request = OmniTensorLoRARequest(
+            lora_name=VLLM_LORA_NAME,
+            lora_int_id=VLLM_LORA_INT_ID,
+            lora_path=VLLM_LORA_PATH,
+            peft_config=peft_config,
+            lora_tensors=accumulated_weights,
+        )
+    t2 = time.perf_counter()
+    self.add_lora(lora_request)
+    t3 = time.perf_counter()
+    logger.debug("add_lora took %.3f ms", (t3 - t2) * 1000)
+    logger.debug(
+        "LoRA update total: %.3f ms (remove=%.3f, recv=%.3f, add=%.3f)",
+        (t3 - t0) * 1000,
+        (t1 - t0) * 1000,
+        (t_recv_end - t_recv_start) * 1000,
+        (t3 - t2) * 1000,
+    )
+
+
+def _apply_full_weight_from_ipc(self, receiver, delta_flush: bool | None) -> None:
+    # Full-weight path: stream bucket-by-bucket to bound GPU memory.
+    # The stream may instead carry omni_delta_sharded flush sentinels:
+    # delta_flush=None sniffs the first bucket (the stock ServerAdapter
+    # passes no flag); delta_flush=True skips the sniff and the dense
+    # preparation entirely.
+    logger.info("Loading standard weights (async)")
+    if delta_flush is True:
+        _apply_delta_stream(self, receiver)
+    else:
+        _apply_routed_stream(self, receiver)
+
+
+def _apply_delta_stream(self, receiver) -> None:
+    delta_state: dict = {}
+    misroute: Exception | None = None
+
+    def _delta_bucket(weights, is_last=False, *args, **kwargs):
+        nonlocal misroute
+        if misroute is not None:
+            # Keep draining so the sender completes its stream and the
+            # adapter surfaces the error below instead of blocking.
+            return
+        if (err := _peft_misroute(weights)) is not None:
+            misroute = err
+            return
+        misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_state, is_last=is_last)
+
+    receiver.receive_weights(on_bucket_received=_delta_bucket)
+    if misroute is not None:
+        raise misroute
+    self._finish_delta_stream(delta_state)
+
+
+def _apply_routed_stream(self, receiver) -> None:
+    # state carries the sniffed routing flag, the dense loader, the lazy
+    # applier state (see _apply_delta_bucket) and the first routing error.
+    state: dict = {"delta": None, "dense_on_bucket": None, "error": None}
+
+    def _route_bucket(weights, is_last=False, *args, **kwargs):
+        # A zero-flush sync still delivers one empty terminal bucket; that
+        # must stay a no-op, not a dense load_weights([]) / post-load pass.
+        # Once a delta stream has started, an empty trailing bucket still
+        # has to reach the applier so is_last can close the flush.
+        if state["error"] is not None:
+            # Keep draining so the sender completes its stream and the
+            # adapter surfaces the error below instead of blocking.
+            return
+        if state["delta"] is None:
+            if not weights:
+                return
+            state["delta"] = _bucket_is_delta_flush(weights)
+        if state["delta"]:
+            if (err := _peft_misroute(weights)) is not None:
+                state["error"] = err
+                return
+            state["error"] = _bucket_load_error(self._apply_delta_bucket, weights, state=state, is_last=is_last)
+        elif weights:
+            if (err := _peft_misroute(weights)) is not None:
+                state["error"] = err
+                return
+            state["error"] = _bucket_load_error(state["dense_on_bucket"], weights)
+
+    standard = self._get_standard_weight_model_and_config()
+    if standard is None:
+        _receive_pipeline_stream(self, receiver, state, _route_bucket)
+        return
+    model, model_config = standard
+    # re-attach the MoE weight loader
+    if _is_moe_engine(model):
+        patch_vllm_moe_model_weight_loader(model)
+    if _model_has_fused_moe(model):
+        _receive_fused_moe_stream(self, receiver, state, _route_bucket, model, model_config)
+    else:
+        _receive_dense_stream(self, receiver, state, _route_bucket, model, model_config)
+
+
+def _receive_dense_stream(self, receiver, state, route_bucket, model, model_config) -> None:
+    # Dense omni loaders copy auxiliary encoder buffers and derive runtime
+    # tensors inside load_weights, so they keep the direct load.
+    def dense_on_bucket(weights):
+        model.load_weights(weights)
+
+    state["dense_on_bucket"] = dense_on_bucket
+    receiver.receive_weights(on_bucket_received=route_bucket)
+    if state["error"] is not None:
+        raise state["error"]
+    if state["delta"]:
+        self._finish_delta_stream(state)
+    elif state["delta"] is False:
+        from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+        process_weights_after_loading(model, model_config, self.device)
+
+
+def _receive_fused_moe_stream(self, receiver, state, route_bucket, model, model_config) -> None:
+    # vLLM records checkpoint layouts when constructing the model. Restore
+    # those layouts before loading, then copy processed weights back into
+    # the original kernel storage. A delta stream into a fused-MoE model
+    # raises fail-closed on its first bucket (see _apply_delta_bucket).
+    # Start the reload only after the sniff says dense, so that raise does
+    # not leave the replica inside initialize_layerwise_reload.
+    from vllm.model_executor.model_loader.reload import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+    )
+
+    moe_reload = {"started": False}
+
+    # Layerwise loaders can retain tensors across buckets. The receiver
+    # reuses its IPC buffer, so retained weights must own their storage
+    # until the layer is ready to process.
+    def dense_on_bucket(weights):
+        if not moe_reload["started"]:
+            initialize_layerwise_reload(model)
+            moe_reload["started"] = True
+        model.load_weights([(name, tensor.clone()) for name, tensor in weights])
+
+    state["dense_on_bucket"] = dense_on_bucket
+    receiver.receive_weights(on_bucket_received=route_bucket)
+    if state["error"] is not None:
+        raise state["error"]
+    if state["delta"]:
+        self._finish_delta_stream(state)
+    elif state["delta"] is False:
+        finalize_layerwise_reload(model, model_config)
+
+
+def _receive_pipeline_stream(self, receiver, state, route_bucket) -> None:
+    # Diffusion pipeline worker: load via the pipeline. vllm-omni 0.26
+    # removed DiffusionWorker/DiffusionModelRunner.load_weights; each
+    # pipeline exposes load_weights via AutoWeightsLoader.
+    pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
+    if pipeline is not None and hasattr(pipeline, "load_weights"):
+        load_fn = pipeline.load_weights
+    elif hasattr(self, "load_weights"):
+        load_fn = self.load_weights
+    else:
+        raise RuntimeError("Diffusion pipeline worker has no load_weights-capable pipeline")
+
+    state["dense_on_bucket"] = load_fn
+    receiver.receive_weights(on_bucket_received=route_bucket)
+    if state["error"] is not None:
+        raise state["error"]
+    if state["delta"]:
+        self._finish_delta_stream(state)

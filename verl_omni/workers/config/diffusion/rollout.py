@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import ClassVar, Optional
 
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
@@ -127,6 +127,7 @@ class DiffusionRolloutConfig(BaseConfig):
         "full_determinism",
         "seed",
         "max_num_seqs",
+        "prefix_cache_namespace",
     }
 
     name: Optional[str] = MISSING
@@ -222,6 +223,10 @@ class DiffusionRolloutConfig(BaseConfig):
 
     # Diffusion models generate latents without autoregressive token prefix caching; keep False.
     enable_prefix_caching: bool = False
+    # vLLM-Omni clears cached prefixes on weight sync.
+    external_kv_cache_invalidation: ClassVar[str] = "reset"
+    # Assigned by verl when the rollout replica starts.
+    prefix_cache_namespace: Optional[str] = None
 
     load_format: str = "dummy"
 
@@ -268,6 +273,18 @@ class DiffusionRolloutConfig(BaseConfig):
 
         if self.prompt_embed_cache_size <= 0:
             raise ValueError(f"prompt_embed_cache_size must be positive, got {self.prompt_embed_cache_size}.")
+
+        algo = self.algo
+        if algo is not None and algo.sde_type == "cps" and algo.sde_window_size is not None:
+            num_inference_steps = self.pipeline.num_inference_steps
+            window_range = algo.sde_window_range
+            if not window_range or window_range[1] >= num_inference_steps:
+                raise ValueError(
+                    "The final CPS denoising step adds no noise and cannot be a training timestep: when "
+                    "algo.sde_type is 'cps' and algo.sde_window_size is set, algo.sde_window_range must be set "
+                    f"with an end below pipeline.num_inference_steps ({num_inference_steps}), "
+                    f"got sde_window_range={None if window_range is None else list(window_range)}."
+                )
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm_omni":

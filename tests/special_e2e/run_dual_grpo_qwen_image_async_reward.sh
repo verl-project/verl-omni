@@ -10,7 +10,7 @@
 #   - NUM_GPUS_ACTOR:  colocated actor + rollout
 #   - NUM_GPUS_REWARD: UnifiedReward stand-in (tiny Qwen3-VL) via vLLM
 #
-# Requires: vllm-omni, diffusers>=0.37,
+# Requires: vllm-omni, diffusers>=0.43.0,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 #
@@ -130,7 +130,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.rollout.step_execution=False \

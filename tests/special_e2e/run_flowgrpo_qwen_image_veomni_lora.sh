@@ -5,7 +5,7 @@
 #   parquet load -> vllm_omni rollout -> jpeg_compressibility rule reward ->
 #   flow_grpo -> VeOmni LoRA actor update -> adapter weight sync.
 #
-# Requires veomni>=0.1.12 (veomni.lora) for BACKEND=veomni.
+# Requires veomni==0.1.14 (veomni.lora) for BACKEND=veomni.
 # Set MODEL_PATH to reuse a tiny checkpoint instead of building one offline.
 set -euo pipefail
 
@@ -113,7 +113,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     reward.num_workers=1 \

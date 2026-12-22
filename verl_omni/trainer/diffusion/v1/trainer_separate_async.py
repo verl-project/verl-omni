@@ -67,7 +67,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
 )
 from verl_omni.utils.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
-from verl_omni.workers.config.reward import reward_role_required, streaming_reward_enabled
+from verl_omni.workers.config.reward import reward_role_required
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
 from verl_omni.workers.rollout.diffusion_llm_server import DiffusionWholeSampleRetryLLMServerClient
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
@@ -262,7 +262,6 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             rm_resource_pool=resource_pool,
             accelerator_resource_pool=actor_rollout_resource_pool,
         )
-        self.enable_agent_reward_loop = streaming_reward_enabled(self.config)
 
         # Colocated rollout replicas (share GPUs with the actor).
         self.llm_server_manager = LLMServerManager.create(

@@ -294,19 +294,20 @@ include the rule, triggering step, consecutive evidence window and scalar values
 the existing logger also receives `watchdog/alerts`, per-rule
 `watchdog/coverage/<rule>`, `watchdog/warmup_remaining`, `watchdog/ignored_step`
 and `watchdog/processing_time_s`. Coverage zero means evidence is unavailable or
-the loss does not support that rule, not a healthy result.
+the rule is disabled. It does not establish that the step was healthy.
 
-The rules distinguish numerical failure from sustained risk signals:
+With the watchdog on, `enable_nonfinite_grad` defaults to `true`.
+Both `enable_reward_zero_grad` and `enable_ratio_out_of_bounds` default to `null`,
+which enables them only for `flow_grpo`, `dance_grpo`, `flow_dppo` and `grpo_guard`.
+They stay off for DiffusionNFT and distillation. Set either gate to `true` or
+`false` to override its default.
 
-- Nonfinite `actor/grad_norm` warns immediately, including during warmup.
-- For `flow_grpo`, `dance_grpo`, `flow_dppo` and `grpo_guard`, a complete window
-  jointly requires zero reward variation in every prompt group, average group
-  size greater than one, reward std at most `reward_std_max` and gradient norm
-  at most `grad_norm_max`. Flat reward alone, singleton groups and a single
-  zero-gradient step are not proof of collapse.
-- Those ratio-producing losses also warn on a complete window of
-  `actor/ratio_mean` outside `[ratio_lower, ratio_upper]`. Other losses, including
-  DiffusionNFT and distillation, do not receive ratio or grouped-reward warnings.
+- `enable_nonfinite_grad` warns immediately on nonfinite `actor/grad_norm`, including during warmup.
+- `enable_reward_zero_grad` requires a complete window with zero reward variation
+  in every prompt group, average group size greater than one, reward std at most
+  `reward_std_max` and gradient norm at most `grad_norm_max`.
+- `enable_ratio_out_of_bounds` warns on a complete window of
+  `actor/ratio_mean` outside `[ratio_lower, ratio_upper]`.
 - `max_staleness=null` disables the staleness rule. Set an explicit budget to
   warn on sustained `training/off_policy/trajectory_staleness_worst/max` above
   it. The metric is `(global_steps - 1) - min_global_steps` over each nonpadding

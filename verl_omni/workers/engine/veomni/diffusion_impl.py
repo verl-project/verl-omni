@@ -46,6 +46,7 @@ from verl.utils.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 from verl_omni.workers.config import (
     DiffusionModelConfig,
@@ -53,7 +54,6 @@ from verl_omni.workers.config import (
     VeOmniDiffusionOptimizerConfig,
 )
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
-from verl_omni.workers.engine.veomni.patch import _apply_attention_backend, _veomni_attn_implementation
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -75,7 +75,7 @@ def _in_engine_parallel_state(method):
     return wrapper
 
 
-@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda"])
+@EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
 
@@ -117,6 +117,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return self._is_offload_optimizer
 
     def _init_device_mesh(self):
+        from veomni.arguments import AcceleratorConfig, FSDPConfig
         from veomni.distributed import parallel_state
 
         if self.engine_config.ulysses_parallel_size != 1:
@@ -134,36 +135,20 @@ class VeOmniDiffusionEngine(BaseEngine):
             dp_replicate_size = dp_size // fsdp_size
             dp_shard_size = fsdp_size
 
+        # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
+        env_world_size = int(os.getenv("WORLD_SIZE", "1"))
+        if env_world_size != world_size:
+            raise ValueError(f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks.")
+        accelerator = AcceleratorConfig(
+            dp_replicate_size=dp_replicate_size,
+            dp_shard_size=dp_shard_size,
+            ep_size=self.engine_config.expert_parallel_size,
+            ulysses_size=self.engine_config.ulysses_parallel_size,
+            init_device=self.engine_config.init_device,
+            fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
+        )
         # Unnamed, and kept per engine: a colocated reference engine may use another fsdp_size.
-        if hasattr(parallel_state, "init_parallel_state_from_config"):
-            from veomni.arguments import AcceleratorConfig, FSDPConfig
-
-            # AcceleratorConfig derives dp_size from $WORLD_SIZE and fails with a bare assertion on a mismatch.
-            env_world_size = int(os.getenv("WORLD_SIZE", "1"))
-            if env_world_size != world_size:
-                raise ValueError(
-                    f"VeOmni reads WORLD_SIZE={env_world_size}, but the process group has {world_size} ranks."
-                )
-            accelerator = AcceleratorConfig(
-                dp_replicate_size=dp_replicate_size,
-                dp_shard_size=dp_shard_size,
-                ep_size=self.engine_config.expert_parallel_size,
-                ulysses_size=self.engine_config.ulysses_parallel_size,
-                init_device=self.engine_config.init_device,
-                fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
-            )
-            state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
-        else:
-            # veomni<0.1.13 has no init_parallel_state_from_config; remove with the 0.1.12 pin.
-            state = parallel_state.init_parallel_state(
-                dp_size=dp_size,
-                dp_replicate_size=dp_replicate_size,
-                dp_shard_size=dp_shard_size,
-                extra_parallel_sizes=(self.engine_config.expert_parallel_size,),
-                ulysses_size=self.engine_config.ulysses_parallel_size,
-                dp_mode="fsdp2",
-                name=None,
-            )
+        state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
         self._parallel_state = state
         self.device_mesh = state.device_mesh
@@ -174,19 +159,21 @@ class VeOmniDiffusionEngine(BaseEngine):
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
 
-        ops_fields = {field.name for field in fields(OpsImplementationConfig)}
+        supported_attention = ("eager", "flash_attention_2_hub", "flash_attention_3_hub")
+        if self.engine_config.attn_implementation not in supported_attention:
+            raise ValueError(
+                f"veomni_config.attn_implementation={self.engine_config.attn_implementation!r} is not supported "
+                f"by the VeOmni diffusion engine; use one of {supported_attention}."
+            )
         ops_kwargs = {
-            name: getattr(self.engine_config, name) for name in ops_fields if hasattr(self.engine_config, name)
+            field.name: getattr(self.engine_config, field.name)
+            for field in fields(OpsImplementationConfig)
+            if hasattr(self.engine_config, field.name)
         }
-        mlp_impl = getattr(self.engine_config, "gated_mlp_implementation", None)
+        mlp_impl = ops_kwargs.get("gated_mlp_implementation")
         if mlp_impl is None:
             mlp_impl = getattr(self.engine_config, "swiglu_mlp_implementation", None)
-        if mlp_impl is None:
-            mlp_impl = "eager"
-        for field_name in ("gated_mlp_implementation", "swiglu_mlp_implementation"):
-            if field_name in ops_fields:
-                ops_kwargs[field_name] = mlp_impl
-        ops_kwargs["attn_implementation"] = _veomni_attn_implementation(self.engine_config.attn_implementation)
+        ops_kwargs["gated_mlp_implementation"] = "eager" if mlp_impl is None else mlp_impl
         return OpsImplementationConfig(**ops_kwargs)
 
     def _get_veomni_model_paths(self) -> tuple[str, str]:
@@ -212,7 +199,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires veomni>=0.1.12.") from e
+            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
 
         target_modules = self.model_config.target_modules
         # VeOmni has no "all-linear" shorthand and otherwise injects zero adapters.
@@ -264,7 +251,6 @@ class VeOmniDiffusionEngine(BaseEngine):
             init_device=self.engine_config.init_device,
             ops_implementation=ops_implementation,
         )
-        _apply_attention_backend(module, self.engine_config.attn_implementation)
 
         parallelize_kwargs = {}
         if lora_config:
@@ -286,6 +272,7 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
+            DiffusionModelBase.get_class(self.model_config).configure_veomni_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)
@@ -293,13 +280,8 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         index_path = os.path.join(weights_path, "model.safetensors.index.json")
         if os.path.exists(index_path):
-            try:
-                from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
-            except ModuleNotFoundError as e:
-                if e.name != "veomni.models.checkpoint":
-                    raise
-                # veomni<0.1.14 keeps the parser in checkpoint_tensor_loading; remove with the 0.1.12 pin.
-                from veomni.models.checkpoint_tensor_loading import parse_fqn_to_index_mapping_from_json
+            from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
+
             parallelize_kwargs["fqn_to_index_mapping"] = parse_fqn_to_index_mapping_from_json(index_path)
         parallel_plan = module.get_parallel_plan() if hasattr(module, "get_parallel_plan") else None
         module = build_parallelize_model(
@@ -324,6 +306,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             optim = OptimizerConfig(
                 type=self.optimizer_config.optimizer,
                 lr=self.optimizer_config.lr,
+                betas=tuple(self.optimizer_config.betas),
                 lr_min=self.optimizer_config.lr_min,
                 lr_start=self.optimizer_config.lr_start,
                 lr_warmup_ratio=self.optimizer_config.lr_warmup_steps_ratio,
@@ -337,7 +320,8 @@ class VeOmniDiffusionEngine(BaseEngine):
                 lr=optim.lr,
                 betas=optim.betas,
                 weight_decay=optim.weight_decay,
-                fused=True,
+                eps=self.optimizer_config.eps,
+                fused=self.optimizer_config.fused,
                 optimizer_type=optim.type,
                 no_decay_modules=optim.no_decay_modules,
                 no_decay_params=optim.no_decay_params,
@@ -425,8 +409,8 @@ class VeOmniDiffusionEngine(BaseEngine):
         timesteps = micro_batch["all_timesteps"]
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
-        negative_prompt_embeds = micro_batch["negative_prompt_embeds"]
-        negative_prompt_embeds_mask = micro_batch["negative_prompt_embeds_mask"]
+        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
+        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
         sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
 
         if prompt_embeds.is_nested:
@@ -508,6 +492,9 @@ class VeOmniDiffusionEngine(BaseEngine):
             if micro_batch.get("old_prev_sample_mean", None) is not None:
                 data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
 
+            if micro_batch.get("rollout_is_weights", None) is not None:
+                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
+
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -527,6 +514,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
         num_timesteps = int(data["all_timesteps"].shape[1])
+        return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
@@ -550,6 +538,9 @@ class VeOmniDiffusionEngine(BaseEngine):
 
                     if not forward_only:
                         loss.backward()
+                        if not return_model_output:
+                            # Training consumers only need metrics; do not retain every timestep's latents.
+                            meta_info.pop("model_output", None)
 
                     for key, val in meta_info.items():
                         meta_info_lst[key].append(val)

@@ -1,6 +1,6 @@
 # Testing Guide
 
-Last updated: 07/14/2026.
+Last updated: 12/16/2026.
 
 This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tests and leaving room for higher layers such as L2 GPU smoke tests.
 
@@ -52,7 +52,7 @@ Use L1 for lightweight coverage of:
 - Loss functions, advantage computation, registries, and metric utilities.
 - Pipeline or adapter boundary behavior that can be tested with mocks.
 
-Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. The one Ray exception is `tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py` (real actor cancel/restart semantics); it runs in a dedicated sequential pytest step, and every other L1 file must stay Ray-free.
+Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. Each runs in its own sequential pytest step.
 
 ### File Naming
 
@@ -95,17 +95,19 @@ To run only L1-style tests locally:
 printf '[pytest]\npython_files = *_on_cpu.py\n' > pytest.ini
 pytest -s -x --asyncio-mode=auto -n auto --dist loadfile --cov=verl_omni --cov-report=term-missing --cov-report=xml:coverage.xml \
   --ignore=tests/models/test_flash_attention_3_graph_break_on_cpu.py \
-  --ignore=tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py tests/
+  --ignore=tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py \
+  --ignore=tests/special_distributed/test_v1_actor_dispatch_on_cpu.py tests/
 ```
 
 `-n auto --dist loadfile` mirrors CI: `pytest-xdist` (from the `dev` extra) runs
 one worker per CPU core and keeps each test file inside a single worker, so
-file-local shared state behaves as in the sequential run. The real-Ray reward
-loop file is excluded above and runs in its own invocation, matching CI — Ray
-state is process-global and cannot share a pytest process with other files:
+file-local shared state behaves as in the sequential run. Ray state is process-global, so CI excludes
+the two Ray files from the parallel run and starts a fresh pytest process for
+each file.
 
 ```bash
 pytest -s -x --asyncio-mode=auto tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py
+pytest -s -x --asyncio-mode=auto tests/special_distributed/test_v1_actor_dispatch_on_cpu.py
 ```
 
 To run a single new L1 test file while iterating:

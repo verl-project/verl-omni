@@ -27,7 +27,7 @@
 /verl_omni/utils/dataset/ @chenyingshu @NancyFyong
 
 # Trainer and algorithm core
-/verl_omni/trainer/ @chenyingshu @NancyFyong @WenzheWang @WEIXILIN0307
+/verl_omni/trainer/ @chenyingshu @NancyFyong @WenzheWang @WEIXILIN0307 @hbhflw2000
 
 # Workers and training engines (FSDP/VeOmni, actor/ref, LoRA, checkpointing)
 /verl_omni/workers/ @cr-gao @zhtmike

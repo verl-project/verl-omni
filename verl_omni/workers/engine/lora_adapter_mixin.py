@@ -60,6 +60,15 @@ def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
                     )
 
 
+def set_lora_input_casting(module: torch.nn.Module, enabled: bool) -> None:
+    """Toggle PEFT input-dtype casting on every ``BaseTunerLayer`` in ``module``."""
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    for submodule in module.modules():
+        if isinstance(submodule, BaseTunerLayer):
+            submodule.cast_input_dtype_enabled = enabled
+
+
 def apply_lora_dtype(module: torch.nn.Module, target_dtype: torch.dtype) -> None:
     """Cast every LoRA adapter parameter to ``target_dtype`` and pin adapter inputs.
 
@@ -67,14 +76,10 @@ def apply_lora_dtype(module: torch.nn.Module, target_dtype: torch.dtype) -> None
     so a requires_grad-filtered cast leaves "old" policy adapters in the base
     dtype and mixes dtypes inside FSDP wrapping units and optimizer states.
     """
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
     for name, param in module.named_parameters():
         if ".lora_" in name or name.startswith("lora_"):
             param.data = param.data.to(target_dtype)
-    for submodule in module.modules():
-        if isinstance(submodule, BaseTunerLayer):
-            submodule.cast_input_dtype_enabled = False
+    set_lora_input_casting(module, enabled=False)
 
 
 class LoRAAdapterMixin:

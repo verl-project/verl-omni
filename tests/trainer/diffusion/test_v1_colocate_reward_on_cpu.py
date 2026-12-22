@@ -16,10 +16,12 @@
 import os
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from transfer_queue import KVBatchMeta
 from verl import DataProto
 from verl.utils import tensordict_utils as tu
 
@@ -76,8 +78,17 @@ def test_colocate_reward_keeps_trajectory_fields(monkeypatch):
     assert checkpoint_calls == []
 
 
+NAMED_REWARD = [
+    "reward.reward_model.enable=false",
+    "+reward.models.quality.backend=native",
+    "+reward.models.quality.placement.devices=[0]",
+    "+reward.models.quality.executor.model=example:Model",
+]
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["legacy", "named"])
 @pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async"])
-def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch, trainer_mode):
+def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch, trainer_mode, named):
     """Both colocated modes keep rollout asleep through the actor update.
 
     ``update_weights`` resumes the rollout replicas' GPU weights (~55GB for
@@ -89,26 +100,20 @@ def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch, 
     """
     from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
 
+    reward_overrides = NAMED_REWARD if named else ["reward.reward_model.enable=true"]
     trainer = get_diffusion_trainer_cls(trainer_mode)(
-        compose_cfg(["reward.reward_model.enable=true", f"trainer.v1.trainer_mode={trainer_mode}"])
+        compose_cfg([*reward_overrides, f"trainer.v1.trainer_mode={trainer_mode}"])
     )
     assert trainer.use_rm
 
-    data = DataProto.from_tensordict(tu.get_tensordict({"all_timesteps": torch.zeros(2, 4)}))
-    reward = DataProto.from_tensordict(tu.get_tensordict({"rm_scores": torch.ones(2, 1)}))
-    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
-    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
     calls: list[str] = []
-    trainer.checkpoint_manager = SimpleNamespace(
-        sleep_replicas=lambda: calls.append("sleep"),
-        update_weights=lambda step: calls.append("update_weights"),
-    )
+    trainer.checkpoint_manager = _ColocatedReplicas(calls)
     trainer.global_steps = 1
-    monkeypatch.setattr(
-        "verl_omni.trainer.diffusion.v1.trainer_base.diffusion_tq_batch_to_dataproto",
-        lambda meta, pad_token_id: data,
-    )
-    monkeypatch.setattr(trainer, "_compute_reward_colocate", lambda d: (calls.append("reward"), reward)[1])
+    trainer.timing_raw = {}
+    if trainer_mode == "colocate_async":
+        trainer.llm_server_manager = Mock(server_addresses=["server"], server_handles=["handle"])
+        monkeypatch.setattr(module.ray, "get", lambda result: result)
+    _stub_batch_scoring(monkeypatch, trainer, calls)
     monkeypatch.setattr(trainer, "_balance_batch", lambda d, metrics: d)
     old_log_prob = DataProto.from_tensordict(tu.get_tensordict({"old_log_probs": torch.zeros(2, 4)}))
     monkeypatch.setattr(trainer, "_compute_old_log_prob", lambda d: (calls.append("old_log_prob"), old_log_prob)[1])
@@ -118,16 +123,17 @@ def test_colocate_reward_keeps_rollout_asleep_through_actor_update(monkeypatch, 
     )
     monkeypatch.setattr(trainer, "_compute_advantage", lambda d: (calls.append("advantage"), d)[1])
 
-    def stop_at_update_actor(data):
+    def update_actor(data):
+        assert "rm_scores" in data.batch
+        assert trainer.checkpoint_manager.asleep
         calls.append("update_actor")
-        raise _Stop
+        return DataProto.from_dict(meta_info={"metrics": {}})
 
-    monkeypatch.setattr(trainer, "_update_actor", stop_at_update_actor)
-
-    with pytest.raises(_Stop):
-        trainer._train_sampled_batch({}, {}, object())
-
-    assert calls == ["reward", "old_log_prob", "advantage", "update_actor"]
+    monkeypatch.setattr(trainer, "_update_actor", update_actor)
+    trainer.on_sample_end()
+    train_one_batch(trainer)
+    trainer.on_step_end()
+    assert calls == ["sleep", "reward", "old_log_prob", "advantage", "update_actor", "update_weights"]
 
 
 def _remote(fn):
@@ -301,6 +307,21 @@ class _ColocatedReplicas:
         pass
 
 
+def _stub_batch_scoring(monkeypatch, trainer, calls):
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+
+    def compute_rm_score(data):
+        assert trainer.checkpoint_manager.asleep
+        calls.append("reward")
+        return DataProto.from_dict(tensors={"rm_scores": torch.ones(len(data), 1)})
+
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None, compute_rm_score=compute_rm_score)
+    monkeypatch.setattr(
+        "verl_omni.trainer.diffusion.v1.trainer_base.diffusion_tq_batch_to_dataproto",
+        lambda meta, pad_token_id: DataProto.from_dict(tensors={"all_timesteps": torch.zeros(len(meta.keys), 4)}),
+    )
+
+
 def make_separate_async_trainer(monkeypatch, calls: list, overrides=()):
     from verl_omni.trainer.diffusion.v1 import trainer_separate_async
     from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
@@ -316,52 +337,35 @@ def make_separate_async_trainer(monkeypatch, calls: list, overrides=()):
     trainer.remove_replicas_from_balancer = lambda: None
     trainer.sync_compatible = False  # set in _setup
     trainer.timing_raw = {}
-    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
-    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
     trainer.global_steps = 1
-
-    data = DataProto.from_tensordict(tu.get_tensordict({"all_timesteps": torch.zeros(2, 4)}))
-    reward = DataProto.from_tensordict(tu.get_tensordict({"rm_scores": torch.ones(2, 1)}))
+    _stub_batch_scoring(monkeypatch, trainer, calls)
     old_log_prob = DataProto.from_tensordict(tu.get_tensordict({"old_log_probs": torch.zeros(2, 4)}))
-    monkeypatch.setattr(
-        "verl_omni.trainer.diffusion.v1.trainer_base.diffusion_tq_batch_to_dataproto",
-        lambda meta, pad_token_id: data,
-    )
     monkeypatch.setattr(
         "verl_omni.trainer.diffusion.v1.trainer_base.compute_rollout_corr_metrics_from_batch",
         lambda data, bypass_mode: {},
     )
     monkeypatch.setattr(trainer_separate_async, "marked_timer", lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(trainer, "_compute_reward_colocate", lambda d: (calls.append("reward"), reward)[1])
     monkeypatch.setattr(trainer, "_balance_batch", lambda d, metrics: d)
     monkeypatch.setattr(trainer, "_compute_old_log_prob", lambda d: old_log_prob)
     monkeypatch.setattr(trainer, "_compute_advantage", lambda d: d)
 
-    def stop_at_update_actor(data):
-        calls.append("update_actor_asleep" if replicas.asleep else "update_actor_awake")
-        raise _Stop
+    def update_actor(data):
+        assert "rm_scores" in data.batch
+        assert replicas.asleep
+        calls.append("update_actor_asleep")
+        return DataProto.from_dict(meta_info={"metrics": {}})
 
-    monkeypatch.setattr(trainer, "_update_actor", stop_at_update_actor)
+    monkeypatch.setattr(trainer, "_update_actor", update_actor)
     return trainer
 
 
 def train_one_batch(trainer):
-    with pytest.raises(_Stop):
-        trainer._train_sampled_batch({}, {}, object())
-
-
-def test_separate_async_colocate_reward_leaves_replicas_asleep(monkeypatch):
-    """In trainer mode the replicas are already asleep; the colocated RM leaves them so."""
-    from verl_omni.trainer.diffusion.v1.trainer_separate_async import HybridEngineMode
-
-    calls: list[str] = []
-    trainer = make_separate_async_trainer(monkeypatch, calls)
-    trainer.current_mode = HybridEngineMode.TRAINER
-    trainer.checkpoint_manager.asleep = True
-
-    train_one_batch(trainer)
-
-    assert calls == ["reward", "update_actor_asleep"]
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["a_0_0", "b_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+    )
+    trainer._train_sampled_batch({}, {}, meta)
 
 
 def test_separate_async_colocate_reward_keeps_replicas_asleep_across_steps(monkeypatch):
@@ -446,3 +450,71 @@ def test_separate_async_colocate_reward_keeps_replicas_asleep_with_switching(mon
         "reward",
         "update_actor_asleep",
     ]
+
+
+def test_separate_async_sync_compatible_only_resumes_standalone_after_actor_update(monkeypatch):
+    from verl_omni.trainer.diffusion.v1 import trainer_separate_async
+    from verl_omni.trainer.diffusion.v1.trainer_separate_async import HybridEngineMode
+
+    calls: list[str] = []
+    trainer = make_separate_async_trainer(
+        monkeypatch,
+        calls,
+        [
+            *NAMED_REWARD,
+            "trainer.v1.separate_async.sync_compatible=true",
+            "trainer.v1.separate_async.num_warmup_batches=0",
+        ],
+    )
+    trainer.sync_compatible = True
+    trainer._standalone_paused = False
+    trainer.current_mode = HybridEngineMode.ROLLOUT
+    standalone_server = object()
+
+    def remove_standalone(addresses):
+        assert addresses == ["standalone"]
+        calls.append("remove standalone")
+
+    def add_standalone(servers):
+        assert servers == {"standalone": standalone_server}
+        calls.append("add standalone")
+
+    def update_standalone(step):
+        assert step == trainer.global_steps
+        assert trainer.checkpoint_manager.asleep
+        calls.append("update standalone")
+        return {}
+
+    trainer.standalone_server_manager = SimpleNamespace(
+        global_load_balancer=SimpleNamespace(
+            remove_servers=SimpleNamespace(remote=remove_standalone),
+            add_servers=SimpleNamespace(remote=add_standalone),
+        ),
+        server_addresses=["standalone"],
+        server_handles=[standalone_server],
+    )
+    trainer.standalone_checkpoint_manager = SimpleNamespace(
+        abort_replicas=lambda: calls.append("abort standalone"),
+        update_weights=update_standalone,
+        resume_generation_replicas=lambda: calls.append("resume standalone"),
+    )
+    monkeypatch.setattr(trainer_separate_async.ray, "get", lambda value: value)
+
+    trainer.on_step_begin()
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    train_one_batch(trainer)
+    trainer.on_step_end()
+
+    assert calls == [
+        "sleep",
+        "abort standalone",
+        "remove standalone",
+        "reward",
+        "update_actor_asleep",
+        "update standalone",
+        "add standalone",
+        "resume standalone",
+    ]
+    assert trainer.checkpoint_manager.asleep
+    assert not trainer._standalone_paused

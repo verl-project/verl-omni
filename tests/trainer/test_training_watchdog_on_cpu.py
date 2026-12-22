@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Deterministic CPU replays for the reporting-only diffusion watchdog."""
+"""Deterministic CPU replays for the reporting-only training watchdog."""
 
 from dataclasses import FrozenInstanceError
 
 import numpy as np
 import pytest
 
-from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
+from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog
 
 
 def _reward(*, zero=1.0, std=0.0, group=2.0, grad=0.0):
@@ -35,7 +35,7 @@ def _replay(watchdog, rows):
 
 
 def test_joint_reward_and_zero_gradient_requires_complete_window():
-    watchdog = TrainingWatchdog("flow_grpo", window_size=3, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_reward_zero_grad=True, window_size=3, warmup_steps=0)
     rows = _replay(watchdog, [(step, _reward()) for step in range(4)])
     assert [len(alerts) for alerts, _ in rows] == [0, 0, 1, 0]
     alert = rows[2][0][0]
@@ -64,14 +64,14 @@ def test_joint_reward_and_zero_gradient_requires_complete_window():
     ],
 )
 def test_reward_negatives_never_alert(metrics):
-    watchdog = TrainingWatchdog("grpo_guard", window_size=2, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_reward_zero_grad=True, window_size=2, warmup_steps=0)
     rows = _replay(watchdog, [(step, metrics) for step in range(20)])
     assert sum(len(alerts) for alerts, _ in rows) == 0
     assert all(result["watchdog/coverage/reward_zero_grad"] == 1.0 for _, result in rows)
 
 
 def test_single_zero_gradient_and_missing_metric_break_window():
-    watchdog = TrainingWatchdog("dance_grpo", window_size=3, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_reward_zero_grad=True, window_size=3, warmup_steps=0)
     rows = _replay(
         watchdog,
         [
@@ -89,9 +89,24 @@ def test_single_zero_gradient_and_missing_metric_break_window():
     assert rows[6][0][0].first_step == 4
 
 
-@pytest.mark.parametrize("mode", ["flow_grpo", "dance_grpo", "flow_dppo", "grpo_guard"])
-def test_ratio_rule_supported_modes_and_bounds(mode):
-    watchdog = TrainingWatchdog(mode, window_size=2, warmup_steps=0)
+def test_disabled_nonfinite_grad_keeps_reward_rule_independent():
+    watchdog = TrainingWatchdog(
+        enable_nonfinite_grad=False, enable_reward_zero_grad=True, window_size=1, warmup_steps=0
+    )
+    alerts, data = watchdog.observe(1, _reward(grad=float("nan")))
+    assert alerts == []
+    assert data["watchdog/coverage/nonfinite_grad"] == 0.0
+    alerts, data = watchdog.observe(2, {**_reward(), "actor/ratio_mean": 10.0})
+    assert [alert.rule for alert in alerts] == ["reward_zero_grad"]
+    assert data["watchdog/coverage/nonfinite_grad"] == data["watchdog/coverage/ratio_out_of_bounds"] == 0.0
+
+
+def test_missing_watchdog_config():
+    assert build_training_watchdog({"trainer": {"v1": {}}}) is None
+
+
+def test_ratio_rule_bounds():
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=2, warmup_steps=0)
     rows = _replay(
         watchdog,
         [
@@ -106,8 +121,8 @@ def test_ratio_rule_supported_modes_and_bounds(mode):
     assert (rows[-1][0][0].first_step, rows[-1][0][0].last_step) == (2, 3)
 
 
-def test_unknown_loss_suppresses_reward_and_ratio_but_can_check_staleness():
-    watchdog = TrainingWatchdog("flow_nft", window_size=2, warmup_steps=0, max_staleness=2)
+def test_defaults_suppress_reward_and_ratio_but_allow_staleness():
+    watchdog = TrainingWatchdog(window_size=2, warmup_steps=0, max_staleness=2)
     metrics = {**_reward(), "actor/ratio_mean": 10.0, "training/off_policy/trajectory_staleness_worst/max": 3.0}
     rows = _replay(watchdog, [(0, metrics), (1, metrics)])
     assert [alert.rule for alert in rows[1][0]] == ["trajectory_staleness"]
@@ -118,16 +133,16 @@ def test_unknown_loss_suppresses_reward_and_ratio_but_can_check_staleness():
 
 def test_staleness_is_optional_and_measured_in_versions():
     metrics = {"training/off_policy/trajectory_staleness_worst/max": 2.1}
-    disabled = TrainingWatchdog("unknown", window_size=1, warmup_steps=0)
+    disabled = TrainingWatchdog(window_size=1, warmup_steps=0)
     assert disabled.observe(0, metrics)[0] == []
     assert disabled.observe(1, metrics)[1]["watchdog/coverage/trajectory_staleness"] == 0.0
-    enabled = TrainingWatchdog("unknown", window_size=1, warmup_steps=0, max_staleness=2)
+    enabled = TrainingWatchdog(window_size=1, warmup_steps=0, max_staleness=2)
     assert enabled.observe(0, metrics)[0][0].evidence == metrics
 
 
 def test_sync_minus_one_staleness_recovers_and_rearms_after_spikes():
     key = "training/off_policy/trajectory_staleness_worst/max"
-    watchdog = TrainingWatchdog("unknown", window_size=2, warmup_steps=0, cooldown_steps=3, max_staleness=2)
+    watchdog = TrainingWatchdog(window_size=2, warmup_steps=0, cooldown_steps=3, max_staleness=2)
 
     def metric(global_steps, min_global_steps):
         min_gs = np.array([min_global_steps], dtype=np.int64)
@@ -168,7 +183,7 @@ def test_sync_minus_one_staleness_recovers_and_rearms_after_spikes():
 
 
 def test_nonfinite_gradient_is_immediate_even_during_warmup_and_latched():
-    watchdog = TrainingWatchdog("unknown", warmup_steps=5, cooldown_steps=0)
+    watchdog = TrainingWatchdog(warmup_steps=5, cooldown_steps=0)
     rows = _replay(
         watchdog,
         [
@@ -187,7 +202,7 @@ def test_nonfinite_gradient_is_immediate_even_during_warmup_and_latched():
 
 
 def test_warmup_uses_accepted_count_and_reset_handles_high_global_step():
-    watchdog = TrainingWatchdog("flow_grpo", window_size=2, warmup_steps=2)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=2, warmup_steps=2)
     faulty = {"actor/ratio_mean": 9.0}
     rows = _replay(watchdog, [(50, faulty), (51, faulty), (52, faulty), (53, faulty)])
     assert [len(alerts) for alerts, _ in rows] == [0, 0, 0, 1]
@@ -199,7 +214,7 @@ def test_warmup_uses_accepted_count_and_reset_handles_high_global_step():
 
 
 def test_gaps_duplicates_and_out_of_order_do_not_create_evidence():
-    watchdog = TrainingWatchdog("flow_dppo", window_size=2, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=2, warmup_steps=0)
     faulty = {"actor/ratio_mean": 9.0}
     assert watchdog.observe(10, faulty)[0] == []
     for step in (10, 9):
@@ -212,7 +227,7 @@ def test_gaps_duplicates_and_out_of_order_do_not_create_evidence():
 
 
 def test_missing_after_alert_does_not_rearm_but_known_healthy_does():
-    watchdog = TrainingWatchdog("flow_grpo", window_size=2, warmup_steps=0, cooldown_steps=3)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=2, warmup_steps=0, cooldown_steps=3)
     faulty = {"actor/ratio_mean": 9.0}
     rows = _replay(
         watchdog,
@@ -232,7 +247,7 @@ def test_missing_after_alert_does_not_rearm_but_known_healthy_does():
 
 
 def test_cooldown_is_accepted_observations_not_step_distance():
-    watchdog = TrainingWatchdog("flow_grpo", window_size=1, warmup_steps=0, cooldown_steps=4)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=1, warmup_steps=0, cooldown_steps=4)
     faulty = {"actor/ratio_mean": 9.0}
     rows = _replay(watchdog, [(1, faulty), (2, {"actor/ratio_mean": 1.0}), (100, faulty), (101, faulty), (102, faulty)])
     assert [len(alerts) for alerts, _ in rows] == [1, 0, 0, 0, 1]
@@ -240,7 +255,9 @@ def test_cooldown_is_accepted_observations_not_step_distance():
 
 @pytest.mark.parametrize("bad", [None, True, "1", object(), float("nan"), float("inf")])
 def test_invalid_metric_never_coerced_or_counted(bad):
-    watchdog = TrainingWatchdog("flow_grpo", window_size=1, warmup_steps=0, max_staleness=0)
+    watchdog = TrainingWatchdog(
+        enable_reward_zero_grad=True, enable_ratio_out_of_bounds=True, window_size=1, warmup_steps=0, max_staleness=0
+    )
     metrics = {**_reward(), "actor/ratio_mean": bad, "training/off_policy/trajectory_staleness_worst/max": bad}
     metrics["critic/rewards/std_mean"] = bad
     _, data = watchdog.observe(0, metrics)
@@ -254,7 +271,7 @@ def test_tensor_like_input_is_never_converted():
         def __float__(self):
             raise AssertionError("non-scalar conversion")
 
-    watchdog = TrainingWatchdog("flow_grpo", window_size=1, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=1, warmup_steps=0)
     alerts, data = watchdog.observe(0, {"actor/ratio_mean": Bomb(), "actor/grad_norm": Bomb()})
     assert alerts == []
     assert data["watchdog/coverage/nonfinite_grad"] == 0.0
@@ -280,16 +297,18 @@ def test_tensor_like_input_is_never_converted():
         {"max_staleness": True},
         {"max_staleness": float("nan")},
         {"max_staleness": -1},
-        {"loss_mode": None},
+        {"enable_nonfinite_grad": 1},
+        {"enable_reward_zero_grad": "yes"},
+        {"enable_ratio_out_of_bounds": None},
     ],
 )
 def test_invalid_configuration_rejected(kwargs):
     with pytest.raises(ValueError):
-        TrainingWatchdog("flow_grpo", **kwargs) if "loss_mode" not in kwargs else TrainingWatchdog(**kwargs)
+        TrainingWatchdog(**kwargs)
 
 
 def test_evidence_is_snapshot_and_alert_is_immutable():
-    watchdog = TrainingWatchdog("flow_grpo", window_size=1, warmup_steps=0)
+    watchdog = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=1, warmup_steps=0)
     metrics = {"actor/ratio_mean": 5.0}
     alert = watchdog.observe(0, metrics)[0][0]
     metrics["actor/ratio_mean"] = 6.0
@@ -313,7 +332,7 @@ def test_replay_is_deterministic_and_state_is_bounded():
     ]
 
     def run():
-        watchdog = TrainingWatchdog("flow_grpo", window_size=3, warmup_steps=5, cooldown_steps=20, max_staleness=4)
+        watchdog = TrainingWatchdog(enable_reward_zero_grad=True, enable_ratio_out_of_bounds=True, max_staleness=4)
         results = _replay(watchdog, rows)
         assert len(watchdog._windows) == 3
         assert sum(len(window) for window in watchdog._windows.values()) <= 9
@@ -324,7 +343,7 @@ def test_replay_is_deterministic_and_state_is_bounded():
         ]
 
     assert run() == run()
-    healthy = TrainingWatchdog("flow_grpo", window_size=3, warmup_steps=5)
+    healthy = TrainingWatchdog(enable_ratio_out_of_bounds=True, window_size=3, warmup_steps=5)
     assert (
         sum(len(alerts) for alerts, _ in _replay(healthy, [(step, {"actor/ratio_mean": 1.0}) for step in range(100)]))
         == 0

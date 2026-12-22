@@ -27,13 +27,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-EXEMPT_DOCS_PAGES = frozenset(
-    {
-        "docs/examples/config.md",
-        "docs/examples/flowgrpo_trainer_sd35_drm.md",
-    }
-)
-
 GIT_SYMLINK_MODE = "120000"
 
 MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
@@ -212,8 +205,6 @@ def main() -> int:
     example_readme_set = set(example_readmes)
     link_checked = 0
     for docs_path, (mode, sha) in docs_example_files.items():
-        if docs_path in EXEMPT_DOCS_PAGES:
-            continue
         if mode != GIT_SYMLINK_MODE:
             continue
         target = blob_text(sha)
