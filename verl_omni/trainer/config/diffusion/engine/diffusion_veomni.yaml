@@ -25,7 +25,8 @@ reshard_after_forward: true
 # Enable FSDP2 manual prefetching.
 forward_prefetch: true
 
-# Default rollout export dtype for floating-point weights, except adapter-designated FP32 modules.
+# Default rollout export dtype for floating-point weights. Modules excluded from VeOmni
+# mixed precision export in FP32 unless the model adapter overrides the selection.
 model_dtype: bfloat16
 
 # Whether to use mixed precision in FSDP2.

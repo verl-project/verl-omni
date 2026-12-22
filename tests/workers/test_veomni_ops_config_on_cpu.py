@@ -183,8 +183,16 @@ def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_eng
     adapter.validate_engine_config.assert_called_once_with(engine_config)
 
 
+@pytest.mark.parametrize("ignored_types", [None, ()])
+def test_empty_mixed_precision_exclusions_use_default_dtype(diffusion_engine_module, ignored_types):
+    module = torch.nn.Linear(2, 2)
+    module.get_ignore_modules_in_mixed_precision = lambda: ignored_types
+    assert diffusion_engine_module.DiffusionModelBase.veomni_export_fp32_module_names(module) == set()
+
+
+@pytest.mark.parametrize("override", [False, True])
 def test_engine_discovers_fp32_modules_before_sharding(
-    monkeypatch, tmp_path, diffusion_engine_module, diffusion_actor_module
+    monkeypatch, tmp_path, diffusion_engine_module, diffusion_actor_module, override
 ):
     impl = diffusion_engine_module
     monkeypatch.setitem(
@@ -192,28 +200,43 @@ def test_engine_discovers_fp32_modules_before_sharding(
     )
     monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
     impl.build_activation_offloading_context.return_value = (None, None)
-    module = torch.nn.ModuleDict({"proj": torch.nn.Linear(2, 2)})
-    impl.build_foundation_model.return_value = module
-    impl.build_parallelize_model.return_value = module
+
+    class Transformer(torch.nn.Module):
+        def get_ignore_modules_in_mixed_precision(self):
+            impl.build_parallelize_model.assert_not_called()
+            return (torch.nn.Linear,)
 
     class Adapter(impl.DiffusionModelBase):
         @classmethod
-        def veomni_export_fp32_module_names(cls, model):
+        def veomni_export_fp32_module_names(cls, transformer):
             impl.build_parallelize_model.assert_not_called()
-            assert model is module
-            return {"proj"}
+            assert transformer is module
+            return {"norm"}
 
-    engine = object.__new__(impl.VeOmniDiffusionEngine)
-    engine._adapter = Adapter
+    module = Transformer()
+    module.heads = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
+    module.norm = torch.nn.LayerNorm(2)
+    impl.build_foundation_model.return_value = module
+    impl.build_parallelize_model.return_value = module
+
+    adapter = Adapter if override else impl.DiffusionModelBase
+    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
+    monkeypatch.setattr(impl.VeOmniDiffusionEngine, "_init_device_mesh", lambda self: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    model_config = SimpleNamespace(lora_rank=0, lora_adapter_path=None, enable_gradient_checkpointing=False)
+    engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=True)
+    engine = impl.VeOmniDiffusionEngine(model_config, engine_config, None, None)
+    assert engine._fp32_modules == set()
     engine._parallel_state = None
-    engine._is_lora = engine._is_offload_param = False
-    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=True)
-    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
     engine._get_veomni_model_paths = lambda: ("other-config", str(tmp_path))
     engine._build_ops_config = lambda: None
     engine._build_model_optimizer()
     params, _ = engine.get_per_tensor_param()
-    assert dict(params)["transformer.proj.weight"].dtype == torch.float32
+    weights = dict(params)
+    head_dtype = torch.bfloat16 if override else torch.float32
+    assert weights["transformer.heads.0.weight"].dtype == head_dtype
+    assert weights["transformer.heads.1.bias"].dtype == head_dtype
+    assert weights["transformer.norm.weight"].dtype == (torch.float32 if override else torch.bfloat16)
 
 
 def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module):
@@ -221,6 +244,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
     model = torch.nn.Module()
     model.dit = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2) for name in ("proj", "other")})
+    model.dit.proj.child = torch.nn.Linear(2, 2, bias=False)
     model.dit.register_buffer("ids", torch.arange(2))
     peft = MagicMock()
     peft.get_base_model.return_value = model
@@ -249,6 +273,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     assert {k: v.dtype for k, v in base} == {
         "transformer.proj.weight": torch.float32,
         "transformer.proj.bias": torch.float32,
+        "transformer.proj.child.weight": torch.bfloat16,
         "transformer.other.weight": torch.bfloat16,
         "transformer.other.bias": torch.bfloat16,
         "transformer.ids": torch.int64,

@@ -92,6 +92,7 @@ class VeOmniDiffusionEngine(BaseEngine):
             _validate_veomni_lora_support(model_config)
 
         self._adapter = DiffusionModelBase.get_class(model_config)
+        self._fp32_modules: set[str] = set()
         self._adapter.validate_engine_config(engine_config)
         self.model_config = model_config
         self.engine_config = engine_config
