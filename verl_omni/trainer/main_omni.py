@@ -16,8 +16,8 @@
 
 ``run_omni`` routes to one of two backends:
 
-* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): launches verl's
-  ``TaskRunnerV1`` with ``trainer.use_v1=True`` via ``launch_ray_task_runner``.
+* **V1 PPO** (GSPO, GRPO, and other online RL algorithms): launches ``OmniTaskRunnerV1`` (verl's
+  ``TaskRunnerV1`` spawning the omni data actor) with ``trainer.use_v1=True`` via ``launch_ray_task_runner``.
 * **Direct preference** (``sample_source=offline``): uses ``RayTrainerTaskRunner``.
 """
 
@@ -40,6 +40,7 @@ from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 
 import verl_omni.trainer.omni  # noqa: F401  — registers @register_trainer("omni_sync")
+from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
@@ -101,7 +102,8 @@ _TaskRunnerV1Base = getattr(getattr(TaskRunnerV1, "__ray_metadata__", None), "mo
 
 @ray.remote(num_cpus=1)
 class OmniTaskRunnerV1(_TaskRunnerV1Base):
-    """``TaskRunnerV1`` subclass that keeps agent loops teacher-free during self-distillation."""
+    """``TaskRunnerV1`` subclass that spawns the omni data actor and keeps agent loops teacher-free
+    during self-distillation."""
 
     def init_streaming_dataloader(self):
         """Spawn the data actor; self-distillation keeps its agent loops teacher-free.
@@ -117,14 +119,15 @@ class OmniTaskRunnerV1(_TaskRunnerV1Base):
             with open_dict(agent_config):
                 agent_config.distillation.enabled = False
 
-        from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
+        from verl_omni.trainer.omni.streaming_dataloader import create_omni_streaming_dataloader_actor_cls
 
-        dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
+        dataloader_cls = create_omni_streaming_dataloader_actor_cls(self.config)
         self.streaming_dataloader = dataloader_cls.options(
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(),
                 soft=False,
-            )
+            ),
+            runtime_env=data_actor_runtime_env(),
         ).remote(
             config=agent_config,
             tokenizer=self.trainer.tokenizer,
@@ -404,9 +407,8 @@ def run_omni(config, task_runner_class=None) -> None:
     if uses_v1_trainer(config):
         config.trainer.use_v1 = True
         if task_runner_class is None:
-            task_runner_class = (
-                OmniTaskRunnerV1 if is_self_distillation_enabled(config.get("distillation")) else TaskRunnerV1
-            )
+            # Every V1 omni run spawns the omni data actor, self-distillation or not.
+            task_runner_class = OmniTaskRunnerV1
         launch_ray_task_runner(
             config,
             task_runner_class,

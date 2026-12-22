@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import os
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +25,7 @@ from omegaconf import OmegaConf, open_dict
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 from verl.utils.tensor import tensordict_utils as tu
 
+import verl_omni.trainer.data_actor_runtime_env as runtime_env_module
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
@@ -384,6 +386,41 @@ def test_streaming_contract_failure_overrides_sample_or_empty_error(monkeypatch,
     actor.agent_loop_manager = SimpleNamespace(raise_if_reward_failed=check)
     with pytest.raises(ArtifactContractError, match="preview artifact is absent"):
         asyncio.run(actor.sample(1, 1, partition_id))
+
+
+def test_runner_spawns_the_data_actor_with_the_runtime_env(monkeypatch):
+    seen = {}
+    node = SimpleNamespace(get_node_id=lambda: "a1" * 28)  # ray.NodeID.from_hex validates the hex length
+
+    class _FakeActor:
+        @staticmethod
+        def options(**kwargs):
+            seen["options"] = kwargs
+            return _FakeActor
+
+        @staticmethod
+        def remote(**kwargs):
+            seen["remote"] = kwargs
+            return "actor"
+
+    runner_cls = DiffusionTaskRunnerV1.__ray_metadata__.modified_class
+    runner = runner_cls.__new__(runner_cls)
+    runner.config = _make_config(drop_incomplete_groups=False)
+    runner.trainer = SimpleNamespace(tokenizer="tok", processor=None)
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.ray.get_runtime_context", lambda: node)
+    monkeypatch.setattr(
+        "verl_omni.trainer.diffusion.v1.streaming_dataloader.create_diffusion_streaming_dataloader_actor_cls",
+        lambda config: _FakeActor,
+    )
+    monkeypatch.setenv("PYTHONPATH", "/ahead")
+    monkeypatch.setattr(runtime_env_module, "HF_MODULES_CACHE", "/modules_root")
+
+    runner.init_streaming_dataloader()
+
+    # The pickled tokenizer/processor must stay importable in the fresh actor.
+    assert runner.streaming_dataloader == "actor"
+    assert seen["options"]["runtime_env"] == {"env_vars": {"PYTHONPATH": f"/ahead{os.pathsep}/modules_root"}}
+    assert seen["remote"] == {"config": runner.config, "tokenizer": "tok", "processor": None}
 
 
 @pytest.mark.parametrize("failure", [None, "init", "fit", "shutdown"])

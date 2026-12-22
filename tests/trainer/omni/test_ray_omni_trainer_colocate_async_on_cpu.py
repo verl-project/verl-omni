@@ -25,17 +25,18 @@ import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl.trainer.ppo.utils import Role
-from verl.trainer.ppo.v1 import StreamingDataloaderAsyncActor
-from verl.trainer.ppo.v1.streaming_dataloader import (
-    StreamingDataloaderAsync,
-    create_streaming_dataloader_actor_cls,
-)
+from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.utils.skip import SkipManager
 
+from tests.trainer.omni.test_omni_streaming_dataloader_on_cpu import build_omni_data_actor
 from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import (
     OmniPPOTrainerColocateAsync,
+)
+from verl_omni.trainer.omni.streaming_dataloader import (
+    OmniStreamingDataloaderAsyncActor,
+    create_omni_streaming_dataloader_actor_cls,
 )
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 from verl_omni.utils.config import validate_config
@@ -88,8 +89,8 @@ class TestOmniColocateAsyncInitTokenizer:
 class TestOmniColocateAsyncWarmup:
     """Warmup is the data actor's watermark refill; the omni trainer inherits ``on_train_begin`` unchanged.
 
-    verl's ``StreamingDataloaderAsync`` reads the watermark from ``trainer.v1.<trainer_mode>``, i.e. the
-    ``omni_colocate_async`` block, and falls back to its default when the block is absent.
+    The omni data actor reads the watermark from ``trainer.v1.colocate_async``, the block the composed
+    config carries, and falls back to the default when the block is absent.
     """
 
     @staticmethod
@@ -102,11 +103,12 @@ class TestOmniColocateAsyncWarmup:
                 "trainer": {
                     "v1": {
                         "trainer_mode": "omni_colocate_async",
-                        "omni_colocate_async": {"watermark_batches": watermark_batches},
+                        "colocate_async": {"watermark_batches": watermark_batches},
                         "sampler": {
                             "max_off_policy_threshold": 8,
                             "max_off_policy_strategy": "drop",
                             "poll_interval": 2.0,
+                            "sampler_kwargs": {},
                         },
                     }
                 },
@@ -115,18 +117,8 @@ class TestOmniColocateAsyncWarmup:
 
     @staticmethod
     def _actor(config, monkeypatch, *, replay=None):
-        """Build verl's async data actor without a dataset; the test records what its refill dispatches."""
-        actor = StreamingDataloaderAsync.__new__(StreamingDataloaderAsync)
-        actor.config = config
-        actor.trainer_mode = config.trainer.v1.trainer_mode
-        actor.global_steps = 1
-        actor._init_replay_state(
-            max_off_policy_threshold=config.trainer.v1.sampler.max_off_policy_threshold,
-            max_off_policy_strategy=config.trainer.v1.sampler.max_off_policy_strategy,
-            sampler_kwargs={},
-            poll_interval=config.trainer.v1.sampler.poll_interval,
-        )
-        actor._init_refill_policy()
+        """Build the omni async data actor without a dataset; the test records what its refill dispatches."""
+        actor = build_omni_data_actor(monkeypatch, config)
         dispatched = []
         actor._refill_exact = lambda count: dispatched.append(count) or count
         if replay is not None:
@@ -144,14 +136,14 @@ class TestOmniColocateAsyncWarmup:
 
     def test_former_warmup_batch_count_key_is_ignored(self, monkeypatch):
         config = self._config(watermark_batches=3)
-        config.trainer.v1.omni_colocate_async = {"num_warmup_batches": 7}
+        config.trainer.v1.colocate_async.num_warmup_batches = 7
 
         actor, dispatched = self._actor(config, monkeypatch)
 
-        # The trainer-side warmup knob is gone with its feed; verl's default watermark (2 batches) applies.
-        assert actor.watermark_sessions == 32
-        assert actor._refill_to_watermark() == 16
-        assert dispatched == [16]
+        # The trainer-side warmup knob is gone with its feed; only watermark_batches sets the depth.
+        assert actor.watermark_sessions == 48
+        assert actor._refill_to_watermark() == 24
+        assert dispatched == [24]
 
     @pytest.mark.parametrize(("replay", "expected"), [(True, []), (False, [16])], ids=["replay", "capture"])
     def test_only_a_replay_mode_rollout_skip_suppresses_warmup(self, monkeypatch, replay, expected):
@@ -179,20 +171,19 @@ class TestOmniColocateAsyncConfig:
         assert rollout.checkpoint_engine.backend == "naive"
         validate_config(trainer.config)
 
-    def test_composed_config_drives_verl_s_async_data_actor(self, monkeypatch):
-        trainer = OmniPPOTrainerColocateAsync(_compose_config())
+    def test_composed_config_drives_the_omni_async_data_actor(self, monkeypatch):
+        trainer = OmniPPOTrainerColocateAsync(_compose_config(["trainer.v1.colocate_async.watermark_batches=3"]))
         config = trainer.config
 
-        # No omni actor subclass: verl's async actor resolves the mode block, which the composed omni
-        # config leaves absent, so its default watermark of two train batches applies.
-        actor_cls = create_streaming_dataloader_actor_cls(config)
-        assert actor_cls is StreamingDataloaderAsyncActor
+        # The omni actor resolves the base mode block that the composed omni config carries.
+        actor_cls = create_omni_streaming_dataloader_actor_cls(config)
+        assert actor_cls is OmniStreamingDataloaderAsyncActor
         assert issubclass(actor_cls.__ray_metadata__.modified_class, StreamingDataloaderAsync)
         actor, dispatched = TestOmniColocateAsyncWarmup._actor(config, monkeypatch)
-        assert actor.watermark_sessions == 2 * config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+        assert actor.watermark_sessions == 3 * config.data.train_batch_size * config.actor_rollout_ref.rollout.n
         assert actor.max_outstanding_groups is None
-        assert actor._refill_to_watermark() == 2 * config.data.train_batch_size
-        assert dispatched == [2 * config.data.train_batch_size]
+        assert actor._refill_to_watermark() == 3 * config.data.train_batch_size
+        assert dispatched == [3 * config.data.train_batch_size]
 
     @pytest.mark.parametrize(
         ("overrides", "message"),

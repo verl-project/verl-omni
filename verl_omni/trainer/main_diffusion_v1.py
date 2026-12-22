@@ -26,6 +26,7 @@ from verl.trainer.constants_ppo import available_physical_cores, get_ppo_ray_run
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.misc.import_utils import load_class_from_fqn
 
+from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
 from verl_omni.utils.config import export_full_determinism_env, validate_config
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
@@ -184,7 +185,8 @@ class DiffusionTaskRunnerV1:
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(),
                 soft=False,
-            )
+            ),
+            runtime_env=data_actor_runtime_env(),
         ).remote(config=self.config, tokenizer=self.trainer.tokenizer, processor=self.trainer.processor)
 
     def _shutdown_streaming_dataloader(self):

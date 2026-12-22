@@ -1239,7 +1239,7 @@ class TestSelfDistillationTrainerWiring:
         runner.trainer = SimpleNamespace(tokenizer=None, processor=None, filter_groups_metric=None)
         with (
             patch(
-                "verl.trainer.ppo.v1.streaming_dataloader.create_streaming_dataloader_actor_cls",
+                "verl_omni.trainer.omni.streaming_dataloader.create_omni_streaming_dataloader_actor_cls",
                 lambda config: _FakeActor,
             ),
             patch(
