@@ -5,7 +5,7 @@
 #
 # Override the verl pin:
 #   docker build -f docker/Dockerfile.xpu -t verl-omni:xpu \
-#     --build-arg VERL_GIT_REF=5e329f303d5a35ee6626137141befac52c0e8a06 .
+#     --build-arg VERL_GIT_REF=eb5e6920883b9936ad2eaacc03b95feb47e3ab5d .
 #
 # Run:
 #   docker run --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path --ipc=host \
