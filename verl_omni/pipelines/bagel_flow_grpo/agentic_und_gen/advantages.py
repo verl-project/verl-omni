@@ -108,6 +108,7 @@ def build_gen_flowgrpo_proto(
     gen_batch: list[Mapping[str, Any]],
     *,
     num_seeds_per_call: int | None = None,
+    require_provenance: bool = False,
 ) -> DataProto | None:
     """Stack flattened GEN rows into a diffusion ``DataProto`` for FlowGRPO + actor."""
     usable, counts = _collect_usable_gen_rows(gen_batch)
@@ -191,6 +192,11 @@ def build_gen_flowgrpo_proto(
         "gen_group_uid": np.array([item[3] for item in usable], dtype=object),
         "prompt_token_ids": prompt_token_ids_arr,
     }
+    from .serving import serving_rollout_provenance
+
+    provenance = [serving_rollout_provenance(row, required=require_provenance) for row, *_ in usable]
+    for key in provenance[0]:
+        non_tensor[key] = np.asarray([item[key] for item in provenance], dtype=object)
     return DataProto(batch=batch, non_tensor_batch=non_tensor)
 
 
@@ -221,7 +227,7 @@ def apply_gen_flowgrpo_advantage(
     if not gen_batch:
         return None, metrics
 
-    proto = build_gen_flowgrpo_proto(list(gen_batch))
+    proto = build_gen_flowgrpo_proto(list(gen_batch), require_provenance=True)
     metrics["gen/num_rows"] = float(len(gen_batch))
     if proto is None:
         return None, metrics

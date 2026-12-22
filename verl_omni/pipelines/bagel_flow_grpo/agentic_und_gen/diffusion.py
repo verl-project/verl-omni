@@ -23,13 +23,14 @@ from omegaconf import DictConfig, open_dict
 __all__ = ["DiffusionV1GenLane", "diffusion_v1_gen_hooks", "gen_norm_adv_by_std"]
 
 
-def _lane_config_with_gen_estimator(config: DictConfig, gen_adv_estimator: str) -> DictConfig:
+def _lane_config_with_gen_estimator(config: DictConfig, gen_adv_estimator: str | None) -> DictConfig:
     """Copy ``config`` with ``algorithm.adv_estimator`` set to the GEN estimator."""
     view = copy.deepcopy(config)
     with open_dict(view):
         if view.get("algorithm") is None:
             view.algorithm = {}
-        view.algorithm.adv_estimator = gen_adv_estimator
+        if gen_adv_estimator is not None:
+            view.algorithm.adv_estimator = gen_adv_estimator
         override = gen_norm_adv_by_std(view.algorithm)
         if override is not None:
             view.algorithm.norm_adv_by_std_in_grpo = override
@@ -60,10 +61,8 @@ class DiffusionV1GenLane:
     """GEN-only view of ``PolicyGradientDiffusionTrainerV1`` (no second trainer process)."""
 
     def __init__(self, owner: Any, *, gen_adv_estimator: str | None = None):
-        self.config = owner.config
         self.gen_adv_estimator = None if gen_adv_estimator is None else str(gen_adv_estimator)
-        if self.gen_adv_estimator is not None:
-            self.config = _lane_config_with_gen_estimator(owner.config, self.gen_adv_estimator)
+        self.config = _lane_config_with_gen_estimator(owner.config, self.gen_adv_estimator)
         self.actor_rollout_wg = owner.actor_rollout_wg
         self.ref_in_actor = bool(getattr(owner, "ref_in_actor", True))
         self.ref_policy_wg = getattr(owner, "ref_policy_wg", None)

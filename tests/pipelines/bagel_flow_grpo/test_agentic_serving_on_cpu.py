@@ -58,7 +58,9 @@ def test_single_channel_preview(tmp_path, layout, shape):
     from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
 
     artifact = MediaArtifact(MediaSpec("image", "decoded", layout), torch.full(shape, 37, dtype=torch.uint8))
-    with Image.open(save_diffusion_image(artifact, seed=0, root=str(tmp_path))) as image:
+    path = save_diffusion_image(artifact, seed=0, root=str(tmp_path))
+    assert (tmp_path / path).stat().st_mode & 0o077 == 0
+    with Image.open(path) as image:
         assert image.getpixel((0, 0)) == (37, 37, 37)
 
 
@@ -74,3 +76,11 @@ def test_reject_invalid_gen_window(size, monkeypatch):
     }
     with pytest.raises(ValueError, match="sde_window_size"):
         build_gen_sampling_params(config)
+
+
+def test_single_step_denoising_requires_disabled_noise():
+    from verl_omni.pipelines.bagel_flow_grpo.vllm_omni_rollout_adapter import _pick_sde_window
+
+    with pytest.raises(ValueError, match="at least two"):
+        _pick_sde_window(1, (2, 7), 0, num_denoise_steps=1)
+    assert _pick_sde_window(0, None, 0, num_denoise_steps=1) is None

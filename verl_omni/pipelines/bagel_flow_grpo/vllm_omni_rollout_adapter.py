@@ -274,7 +274,9 @@ def _pick_sde_window(
 
     size = int(window_size)
     if num_denoise_steps is not None:
-        size = min(size, max(int(num_denoise_steps) - 1, 1))
+        if int(num_denoise_steps) < 2:
+            raise ValueError("A noisy window requires at least two denoising steps")
+        size = min(size, int(num_denoise_steps) - 1)
 
     if window_range is None:
         low, high = 0, size

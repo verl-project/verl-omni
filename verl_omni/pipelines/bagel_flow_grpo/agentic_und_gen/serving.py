@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
-import uuid
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -278,10 +278,6 @@ def save_diffusion_image(artifact_or_image: Any, *, seed: int, root: Optional[st
 
     from verl_omni.pipelines.rollout_media import MediaArtifact
 
-    image_root = Path(root or os.environ.get("BAGEL_CORL_GEN_IMAGE_DIR") or "/tmp/bagel_corl_gen")
-    image_root.mkdir(parents=True, exist_ok=True)
-    path = image_root / f"gen_{uuid.uuid4().hex}_s{int(seed)}.png"
-
     if isinstance(artifact_or_image, MediaArtifact):
         artifact_or_image.validate(context="bagel_corl_gen_preview", name="preview")
         if artifact_or_image.spec.modality != "image" or artifact_or_image.spec.representation != "decoded":
@@ -303,8 +299,18 @@ def save_diffusion_image(artifact_or_image: Any, *, seed: int, root: Optional[st
         )
     if getattr(pil, "mode", None) not in (None, "RGB"):
         pil = pil.convert("RGB")
-    pil.save(path)
-    return str(path.resolve())
+    image_root = root or os.environ.get("BAGEL_CORL_GEN_IMAGE_DIR")
+    if image_root:
+        Path(image_root).mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=image_root or None, prefix="bagel_", suffix=f"_s{int(seed)}.png", delete=False
+    ) as file:
+        try:
+            pil.save(file, format="PNG")
+        except BaseException:
+            Path(file.name).unlink(missing_ok=True)
+            raise
+    return str(Path(file.name).resolve())
 
 
 def stash_gen_row_from_diffusion_output(
