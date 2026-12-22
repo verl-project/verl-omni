@@ -13,19 +13,23 @@
 # limitations under the License.
 import argparse
 import asyncio
+import dataclasses
 import json
 import logging
 import os
+import time
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
-from functools import lru_cache
+from functools import cache, lru_cache
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Optional
 
 import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
+import yaml
 from omegaconf import DictConfig, OmegaConf
 from verl.utils.profiler import build_rollout_dist_profiler
 from verl.utils.tracking import RLInsightLogger
@@ -55,6 +59,11 @@ from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEO
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm_rollout.zmq_utils import (
+    colocate_zmq_handle,
+    export_colocate_zmq_namespace,
+    namespace_colocate_zmq_handle,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -132,6 +141,33 @@ def _engine_args_defaults(model: str) -> MappingProxyType:
     return MappingProxyType(defaults)
 
 
+@cache
+def _source_config_defaults() -> dict:
+    """Collect rollout defaults without constructing a rollout worker."""
+    defaults = {}
+    for field in dataclasses.fields(RolloutConfig):
+        if field.default is not dataclasses.MISSING:
+            defaults[field.name] = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            defaults[field.name] = field.default_factory()
+    return defaults
+
+
+def _deploy_stage_pinned_keys(deploy_config: Any) -> frozenset[str]:
+    """Return engine keys pinned by every deployment stage."""
+    if not deploy_config:
+        return frozenset()
+    try:
+        document = yaml.safe_load(Path(deploy_config).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return frozenset()
+    stages = document.get("stages") if isinstance(document, dict) else None
+    if not isinstance(stages, list) or not stages or not all(isinstance(stage, dict) for stage in stages):
+        return frozenset()
+    pinned = frozenset.intersection(*(frozenset(stage) for stage in stages))
+    return pinned - {"stage_id", "devices", "input_connectors", "default_sampling_params"}
+
+
 def _engine_step_execution_mode(engine: Any) -> bool | None:
     inner_engine = getattr(engine, "engine", None)
     stage_configs = getattr(inner_engine, "stage_configs", None)
@@ -193,11 +229,11 @@ def _validate_collective_rpc_reply(method: str, result: Any) -> None:
 
 
 def _is_defaulted_value(key: str, value: Any, default: Any) -> bool:
-    """Return True if *value* matches the upstream default for *key*."""
-    if value == default:
-        if isinstance(value, bool) != isinstance(default, bool):
-            return False
+    """Compare engine defaults across CLI and JSON representations."""
+    if value is None:
         return True
+    if value == default:
+        return isinstance(value, bool) == isinstance(default, bool)
     if default is None and value in ("", {}, []):
         return True
     if isinstance(default, str) and isinstance(value, dict | list):
@@ -224,13 +260,23 @@ def _restore_raw_compilation_config(engine_args: dict, args: Any) -> None:
         engine_args["compilation_config"] = raw_compilation_config
 
 
-def _drop_defaulted_engine_args(engine_args: dict) -> dict:
-    """Keep only explicitly-set engine arguments, dropping upstream defaults."""
+def _drop_defaulted_engine_args(engine_args: dict, deploy_config: Any = None, *, explicit_keys=()) -> dict:
+    """Drop implicit defaults while preserving explicit overrides and deployment settings."""
     defaults = _engine_args_defaults(engine_args.get("model", ""))
+    source_defaults = _source_config_defaults()
+    pinned_by_every_stage = _deploy_stage_pinned_keys(deploy_config)
+
+    def _is_default(key: str, value: Any) -> bool:
+        if key in explicit_keys:
+            return False
+        if _is_defaulted_value(key, value, defaults[key]):
+            return True
+        return key in pinned_by_every_stage and _is_defaulted_value(key, value, source_defaults.get(key))
+
     return {
         key: value
         for key, value in engine_args.items()
-        if key == "model" or key not in defaults or not _is_defaulted_value(key, value, defaults[key])
+        if key == "model" or key not in defaults or not _is_default(key, value)
     }
 
 
@@ -252,6 +298,14 @@ def _normalize_rollout_logging_level() -> None:
 # TODO (mike): drop these wrappers once vllm-omni's serve CLI accepts plain
 # argparse subparsers (it only recognizes TrackingArgumentParser, while
 # verl's launcher builds the rollout CLI with FlexibleArgumentParser).
+class _ServeParser(TrackingArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        tracked, rest = super().parse_known_args(args, namespace)
+        # argparse merges the subparser result through vars(), which unwraps TrackingNamespace.
+        tracked.unfiltered_ns.explicit_keys = tracked.explicit_keys
+        return tracked, rest
+
+
 class _TrackingSubparsers:
     """Create tracking parsers from a plain argparse subparsers action."""
 
@@ -263,7 +317,7 @@ class _TrackingSubparsers:
         # and register the tracking parser here instead.
         kwargs.pop("parser_class", None)
         kwargs.setdefault("prog", f"{self._subparsers._prog_prefix} {name}")
-        parser = TrackingArgumentParser(**kwargs)
+        parser = _ServeParser(**kwargs)
         self._subparsers._name_parser_map[name] = parser
         return parser
 
@@ -321,6 +375,8 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         strategy_cls = ARStrategy if omni_kwargs.get("output_mode", "diffusion") == "ar" else DiffusionStrategy
         self._generate_strategy = strategy_cls(self)
         self._rollout_flags: dict[int, dict] = {}
+        # Count calls because sibling generations share a routing key.
+        self._inflight_generations = 0
         rollout_config = self._generate_strategy.init_config(config)
         if getattr(rollout_config, "seed", None) is None:
             rollout_config.seed = 42
@@ -335,6 +391,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     def _post_init(self, cuda_visible_devices: str) -> None:
         """Run strategy post-init and preserve the replica device list."""
         _normalize_rollout_logging_level()
+        export_colocate_zmq_namespace()
         if get_rollout_sequence_parallel_size(self.config) > 1:
             self.replica_world_size = get_rollout_world_size(self.config)
             profiler = self.profiler_controller
@@ -394,6 +451,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         return "vLLM-Omni CLI"
 
     def _preprocess_engine_kwargs(self, engine_kwargs: dict) -> None:
+        self._explicit_engine_keys = {key.replace("-", "_") for key in engine_kwargs}
         self._generate_strategy.preprocess_engine_kwargs(engine_kwargs)
 
     # -----------------------------------------------------------------------
@@ -415,7 +473,11 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         # The stage-config boundary rejects asdict-expanded compilation configs,
         # so restore the raw user mapping before dropping unowned defaults.
         _restore_raw_compilation_config(engine_args, args)
-        engine_args = _drop_defaulted_engine_args(engine_args)
+        engine_args = _drop_defaulted_engine_args(
+            engine_args,
+            deploy_config=getattr(args, "deploy_config", None),
+            explicit_keys=getattr(self, "_explicit_engine_keys", getattr(args, "explicit_keys", ())),
+        )
         # This rollout setting is explicit even when its value matches the
         # OmniEngineArgs default, so restore it after default filtering.
         engine_args["log_stats"] = not self.config.disable_log_stats
@@ -461,6 +523,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             else any(engine_args.get(key) for key in _DIFFUSION_STEP_EXECUTION_KEYS)
         )
         app = build_app(args)
+        app.add_middleware(self._publication_gate)
         await omni_init_app_state(engine_client, app.state, args)
 
         # Deploy config YAML is consumed by AsyncOmni above; clean up the temp dir.
@@ -596,16 +659,92 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         ):
             acks = await self.engine.wake_up(tags=resolved_tags)
             self._validate_acks("wake_up", acks)
-            # A sync may wake both pools before installing the adapter.
-            # Explicit pauses remain held until the checkpoint owner resumes.
             if not await self.engine.is_sleeping() and not self._submission_paused:
                 await self.engine.resume_generation()
-            self._invalidate_lora_request_cache()
+            await self._invalidate_policy_caches()
 
-    async def set_global_steps(self, global_steps: int):
+    def _publication_gate(self, app):
+        async def gated(scope, receive, send):
+            if scope["type"] not in {"http", "websocket"}:
+                return await app(scope, receive, send)
+            if getattr(self, "_weights_unavailable", False) or getattr(self, "_submission_paused", False):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1013})
+                else:
+                    await send({"type": "http.response.start", "status": 503, "headers": []})
+                    await send({"type": "http.response.body", "body": b"Weights unavailable"})
+                return
+            self._active_generations += 1
+            try:
+                await app(scope, receive, send)
+            finally:
+                self._active_generations -= 1
+
+        return gated
+
+    async def _reset_prefix_cache(self):
+        reset = await self.engine.reset_prefix_cache(
+            reset_connector=self.config.external_kv_cache_invalidation == "reset"
+        )
+        if reset is False:
+            raise RuntimeError("Engine refused the prefix cache reset")
+
+    async def publish_ipc_weights(self, *, use_shm, zmq_update_id, timeout_s):
+        """Keep admission closed after a failed update until a full retry succeeds."""
+        if getattr(self, "_publishing_weights", False):
+            raise RuntimeError("Weight publication already in progress")
+        self._publishing_weights = True
+        self._weights_unavailable = True
+        self._pending_weight_id = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                while self._active_generations:
+                    await asyncio.sleep(0.01)
+                await self.collective_rpc(
+                    "update_weights_from_ipc",
+                    timeout=timeout_s,
+                    kwargs={"use_shm": use_shm, "zmq_update_id": zmq_update_id},
+                    require_ack=True,
+                )
+                self._pending_weight_id = zmq_update_id
+        finally:
+            self._publishing_weights = False
+
+    async def commit_ipc_weights(self, zmq_update_id, global_steps):
+        """Reopen admission only for the acknowledged transfer after all senders succeed."""
+        if global_steps is None:
+            raise ValueError("Weight publication requires global_steps")
+        if not zmq_update_id or getattr(self, "_pending_weight_id", None) != zmq_update_id:
+            raise RuntimeError("No matching acknowledged weight transfer")
+        self._publishing_weights = True
+        self._pending_weight_id = None
+        try:
+            await self.clear_kv_cache()
+            await self.set_global_steps(global_steps)
+            self._weights_unavailable = False
+        finally:
+            self._publishing_weights = False
+
+    async def set_global_steps(self, global_steps: int | None):
         if global_steps != self.global_steps:
-            self._invalidate_lora_request_cache()
+            await self._invalidate_policy_caches()
         await super().set_global_steps(global_steps)
+
+    async def prompt_embed_cache_stats(self) -> list[Any] | None:
+        """Read conditioning-cache counters from the generation engine."""
+        if self.node_rank != 0:
+            return None
+        if not getattr(self.config, "enable_prompt_embed_cache", False):
+            return []
+        return list(await self.engine.collective_rpc(method="get_prompt_embed_cache_stats"))
+
+    async def _reset_frontend_mm_cache(self) -> None:
+        """Clear the frontend multimodal cache; EngineCore.sleep wipes only the engine-side copy."""
+        # Diffusion-only engines build no InputProcessor, so renderer is None.
+        # TODO (mike): drop after vllm-omni fixes AsyncOmni.reset_mm_cache.
+        renderer = self.engine.renderer
+        if renderer is not None:
+            await renderer.clear_mm_cache_async()
 
     async def sleep(self):
         if self.node_rank != 0 or not self.config.free_cache_engine:
@@ -614,9 +753,17 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             logger.info("skip sleep in standalone mode")
             return
         with RLInsightLogger.trace_state("vllm_sleep", state_lane_id=f"replica_{self.replica_rank}"):
-            acks = await self.engine.sleep(level=self._resolve_sleep_level())
+            # Drain before sleep unmaps memory used by active requests.
+            acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
-            self._invalidate_lora_request_cache()
+            await self._reset_frontend_mm_cache()
+            await self._invalidate_policy_caches()
+
+    async def _sleep_quiescent_engine(self):
+        if getattr(self, "_keep_paused", False):
+            return await self.engine.sleep(level=self._resolve_sleep_level(), mode="keep")
+        await self.wait_for_requests_to_drain()
+        return await self.engine.sleep(level=self._resolve_sleep_level())
 
     async def release_kv_cache(self):
         """Free cache around a weight sync without discarding Omni weights.
@@ -631,12 +778,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
         with RLInsightLogger.trace_state("vllm_release_kv_cache", state_lane_id=f"replica_{self.replica_rank}"):
-            acks = await self.engine.sleep(level=self._resolve_sleep_level())
+            acks = await self._sleep_quiescent_engine()
             self._validate_acks("sleep", acks)
-            self._invalidate_lora_request_cache()
+            await self._reset_frontend_mm_cache()
+            await self._invalidate_policy_caches()
             acks = await self.engine.wake_up(tags=["weights"])
             self._validate_acks("wake_up", acks)
-            self._invalidate_lora_request_cache()
+            await self._invalidate_policy_caches()
 
     async def resume_kv_cache(self):
         """Restore kv_cache after a weight sync and re-open generate admission."""
@@ -648,7 +796,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             acks = await self.engine.wake_up(tags=["kv_cache"])
             self._validate_acks("wake_up", acks)
             await self.resume_generation()
-            self._invalidate_lora_request_cache()
+            await self._invalidate_policy_caches()
 
     def _is_step_execution_enabled(self) -> bool:
         engine_step_mode = _engine_step_execution_mode(getattr(self, "engine", None))
@@ -673,16 +821,27 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         self._rejecting = False
         self._resume_event.clear()
         await engine.pause_generation(mode="keep", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+        self._keep_paused = True
+        self._keep_epoch = getattr(self, "_keep_epoch", 0) + 1
         logger.info("Paused generation in keep mode")
         return {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
 
+    async def resume_engine_generation(self):
+        self._keep_paused = False
+        await super().resume_engine_generation()
+
     def _validate_acks(self, method: str, acks: Any) -> None:
-        """Fail closed on any non-success sleep/wake handshake."""
+        """Validate both typed and serialized sleep and wake acknowledgements."""
         for ack in acks or []:
             if isinstance(ack, dict):
-                raise RuntimeError(f"{method} failed on a stage: {ack.get('error', ack)}")
-            elif ack.status != "SUCCESS":
-                raise RuntimeError(f"{method} failed on a stage: {getattr(ack, 'error_msg', None) or ack!r}")
+                status = ack.get("status")
+                error = ack.get("error_msg") or ack.get("error")
+            else:
+                status = getattr(ack, "status", None)
+                error = getattr(ack, "error_msg", None)
+            if status == "SUCCESS" and not error:
+                continue
+            raise RuntimeError(f"{method} failed on a stage: {error or ack!r}")
 
     # -----------------------------------------------------------------------
     # Generation delegates mode-specific behavior to the selected strategy.
@@ -716,9 +875,14 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                     )
                 await self._resume_event.wait()
 
+        if getattr(self, "_weights_unavailable", False):
+            raise RuntimeError("Weights unavailable until publication succeeds")
         self._active_generations += 1
+        self._inflight_generations = getattr(self, "_inflight_generations", 0) + 1
         try:
-            return await self._generate_strategy.generate(
+            admitted_step = self.global_steps
+            epoch = getattr(self, "_keep_epoch", 0)
+            output = await self._generate_strategy.generate(
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
                 request_id=request_id,
@@ -733,8 +897,15 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 priority=priority,
                 **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
             )
+            if admitted_step != self.global_steps or epoch != getattr(self, "_keep_epoch", 0):
+                fields = getattr(output, "extra_fields", None)
+                if fields is not None:
+                    fields.pop("rollout_policy_version", None)
+                    fields["serving_provenance_verified"] = False
+            return output
         finally:
             self._active_generations -= 1
+            self._inflight_generations = max(0, getattr(self, "_inflight_generations", 1) - 1)
 
     async def quiesce_generation(self, timeout_s: float) -> None:
         """Close admission and wait for admitted requests to finish before validation can sleep."""
@@ -753,6 +924,22 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     def _invalidate_lora_request_cache(self) -> None:
         """Drop cached LoRA state after weight sync or engine sleep/wake."""
         self._lora_request_cache = _LORA_REQUEST_CACHE_MISS
+
+    async def _clear_prompt_embed_cache(self) -> None:
+        """Flush the diffusion conditioning cache when enabled."""
+        if self.node_rank != 0 or not isinstance(getattr(self, "_generate_strategy", None), DiffusionStrategy):
+            return
+        if not getattr(self.config, "enable_prompt_embed_cache", False):
+            return
+        try:
+            await self.engine.collective_rpc(method="clear_prompt_embed_cache")
+        except Exception as exc:  # noqa: BLE001 — must not break weight sync
+            logger.warning("prompt-embed cache flush failed; entries may be stale: %s", exc)
+
+    async def _invalidate_policy_caches(self) -> None:
+        """Invalidate caches derived from the previous weights."""
+        self._invalidate_lora_request_cache()
+        await self._clear_prompt_embed_cache()
 
     async def _resolve_lora_request(self) -> Optional[LoRARequest]:
         """Return the actor LoRA request when a LoRA adapter is loaded.
@@ -784,9 +971,31 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             )
             return self._lora_request_cache  # type: ignore[return-value]
 
-    async def wait_for_requests_to_drain(self):
-        # TODO (mike): implement this once DP is supported.
-        pass
+    async def wait_for_requests_to_drain(self, timeout_s: float | None = None) -> int:
+        """Wait for active calls to drain and return the number still running at timeout."""
+        if timeout_s is None:
+            timeout_s = float(os.getenv("VERL_OMNI_DRAIN_TIMEOUT_S", "900"))
+        deadline = time.monotonic() + timeout_s
+        announced = False
+        while True:
+            remaining = getattr(self, "_inflight_generations", 0)
+            if remaining <= 0:
+                return 0
+            if not announced:
+                logger.info(
+                    "[vLLMOmniHttpServer] waiting for %d in-flight generate call(s) to drain before sleep",
+                    remaining,
+                )
+                announced = True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "[vLLMOmniHttpServer] %d generate call(s) still in flight after %.0fs; sleeping "
+                    "anyway (the engine will abort them)",
+                    remaining,
+                    timeout_s,
+                )
+                return remaining
+            await asyncio.sleep(0.5)
 
     # -----------------------------------------------------------------------
     # Abort: AsyncOmni has no `output_processor` (it routes through an
@@ -933,6 +1142,7 @@ class vLLMOmniServerAdapter(ServerAdapter):
     def __init__(self, config, model_config, device_mesh, replica_rank: int = -1):
         super().__init__(config, model_config, device_mesh, replica_rank=replica_rank)
         if get_rollout_sequence_parallel_size(self.config) == 1:
+            self.zmq_handle = namespace_colocate_zmq_handle(self.zmq_handle)
             return
 
         rank = int(os.environ["RANK"])
@@ -944,7 +1154,7 @@ class vLLMOmniServerAdapter(ServerAdapter):
         self._has_server = self.rollout_rank == 0
         local_rank = self.rollout_rank % local_world_size
         job_id = ray.get_runtime_context().get_job_id()
-        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+        self.zmq_handle = colocate_zmq_handle(job_id, self.replica_rank, local_rank)
 
 
 class vLLMOmniReplica(vLLMReplica):

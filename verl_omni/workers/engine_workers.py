@@ -78,6 +78,7 @@ from verl_omni.workers.diffusion_tq import materialize_diffusion_trajectory
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.utils.composite_hooks import get_composite_mode_hooks
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
 from verl_omni.workers.utils.padding import normalize_position_ids
 
@@ -891,6 +892,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = TrainingWorker(config=actor_training_config)
             self.actor.reset()
+            self.loss_fn = self._composite_loss_or_default(actor_config, self.loss_fn)
             self.actor.set_loss_fn(self.loss_fn)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
@@ -1412,11 +1414,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     await sender.async_send_weights(lora_weights.items())
                     if future is not None:
                         await future
-                # Mirror ServerAdapter.update_weights: reset caches and stamp the weight version.
                 if self.rollout.rollout_rank == 0 and self.rollout._ensure_server_handle():
                     await self.rollout.server_handle.clear_kv_cache.remote()
-                    if global_steps is not None:
-                        await self.rollout.server_handle.set_global_steps.remote(global_steps)
+                    if global_steps is None:
+                        logger.warning("LoRA sync has no policy version. Clearing serving provenance.")
+                    await self.rollout.server_handle.set_global_steps.remote(global_steps)
                 timings["update_weights_sync"] = time.perf_counter() - sync_start
             except BaseException:
                 if kv_cache_resumed:
@@ -1476,6 +1478,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             "update_weights timing (ms): %s",
             {k: round(v * 1000, 2) for k, v in timings.items()},
         )
+
+    @staticmethod
+    def _composite_loss_or_default(actor_config, default):
+        hooks = get_composite_mode_hooks(actor_config.model_config) or get_composite_mode_hooks(actor_config)
+        if hooks is not None and hooks.loss_fn is not None:
+            return partial(hooks.loss_fn, config=actor_config)
+        return default
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    async def publish_composite_weights(self, **kwargs):
+        """Publish merged weights through the configured composite mode."""
+        hooks = get_composite_mode_hooks(self.config.model)
+        if hooks is None or hooks.publish_weights is None:
+            raise RuntimeError("The configured composite mode does not support weight publication")
+        return await hooks.publish_weights(self, **kwargs)
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

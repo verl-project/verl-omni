@@ -24,6 +24,7 @@ from verl.workers.config.rollout import (
     CheckpointEngineConfig,
     MultiTurnConfig,
     PrometheusConfig,
+    TraceConfig,
 )
 
 __all__ = [
@@ -93,6 +94,17 @@ class DiffusionPipelineConfig(BaseConfig):
     # Flow-matching sigma-schedule shift for the video stream (maps to vllm-omni's flow_shift)
     video_flow_shift: float = 12.0
 
+    # Training and rollout must use the same guidance settings.
+    cfg_text_scale: float = 4.0
+    cfg_img_scale: float = 1.0
+    cfg_renorm_type: str = "global"
+    cfg_renorm_min: float = 0.0
+    cfg_interval: list[float] = field(default_factory=lambda: [0.0, 1.0])
+
+    def __post_init__(self):
+        if self.cfg_interval is None:
+            raise ValueError("cfg_interval cannot be null. Omit it to use [0.0, 1.0].")
+
 
 @dataclass
 class DiffusionARConfig(BaseConfig):
@@ -143,6 +155,8 @@ class DiffusionRolloutConfig(BaseConfig):
     full_determinism: bool = False
 
     prompt_length: int = 512
+    # Kept for verl AgentLoopWorker (UND token pad / max decode). Diffusion GEN uses pipeline.
+    response_length: int = 512
 
     # Final prompt-embedding sequence length after combining all text encoders.
     # Falls back to pipeline.max_sequence_length for single-encoder models.
@@ -210,6 +224,8 @@ class DiffusionRolloutConfig(BaseConfig):
     rollout_adapter: str = "default"
 
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
+
+    trace: TraceConfig = field(default_factory=TraceConfig)
 
     multi_turn: MultiTurnConfig = field(default_factory=MultiTurnConfig)
 

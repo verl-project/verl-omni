@@ -104,6 +104,7 @@ def transfer_spy(monkeypatch):
 def _engine(algorithm, staging):
     cls = diffusers_impl.PPODiffusersFSDPEngine if algorithm == "ppo" else diffusers_impl.NFTDiffusersFSDPEngine
     engine = object.__new__(cls)
+    engine.model_config = {}
     train_batch = engine.train_batch
 
     def train_with_staging(data, loss_function):
@@ -442,3 +443,11 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
                 assert tu.get_non_tensor_data(actual, key, default=None) == tu.get_non_tensor_data(
                     expected, key, default=None
                 )
+
+
+def test_named_optimizer_groups_reject_flat_fsdp1(monkeypatch):
+    adapter = SimpleNamespace(get_optimizer_param_groups=lambda *args: [{"params": [], "name": "gen"}])
+    monkeypatch.setattr(diffusers_impl.DiffusionModelBase, "get_class", lambda config: adapter)
+    engine = SimpleNamespace(model_config={}, engine_config=SimpleNamespace(strategy="fsdp", use_orig_params=False))
+    with pytest.raises(ValueError, match="use_orig_params"):
+        diffusers_impl.DiffusersFSDPEngine._build_optimizer(engine, torch.nn.Linear(1, 1))

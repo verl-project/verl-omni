@@ -35,6 +35,7 @@ server_module = pytest.importorskip("verl_omni.workers.rollout.vllm_rollout.vllm
 from verl.workers.rollout.replica import RolloutMode  # noqa: E402
 
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer  # noqa: E402
+from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy  # noqa: E402
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase  # noqa: E402
 
 if TYPE_CHECKING:
@@ -372,7 +373,7 @@ async def test_run_server_records_effective_step_execution(
         server.engine.get_diffusion_od_config = MagicMock(
             return_value=SimpleNamespace(step_execution=resolved_step_execution, streaming_output=False)
         )
-    engine_args = server_module.OmniEngineArgs(model="m", step_execution=True)
+    engine_args = server_module.OmniEngineArgs(model=".", step_execution=True)
     from_cli_args = MagicMock(return_value=engine_args)
     engine_factory = MagicMock(return_value=server.engine)
     monkeypatch.setattr(server_module.OmniEngineArgs, "from_cli_args", from_cli_args)
@@ -1528,3 +1529,139 @@ async def test_straggler_abort_failure_enqueues_terminals_then_raises():
     # Batch 1 got its terminal from the engine; the straggler got a synthetic one.
     assert engine.request_states["i0"].queue.qsize() == 1
     assert engine.request_states["i1"].queue.qsize() == 1
+
+
+class _RpcRecordingEngine:
+    """Records ``collective_rpc`` methods and returns a scripted stage result."""
+
+    def __init__(self, results=None):
+        self.rpc_calls: list[str] = []
+        self._results = list(results if results is not None else [{"supported": True}])
+
+    async def collective_rpc(self, method, *args, **kwargs):
+        self.rpc_calls.append(method)
+        return list(self._results)
+
+
+def _make_diffusion_cache_server(engine, *, prompt_embed_cache: bool):
+    """A diffusion-strategy server whose conditioning cache is on or off."""
+    server = _make_server(engine)
+    server._generate_strategy = object.__new__(DiffusionStrategy)
+    server.config = SimpleNamespace(free_cache_engine=True, enable_prompt_embed_cache=prompt_embed_cache)
+    return server
+
+
+async def test_disabled_prompt_embed_cache_never_issues_the_flush_rpc():
+    engine = _RpcRecordingEngine()
+    server = _make_diffusion_cache_server(engine, prompt_embed_cache=False)
+
+    await server._invalidate_policy_caches()
+
+    assert engine.rpc_calls == []
+
+
+async def test_enabled_prompt_embed_cache_still_issues_the_flush_rpc():
+    engine = _RpcRecordingEngine()
+    server = _make_diffusion_cache_server(engine, prompt_embed_cache=True)
+
+    await server._invalidate_policy_caches()
+
+    assert engine.rpc_calls == ["clear_prompt_embed_cache"]
+
+
+@pytest.mark.asyncio
+async def test_failed_publication_blocks_admission_until_retry(request_level_server):
+    from unittest.mock import AsyncMock
+
+    server = request_level_server
+    server._active_generations = 0
+    server.collective_rpc = AsyncMock(side_effect=[RuntimeError("partial"), None])
+    server.clear_kv_cache = AsyncMock()
+    server.set_global_steps = AsyncMock()
+    args = dict(use_shm=True, zmq_update_id="first", timeout_s=1)
+    with pytest.raises(RuntimeError, match="partial"):
+        await server.publish_ipc_weights(**args)
+    server.set_global_steps.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="Weights unavailable"):
+        await server.generate(prompt_ids=[1], sampling_params={}, request_id="probe")
+    await server.publish_ipc_weights(**dict(args, zmq_update_id="retry"))
+    assert server._weights_unavailable
+    with pytest.raises(RuntimeError, match="No matching"):
+        await server.commit_ipc_weights("first", 7)
+    await server.commit_ipc_weights("retry", 7)
+    server.clear_kv_cache.assert_awaited_once()
+    server.set_global_steps.assert_awaited_once_with(7)
+    assert not server._weights_unavailable
+
+
+@pytest.mark.parametrize("method", ["sleep", "release_kv_cache"])
+async def test_keep_paused_requests_survive_memory_release(request_level_server, method):
+    server = request_level_server
+    await server.pause_generation(mode="keep")
+    server.wait_for_requests_to_drain = AsyncMock()
+    await getattr(server, method)()
+    server.wait_for_requests_to_drain.assert_not_awaited()
+    assert server.engine.sleep_calls[-1]["mode"] == "keep"
+    assert server.engine.request_states
+    await server.resume_generation()
+    assert not server._keep_paused
+
+
+async def test_decode_across_keep_pause_is_unverified(request_level_server):
+    server = request_level_server
+
+    async def decode(**kwargs):
+        await server.pause_generation(mode="keep")
+        server.global_steps = 2
+        await server.resume_generation()
+        return SimpleNamespace(extra_fields={"rollout_policy_version": 2, "serving_provenance_verified": True})
+
+    server._generate_strategy = SimpleNamespace(generate=decode)
+    result = await server.generate(prompt_ids=[1], sampling_params={}, request_id="late")
+    assert result.extra_fields == {"serving_provenance_verified": False}
+
+
+async def test_http_drains_and_stays_closed_after_reset_refusal(request_level_server):
+    server = request_level_server
+    server.config.external_kv_cache_invalidation = "reset"
+    server.engine.reset_prefix_cache = AsyncMock(return_value=False)
+    server.collective_rpc = AsyncMock()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(scope, receive, send):
+        entered.set()
+        await release.wait()
+
+    gate = server._publication_gate(stream)
+    send = AsyncMock()
+    request = asyncio.create_task(gate({"type": "http"}, None, send))
+    await asyncio.wait_for(entered.wait(), 1)
+    publication = asyncio.create_task(server.publish_ipc_weights(use_shm=True, zmq_update_id="abc", timeout_s=2))
+    await asyncio.sleep(0)
+    server.collective_rpc.assert_not_awaited()
+    assert server._weights_unavailable
+    release.set()
+    await asyncio.gather(request, publication)
+    with pytest.raises(ValueError, match="global_steps"):
+        await server.commit_ipc_weights("abc", None)
+    server.clear_kv_cache = server._reset_prefix_cache
+    with pytest.raises(RuntimeError, match="refused"):
+        await server.commit_ipc_weights("abc", 8)
+    server.engine.reset_prefix_cache.assert_awaited_once_with(reset_connector=True)
+    assert server.global_steps == 0
+    await gate({"type": "http"}, None, send)
+    assert send.await_args_list[0].args[0]["status"] == 503
+    await gate({"type": "websocket"}, None, send)
+    assert send.await_args.args[0]["type"] == "websocket.close"
+
+
+async def test_quiesce_blocks_direct_traffic(request_level_server):
+    server = request_level_server
+    server._submission_paused = True
+    app, send = AsyncMock(), AsyncMock()
+    gate = server._publication_gate(app)
+    await gate({"type": "http"}, None, send)
+    assert send.await_args_list[0].args[0]["status"] == 503
+    await gate({"type": "websocket"}, None, send)
+    send.assert_awaited_with({"type": "websocket.close", "code": 1013})
+    app.assert_not_awaited()

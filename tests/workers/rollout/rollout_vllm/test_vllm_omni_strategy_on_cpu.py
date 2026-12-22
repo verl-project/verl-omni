@@ -76,6 +76,7 @@ async def test_server_generate_delegates_without_changing_rpc_arguments(prompt_e
     server._resume_event = asyncio.Event()
     server._resume_event.set()
     server._submission_paused = server._rejecting = False
+    server.global_steps = 0
     server._generate_strategy = SimpleNamespace(generate=AsyncMock(return_value="result"))
     prompt_mask = torch.tensor([True, True])
 
@@ -266,6 +267,30 @@ def test_ar_strategy_preserves_hyphenated_timeout_kwargs(monkeypatch, timeout_kw
     strategy.preprocess_engine_kwargs(engine_kwargs)
 
     assert engine_kwargs == expected
+
+
+def test_ar_strategy_takes_weight_sync_stages_from_engine_kwargs_without_an_adapter(monkeypatch):
+    monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: None)
+    strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
+    engine_kwargs = {"output_mode": "ar", "weight_sync_stage_ids": ["0"]}
+
+    strategy.preprocess_engine_kwargs(engine_kwargs)
+
+    assert strategy._weight_sync_stage_ids == [0]
+    assert "weight_sync_stage_ids" not in engine_kwargs, "not a vLLM engine arg"
+    for method in ("update_weights_from_ipc", "policy_param_checksum"):
+        assert strategy.collective_rpc_stage_ids(method) == [0]
+    assert strategy.collective_rpc_stage_ids("sleep") is None
+
+
+def test_ar_strategy_rejects_weight_sync_stages_that_an_adapter_already_declares(monkeypatch):
+    class Adapter:
+        pass
+
+    monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: Adapter)
+    strategy = ARStrategy(SimpleNamespace(_rollout_flags={}))
+    with pytest.raises(ValueError, match="declared by Adapter"):
+        strategy.preprocess_engine_kwargs({"pipeline_name": "adapter", "weight_sync_stage_ids": [0]})
 
 
 def test_ar_strategy_honors_adapter_chunking_and_weight_sync_contracts(monkeypatch):
@@ -625,7 +650,13 @@ async def test_ar_strategy_retains_requested_stage_outputs_and_targets_weight_sy
     assert rpc_result == [None]
 
     output = strategy.process_output(result, ar_strategy_module.SamplingParams(), {})
-    assert output.extra_fields == {"global_steps": 3, "audio_sample_rate": 24_000}
+    assert output.extra_fields == {
+        "global_steps": 3,
+        "audio_sample_rate": 24_000,
+        "rollout_policy_version": 3,
+        "rollout_replica_id": 0,
+        "serving_provenance_verified": True,
+    }
     assert strategy._rollout_fields_by_request_id == {}
 
     server.config = SimpleNamespace(max_model_len=8, prompt_length=4, response_length=4)
@@ -651,7 +682,13 @@ async def test_ar_strategy_retains_requested_stage_outputs_and_targets_weight_sy
     assert params[1] is server.engine.default_sampling_params_list[1]
     assert server.engine.generate_kwargs["output_modalities"] == ["latent", "audio"]
     assert output.token_ids == [7]
-    assert output.extra_fields == {"global_steps": 3, "audio_sample_rate": 24_000}
+    assert output.extra_fields == {
+        "global_steps": 3,
+        "audio_sample_rate": 24_000,
+        "rollout_policy_version": 3,
+        "rollout_replica_id": 0,
+        "serving_provenance_verified": True,
+    }
     assert strategy._rollout_fields_by_request_id == {}
 
 
@@ -1496,14 +1533,14 @@ def test_diffusion_strategy_uses_runtime_header_without_static_spec(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    ("strategy_cls", "priority", "expected_extra_keys"),
+    ("strategy_cls", "priority", "expected_extra_keys", "params_key"),
     [
-        (ARStrategy, 3, {"lora_request", "priority"}),
-        (DiffusionStrategy, 0, set()),
+        (ARStrategy, 3, {"lora_request", "priority", "output_modalities"}, "sampling_params_list"),
+        (DiffusionStrategy, 0, set(), "sampling_params_list"),
     ],
 )
 @pytest.mark.asyncio
-async def test_strategy_preserves_mode_specific_engine_call(strategy_cls, priority, expected_extra_keys):
+async def test_strategy_preserves_mode_specific_engine_call(strategy_cls, priority, expected_extra_keys, params_key):
     class _Engine:
         def generate(self, **kwargs):
             self.kwargs = kwargs
@@ -1527,8 +1564,42 @@ async def test_strategy_preserves_mode_specific_engine_call(strategy_cls, priori
 
     assert result == "last"
     assert engine.kwargs["request_id"] == "request-1"
+    assert engine.kwargs[params_key] == ["params"]
+    assert set(engine.kwargs) - {"prompt", "request_id", params_key} == expected_extra_keys
+
+
+@pytest.mark.asyncio
+async def test_ar_strategy_switches_to_stage_list_for_multi_output_pipelines():
+    class _Engine:
+        def generate(self, **kwargs):
+            self.kwargs = kwargs
+
+            async def _outputs():
+                yield "first"
+                yield "last"
+
+            return _outputs()
+
+    engine = _Engine()
+    strategy = ARStrategy(SimpleNamespace(engine=engine))
+    strategy._rollout_output_modalities = ["text"]
+    strategy._rollout_adapter = SimpleNamespace(
+        combine_engine_outputs=lambda outputs, prompt: ("combined", list(outputs))
+    )
+
+    result = await strategy.run_generation(
+        prompt={"prompt_token_ids": [1]},
+        params=["params"],
+        request_id="request-1",
+        lora_request="lora",
+        priority=0,
+    )
+
+    assert result == "combined"
+    assert strategy._rollout_fields_by_request_id["request-1"] == ["first", "last"]
     assert engine.kwargs["sampling_params_list"] == ["params"]
-    assert set(engine.kwargs) - {"prompt", "request_id", "sampling_params_list"} == expected_extra_keys
+    assert engine.kwargs["output_modalities"] == ["text"]
+    assert "sampling_params" not in engine.kwargs
 
 
 @pytest.mark.parametrize("finish_reason,expected", [("stop", "completed"), ("abort", "aborted"), (None, "aborted")])
@@ -1581,9 +1652,9 @@ def test_drop_defaulted_engine_args_keeps_only_explicit_overrides():
 
     from vllm_omni.engine.arg_utils import OmniEngineArgs
 
-    defaults = asdict(OmniEngineArgs(model=""))
+    defaults = asdict(OmniEngineArgs(model="."))
     engine_args = dict(defaults)
-    engine_args["model"] = "some-model"
+    engine_args["model"] = "."
     engine_args["tensor_parallel_size"] = 2
 
     filtered = server_module._drop_defaulted_engine_args(engine_args)
@@ -1606,7 +1677,7 @@ def test_drop_defaulted_engine_args_keeps_only_explicit_overrides():
     assert "cache_backend" not in filtered
     assert "step_execution" not in filtered
     # ... while identity and real overrides survive.
-    assert filtered["model"] == "some-model"
+    assert filtered["model"] == "."
     assert filtered["tensor_parallel_size"] == 2
     # Keys unknown to OmniEngineArgs (orchestrator extras) are preserved.
     engine_args["custom_orchestrator_flag"] = True
@@ -1670,6 +1741,112 @@ def test_drop_defaulted_engine_args_caches_defaults_per_model(monkeypatch):
         assert init_models == ["model-a", "model-b"]
     finally:
         server_module._engine_args_defaults.cache_clear()
+
+
+def test_drop_defaulted_engine_args_treats_cli_none_as_unset():
+    from dataclasses import asdict
+
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm_omni.config.omni_config import normalize_and_validate_diffusion_engine_ingress_kwargs
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.entrypoints.cli import serve
+
+    parser = FlexibleArgumentParser(description="vLLM-Omni CLI")
+    subparsers = parser.add_subparsers(required=False, dest="subparser")
+    for command in server_module._TrackingCliModule(serve).cmd_init():
+        command.subparser_init(subparsers).set_defaults(dispatch_function=command.cmd)
+    parsed = parser.parse_args(args=["serve", "."])
+    assert "max_num_seqs" not in parsed.explicit_keys
+    override = parser.parse_args(args=["serve", ".", "--max-num-seqs", "32"])
+    assert "max_num_seqs" in override.explicit_keys
+    parsed.model = parsed.model_tag
+
+    engine_args = asdict(OmniEngineArgs.from_cli_args(parsed))
+    assert engine_args["enable_lora"] is None
+    assert engine_args["mm_device_do_normalize"] is None
+    assert server_module._is_defaulted_value("enable_lora", None, False)
+    assert server_module._is_defaulted_value("mm_device_do_normalize", None, True)
+
+    filtered = server_module._drop_defaulted_engine_args(engine_args)
+    assert "enable_lora" not in filtered
+    assert "mm_device_do_normalize" not in filtered
+    normalize_and_validate_diffusion_engine_ingress_kwargs(filtered, stage_id=1)
+
+    engine_args["enable_lora"] = True
+    engine_args["mm_device_do_normalize"] = False
+    filtered = server_module._drop_defaulted_engine_args(engine_args)
+    assert filtered["enable_lora"] is True
+    assert filtered["mm_device_do_normalize"] is False
+
+
+def _write_deploy_config(tmp_path, stage_blocks):
+    import yaml
+
+    path = tmp_path / "deploy.yaml"
+    path.write_text(yaml.safe_dump({"pipeline": "bagel_think", "stages": stage_blocks}), encoding="utf-8")
+    return path
+
+
+def test_drop_defaulted_engine_args_yields_to_deploy_stage_pins(tmp_path):
+    from verl.workers.config import RolloutConfig
+
+    source_default = RolloutConfig().max_num_seqs
+    assert source_default != 1, "the leak only exists while the source default is batched"
+
+    deploy_config = _write_deploy_config(
+        tmp_path,
+        [
+            {"stage_id": 0, "max_num_seqs": 1, "devices": "0"},
+            {"stage_id": 1, "max_num_seqs": 1, "devices": "1"},
+        ],
+    )
+
+    engine_args = {"model": ".", "max_num_seqs": source_default, "tensor_parallel_size": 2}
+    filtered = server_module._drop_defaulted_engine_args(engine_args, deploy_config=deploy_config)
+    assert "max_num_seqs" not in filtered
+    assert filtered["model"] == "."
+    assert filtered["tensor_parallel_size"] == 2
+
+    explicit = server_module._drop_defaulted_engine_args(
+        engine_args, deploy_config=deploy_config, explicit_keys={"max_num_seqs"}
+    )
+    assert explicit["max_num_seqs"] == source_default
+    engine_args["max_num_seqs"] = 4
+    assert server_module._drop_defaulted_engine_args(engine_args, deploy_config=deploy_config)["max_num_seqs"] == 4
+
+
+def test_drop_defaulted_engine_args_keeps_source_defaults_no_stage_pins(tmp_path):
+    deploy_config = _write_deploy_config(
+        tmp_path,
+        [
+            {"stage_id": 0, "gpu_memory_utilization": 0.40, "devices": "0"},
+            {"stage_id": 1, "devices": "1"},
+        ],
+    )
+    assert "gpu_memory_utilization" not in server_module._deploy_stage_pinned_keys(deploy_config)
+
+    engine_args = {"model": ".", "gpu_memory_utilization": 0.5}
+    assert (
+        server_module._drop_defaulted_engine_args(engine_args, deploy_config=str(deploy_config))[
+            "gpu_memory_utilization"
+        ]
+        == 0.5
+    )
+
+
+def test_deploy_stage_pinned_keys_missing_or_malformed_config_degrades(tmp_path):
+    """An absent or unparsable deploy config must not change how args are filtered."""
+    assert server_module._deploy_stage_pinned_keys(None) == frozenset()
+    assert server_module._deploy_stage_pinned_keys(str(tmp_path / "nope.yaml")) == frozenset()
+
+    malformed = tmp_path / "malformed.yaml"
+    malformed.write_text("stages: [", encoding="utf-8")
+    assert server_module._deploy_stage_pinned_keys(str(malformed)) == frozenset()
+
+    engine_args = {"model": ".", "max_num_seqs": 1024}
+    absent_deploy_config = str(tmp_path / "nope.yaml")
+    assert server_module._drop_defaulted_engine_args(engine_args) == engine_args
+    assert server_module._drop_defaulted_engine_args(engine_args, deploy_config=absent_deploy_config) == engine_args
 
 
 def test_ar_deploy_config_omits_text_encoder_tp_size_on_ar_stages(tmp_path, monkeypatch):
@@ -1830,3 +2007,18 @@ def test_rollout_logging_level_canonicalized_for_diffusion_workers(monkeypatch):
 
     assert os.environ["VLLM_LOGGING_LEVEL"] == "WARNING"
     LoggingConfig(log_level=os.environ["VLLM_LOGGING_LEVEL"])
+
+
+@pytest.mark.parametrize("bad", [[], [0.9], "10", [True], [-1], ["0.1"]])
+def test_explicit_stage_ids_are_validated_before_conversion(monkeypatch, bad):
+    monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: None)
+    strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
+    with pytest.raises(ValueError, match="weight_sync_stage_ids"):
+        strategy.preprocess_engine_kwargs({"output_mode": "ar", "weight_sync_stage_ids": bad})
+
+
+def test_missing_engine_result_cannot_verify_policy():
+    strategy = DiffusionStrategy(SimpleNamespace(global_steps=8, replica_rank=1, model_config=None))
+    output = strategy.process_output(None, None, {})
+    assert output.stop_reason == "aborted"
+    assert output.extra_fields == {"global_steps": 8}

@@ -88,16 +88,18 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
         manager = self.llm_server_manager
         timeout = self.config.trainer.v1.colocate_async.get("request_timeout_s", DEFAULT_REQUEST_TIMEOUT_S)
         ray.get(manager.global_load_balancer.remove_servers.remote(manager.server_addresses))
-        ray.get([server.quiesce_generation.remote(timeout) for server in manager.server_handles], timeout=timeout)
-        self.checkpoint_manager.sleep_replicas()
-
-        reward = self._compute_reward_colocate(data)
-        if self.config.actor_rollout_ref.rollout.free_cache_engine:
-            self.checkpoint_manager.wake_up_replicas()
-        self.checkpoint_manager.resume_generation_replicas()
-        servers = dict(zip(manager.server_addresses, manager.server_handles, strict=True))
-        ray.get(manager.global_load_balancer.add_servers.remote(servers))
-        return reward
+        wake = False
+        try:
+            ray.get([server.quiesce_generation.remote(timeout) for server in manager.server_handles], timeout=timeout)
+            wake = self.config.actor_rollout_ref.rollout.free_cache_engine
+            self.checkpoint_manager.sleep_replicas()
+            return self._compute_reward_colocate(data)
+        finally:
+            if wake:
+                self.checkpoint_manager.wake_up_replicas()
+            self.checkpoint_manager.resume_generation_replicas()
+            servers = dict(zip(manager.server_addresses, manager.server_handles, strict=True))
+            ray.get(manager.global_load_balancer.add_servers.remote(servers))
 
     def prepare_step(self) -> dict:
         """Feed normally and observe group counts from the existing replay snapshot."""
