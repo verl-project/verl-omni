@@ -28,14 +28,13 @@ import ray
 import torch
 import transfer_queue as tq
 from tensordict import NonTensorData, TensorDict
-from verl.experimental.agent_loop.agent_loop import AgentLoopManager
-from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _config_to_sampling_dict
 from verl_omni.agent_loop.diffusion_agent_loop_tq import (
     DiffusionAgentLoopWorkerTQ,
-    wait_for_agent_rpcs,
+    _raise_reward_failure,
+    _StreamingRewardError,
     write_diffusion_trajectories_to_tq,
 )
 from verl_omni.agent_loop.utils import (
@@ -44,12 +43,11 @@ from verl_omni.agent_loop.utils import (
     maybe_validation_seeds,
     per_rollout_seeds_or_entropy,
 )
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
-COMPOSITE_V1_AGENT_LOOP_MANAGER = "verl_omni.agent_loop.composite_agent_loop_tq.CompositeAgentLoopManagerTQ"
 
 
 def _row_tensor(value: torch.Tensor) -> torch.Tensor:
@@ -88,6 +86,23 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+        self._fatal_reward_error: tuple[type[Exception], str] | None = None
+
+    def raise_if_reward_failed(self) -> None:
+        """Surface fatal background scoring errors at the trainer's sampling boundary."""
+        if self._fatal_reward_error is not None:
+            error_type, message = self._fatal_reward_error
+            raise error_type(message)
+
+    async def _compute_score(self, *args, **kwargs) -> None:
+        try:
+            await super()._compute_score(*args, **kwargs)
+        except ArtifactContractError:
+            raise
+        except Exception as exc:
+            if self.async_reward_client.requires_drain:
+                raise _StreamingRewardError(f"Streaming reward failed: {exc}") from exc
+            raise
 
     async def close_reward_streaming(self) -> None:
         """Cancel unfinished composite prompts and drain reward work before teardown."""
@@ -104,6 +119,7 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Fan out ``m`` traces per prompt and return without waiting for them."""
+        self.raise_if_reward_failed()
         validate = batch["validate"] if "validate" in batch else False
         if isinstance(validate, NonTensorData):
             validate = validate.data
@@ -193,7 +209,9 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         uid = prompt["uid"]
         partition_id = "val" if validate else "train"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
+        named = self.async_reward_client is not None and self.async_reward_client.requires_drain
         ar_written = False
+        tasks = []
         try:
             tasks = [
                 asyncio.create_task(
@@ -210,7 +228,10 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 for trace_idx in range(trace_count)
             ]
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            tasks.clear()
             errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            if named:
+                _raise_reward_failure(errors)
             if errors:
                 raise errors[0]
             results = sorted(outcomes, key=lambda item: item[0])
@@ -239,8 +260,17 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 **{key: value for key, value in prompt.items() if key not in {"uid", "global_steps"}},
             )
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "finished"})
-        except Exception:
+        except Exception as e:
             logger.exception("Composite rollout failed for uid=%s", uid)
+            if (
+                named
+                and isinstance(e, ArtifactContractError | _StreamingRewardError)
+                and self._fatal_reward_error is None
+            ):
+                error_type = ArtifactContractError if isinstance(e, ArtifactContractError) else RuntimeError
+                self._fatal_reward_error = (error_type, str(e))
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             if ar_written:
                 try:
                     tq.kv_clear(
@@ -345,18 +375,3 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
             tags=tags,
             partition_id=partition_id,
         )
-
-
-class CompositeAgentLoopManagerTQ(AgentLoopManagerTQ):
-    """v1 agent loop manager that dispatches :class:`CompositeAgentLoopWorkerTQ`."""
-
-    def __init__(self, *args, **kwargs):
-        # AgentLoopManagerTQ.__init__ would install the diffusion-only worker.
-        self.agent_loop_workers_class = CompositeAgentLoopWorkerTQ
-        AgentLoopManager.__init__(self, *args, **kwargs)
-
-    def generate_sequences(self, prompts: TensorDict) -> None:
-        """Dispatch prompts and settle accepted RPCs before returning or raising."""
-        chunks = prompts.chunk(len(self.agent_loop_workers))
-        assignments = zip(self.agent_loop_workers, chunks, strict=False)
-        wait_for_agent_rpcs(worker.generate_sequences.remote(chunk) for worker, chunk in assignments)

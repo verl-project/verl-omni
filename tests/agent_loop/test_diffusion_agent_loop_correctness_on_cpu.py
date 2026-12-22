@@ -29,6 +29,7 @@ from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
+from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
 from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopOutput,
     DiffusionAgentLoopWorker,
@@ -67,18 +68,26 @@ class _FakeRemoteComputeScore:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("create", [create_diffusion_agent_loop_manager, DiffusionAgentLoopManagerTQ.create])
-async def test_factory_and_class_creation_use_diffusion_tq_workers(monkeypatch, create):
+@pytest.mark.parametrize(
+    ("default_agent_loop", "worker_cls"),
+    [
+        ("diffusion_single_turn_agent", DiffusionAgentLoopWorkerTQ),
+        ("composite_single_turn_agent", CompositeAgentLoopWorkerTQ),
+    ],
+)
+async def test_factory_and_class_creation_select_tq_workers(monkeypatch, create, default_agent_loop, worker_cls):
     def initialize(self):
         self.agent_loop_workers_class = object
+        self.rollout_config = SimpleNamespace(agent=SimpleNamespace(default_agent_loop=default_agent_loop))
 
     async def init_workers(self):
-        assert self.agent_loop_workers_class is DiffusionAgentLoopWorkerTQ
-        self.agent_loop_workers = ["diffusion_worker"]
+        assert self.agent_loop_workers_class is worker_cls
+        self.agent_loop_workers = ["selected_worker"]
 
     monkeypatch.setattr(diffusion_agent_loop_tq.AgentLoopManagerTQ, "__init__", initialize)
     monkeypatch.setattr(DiffusionAgentLoopManagerTQ, "_init_agent_loop_workers", init_workers)
     manager = await create()
-    assert manager.agent_loop_workers == ["diffusion_worker"]
+    assert manager.agent_loop_workers == ["selected_worker"]
 
 
 @pytest.mark.asyncio

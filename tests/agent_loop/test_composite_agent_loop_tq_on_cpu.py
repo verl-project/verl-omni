@@ -24,13 +24,12 @@ from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop import composite_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop_tq import (
-    COMPOSITE_V1_AGENT_LOOP_MANAGER,
-    CompositeAgentLoopManagerTQ,
     CompositeAgentLoopWorkerTQ,
     composite_ar_partition,
     composite_ar_row_keys,
     composite_session_id,
 )
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 
 
 def _worker_cls():
@@ -81,6 +80,8 @@ def _make_worker(monkeypatch, *, config=None):
     worker = object.__new__(_worker_cls())
     worker.rollout_config = config or _rollout_config()
     worker.background_tasks = set()
+    worker._fatal_reward_error = None
+    worker.async_reward_client = None
     monkeypatch.setattr(composite_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
     return worker
 
@@ -100,40 +101,6 @@ def test_composite_ar_partition_and_row_keys():
         composite_ar_partition("ar")
     with pytest.raises(ValueError, match="positive"):
         composite_ar_row_keys(["p0"], 0)
-
-
-def test_manager_class_path_matches_exported_constant():
-    assert COMPOSITE_V1_AGENT_LOOP_MANAGER.endswith(".CompositeAgentLoopManagerTQ")
-    assert CompositeAgentLoopManagerTQ.__name__ == "CompositeAgentLoopManagerTQ"
-
-
-def test_manager_installs_composite_tq_worker(monkeypatch):
-    captured = {}
-
-    def fake_init(self, *args, **kwargs):
-        captured["worker_cls"] = self.agent_loop_workers_class
-
-    monkeypatch.setattr(composite_agent_loop_tq.AgentLoopManager, "__init__", fake_init)
-    CompositeAgentLoopManagerTQ()
-    assert captured["worker_cls"] is CompositeAgentLoopWorkerTQ
-
-
-def test_manager_generate_sequences_waits_for_worker_rpcs(monkeypatch):
-    waited = []
-
-    class _Remote:
-        def remote(self, chunk):
-            return f"rpc-{chunk}"
-
-    manager = object.__new__(CompositeAgentLoopManagerTQ)
-    manager.agent_loop_workers = [SimpleNamespace(generate_sequences=_Remote())]
-    monkeypatch.setattr(
-        composite_agent_loop_tq,
-        "wait_for_agent_rpcs",
-        lambda requests: waited.extend(requests),
-    )
-    manager.generate_sequences(SimpleNamespace(chunk=lambda n: ["a"]))
-    assert waited == ["rpc-a"]
 
 
 @pytest.mark.asyncio
@@ -292,6 +259,54 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
 
     assert status_tags == ["running", "failure"]
     assert sibling_finished == ["done"]
+    worker.raise_if_reward_failed()
+
+
+@pytest.mark.asyncio
+async def test_named_streaming_records_fatal_reward_failure(monkeypatch):
+    worker = _make_worker(monkeypatch)
+    worker.async_reward_client = SimpleNamespace(requires_drain=True)
+    status_tags = []
+    sibling_finished = []
+
+    async def fake_kv_put(*, key, partition_id, tag):
+        del key, partition_id
+        if tag["status"] == "failure":
+            assert sibling_finished == ["done"]
+            with pytest.raises(ArtifactContractError, match="trace failed"):
+                worker.raise_if_reward_failed()
+        status_tags.append(tag["status"])
+
+    started = []
+
+    async def fake_run_agent_loop(self, sampling_params, **kwargs):
+        del self, sampling_params, kwargs
+        started.append("trace")
+        if len(started) == 1:
+            await asyncio.sleep(0.01)
+            raise ArtifactContractError("trace failed")
+        await asyncio.sleep(0.05)
+        sibling_finished.append("done")
+        return _ar_output(score=1.0, trace_idx=1), [_diffusion_output(0)]
+
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+
+    await worker._run_prompt(
+        {"uid": "p0", "agent_name": "composite_single_turn_agent"},
+        {},
+        validate=False,
+        prompt_index=0,
+        trace_count=2,
+        images_per_trace=1,
+        rollout_base_seed=None,
+        global_steps=None,
+    )
+
+    assert status_tags == ["running", "failure"]
+    assert sibling_finished == ["done"]
+    with pytest.raises(ArtifactContractError, match="trace failed"):
+        await worker.generate_sequences(TensorDict({}, batch_size=[0]))
 
 
 @pytest.mark.asyncio

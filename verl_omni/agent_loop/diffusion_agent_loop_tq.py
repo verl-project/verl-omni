@@ -425,7 +425,12 @@ class DiffusionAgentLoopManagerTQ(AgentLoopManagerTQ):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.agent_loop_workers_class = DiffusionAgentLoopWorkerTQ
+        if self.rollout_config.agent.default_agent_loop == "composite_single_turn_agent":
+            from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
+
+            self.agent_loop_workers_class = CompositeAgentLoopWorkerTQ
+        else:
+            self.agent_loop_workers_class = DiffusionAgentLoopWorkerTQ
 
     async def _init_agent_loop_workers(self):
         if named_streaming_enabled(self.config) and not all(
