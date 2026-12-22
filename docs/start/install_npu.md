@@ -35,7 +35,7 @@ uv pip install --force-reinstall \
     torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu \
     --extra-index-url https://download.pytorch.org/whl/cpu/ \
     --index-strategy unsafe-best-match
-uv pip install --force-reinstall torch-npu==2.13.0 \
+uv pip install --force-reinstall torch-npu==2.13.0.post1 \
     --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
     --extra-index-url https://download.pytorch.org/whl/cpu/ \
     --index-strategy unsafe-best-match

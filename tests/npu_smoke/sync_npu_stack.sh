@@ -38,7 +38,7 @@ SRC_ROOT="${NPU_SYNC_SRC_ROOT:-/workspace/src}"
 TORCH_PIN="2.13.0+cpu"
 TORCHVISION_PIN="0.28.0+cpu"
 TORCHAUDIO_PIN="2.11.0+cpu"
-TORCH_NPU_PIN="2.13.0"
+TORCH_NPU_PIN="2.13.0.post1"
 TRITON_ASCEND_PIN="3.6.0.post2"
 FLA_NPU_PIN="flash-linear-attention-npu-a2==26.9.1"
 
