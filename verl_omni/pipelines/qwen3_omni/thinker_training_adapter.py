@@ -80,8 +80,9 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
     @classmethod
     def prepare_megatron_config(cls, model_config, engine_config):
         """Validate the Thinker BSHD path and expose its nested text config."""
-        if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
-            raise ValueError("ascend_grouped_mm requires the FSDP or FSDP2 engine for Qwen3-Omni Thinker.")
+        experts_impl = (getattr(model_config, "override_config", None) or {}).get("experts_implementation")
+        if experts_impl in {"ascend_grouped_mm", "grouped_mm", "frozen_grouped_mm"}:
+            raise ValueError(f"{experts_impl} requires the FSDP or FSDP2 engine for Qwen3-Omni Thinker.")
 
         from .megatron_inputs import prepare_qwen3_omni_megatron_config
 
@@ -128,11 +129,22 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
                 freeze_vision=overrides.get("freeze_vision_tower", False),
                 freeze_audio=overrides.get("freeze_audio_tower", False),
             )
-        if overrides.get("experts_implementation") == "ascend_grouped_mm":
+        experts_impl = overrides.get("experts_implementation")
+        if model_config.true_on_policy and experts_impl in {"ascend_grouped_mm", "grouped_mm", "frozen_grouped_mm"}:
+            raise ValueError(f"true_on_policy is incompatible with experts_implementation={experts_impl!r}.")
+        if experts_impl == "ascend_grouped_mm":
             from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
 
             enable_ascend_grouped_mm(module.thinker.model)
             enable_ascend_rmsnorm_rope()
+        elif experts_impl == "grouped_mm":
+            from verl_omni.models.transformers.qwen3_omni import enable_grouped_mm
+
+            enable_grouped_mm(module.thinker.model)
+        elif experts_impl == "frozen_grouped_mm":
+            from verl_omni.models.transformers.qwen3_omni import enable_frozen_grouped_mm
+
+            enable_frozen_grouped_mm(module.thinker.model)
         module.forward = module.thinker.forward
         module.get_input_embeddings = module.thinker.get_input_embeddings
         module.set_input_embeddings = module.thinker.set_input_embeddings
