@@ -235,6 +235,9 @@ trainer:
   # V1 trainer settings.
   v1:
 
+    # Retain generated validation audio for up to trainer.log_val_generations sessions.
+    log_val_audio: false
+
     # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
     watchdog:
 

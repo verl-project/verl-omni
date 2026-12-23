@@ -23,8 +23,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import tempfile
 import uuid
+from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -71,8 +74,10 @@ from verl_omni.trainer.perf_profiler_trigger import (
     build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
+from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.tracking import ValidationAudio, log_validation_audio
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 
 __all__ = ["OmniPPOTrainer"]
@@ -149,6 +154,37 @@ def _raw_prompt_has_media_blocks(raw_prompt: Any) -> bool:
     return False
 
 
+class _ValidationReplayBuffer:
+    """Observe the sampled validation keys before verl clears each batch."""
+
+    def __init__(self, sampler: Any, on_batch: Callable[[list[str]], None]) -> None:
+        self._sampler = sampler
+        self._on_batch = on_batch
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sampler, name)
+
+    def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[tq.KVBatchMeta, dict]:
+        """Forward selection and metrics unchanged, including for custom samplers."""
+        batch, metrics = self._sampler.sample(
+            global_steps=global_steps, partition_id=partition_id, batch_size=batch_size
+        )
+        if partition_id == "val":
+            self._on_batch(batch.keys)
+        return batch, metrics
+
+
+def _final_validation_keys(keys: list[str], limit: int) -> list[str]:
+    """Match PPOTrainer._validate's final-output order for the keyless table callback."""
+    final = {}
+    for position, key in enumerate(keys):
+        parts = key.rsplit("_", 2)
+        session, index = (f"{parts[0]}_{parts[1]}", int(parts[2])) if len(parts) == 3 else (key, 0)
+        if session not in final or index > final[session][0]:
+            final[session] = (index, position)
+    return [keys[i] for i in sorted(pos for _, pos in final.values())[:limit]]
+
+
 class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     """``PPOTrainer`` whose worker groups get rendezvous port sub-ranges.
 
@@ -158,6 +194,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     _training_watchdog: TrainingWatchdog | None = None
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
     _profile_window_active: bool = False
+    _validation_audio: dict[str, ValidationAudio] | None = None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -320,6 +357,109 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             has_rollout_managers=bool(self._rollout_server_managers()),
         ):
             self.curr_step_profile = True
+
+    def _validate(self) -> dict[str, float]:
+        trainer = self.config.trainer
+        enabled = trainer.v1.get("log_val_audio", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("trainer.v1.log_val_audio must be a boolean.")
+        if not enabled or trainer.log_val_generations <= 0:
+            return super()._validate()
+        loggers = [trainer.logger] if isinstance(trainer.logger, str) else trainer.logger
+        if not trainer.get("validation_data_dir") and {"wandb", "swanlab"}.isdisjoint(loggers):
+            return super()._validate()
+
+        # The pinned validator clears each batch before the table and JSONL hooks run.
+        sampler = self.replay_buffer
+        self._validation_audio = {}
+        self.replay_buffer = _ValidationReplayBuffer(sampler, self._collect_validation_audio)
+        try:
+            return super()._validate()
+        finally:
+            self.replay_buffer = sampler
+            self._validation_audio = None
+
+    def _collect_validation_audio(self, batch_keys: list[str]) -> None:
+        samples = self._validation_audio
+        limit = self.config.trainer.log_val_generations
+        if samples is None or len(samples) >= limit:
+            return
+        keys = _final_validation_keys(batch_keys, limit - len(samples))
+        if not keys:
+            return
+        data = tq.kv_batch_get(keys=keys, partition_id="val", select_fields=["raw_prompt", "extra_fields"])
+        prompts = _extract_non_tensor_list(data, "raw_prompt", len(keys))
+        extras = _extract_non_tensor_list(data, "extra_fields", len(keys))
+        if prompts is None or extras is None:
+            raise ValueError("Validation audio requires raw_prompt and extra_fields in the validation queue.")
+        for key, prompt, extra in zip(keys, prompts, extras, strict=True):
+            if not isinstance(extra, dict) or extra.get("audio") is None or extra.get("audio_sample_rate") is None:
+                raise ValueError(f"Validation audio requires audio and audio_sample_rate for {key}.")
+            text = prompt if isinstance(prompt, str) else last_user_prompt(prompt)
+            samples[key] = ValidationAudio(text, extra["audio"], extra["audio_sample_rate"])
+
+    def _maybe_log_val_generations(self, inputs: list[str], outputs: list[str], scores: list[float]) -> None:
+        samples = self._validation_audio
+        if samples is None:
+            return super()._maybe_log_val_generations(inputs, outputs, scores)
+        trainer = self.config.trainer
+        # When dumping, wait for the keyed rows so media and scores share a single join.
+        if not trainer.get("validation_data_dir"):
+            by_key = dict(zip(samples, scores[: len(samples)], strict=True))
+            log_validation_audio(self.validation_generations_logger, trainer.logger, samples, by_key, self.global_steps)
+
+    def _dump_generations(
+        self,
+        inputs: list[str],
+        outputs: list[str],
+        gts: list[Any],
+        scores: list[float],
+        reward_extra_infos_dict: dict[str, list],
+        dump_path: str,
+    ) -> None:
+        samples = self._validation_audio
+        if samples is not None:
+            if "validation_audio_path" in reward_extra_infos_dict:
+                raise ValueError("Reward diagnostics conflict with the reserved validation_audio_path field.")
+            keys = reward_extra_infos_dict["uid"]
+            by_key = {key: score for key, score in zip(keys, scores, strict=True) if key in samples}
+            paths = log_validation_audio(
+                self.validation_generations_logger,
+                self.config.trainer.logger,
+                samples,
+                by_key,
+                self.global_steps,
+                dump_path,
+            )
+            inputs = [samples[key].prompt if key in samples else text for key, text in zip(keys, inputs, strict=True)]
+            reward_extra_infos_dict = {
+                **reward_extra_infos_dict,
+                "validation_audio_path": [paths.get(key) for key in keys],
+            }
+        super()._dump_generations(inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path)
+
+    @staticmethod
+    def _write_generations(
+        inputs: list[str],
+        outputs: list[str],
+        gts: list[Any],
+        scores: list[float],
+        reward_extra_infos_dict: dict[str, list],
+        dump_path: str,
+        global_steps: int,
+    ) -> None:
+        """Publish a complete audio manifest even when validation repeats a checkpoint step."""
+        args = inputs, outputs, gts, scores, reward_extra_infos_dict
+        if "validation_audio_path" not in reward_extra_infos_dict:
+            return PPOTrainer._write_generations(*args, dump_path, global_steps)
+
+        root = Path(dump_path)
+        root.mkdir(parents=True, exist_ok=True)
+        filename = f"{global_steps}.jsonl"
+        with tempfile.TemporaryDirectory(dir=root, prefix=".validation-") as staging:
+            PPOTrainer._write_generations(*args, staging, global_steps)
+            published = (Path(staging) / filename).replace(root / filename)
+        logger.info("Published validation audio manifest to %s", published)
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
