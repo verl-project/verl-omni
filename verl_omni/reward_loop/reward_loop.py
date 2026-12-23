@@ -105,9 +105,9 @@ class OmniRewardLoopWorker(RewardLoopWorker):
     def get_native_scorer_stats(self) -> dict[str, dict[str, int | float]]:
         """Read local class-based scorer counters without changing model residency."""
         return {
-            name: executor.get_runtime_stats()
+            name: stats
             for name, executor in self.native_reward_executors.items()
-            if isinstance(executor, NativeRewardExecutor) and executor._is_scorer
+            if hasattr(executor, "get_runtime_stats") and (stats := executor.get_runtime_stats())
         }
 
     async def wake_up_reward_model(self, model_name: str) -> None:

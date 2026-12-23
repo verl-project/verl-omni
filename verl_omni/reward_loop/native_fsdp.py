@@ -350,6 +350,10 @@ class NativeFSDPExecutor:
                 name="clipscore",
             )
 
+    def get_runtime_stats(self) -> dict[str, int | float]:
+        """Return cumulative CLIPScore counters without waking the replica."""
+        return self._batcher.get_runtime_stats() if self._batcher is not None else {}
+
     async def score(self, request: dict) -> dict:
         """Submit a single request to the replica's shared scorer microbatcher."""
         if self._batcher is None:

@@ -173,23 +173,30 @@ async def test_clipscore_batches_sharded_features_and_preserves_request_scales()
     def infer(prompts, images):
         calls.append(prompts)
         return {
-            "text_embeddings": torch.tensor([[1.0], [-1.0]]),
-            "image_embeddings": torch.ones(2, 1),
+            "text_embeddings": torch.tensor([[1.0], [1.0], [-1.0]]),
+            "image_embeddings": torch.ones(3, 1),
         }
 
     replica = SimpleNamespace(infer=infer, wake_up=lambda: None, close=lambda: None)
     executor = NativeFSDPExecutor(replica, "verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer")
+    worker = object.__new__(reward_loop_module.OmniFSDPRewardLoopWorker)
+    worker.native_reward_executors = {"clipscore": executor, "pickscore": NativeFSDPExecutor(replica)}
     request = {"solution_image": torch.zeros(3, 8, 8, dtype=torch.uint8), "extra_info": {"media_kind": "image"}}
     await executor.wake_up()
     try:
         scores = await asyncio.gather(
             executor.score(dict(request, ground_truth="cat", scale_factor=3.0)),
             executor.score(dict(request, ground_truth="dog")),
+            executor.score(dict(request, ground_truth="tree")),
         )
     finally:
         await executor.close()
-    assert calls == [["cat", "dog"]]
-    assert scores == [{"score": 3.0, "clipscore_raw": 3.0}, {"score": 0.0, "clipscore_raw": 0.0}]
+    assert calls == [["cat", "dog", "tree"]]
+    assert scores == [{"score": score, "clipscore_raw": score} for score in (3.0, 2.5, 0.0)]
+    stats = worker.get_native_scorer_stats()
+    assert set(stats) == {"clipscore"}
+    assert stats["clipscore"]["batches"] == 1
+    assert stats["clipscore"]["batch_requests"] == 3
 
 
 def test_pinned_verl_worker_hooks_and_wrap_config_contract():
