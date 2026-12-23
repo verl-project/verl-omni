@@ -65,9 +65,11 @@ jobs:
           else
             echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping stale PR CI plan."
           fi
-          echo "run_lint=${run_lint}" >> "$GITHUB_OUTPUT"
-          echo "labels=${live_labels}" >> "$GITHUB_OUTPUT"
-          echo "changed-files=${changed_files}" >> "$GITHUB_OUTPUT"
+          {
+            echo "run_lint=${run_lint}"
+            echo "labels=${live_labels}"
+            echo "changed-files=${changed_files}"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: steps.gate.outputs.run_lint == 'true'
         with:
