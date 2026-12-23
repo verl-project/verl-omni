@@ -44,6 +44,13 @@ to the rollout workers. Qwen-Image also passed its full-parameter engine check
 and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
 checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
 
+## VeOmni diffusion LoRA weight sync
+
+With `actor_rollout_ref.actor.veomni_config.param_offload=true`, VeOmni leaves
+offloaded base weights on the CPU when syncing only the LoRA adapter. This
+applies once rollout has the base weights. For base exports or full-parameter
+training, VeOmni still loads the model onto the GPU or NPU.
+
 ## VeOmni diffusion optimizer
 
 The diffusion engine passes `actor_rollout_ref.actor.optim.betas`, `eps` and
