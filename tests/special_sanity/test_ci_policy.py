@@ -25,12 +25,11 @@ from shlex import split
 import pytest
 import yaml
 from check_pr_lint import is_pin_bump
+from select_pr_ci_plan import GPU_LABELS, NPU_LABELS, PR_CI_LABELS
 
 CHECKER = Path(__file__).with_name("check_ci_policy.py").resolve()
 WORKFLOWS = CHECKER.parents[2] / ".github" / "workflows"
 LINT_WORKFLOW = "pr-lint.yml"
-AUTO_LINT_LABEL = "auto-lint"
-READY_FOR_CI_LABEL = "ready-for-ci"
 SANITY_CHECK = "tests/special_sanity/check_existing.py"
 WORKFLOW = ".github/workflows/sanity.yml"
 RUFF_CONFIG = '[project]\nname = "example"\n[tool.ruff.lint]\nselect = ["F"]\n'
@@ -308,7 +307,6 @@ def _eval_gha_expr(
     action: str = "",
     labels: tuple[str, ...] = (),
     event_label: str = "",
-    bypass_label_gate: bool | None = None,
     pr_state: str = "open",
     cancelled: bool = False,
     context: dict[str, object] | None = None,
@@ -317,7 +315,6 @@ def _eval_gha_expr(
     env: dict[str, object] = {
         "true": True,
         "false": False,
-        "inputs.bypass_label_gate": bypass_label_gate,
         "github.event.action": action,
         "github.event.label.name": event_label,
         "github.event.pull_request.labels.*.name": list(labels),
@@ -432,63 +429,127 @@ def _workflow(name: str) -> dict:
     return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def test_lint_uses_persistent_auto_lint_label() -> None:
-    lint = _workflow(LINT_WORKFLOW)
-    assert set(lint["on"]["pull_request"]["types"]) == {"opened", "labeled", "synchronize", "reopened", "edited"}
-    bypass_input = lint["on"]["workflow_call"]["inputs"]["bypass_label_gate"]
-    assert bypass_input["type"] == "boolean"
-    assert bypass_input["default"] == "false"
-    assert "concurrency" not in lint
+def test_pr_ci_orchestrates_lint_cpu_and_smoke_once() -> None:
+    pr_ci = _workflow("pr-ci.yml")
+    assert pr_ci["on"]["pull_request"]["types"] == ["labeled"]
+    group = pr_ci["concurrency"]["group"]
+    assert "\n" not in group, "concurrency.group must fold onto a single line without embedded newlines"
+    assert pr_ci["concurrency"]["cancel-in-progress"] == "true"
 
-    comment_cleanup_if = lint["jobs"]["comment-cleanup"]["if"]
-    assert _eval_gha_if(comment_cleanup_if, action="synchronize", labels=(), pr_state="open") is True
-    assert _eval_gha_if(comment_cleanup_if, action="edited", labels=(), pr_state="closed") is False
+    ctx = {
+        "github.workflow": "pr_ci",
+        "github.event.pull_request.number": "42",
+        "github.run_id": "99999",
+    }
+    for label in PR_CI_LABELS:
+        assert _eval_gha_template(group, event_label=label, context=ctx) == "pr_ci-42-ci"
+    for isolated_label in ("L3-nightly-ci", "ci-doc", "L4-npu-ci", "bug"):
+        assert _eval_gha_template(group, event_label=isolated_label, context=ctx) == "pr_ci-42-99999"
 
-    lint_job = lint["jobs"]["lint"]
-    assert "concurrency" not in lint_job
-    lint_if = lint_job["if"]
-    lint_cases = [
-        ("labeled", ("ci-core",), "ci-core", True, "open", True),
-        ("labeled", (), "", True, "open", True),
-        ("labeled", (AUTO_LINT_LABEL,), AUTO_LINT_LABEL, None, "open", True),
-        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, None, "open", True),
-        ("labeled", (AUTO_LINT_LABEL, "bug"), "bug", None, "open", False),
-        ("labeled", (READY_FOR_CI_LABEL, "bug"), "bug", None, "open", False),
-        ("labeled", ("ci-core",), "ci-core", None, "open", False),
-        ("synchronize", (AUTO_LINT_LABEL,), "", None, "open", True),
-        ("synchronize", (AUTO_LINT_LABEL, READY_FOR_CI_LABEL), "", None, "open", True),
-        ("synchronize", (READY_FOR_CI_LABEL,), "", None, "open", False),
-        ("reopened", (AUTO_LINT_LABEL,), "", None, "open", True),
-        ("reopened", (READY_FOR_CI_LABEL,), "", None, "open", False),
-        ("opened", (AUTO_LINT_LABEL,), "", None, "open", True),
-        ("opened", (READY_FOR_CI_LABEL,), "", None, "open", False),
-        ("opened", (), "", None, "open", False),
-        ("edited", (AUTO_LINT_LABEL,), "", None, "open", True),
-        ("edited", (READY_FOR_CI_LABEL,), "", None, "open", True),
-        ("edited", (), "", None, "open", True),
-        ("edited", (), "", None, "closed", False),
-        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, None, "closed", False),
-        ("synchronize", (AUTO_LINT_LABEL,), "", None, "closed", False),
-        ("labeled", (), "", True, "closed", False),
-    ]
-    for action, labels, event_label, bypass, pr_state, expected in lint_cases:
+    jobs = pr_ci["jobs"]
+    plan_if = jobs["plan"]["if"]
+    for label in PR_CI_LABELS:
+        assert _eval_gha_if(plan_if, action="labeled", event_label=label, pr_state="open") is True
+        assert _eval_gha_if(plan_if, action="labeled", event_label=label, pr_state="closed") is False
+    for non_admitting in ("L3-nightly-ci", "ci-doc", "L4-npu-ci", "bug"):
+        assert _eval_gha_if(plan_if, action="labeled", event_label=non_admitting, pr_state="open") is False
+
+    assert jobs["pr_lint"]["uses"] == f"./.github/workflows/{LINT_WORKFLOW}"
+    assert jobs["cpu_unit_tests"]["uses"] == "./.github/workflows/cpu_unit_tests.yml"
+    assert jobs["gpu_smoke"]["uses"] == "./.github/workflows/gpu_smoke.yml"
+    assert jobs["npu_smoke"]["uses"] == "./.github/workflows/npu_smoke.yml"
+
+    assert _eval_gha_if(jobs["pr_lint"]["if"], context={"needs.plan.outputs.run_lint": "true"}) is True
+    assert _eval_gha_if(jobs["pr_lint"]["if"], context={"needs.plan.outputs.run_lint": "false"}) is False
+
+    cpu_if = jobs["cpu_unit_tests"]["if"]
+    for is_cancelled, plan_res, run_cpu, run_lint, lint_res, expected in (
+        (False, "success", "true", "true", "success", True),
+        (False, "success", "true", "true", "failure", False),
+        (False, "success", "true", "true", "skipped", False),
+        (False, "success", "true", "false", "skipped", True),
+        (False, "success", "false", "true", "success", False),
+        (False, "failure", "true", "false", "skipped", False),
+        (True, "success", "true", "true", "success", False),
+    ):
         assert (
             _eval_gha_if(
-                lint_if,
-                action=action,
-                labels=labels,
-                event_label=event_label,
-                bypass_label_gate=bypass,
-                pr_state=pr_state,
+                cpu_if,
+                cancelled=is_cancelled,
+                context={
+                    "needs.plan.result": plan_res,
+                    "needs.plan.outputs.run_cpu": run_cpu,
+                    "needs.plan.outputs.run_lint": run_lint,
+                    "needs.pr_lint.result": lint_res,
+                },
             )
             is expected
-        ), (action, labels, event_label, bypass, pr_state)
+        ), (is_cancelled, plan_res, run_cpu, run_lint, lint_res)
+
+    for smoke_job, output_key in (("gpu_smoke", "run_gpu"), ("npu_smoke", "run_npu")):
+        assert set(jobs[smoke_job]["needs"]) == {"plan", "pr_lint", "cpu_unit_tests"}
+        smoke_if = jobs[smoke_job]["if"]
+        for is_cancelled, plan_res, run_smoke, lint_res, run_cpu, cpu_res, expected in (
+            (False, "success", "true", "success", "true", "success", True),
+            (False, "success", "true", "success", "true", "failure", False),
+            (False, "success", "true", "success", "true", "skipped", False),
+            (False, "success", "true", "success", "false", "skipped", True),
+            (False, "success", "true", "failure", "false", "skipped", False),
+            (False, "success", "false", "success", "true", "success", False),
+            (True, "success", "true", "success", "true", "success", False),
+        ):
+            assert (
+                _eval_gha_if(
+                    smoke_if,
+                    cancelled=is_cancelled,
+                    context={
+                        "needs.plan.result": plan_res,
+                        f"needs.plan.outputs.{output_key}": run_smoke,
+                        "needs.pr_lint.result": lint_res,
+                        "needs.plan.outputs.run_cpu": run_cpu,
+                        "needs.cpu_unit_tests.result": cpu_res,
+                    },
+                )
+                is expected
+            ), (smoke_job, is_cancelled, plan_res, run_smoke, lint_res, run_cpu, cpu_res)
+
+    lint = _workflow(LINT_WORKFLOW)
+    assert set(lint["on"]) == {"workflow_call"}
+    assert "concurrency" not in lint
+    for job_name in ("comment-cleanup", "lint"):
+        assert "concurrency" not in lint["jobs"][job_name]
+        assert _eval_gha_if(lint["jobs"][job_name]["if"], pr_state="open") is True
+        assert _eval_gha_if(lint["jobs"][job_name]["if"], pr_state="closed") is False
+
+    for leaf_name, token in (
+        ("cpu_unit_tests.yml", "cpu_unit_tests"),
+        ("gpu_smoke.yml", "gpu_smoke"),
+        ("npu_smoke.yml", "npu_smoke"),
+    ):
+        leaf = _workflow(leaf_name)
+        assert set(leaf["on"]) == {"push", "workflow_call"}, leaf_name
+        assert leaf["concurrency"]["group"] == f"${{{{ github.workflow }}}}-{token}-${{{{ github.ref }}}}"
+        assert leaf["concurrency"]["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
+        assert "pr_lint" not in leaf["jobs"], leaf_name
+
+    gpu_mode_step = next(
+        step for step in _workflow("gpu_smoke.yml")["jobs"]["setup_runner"]["steps"] if step.get("id") == "resolve-mode"
+    )
+    gpu_live_labels = set(re.findall(r'index\("([^"]+)"\)', gpu_mode_step["run"]))
+    assert gpu_live_labels == set(GPU_LABELS)
+
+    npu_check_step = next(
+        step
+        for step in _workflow("npu_smoke.yml")["jobs"]["resolve_groups"]["steps"]
+        if step.get("id") == "check-live-pr"
+    )
+    npu_live_labels = set(re.findall(r'\. == "([^"]+)"', npu_check_step["run"]))
+    assert npu_live_labels == set(NPU_LABELS)
 
     drop_labels = _workflow("drop-ci-labels.yml")
     drop_run = drop_labels["jobs"]["drop_label"]["steps"][0]["run"]
     assert 'select(contains("ci"))' in drop_run
-    assert "ci" not in AUTO_LINT_LABEL
-    assert "ci" in READY_FOR_CI_LABEL
+    assert all("ci" in label for label in PR_CI_LABELS)
 
 
 def test_lint_workflow_collects_every_checker_regression_module() -> None:
@@ -504,6 +565,7 @@ def test_lint_workflow_collects_every_checker_regression_module() -> None:
             "test_comments.py",
             "test_example_recipes.py",
             "test_drop_ci_labels.py",
+            "test_pr_ci_plan.py",
         )
     }
     for suite in suites:
@@ -528,19 +590,8 @@ def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
     assert lint_step["env"]["PR_TITLE"] == "${{ github.event.pull_request.title }}"
 
 
-@pytest.mark.parametrize(
-    ("workflow", "accelerator_job"), [("gpu_smoke.yml", "setup_runner"), ("npu_smoke.yml", "npu_smoke")]
-)
-def test_accelerator_jobs_wait_for_lint(workflow: str, accelerator_job: str) -> None:
-    jobs = _workflow(workflow)["jobs"]
-    assert jobs["pr_lint"]["uses"] == f"./.github/workflows/{LINT_WORKFLOW}"
-    assert jobs["pr_lint"]["with"]["bypass_label_gate"] == "true"
-    assert "pr_lint" in jobs[accelerator_job]["needs"]
-    assert "needs.pr_lint.result == 'success'" in jobs[accelerator_job]["if"]
-
-
 def test_pull_request_target_workflows_stay_on_the_base_branch() -> None:
-    """A pull_request_target token acts for the base repo: never check out PR code, and gate checks on labels."""
+    """A pull_request_target token acts for the base repo: never check out PR code, and gate checks cleanly."""
     prt_workflows: dict[str, dict] = {}
     for path in sorted(WORKFLOWS.glob("*.yml")):
         doc = _workflow(path.name)
@@ -554,15 +605,18 @@ def test_pull_request_target_workflows_stay_on_the_base_branch() -> None:
             prt_workflows[path.name] = doc
 
     assert set(prt_workflows) == {"check-pr-format.yml", "drop-ci-labels.yml"}
+    assert prt_workflows["check-pr-format.yml"]["on"]["pull_request_target"]["types"] == [
+        "opened",
+        "synchronize",
+        "reopened",
+        "edited",
+    ]
 
-    label_cases = [
-        ("open", (), False),
-        ("open", ("bug",), False),
-        ("open", ("auto-lint",), True),
+    state_cases = [
+        ("open", (), True),
+        ("open", ("bug",), True),
         ("open", ("ready-for-ci",), True),
-        ("open", ("ci-core", "bug"), True),
-        ("open", ("L3-nightly-ci",), True),
-        ("closed", ("auto-lint",), False),
+        ("closed", (), False),
         ("closed", ("ready-for-ci",), False),
     ]
     for workflow, doc in prt_workflows.items():
@@ -578,9 +632,9 @@ def test_pull_request_target_workflows_stay_on_the_base_branch() -> None:
             if workflow == "drop-ci-labels.yml":
                 continue
             gate = job.get("if")
-            assert gate, f"{workflow}:{name} has no label gate"
+            assert gate, f"{workflow}:{name} has no state gate"
             for action in doc["on"]["pull_request_target"]["types"]:
-                for pr_state, labels, expected in label_cases:
+                for pr_state, labels, expected in state_cases:
                     assert _eval_gha_if(gate, action=action, labels=labels, pr_state=pr_state) is expected, (
                         f"{workflow}:{name} gate is {expected} for action={action} state={pr_state} labels={labels}"
                     )
@@ -615,9 +669,23 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
     assert 'exit "$status"' in lint_hooks
 
     gpu_smoke = _workflow("gpu_smoke.yml")
-    gpu_pr_lint_if = gpu_smoke["jobs"]["pr_lint"]["if"]
-    for label in ("ready-for-ci", "ci-core", "ci-e2e-omni", "ci-e2e-diffusion"):
-        assert label in gpu_pr_lint_if
+    gpu_setup_if = gpu_smoke["jobs"]["setup_runner"]["if"]
+    for is_cancelled, owner, event_name, pr_state, expected in (
+        (False, "verl-project", "push", "closed", True),
+        (False, "verl-project", "pull_request", "open", True),
+        (False, "verl-project", "pull_request", "closed", False),
+        (False, "contrib", "pull_request", "open", False),
+        (True, "verl-project", "push", "open", False),
+    ):
+        assert (
+            _eval_gha_if(
+                gpu_setup_if,
+                cancelled=is_cancelled,
+                pr_state=pr_state,
+                context={"github.repository_owner": owner, "github.event_name": event_name},
+            )
+            is expected
+        ), (is_cancelled, owner, event_name, pr_state)
     gpu_smoke_if = gpu_smoke["jobs"]["gpu_smoke"]["if"]
     assert "cancelled()" in gpu_smoke_if
     for is_cancelled, setup_result, mode, expected in (
@@ -640,6 +708,41 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         ), (is_cancelled, setup_result, mode)
 
     npu_smoke = _workflow("npu_smoke.yml")
+    npu_resolve_if = npu_smoke["jobs"]["resolve_groups"]["if"]
+    for is_cancelled, owner, event_name, pr_state, expected in (
+        (False, "verl-project", "push", "closed", True),
+        (False, "verl-project", "pull_request", "open", True),
+        (False, "verl-project", "pull_request", "closed", False),
+        (False, "contrib", "pull_request", "open", False),
+        (True, "verl-project", "push", "open", False),
+    ):
+        assert (
+            _eval_gha_if(
+                npu_resolve_if,
+                cancelled=is_cancelled,
+                pr_state=pr_state,
+                context={"github.repository_owner": owner, "github.event_name": event_name},
+            )
+            is expected
+        ), (is_cancelled, owner, event_name, pr_state)
+    npu_smoke_if = npu_smoke["jobs"]["npu_smoke"]["if"]
+    for is_cancelled, resolve_result, run_flag, expected in (
+        (False, "success", "true", True),
+        (False, "success", "", False),
+        (False, "failure", "true", False),
+        (True, "success", "true", False),
+    ):
+        assert (
+            _eval_gha_if(
+                npu_smoke_if,
+                cancelled=is_cancelled,
+                context={
+                    "needs.resolve_groups.result": resolve_result,
+                    "needs.resolve_groups.outputs.run": run_flag,
+                },
+            )
+            is expected
+        ), (is_cancelled, resolve_result, run_flag)
     npu_verdict_if = npu_smoke["jobs"]["setup_runner"]["if"]
     for is_cancelled, resolve_result, smoke_result, expected in (
         (False, "success", "success", True),
@@ -663,8 +766,7 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
             )
             is expected
         ), (is_cancelled, resolve_result, smoke_result)
-    for event_name in ("push", "pull_request"):
-        assert "tests/gpu_smoke/check_gpu_smoke_log.py" in npu_smoke["on"][event_name]["paths"]
+    assert "tests/gpu_smoke/check_gpu_smoke_log.py" in npu_smoke["on"]["push"]["paths"]
 
     sanity = _workflow("sanity.yml")
     sanity_install = next(
@@ -675,15 +777,21 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
     assert "ruff==0.12.2" in sanity_install
 
     cpu_tests = _workflow("cpu_unit_tests.yml")
-    for event_name in ("push", "pull_request"):
-        for required_path in (
-            "tests/gpu_smoke/check_gpu_smoke_log.py",
-            "tests/gpu_smoke/lib_gpu_smoke.sh",
-            "tests/nightly/collect_metrics.py",
-            "tests/npu_smoke/**",
-            "tests/special_e2e/check_diffusion_numerical_health.py",
-        ):
-            assert required_path in cpu_tests["on"][event_name]["paths"]
+    cpu_if = cpu_tests["jobs"]["cpu_unit_tests"]["if"]
+    for event_name, pr_state, expected in (
+        ("push", "closed", True),
+        ("pull_request", "open", True),
+        ("pull_request", "closed", False),
+    ):
+        assert _eval_gha_if(cpu_if, pr_state=pr_state, context={"github.event_name": event_name}) is expected
+    for required_path in (
+        "tests/gpu_smoke/check_gpu_smoke_log.py",
+        "tests/gpu_smoke/lib_gpu_smoke.sh",
+        "tests/nightly/collect_metrics.py",
+        "tests/npu_smoke/**",
+        "tests/special_e2e/check_diffusion_numerical_health.py",
+    ):
+        assert required_path in cpu_tests["on"]["push"]["paths"]
 
 
 def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> None:
@@ -706,7 +814,7 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         ("unlabeled", "ready-for-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "L3-nightly-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "CI-CUSTOM", "drop_ci_labels-42-unlabeled"),
-        ("unlabeled", "auto-lint", "drop_ci_labels-42-99999"),
+        ("unlabeled", "documentation", "drop_ci_labels-42-99999"),
         ("unlabeled", "bug", "drop_ci_labels-42-99999"),
     ):
         assert _eval_gha_template(group, action=action, event_label=event_label, context=ctx) == expected_group
@@ -719,7 +827,7 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         ("unlabeled", "ready-for-ci", True),
         ("unlabeled", "L3-nightly-ci", True),
         ("unlabeled", "CI-CUSTOM", True),
-        ("unlabeled", "auto-lint", False),
+        ("unlabeled", "documentation", False),
         ("unlabeled", "bug", False),
     ):
         assert _eval_gha_if(job["if"], action=action, event_label=event_label) is expected
@@ -748,31 +856,25 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         if not any(generic_gate in str(j.get("if", "")) for j in wf["jobs"].values()):
             specialized_labeled_pr.add(path.name)
 
-    assert non_labeled_pr == {"pr-lint.yml"}
-    assert specialized_labeled_pr == {"gpu_smoke.yml", "npu_smoke.yml", "l3_nightly.yml"}
+    assert non_labeled_pr == set()
+    assert specialized_labeled_pr == {"pr-ci.yml", "l3_nightly.yml"}
 
-    gpu_labels = set(
+    pr_ci_labels = set(
         re.findall(
-            r"contains\(github\.event\.pull_request\.labels\.\*\.name,\s*'([^']+)'\)",
-            _workflow("gpu_smoke.yml")["jobs"]["pr_lint"]["if"],
+            r"github\.event\.label\.name\s*==\s*'([^']+)'",
+            _workflow("pr-ci.yml")["jobs"]["plan"]["if"],
         )
     )
-    npu_labels = set(
-        re.findall(
-            r"contains\(github\.event\.pull_request\.labels\.\*\.name,\s*'([^']+)'\)",
-            _workflow("npu_smoke.yml")["jobs"]["resolve_groups"]["if"],
-        )
-    )
+    assert pr_ci_labels == set(PR_CI_LABELS)
     l3_labels = set(
         re.findall(
             r"github\.event\.label\.name\s*==\s*'([^']+)'",
             _workflow("l3_nightly.yml")["jobs"]["setup"]["if"],
         )
     )
-    assert gpu_labels and npu_labels and l3_labels
+    assert pr_ci_labels and l3_labels
     for wf_path, expected_labels in (
-        (".github/workflows/gpu_smoke.yml", gpu_labels),
-        (".github/workflows/npu_smoke.yml", npu_labels),
+        (".github/workflows/pr-ci.yml", pr_ci_labels),
         (".github/workflows/l3_nightly.yml", l3_labels),
     ):
         line = next(row for row in step1_run.splitlines() if wf_path in row)

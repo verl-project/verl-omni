@@ -84,6 +84,23 @@ jobs:
           revoked_paths="[]"
           open_sibling_prs="[]"
           open_sibling_shas="[]"
+          compute_unlabeled_revocation() {
+            local labels_json="$1"
+            local has_ci_label
+            has_ci_label="$(jq -r 'any(.[]; ascii_downcase | contains("ci"))' <<< "${labels_json}")"
+            if [[ "${has_ci_label}" == "false" ]]; then
+              revoke_all_labeled=true
+              revoked_paths="[]"
+            else
+              revoke_all_labeled=false
+              revoked_paths="$(jq -c '
+                map(ascii_downcase) as $labels | [
+                  (if ($labels | any(. == "ready-for-ci" or . == "ci-core" or . == "ci-e2e-omni" or . == "ci-e2e-diffusion" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")) then empty else ".github/workflows/pr-ci.yml" end),
+                  (if ($labels | any(. == ("L3-nightly-ci" | ascii_downcase))) then empty else ".github/workflows/l3_nightly.yml" end)
+                ]
+              ' <<< "${labels_json}")"
+            fi
+          }
           case "${EVENT_ACTION}" in
             synchronize|reopened)
               if [[ "${live_state}" != "open" || "${live_head}" != "${HEAD_SHA}" ]]; then
@@ -117,21 +134,10 @@ jobs:
                   echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping stale unlabeled cancellation."
                   exit 0
                 fi
-                has_ci_label="$(jq -r 'any(.[]; ascii_downcase | contains("ci"))' <<< "${live_labels}")"
-                if [[ "${has_ci_label}" == "false" ]]; then
-                  revoke_all_labeled=true
-                else
-                  revoked_paths="$(jq -c '
-                    map(ascii_downcase) as $labels | [
-                      (if ($labels | any(. == "ready-for-ci" or . == "ci-core" or . == "ci-e2e-omni" or . == "ci-e2e-diffusion")) then empty else ".github/workflows/gpu_smoke.yml" end),
-                      (if ($labels | any(. == "ready-for-ci" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")) then empty else ".github/workflows/npu_smoke.yml" end),
-                      (if ($labels | any(. == ("L3-nightly-ci" | ascii_downcase))) then empty else ".github/workflows/l3_nightly.yml" end)
-                    ]
-                  ' <<< "${live_labels}")"
-                  if [[ "${revoked_paths}" == "[]" ]]; then
-                    echo "Pull request #${PR_NUMBER} labels still admit all specialized workflows; nothing to cancel."
-                    exit 0
-                  fi
+                compute_unlabeled_revocation "${live_labels}"
+                if [[ "${revoke_all_labeled}" == "false" && "${revoked_paths}" == "[]" ]]; then
+                  echo "Pull request #${PR_NUMBER} labels still admit all specialized workflows; nothing to cancel."
+                  exit 0
                 fi
               fi
               head_owner="${HEAD_REPO%%/*}"
@@ -187,21 +193,49 @@ jobs:
                         )
                         and (
                           if $event_action == "unlabeled" then
-                            if $revoke_all_labeled then
-                              .path != ".github/workflows/pr-lint.yml"
-                            else
-                              ($revoked_paths | index($run.path)) != null
-                            end
+                            $revoke_all_labeled or (($revoked_paths | index($run.path)) != null)
                           else
                             true
                           end
                         )
                       )
-                    | .id'
+                    | "\(.id)\t\(.path)"'
             done | sort -u
           )"
+          if [[ -n "${runs}" && ( "${EVENT_ACTION}" == "closed" || "${EVENT_ACTION}" == "unlabeled" ) ]]; then
+            recheck_body="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+            recheck_state="$(jq -r '.state' <<< "${recheck_body}")"
+            recheck_head="$(jq -r '.head.sha' <<< "${recheck_body}")"
+            if [[ "${EVENT_ACTION}" == "closed" ]]; then
+              if [[ "${recheck_state}" != "closed" ]]; then
+                echo "Pull request #${PR_NUMBER} is now ${recheck_state}; aborting closed cancellation."
+                exit 0
+              fi
+            else
+              if [[ "${recheck_state}" != "open" || "${recheck_head}" != "${HEAD_SHA}" ]]; then
+                echo "Pull request #${PR_NUMBER} is now ${recheck_state} at ${recheck_head}; aborting unlabeled cancellation."
+                exit 0
+              fi
+              recheck_labels="$(jq -c '[.labels[]?.name]' <<< "${recheck_body}")"
+              compute_unlabeled_revocation "${recheck_labels}"
+              if [[ "${revoke_all_labeled}" == "false" && "${revoked_paths}" == "[]" ]]; then
+                echo "Pull request #${PR_NUMBER} labels were restored before cancellation; aborting."
+                exit 0
+              fi
+              if [[ "${revoke_all_labeled}" == "false" ]]; then
+                filtered_runs=""
+                while IFS=$'\t' read -r run_id run_path; do
+                  [[ -n "${run_id}" ]] || continue
+                  if jq -e --arg path "${run_path}" 'index($path) != null' <<< "${revoked_paths}" >/dev/null; then
+                    filtered_runs+="${run_id}"$'\t'"${run_path}"$'\n'
+                  fi
+                done <<< "${runs}"
+                runs="${filtered_runs}"
+              fi
+            fi
+          fi
           failed=0
-          while IFS= read -r run; do
+          while IFS=$'\t' read -r run _run_path; do
             [[ -n "${run}" ]] || continue
             echo "Cancelling run ${run} (${EVENT_ACTION})"
             if err="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/cancel" 2>&1)"; then

@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/22/2026
+Last updated: 12/23/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -229,14 +229,13 @@ the matching checks:
 
 | Label | Effect |
 |---|---|
-| `auto-lint` | Persistent: PR lint and CI-policy checks (`pr-lint.yml`) and the PR format check (`check-pr-format.yml`) re-run on every push (not removed on push); a fork pull request's `pull_request` runs (`Lint`) still wait for a maintainer's approval |
-| `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
-| `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
-| `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
-| `ready-for-ci` | The whole CI for the PR: lint and CI-policy checks, CPU checks, the GPU smoke groups the diff selects (up to 8 GPUs) and the full NPU suite when the PR matches each workflow's path filter; a green `ready-for-ci` run means every check the PR's changed paths trigger passed |
-| `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e |
-| `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop |
-| `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS |
+| `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules), gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
+| `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs), gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
+| `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs), gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
+| `ready-for-ci` | The whole CI for the PR: `pr-ci.yml` runs `pr_lint` and matching `cpu_unit_tests` once before the diff-selected GPU smoke groups (up to 8 GPUs) and the full NPU suite, alongside standalone CPU checks (`sanity`, `pre-commit`, `doc`, etc.); a green `ready-for-ci` run means every check the PR's changed paths trigger passed |
+| `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
+| `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
+| `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`); removed on the next push like every label containing `ci` |
 
 Labels containing `ci` are removed automatically when new commits are pushed; re-apply the

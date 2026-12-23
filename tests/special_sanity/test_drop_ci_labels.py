@@ -82,6 +82,11 @@ while idx < len(args):
 
 assert endpoint is not None
 normalized = endpoint.lstrip("/")
+prior_calls = [
+    json.loads(line)
+    for line in log_path.read_text(encoding="utf-8").splitlines()
+    if line.strip()
+] if log_path.exists() else []
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"method": method, "endpoint": normalized, "include_headers": include_headers}}) + "\\n")
 
@@ -107,7 +112,15 @@ path = parts.path
 query = parse_qs(parts.query)
 
 if method == "GET" and path == f"repos/{{state['repo']}}/pulls/{{state['pr_number']}}":
-    emit_json([state["pr"]])
+    pr_responses = state.get("pr_responses")
+    if pr_responses:
+        prior_pr_gets = sum(
+            1 for call in prior_calls if call["method"] == "GET" and call["endpoint"] == normalized
+        )
+        payload = pr_responses[min(prior_pr_gets, len(pr_responses) - 1)]
+    else:
+        payload = state["pr"]
+    emit_json([payload])
 
 if method == "GET" and path == f"repos/{{state['repo']}}/issues/{{state['pr_number']}}/labels":
     emit_json([state.get("issue_labels", [])])
@@ -273,7 +286,7 @@ def test_step1_removes_ci_labels_and_handles_stale_head_and_errors(tmp_path: Pat
             "issue_labels": [
                 {"name": "ready-for-ci"},
                 {"name": "ci-core"},
-                {"name": "auto-lint"},
+                {"name": "documentation"},
                 {"name": "bug"},
             ],
             "delete_label_errors": {"ci-core": "gh: Label does not exist (HTTP 404)"},
@@ -423,11 +436,12 @@ def test_step2_closed_cancels_all_pr_runs_and_protects_open_siblings(
 @pytest.mark.parametrize(
     ("live_labels", "expected_cancelled", "expect_runs_queried"),
     [
-        (["auto-lint", "bug"], [401, 402, 403, 404], True),
-        (["L3-nightly-ci"], [401, 402], True),
-        (["ready-for-ci"], [403], True),
-        (["ci-core", "ci-npu-e2e"], [403], True),
-        (["CI-CUSTOM"], [401, 402, 403], True),
+        (["documentation", "bug"], [401, 402, 403], True),
+        (["L3-nightly-ci"], [401], True),
+        (["ci-doc"], [401, 402], True),
+        (["ready-for-ci"], [402], True),
+        (["ci-core"], [402], True),
+        (["ci-core", "ci-npu-e2e"], [402], True),
         (["ready-for-ci", "L3-nightly-ci"], [], False),
     ],
 )
@@ -439,15 +453,11 @@ def test_step2_unlabeled_converges_from_live_labels(
     expect_runs_queried: bool,
 ) -> None:
     runs = [
-        _make_run(401, path=".github/workflows/gpu_smoke.yml", head_sha="sha-new", created_at="2026-12-22T14:00:09Z"),
-        _make_run(402, path=".github/workflows/npu_smoke.yml", head_sha="sha-new", created_at="2026-12-22T14:00:08Z"),
-        _make_run(403, path=".github/workflows/l3_nightly.yml", head_sha="sha-new", created_at="2026-12-22T14:00:07Z"),
-        _make_run(
-            404, path=".github/workflows/cpu_unit_tests.yml", head_sha="sha-new", created_at="2026-12-22T14:00:06Z"
-        ),
-        _make_run(405, path=".github/workflows/pr-lint.yml", head_sha="sha-new", created_at="2026-12-22T14:00:05Z"),
-        _make_run(406, path=".github/workflows/gpu_smoke.yml", head_sha="sha-new", created_at="2026-12-22T14:00:15Z"),
-        _make_run(407, path=".github/workflows/gpu_smoke.yml", head_sha="sha-sib", created_at="2026-12-22T14:00:05Z"),
+        _make_run(401, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:09Z"),
+        _make_run(402, path=".github/workflows/l3_nightly.yml", head_sha="sha-new", created_at="2026-12-22T14:00:07Z"),
+        _make_run(403, path=".github/workflows/sanity.yml", head_sha="sha-new", created_at="2026-12-22T14:00:06Z"),
+        _make_run(406, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:15Z"),
+        _make_run(407, path=".github/workflows/pr-ci.yml", head_sha="sha-sib", created_at="2026-12-22T14:00:05Z"),
     ]
     proc, calls = _run_step(
         tmp_path / "case",
@@ -468,6 +478,85 @@ def test_step2_unlabeled_converges_from_live_labels(
     assert _cancelled_ids(calls) == expected_cancelled
     runs_queried = any("/actions/runs?" in call["endpoint"] for call in calls)
     assert runs_queried is expect_runs_queried
+
+
+@pytest.mark.parametrize(
+    ("name", "event_action", "first_pr", "second_pr", "expected_cancelled"),
+    [
+        (
+            "unlabeled-restored-all",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {
+                "state": "open",
+                "head": {"sha": "sha-new"},
+                "labels": [{"name": "ready-for-ci"}, {"name": "L3-nightly-ci"}],
+            },
+            [],
+        ),
+        (
+            "unlabeled-restored-pr-ci",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": [{"name": "ci-core"}]},
+            [412],
+        ),
+        (
+            "unlabeled-restored-l3-only",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": [{"name": "L3-nightly-ci"}]},
+            [411],
+        ),
+        (
+            "unlabeled-head-moved",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "open", "head": {"sha": "sha-newer"}, "labels": []},
+            [],
+        ),
+        (
+            "unlabeled-closed-midflight",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "closed", "head": {"sha": "sha-new"}, "labels": []},
+            [],
+        ),
+        (
+            "closed-reopened-midflight",
+            "closed",
+            {"state": "closed", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            [],
+        ),
+    ],
+)
+def test_step2_pre_cancel_live_recheck_prevents_stale_cancellation(
+    tmp_path: Path,
+    shell_tools_available: None,
+    name: str,
+    event_action: str,
+    first_pr: dict[str, Any],
+    second_pr: dict[str, Any],
+    expected_cancelled: list[int],
+) -> None:
+    runs = [
+        _make_run(411, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
+        _make_run(412, path=".github/workflows/l3_nightly.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
+        _make_run(413, path=".github/workflows/sanity.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
+    ]
+    proc, calls = _run_step(
+        tmp_path / name,
+        1,
+        {
+            "pr_responses": [first_pr, second_pr],
+            "pr_headers": ["Date: Tue, 22 Dec 2026 14:00:10 GMT"],
+            "runs_by_status": {"queued": [{"workflow_runs": runs}]},
+        },
+        {"EVENT_ACTION": event_action},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _cancelled_ids(calls) == expected_cancelled
 
 
 @pytest.mark.parametrize(

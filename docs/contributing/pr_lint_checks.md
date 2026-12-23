@@ -2,14 +2,12 @@
 
 Last updated: 12/23/2026.
 
-Apply the `ready-for-ci` label to run the `Lint` workflow
-(`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
-`drop-ci-labels.yml` removes labels containing `ci` on push), or apply the
-persistent `auto-lint` label to run it and re-run it automatically on every
-subsequent push (`auto-lint` stays attached across pushes); the same label also runs
-`check_pr_format`. Labeled GPU and NPU
-workflows also call `pr-lint.yml` directly (bypassing the label gate) before
-allocating accelerator runners. The workflow runs every hook in `.pre-commit-config.yaml`
+Apply the `ready-for-ci` label (or a targeted GPU/NPU smoke label when the diff
+matches that smoke suite's `paths:` filter) to run the `Lint` reusable workflow
+(`.github/workflows/pr-lint.yml`) as the first stage of `.github/workflows/pr-ci.yml`
+(single-use; `drop-ci-labels.yml` removes labels containing `ci` on push).
+`pr-ci.yml` runs `pr_lint` once before `cpu_unit_tests` and before allocating
+GPU or NPU smoke runners. The workflow runs every hook in `.pre-commit-config.yaml`
 except `autogen-trainer-cfg`, which needs the training stack installed and runs in `pre-commit.yml`
 instead (`grep -o 'pre-commit run [a-z-]*' .github/workflows/pr-lint.yml` prints the list),
 CI-policy enforcement (`check_ci_policy.py`), and the checker regression suites listed under
@@ -20,18 +18,17 @@ The CI-policy check fails a PR that changes both protected checks (`.github/work
 (`verl_omni/`, `examples/`). Brand-new `check_*.py` and `test_*.py` files under
 `tests/special_sanity/` are not protected checks, so they may ride with implementation changes.
 Two PR kinds are exempt, provided their Ruff, mypy and pytest configuration stay unchanged: a pin
-bump, and a PR whose title type is `refactor` (the workflow passes the PR title to the check, and
-a title or body edit reruns this lint without a label; accelerator
-runs admitted under an earlier title are not revoked by a retitle and re-evaluate it at their next
-label event. A local run without `PR_TITLE` set applies no refactor exemption).
+bump, and a PR whose title type is `refactor` (the workflow passes the PR title to the check;
+after retitling a PR to `refactor`, re-apply `ready-for-ci` to re-run `pr_lint`.
+A local run without `PR_TITLE` set applies no refactor exemption).
 A pin bump is a PR that touches a dependency pin (`.github/*_pin.txt`, the dependency tables of
 `pyproject.toml`, where a new or removed optional-dependency extra or dependency group does not count
 but a change inside an entry present in both revisions does — `docker/Dockerfile.*`,
 `uv.lock`, or a `requirements*.txt` at the root, under `docker/` or under `tests/`). The scope rules
 `VO023` and `VO025` to `VO029` apply the same two exemptions without the lint-configuration restriction.
 
-The `code-quality commit check` job runs on PR open, reopen, and updates to the PR
-branch regardless of labels. Review the changes going into each commit with
+The `code-quality commit check` job runs inside `pr-lint.yml` whenever `pr_lint`
+runs under `pr-ci.yml`. Review the changes going into each commit with
 the [code-quality skill](../../.agents/skills/code-quality/SKILL.md) and add the
 `Comment-Cleanup: done` trailer to its commit message after review. The job
 verifies the trailer in every commit unique to the PR branch. A two-parent
@@ -41,8 +38,8 @@ merge of those parents. That commit only joins upstream history. The trailer
 is a self-reported declaration.
 
 The `check_pr_format` workflow (`check-pr-format.yml`) runs `check_pr_title.py` and then
-`check_pr_description.py` on pull requests that carry `auto-lint` or a label containing `ci`, on every push,
-edit or label. It runs on `pull_request_target` from the base branch with a read-only token and
+`check_pr_description.py` on every open pull request on open, push, reopen or edit.
+It runs on `pull_request_target` from the base branch with a read-only token and
 executes no pull request code, so fork pull requests get the verdict without the maintainer approval a
 `pull_request` run needs.
 A description fails when it lacks any section heading of the template, spelled as the template spells it, or
@@ -66,7 +63,7 @@ uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.
   tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py \
   tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py \
   tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py \
-  tests/special_sanity/test_drop_ci_labels.py
+  tests/special_sanity/test_drop_ci_labels.py tests/special_sanity/test_pr_ci_plan.py
 ```
 
 ## Rule Catalog
