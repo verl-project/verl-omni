@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from veomni.distributed.offloading import (
     build_activation_offloading_context,
@@ -773,8 +774,11 @@ class EngineEvalModeCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, VeOmniDiffusionEngine)
-        if self.engine.engine_config.fsdp_size > 1 and hasattr(self.engine.module, "reshard"):
-            self.engine.module.reshard()
+        if self.engine._parallel_state.fsdp_enabled:
+            # FSDPModule.reshard() is non-recursive; reshard child blocks as well as root.
+            for module in self.engine.module.modules():
+                if isinstance(module, FSDPModule):
+                    module.reshard()
         super().__exit__(exc_type, exc_value, traceback)
 
 
