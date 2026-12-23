@@ -102,7 +102,9 @@ def test_wait_for_agent_rpcs_honours_its_timeout():
 
     from verl_omni.agent_loop.diffusion_agent_loop_tq import wait_for_agent_rpcs
 
-    ray.init(num_cpus=1, include_dashboard=False, logging_level="error")
+    own_cluster = not ray.is_initialized()
+    if own_cluster:
+        ray.init(num_cpus=1, include_dashboard=False, logging_level="error")
     try:
 
         @ray.remote
@@ -113,4 +115,5 @@ def test_wait_for_agent_rpcs_honours_its_timeout():
             wait_for_agent_rpcs([pause.remote(5)], timeout=0.2)
         wait_for_agent_rpcs([pause.remote(0)], timeout=5)
     finally:
-        ray.shutdown()
+        if own_cluster:
+            ray.shutdown()
