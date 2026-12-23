@@ -28,6 +28,7 @@ from verl.trainer.ppo.utils import Role
 
 from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion import ray_diffusion_trainer
+from verl_omni.utils.config import validate_config
 
 
 def _compose_config(*overrides):
@@ -50,8 +51,8 @@ def test_separate_config_defaults_to_colocated(separate_config):
     config = _compose_config("algorithm.trainer_type=direct_preference", "algorithm.sample_source=offline")
     assert config.actor_rollout_ref.separate is False
     assert separate_config.actor_rollout_ref.separate is True
-    ray_diffusion_trainer.validate_separate_config(config)
-    ray_diffusion_trainer.validate_separate_config(separate_config)
+    validate_config(config)
+    validate_config(separate_config)
 
 
 def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
@@ -66,7 +67,7 @@ def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
     monkeypatch.setitem(sys.modules, "verl_omni.workers.engine_workers", engine_workers)
     monkeypatch.setattr(main_diffusion.ray, "remote", lambda cls: cls)
 
-    ray_diffusion_trainer.validate_separate_config(config)
+    validate_config(config)
     runner = main_diffusion.TaskRunner()
     runner.add_actor_rollout_worker(config)
 
@@ -74,7 +75,7 @@ def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
     assert runner.mapping == {Role.ActorRollout: "global_pool"}
 
 
-def test_run_diffusion_validates_before_ray_initialization(monkeypatch, separate_config):
+def test_validate_config_rejects_separate_hybrid_before_ray(monkeypatch, separate_config):
     separate_config.actor_rollout_ref.hybrid_engine = True
     monkeypatch.setattr(
         main_diffusion.ray,
@@ -83,7 +84,7 @@ def test_run_diffusion_validates_before_ray_initialization(monkeypatch, separate
     )
 
     with pytest.raises(ValueError, match="actor_rollout_ref.hybrid_engine=false"):
-        main_diffusion.run_diffusion(separate_config)
+        validate_config(separate_config)
 
 
 def test_task_runner_rejects_missing_actor_role_support(monkeypatch, separate_config):
@@ -147,10 +148,10 @@ def test_lora_separate_fails_before_ray_initialization(monkeypatch, separate_con
         lambda: pytest.fail("Ray must not be inspected before separate LoRA validation"),
     )
 
-    # validate_separate_config re-raises any resolver error as its own message:
+    # validate_config re-raises any resolver error as its own message:
     # the flat-key hint dead-ends where the flat key is refused too.
     with pytest.raises(ValueError, match="Separate mode currently supports full finetuning only"):
-        main_diffusion.run_diffusion(config)
+        validate_config(config)
 
 
 @pytest.mark.parametrize(
@@ -173,7 +174,7 @@ def test_invalid_separate_config_fails_with_named_path(separate_config, path, va
     config = copy.deepcopy(separate_config)
     OmegaConf.update(config, path, value)
     with pytest.raises(ValueError, match=match):
-        ray_diffusion_trainer.validate_separate_config(config)
+        validate_config(config)
 
 
 def test_task_runner_maps_separate_actor_ref_and_reward_to_global_pool(monkeypatch, separate_config):

@@ -244,7 +244,9 @@ def test_turn_kind_stop_rewrite_and_continue():
     rewrite = '<tool_call>\n{"name": "generate_image", "arguments": {"prompt": "lion"}}\n</tool_call>'
     done = "Reflection: The image meets the original request. Done.<|im_end|>"
     assert turn_kind(done, judge_yes, stop_cue) == "agent_done_after_forced_reflection"
-    assert turn_kind(rewrite, judge_no, continue_cue) == "agent_rewrite_after_forced_reflection"
+    assert (
+        turn_kind(rewrite, judge_no, continue_cue) == "agent_rewrite_after_forced_reflection_then_call_generate_image"
+    )
     assert turn_kind("", judge_yes, stop_cue) == "forced_reflection_stop_cue"
     assert turn_kind(done, judge_no, "") == "agent_reflection_done"
 
@@ -323,3 +325,217 @@ def test_discard_invalid_rollouts_zeros_mask_but_restores_if_all_invalid():
     )
     assert all_invalid.rows[0].vals == [1, 1]
     assert all_invalid.rows[1].vals == [1, 0]
+
+
+def test_val_viz_retries_failed_write_once_then_skips_completed_step(monkeypatch, tmp_path):
+    from verl_omni.utils.agentic import image_gen_rollout_dump
+
+    root = tmp_path / "run"
+    root.touch()
+    monkeypatch.setattr(image_gen_rollout_dump, "resolve_run_dir", lambda: root)
+    output = SimpleNamespace(
+        batch={"responses": np.array([[1]]), "response_mask": np.array([[1]])},
+        non_tensor_batch={},
+    )
+    attempts = []
+
+    def generate(batch):
+        attempts.append(batch)
+        return output
+
+    manager = OmniAgentLoopManager.__new__(OmniAgentLoopManager)
+    manager.config = {"agentic_image_gen": {}}
+    manager._monitor_tokenizer = SimpleNamespace(decode=lambda *args, **kwargs: "done")
+    manager._val_viz_provider = SimpleNamespace(build_batch=lambda *args, **kwargs: output)
+    manager._val_viz_logged_steps = set()
+    manager._run_val_viz_with_dedicated_manager = generate
+
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert not manager._val_viz_logged_steps
+    root.unlink()
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert manager._val_viz_logged_steps == {7}
+    assert list((root / "rollout_trajectories" / "step_000007").glob("*.json"))
+    manager._maybe_run_val_viz(7, dedicated_manager=True)
+    assert len(attempts) == 2
+
+
+def test_val_viz_provider_reads_config_json_and_builds_1d_raw_prompt_array(tmp_path):
+    """Val viz provider loads from config JSON and preserves 1D object array shape for raw_prompt."""
+    import json
+
+    from omegaconf import OmegaConf
+
+    from verl_omni.utils.agentic_val_viz import resolve_agentic_val_viz_provider
+
+    assert resolve_agentic_val_viz_provider(None) is None
+    assert resolve_agentic_val_viz_provider(OmegaConf.create({"agentic_image_gen": {}})) is None
+
+    cases_file = tmp_path / "holdout.json"
+    cases_file.write_text(
+        json.dumps(
+            [
+                {
+                    "sample_index": 9001 + i,
+                    "viz_id": f"case_{i}",
+                    "task_type": "reflect" if i % 2 == 0 else "plan",
+                    "user_request": f"Prompt {i}",
+                }
+                for i in range(4)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    provider = resolve_agentic_val_viz_provider(
+        OmegaConf.create({"agentic_image_gen": {"val_viz_cases_path": str(cases_file)}})
+    )
+    assert provider is not None
+    batch = provider.build_batch(step=3, eos_token_id=1, pad_token_id=0)
+    raw_prompt = batch.non_tensor_batch["raw_prompt"]
+    retry = provider.build_batch(step=3, eos_token_id=1, pad_token_id=0)
+    attempts = {row["holdout_attempt"] for row in batch.non_tensor_batch["extra_info"]}
+    assert len(attempts) == 1
+    assert retry.non_tensor_batch["extra_info"][0]["holdout_attempt"] not in attempts
+    assert raw_prompt.shape == (4,)
+    assert all(isinstance(row, list) and len(row) == 2 for row in raw_prompt)
+
+
+def test_build_trajectory_relpath_preserves_nonzero_rollout_n_on_validate():
+    """Validation relpaths omit .00 for single rollouts but keep rollout_n when val_kwargs.n > 1."""
+    from verl_omni.utils.agentic.artifacts import build_trajectory_relpath
+
+    assert build_trajectory_relpath(step=5, sample_index=9001, rollout_n=0, validate=True) == "step_000005/sample_9001"
+    assert (
+        build_trajectory_relpath(step=5, sample_index=9001, rollout_n=1, validate=True) == "step_000005/sample_9001.01"
+    )
+    assert (
+        build_trajectory_relpath(step=5, sample_index=9001, rollout_n=0, validate=False) == "step_000005/sample_9001.00"
+    )
+
+
+def test_tq_worker_select_traced_samples_and_non_tensor_unwrapping(monkeypatch):
+    """TQ trace selection returns all indices when uncapped and unwraps NonTensorData."""
+    from tensordict import NonTensorData
+    from verl.utils.logger.rollout_trace import RolloutTraceConfig
+
+    monkeypatch.setattr(RolloutTraceConfig, "get_backend", staticmethod(lambda: "mlflow"))
+    monkeypatch.setattr(
+        RolloutTraceConfig,
+        "get_instance",
+        staticmethod(lambda: SimpleNamespace(max_samples_per_step_per_worker=None)),
+    )
+    worker = object.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    selected = worker._agentic_select_traced_samples({"index": NonTensorData([10, 20, 10])})
+    assert selected == frozenset({10, 20})
+
+    td_like = {"validate": NonTensorData(False), "global_steps": NonTensorData(7)}
+    assert omni_agent_loop._batch_is_validate(td_like) is False
+    assert omni_agent_loop._batch_step(td_like) == 7
+    assert omni_agent_loop._batch_is_validate({"validate": NonTensorData(True)}) is True
+
+
+def test_tool_call_order_derives_from_extract_tool_calls():
+    """tool_call_order reflects parsed calls in emission order, including repeats."""
+    from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
+
+    decode = (
+        '<tool_call>{"name": "generate_image", "arguments": {"prompt": "first"}}</tool_call>\n'
+        '<tool_call>{"name": "generate_image", "arguments": {"prompt": "second"}}</tool_call>\n'
+        '<tool_call>{"name": "judge_image", "arguments": {"user_request": "same", "image_prompt": "last"}}</tool_call>'
+    )
+    assert tool_call_order(decode) == ["generate_image", "generate_image", "judge_image"]
+
+
+def test_holdout_case_validation_and_unique_indices(tmp_path):
+    import json
+
+    import pytest
+
+    from verl_omni.utils.agentic_val_viz import load_val_viz_cases
+
+    path = tmp_path / "cases.json"
+    case = dict(sample_index=7, task_type="plan", user_request="city", viz_id="a")
+    for rows in (
+        [case, dict(case, viz_id="b")],
+        [dict(case, task_type="plna")],
+        [dict(case, reference_subtasks="red")],
+        [dict(case, expected_num_images=0)],
+    ):
+        path.write_text(json.dumps(rows))
+        with pytest.raises(ValueError):
+            load_val_viz_cases(path)
+
+
+def test_live_rollout_identity_and_nested_tool_markup():
+    import json
+
+    from verl_omni.utils.agentic.image_gen_rollout_dump import _resolve_sample_relpath
+    from verl_omni.utils.agentic.image_gen_rollout_parse import tool_call_order
+
+    for suffix, expected in [("", 0), (".02", 2)]:
+        path = f"sample_poster.03{suffix}"
+        assert _resolve_sample_relpath(
+            i=0, sample_index="poster.03", sample_key="poster.03", rollout_counts={}, live_relpaths=[path], step_i=1
+        ) == (path, "poster.03", expected)
+    for name, key, n in [("sample_7", "7", 0), ("sample_poster-a.03", "poster-a", 3)]:
+        assert _resolve_sample_relpath(
+            i=0, sample_index=7, sample_key="7", rollout_counts={"7": 2}, live_relpaths=[name], step_i=1
+        ) == (name, key, n)
+    value = json.dumps(
+        {"name": "generate_image", "arguments": {"prompt": "<tool_call><function=judge_image></function></tool_call>"}}
+    )
+    assert tool_call_order(f"<tool_call>{value}</tool_call>") == ["generate_image"]
+
+
+def test_atomic_metadata_keeps_private_permissions(tmp_path):
+    from verl_omni.utils.agentic.locking import write_json_atomic
+
+    path = tmp_path / "meta.json"
+    path.touch(mode=0o600)
+    write_json_atomic(path, {"prompt": "private"})
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_tq_invalid_row_mask_precedes_publication(monkeypatch):
+    seen = []
+
+    async def publish(self, output, validate, **kwargs):
+        seen.append([row.response_mask for row in output])
+        output[1].reward_score = 0.25
+
+    monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
+    worker = omni_agent_loop.OmniAgentLoopWorkerTQImpl.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    dumped = []
+    worker.tokenizer = None
+    monkeypatch.setattr(omni_agent_loop, "dump_rollout_artifacts", lambda **kw: dumped.append(kw["outputs"]))
+    for validate in [True, False]:
+        rows = [SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": v}) for v in (1, 0)]
+        asyncio.run(worker._agent_loop_postprocess(rows, validate, _agentic_trajectory_relpath="sample_7.00"))
+    assert len(dumped) == 1
+    assert dumped[0][1].reward_score == 0.25
+    assert [row.response_mask for row in dumped[0]] == [[1, 0], [1, 0]]
+    assert seen == [[[1, 0], [1, 0]], [[1, 0], [0, 0]]]
+
+
+def test_tq_mask_decision_spans_sessions():
+    async def decisions(has_valid):
+        batch = omni_agent_loop._RolloutBatch(2, step=1)
+        first = asyncio.create_task(batch.report(False, {"rollout_valid": [0]}))
+        second = await batch.report(has_valid, {"rollout_valid": [int(has_valid)]})
+        return await first, second
+
+    assert asyncio.run(decisions(False)) == (False, False)
+    assert asyncio.run(decisions(True)) == (True, True)
+
+
+def test_tq_all_invalid_keeps_sampled_masks(monkeypatch):
+    seen = []
+
+    async def publish(self, output, validate, **kwargs):
+        seen.append(output.response_mask)
+
+    monkeypatch.setattr(omni_agent_loop._AgentLoopWorkerTQImpl, "_agent_loop_postprocess", publish)
+    worker = object.__new__(omni_agent_loop.OmniAgentLoopWorkerTQImpl)
+    row = SimpleNamespace(response_mask=[1, 0], extra_fields={"rollout_valid": 0})
+    asyncio.run(worker._agent_loop_postprocess(row, False))
+    assert seen == [[1, 0]]

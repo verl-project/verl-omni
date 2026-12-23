@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 import verl_omni
-from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloaderAsync,
     DiffusionStreamingDataloaderAsyncActor,
@@ -268,3 +268,16 @@ def test_shutdown_dataloaders_tolerates_a_trainer_without_a_validation_loader():
     trainer._shutdown_dataloaders()
     assert shutdowns == [1]
     assert trainer.val_dataloader._iterator is None
+
+
+def test_v1_resolver_rejects_composite_policy_gradient():
+    config = compose_diffusion_config(
+        [
+            "algorithm.trainer_type=composite_policy_gradient",
+            "actor_rollout_ref.model.model_type=diffusion_composite_model",
+            "actor_rollout_ref.model.train_ar=true",
+        ]
+    )
+    validate_config(config)
+    with pytest.raises(NotImplementedError, match="main_diffusion"):
+        resolve_diffusion_trainer_cls(config)

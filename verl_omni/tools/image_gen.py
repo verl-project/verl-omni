@@ -60,6 +60,7 @@ from verl_omni.utils.agentic.config import (
     agentic_get_int,
     agentic_get_str,
 )
+from verl_omni.utils.agentic.locking import traj_dir_exclusive, write_json_atomic
 from verl_omni.utils.agentic.max_passes import max_generate_passes
 from verl_omni.utils.agentic.vllm_chat import post_vllm_chat
 from verl_omni.utils.agentic_image_judge_parse import (
@@ -142,7 +143,7 @@ def _update_traj_meta(traj_dir: Path, entry: dict) -> None:
     meta: dict
     if meta_path.exists():
         try:
-            meta = json.loads(meta_path.read_text())
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             meta = {}
     else:
@@ -159,7 +160,7 @@ def _update_traj_meta(traj_dir: Path, entry: dict) -> None:
     meta["num_images"] = len(calls)
     meta["reflection_controlled_image_files"] = [c.get("file") for c in calls if c.get("controlled_by_reflection")]
     meta["time"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    write_json_atomic(meta_path, meta)
 
 
 def _image_call_entry(
@@ -200,58 +201,60 @@ def _save_images(images: list[Image.Image], prompt: str, *, backend: str, tool_s
     if relpath:
         traj_dir = root / relpath
         traj_dir.mkdir(parents=True, exist_ok=True)
-        start_idx = _next_image_index(traj_dir)
-        artifact_ids: list[str] = []
-        if images:
-            for offset, img in enumerate(images):
-                idx = start_idx + offset
-                aid = build_artifact_id(relpath=relpath, index=idx, prompt=prompt)
-                path = traj_dir / f"image_{idx:02d}_{aid}.png"
-                img.save(path)
-                paths.append(str(path))
+        with traj_dir_exclusive(traj_dir):
+            start_idx = _next_image_index(traj_dir)
+            artifact_ids: list[str] = []
+            if images:
+                for offset, img in enumerate(images):
+                    idx = start_idx + offset
+                    aid = build_artifact_id(relpath=relpath, index=idx, prompt=prompt)
+                    path = traj_dir / f"image_{idx:02d}_{aid}.png"
+                    img.save(path)
+                    paths.append(str(path))
+                    artifact_ids.append(aid)
+                    meta_entry = _image_call_entry(
+                        idx, path, prompt=prompt, backend=backend, stubbed=tool_stubbed, provenance=provenance
+                    )
+                    meta_entry["artifact_id"] = aid
+                    meta_entry["rollout_id"] = get_active_rollout_id()
+                    _update_traj_meta(traj_dir, meta_entry)
+            else:
+                aid = build_artifact_id(relpath=relpath, index=start_idx, prompt=prompt)
+                stub_path = traj_dir / f"STUB_NO_IMAGE_{start_idx:02d}_{aid}.txt"
+                stub_path.write_text(
+                    "No PNG produced (text stub or empty tool response).\n"
+                    f"user_prompt={user_prompt!r}\n"
+                    f"tool_prompt={prompt!r}\n"
+                    f"controlled_by_reflection={provenance.get('controlled_by_reflection')}\n"
+                    f"reflection={provenance.get('reflection')!r}\n"
+                    f"backend={backend}\n"
+                    f"artifact_id={aid}\n"
+                    "Set agentic_image_gen.qwen_image_url (or vllm_omni_url / diffusion_tool_url) "
+                    "for real images.\n",
+                    encoding="utf-8",
+                )
+                paths.append(str(stub_path))
                 artifact_ids.append(aid)
                 meta_entry = _image_call_entry(
-                    idx, path, prompt=prompt, backend=backend, stubbed=tool_stubbed, provenance=provenance
+                    start_idx, stub_path, prompt=prompt, backend=backend, stubbed=True, provenance=provenance
                 )
                 meta_entry["artifact_id"] = aid
                 meta_entry["rollout_id"] = get_active_rollout_id()
                 _update_traj_meta(traj_dir, meta_entry)
-        else:
-            aid = build_artifact_id(relpath=relpath, index=start_idx, prompt=prompt)
-            stub_path = traj_dir / f"STUB_NO_IMAGE_{start_idx:02d}_{aid}.txt"
-            stub_path.write_text(
-                "No PNG produced (text stub or empty tool response).\n"
-                f"user_prompt={user_prompt!r}\n"
-                f"tool_prompt={prompt!r}\n"
-                f"controlled_by_reflection={provenance.get('controlled_by_reflection')}\n"
-                f"reflection={provenance.get('reflection')!r}\n"
-                f"backend={backend}\n"
-                f"artifact_id={aid}\n"
-                "Set agentic_image_gen.qwen_image_url (or vllm_omni_url / diffusion_tool_url) "
-                "for real images.\n"
+            logger.info(
+                "diffusion tool artifacts (%d image(s), stub=%s, reflect_ctrl=%s) -> %s",
+                len(images),
+                tool_stubbed,
+                provenance.get("controlled_by_reflection"),
+                traj_dir,
             )
-            paths.append(str(stub_path))
-            artifact_ids.append(aid)
-            meta_entry = _image_call_entry(
-                start_idx, stub_path, prompt=prompt, backend=backend, stubbed=True, provenance=provenance
+            register_tool_artifact(
+                prompt=prompt,
+                paths=paths,
+                backend=backend,
+                tool_stubbed=tool_stubbed,
+                artifact_id=artifact_ids[0] if artifact_ids else None,
             )
-            meta_entry["artifact_id"] = aid
-            meta_entry["rollout_id"] = get_active_rollout_id()
-            _update_traj_meta(traj_dir, meta_entry)
-        logger.info(
-            "diffusion tool artifacts (%d image(s), stub=%s, reflect_ctrl=%s) -> %s",
-            len(images),
-            tool_stubbed,
-            provenance.get("controlled_by_reflection"),
-            traj_dir,
-        )
-        register_tool_artifact(
-            prompt=prompt,
-            paths=paths,
-            backend=backend,
-            tool_stubbed=tool_stubbed,
-            artifact_id=artifact_ids[0] if artifact_ids else None,
-        )
         return paths
 
     # Legacy fallback (no active trajectory context).
@@ -569,34 +572,18 @@ def _call_vllm_omni(
 
 
 def _expand_judge_user_request(user_request: str) -> str:
-    """Expand compact / truncated judge args to the bound live user task."""
-    potential_bound_holders = {
-        "",
-        "same",
-        "same as user",
-        "same as user message",
-        "same as user task",
-        "same as the user message",
-        "same as the user task",
-        "user",
-        "user request",
-        "user_request",
-        "last",
-        "previous",
-    }
+    """Resolve the judge evaluation target: always the bound original user request."""
     raw = (user_request or "").strip()
     bound = (get_active_user_prompt() or "").strip()
     if not bound:
         return raw
-    low = re.sub(r"\s+", " ", raw.lower()).rstrip(".")
-    if low in potential_bound_holders:
-        return bound
-    # Truncated paste of the full task (common when response budget runs out).
-    if len(raw) < max(80, int(0.55 * len(bound))) and bound.lower().startswith(raw[:48].lower()):
-        return bound
-    if len(raw) <= 120 and raw.lower() in bound.lower():
-        return bound
-    return raw
+    if raw and raw != bound:
+        logger.debug(
+            "judge_image user_request override: grading against bound request (%d chars), not supplied (%d chars)",
+            len(bound),
+            len(raw),
+        )
+    return bound
 
 
 def _expand_judge_image_prompt(image_prompt: str) -> str:

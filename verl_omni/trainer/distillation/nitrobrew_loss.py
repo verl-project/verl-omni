@@ -44,6 +44,13 @@ def _student_logsumexp(student_logits: torch.Tensor, temperature: float, chunk_V
     return s_max + s_sum.log()
 
 
+def _student_chunk(student_logits: torch.Tensor, start: int, chunk_V: int, rows: torch.Tensor | None) -> torch.Tensor:
+    chunk = student_logits[:, start : start + chunk_V]
+    if rows is not None:
+        chunk = chunk.index_select(0, rows)
+    return chunk.float()
+
+
 def _fwd_chunk_update(
     z_f: torch.Tensor,  # (N, D_t) float32
     W_chunk: torch.Tensor,  # (C, D_t) float32
@@ -77,6 +84,9 @@ def _chunked_kl_forward(
     chunk_V: int = _CHUNK_V,
     temperature: float = 1.0,
     log_prob_min_clamp: float | None = None,
+    *,
+    rows: torch.Tensor | None = None,
+    s_lse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-pass chunked forward.
 
@@ -95,8 +105,8 @@ def _chunked_kl_forward(
     if inv_T != 1.0:
         z_f = z_f * inv_T
 
-    # no full [N, V] float32 copy of the student logits: logsumexp online, slices raw
-    s_lse = _student_logsumexp(student_logits, temperature, chunk_V)
+    if s_lse is None:
+        s_lse = _student_logsumexp(student_logits, temperature, chunk_V)
 
     if log_prob_min_clamp is not None:
         s_min = (s_lse + log_prob_min_clamp).unsqueeze(1)
@@ -110,7 +120,7 @@ def _chunked_kl_forward(
     tc = torch.zeros(N, dtype=torch.float32, device=device)
 
     for v in range(0, V, chunk_V):
-        s_chunk = student_logits[:, v : v + chunk_V].float()
+        s_chunk = _student_chunk(student_logits, v, chunk_V, rows)
         if inv_T != 1.0:
             s_chunk = s_chunk * inv_T
         mt, st, tt, ut, tc = _fwd_chunk_update(
@@ -181,40 +191,8 @@ class _NitrobrewKL(torch.autograd.Function):
         chunk_V = ctx.chunk_V
         temperature = ctx.temperature
         clamp = ctx.log_prob_min_clamp
-        N, V = student_logits.shape
-        device = z.device
-
-        z_f = z.float()
-        # native dtype on device; the fp32 cast happens per chunk slice below
-        W_dev = W.to(device=device)
-        inv_T = 1.0 / temperature if temperature != 0.0 else 1.0
-        if inv_T != 1.0:
-            z_f = z_f * inv_T
-        grad = grad_output.float()
-        if clamp is not None:
-            s_min = (s_lse + clamp).unsqueeze(1)
-        else:
-            t_unc, s_min = None, None
-
-        grad_s = torch.empty(N, V, dtype=student_logits.dtype, device=device)
-        for v in range(0, V, chunk_V):
-            s_chunk = student_logits[:, v : v + chunk_V].float()
-            if inv_T != 1.0:
-                s_chunk = s_chunk * inv_T
-            g_chunk = _bwd_chunk(
-                z_f,
-                W_dev[v : v + chunk_V].float(),
-                s_chunk,
-                t_lse,
-                s_lse,
-                grad,
-                t_unc,
-                s_min,
-            )
-
-            if inv_T != 1.0:
-                g_chunk = g_chunk * inv_T
-            grad_s[:, v : v + chunk_V] = g_chunk.to(student_logits.dtype)
+        grad_s = torch.empty_like(student_logits)
+        _write_kl_gradient(z, W, student_logits, t_lse, s_lse, t_unc, grad_output, grad_s, chunk_V, temperature, clamp)
         return None, None, grad_s, None, None, None
 
 
@@ -249,6 +227,9 @@ def _chunked_reverse_kl_forward(
     student_logits: torch.Tensor,  # (N, V)
     chunk_V: int = _CHUNK_V,
     temperature: float = 1.0,
+    *,
+    rows: torch.Tensor | None = None,
+    s_lse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked reverse KL forward. Returns (kl, t_lse, s_lse) all (N,) float32."""
     N = z.shape[0]
@@ -262,8 +243,8 @@ def _chunked_reverse_kl_forward(
     if inv_T != 1.0:
         z_f = z_f * inv_T
 
-    # no full [N, V] float32 copy of the student logits: logsumexp online, slices raw
-    s_lse = _student_logsumexp(student_logits, temperature, chunk_V)
+    if s_lse is None:
+        s_lse = _student_logsumexp(student_logits, temperature, chunk_V)
 
     mt = torch.full((N,), float("-inf"), dtype=torch.float32, device=device)
     st = torch.zeros(N, dtype=torch.float32, device=device)
@@ -271,7 +252,7 @@ def _chunked_reverse_kl_forward(
     et = torch.zeros(N, dtype=torch.float32, device=device)
 
     for v in range(0, V, chunk_V):
-        s_chunk = student_logits[:, v : v + chunk_V].float()
+        s_chunk = _student_chunk(student_logits, v, chunk_V, rows)
         if inv_T != 1.0:
             s_chunk = s_chunk * inv_T
         mt, st, ut, et = _rev_fwd_chunk(
@@ -323,37 +304,109 @@ class _NitrobrewReverseKL(torch.autograd.Function):
         z, W, student_logits, t_lse, s_lse, kl = ctx.saved_tensors
         chunk_V = ctx.chunk_V
         temperature = ctx.temperature
-        N, V = student_logits.shape
+        grad_s = torch.empty_like(student_logits)
+        _write_kl_gradient(
+            z, W, student_logits, t_lse, s_lse, kl, grad_output, grad_s, chunk_V, temperature, None, reverse=True
+        )
+        return None, None, grad_s, None, None
 
-        z_f = z.float()
-        # native dtype on device; the fp32 cast happens per chunk slice below
-        W_dev = W.to(device=z.device)
-        inv_T = 1.0 / temperature if temperature != 0.0 else 1.0
+
+def _write_kl_gradient(
+    z: torch.Tensor,
+    W: torch.Tensor,
+    student_logits: torch.Tensor,
+    t_lse: torch.Tensor,
+    s_lse: torch.Tensor,
+    kl_or_t_unc: torch.Tensor,
+    grad_output: torch.Tensor,
+    grad_s: torch.Tensor,
+    chunk_V: int,
+    temperature: float,
+    clamp: float | None,
+    *,
+    reverse: bool = False,
+    rows: torch.Tensor | None = None,
+) -> None:
+    z_f = z.float()
+    W_dev = W.to(device=z.device)
+    inv_T = 1.0 / temperature if temperature != 0.0 else 1.0
+    if inv_T != 1.0:
+        z_f = z_f * inv_T
+    grad = grad_output.float()
+    s_min = (s_lse + clamp).unsqueeze(1) if clamp is not None else None
+    t_unc = kl_or_t_unc if clamp is not None else None
+
+    for v in range(0, student_logits.shape[1], chunk_V):
+        s_chunk = _student_chunk(student_logits, v, chunk_V, rows)
         if inv_T != 1.0:
-            z_f = z_f * inv_T
-        grad = grad_output.float()
+            s_chunk = s_chunk * inv_T
+        W_chunk = W_dev[v : v + chunk_V].float()
+        if reverse:
+            g_chunk = _rev_bwd_chunk(z_f, W_chunk, s_chunk, t_lse, s_lse, kl_or_t_unc, grad)
+        else:
+            g_chunk = _bwd_chunk(z_f, W_chunk, s_chunk, t_lse, s_lse, grad, t_unc, s_min)
 
-        grad_s = torch.empty(N, V, dtype=student_logits.dtype, device=z.device)
-        for v in range(0, V, chunk_V):
-            s_chunk = student_logits[:, v : v + chunk_V].float()
-            if inv_T != 1.0:
-                s_chunk = s_chunk * inv_T
-            g_chunk = _rev_bwd_chunk(
-                z_f,
-                W_dev[v : v + chunk_V].float(),
-                s_chunk,
+        if inv_T != 1.0:
+            g_chunk = g_chunk * inv_T
+        g_chunk = g_chunk.to(student_logits.dtype)
+        grad_chunk = grad_s[:, v : v + chunk_V]
+        if rows is None:
+            grad_chunk.copy_(g_chunk)
+        else:
+            grad_chunk.index_copy_(0, rows, g_chunk)
+
+
+class _GroupedNitrobrewKL(torch.autograd.Function):
+    """Route each vocabulary chunk by teacher and write into one student gradient."""
+
+    @staticmethod
+    def forward(ctx, z, student_logits, teacher_rows, temperature, clamp, reverse, *weights):
+        s_lse = _student_logsumexp(student_logits, temperature, _CHUNK_V)
+        out = s_lse.new_full(s_lse.shape, float("nan"))
+        saved_groups = []
+        for rows, W in zip(teacher_rows, weights, strict=True):
+            z_group = z.index_select(0, rows)
+            s_lse_group = s_lse.index_select(0, rows)
+            if reverse:
+                kl, t_lse, _ = _chunked_reverse_kl_forward(
+                    z_group, W, student_logits, _CHUNK_V, temperature, rows=rows, s_lse=s_lse_group
+                )
+                kl_or_t_unc = kl
+            else:
+                kl, t_lse, _, kl_or_t_unc = _chunked_kl_forward(
+                    z_group, W, student_logits, _CHUNK_V, temperature, clamp, rows=rows, s_lse=s_lse_group
+                )
+            out.index_copy_(0, rows, kl)
+            saved_groups.extend((rows, W, t_lse, s_lse_group, kl_or_t_unc))
+        ctx.save_for_backward(z, student_logits, *saved_groups)
+        ctx.temperature = temperature
+        ctx.clamp = None if reverse else clamp
+        ctx.reverse = reverse
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        z, student_logits, *saved_groups = ctx.saved_tensors
+        # Forward rejects unrouted tokens, so every row is written once.
+        grad_s = torch.empty_like(student_logits)
+        for start in range(0, len(saved_groups), 5):
+            rows, W, t_lse, s_lse, kl_or_t_unc = saved_groups[start : start + 5]
+            _write_kl_gradient(
+                z.index_select(0, rows),
+                W,
+                student_logits,
                 t_lse,
                 s_lse,
-                kl,
-                grad,
+                kl_or_t_unc,
+                grad_output.index_select(0, rows),
+                grad_s,
+                _CHUNK_V,
+                ctx.temperature,
+                ctx.clamp,
+                reverse=ctx.reverse,
+                rows=rows,
             )
-
-            if inv_T != 1.0:
-                g_chunk = g_chunk * inv_T
-
-            grad_s[:, v : v + chunk_V] = g_chunk.to(student_logits.dtype)
-
-        return None, None, grad_s, None, None
+        return (None, grad_s, None, None, None, None) + (None,) * (len(saved_groups) // 5)
 
 
 def hidden_token_count(teacher_hidden_states: torch.Tensor) -> int:
@@ -392,8 +445,7 @@ def _grouped_nitrobrew_kl(
 ) -> dict[str, torch.Tensor]:
     """Nitrobrew KL with per-token teacher routing (MOPD).
 
-    Tokens are grouped by ``teacher_key_ids``; each group runs the
-    single-teacher kernel with that teacher's unembedding.
+    Tokens are grouped by ``teacher_key_ids`` within each vocabulary chunk.
 
     Args:
         student_logits: [N, V] full student logits (rmpad).
@@ -413,7 +465,6 @@ def _grouped_nitrobrew_kl(
     device = z_flat.device
 
     loss_config = config.distillation_loss
-    out = torch.full((T_sp,), float("nan"), dtype=torch.float32, device=device)
 
     key_ids = teacher_key_ids.to(device=device, dtype=torch.long)
     if get_ulysses_sequence_parallel_world_size() > 1:
@@ -423,35 +474,26 @@ def _grouped_nitrobrew_kl(
         key_ids = slice_input_tensor(key_ids.unsqueeze(0), dim=1).squeeze(0)
     assert key_ids.shape[0] == T_sp, f"teacher_key_ids rows ({key_ids.shape[0]}) != tokens ({T_sp})"
 
-    fn = _NitrobrewReverseKL if reverse else _NitrobrewKL
+    teacher_rows, weights = [], []
     for kid, W in teacher_unembeds.items():
-        mask = key_ids == int(kid)
-        if not mask.any():
+        rows = (key_ids == int(kid)).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
             continue
-        if bool(mask.all()):
-            # Single group covering every token: boolean indexing would copy
-            # the full [T, V] student logits for nothing — index directly.
-            z_g, s_g, out_mask = z_flat, s_flat, slice(None)
-        else:
-            z_g, s_g, out_mask = z_flat[mask], s_flat[mask], mask
-        if reverse:
-            kl = fn.apply(
-                z_g,
-                W.to(device=device),
-                s_g,
-                _CHUNK_V,
-                loss_config.kd_temperature,
-            )
-        else:
-            kl = fn.apply(
-                z_g,
-                W.to(device=device),
-                s_g,
-                _CHUNK_V,
-                loss_config.kd_temperature,
-                loss_config.log_prob_min_clamp,
-            )
-        out[out_mask] = kl
+        if rows.numel() == T_sp:
+            W_dev = W.to(device=device)
+            if reverse:
+                out = _NitrobrewReverseKL.apply(z_flat, W_dev, s_flat, _CHUNK_V, loss_config.kd_temperature)
+            else:
+                out = _NitrobrewKL.apply(
+                    z_flat, W_dev, s_flat, _CHUNK_V, loss_config.kd_temperature, loss_config.log_prob_min_clamp
+                )
+            break
+        teacher_rows.append(rows)
+        weights.append(W.to(device=device))
+    else:
+        out = _GroupedNitrobrewKL.apply(
+            z_flat, s_flat, teacher_rows, loss_config.kd_temperature, loss_config.log_prob_min_clamp, reverse, *weights
+        )
 
     missing = torch.isnan(out).sum().item()
     if missing:

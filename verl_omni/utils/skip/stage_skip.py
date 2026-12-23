@@ -250,9 +250,7 @@ class DiffusionRolloutSkip(StageSkip):
         response = OmegaConf.select(global_config, "data.max_response_length", default=0)
         self.role = f"GBS{size}_N{n}_in{prompt}_out{response}"
         trainer_type = OmegaConf.select(global_config, "algorithm.trainer_type", default="policy_gradient")
-        self.composite = trainer_type == "policy_gradient" and bool(
-            OmegaConf.select(global_config, "trainer.train_ar", default=False)
-        )
+        self.composite = trainer_type == "composite_policy_gradient"
         self.repeats = n
         if self.composite:
             m = OmegaConf.select(global_config, "actor_rollout_ref.rollout.m", default=1)

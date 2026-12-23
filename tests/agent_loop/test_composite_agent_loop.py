@@ -199,8 +199,7 @@ def init_config() -> DictConfig:
         config.actor_rollout_ref.rollout.nnodes = 1
 
         config.reward.reward_manager.name = "MultiVisualRewardManager"
-        # CompositeAgentLoopWorker requires AR weight 0 so MultiVisualRewardManager
-        # does not double-count AR into the combined DiT score.
+        # Joint training keeps AR weight 0 so the combined DiT score excludes the AR term.
         OmegaConf.update(config, "reward.reward_functions.ar.weight", 0.0, force_add=True)
         config.trainer.n_gpus_per_node = requested_gpus
 
