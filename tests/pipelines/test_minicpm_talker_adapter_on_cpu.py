@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
 REPO = Path(__file__).parent.parent.parent
+REPLAY_KEY = "minicpm_talker_replay"
 
 
 _STACK_MISSING = importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm_omni") is None
@@ -41,7 +43,11 @@ def _load_stack_module(name: str):
 
 
 class _StubTTS(torch.nn.Module):
-    """A minimal ``model.tts`` with the modules the forward math touches."""
+    """A minimal ``model.tts`` with the modules the forward math touches.
+
+    ``backbone`` replaces the identity decoder; tests pass a real
+    ``LlamaModel`` or a call recorder.
+    """
 
     def __init__(
         self,
@@ -49,6 +55,7 @@ class _StubTTS(torch.nn.Module):
         llm_hidden: int = 16,
         num_audio_tokens: int = 100,
         normalize_projected_hidden: bool = True,
+        backbone=None,
     ):
         super().__init__()
         torch.manual_seed(0)
@@ -57,14 +64,14 @@ class _StubTTS(torch.nn.Module):
         self.emb_code = [torch.nn.Embedding(num_audio_tokens, hidden_size)]
         self.head_code = [torch.nn.Linear(hidden_size, num_audio_tokens)]
         self.config = SimpleNamespace(normalize_projected_hidden=normalize_projected_hidden)
-        self.model = self
+        self.model = self if backbone is None else backbone
 
     def forward(self, **kwargs):
         return SimpleNamespace(last_hidden_state=kwargs["inputs_embeds"])
 
 
-def _stub_model(normalize_projected_hidden: bool = True):
-    tts = _StubTTS(normalize_projected_hidden=normalize_projected_hidden)
+def _stub_model(normalize_projected_hidden: bool = True, backbone=None):
+    tts = _StubTTS(normalize_projected_hidden=normalize_projected_hidden, backbone=backbone)
     return SimpleNamespace(
         tts=tts,
         config=SimpleNamespace(
@@ -78,6 +85,33 @@ def _stub_model(normalize_projected_hidden: bool = True):
             )
         ),
     )
+
+
+def _two_layer_llama() -> torch.nn.Module:
+    """The talker backbone of the remote code: a stock ``LlamaModel`` on the eager path."""
+    from transformers import LlamaConfig, LlamaModel
+
+    return LlamaModel(
+        LlamaConfig(
+            vocab_size=50,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=64,
+            attn_implementation="eager",
+        )
+    )
+
+
+class _RecordingBackbone:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(last_hidden_state=kwargs["inputs_embeds"])
 
 
 class _ForwardCase(unittest.TestCase):
@@ -103,7 +137,6 @@ class TestTalkerTokens(_ForwardCase):
         self.assertEqual(tokens.audio_bos_token_id, 12)
         self.assertEqual(tokens.num_vq, 1)
         self.assertEqual(tokens.num_audio_tokens, 100)
-        self.assertEqual(tokens.hidden_size, 32)
         self.assertTrue(tokens.normalize_projected_hidden)
 
 
@@ -128,7 +161,7 @@ class TestConditioning(_ForwardCase):
 
 
 class TestBuildTalkerBatch(_ForwardCase):
-    """The teacher-forced prefix is [conditioning, text_eos, audio_bos, codec[:-1]]."""
+    """Each sample's teacher-forced prefix is [conditioning, text_eos, audio_bos, codec[:-1]], packed."""
 
     def _build(self, codec_len: int = 5, span: int = 4):
         model = _stub_model()
@@ -141,9 +174,10 @@ class TestBuildTalkerBatch(_ForwardCase):
 
     def test_prefix_length(self):
         model, tokens, text, hidden, codes, batch = self._build(codec_len=5, span=4)
-        self.assertEqual(batch.input_embeds.shape, (1, 4 + 2 + 4, tokens.hidden_size))
-        self.assertEqual(batch.cond_lens, [4])
-        self.assertEqual(batch.codec_lens, [5])
+        self.assertEqual(batch.input_embeds.shape, (1, 4 + 2 + 4, model.tts.emb_text.embedding_dim))
+        self.assertEqual(batch.position_ids.tolist(), [list(range(10))])
+        # audio_bos, row cond_len + 1, predicts codec_0.
+        self.assertEqual(batch.logit_starts, [5])
 
     def test_prefix_content(self):
         model, tokens, text, hidden, codes, batch = self._build(codec_len=5, span=4)
@@ -153,7 +187,6 @@ class TestBuildTalkerBatch(_ForwardCase):
         codec_embeds = model.tts.emb_code[0](codes)
         expected = torch.cat([conditioning, text_eos, audio_bos, codec_embeds[:-1]], dim=0)
         self.assertTrue(torch.equal(batch.input_embeds[0], expected))
-        self.assertTrue(torch.equal(batch.attention_mask, torch.ones(1, 10, dtype=torch.long)))
 
     def test_mismatched_batches_rejected(self):
         model = _stub_model()
@@ -182,17 +215,23 @@ class TestBuildTalkerBatch(_ForwardCase):
                 model, [torch.ones(3)], [torch.randn(3, 16)], [torch.tensor([], dtype=torch.long)], tokens
             )
 
-    def test_padding_across_rows(self):
+    def test_rows_packed_with_restarting_positions(self):
         model = _stub_model()
         tokens = self.mod.TalkerTokens.from_config(model.config)
         texts = [torch.randint(0, 50, (4,)), torch.randint(0, 50, (2,))]
         hiddens = [torch.randn(4, 16), torch.randn(2, 16)]
         codes = [torch.randint(0, 100, (5,)), torch.randint(0, 100, (3,))]
         batch = self.mod.build_talker_batch(model, texts, hiddens, codes, tokens)
-        self.assertEqual(batch.input_embeds.shape[0], 2)
-        short_len = 2 + 2 + 2
-        self.assertEqual(int(batch.attention_mask[1, :short_len].sum()), short_len)
-        self.assertEqual(int(batch.attention_mask[1, short_len:].sum()), 0)
+        # Row lengths are span + text_eos + audio_bos + codec_len - 1.
+        self.assertEqual(batch.input_embeds.shape, (1, 10 + 6, model.tts.emb_text.embedding_dim))
+        self.assertEqual(batch.position_ids.tolist(), [[*range(10), *range(6)]])
+        self.assertEqual(batch.logit_starts, [5, 10 + 3])
+        single = [
+            self.mod.build_talker_batch(model, [text], [hidden], [code], tokens).input_embeds[0]
+            for text, hidden, code in zip(texts, hiddens, codes, strict=True)
+        ]
+        self.assertTrue(torch.equal(batch.input_embeds[0, :10], single[0]))
+        self.assertTrue(torch.equal(batch.input_embeds[0, 10:], single[1]))
 
 
 class TestTalkerLogits(_ForwardCase):
@@ -214,42 +253,68 @@ class TestTalkerLogits(_ForwardCase):
         # the first row must match.
         self.assertTrue(torch.allclose(logits[0, 0], model.tts.head_code[0](batch.input_embeds[0, 0]), atol=1e-5))
 
+    def test_decoder_sees_no_mask_and_restarting_positions(self):
+        backbone = _RecordingBackbone()
+        model = _stub_model(backbone=backbone)
+        tokens = self.mod.TalkerTokens.from_config(model.config)
+        texts = [torch.randint(0, 50, (4,)), torch.randint(0, 50, (2,))]
+        hiddens = [torch.randn(4, 16), torch.randn(2, 16)]
+        codes = [torch.randint(0, 100, (5,)), torch.randint(0, 100, (3,))]
+        batch = self.mod.build_talker_batch(model, texts, hiddens, codes, tokens)
+
+        self.mod.talker_logits(model, batch)
+
+        (call,) = backbone.calls
+        self.assertIsNone(call["attention_mask"])
+        self.assertFalse(call["use_cache"])
+        self.assertEqual(call["inputs_embeds"].shape, (1, 16, 32))
+        self.assertEqual(call["position_ids"].tolist(), [[*range(10), *range(6)]])
+
+
+def _packed_actor_call(mod, model, samples):
+    """Actor logits for ``(text, hidden, codes)`` samples packed with one dummy prompt token each.
+
+    One static pad row trails the packed sequence, the way the engine's bucket-aligned packing leaves it.
+    """
+    packed = [token for _, _, codes in samples for token in (0, *codes.tolist())] + [0]
+    lengths = [1 + codes.numel() for _, _, codes in samples]
+    return mod.minicpm_talker_actor_logits(
+        model,
+        torch.tensor([packed]),
+        [text for text, _, _ in samples],
+        [hidden for _, hidden, _ in samples],
+        [codes for _, _, codes in samples],
+        torch.tensor(list(accumulate(lengths, initial=0))),
+        torch.ones(len(samples), dtype=torch.long),
+        torch.tensor([codes.numel() for _, _, codes in samples]),
+    )
+
 
 class TestActorLogitsAlignment(_ForwardCase):
-    """minicpm_talker_actor_logits scatters codec distributions onto responses."""
+    """minicpm_talker_actor_logits scatters codec distributions onto the packed responses."""
 
     def _run(self, codec_len: int = 5, span: int = 4):
         model = _stub_model()
         text = torch.randint(0, 50, (span,))
         hidden = torch.randn(span, 16)
         codes = torch.randint(0, 100, (codec_len,))
-        input_ids = torch.zeros(1, 1 + codec_len, dtype=torch.long)
-        input_ids[0, 1:] = codes
-        attention_mask = torch.ones_like(input_ids)
-        aligned = self.mod.minicpm_talker_actor_logits(model, input_ids, attention_mask, [text], [hidden], [codes])
-        return model, codes, aligned
+        aligned = _packed_actor_call(self.mod, model, [(text, hidden, codes)])
+        return model, text, hidden, codes, aligned
 
     def test_response_region_filled(self):
-        model, codes, aligned = self._run(codec_len=5)
-        self.assertEqual(aligned.shape, (1, 6, 100))
+        model, text, hidden, codes, aligned = self._run(codec_len=5)
+        # [dummy prompt, codec frames, static pad]: the prompt and pad rows stay zero.
+        self.assertEqual(aligned.shape, (1, 7, 100))
         self.assertFalse(torch.count_nonzero(aligned[0, 0]))
-        self.assertTrue(torch.count_nonzero(aligned[0, 1:]))
+        self.assertTrue(torch.all(torch.count_nonzero(aligned[0, 1:6], dim=-1) > 0))
+        self.assertFalse(torch.count_nonzero(aligned[0, 6]))
 
     def test_alignment_off_by_one_is_shifted(self):
         # audio_bos at cond_len + 1 predicts codec_0, so response position j
         # must carry the logits of sequence position cond_len + 1 + j.
-        model = _stub_model()
-        span, codec_len = 4, 5
-        text = torch.randint(0, 50, (span,))
-        hidden = torch.randn(span, 16)
-        codes = torch.randint(0, 100, (codec_len,))
-        input_ids = torch.zeros(1, 1 + codec_len, dtype=torch.long)
-        input_ids[0, 1:] = codes
-        aligned = self.mod.minicpm_talker_actor_logits(
-            model, input_ids, torch.ones_like(input_ids), [text], [hidden], [codes]
-        )
+        model, text, hidden, codes, aligned = self._run(span=4, codec_len=5)
         tokens = self.mod.TalkerTokens.from_config(model.config)
-        cond_len = span  # conditioning length equals the text span
+        cond_len = 4  # conditioning length equals the text span
         logits = self.mod.talker_logits(
             model,
             self.mod.build_talker_batch(model, [text], [hidden], [codes], tokens),
@@ -257,19 +322,88 @@ class TestActorLogitsAlignment(_ForwardCase):
         self.assertTrue(torch.equal(aligned[0, 1], logits[0, cond_len + 1]))
         self.assertTrue(torch.equal(aligned[0, 5], logits[0, cond_len + 5]))
 
-    def test_mismatched_codec_falls_back_right_aligned(self):
-        # A batch whose response tokens disagree with the codec ids must not
-        # crash; it falls back to the right-aligned span.
+    def test_mismatched_codec_rejected(self):
         model = _stub_model()
         text = torch.randint(0, 50, (4,))
         hidden = torch.randn(4, 16)
         codes = torch.randint(0, 100, (5,))
-        input_ids = torch.zeros(1, 1 + 5, dtype=torch.long)  # all zeros != codes
-        aligned = self.mod.minicpm_talker_actor_logits(
-            model, input_ids, torch.ones_like(input_ids), [text], [hidden], [codes]
-        )
-        self.assertEqual(aligned.shape, (1, 6, 100))
-        self.assertTrue(torch.count_nonzero(aligned[0, 1:]))
+        packed = [0, *codes.tolist()]
+        packed[2] = (packed[2] + 1) % 100  # frame 1 differs from the replay
+        with self.assertRaisesRegex(RuntimeError, "not aligned with actor labels: sample=0"):
+            self.mod.minicpm_talker_actor_logits(
+                model,
+                torch.tensor([packed]),
+                [text],
+                [hidden],
+                [codes],
+                torch.tensor([0, 6]),
+                torch.tensor([1]),
+                torch.tensor([5]),
+            )
+
+    def test_packed_samples_match_per_sample_forwards(self):
+        model = _stub_model(backbone=_two_layer_llama())
+        generator = torch.Generator().manual_seed(1)
+        samples = [
+            (
+                torch.randint(0, 50, (span,), generator=generator),
+                torch.randn(span, 16, generator=generator),
+                torch.randint(0, 100, (frames,), generator=generator),
+            )
+            for span, frames in ((4, 5), (2, 3), (3, 1))
+        ]
+        for count in (1, 3):
+            with self.subTest(num_samples=count):
+                batch = samples[:count]
+                packed = _packed_actor_call(self.mod, model, batch)
+                offsets = list(accumulate((1 + codes.numel() for _, _, codes in batch), initial=0))
+                for index, (_, _, codes) in enumerate(batch):
+                    single = _packed_actor_call(self.mod, model, [batch[index]])
+                    window = 1 + codes.numel()
+                    torch.testing.assert_close(packed[0, offsets[index] : offsets[index] + window], single[0, :window])
+                self.assertEqual(packed.shape, (1, offsets[-1] + 1, 100))
+                self.assertFalse(torch.count_nonzero(packed[0, offsets[-1]]))
+
+
+def _jagged(rows: list[list[int]]) -> torch.Tensor:
+    """Pack per-sample token rows the way verl's collator does."""
+    lengths = [len(row) for row in rows]
+    return torch.nested.nested_tensor_from_jagged(
+        values=torch.tensor([token for row in rows for token in row], dtype=torch.long),
+        offsets=torch.tensor([0, *accumulate(lengths)]),
+    )
+
+
+def _packed_micro_batch(responses: list[list[int]], payloads: list[dict]):
+    from tensordict import TensorDict
+    from tensordict.tensorclass import NonTensorStack
+
+    prompts = [[0]] * len(responses)
+    return TensorDict(
+        {
+            "input_ids": _jagged([prompt + response for prompt, response in zip(prompts, responses, strict=True)]),
+            "prompts": _jagged(prompts),
+            "responses": _jagged(responses),
+            "extra_fields": NonTensorStack(*[{REPLAY_KEY: payload} for payload in payloads]),
+        },
+        batch_size=[len(responses)],
+    )
+
+
+def _engine_model_inputs(micro_batch, *, static_pad: int = 0) -> dict:
+    """The engine's packed ``model_inputs``: one row, no mask, positions restarting per sample."""
+    input_ids = micro_batch["input_ids"]
+    offsets = input_ids.offsets().tolist()
+    positions = torch.cat([torch.arange(end - start) for start, end in zip(offsets[:-1], offsets[1:], strict=True)])
+    values = input_ids.values()
+    if static_pad:
+        values = torch.nn.functional.pad(values, (0, static_pad))
+        positions = torch.nn.functional.pad(positions, (0, static_pad))
+    return {"input_ids": values.unsqueeze(0), "attention_mask": None, "position_ids": positions.unsqueeze(0)}
+
+
+def _replay_payload(text_ids: list[int], response_start: int, audio_codes: list[int]) -> dict:
+    return {"text_ids": text_ids, "response_start": response_start, "audio_codes": audio_codes}
 
 
 @unittest.skipUnless(
@@ -283,9 +417,11 @@ class TestTalkerAdapterContract(unittest.TestCase):
     def setUpClass(cls):
         cls.adapter = importlib.import_module("verl_omni.pipelines.minicpm.talker_training_adapter")
         cls.forward = importlib.import_module("verl_omni.pipelines.minicpm.talker_training_adapter")
+        cls.key = cls.forward.MINICPM_TALKER_REPLAY_KEY
+        cls.model_config = SimpleNamespace(hf_config=_stub_model().config)
 
     def test_replay_key_constant(self):
-        self.assertEqual(self.forward.MINICPM_TALKER_REPLAY_KEY, "minicpm_talker_replay")
+        self.assertEqual(self.forward.MINICPM_TALKER_REPLAY_KEY, REPLAY_KEY)
 
     def test_strip_modules_keeps_tts(self):
         self.assertEqual(self.adapter.MiniCPMTalkerAdapter.get_strip_modules(None), [])
@@ -298,18 +434,129 @@ class TestTalkerAdapterContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.adapter.MiniCPMOWithTTS.from_pretrained("unused-path")
 
-    def test_configure_model_rejects_remove_padding(self):
-        config = SimpleNamespace(use_remove_padding=True)
-        with self.assertRaises(ValueError):
-            self.adapter.MiniCPMTalkerAdapter.configure_model(None, config)
+    def test_prepare_model_inputs_passes_packed_replay_fields(self):
+        responses = [[10, 11, 12], [20, 21]]
+        payloads = [
+            _replay_payload([1, 2, 6, 7], 2, responses[0]),
+            _replay_payload([3, 4, 5], 1, responses[1]),
+        ]
+        micro_batch = _packed_micro_batch(responses, payloads)
+
+        prepared = self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(
+            _engine_model_inputs(micro_batch, static_pad=1), micro_batch, self.model_config
+        )
+
+        self.assertEqual(prepared["tts_policy_ids"].tolist(), [[0, 10, 11, 12, 0, 20, 21, 0]])
+        self.assertEqual(prepared["tts_sample_offsets"].tolist(), [0, 4, 7])
+        self.assertEqual(prepared["tts_prompt_lens"].tolist(), [1, 1])
+        self.assertEqual(prepared["tts_response_lens"].tolist(), [3, 2])
+        self.assertEqual([codes.tolist() for codes in prepared["tts_audio_codes"]], responses)
+        # The frozen thinker keeps its padded per-sample text batch.
+        self.assertEqual(prepared["data"]["input_ids"].tolist(), [[1, 2, 6, 7], [3, 4, 5, 0]])
+        self.assertEqual(prepared["data"]["position_ids"].tolist(), [[0, 1, 2, 3], [0, 1, 2, 3]])
+        self.assertEqual(prepared["attention_mask"].tolist(), [[1, 1, 1, 1], [1, 1, 1, 0]])
+        self.assertEqual(prepared["tts_text_lens"].tolist(), [4, 3])
+        self.assertEqual(prepared["tts_response_starts"].tolist(), [2, 1])
+        self.assertEqual(prepared["tts_response_ends"].tolist(), [4, 3])
+
+    def test_prepare_model_inputs_rejects_padded_actor_inputs(self):
+        from tensordict import TensorDict
+        from tensordict.tensorclass import NonTensorStack
+
+        micro_batch = TensorDict(
+            {
+                "input_ids": torch.zeros(2, 4, dtype=torch.long),
+                "prompts": torch.zeros(2, 1, dtype=torch.long),
+                "responses": torch.ones(2, 3, dtype=torch.long),
+                "extra_fields": NonTensorStack(*[{self.key: {}}] * 2),
+            },
+            batch_size=[2],
+        )
+        with self.assertRaisesRegex(RuntimeError, "must be packed"):
+            self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(
+                {"input_ids": torch.zeros(2, 4, dtype=torch.long)}, micro_batch, self.model_config
+            )
 
     def test_prepare_model_inputs_requires_replay_payload(self):
-        from tensordict import NonTensorStack, TensorDict
+        from tensordict.tensorclass import NonTensorStack
 
-        model_inputs = {"input_ids": torch.zeros(1, 4, dtype=torch.long), "attention_mask": torch.ones(1, 4)}
-        micro_batch = TensorDict({"extra_fields": NonTensorStack([{}])}, batch_size=[1])
-        with self.assertRaises(RuntimeError):
-            self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(model_inputs, micro_batch, None)
+        response = [10, 11]
+        payload = _replay_payload([1, 2, 3], 1, response)
+        cases = {
+            "absent": (None, "require the 'minicpm_talker_replay' replay payload"),
+            "no key": (NonTensorStack(*[{}]), "require the 'minicpm_talker_replay' replay payload"),
+            "incomplete": (
+                NonTensorStack(*[{self.key: {"text_ids": [1, 2]}}]),
+                "must contain text_ids, response_start and audio_codes",
+            ),
+        }
+        for name, (extra_fields, message) in cases.items():
+            with self.subTest(case=name):
+                micro_batch = _packed_micro_batch([response], [payload])
+                if extra_fields is None:
+                    del micro_batch["extra_fields"]
+                else:
+                    micro_batch["extra_fields"] = extra_fields
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(
+                        _engine_model_inputs(micro_batch), micro_batch, self.model_config
+                    )
+
+    def test_prepare_model_inputs_rejects_inconsistent_packed_batches(self):
+        responses = [[10, 11, 12], [20, 21]]
+        payloads = [_replay_payload([1, 2, 3], 1, responses[0]), _replay_payload([3, 4, 5], 1, responses[1])]
+        cases = {
+            "do not match the packed prompt and response lengths": _jagged([[0, 10, 11], [0, 20, 21]]),
+            "codec counts do not match the actor response lengths": None,
+        }
+        for message, input_ids in cases.items():
+            with self.subTest(message=message):
+                micro_batch = _packed_micro_batch(responses, payloads)
+                if input_ids is not None:
+                    micro_batch["input_ids"] = input_ids
+                else:
+                    micro_batch["extra_fields"][0][self.key]["audio_codes"] = [10, 11]
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(
+                        _engine_model_inputs(micro_batch), micro_batch, self.model_config
+                    )
+
+    def test_forward_chains_thinker_spans_to_packed_talker_logits(self):
+        responses = [[10, 11, 12], [20, 21]]
+        texts = [[1, 2, 6, 7], [3, 4, 5]]
+        spans = [(2, 4), (1, 3)]
+        payloads = [
+            _replay_payload(text, start, response)
+            for text, (start, _), response in zip(texts, spans, responses, strict=True)
+        ]
+        micro_batch = _packed_micro_batch(responses, payloads)
+        prepared = self.adapter.MiniCPMTalkerAdapter.prepare_model_inputs(
+            _engine_model_inputs(micro_batch, static_pad=1), micro_batch, self.model_config
+        )
+        model = _stub_model()
+        model.config.tts_config.tts_proj_layer = -1
+        seen = {}
+
+        def thinker_forward(module, data=None, output_hidden_states=False, **kwargs):
+            seen["output_hidden_states"] = output_hidden_states
+            seen["input_ids"] = data["input_ids"]
+            hidden = torch.nn.functional.one_hot(data["input_ids"], 50).float()[:, :, :16]
+            return SimpleNamespace(hidden_states=(hidden,))
+
+        model._talker_original_forward = thinker_forward
+        logits = self.forward._minicpm_talker_forward(model, **prepared).logits
+
+        self.assertTrue(seen["output_hidden_states"])
+        self.assertEqual(seen["input_ids"].tolist(), [texts[0], [*texts[1], 0]])
+        self.assertEqual(logits.shape, (1, 8, 100))
+        self.assertFalse(torch.count_nonzero(logits[0, 7]))
+        # The response rows equal a direct talker call on the thinker-span text and states.
+        span_rows = []
+        for text, (start, end), response in zip(texts, spans, responses, strict=True):
+            span = torch.tensor(text[start:end])
+            span_rows.append((span, torch.nn.functional.one_hot(span, 50).float()[:, :16], torch.tensor(response)))
+        direct = _packed_actor_call(self.forward, model, span_rows)
+        torch.testing.assert_close(logits, direct)
 
 
 @unittest.skipUnless(
