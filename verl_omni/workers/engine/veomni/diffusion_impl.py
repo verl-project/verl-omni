@@ -40,7 +40,6 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.model import convert_weight_keys
 from verl.utils.py_functional import append_to_dict
 from verl.utils.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
@@ -92,6 +91,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         if is_lora:
             _validate_veomni_lora_support(model_config)
 
+        self._adapter = DiffusionModelBase.get_class(model_config)
+        self._fp32_modules: set[str] = set()
+        self._adapter.validate_engine_config(engine_config)
         self.model_config = model_config
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
@@ -272,12 +274,14 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
-            DiffusionModelBase.get_class(self.model_config).configure_veomni_lora(module.get_base_model())
+            self._adapter.configure_veomni_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)
             parallelize_kwargs = {"adapter_path": adapter_path, "is_peft_model": True}
 
+        base = module.get_base_model() if lora_config else module
+        self._fp32_modules = self._adapter.veomni_export_fp32_module_names(base)
         index_path = os.path.join(weights_path, "model.safetensors.index.json")
         if os.path.exists(index_path):
             from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
@@ -689,7 +693,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return config.to_peft_dict()
 
     def _lora_per_tensor_param(self, base_sync_done: bool, adapter_name: str | None):
-        """Export adapter (or base) weights for a rollout LoRA sync, in PEFT on-disk key format."""
+        """Return PEFT adapter weights or base weights with original module paths for FP32 selection."""
         from veomni.lora.state_dict import get_lora_state_dict
 
         peft_model, lora_config = self._get_lora_model_and_config(adapter_name)
@@ -703,27 +707,37 @@ class VeOmniDiffusionEngine(BaseEngine):
                     f"adapter={adapter_name or 'default'!r}; the rollout would keep the previous policy."
                 )
         else:
-            # First sync ships base weights; strip the wrapper so keys match the plain transformer.
             params = {
-                name.replace(".base_layer", ""): param
-                for name, param in peft_model.get_base_model().state_dict().items()
-                if "lora_" not in name
+                name: param for name, param in peft_model.get_base_model().state_dict().items() if "lora_" not in name
             }
 
-        return convert_weight_keys(params, peft_model), lora_config.to_peft_dict()
+        return params, lora_config.to_peft_dict()
 
     def get_per_tensor_param(self, **kwargs):
         load_model_to_gpu(self.module, get_device_id())
 
         peft_config_dict = None
+        base_sync_done = kwargs.get("base_sync_done", False)
         if self._is_lora:
             params, peft_config_dict = self._lora_per_tensor_param(
-                base_sync_done=kwargs.get("base_sync_done", False),
+                base_sync_done=base_sync_done,
                 adapter_name=kwargs.get("adapter_name"),
             )
         else:
             params = self.module.state_dict()
-            params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+
+        module = getattr(self.module, "_fsdp_wrapped_module", self.module)
+
+        def export_keys(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            if self._is_lora and not base_sync_done:
+                weights = {name.replace(".base_layer.", "."): param for name, param in weights.items()}
+            return self._adapter.veomni_export_weight_keys(weights, module)
+
+        fp32_keys = set()
+        if self._fp32_modules:
+            projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
+            fp32_keys.update(export_keys(projections))
+        params = export_keys(params)
 
         if self._is_offload_param:
             offload_model_to_cpu(self.module)
@@ -733,10 +747,13 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         def param_generator():
             for name, param in params.items():
-                tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                tensor = tensor.to(device, non_blocking=True)
-                if tensor.is_floating_point() and tensor.dtype != export_dtype:
-                    tensor = tensor.to(export_dtype, non_blocking=True)
+                # Offloaded shards must return to the collective device before the gather.
+                tensor = param.to(device, non_blocking=True)
+                if isinstance(tensor, DTensor):
+                    tensor = tensor.full_tensor()
+                dtype = torch.float32 if name in fp32_keys else export_dtype
+                if tensor.is_floating_point() and tensor.dtype != dtype:
+                    tensor = tensor.to(dtype, non_blocking=True)
                 yield f"transformer.{name}", tensor
 
         return param_generator(), peft_config_dict
