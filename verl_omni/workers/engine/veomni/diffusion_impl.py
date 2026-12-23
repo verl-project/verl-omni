@@ -78,6 +78,9 @@ def _in_engine_parallel_state(method):
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
 
+    model_fwd_context = nullcontext()
+    model_bwd_context = nullcontext()
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -352,6 +355,17 @@ class VeOmniDiffusionEngine(BaseEngine):
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             activation_gpu_limit=self.engine_config.activation_gpu_limit,
         )
+        if (
+            self.engine_config.enable_activation_offload
+            and self.model_config.enable_gradient_checkpointing
+            and not self.engine_config.enable_reentrant
+            and self.engine_config.activation_gpu_limit > 0
+        ):
+            logger.warning(
+                "veomni_config.activation_gpu_limit=%s has no effect when enable_gradient_checkpointing=True "
+                "and enable_reentrant=False; PyTorch non-reentrant checkpointing bypasses model_bwd_context.",
+                self.engine_config.activation_gpu_limit,
+            )
 
     def initialize(self):
         self._build_model_optimizer()
@@ -457,15 +471,17 @@ class VeOmniDiffusionEngine(BaseEngine):
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
         model_inputs, negative_model_inputs = self.prepare_model_inputs(micro_batch=micro_batch, step=step)
-        raw_output = forward_and_sample_previous_step(
-            module=self.module,
-            scheduler=self.scheduler,
-            model_config=self.model_config,
-            model_inputs=model_inputs,
-            negative_model_inputs=negative_model_inputs,
-            scheduler_inputs=micro_batch,
-            step=step,
-        )
+        fwd_ctx = nullcontext() if forward_only else self.model_fwd_context
+        with fwd_ctx:
+            raw_output = forward_and_sample_previous_step(
+                module=self.module,
+                scheduler=self.scheduler,
+                model_config=self.model_config,
+                model_inputs=model_inputs,
+                negative_model_inputs=negative_model_inputs,
+                scheduler_inputs=micro_batch,
+                step=step,
+            )
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
@@ -536,12 +552,19 @@ class VeOmniDiffusionEngine(BaseEngine):
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             with ctx:
                 for step in range(num_timesteps):
+                    # custom_save_on_cpu only lowers cur_gpu_ram_in_mb on unpack, so autograd branches that backward
+                    # never visits (e.g. log_prob in mean-only losses) would use up the budget across timesteps.
+                    for offload_ctx in (self.model_fwd_context, self.model_bwd_context):
+                        if hasattr(offload_ctx, "cur_gpu_ram_in_mb"):
+                            offload_ctx.cur_gpu_ram_in_mb = 0.0
+
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only, step=step
                     )
 
                     if not forward_only:
-                        loss.backward()
+                        with self.model_bwd_context:
+                            loss.backward()
                         if not return_model_output:
                             # Training consumers only need metrics; do not retain every timestep's latents.
                             meta_info.pop("model_output", None)
