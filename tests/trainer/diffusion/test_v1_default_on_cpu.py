@@ -23,7 +23,7 @@ from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
-from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
 from verl_omni.utils.config import validate_config
@@ -217,6 +217,19 @@ def test_capture_hook_addition_rejects_an_existing_callback():
                 "verl_omni.tools.consistency_capture.install_trainer_capture",
             ]
         )
+
+
+def test_v1_resolver_rejects_composite_policy_gradient():
+    config = compose_diffusion_config(
+        [
+            "algorithm.trainer_type=composite_policy_gradient",
+            "actor_rollout_ref.model.model_type=diffusion_composite_model",
+            "actor_rollout_ref.model.train_ar=true",
+        ]
+    )
+    validate_config(config)
+    with pytest.raises(NotImplementedError, match="main_diffusion"):
+        resolve_diffusion_trainer_cls(config)
 
 
 def test_custom_manager_teardown_closes_workers_that_define_close(monkeypatch):

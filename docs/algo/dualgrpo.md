@@ -1,6 +1,6 @@
 # DualGRPO
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 DualGRPO is the reinforcement-learning stage of
 [Think-Then-Generate](https://arxiv.org/abs/2601.10332): an LLM text encoder
@@ -16,12 +16,13 @@ the weighted sum of `reward.reward_functions.*.weight` is the DiT's.
 - Loss: `register_diffusion_loss("dual_grpo")` → `DualGRPOLoss` (token PPO for
   the AR encoder, the [Flow-GRPO](flowgrpo.md) loss for the DiT) in
   [`diffusion_algos.py`](../../verl_omni/trainer/diffusion/diffusion_algos.py).
-- Trainer: `trainer.train_ar=True` selects `CompositePolicyGradientRayTrainer`;
+- Trainer: `algorithm.trainer_type=composite_policy_gradient` selects `CompositePolicyGradientRayTrainer`;
   advantages come from `algorithm.adv_estimator=flow_grpo`.
 
 ## Configuration
 
-- `trainer.train_ar=True`,
+- `algorithm.trainer_type=composite_policy_gradient`,
+  `actor_rollout_ref.model.train_ar=True`,
   `actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent`,
   `actor_rollout_ref.rollout.m=4`, `actor_rollout_ref.rollout.n=4`,
   `actor_rollout_ref.actor.diffusion_loss.loss_mode=dual_grpo`.
