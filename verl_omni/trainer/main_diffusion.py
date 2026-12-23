@@ -30,8 +30,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
-    validate_separate_config,
 )
 from verl_omni.utils.config import (
     determinism_requested,
@@ -80,6 +78,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
     run_diffusion(config)
@@ -148,9 +147,9 @@ def run_diffusion(config, task_runner_class=None) -> None:
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
+    validate_config(config)
     warn_deprecated_reward_config(config)
     streaming_reward_enabled(config)
-    validate_separate_config(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)
     # Before ray.init() so actors inherit these via runtime_env.
@@ -200,15 +199,12 @@ def run_diffusion(config, task_runner_class=None) -> None:
 
 
 def _get_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type``.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type``."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         return DirectPreferenceRayTrainer
     if trainer_type == "distillation":
@@ -217,7 +213,8 @@ def _get_trainer_cls(config):
             "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm."
         )
     raise ValueError(
-        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 

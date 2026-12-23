@@ -9,7 +9,7 @@ dispatches to a trainer subclass selected by ``algorithm.trainer_type``:
 
 - ``policy_gradient`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.PolicyGradientRayTrainer`
   (FlowGRPO, MixGRPO, DanceGRPO, GRPO-Guard; multi-timestep reverse-process PG)
-- ``policy_gradient`` with ``trainer.train_ar`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer`
+- ``composite_policy_gradient`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer`
   (DualGRPO; AR text encoder and DiT updated in turn)
 - ``direct_preference`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.DirectPreferenceRayTrainer`
   (DPO, DiffusionNFT, AWM; single forward-timestep preference updates)

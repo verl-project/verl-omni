@@ -80,7 +80,6 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
-    validate_distillation_config,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
@@ -242,7 +241,6 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             if not fields.required:
                 raise ValueError("worker_side_trajectory requires actor_rollout_ref.model.trajectory_fields.required")
         self.distillation_config = omega_conf_to_dataclass(config.distillation) if self.use_teacher_policy else None
-        validate_distillation_config(config)
         self._perf_profiler_controller = build_perf_profiler_controller(
             config,
             trainer_mode=self.trainer_mode,
