@@ -271,16 +271,17 @@ class TestTalkerLogits(_ForwardCase):
         self.assertEqual(call["position_ids"].tolist(), [[*range(10), *range(6)]])
 
 
-def _packed_actor_call(mod, model, samples):
-    """Actor logits for ``(text, hidden, codes)`` samples packed with one dummy prompt token each.
+def _packed_policy_ids(samples) -> torch.Tensor:
+    """``(1, N)`` policy tokens: per sample one dummy prompt token then its codec frames; one static pad row last."""
+    return torch.tensor([[token for _, _, codes in samples for token in (0, *codes.tolist())] + [0]])
 
-    One static pad row trails the packed sequence, the way the engine's bucket-aligned packing leaves it.
-    """
-    packed = [token for _, _, codes in samples for token in (0, *codes.tolist())] + [0]
+
+def _packed_actor_call(mod, model, samples):
+    """Actor logits for ``(text, hidden, codes)`` samples packed by ``_packed_policy_ids``."""
     lengths = [1 + codes.numel() for _, _, codes in samples]
     return mod.minicpm_talker_actor_logits(
         model,
-        torch.tensor([packed]),
+        _packed_policy_ids(samples),
         [text for text, _, _ in samples],
         [hidden for _, hidden, _ in samples],
         [codes for _, _, codes in samples],
@@ -303,15 +304,15 @@ class TestActorLogitsAlignment(_ForwardCase):
 
     def test_response_region_filled(self):
         model, text, hidden, codes, aligned = self._run(codec_len=5)
-        # [dummy prompt, codec frames, static pad]: the prompt and pad rows stay zero.
+        # The engine scores row k against token k + 1: the dummy prompt row carries codec_0's
+        # predictor, the last codec frame's row and the static pad row stay zero.
         self.assertEqual(aligned.shape, (1, 7, 100))
-        self.assertFalse(torch.count_nonzero(aligned[0, 0]))
-        self.assertTrue(torch.all(torch.count_nonzero(aligned[0, 1:6], dim=-1) > 0))
-        self.assertFalse(torch.count_nonzero(aligned[0, 6]))
+        self.assertTrue(torch.all(torch.count_nonzero(aligned[0, :5], dim=-1) > 0))
+        self.assertFalse(torch.count_nonzero(aligned[0, 5:]))
 
-    def test_alignment_off_by_one_is_shifted(self):
-        # audio_bos at cond_len + 1 predicts codec_0, so response position j
-        # must carry the logits of sequence position cond_len + 1 + j.
+    def test_alignment_follows_the_engine_next_token_shift(self):
+        # The engine scores row k against token k + 1 (verl rolls the labels by one), so
+        # codec_j's predictor — sequence position cond_len + 1 + j — sits at response_start - 1 + j.
         model, text, hidden, codes, aligned = self._run(span=4, codec_len=5)
         tokens = self.mod.TalkerTokens.from_config(model.config)
         cond_len = 4  # conditioning length equals the text span
@@ -319,8 +320,48 @@ class TestActorLogitsAlignment(_ForwardCase):
             model,
             self.mod.build_talker_batch(model, [text], [hidden], [codes], tokens),
         )
-        self.assertTrue(torch.equal(aligned[0, 1], logits[0, cond_len + 1]))
-        self.assertTrue(torch.equal(aligned[0, 5], logits[0, cond_len + 5]))
+        self.assertTrue(torch.equal(aligned[0, 0], logits[0, cond_len + 1]))
+        self.assertTrue(torch.equal(aligned[0, 4], logits[0, cond_len + 5]))
+        self.assertFalse(torch.count_nonzero(aligned[0, 5]))
+
+    def test_engine_response_log_probs_read_each_codec_predictor(self):
+        from verl.utils.tensor.padding import response_from_nested
+        from verl.utils.tensor.torch_functional import logprobs_from_logits
+
+        model = _stub_model()
+        generator = torch.Generator().manual_seed(3)
+        samples = [
+            (
+                torch.randint(0, 50, (span,), generator=generator),
+                torch.randn(span, 16, generator=generator),
+                torch.randint(0, 100, (frames,), generator=generator),
+            )
+            for span, frames in ((4, 5), (2, 3))
+        ]
+        aligned = _packed_actor_call(self.mod, model, samples)
+        tokens = self.mod.TalkerTokens.from_config(model.config)
+        batch = self.mod.build_talker_batch(
+            model,
+            [text for text, _, _ in samples],
+            [hidden for _, hidden, _ in samples],
+            [codes for _, _, codes in samples],
+            tokens,
+        )
+        decoder_logits = self.mod.talker_logits(model, batch)
+
+        # The engine's own path: roll the labels, score every row, slice each response with its shift.
+        log_probs = logprobs_from_logits(logits=aligned, labels=torch.roll(_packed_policy_ids(samples), -1, dims=1))
+        sequence_offsets = torch.tensor(list(accumulate((1 + codes.numel() for _, _, codes in samples), initial=0)))
+        response_offsets = torch.tensor(list(accumulate((codes.numel() for _, _, codes in samples), initial=0)))
+        scored = response_from_nested(
+            torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), sequence_offsets),
+            torch.nested.nested_tensor_from_jagged(torch.ones(int(response_offsets[-1])), response_offsets),
+        )
+
+        for index, (_, _, codes) in enumerate(samples):
+            rows = decoder_logits[0, batch.logit_starts[index] : batch.logit_starts[index] + codes.numel()]
+            expected = torch.log_softmax(rows, dim=-1)[torch.arange(codes.numel()), codes]
+            torch.testing.assert_close(scored.unbind()[index], expected)
 
     def test_mismatched_codec_rejected(self):
         model = _stub_model()

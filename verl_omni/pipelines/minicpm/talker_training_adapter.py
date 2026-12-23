@@ -202,7 +202,7 @@ def minicpm_talker_actor_logits(
         response_lens: ``(B,)`` response token counts ``R_i``.
 
     Returns:
-        ``(1, N, num_audio_tokens)`` — row ``sample_offsets[i] + P_i + j``
+        ``(1, N, num_audio_tokens)`` — row ``sample_offsets[i] + P_i - 1 + j``
         carries the codec-frame distribution for response token ``j`` of
         sample ``i``; every other row is zeros.
 
@@ -223,8 +223,10 @@ def minicpm_talker_actor_logits(
         codec_ids = audio_codes[index].reshape(-1).to(device=input_ids.device, dtype=torch.long)
         if not torch.equal(policy_ids, codec_ids):
             raise RuntimeError(f"MiniCPM-o talker codec trajectory is not aligned with actor labels: sample={index}.")
+        # The engine scores row k against token k + 1, so codec_j's predictor sits one row before codec_j.
+        target = response_start - 1
         source = batch.logit_starts[index]
-        aligned[0, response_start : response_start + response_len] = logits[0, source : source + response_len]
+        aligned[0, target : target + response_len] = logits[0, source : source + response_len]
     return aligned
 
 

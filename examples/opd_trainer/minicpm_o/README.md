@@ -124,8 +124,9 @@ The training forward chains two stages inside one call, mirroring
 2. `hidden_text_merge` conditioning — `emb_text(text[span]) +
    projector_semantic(hidden[span])`, optionally L2-normalized — followed by
    the official prefix `[conditioning, text_eos, audio_bos, codec[:-1]]`;
-3. per-codebook `head_code` logits, codec-aligned back onto the response
-   positions so the standard logprob machinery needs no shifting.
+3. per-codebook `head_code` logits, placed on the packed row preceding each
+   codec frame — the engine scores row `k` against token `k+1` — the same
+   alignment as the Qwen3-TTS adapter.
 
 The conditioning span is the text between the last `<|tts_bos|>` and the last
 `<|tts_eos|>` marker (or the sequence end), the official chat semantics.
