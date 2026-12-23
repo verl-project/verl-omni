@@ -752,6 +752,7 @@ trainer:
   train_ar: false
   v1:
     worker_side_trajectory: false
+    index_trajectory_endpoints: false
     watchdog:
       enabled: false
       window_size: 3

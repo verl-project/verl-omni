@@ -275,6 +275,9 @@ trainer:
     # Fetch declared trajectory tensors on workers; requires sync mode, a supporting pipeline and rollout-side rewards.
     worker_side_trajectory: false
 
+    # Store exact shared endpoints in TransferQueue for pipelines that emit selected transition IDs.
+    index_trajectory_endpoints: false
+
     # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
     watchdog:
 
