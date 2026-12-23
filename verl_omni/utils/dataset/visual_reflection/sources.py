@@ -50,8 +50,6 @@ from .partition import validate_source_split_assignment, validate_split_provenan
 from .protocol import format_reflection_response, parse_reflection_response
 
 ECHO_DATASET_ID = "Yejy53/Echo-4o-Image"
-ECHO_DATASET_CONFIG = "Instruction-Following-Image"
-ECHO_IMAGE_PATH_PREFIX = "/Echo-4o-Image/Instruction-Following-Image/"
 MIDJOURNEY_DATASET_ID = "brivangl/midjourney-v6-llava"
 
 
@@ -1039,8 +1037,9 @@ def _required_value(record: Mapping[str, Any], field: str, source_record_id: str
 def _normalize_echo_image_path(value: Any, *, source_record_id: str) -> Any:
     if not isinstance(value, str):
         return value
-    if value.startswith(ECHO_IMAGE_PATH_PREFIX):
-        return value[len(ECHO_IMAGE_PATH_PREFIX) :]
+    echo_prefix = "/Echo-4o-Image/Instruction-Following-Image/"
+    if value.startswith(echo_prefix):
+        return value[len(echo_prefix) :]
     if value.startswith("/"):
         raise VisualReflectionDataError(
             RejectionReason.MISSING_IMAGE,

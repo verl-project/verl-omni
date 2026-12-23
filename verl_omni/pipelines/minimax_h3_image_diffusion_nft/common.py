@@ -36,8 +36,6 @@ __all__ = [
     "IMAGE_ROW_WIDTH",
     "IMAGE_AUDIO_ROW_WIDTH",
     "IMAGE_CONDITION_TIMESTEP",
-    "PDD_HEADS_FILENAME",
-    "PDD_CONFIG_FILENAME",
     "PDD_TIMESTEP_SCALE",
     "MiniMaxH3PDDHeadLinear",
     "image_latent_meta",
@@ -55,10 +53,7 @@ __all__ = [
 IMAGE_ROW_WIDTH = VIDEO_ROW_WIDTH
 IMAGE_AUDIO_ROW_WIDTH = 32
 IMAGE_CONDITION_TIMESTEP = 0.999
-PDD_HEADS_FILENAME = "pdd_fused_heads.safetensors"
-PDD_CONFIG_FILENAME = "pdd_config.json"
 PDD_TIMESTEP_SCALE = 1000.0
-_PDD_LOOKUP_TOLERANCE = 1.0
 
 
 def image_latent_meta(num_rows: int, latent_h: int, latent_w: int) -> torch.Tensor:
@@ -115,16 +110,14 @@ def pdd_step_indices(timesteps: torch.Tensor, pdd_sigmas: torch.Tensor) -> torch
         raise ValueError(
             f"pdd_sigmas must be (B, K) or (K,), got {tuple(pdd_sigmas.shape)} for B={timesteps.shape[0]}."
         )
+    lookup_tolerance = 1.0
     # Compare in sigma units before rounding each scaled endpoint separately.
-    if (
-        grid.shape[1] > 1
-        and float((grid[:, :-1] - grid[:, 1:]).min()) <= 2.0 * _PDD_LOOKUP_TOLERANCE / PDD_TIMESTEP_SCALE
-    ):
+    if grid.shape[1] > 1 and float((grid[:, :-1] - grid[:, 1:]).min()) <= 2.0 * lookup_tolerance / PDD_TIMESTEP_SCALE:
         raise ValueError("MiniMax H3 image PDD sigmas must decrease by more than 0.002 per step.")
     grid = grid * PDD_TIMESTEP_SCALE
     distance = (grid - timesteps.to(lookup_dtype).unsqueeze(1)).abs()
     nearest, indices = distance.min(dim=1)
-    if bool((nearest >= _PDD_LOOKUP_TOLERANCE).any()):
+    if bool((nearest >= lookup_tolerance).any()):
         raise ValueError(
             "MiniMax H3 image trains only on the rollout's PDD sigmas; got timesteps "
             f"{timesteps.tolist()} for grid {grid[0].tolist()}."
@@ -181,6 +174,7 @@ class MiniMaxH3PDDHeadLinear(torch.nn.Linear):
 
 def resolve_pdd_heads_path(model_config: Any) -> Path:
     """Find the fused heads next to the Actor transformer or in the native release root."""
+    heads_filename = "pdd_fused_heads.safetensors"
     candidates: list[Path] = []
     subfolder = getattr(model_config, "transformer_subfolder", None)
     for attr in ("config_path", "local_path", "path"):
@@ -188,13 +182,13 @@ def resolve_pdd_heads_path(model_config: Any) -> Path:
         if isinstance(value, str | os.PathLike) and str(value):
             root = Path(value)
             if isinstance(subfolder, str) and subfolder:
-                candidates.append(root / subfolder / PDD_HEADS_FILENAME)
-            candidates.extend([root / PDD_HEADS_FILENAME, root.parent / PDD_HEADS_FILENAME])
+                candidates.append(root / subfolder / heads_filename)
+            candidates.extend([root / heads_filename, root.parent / heads_filename])
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(
-        f"MiniMax H3 image requires {PDD_HEADS_FILENAME}; searched {[str(path) for path in candidates]}."
+        f"MiniMax H3 image requires {heads_filename}; searched {[str(path) for path in candidates]}."
     )
 
 

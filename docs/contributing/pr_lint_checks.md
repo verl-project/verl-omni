@@ -1,12 +1,13 @@
 # PR Lint Checks
 
-Last updated: 12/21/2026.
+Last updated: 12/22/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
 `drop-ci-labels.yml` removes labels containing `ci` on push), or apply the
 persistent `auto-lint` label to run it and re-run it automatically on every
-subsequent push (`auto-lint` stays attached across pushes). Labeled GPU and NPU
+subsequent push (`auto-lint` stays attached across pushes); the same label also runs
+`check_pr_format`. Labeled GPU and NPU
 workflows also call `pr-lint.yml` directly (bypassing the label gate) before
 allocating accelerator runners. The workflow runs every hook in `.pre-commit-config.yaml`
 except `autogen-trainer-cfg`, which needs the training stack installed and runs in `pre-commit.yml`
@@ -39,10 +40,14 @@ base, its first parent is not, and the commit tree matches a conflict-free
 merge of those parents. That commit only joins upstream history. The trailer
 is a self-reported declaration.
 
-The `check_pr_title` workflow also runs `check_pr_description.py`. A description fails when it
-lacks any section heading of the template, spelled as the template spells it, or when the overview
-still holds only the template's placeholder. Every template section stays in the description; write
-`N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
+The `check_pr_format` workflow (`check-pr-format.yml`) runs `check_pr_title.py` and then
+`check_pr_description.py` on pull requests that carry `auto-lint` or a label containing `ci`, on every push,
+edit or label. It runs on `pull_request_target` from the base branch with a read-only token and
+executes no pull request code, so fork pull requests get the verdict without the maintainer approval a
+`pull_request` run needs.
+A description fails when it lacks any section heading of the template, spelled as the template spells it, or
+when the overview still holds only the template's placeholder. Every template section stays in the description;
+write `N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
 and enforced in review, not by the check.
 
 ## Running Locally
@@ -67,7 +72,7 @@ uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.
 
 The checkers live under `tests/special_sanity/` (`check_pr_lint.py`,
 `check_ast_rules.py`, `check_comments.py`, `check_example_recipes.py`,
-`check_ci_policy.py`, `check_pr_description.py`).
+`check_module_globals.py`, `check_ci_policy.py`, `check_pr_description.py`).
 
 ### Choosing the PR shape
 
@@ -89,7 +94,7 @@ doc that enforces or defines it; the rules themselves stay in `AGENTS.md`,
 | Change spanning two engine backends | shared engine module or `DiffusionModelBase` hook first; a change that must span backends is a `refactor` PR with an RFC | `VO027` |
 | Any PR | one coherent change, at most 5000 changed lines, no committed binary asset | `VO029`, `EX003` |
 
-### Python Architecture & Contract Rules (`VO001`–`VO029`)
+### Python Architecture & Contract Rules (`VO001`–`VO033`)
 
 | Codes | Scope | Enforced Contract |
 | --- | --- | --- |
@@ -109,6 +114,10 @@ doc that enforces or defines it; the rules themselves stay in `AGENTS.md`,
 | `VO025`, `VO026` | Shared engine worker diffs | A mostly-moved (re-indentation excluded) or large (over 60 changed lines) worker diff does not travel with other `verl_omni/` changes: it lands in its own PR, separate from the mechanism that uses it. Pin bumps and `refactor` PRs are exempt from `VO023`, `VO025` and `VO026`. |
 | `VO027`, `VO028` | PR scope across engines, adapters and the shared core | Backend engines are decoupled: a PR edits at most one of `workers/engine/{fsdp, megatron, veomni}/` (`VO027`, one finding per backend file). A model or algorithm PR edits its adapter package without the shared core — `verl_omni/workers/`, `trainer/`, `agent_loop/`, except YAML and `.py` modules that define no top-level function under `workers/config/` and `trainer/config/`, and the loss and advantage registries `diffusion_algos.py` and `omni_algos.py`; the core change lands first as its own generic, default-off PR (`VO028`, one finding per core file, deletions included). Pin bumps and `refactor` PRs are exempt. |
 | `VO029` | Whole diff | A PR changes at most 5000 lines (additions plus deletions over every tracked path, rename-aware; a binary counts nothing): split along the tests, recipe or tooling seam, and keep each `[N/N]` member under the cap. One finding, on the file with the most changed lines. Pin bumps and `refactor` PRs are exempt. |
+| `VO030` | `verl_omni/` modules | Avoid import-time `asyncio` synchronization/queue primitives (top-level, class body, immediately invoked lambdas, or function defaults) and runtime-mutated bare module containers (`dict`/`list`/`set` literals, comprehensions, or `collections`/`weakref` containers; only `*_REGISTRY` names are exempt, while pre-existing registry internals and locked reward caches remain grandfathered by incremental diffing). |
+| `VO031` | Changed `verl_omni/` modules (and unchanged definers whose last consumer import was removed) | Remove unused private or unexported module-level bindings (plus unused `workers/config/` or `trainer/config/` `__all__` constants and bindings orphaned by removing their last consumer import) with zero own-file and zero AST-verified external references. |
+| `VO032` | `verl_omni/{workers,trainer}/config/` modules | Keep config constants out of `__all__` unless an external production module (`verl_omni/`, `examples/`, `scripts/`, or `tools/`) imports them; suggests combined `__all__` removal and inlining when single-scope and not reassigned at module scope. |
+| `VO033` | `verl_omni/` modules | Inline single-scope constants in `verl_omni/{workers,trainer}/config/`, and private or explicitly unexported single-use scalar constants (including single-use function defaults; excluding long multiline text templates, lookup tables, reassigned bindings, and externally referenced symbols) or single-element membership constants (`_ENGINES = {"engine"}` used only with `in`/`not in`). |
 
 ### Isolated Ruff Rules
 
@@ -121,7 +130,7 @@ PR-local config cannot silence checks:
   exports, unchecked `subprocess.run` (`PLW1510`), unawaited/discarded async
   tasks (`RUF006`), `open()` without context managers (`SIM115`), `eval`/`shell=True`
   (`S307`, `S602`), `breakpoint()` (`T100`), commented-out code (`ERA001`), and
-  new `global` statements outside `verl_omni/utils/reward_score/` (`PLW0603`).
+  new `global` statements across `verl_omni/` (`PLW0603`).
 - **Tests (`tests/`)**: enforces `T100` and `PT015` (use `pytest.fail()` for
   intentional failures) alongside repository Ruff checks.
 
