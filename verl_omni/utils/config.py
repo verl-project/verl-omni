@@ -405,6 +405,150 @@ def validate_config(config: Any) -> None:
             raise ValueError("trainer.total_training_steps must be a positive integer or null.")
 
     _validate_dynamic_resource_scheduling(config)
+    validate_bagel_corl_config(config)
+
+
+def _validate_bagel_corl_length_contract(config: Any) -> None:
+    rollout_prompt = _select(config, "actor_rollout_ref.rollout.prompt_length")
+    rollout_response = _select(config, "actor_rollout_ref.rollout.response_length")
+    data_prompt = _select(config, "data.max_prompt_length")
+    data_response = _select(config, "data.max_response_length")
+    if None in (rollout_prompt, rollout_response, data_prompt, data_response):
+        return
+    length_mismatches = []
+    if int(rollout_prompt) != int(data_prompt):
+        length_mismatches.append(
+            f"rollout.prompt_length={int(rollout_prompt)} vs data.max_prompt_length={int(data_prompt)}"
+        )
+    if int(rollout_response) != int(data_response):
+        length_mismatches.append(
+            f"rollout.response_length={int(rollout_response)} vs data.max_response_length={int(data_response)}"
+        )
+    if length_mismatches:
+        raise ValueError(
+            "bagel_corl_sync length contract (RFC §4.4) violated:\n  - " + "\n  - ".join(length_mismatches)
+        )
+
+
+def _validate_bagel_corl_serving(config: Any) -> None:
+    output_mode = str(
+        _select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm_omni.output_mode", default="diffusion")
+        or "diffusion"
+    )
+    if output_mode == "ar":
+        raise ValueError(
+            "bagel_corl_sync refuses output_mode=ar alone: GEN FlowGRPO needs DiffusionStrategy. "
+            "Need dual-role UND AR + GEN diffusion on Bagel (not Qwen)."
+        )
+    if not bool(_select(config, "actor_rollout_ref.rollout.agent.und_ar_serving_ready", default=False)):
+        raise ValueError(
+            "bagel_corl_sync: dual-role UND AR serving is not ready. "
+            "Verify Hermes generate_image on the UND AR replica, then set "
+            "actor_rollout_ref.rollout.agent.und_ar_serving_ready=True."
+        )
+    if not _select(config, "actor_rollout_ref.rollout.agent.und_deploy_config"):
+        raise ValueError(
+            "bagel_corl_sync with und_ar_serving_ready=True requires "
+            "actor_rollout_ref.rollout.agent.und_deploy_config (AR bagel_think yaml)."
+        )
+    pec_affinity = bool(
+        _select(config, "actor_rollout_ref.rollout.enable_prompt_embed_cache_routing_affinity", default=False)
+    )
+    pec_enabled = bool(_select(config, "actor_rollout_ref.rollout.enable_prompt_embed_cache", default=False))
+    if pec_affinity and not pec_enabled:
+        raise ValueError(
+            "bagel_corl_sync: enable_prompt_embed_cache_routing_affinity=True requires enable_prompt_embed_cache=True."
+        )
+
+
+def validate_bagel_corl_config(config: Any) -> None:
+    """Fail-closed Bagel Co-RL recipe checks (sibling N, seeds S, LoRA, dual-role serving)."""
+    if _select(config, "trainer.v1.trainer_mode") != "bagel_corl_sync":
+        return
+
+    n = _select(config, "actor_rollout_ref.rollout.n")
+    s = _select(config, "actor_rollout_ref.rollout.agent.gen_samples_per_call")
+    if n is None or s is None:
+        raise ValueError(
+            "bagel_corl_sync requires actor_rollout_ref.rollout.n (sibling episodes N) and "
+            "actor_rollout_ref.rollout.agent.gen_samples_per_call (seeds per call S)"
+        )
+    try:
+        n_int, s_int = int(n), int(s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rollout.n and gen_samples_per_call must be integers") from exc
+    if n_int < 1 or s_int < 1:
+        raise ValueError(
+            f"bagel_corl_sync requires rollout.n >= 1 and gen_samples_per_call >= 1, got n={n_int} S={s_int}"
+        )
+
+    max_passes = _select(config, "actor_rollout_ref.rollout.agent.max_generate_passes", default=3)
+    if int(max_passes) < 1 or int(max_passes) > 3:
+        raise ValueError(f"bagel_corl_sync requires max_generate_passes in 1..3, got {max_passes}")
+
+    model_cfg = _select(config, "actor_rollout_ref.model")
+    if model_cfg is None or not resolve_lora_config(model_cfg).enabled:
+        raise ValueError("bagel_corl_sync PR1 requires LoRA (lora_rank > 0)")
+
+    und_model = str(_select(config, "actor_rollout_ref.model.path") or "")
+    if "qwen3-vl" in und_model.lower():
+        raise ValueError("bagel_corl_sync forbids Qwen3-VL as the UND policy; use the published Bagel checkpoint")
+
+    _validate_bagel_corl_serving(config)
+    _validate_bagel_corl_length_contract(config)
+    failures = _bagel_corl_divisibility_failures(config, n=n_int)
+    if failures:
+        raise ValueError("bagel_corl_sync launch divisibility (RFC §4.8.4) violated:\n  - " + "\n  - ".join(failures))
+
+
+def _bagel_corl_divisibility_failures(config: Any, *, n: int) -> list[str]:
+    """RFC §4.8.4 launch divisibility checks, as human-readable failures."""
+
+    def _int(path: str, default: Any = None) -> int | None:
+        raw = _select(config, path, default=default)
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    n_gpus = _int("trainer.n_gpus_per_node", default=1)
+    nnodes = _int("trainer.nnodes", default=1)
+    if n_gpus is None or n_gpus <= 0 or nnodes is None or nnodes <= 0:
+        return ["trainer.n_gpus_per_node and trainer.nnodes must be positive integers to check divisibility."]
+    pool = n_gpus * nnodes
+
+    train_bsz = _int("data.train_batch_size")
+    mini = _int("actor_rollout_ref.actor.ppo_mini_batch_size")
+    micro = _int("actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu")
+    rollout_tp = _int("actor_rollout_ref.rollout.tensor_model_parallel_size")
+    reward_tp = _int("reward.reward_model.rollout.tensor_model_parallel_size")
+    rm_gpus = _int("reward.reward_model.n_gpus_per_node")
+    rm_nodes = _int("reward.reward_model.nnodes")
+    rm_pool = (rm_gpus * rm_nodes) if (rm_gpus and rm_nodes and rm_gpus > 0 and rm_nodes > 0) else pool
+
+    failures: list[str] = []
+    if train_bsz is not None and mini and train_bsz % mini != 0:
+        failures.append(f"data.train_batch_size={train_bsz} % actor_rollout_ref.actor.ppo_mini_batch_size={mini} != 0")
+    if mini:
+        episodes_per_update = mini * max(1, n)
+        if episodes_per_update % pool != 0:
+            failures.append(
+                f"(ppo_mini_batch_size={mini} x rollout.n={max(1, n)}) = {episodes_per_update} % total_gpus={pool} != 0"
+            )
+        elif micro and micro > 0 and (episodes_per_update // pool) % micro != 0:
+            failures.append(
+                f"(ppo_mini_batch_size={mini} x rollout.n={max(1, n)} / total_gpus={pool}) = "
+                f"{episodes_per_update // pool} % ppo_micro_batch_size_per_gpu={micro} != 0"
+            )
+    if rollout_tp and rollout_tp > 0 and pool % rollout_tp != 0:
+        failures.append(f"total_gpus={pool} % actor_rollout_ref.rollout.tensor_model_parallel_size={rollout_tp} != 0")
+    if reward_tp and reward_tp > 0 and rm_pool % reward_tp != 0:
+        failures.append(
+            f"reward_pool={rm_pool} % reward.reward_model.rollout.tensor_model_parallel_size={reward_tp} != 0"
+        )
+    return failures
 
 
 def _validate_dynamic_resource_scheduling(config: Any) -> None:
