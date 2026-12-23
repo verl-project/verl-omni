@@ -31,7 +31,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from loguru import logger as eval_logger
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import OmniModelBase
 

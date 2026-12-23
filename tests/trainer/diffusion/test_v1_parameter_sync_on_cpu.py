@@ -21,12 +21,17 @@ import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.config import HybridRolloutSwitchConfig
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
+from verl.workers.engine_workers import DetachActorWorker
 
 from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
+    DiffusionStreamingDataloaderAsync,
+    DiffusionStreamingDataloaderAsyncActor,
+    create_diffusion_streaming_dataloader_actor_cls,
+    resolve_poll_interval,
+)
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -50,6 +55,8 @@ def _separate_async_config(*, train_batch_size=8, ppo_mini_batch_size=2, paramet
             },
             "trainer": {
                 "v1": {
+                    "trainer_mode": "separate_async",
+                    "sampler": {},
                     "separate_async": {
                         "parameter_sync_step": parameter_sync_step,
                         "num_warmup_batches": 0,
@@ -65,7 +72,7 @@ def _separate_async_config(*, train_batch_size=8, ppo_mini_batch_size=2, paramet
 def test_separate_async_validates_parameter_sync_batches(monkeypatch):
     def base_init(self, config):
         self.config = config
-        self.replay_buffer = None
+        self.streaming_dataloader = None
 
     monkeypatch.setattr(PolicyGradientDiffusionTrainerV1, "__init__", base_init)
     trainer = PolicyGradientDiffusionTrainerV1SeparateAsync(_separate_async_config())
@@ -83,14 +90,14 @@ def test_separate_async_validates_parameter_sync_batches(monkeypatch):
             PolicyGradientDiffusionTrainerV1SeparateAsync(config)
 
 
-def test_separate_async_uses_upstream_async_replay_buffer():
+def test_separate_async_selects_the_async_streaming_dataloader():
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     trainer.trainer_mode = "separate_async"
-    trainer._add_prompts_to_generate = lambda count: count
     trainer.config = OmegaConf.create(
         {
             "trainer": {
                 "v1": {
+                    "trainer_mode": "separate_async",
                     "separate_async": {"parameter_sync_step": 4},
                     "sampler": {
                         "max_off_policy_threshold": 8,
@@ -103,10 +110,10 @@ def test_separate_async_uses_upstream_async_replay_buffer():
         }
     )
 
-    replay_buffer = trainer._build_replay_buffer()
+    actor_cls = create_diffusion_streaming_dataloader_actor_cls(trainer.config)
 
-    assert isinstance(replay_buffer, ReplayBufferAsync)
-    assert replay_buffer.refill_fn is trainer._add_prompts_to_generate
+    assert actor_cls is DiffusionStreamingDataloaderAsyncActor
+    assert resolve_poll_interval("separate_async", trainer.config.trainer.v1.sampler.get("poll_interval", None)) == 2.0
 
 
 def test_base_step_samples_one_mini_batch_per_local_update():
@@ -436,11 +443,14 @@ def test_separate_async_uses_single_prompt_generation_batches_for_exact_refill()
     trainer.config = OmegaConf.create(
         {
             "data": {"train_batch_size": 8, "gen_batch_size": 8},
-            "trainer": {"v1": {"sampler": {"drop_incomplete_groups": False}}},
+            "trainer": {"v1": {"trainer_mode": "separate_async", "sampler": {"drop_incomplete_groups": False}}},
         }
     )
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.config = trainer.config
+    actor.trainer_mode = "separate_async"
 
-    assert trainer._generation_batch_size() == 1
+    assert actor._generation_batch_size() == 1
 
 
 def test_sync_compatible_prefetches_all_local_batches_before_training():
@@ -451,7 +461,6 @@ def test_sync_compatible_prefetches_all_local_batches_before_training():
     trainer.timing_raw = {}
     trainer.current_mode = HybridEngineMode.TRAINER
     events = []
-    trainer._add_batch_to_generate = lambda: events.append("feed")
     trainer.on_sample_begin = lambda: events.append("sample_begin")
     trainer.on_sample_end = lambda: events.append("sample_end")
 
@@ -478,7 +487,7 @@ def test_sync_compatible_prefetches_all_local_batches_before_training():
     metrics = {}
     batch = PolicyGradientDiffusionTrainerV1.step(trainer, metrics, {})
 
-    assert events == ["feed", "sample_begin", "sample_0", "sample_1", "sample_end", "train_0", "train_1"]
+    assert events == ["sample_begin", "sample_0", "sample_1", "sample_end", "train_0", "train_1"]
     assert batch.keys == ["sample-0", "sample-1"]
     assert metrics["actor/loss/mean"] == pytest.approx(0.5)
 

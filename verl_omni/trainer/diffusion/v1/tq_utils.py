@@ -25,7 +25,7 @@ import transfer_queue as tq
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 from verl.protocol import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_FIELD_PREFIX
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
@@ -180,7 +180,7 @@ def diffusion_tq_batch_to_dataproto(
     """Read TQ rows and assemble a diffusion ``DataProto``.
 
     Args:
-        batch_meta: ``KVBatchMeta`` returned by ``ReplayBuffer.sample``.
+        batch_meta: ``KVBatchMeta`` returned by the data actor's ``sample``.
         pad_token_id: Padding token id for variable-length prompt token tensors.
         select_fields: Optional TQ fields to retrieve. ``None`` preserves the
             full-payload behavior required by training and validation.

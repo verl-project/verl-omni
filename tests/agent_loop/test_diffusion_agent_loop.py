@@ -19,12 +19,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from verl_omni.agent_loop import DiffusionAgentLoopWorker
+from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 
 from ..utils.gpu_test_topology import empty_gpu_cache, resolve_diffusion_agent_loop_gpu_topology
 
@@ -122,6 +122,7 @@ def init_config(request, tmp_path_factory) -> DictConfig:
     attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
     config.actor_rollout_ref.model.attn_backend = attn_backend
     config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+    OmegaConf.resolve(config)
 
     return config
 
@@ -130,9 +131,10 @@ def run_diffusion_single_turn(init_config):
     """Run the shared GPU/NPU single-turn output assertions."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=init_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=init_config))
     agent_loop_manager = AgentLoopManager.create(
         config=init_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, init_config),
     )
 
     system_prompt = (

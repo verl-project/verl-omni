@@ -15,17 +15,17 @@
 
 import subprocess
 import sys
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
 import torch
 from tensordict import TensorDict
+from tensordict.tensorclass import NonTensorStack
 
 pytest.importorskip("verl")
 pytest.importorskip("vllm_omni")
 
-from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 from vllm import SamplingParams
 
 from verl_omni.agent_loop.single_turn_agent_loop import OmniSingleTurnAgentLoop
@@ -220,47 +220,88 @@ def test_qwen3_tts_adapters_require_explicit_language(tmp_path):
         Qwen3TTSTalkerAdapter.configure_model(SimpleNamespace(config=SimpleNamespace()), model_config)
 
 
-def test_talker_adapter_rejects_remove_padding_before_model_configuration():
-    model_config = SimpleNamespace(use_remove_padding=True)
+def _jagged(rows: list[list[int]]) -> torch.Tensor:
+    """Pack per-sample token rows the way verl's collator does."""
+    lengths = [len(row) for row in rows]
+    return torch.nested.nested_tensor_from_jagged(
+        values=torch.tensor([token for row in rows for token in row], dtype=torch.long),
+        offsets=torch.tensor([0, *accumulate(lengths)]),
+    )
 
-    with pytest.raises(ValueError, match="use_remove_padding=false"):
-        Qwen3TTSTalkerAdapter.configure_model(SimpleNamespace(), model_config)
+
+def _packed_micro_batch(responses: list[list[int]], payloads: list[dict], *, prompts=None) -> TensorDict:
+    prompts = [[0]] * len(responses) if prompts is None else prompts
+    return TensorDict(
+        {
+            "input_ids": _jagged([prompt + response for prompt, response in zip(prompts, responses, strict=True)]),
+            "prompts": _jagged(prompts),
+            "responses": _jagged(responses),
+            "extra_fields": NonTensorStack(*[{QWEN3_TTS_REPLAY_KEY: item} for item in payloads]),
+        },
+        batch_size=[len(responses)],
+    )
 
 
-def test_talker_adapter_pads_exact_rollout_fields_for_actor_forward():
-    model_inputs = {"input_ids": torch.zeros(2, 6, dtype=torch.long)}
+def test_talker_adapter_passes_packed_replay_fields_to_the_actor_forward():
+    responses = [[1, 1, 1], [2, 2]]
     payloads = [
         {"text_ids": [1, 2, 6], "audio_codes": torch.ones(3, 16, dtype=torch.long)},
         {"text_ids": [3, 4, 5], "audio_codes": torch.full((2, 16), 2, dtype=torch.long)},
     ]
-    micro_batch = list_of_dict_to_tensordict(
-        [
-            AgentLoopOutput(
-                prompt_ids=[1],
-                response_ids=[2],
-                response_mask=[1],
-                metrics=AgentLoopMetrics(),
-                extra_fields={QWEN3_TTS_REPLAY_KEY: item},
-            ).as_dict()
-            for item in payloads
-        ]
+    model_inputs = {"input_ids": torch.zeros(1, 6, dtype=torch.long)}
+
+    prepared = Qwen3TTSTalkerAdapter.prepare_model_inputs(model_inputs, _packed_micro_batch(responses, payloads), None)
+
+    assert prepared is model_inputs
+    assert prepared["tts_sample_offsets"].tolist() == [0, 4, 7]
+    assert prepared["tts_prompt_lens"].tolist() == [1, 1]
+    assert prepared["tts_response_lens"].tolist() == [3, 2]
+    assert [text.tolist() for text in prepared["tts_text_ids"]] == [[1, 2, 6], [3, 4, 5]]
+    assert [codes.tolist() for codes in prepared["tts_audio_codes"]] == [
+        payloads[0]["audio_codes"].tolist(),
+        payloads[1]["audio_codes"].tolist(),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("responses", "payload_frames", "message"),
+    [
+        ([[1, 1, 1], [2, 2]], [3, 2], "do not match the packed prompt and response lengths"),
+        ([[1, 1, 1], [2, 2]], [3, 1], "frame counts do not match the actor response lengths"),
+    ],
+)
+def test_talker_adapter_rejects_inconsistent_packed_batches(responses, payload_frames, message):
+    payloads = [
+        {"text_ids": [1, 2, 6], "audio_codes": torch.ones(frames, 16, dtype=torch.long)} for frames in payload_frames
+    ]
+    micro_batch = _packed_micro_batch(responses, payloads)
+    if message.startswith("do not match"):
+        micro_batch["input_ids"] = _jagged([[0, 1, 1], [0, 2, 2]])
+
+    with pytest.raises(RuntimeError, match=message):
+        Qwen3TTSTalkerAdapter.prepare_model_inputs({"input_ids": torch.zeros(1, 6)}, micro_batch, None)
+
+
+def test_talker_adapter_rejects_padded_actor_inputs():
+    micro_batch = TensorDict(
+        {
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "prompts": torch.zeros(2, 1, dtype=torch.long),
+            "responses": torch.ones(2, 3, dtype=torch.long),
+            "extra_fields": NonTensorStack(*[{QWEN3_TTS_REPLAY_KEY: {}}] * 2),
+        },
+        batch_size=[2],
     )
 
-    prepared = Qwen3TTSTalkerAdapter.prepare_model_inputs(model_inputs, micro_batch, None)
-
-    assert prepared["tts_text_ids"].shape == (2, 3)
-    assert prepared["tts_audio_codes"].shape == (2, 3, 16)
-    assert prepared["text_len"].tolist() == [3, 3]
-    assert prepared["response_len"].tolist() == [3, 2]
-    assert not prepared["tts_audio_codes"][1, 2].any()
+    with pytest.raises(RuntimeError, match="must be packed"):
+        Qwen3TTSTalkerAdapter.prepare_model_inputs({"input_ids": torch.zeros(1, 8)}, micro_batch, None)
 
 
 def test_talker_adapter_requires_namespaced_replay_payload():
-    model_inputs = {"input_ids": torch.zeros(1, 4, dtype=torch.long)}
     micro_batch = TensorDict({}, batch_size=[1])
 
     with pytest.raises(RuntimeError, match=QWEN3_TTS_REPLAY_KEY):
-        Qwen3TTSTalkerAdapter.prepare_model_inputs(model_inputs, micro_batch, None)
+        Qwen3TTSTalkerAdapter.prepare_model_inputs({"input_ids": torch.zeros(1, 4)}, micro_batch, None)
 
 
 def test_rollout_adapter_combines_policy_codes_and_waveform():

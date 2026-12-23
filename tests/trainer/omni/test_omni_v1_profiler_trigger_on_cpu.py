@@ -127,7 +127,7 @@ def _step(
     metrics = {"timing_s/step": seconds, f"timing_s/{phase}": seconds - 1, "timing_s/update_weights": seconds / 4}
     if evicted_samples is not None:
         metrics["training/rollout_failure/evicted_samples"] = evicted_samples
-    trainer._compute_metrics(None, metrics, {maintenance: 0.0} if maintenance else {}, step, 1)
+    trainer._compute_metrics(None, {}, metrics, {maintenance: 0.0} if maintenance else {}, step, 1)
     return metrics
 
 

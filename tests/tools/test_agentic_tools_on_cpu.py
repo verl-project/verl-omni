@@ -21,7 +21,7 @@ import io
 import pytest
 from omegaconf import OmegaConf
 from PIL import Image
-from verl.tools.function_tool import FUNCTION_TOOL_REGISTRY
+from verl.experimental.agent_loop.tools.function_tool import FUNCTION_TOOL_REGISTRY
 
 import verl_omni.tools.image_gen as image_gen
 from verl_omni.tools import trajectory

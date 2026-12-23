@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 from transformers import AutoConfig, AutoProcessor, Qwen2VLForConditionalGeneration
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

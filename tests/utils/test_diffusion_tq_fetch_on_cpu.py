@@ -22,8 +22,8 @@ from hydra import compose, initialize_config_dir
 from tensordict import NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.protocol import BatchData
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch

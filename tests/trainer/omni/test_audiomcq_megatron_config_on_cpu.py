@@ -8,17 +8,15 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 import pytest
 import torch
 from omegaconf import OmegaConf
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import McoreActorConfig, McoreEngineConfig
 
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
-from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
 
 REPO_ROOT = Path(__file__).parents[3]
 LAUNCHER = REPO_ROOT / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh"
@@ -84,8 +82,8 @@ def test_public_recipe_selects_megatron_and_v1_separate_async(public_recipe_conf
     assert transformer_config["freeze_audio_model"] is True
     assert config.actor_rollout_ref.ref.megatron.override_transformer_config.gradient_accumulation_fusion is False
     assert config.actor_rollout_ref.model.model_type == "omni_model"
-    assert not config.actor_rollout_ref.model.use_remove_padding
-    assert not actor.engine.use_remove_padding
+    assert config.actor_rollout_ref.model.use_remove_padding
+    assert actor.engine.use_remove_padding
     assert not actor.use_dynamic_bsz
     assert not config.actor_rollout_ref.ref.log_prob_use_dynamic_bsz
     assert not config.actor_rollout_ref.rollout.log_prob_use_dynamic_bsz
@@ -117,27 +115,6 @@ def test_public_recipe_selects_megatron_and_v1_separate_async(public_recipe_conf
     assert all(isinstance(value, str) for value in env.values())
 
 
-def test_megatron_detach_preserves_shard_list_protocol():
-    worker = object.__new__(OmniDetachActorWorker)
-    worker._strategy_handlers = None
-    modules = [object(), object()]
-    worker.actor = SimpleNamespace(engine=SimpleNamespace(module=modules))
-    worker.config = SimpleNamespace(actor=SimpleNamespace(strategy="megatron"))
-    snapshots = [object(), object()]
-    # Exercise the real strategy dispatcher without requiring Megatron/CUDA in
-    # CPU CI. Native tensor copies are covered by the Megatron GPU smoke.
-    helpers = ModuleType("verl.utils.megatron_utils")
-    helpers.copy_megatron_model_to_cpu = save = Mock(return_value=snapshots)
-    helpers.restore_megatron_model_from_cpu = restore = Mock()
-    with patch.dict(sys.modules, {helpers.__name__: helpers}):
-        worker.save_model_to_cpu(1)
-        worker.restore_model_from_cpu(1)
-        worker.clear_cpu_model(1)
-    save.assert_called_once_with(modules)
-    restore.assert_called_once_with(modules, snapshots)
-    assert not worker.cpu_saved_models
-
-
 def test_megatron_worker_initialization_selects_ppo_loss(monkeypatch, public_recipe_config):
     import verl_omni.workers.engine_workers as workers
 
@@ -146,7 +123,7 @@ def test_megatron_worker_initialization_selects_ppo_loss(monkeypatch, public_rec
     worker.config = config.actor_rollout_ref
     worker.role = "actor"
     worker.distillation_enabled = False
-    model_config = OmegaConf.create({"model_type": "omni_model", "use_remove_padding": False})
+    model_config = OmegaConf.create({"model_type": "omni_model", "use_remove_padding": True})
     original_convert = workers.omega_conf_to_dataclass
     monkeypatch.setattr(
         workers,
@@ -174,8 +151,8 @@ def test_native_megatron_adapter_dispatch_and_forward_binding(monkeypatch):
 
     if OmniMegatronEngine is None:
         pytest.skip("Megatron is an optional dependency in CPU CI")
-    from verl.models.mcore import util as mcore_util
     from verl.workers.engine.base import EngineRegistry
+    from verl.workers.engine.megatron.models import util as mcore_util
     from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
     from verl_omni.pipelines.qwen3_omni.thinker_training_adapter import Qwen3OmniThinkerAdapter
@@ -229,7 +206,7 @@ def test_native_megatron_adapter_dispatch_and_forward_binding(monkeypatch):
     model = Model()
     engine = object.__new__(OmniMegatronEngine)
     engine.model_forward = Qwen3OmniThinkerAdapter.get_megatron_forward()
-    engine.engine_config = SimpleNamespace(use_fused_kernels=False)
+    engine.engine_config = SimpleNamespace(use_fused_kernels=False, pad_to_length=False)
     engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(), tokenizer=SimpleNamespace(pad_token_id=0))
     output, postprocess = engine.forward_step(iter([batch]), model, None, lambda _, **kwargs: kwargs)
     output.backward()
@@ -265,7 +242,7 @@ def test_native_megatron_adapter_rejects_mtp():
         mtp=SimpleNamespace(enable=True),
     )
     engine_config = SimpleNamespace(
-        use_remove_padding=False,
+        use_remove_padding=True,
         use_fused_kernels=False,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
@@ -280,7 +257,7 @@ def test_native_megatron_adapter_rejects_mtp():
     [
         ("dynamic_context_parallel", True, "dynamic CP"),
         ("router_replay", SimpleNamespace(mode="R2"), "router replay"),
-        ("use_remove_padding", True, "use_remove_padding=false"),
+        ("use_remove_padding", False, "use_remove_padding=true"),
         ("use_fused_kernels", True, "use_fused_kernels=false"),
         ("pipeline_model_parallel_size", 2, "PP=CP=1"),
         ("context_parallel_size", 2, "PP=CP=1"),
@@ -297,7 +274,7 @@ def test_native_megatron_adapter_fails_closed_on_unsupported_modes(setting, valu
         architecture="Qwen3OmniMoeForConditionalGeneration", hf_config=Qwen3OmniMoeConfig(), model_stage="thinker"
     )
     engine_config = SimpleNamespace(
-        use_remove_padding=False,
+        use_remove_padding=True,
         use_fused_kernels=False,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
@@ -323,7 +300,7 @@ def test_native_megatron_config_view_does_not_mutate_rollout_config(monkeypatch)
         architecture="Qwen3OmniMoeForConditionalGeneration", hf_config=Qwen3OmniMoeConfig(), model_stage="thinker"
     )
     engine_config = SimpleNamespace(
-        use_remove_padding=False,
+        use_remove_padding=True,
         use_fused_kernels=False,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,

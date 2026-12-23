@@ -193,7 +193,7 @@ def test_stock_adapter_save_load_and_weight_export(tmp_path):
 
 def test_layered_collection_keeps_native_prefix(monkeypatch):
     """Mock only collective contexts; collect real tuner weights under both root layouts."""
-    import verl.utils.device as device_utils
+    import verl.utils.distributed.device as device_utils
     from torch.distributed.fsdp import FullyShardedDataParallel
 
     import verl_omni.utils.fsdp_utils as fsdp_utils

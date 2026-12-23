@@ -79,7 +79,7 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
 
     @classmethod
     def prepare_megatron_config(cls, model_config, engine_config):
-        """Validate the Thinker BSHD path and expose its nested text config."""
+        """Validate the Thinker packed THD path and expose its nested text config."""
         if getattr(model_config, "override_config", {}).get("experts_implementation") == "ascend_grouped_mm":
             raise ValueError("ascend_grouped_mm requires the FSDP or FSDP2 engine for Qwen3-Omni Thinker.")
 
@@ -89,7 +89,7 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
 
     @classmethod
     def get_megatron_forward(cls):
-        """Select the direct Thinker BSHD forward without eager Megatron imports."""
+        """Select the direct Thinker packed THD forward without eager Megatron imports."""
         from .megatron_inputs import qwen3_omni_forward_model_engine
 
         return qwen3_omni_forward_model_engine

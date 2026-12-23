@@ -28,7 +28,7 @@ import torch.distributed
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
-from verl.utils.device import get_device_name as _platform_device_name
+from verl.utils.distributed.device import get_device_name as _platform_device_name
 
 # Hub FA kernels don't fetch on the torch-2.13 CI stack (no flash-attn2 build; hf-mirror breaks flash-attn3).
 _ulysses_backends = ["native"]

@@ -90,7 +90,7 @@ python3 -m verl_omni.trainer.main_omni \
     reward.custom_reward_function.path=verl_omni/utils/reward_score/mmk12_reward.py \
     reward.custom_reward_function.name=compute_score \
     trainer.v1.trainer_mode=omni_separate_async \
-    trainer.v1.separate_async.num_warmup_batches=1 \
+    trainer.v1.separate_async.watermark_batches=1 \
     trainer.v1.separate_async.parameter_sync_step=8 \
     trainer.val_before_train=false \
     trainer.balance_batch=True \

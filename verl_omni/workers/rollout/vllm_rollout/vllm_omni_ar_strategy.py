@@ -21,11 +21,11 @@ from argparse import Namespace
 from typing import Any, Optional
 
 import yaml
-from verl.utils.device import get_visible_devices_keyword
+from verl.utils.distributed.device import get_visible_devices_keyword
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
-from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs, get_vllm_max_lora_rank
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+from verl.workers.rollout.vllm.utils.vllm_utils import extract_prompt_logprobs, get_vllm_max_lora_rank
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 from vllm import SamplingParams
 from vllm_omni.config.stage_config import StageExecutionType
 from vllm_omni.lora.request import LoRARequest

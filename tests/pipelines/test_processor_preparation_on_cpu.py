@@ -47,7 +47,7 @@ class TestProcessorPreparationHook:
         def import_external(_external_lib):
             DiffusionModelBase._registry[("_ExternalOverridePipeline", "flow_grpo")] = _ExternalModel
 
-        with patch("verl.utils.import_utils.import_external_libs", side_effect=import_external) as import_mock:
+        with patch("verl.utils.misc.import_utils.import_external_libs", side_effect=import_external) as import_mock:
             model_cls = DiffusionModelBase.get_class_by_name(
                 "_ExternalOverridePipeline",
                 "flow_grpo",

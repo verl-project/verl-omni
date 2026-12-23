@@ -32,7 +32,7 @@ from veomni.arguments import AcceleratorConfig, FSDPConfig, OpsImplementationCon
 from veomni.distributed import parallel_state
 from veomni.models.auto import build_foundation_model
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import VeOmniEngineConfig, VeOmniOptimizerConfig
 
 from verl_omni.workers.engine.veomni.omni_impl import OmniVeOmniEngine

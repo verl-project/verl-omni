@@ -37,7 +37,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf, open_dict
 from tensordict import TensorDict
 from verl.protocol import DataProto
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager
 from verl_omni.reward_loop.reward_model import _prepare_engine_config

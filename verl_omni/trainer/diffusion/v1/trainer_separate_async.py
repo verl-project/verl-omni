@@ -17,19 +17,19 @@ Mirrors upstream ``verl.trainer.ppo.v1.trainer_separate_async.PPOTrainerSeparate
 hook semantics, adapted to verl-omni diffusion rollout:
 
 1. Trainer and rollout are separate. The colocated rollout replicas may switch
-   to rollout mode when idle; a standalone rollout manager handles the bulk of
-   generation traffic on dedicated GPUs.
-2. Partial rollout is enabled: the trainer overproduces rollout work, the
-   replay buffer samples complete prompt groups, and unfinished requests are
+   to rollout mode when idle; the standalone pool of the same rollout manager
+   handles the bulk of generation traffic on dedicated GPUs.
+2. Partial rollout is enabled: the data actor keeps a watermark of rollout work
+   in flight and samples complete prompt groups; unfinished requests are
    aborted when switching to trainer mode. Aborted diffusion samples are
    retried as whole samples by ``DiffusionWholeSampleRetryLLMServerClient``.
 3. Weight synchronization from actor to standalone rollout uses a non-naive
    checkpoint backend (nccl/nixl/mooncake/...); the colocated rollout still uses
    the naive in-place backend.
 4. Hybrid rollout switching (``separate_async.hybrid_rollout.enable_switch``)
-   lends the colocated replicas to generation at the end of a step when the
-   replay buffer is short for the next one, and reclaims them once enough
-   prompt groups are sampleable. The switch policy is ported method by method
+   lends the colocated replicas to generation at the end of a step when the data
+   actor is short for the next one, and reclaims them once enough prompt
+   groups are sampleable. The switch policy is ported method by method
    from the upstream trainer. Unlike upstream, the lend decision is taken
    after the standalone weight sync, so a batch that lands during the sync
    is counted, and colocated replicas join the load balancer only after the
@@ -50,22 +50,22 @@ from copy import deepcopy
 from enum import Enum
 
 import ray
-import transfer_queue as tq
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler import marked_timer
 
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import resolve_poll_interval
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
 from verl_omni.utils.config import is_diffusion_step_execution_enabled
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
+from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.workers.config.reward import reward_role_required
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
 from verl_omni.workers.rollout.diffusion_llm_server import DiffusionWholeSampleRetryLLMServerClient
@@ -86,23 +86,22 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
     Hook behavior:
 
-    - ``_setup``: colocated replicas start in rollout mode and registered with
-      the standalone load balancer. With switching enabled, warmup and
-      validation use both pools; with it disabled (default), only validation
-      does.
+    - ``_setup``: both pools are created on one rollout manager and routed; the
+      colocated replicas start in rollout mode. With switching enabled, warmup
+      and validation use both pools; with it disabled (default), only
+      validation does.
     - ``on_init_end``: update weights on both the standalone and colocated
       checkpoint managers.
     - ``on_train_begin``: with switching disabled, reclaim the colocated
       replicas first so no warmup request is routed to a replica that is about
-      to be aborted; then top up the configured warmup depth after restoring
-      in-flight prompts.
-    - ``on_step_begin``: reclaim the colocated replicas (abort + sleep, remove
-      from the balancer) when switching is disabled or the replay buffer already
-      holds the switch threshold; otherwise ``prepare_step`` submits this step's
-      prompts and waits for the threshold before reclaiming.
+      to be aborted (``fit`` runs it before the data actor resumes dispatch).
+    - ``on_step_begin``: reclaim the colocated replicas (``disable_pool``) when
+      switching is disabled or the data actor already holds the switch
+      threshold; otherwise ``prepare_step`` waits for the threshold before
+      reclaiming.
     - ``on_validate_begin``: switch to rollout mode if currently training; the
       next ``on_step_begin`` reclaims.
-    - ``on_sample_begin`` / ``on_sample_end``: record replay-buffer shortfall
+    - ``on_sample_begin`` / ``on_sample_end``: record the data actor's shortfall
       and wait time. When ``sync_compatible`` is True, ``on_sample_end`` also
       pauses the standalone rollout.
     - ``on_step_end``: after ``parameter_sync_step`` local actor updates, push
@@ -152,13 +151,10 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
                 raise ValueError(
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation"
                 )
-            required_methods = ("wait_for_sampleable", "get_sampleable_count")
-            if any(not hasattr(self.replay_buffer, method) for method in required_methods):
-                raise TypeError(
-                    f"{type(self.replay_buffer).__name__} must implement {required_methods} when "
-                    "trainer.v1.separate_async.hybrid_rollout.enable_switch=True"
-                )
             self._init_hybrid_rollout_state()
+        self.replay_poll_interval = resolve_poll_interval(
+            config.trainer.v1.trainer_mode, config.trainer.v1.sampler.get("poll_interval", None)
+        )
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
@@ -253,42 +249,41 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         )
 
         # Colocated rollout replicas (share GPUs with the actor).
-        self.llm_server_manager = LLMServerManager.create(
-            config=self.config,
-            worker_group=self.actor_rollout_wg,
-            rollout_resource_pool=actor_rollout_resource_pool,
+        self.llm_server_manager = LLMServerManager.create(config=self.config)
+        ray.get(
+            self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
         )
         colocated_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         colocated_ckpt_config.backend = "naive"
         self.checkpoint_manager = CheckpointEngineManager(
             config=colocated_ckpt_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
+            rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
         )
 
     def _setup(self) -> None:
         super()._setup()
 
         # start_rank skips the colocated replica ranks to avoid Ray named-actor collisions.
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
-        # Standalone replicas have dedicated GPUs; keep their memory budget
-        # separate from the hybrid replicas that share GPUs with training.
-        standalone_config = deepcopy(self.config)
-        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
-        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
-        if standalone_memory is not None:
-            standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
+        hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
+            self.config.actor_rollout_ref.rollout
+        )
+        ray.get(
+            self.llm_server_manager.init_standalone_pool.remote(
+                config=self._standalone_pool_config(), start_rank=hybrid_replicas
+            )
         )
 
         standalone_ckpt_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        step_execution = is_diffusion_step_execution_enabled(standalone_rollout_config)
+        step_execution = is_diffusion_step_execution_enabled(self.config.actor_rollout_ref.rollout)
         self.sync_compatible = self.config.trainer.v1.separate_async.get("sync_compatible", False)
         self.standalone_checkpoint_manager = OmniCheckpointEngineManager(
             config=standalone_ckpt_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.standalone_server_manager.get_replicas(),
+            rollout=OmniRolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
             pause_mode="keep" if not self.sync_compatible and not step_execution else "abort",
         )
 
@@ -299,13 +294,24 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
                 "generation during actor training (sync-mode parity)."
             )
 
-        # hybrid engine is in rollout mode after initialization
+        # Both pools are routed once created and the hybrid engine starts in rollout mode; on_init_end's naive
+        # weight sync wakes slept replicas, so the hybrid pool is reclaimed in on_train_begin, before the actor resumes.
         self.current_mode = HybridEngineMode.ROLLOUT
-        self.add_replicas_to_balancer()
+
+    def _standalone_pool_config(self) -> DictConfig:
+        """Standalone replicas have dedicated GPUs; keep their memory budget separate from the hybrid ones."""
+        standalone_config = deepcopy(self.config)
+        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
+        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
+        if standalone_memory is not None:
+            standalone_rollout_config.gpu_memory_utilization = standalone_memory
+        return standalone_config
 
     def get_llm_client(self):
         """Get the diffusion whole-sample-retry client backed by the standalone rollout."""
-        return self.standalone_server_manager.get_client(client_cls=DiffusionWholeSampleRetryLLMServerClient)
+        return LLMServerManager.build_client(
+            self.llm_server_manager, self.config, client_cls=DiffusionWholeSampleRetryLLMServerClient
+        )
 
     def on_init_end(self):
         # Push actor weights into both standalone and colocated rollout replicas.
@@ -313,37 +319,21 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self.checkpoint_manager.update_weights(self.global_steps)
 
     def _rollout_server_managers(self) -> list:
-        # Unlike the PPO trainer, diffusion must exclude hybrid replicas when
-        # switching is disabled; only standalone replicas generate in that mode.
-        managers = super()._rollout_server_managers() if self.hybrid_rollout_config.enable_switch else []
-        standalone = getattr(self, "standalone_server_manager", None)
-        if standalone is not None:
-            managers.append(standalone)
-        return managers
+        # Both pools sit on the one manager actor and its profiling RPC covers every pool, asleep or not.
+        return list(super()._rollout_server_managers())
 
     def on_train_begin(self):
         if not self.hybrid_rollout_config.enable_switch and self.current_mode == HybridEngineMode.ROLLOUT:
-            # Reclaim before the warmup feed so no warmup request is routed to a replica about to sleep.
+            # fit calls this before the data actor's load_checkpoint: no warmup request is routed to a
+            # replica that is about to sleep.
             logger.info("Switching hybrid engine to trainer mode before the warmup feed")
             self.switch_to_trainer()
-        if OmegaConf.select(self.config, "skip.rollout_tq.enable", default=False):
-            return
-        num_warmup_batches = self.config.trainer.v1.separate_async.num_warmup_batches
-        train_batch_size = self.config.data.train_batch_size
-        target_warmup_prompts = num_warmup_batches * train_batch_size
-        queue_state = tq.kv_list("train") or {}
-        restored_prompts = sum(tag.get("is_prompt", False) for tag in queue_state.get("train", {}).values())
-        prompts_to_add = max(0, target_warmup_prompts - restored_prompts)
-        full_batches, remaining_prompts = divmod(prompts_to_add, train_batch_size)
-        for _ in range(full_batches):
-            self._add_batch_to_generate()
-        if remaining_prompts:
-            self._add_prompts_to_generate(remaining_prompts)
-        logger.info(
-            "Added %d warmup prompts to the agent loop manager; restored %d prompt groups",
-            prompts_to_add,
-            restored_prompts,
-        )
+
+    def _get_sampleable_count(self, global_steps: int) -> int:
+        return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
+
+    def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
+        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
     def on_train_end(self):
         self.standalone_checkpoint_manager.wait_for_weight_update()
@@ -371,7 +361,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             return
 
         self._step_threshold = self._switch_threshold()
-        sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+        sampleable_count = self._get_sampleable_count(self.global_steps)
         if sampleable_count >= self._step_threshold:
             self._timed_switch_to_trainer()
 
@@ -385,7 +375,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
     def on_sample_begin(self):
         if self.hybrid_rollout_config.enable_switch:
-            sampleable = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+            sampleable = self._get_sampleable_count(self.global_steps)
             mini_batch_size = self.config.data.train_batch_size // self.parameter_sync_step
             self._step_wait_samples += max(0, mini_batch_size - sampleable)
         self._sample_start = time.perf_counter()
@@ -406,9 +396,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
         logger.info(f"Lending hybrid engine to generation until {self._step_threshold} groups are sampleable")
         with marked_timer("switch_wait", self.timing_raw, color="yellow"):
-            _, eviction_metrics = self.replay_buffer.wait_for_sampleable(
-                self.global_steps, "train", self._step_threshold
-            )
+            eviction_metrics = self._wait_for_sampleable(self.global_steps, self._step_threshold)
         self._timed_switch_to_trainer()
         return eviction_metrics
 
@@ -421,8 +409,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
     def _step_had_idle(self) -> bool:
         """Whether waiting for sampleable prompts."""
-        poll_interval = getattr(self.replay_buffer, "poll_interval", 2.0)
-        return self._step_sample_wait_seconds > poll_interval
+        return self._step_sample_wait_seconds > self.replay_poll_interval
 
     def _adapt_switch_threshold(self, had_idle: bool) -> None:
         config = self.hybrid_rollout_config
@@ -477,7 +464,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             self._adapt_switch_threshold(had_idle)
 
         decision_threshold = self._switch_threshold()
-        sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps + 1, "train")
+        sampleable_count = self._get_sampleable_count(self.global_steps + 1)
         remaining = max(0, decision_threshold - sampleable_count)
         per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
         effective_switch_cost = self._effective_switch_cost()
@@ -521,37 +508,22 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         return trainer_gpus + rollout_gpus
 
     def _pause_standalone_generation(self):
-        """Stop the standalone rollout from accepting/serving new requests.
+        """Stop the standalone rollout from serving requests while the actor trains.
 
-        Aborts in-flight requests and removes standalone servers from the global
-        load balancer so no new requests are routed while the actor is training.
-        Does NOT sleep the replicas (they are on dedicated GPUs, so freeing their
-        weight memory is not needed for the actor).
+        Its servers leave the load balancer and in-flight requests are aborted and held until
+        the resume; the engines keep running, so the weight sync reaches awake replicas.
         """
         logger.info("sync_compatible: pausing standalone rollout generation for actor training")
-        self.standalone_checkpoint_manager.abort_replicas()
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        ray.get(global_load_balancer.remove_servers.remote(self.standalone_server_manager.server_addresses))
+        manager = self.llm_server_manager
+        ray.get(manager.unrout_pool.remote(LLMServerManager.STANDALONE_POOL))
+        ray.get(manager.abort_pool.remote(LLMServerManager.STANDALONE_POOL))
         self._standalone_paused = True
 
     def _resume_standalone_generation(self):
-        """Resume standalone rollout generation after weight sync.
-
-        Re-adds standalone servers to the global load balancer and resumes
-        generation on all replicas (clears the abort state so new requests can
-        be served with the freshly-synced weights).
-        """
+        """Resume standalone rollout generation after weight sync, then route to the pool again."""
         logger.info("sync_compatible: resuming standalone rollout generation after weight sync")
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        servers = dict(
-            zip(
-                self.standalone_server_manager.server_addresses,
-                self.standalone_server_manager.server_handles,
-                strict=True,
-            )
-        )
-        ray.get(global_load_balancer.add_servers.remote(servers))
         self.standalone_checkpoint_manager.resume_generation_replicas()
+        ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.STANDALONE_POOL))
         self._standalone_paused = False
 
     def switch_to_rollout(self):
@@ -559,32 +531,18 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
         The naive update resumes the slept replicas' weights and cache before
         installing the actor weights, so no frontend wake-up is needed. The
-        replicas are registered with the balancer only after that, because the
-        engine rejects requests while any sleeping tag is set.
+        pool is registered with the balancer only after that, because the
+        vLLM-Omni engine rejects requests while any sleeping tag is set.
         """
         self.checkpoint_manager.update_weights(self.global_steps)
         self.checkpoint_manager.resume_generation_replicas()
-        self.add_replicas_to_balancer()
+        ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
         self.current_mode = HybridEngineMode.ROLLOUT
 
-    def switch_to_trainer(self):
-        """Stop routing to Hybrid, abort partial requests, and return its GPU memory to training."""
-        self.remove_replicas_from_balancer()
-        self.checkpoint_manager.abort_replicas(reject_request=True)
-        self.checkpoint_manager.sleep_replicas()
-        self.current_mode = HybridEngineMode.TRAINER
-
-    def add_replicas_to_balancer(self):
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        servers = dict(
-            zip(self.llm_server_manager.server_addresses, self.llm_server_manager.server_handles, strict=True)
-        )
-        ray.get(global_load_balancer.add_servers.remote(servers))
-
-    def remove_replicas_from_balancer(self):
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        ray.get(global_load_balancer.remove_servers.remote(self.llm_server_manager.server_addresses))
-
     def clear_sticky_cache(self) -> dict:
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        return ray.get(global_load_balancer.clear_sticky_cache.remote())
+        return ray.get(self.llm_server_manager.clear_sticky_cache.remote())
+
+    def switch_to_trainer(self):
+        """Stop routing to Hybrid, abort its requests (rejecting late arrivals) and sleep its engines."""
+        ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
+        self.current_mode = HybridEngineMode.TRAINER

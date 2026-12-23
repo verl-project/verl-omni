@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 
 @pytest.fixture
@@ -99,6 +100,7 @@ def npu_rollout_config():
     rollout.max_model_len = 1058
     config.data.max_prompt_length = 1058
     config.reward.reward_manager.name = "image"
+    OmegaConf.resolve(config)
 
     if ray.is_initialized():
         pytest.fail("Run these smoke cases in a process without an existing Ray connection.")
@@ -153,6 +155,7 @@ def test_rollout_without_seed_npu(npu_rollout_config):
     from tests.agent_loop.test_diffusion_rollout_seed_gpu import run_rollout_without_seed
 
     npu_rollout_config.actor_rollout_ref.rollout.n = 4
+    OmegaConf.resolve(npu_rollout_config)
     run_rollout_without_seed(npu_rollout_config)
 
 
@@ -161,4 +164,5 @@ def test_rollout_seed_reproducibility_npu(npu_rollout_config):
     from tests.agent_loop.test_diffusion_rollout_seed_gpu import run_rollout_seed_reproducibility
 
     npu_rollout_config.actor_rollout_ref.rollout.n = 4
+    OmegaConf.resolve(npu_rollout_config)
     run_rollout_seed_reproducibility(npu_rollout_config)

@@ -25,7 +25,7 @@ import torch
 from diffusers import ModelMixin, SchedulerMixin
 from diffusers.training_utils import compute_density_for_timestep_sampling
 from tensordict import TensorDict
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from verl_omni.workers.config import DiffusionModelConfig
 

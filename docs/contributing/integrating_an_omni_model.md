@@ -106,7 +106,7 @@ Reference:
 ### 2.1 Megatron training adapters
 
 The current Megatron integration supports **Qwen3-Omni Thinker** through a
-BSHD forward path. This section documents the existing extension points,
+packed THD forward path. This section documents the existing extension points,
 not general support for arbitrary Omni models
 or Talker training. Broader cross-model backend design belongs in a separate RFC.
 
@@ -134,7 +134,7 @@ The forward callable accepts `model`, `input_ids`, `multi_modal_inputs` and
 the keyword arguments `logits_processor`, `logits_processor_args`,
 `vision_model`, `pad_token_id` and `forced_max_seqlen`. The shared engine moves
 the batch to the device, prepares inputs and supplies the logits processor.
-The pipeline callable must preserve verl's BSHD preprocessing, next-token label
+The pipeline callable must preserve verl's THD preprocessing, next-token label
 shift, temperature handling and postprocessing conventions. It returns the
 postprocessed output dictionary when applying the logits processor, or the
 postprocessed model tensor otherwise, preserving autograd. In Qwen3-Omni,
@@ -146,7 +146,7 @@ Reference implementations:
 [config preparation and forward](../../verl_omni/pipelines/qwen3_omni/megatron_inputs.py),
 and [shared engine](../../verl_omni/workers/engine/megatron/omni_impl.py).
 
-For this Qwen3 path, keep `use_remove_padding=false`, `use_fused_kernels=false`,
+For this Qwen3 path, keep `use_remove_padding=true` (packed THD), `use_fused_kernels=false`,
 PP=CP=1, MTP disabled and router replay disabled. Dynamic CP is unsupported;
 the recipe also disables dynamic micro-batching. Other execution modes require
 their own implementation and validation. Select the shared
@@ -160,7 +160,7 @@ When extending this path, cover adapter dispatch, unsupported-config rejection
 and config isolation, plus logits/gradient parity and modality forward/backward
 behavior. The existing
 [config tests](../../tests/trainer/omni/test_audiomcq_megatron_config_on_cpu.py)
-and [BSHD tests](../../tests/pipelines/test_qwen3_omni_megatron_inputs_on_cpu.py)
+and [THD tests](../../tests/pipelines/test_qwen3_omni_megatron_inputs_on_cpu.py)
 are examples. Report dependency revisions and validation topology with results.
 A toy smoke establishes structural execution, not learning quality or full-model
 parallelism; changes to computation, dependencies or parallelism need validation

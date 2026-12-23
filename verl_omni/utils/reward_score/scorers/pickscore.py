@@ -28,7 +28,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 from verl_omni.utils.reward_score import pickscore_reward as _frozen
 from verl_omni.utils.reward_score.scorers.base import RewardScorer

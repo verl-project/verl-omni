@@ -60,7 +60,7 @@ class OmniVeOmniEngine(VeOmniEngineWithLMHead):
         if self.model_config.use_fused_kernels:
             loss_module = self.model_adapter_cls.get_veomni_loss_module(self.module)
             if loss_module is not self.module:
-                from verl.models.transformers.monkey_patch import patch_veomni_forward_with_backends
+                from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
                 # verl installs the fused loss on the root. A composite model may call it on a child.
                 patch_veomni_forward_with_backends(

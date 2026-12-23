@@ -144,7 +144,7 @@ async def _score_vlm_frame(
     Returns:
         The assistant text, or ``None`` when the judge returns no content.
     """
-    from verl.utils.ray_utils import get_event_loop
+    from verl.utils.distributed.ray_utils import get_event_loop
 
     from verl_omni.utils.reward_score.reward_utils import pil_image_to_base64
 

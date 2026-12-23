@@ -35,7 +35,7 @@ def resolve_prompt_builder(spec: str) -> Callable:
     if not separator or not module_name or not object_name:
         raise ValueError(f"Prompt builder spec must be 'pkg://<module>.<function>', got {spec!r}")
     try:
-        from verl.utils.import_utils import load_extern_object
+        from verl.utils.misc.import_utils import load_extern_object
 
         builder = load_extern_object(f"pkg://{module_name}", object_name)
     except Exception as error:

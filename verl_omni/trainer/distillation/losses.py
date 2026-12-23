@@ -23,9 +23,9 @@ from verl.trainer.distillation import (
     distillation_ppo_loss,
     register_distillation_loss,
 )
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.distillation.nitrobrew_loss import (
     compute_nitrobrew_multi_kl,

@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -85,7 +85,7 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
             "verl_omni.pipelines",
             "verl_omni.workers.engine",
             "verl_omni.workers.engine.veomni",
-            "verl.utils.checkpoint",
+            "verl.workers.engine.fsdp.utils",
             "verl.workers.engine",
             "veomni",
             "veomni.distributed",
@@ -93,7 +93,7 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     )
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.checkpoint.fsdp_checkpoint_manager",
+        "verl.workers.engine.fsdp.utils.checkpoint_manager",
         SimpleNamespace(FSDPCheckpointManager=MagicMock()),
     )
     monkeypatch.setitem(

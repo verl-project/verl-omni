@@ -325,7 +325,7 @@ class OmniAgentLoopWorkerTQImpl(OmniAgentLoopMixin, _AgentLoopWorkerTQImpl):
         ``None`` or at least the unique sample count, returns *all* unique indices so
         ``_run_prompt`` flips the parent's hardcoded ``trace=False`` to ``True``.
         """
-        from verl.utils.rollout_trace import RolloutTraceConfig
+        from verl.utils.logger.rollout_trace import RolloutTraceConfig
 
         if RolloutTraceConfig.get_backend() is None:
             return None

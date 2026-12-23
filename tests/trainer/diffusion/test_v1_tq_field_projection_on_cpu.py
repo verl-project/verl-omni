@@ -27,6 +27,7 @@ from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, previews_from_bat
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_FIELD_PREFIX
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloader
 
 
 def _stub_tq_stored_fields(monkeypatch, field_names):
@@ -225,7 +226,7 @@ def test_canonicalize_passthrough_for_singleton_batches():
 
 
 def test_fetch_one_gen_batch_stamps_monotonic_gen_batch_seq():
-    trainer = SimpleNamespace(
+    actor = SimpleNamespace(
         train_dataloader_it=iter(
             [
                 {"raw_prompt": np.array(["p0", "p1"], dtype=object)},
@@ -235,8 +236,8 @@ def test_fetch_one_gen_batch_stamps_monotonic_gen_batch_seq():
         _gen_batch_seq=0,
     )
 
-    first = trainer_base_module.PolicyGradientDiffusionTrainerV1._fetch_one_gen_batch(trainer)
-    second = trainer_base_module.PolicyGradientDiffusionTrainerV1._fetch_one_gen_batch(trainer)
+    first = DiffusionStreamingDataloader._fetch_one_gen_batch(actor)
+    second = DiffusionStreamingDataloader._fetch_one_gen_batch(actor)
 
     # index stays batch-local (v0 seed semantics); gen_batch_seq is unique per
     # generation batch so (gen_batch_seq, index) identifies every prompt.
@@ -248,9 +249,12 @@ def test_fetch_one_gen_batch_stamps_monotonic_gen_batch_seq():
 
 @pytest.mark.parametrize("gen_batch_size", [1, 2])
 def test_next_train_batch_rollout_seed_index_is_unique_within_a_step(gen_batch_size):
-    cls = trainer_base_module.PolicyGradientDiffusionTrainerV1
-    trainer = SimpleNamespace(
-        config=OmegaConf.create({"data": {"train_batch_size": 2}, "actor_rollout_ref": {"rollout": {"seed": 7}}}),
+    cls = DiffusionStreamingDataloader
+    train_batch_size = 2
+    actor = SimpleNamespace(
+        config=OmegaConf.create(
+            {"data": {"train_batch_size": train_batch_size}, "actor_rollout_ref": {"rollout": {"seed": 7}}}
+        ),
         train_dataloader_it=iter(
             [{"raw_prompt": np.array([f"p{i}_{j}" for j in range(gen_batch_size)], dtype=object)} for i in range(5)]
         ),
@@ -260,14 +264,15 @@ def test_next_train_batch_rollout_seed_index_is_unique_within_a_step(gen_batch_s
         _rollout_seed_next_index=0,
         global_steps=3,
     )
-    trainer._generation_batch_size = MethodType(cls._generation_batch_size, trainer)
-    trainer._fetch_one_gen_batch = MethodType(cls._fetch_one_gen_batch, trainer)
-    trainer._assign_rollout_seed = MethodType(cls._assign_rollout_seed, trainer)
+    # _build_train_dataloader caches the generation batch size on the actor.
+    actor.gen_batch_size = cls._generation_batch_size(actor)
+    actor._fetch_one_gen_batch = MethodType(cls._fetch_one_gen_batch, actor)
+    actor._assign_rollout_seed = MethodType(cls._assign_rollout_seed, actor)
 
-    first = cls._next_train_batch(trainer)
-    refill = cls._next_train_batch(trainer, gen_batch_size)
-    trainer.global_steps = 4
-    next_step = cls._next_train_batch(trainer)
+    first = cls._next_train_batch(actor, train_batch_size)
+    refill = cls._next_train_batch(actor, gen_batch_size)
+    actor.global_steps = 4
+    next_step = cls._next_train_batch(actor, train_batch_size)
 
     # ``index`` restarts per generation batch; the seed position must not repeat
     # within a step (multi-batch fetches and same-step refills) and restarts with
@@ -283,19 +288,22 @@ def test_next_train_batch_rollout_seed_index_is_unique_within_a_step(gen_batch_s
 
 
 def test_next_train_batch_without_rollout_seed_stays_unseeded():
-    cls = trainer_base_module.PolicyGradientDiffusionTrainerV1
-    trainer = SimpleNamespace(
-        config=OmegaConf.create({"data": {"train_batch_size": 2}, "actor_rollout_ref": {"rollout": {"seed": None}}}),
+    cls = DiffusionStreamingDataloader
+    train_batch_size = 2
+    actor = SimpleNamespace(
+        config=OmegaConf.create(
+            {"data": {"train_batch_size": train_batch_size}, "actor_rollout_ref": {"rollout": {"seed": None}}}
+        ),
         train_dataloader_it=iter([{"raw_prompt": np.array(["p0", "p1"], dtype=object)}]),
         _gen_batch_seq=0,
-        _effective_generation_batch_size=2,
+        _effective_generation_batch_size=train_batch_size,
         global_steps=3,
     )
-    trainer._generation_batch_size = MethodType(cls._generation_batch_size, trainer)
-    trainer._fetch_one_gen_batch = MethodType(cls._fetch_one_gen_batch, trainer)
-    trainer._assign_rollout_seed = MethodType(cls._assign_rollout_seed, trainer)
+    actor.gen_batch_size = cls._generation_batch_size(actor)
+    actor._fetch_one_gen_batch = MethodType(cls._fetch_one_gen_batch, actor)
+    actor._assign_rollout_seed = MethodType(cls._assign_rollout_seed, actor)
 
-    batch = cls._next_train_batch(trainer)
+    batch = cls._next_train_batch(actor, train_batch_size)
 
     assert "rollout_seed" not in batch.keys()
     assert "rollout_seed_index" not in batch.keys()

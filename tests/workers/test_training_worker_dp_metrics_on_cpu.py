@@ -18,10 +18,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import DistProfiler
-from verl.utils.py_functional import append_to_dict
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, _aggregate_dp_metrics

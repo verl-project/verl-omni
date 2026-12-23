@@ -33,7 +33,7 @@ import torch
 import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.single_controller.ray import (
@@ -45,13 +45,13 @@ from verl.single_controller.ray import (
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
+from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
-from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 from verl_omni.trainer.distillation.self_distillation import (
@@ -74,6 +74,7 @@ from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 __all__ = ["OmniPPOTrainer"]
 
@@ -208,10 +209,10 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     def _profile_worker_roles(self) -> set[str]:
         return {role for role, _, _ in self._profile_worker_groups()}
 
-    def fit(self, agent_loop_manager: Any) -> Any:
+    def fit(self, streaming_dataloader: Any) -> Any:
         """Close continuous windows if training exits between steps."""
         try:
-            return super().fit(agent_loop_manager)
+            return super().fit(streaming_dataloader)
         finally:
             self._cleanup_active_profiling()
 
@@ -303,9 +304,15 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             self._cleanup_active_profiling()
 
     def _compute_metrics(
-        self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
+        self,
+        batch: Any,
+        metric_data: dict[str, Any],
+        metrics: dict[str, Any],
+        timing_raw: dict[str, Any],
+        global_steps: int,
+        epoch: int,
     ) -> None:
-        super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
+        super()._compute_metrics(batch, metric_data, metrics, timing_raw, global_steps, epoch)
         report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
         controller = self._perf_profiler_controller
         if controller is not None and controller.on_step_metrics(
@@ -398,9 +405,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
                 "Use omni_sync."
             )
         self_cfg = self.distillation_config.self_teacher
-        is_separate_async = (
-            trainer_mode == "omni_separate_async" or getattr(self, "standalone_server_manager", None) is not None
-        )
+        is_separate_async = self._is_separate_async()
         if self_cfg.teacher_source == "ema":
             if is_separate_async:
                 raise NotImplementedError(
@@ -554,6 +559,11 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
+        # 4. Create the rollout manager: one actor that owns every rollout pool and routes
+        # requests to them, created before the trainer so a pool can start while it initializes.
+        self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
+        pending_pools = list(self._start_pools_before_trainer_init())
+
         # DIFF vs upstream: one disjoint sub-range of ray_master_port_range per group.
         pools = [(pool, class_dict) for pool, class_dict in self.resource_pool_to_cls.items() if class_dict]
         master_port_range = OmegaConf.select(self.config.trainer, "ray_master_port_range")
@@ -608,39 +618,52 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         # 8. initialize teacher loop manager
         self._init_teacher_loop_manager()
 
-        # 9. initialize agent loop manager
-        # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with actor_rollout_ref.hybrid_engine=False)
-        # set ``self._enable_hybrid_replicas = False`` before super()._setup();
-        # they get an empty manager here and serve rollout from their
-        # standalone replicas only.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            self.llm_server_manager: LLMServerManager = LLMServerManager.create(
-                config=self.config,
-                worker_group=self.actor_rollout_wg,
-                rollout_resource_pool=actor_rollout_resource_pool,
-            )
-        else:
-            self.llm_server_manager = LLMServerManager.create_empty(config=self.config)
+        # 9. start the pools that need neither the hybrid pool nor the checkpoint, then the
+        # hybrid pool and the checkpoint manager over it
+        self._init_hybrid_pool_and_checkpoint_manager(actor_rollout_resource_pool, pending_pools)
 
-        # 10. initialize checkpoint engine manager
-        checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        checkpoint_engine_config.backend = "naive"
-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-            config=checkpoint_engine_config,
-            actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
-        )
-        logger.info("checkpoint engine manager initialized")
-
-        # sleep all replicas to load checkpoint
-        self.checkpoint_manager.sleep_replicas()
+        # Put the hybrid engines to sleep to free their memory for the checkpoint.
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
         # DIFF vs upstream: seed the EMA self-teacher adapter from default before checkpoint resume.
         if self._uses_ema_self_teacher():
             self.actor_rollout_wg.copy_adapter(source="default", target="ema")
         self._load_checkpoint()
+        ray.get(pending_pools)
 
         logger.info("all initialize finished, ready to fit")
+
+    def _init_hybrid_pool_and_checkpoint_manager(self, actor_rollout_resource_pool, pending_pools: list) -> None:
+        """Start the remaining rollout pools and the checkpoint manager over the hybrid pool."""
+        pending_pools += self._start_pools_before_checkpoint()
+        checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+        checkpoint_engine_config.backend = "naive"
+        # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
+        # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
+        if getattr(self, "_enable_hybrid_replicas", True):
+            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
+            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+            waiting = [hybrid_pool, *pending_pools]
+            while hybrid_pool in waiting:
+                ready, waiting = ray.wait(waiting, num_returns=1)
+                ray.get(ready)
+            # A pool that failed by now is reported before the checkpoint loads; the others
+            # are waited for once it is loaded.
+            if pending_pools:
+                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                config=checkpoint_engine_config,
+                actor_wg=self.actor_rollout_wg,
+                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+            )
+            logger.info("checkpoint engine manager initialized")
+        else:
+            # Nothing on the training side receives weights.
+            self.checkpoint_manager = None
+            logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
     def _ensure_teacher_unembeds(self) -> None:
         """Load teacher lm_head unembedding matrices onto actor workers once for nitrobrew."""
@@ -770,16 +793,18 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             )
         return raw_prompts[index]
 
+    def _is_separate_async(self) -> bool:
+        """Separate-async trainers serve rollout from a standalone pool that never sleeps."""
+        return isinstance(self, PPOTrainerSeparateAsync)
+
     def _get_self_teacher_llm_client(self):
         """Return an ``LLMServerClient`` that forwards ``prompt_ids`` and ``prompt_logprobs``.
 
-        In ``omni_separate_async``, ``get_llm_client()`` returns
-        ``FullyAsyncLLMServerClient``, whose ``generate()`` drops prompt-logprob
-        ``extra_fields``; request the base client from ``standalone_server_manager``.
+        ``PPOTrainerSeparateAsync.get_llm_client()`` returns ``FullyAsyncLLMServerClient``, whose
+        ``generate()`` drops prompt-logprob ``extra_fields``; request the base client instead.
         """
-        standalone_mgr = getattr(self, "standalone_server_manager", None)
-        if standalone_mgr is not None:
-            return standalone_mgr.get_client()
+        if self._is_separate_async():
+            return LLMServerManager.build_client(self.llm_server_manager, self.config)
         return self.get_llm_client()
 
     def _wake_colocated_rollout_replicas(self) -> None:
@@ -797,7 +822,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         replicas_asleep: bool = False,
     ) -> tuple[list, bool]:
         """Run self-teacher scoring and return ``(results, replicas_awake_after)``."""
-        is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        is_separate_async = self._is_separate_async()
         if not has_any_teacher_query:
             return asyncio.run(score_all_coro()), not replicas_asleep
 
@@ -1014,7 +1039,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if not is_self_distillation_enabled(getattr(self, "distillation_config", None)):
             return super()._step_once(metrics, timing_raw, sample_batch_size)
 
-        is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        is_separate_async = self._is_separate_async()
         colocated_rm = self.reward_loop_manager.reward_loop_worker_handles is None
 
         # 1. sample batch from replay buffer
@@ -1022,10 +1047,8 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         # the async reward loop already populated rm_scores and rollout replicas are awake.
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
-            batch, off_policy_metrics = self.replay_buffer.sample(
-                global_steps=self.global_steps,
-                partition_id="train",
-                batch_size=sample_batch_size,
+            batch, off_policy_metrics, _ = ray.get(
+                self.streaming_dataloader.sample.remote(self.global_steps, sample_batch_size, "train")
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature

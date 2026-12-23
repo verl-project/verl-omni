@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 from omegaconf import OmegaConf
-from verl.utils.device import get_visible_devices_keyword
+from verl.utils.distributed.device import get_visible_devices_keyword
 from verl.workers.rollout import utils as verl_rollout_utils
 from vllm_omni.config.stage_config import StageExecutionType
 
@@ -98,6 +98,8 @@ def test_sp_does_not_require_a_verl_patch(monkeypatch):
 @pytest.mark.parametrize("tp,usp,ring", [(2, 1, 1), (1, 4, 1), (2, 2, 1), (1, 1, 4), (1, 8, 1)])
 @pytest.mark.parametrize("standalone", [False, True])
 async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, standalone):
+    from verl.workers.rollout.llm_server import LLMServerManager
+
     from verl_omni.workers.rollout import replica as replica_module
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniReplica
 
@@ -106,10 +108,9 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
             self._server_handle = f"handle-{self.replica_rank}"
             self._server_address = f"address-{self.replica_rank}"
 
-        async def init_standalone(self):
-            # No Ray cluster: record the resource shape consumed by the inherited method.
+        async def prepare_standalone(self, resource_pool=None):
+            # No Ray cluster: record the resource shape the inherited method would reserve.
             self.resource_shape = [self.gpus_per_replica_node] * self.nnodes
-            await self.launch_servers()
 
     rollout = OmegaConf.create(
         {
@@ -125,21 +126,25 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
             "disable_log_stats": True,
             "prometheus": {"enable": False},
             "disaggregation": {"enabled": False},
+            "trace": {"enable_otel": False},
             "engine_kwargs": {},
         }
     )
     workers = list(range(8))
-    group = None if standalone else SimpleNamespace(world_size=8, workers=workers)
     manager = replica_module.DiffusionLLMServerManager(
-        SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None)),
-        worker_group=group,
+        SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None))
     )
     manager.rollout_replica_class = RecordingReplica
-    monkeypatch.setattr(replica_module.RLInsightLogger, "enabled", lambda: False)
-    await manager._initialize_llm_servers()
+    await manager._init_global_load_balancer()
     width = tp * usp * ring
-    assert len(manager.get_replicas()) == 8 // width
-    for rank, replica in enumerate(manager.get_replicas()):
+    if standalone:
+        assert await manager.init_standalone_pool() == 8 // width
+        pool = manager._pools[LLMServerManager.STANDALONE_POOL]
+    else:
+        assert await manager.init_hybrid_pool(worker_handles=workers) == 8 // width
+        pool = manager._pools[LLMServerManager.HYBRID_POOL]
+    assert len(pool.replicas) == 8 // width
+    for rank, replica in enumerate(pool.replicas):
         assert replica.world_size == width
         assert replica.config.tensor_model_parallel_size == tp
         assert replica.nnodes == max(1, width // 4)
@@ -147,8 +152,9 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
             assert sum(replica.resource_shape) == width
         else:
             assert replica.workers == workers[rank * width : (rank + 1) * width]
-    assert len(manager.server_handles) == len(manager.server_addresses) == 8 // width
-    configs = [replica.config for replica in manager.get_replicas()]
+    assert pool.server_handles == [f"handle-{rank}" for rank in range(8 // width)]
+    assert await manager.get_addresses() == [f"address-{rank}" for rank in range(8 // width)]
+    configs = [replica.config for replica in pool.replicas]
     assert len({id(config) for config in configs}) == len(configs)
     configs[0].engine_kwargs["replica_local"] = True
     assert "replica_local" not in rollout.engine_kwargs
@@ -159,7 +165,7 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
 @pytest.mark.parametrize("explicit_replica", [-1, 5])
 def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, explicit_replica):
     import verl.workers.rollout.base as base
-    import verl.workers.rollout.vllm_rollout.vllm_rollout as upstream
+    import verl.workers.rollout.vllm.vllm_rollout as upstream
 
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniServerAdapter
 
@@ -186,32 +192,30 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
         assert adapter.zmq_handle == f"ipc:///tmp/rl-colocate-zmq-test-replica-{replica_rank}-rank-{local % 4}.sock"
 
 
-async def test_sp_one_manager_delegates(monkeypatch):
-    from verl.workers.rollout.llm_server import LLMServerManager
-
-    from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
-
-    original = AsyncMock()
-    monkeypatch.setattr(LLMServerManager, "_initialize_llm_servers", original)
-    manager = object.__new__(DiffusionLLMServerManager)
-    manager._load_balancer_cls = None
-    manager.rollout_config = DiffusionRolloutConfig()
-    await manager._initialize_llm_servers(start_rank=3)
-    original.assert_awaited_once_with(start_rank=3)
-
-
 async def test_sp_pool_divisibility_fails_before_launch():
     from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
 
     rollout = DiffusionRolloutConfig(name="vllm_omni", tensor_model_parallel_size=1, ulysses_degree=4)
-    manager = DiffusionLLMServerManager(
-        SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None)),
-        worker_group=SimpleNamespace(world_size=6),
-    )
+    manager = DiffusionLLMServerManager(SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None)))
+    await manager._init_global_load_balancer()
     manager.rollout_replica_class = Mock(side_effect=AssertionError("must not launch"))
-    with pytest.raises(ValueError, match="divisible"):
-        await manager._initialize_llm_servers()
+    with pytest.raises(ValueError, match="multiple of the replica world size 4"):
+        await manager.init_hybrid_pool(worker_handles=list(range(6)))
     manager.rollout_replica_class.assert_not_called()
+
+
+def test_sp_one_replica_world_size_matches_verl():
+    from verl.workers.rollout.llm_server import LLMServerManager
+
+    from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
+
+    rollout = DiffusionRolloutConfig(name="vllm_omni", tensor_model_parallel_size=2, data_parallel_size=2)
+    assert DiffusionLLMServerManager.replica_world_size(rollout) == LLMServerManager.replica_world_size(rollout) == 4
+    assert DiffusionLLMServerManager.replica_world_size(OmegaConf.create(rollout)) == 4
+    # The hook adds the SP footprint verl's own sizing leaves out.
+    sp = DiffusionRolloutConfig(name="vllm_omni", tensor_model_parallel_size=1, ulysses_degree=4)
+    assert LLMServerManager.replica_world_size(sp) == 1
+    assert DiffusionLLMServerManager.replica_world_size(sp) == 4
 
 
 @pytest.mark.parametrize(
@@ -270,7 +274,7 @@ def test_http_profiler_uses_sp_footprint(monkeypatch):
 )
 @pytest.mark.parametrize("start_rank", [None, 5])
 @pytest.mark.parametrize("fail_init", [False, True])
-async def test_manager_start_rank_and_metrics_match_pinned_lifecycle(
+async def test_manager_pools_match_verl_lifecycle_with_sp_footprint(
     monkeypatch, standalone, prometheus_enabled, insight_enabled, start_rank, fail_init
 ):
     from verl.workers.config.rollout import PrometheusConfig
@@ -279,11 +283,12 @@ async def test_manager_start_rank_and_metrics_match_pinned_lifecycle(
     from verl_omni.workers.rollout import replica as replica_module
 
     trace = Mock()
-    monkeypatch.setattr(replica_module, "update_prometheus_config", trace.prometheus)
-    monkeypatch.setattr(upstream, "update_prometheus_config", trace.prometheus)
-    monkeypatch.setattr(replica_module.RLInsightLogger, "enabled", lambda: insight_enabled)
-    monkeypatch.setattr(replica_module.RLInsightLogger, "register_rollout_metrics", trace.insight)
-    group = None if standalone else SimpleNamespace(world_size=8, workers=list(range(8)))
+    trace.prometheus = AsyncMock()
+    # Both pools register metrics through verl's pool commit.
+    monkeypatch.setattr(upstream, "update_prometheus_config_async", trace.prometheus)
+    monkeypatch.setattr(upstream.RLInsightLogger, "enabled", lambda: insight_enabled)
+    monkeypatch.setattr(upstream.RLInsightLogger, "register_rollout_metrics", trace.insight)
+    workers = list(range(8))
     results = []
     for manager_class, tp, usp in ((upstream.LLMServerManager, 4, 1), (replica_module.DiffusionLLMServerManager, 1, 4)):
         rollout = DiffusionRolloutConfig(
@@ -296,7 +301,11 @@ async def test_manager_start_rank_and_metrics_match_pinned_lifecycle(
             prometheus=PrometheusConfig(enable=prometheus_enabled),
         )
         cfg = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=rollout, model=None))
-        manager = manager_class(cfg, worker_group=group, start_rank=3)
+        manager = manager_class(cfg)
+        await manager._init_global_load_balancer()
+
+        async def noop(*args):
+            return None
 
         def make_replica(*, replica_rank, config, model_config, gpus_per_node, expected_config=rollout):
             trace.construct(replica_rank, config is expected_config, model_config, gpus_per_node)
@@ -308,29 +317,40 @@ async def test_manager_start_rank_and_metrics_match_pinned_lifecycle(
 
             return SimpleNamespace(
                 replica_rank=replica_rank,
-                init_standalone=init,
                 init_hybrid=init,
+                prepare_standalone=noop,
+                launch_servers=init,
+                release_standalone_resources=noop,
+                get_request_server_endpoints=lambda: [(f"a{replica_rank}", f"h{replica_rank}")],
+                get_metrics_server_endpoints=lambda: [(f"a{replica_rank}", {"replica": replica_rank})],
                 _server_handle=f"h{replica_rank}",
                 _server_address=f"a{replica_rank}",
             )
 
         manager.rollout_replica_class = make_replica
+        if standalone:
+            request = manager.init_standalone_pool(start_rank=start_rank)
+        else:
+            request = manager.init_hybrid_pool(worker_handles=workers)
         if fail_init:
             with pytest.raises(RuntimeError, match="launch failed"):
-                await manager._initialize_llm_servers(start_rank=start_rank)
+                await request
             trace.prometheus.assert_not_called()
             trace.insight.assert_not_called()
         else:
-            await manager._initialize_llm_servers(start_rank=start_rank)
-            first = 3 if start_rank is None else start_rank
-            assert [r.replica_rank for r in manager.get_replicas()] == [first, first + 1]
-            assert manager.server_handles == [f"h{first}", f"h{first + 1}"]
-            assert manager.server_addresses == [f"a{first}", f"a{first + 1}"]
+            assert await request == 2
+            first = (0 if start_rank is None else start_rank) if standalone else 0
+            pool = manager._pools[
+                upstream.LLMServerManager.STANDALONE_POOL if standalone else upstream.LLMServerManager.HYBRID_POOL
+            ]
+            assert [r.replica_rank for r in pool.replicas] == [first, first + 1]
+            assert pool.server_handles == [f"h{first}", f"h{first + 1}"]
+            assert pool.server_addresses == [f"a{first}", f"a{first + 1}"]
             if prometheus_enabled:
-                trace.prometheus.assert_called_once_with(rollout.prometheus, manager.server_addresses, "vllm_omni")
+                trace.prometheus.assert_called_once_with(rollout.prometheus, pool.server_addresses, "vllm_omni")
             if insight_enabled:
                 trace.insight.assert_called_once_with(
-                    manager.server_addresses, "vllm_omni", labels=[{"replica": first}, {"replica": first + 1}]
+                    pool.server_addresses, "vllm_omni", labels=[{"replica": first}, {"replica": first + 1}]
                 )
         results.append(list(trace.mock_calls))
         trace.reset_mock()
@@ -344,7 +364,7 @@ async def test_inherited_standalone_allocates_all_sp_ranks(monkeypatch):
 
     config = DiffusionRolloutConfig(name="vllm_omni", tensor_model_parallel_size=1, ulysses_degree=8)
     replica = vLLMOmniReplica(2, config, None, gpus_per_node=4)
-    pool = object()
+    pool = SimpleNamespace(pgs=["pg"])  # placement groups already reserved
     pool_manager = Mock(
         return_value=SimpleNamespace(
             create_resource_pool=Mock(),
@@ -355,6 +375,18 @@ async def test_inherited_standalone_allocates_all_sp_ranks(monkeypatch):
     monkeypatch.setattr(upstream, "ResourcePoolManager", pool_manager)
     monkeypatch.setattr(upstream, "RayWorkerGroup", worker_group)
     monkeypatch.setattr(upstream, "get_device_name", lambda: "cpu")
+
+    def master_addr_port():
+        async def resolve():
+            return "addr", 1234
+
+        return resolve()
+
+    monkeypatch.setattr(
+        upstream,
+        "get_master_addr_port",
+        SimpleNamespace(options=lambda **kwargs: SimpleNamespace(remote=master_addr_port)),
+    )
     replica.get_ray_class_with_init_args = Mock(return_value="worker-class")
     replica.launch_servers = AsyncMock()
     await replica.init_standalone()
@@ -366,7 +398,7 @@ async def test_inherited_standalone_allocates_all_sp_ranks(monkeypatch):
 
 def test_ar_adapter_keeps_parent_state(monkeypatch):
     import verl.workers.rollout.base as base
-    import verl.workers.rollout.vllm_rollout.vllm_rollout as upstream
+    import verl.workers.rollout.vllm.vllm_rollout as upstream
     from verl.workers.config import RolloutConfig
 
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniServerAdapter
@@ -390,6 +422,37 @@ def test_diffusion_trainers_select_local_manager(module_name):
 
     trainer = importlib.import_module(f"verl_omni.trainer.diffusion.{module_name}")
     assert trainer.LLMServerManager is DiffusionLLMServerManager
+
+
+def test_manager_classes_live_in_the_module_that_registers_the_vllm_omni_replica():
+    from verl.workers.rollout.llm_server import LLMServerManager
+    from verl.workers.rollout.replica import get_rollout_replica_class
+
+    from verl_omni.workers.rollout import replica as replica_module
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniReplica
+
+    # verl creates the manager as a Ray actor, which unpickles the class by reference: only a
+    # class defined in the registering module makes that actor import it and resolve "vllm_omni".
+    for manager_class in (replica_module.OmniLLMServerManager, replica_module.DiffusionLLMServerManager):
+        assert manager_class.__module__ == replica_module.__name__
+    assert get_rollout_replica_class("vllm_omni") is vLLMOmniReplica
+    inherited = replica_module.OmniLLMServerManager
+    for name in ("STANDALONE_POOL", "HYBRID_POOL"):
+        assert getattr(inherited, name) is getattr(LLMServerManager, name)
+    # Classmethods bind on every access; the functions are verl's and none is overridden.
+    for name in ("create", "build_client"):
+        assert name not in inherited.__dict__
+        assert getattr(inherited, name).__func__ is getattr(LLMServerManager, name).__func__
+
+
+@pytest.mark.parametrize("module_name", ["trainer_base", "ray_omni_trainer_separate_async"])
+def test_omni_trainers_select_local_manager(module_name):
+    import importlib
+
+    from verl_omni.workers.rollout.replica import OmniLLMServerManager
+
+    trainer = importlib.import_module(f"verl_omni.trainer.omni.{module_name}")
+    assert trainer.LLMServerManager is OmniLLMServerManager
 
 
 def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
@@ -448,27 +511,47 @@ def test_deploy_config_omits_expert_parallel_by_default(monkeypatch):
 @pytest.mark.parametrize("full_determinism", [False, True])
 async def test_manager_preserves_configured_routing_behavior(monkeypatch, full_determinism):
     from verl.workers.rollout import router as router_module
-    from verl.workers.rollout.llm_server import LLMServerManager
 
+    from verl_omni.workers.rollout.diffusion_llm_server import PausableRequestLoadBalancer
     from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
 
     manager = object.__new__(DiffusionLLMServerManager)
     manager.rollout_config = OmegaConf.create({"full_determinism": full_determinism})
-    manager._load_balancer_cls = None
-    monkeypatch.setattr(LLMServerManager, "_initialize_llm_servers", AsyncMock())
-    await manager._initialize_llm_servers()
-    manager.server_addresses = ["first", "second"]
-    manager.server_handles = ["first handle", "second handle"]
-    monkeypatch.setattr(router_module.ray, "remote", lambda cls: SimpleNamespace(remote=lambda **kwargs: cls(**kwargs)))
+    manager._load_balancer_cls = PausableRequestLoadBalancer  # the constructor's default
+    manager._router_config = None
+    await manager._init_global_load_balancer()
+    # Embedded as a plain object, not a Ray actor, and the flag reaches the subclass.
+    assert type(manager.global_load_balancer) is PausableRequestLoadBalancer
+    assert manager.global_load_balancer._full_determinism is full_determinism
+    assert manager._release_takes_request_id is False
+    manager.global_load_balancer.add_servers({"first": "first handle", "second": "second handle"})
     request_id = "new request"
-    hashed = manager.server_addresses[hash(request_id) % 2]
-    other = manager.server_addresses[1 - manager.server_addresses.index(hashed)]
+    hashed = ["first", "second"][hash(request_id) % 2]
+    other = ["first", "second"][1 - ["first", "second"].index(hashed)]
     choose = Mock(return_value=other)
     monkeypatch.setattr(router_module.random, "choice", choose)
-    await manager._init_global_load_balancer()
-    selected, _ = manager.global_load_balancer.acquire_server(request_id)
-    assert selected == (hashed if full_determinism else other)
+    selected, handle = manager.global_load_balancer.acquire_server(request_id)
+    assert (selected, handle) == (
+        (hashed, {"first": "first handle", "second": "second handle"}[hashed])
+        if full_determinism
+        else (other, {"first": "first handle", "second": "second handle"}[other])
+    )
     if full_determinism:
         choose.assert_not_called()
     else:
         choose.assert_called_once()
+
+
+async def test_manager_delegates_an_explicit_balancer_class_to_verl(monkeypatch):
+    from verl.workers.rollout.router import GlobalRequestLoadBalancer
+
+    from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
+
+    manager = object.__new__(DiffusionLLMServerManager)
+    manager.rollout_config = OmegaConf.create({"full_determinism": True})
+    manager._load_balancer_cls = GlobalRequestLoadBalancer
+    manager._router_config = None
+    await manager._init_global_load_balancer()
+    assert type(manager.global_load_balancer) is GlobalRequestLoadBalancer
+    assert manager.global_load_balancer._full_determinism is True
+    assert manager._release_takes_request_id is False

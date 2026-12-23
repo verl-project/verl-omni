@@ -22,8 +22,8 @@ import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.ltx2_omni_nft.diffusers_training_adapter import LTX23OmniNFT, _gradient_checkpointing_with_cast
 from verl_omni.pipelines.model_base import DiffusionModelBase

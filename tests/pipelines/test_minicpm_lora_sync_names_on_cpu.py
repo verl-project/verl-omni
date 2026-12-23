@@ -31,7 +31,7 @@ import torch
 from peft import LoraConfig, inject_adapter_in_model
 from peft.utils.save_and_load import get_peft_model_state_dict
 from transformers import Qwen3Config, Qwen3ForCausalLM
-from verl.utils.model import convert_weight_keys
+from verl.utils.tensor.model import convert_weight_keys
 from vllm.lora.utils import parse_fine_tuned_lora_name
 
 # The recipe's regex keeps LoRA off the frozen towers (they carry q_proj too).
