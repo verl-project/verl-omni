@@ -62,6 +62,22 @@ def _source_config(**overrides) -> dict:
             "patch_size": 14,
         },
         "auto_map": {"AutoModel": "modeling_minicpmo.MiniCPMO"},
+        "tts_config": {
+            "hidden_size": 768,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 20,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 12,
+            "max_position_embeddings": 4096,
+            "num_audio_tokens": 6562,
+            "num_text_tokens": 152064,
+            "num_vq": 1,
+            "llm_dim": 4096,
+            "llm_hidden_size": 4096,
+            "audio_bos_token_id": 151687,
+            "text_eos_token_id": 151692,
+            "normalize_projected_hidden": True,
+        },
     }
     for key, value in overrides.items():
         if isinstance(value, dict) and isinstance(config.get(key), dict):
@@ -132,3 +148,150 @@ def test_shrink_fails_closed_on_missing_source_keys():
     del config["audio_config"]["encoder_ffn_dim"]
     with pytest.raises(KeyError, match="encoder_ffn_dim"):
         builder._shrink_config(config)
+
+
+def test_thinker_shrink_leaves_the_tts_stage_unbuilt_and_untouched():
+    builder = _load_builder()
+
+    config = builder._shrink_config(_source_config())
+
+    assert config["init_tts"] is False
+    assert config["tts_config"] == _source_config()["tts_config"]
+
+
+def test_talker_shrink_builds_the_tts_stage_at_the_thinker_width():
+    builder = _load_builder()
+
+    config = builder._shrink_config(_source_config(), "talker")
+
+    assert config["init_tts"] is True
+    # The thinker towers shrink exactly as in the thinker variant; the talker
+    # shrinks to the same width, and projector_semantic's input (llm_dim)
+    # follows the thinker hidden size it consumes.
+    assert config["hidden_size"] == 256
+    tts = config["tts_config"]
+    assert tts["hidden_size"] == 256
+    assert tts["llm_dim"] == config["hidden_size"]
+    assert tts["intermediate_size"] == 512
+    assert tts["num_hidden_layers"] == 2
+    assert (tts["num_attention_heads"], tts["num_key_value_heads"]) == (4, 2)
+    # Codec/text tables stay at the source values: the engine samples the
+    # production codec vocabulary and emb_text must index every thinker token.
+    assert tts["num_audio_tokens"] == 6562
+    assert tts["num_vq"] == 1
+    assert tts["num_text_tokens"] == 152064
+    assert tts["max_position_embeddings"] == 4096
+    assert tts["audio_bos_token_id"] == 151687
+    # The thinker table is not mutated by the talker overlay.
+    assert builder._overrides_for("thinker")["init_tts"] is False
+    assert _source_config()["tts_config"]["hidden_size"] == 768
+    with pytest.raises(ValueError, match="Unknown MiniCPM-o tiny variant"):
+        builder._overrides_for("duplex")
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"llm_dim": 4096}, "must equal hidden_size"),
+        ({"num_attention_heads": 3}, "divisible by num_attention_heads"),
+        ({"num_key_value_heads": 3}, "num_key_value_heads"),
+        ({"num_vq": 2}, "num_vq"),
+        ({"num_text_tokens": 1000}, "num_text_tokens"),
+    ],
+)
+def test_talker_validate_rejects_invariant_violations(override, match):
+    """The talker invariants gate the finished config, not just the source."""
+    builder = _load_builder()
+
+    config = builder._shrink_config(_source_config(), "talker")
+    config["tts_config"].update(override)
+
+    with pytest.raises(ValueError, match=match):
+        builder._validate_tiny_config(config)
+
+
+def test_talker_shrink_fails_closed_on_missing_tts_keys():
+    builder = _load_builder()
+
+    config = _source_config()
+    del config["tts_config"]["llm_dim"]
+    with pytest.raises(KeyError, match="llm_dim"):
+        builder._shrink_config(config, "talker")
+
+
+_TTS_TENSORS = (
+    "tts.model.layers.0.self_attn.q_proj.weight",
+    "tts.emb_text.weight",
+    "tts.emb_code.0.weight",
+    "tts.head_code.0.weight_g",
+    "tts.projector_semantic.linear1.weight",
+    "tts.projector_spk.linear1.weight",
+)
+_TTS_MODULES = ("tts.model", "tts.emb_text", "tts.emb_code", "tts.head_code", "tts.projector_semantic")
+_THINKER_TENSORS = (
+    "llm.embed_tokens.weight",
+    "vpm.embeddings.class_embedding",
+    "apm.encoder.layers.0.self_attn.k_proj.weight",
+)
+
+
+@pytest.mark.parametrize("missing", range(len(_TTS_MODULES)), ids=_TTS_MODULES)
+def test_validate_tts_tensors_requires_every_module_the_adapter_reaches(missing):
+    builder = _load_builder()
+    tensors = list(_THINKER_TENSORS) + [name for index, name in enumerate(_TTS_TENSORS) if index != missing]
+
+    with pytest.raises(ValueError, match="missing"):
+        builder._validate_tts_tensors(tensors, init_tts=True)
+
+    builder._validate_tts_tensors(list(_THINKER_TENSORS) + list(_TTS_TENSORS), init_tts=True)
+
+
+def test_validate_tts_tensors_forbids_the_stage_in_the_thinker_checkpoint():
+    builder = _load_builder()
+
+    builder._validate_tts_tensors(list(_THINKER_TENSORS), init_tts=False)
+    with pytest.raises(ValueError, match="must not carry TTS"):
+        builder._validate_tts_tensors(list(_THINKER_TENSORS) + list(_TTS_TENSORS), init_tts=False)
+
+
+def test_saved_tensor_names_reads_the_single_file_and_the_shard_index(tmp_path):
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+
+    builder = _load_builder()
+
+    save_file(
+        {"tts.emb_text.weight": torch.zeros(1), "llm.embed_tokens.weight": torch.zeros(1)},
+        tmp_path / "model.safetensors",
+    )
+    assert builder._saved_tensor_names(str(tmp_path)) == ["llm.embed_tokens.weight", "tts.emb_text.weight"]
+
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {_TTS_TENSORS[0]: "model-00001-of-00002.safetensors"}}))
+    assert builder._saved_tensor_names(str(tmp_path)) == [_TTS_TENSORS[0]]
+
+
+def test_checkpoint_is_complete_requires_the_tts_stage_only_for_the_talker_variant(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    builder = _load_builder()
+    tmp_path.joinpath("config.json").write_text('{"init_tts": true}', encoding="utf-8")
+    assert builder._checkpoint_is_complete(tmp_path) is False
+
+    save_file({name: torch.zeros(1) for name in _THINKER_TENSORS}, tmp_path / "model.safetensors")
+
+    # The thinker predicate is the base one: weights plus a JSON-object config.
+    assert builder._checkpoint_is_complete(tmp_path) is True
+    assert builder._checkpoint_is_complete(tmp_path, "thinker") is True
+    # The same directory is no talker checkpoint: the adapter cannot load the stage.
+    assert builder._checkpoint_is_complete(tmp_path, "talker") is False
+
+    save_file({name: torch.zeros(1) for name in (*_THINKER_TENSORS, *_TTS_TENSORS)}, tmp_path / "model.safetensors")
+    assert builder._checkpoint_is_complete(tmp_path, "talker") is True
+
+    # A malformed weight file is fail-closed for the talker, never an error.
+    (tmp_path / "model.safetensors").write_bytes(b"not safetensors")
+    assert builder._checkpoint_is_complete(tmp_path, "talker") is False
