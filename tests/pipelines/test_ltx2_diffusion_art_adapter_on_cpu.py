@@ -127,6 +127,9 @@ def test_guidance_beyond_cfg_still_samples_but_is_not_trainable(key, value):
         ({"noise_level": 0.7}, ValueError, "noise_level=0.7"),
         ({"logprobs": True}, ValueError, "logprobs=True"),
         ({"task": "ti2va"}, NotImplementedError, "text-to-audio-video only"),
+        # Unguided for the float32 training forward, guided for the float64 sampler.
+        ({"audio_cfg_scale": 1.00000001}, ValueError, "audio_cfg_scale=1.00000001 is not 1 but rounds to 1"),
+        ({"guidance_scale": 1.00000001}, ValueError, "video_cfg_scale=1.00000001 is not 1 but rounds to 1"),
     ],
 )
 def test_configure_rejects_requests_the_training_forward_cannot_reproduce(extra_args, error, match):
@@ -237,7 +240,7 @@ def test_forward_attaches_the_art_training_fields(monkeypatch):
     request = SimpleNamespace(
         request_id="ltx-art",
         sampling_params=OmniDiffusionSamplingParams(
-            output_type="pt", guidance_scale=1.0, extra_args={"video_cfg_scale": 1.5, "audio_cfg_scale": 3.0}, fps=24
+            output_type="pt", extra_args={"video_cfg_scale": 1.5, "audio_cfg_scale": 3.0}, fps=24
         ),
     )
     batch = MagicMock(spec=DiffusionRequestBatch)

@@ -75,6 +75,9 @@ class LTX23DiffusionARTPipeline(LTX23PipelineWithLogProb):
                     f"{key}={configured}. Leave actor_rollout_ref.rollout.pipeline.guidance_scale unset to use "
                     "per-modality CFG scales, or set both to the same value."
                 )
+            # The sampler compares the scale with 1 in float64 to pick the negative context; training reads float32.
+            if not math.isclose(extra_args[key], 1.0) and torch.tensor(extra_args[key]).item() == 1.0:
+                raise ValueError(f"{key}={extra_args[key]} is not 1 but rounds to 1 in float32; set it to 1.0.")
         for key, neutral in LTX_NEUTRAL_GUIDANCE.items():
             if extra_args.get(key) is None:
                 extra_args[key] = neutral
