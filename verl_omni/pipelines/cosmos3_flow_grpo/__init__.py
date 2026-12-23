@@ -11,6 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cosmos3 T2I and first-frame I2V FlowGRPO shared utilities."""
+"""Cosmos3 T2I and first-frame I2V FlowGRPO adapters."""
 
-__all__: list[str] = []
+import logging
+
+from .diffusers_training_adapter import Cosmos3FlowGRPO
+
+__all__ = ["Cosmos3FlowGRPO"]
+
+# Pinned vllm-omni Cosmos3 pipeline transitively imports OpenAI audio_utils_mixin -> torchaudio;
+# keep plain package imports working in torchaudio-less installs (without the omni extra).
+try:
+    from .vllm_omni_rollout_adapter import Cosmos3FlowGRPOPipeline
+except ModuleNotFoundError as error:
+    if error.name is None or error.name.split(".", 1)[0] != "torchaudio":
+        raise
+    logging.getLogger(__name__).warning(
+        "Cosmos3FlowGRPOPipeline rollout adapter is not registered because optional dependency %r is unavailable.",
+        error.name,
+    )
+else:
+    __all__ = ["Cosmos3FlowGRPO", "Cosmos3FlowGRPOPipeline"]

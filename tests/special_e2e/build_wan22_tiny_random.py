@@ -18,12 +18,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 from pathlib import Path
 
 import torch
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
 from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/.cache/models/tiny-random/Wan2.2-TI2V-5B-Diffusers")
 _METADATA_FILE = "tiny_checkpoint_metadata.json"
@@ -75,17 +79,18 @@ def _write_model_index(output_dir: str) -> None:
         json.dump(model_index, f, indent=2, sort_keys=True)
 
 
-def _checkpoint_is_current(output_dir: str) -> bool:
+def _checkpoint_is_current(output_dir: str | Path) -> bool:
     try:
-        with open(os.path.join(output_dir, _METADATA_FILE), encoding="utf-8") as f:
-            metadata = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        metadata = json.loads((Path(output_dir) / _METADATA_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return False
     return metadata == {"format_version": _FORMAT_VERSION}
 
 
-def _checkpoint_has_required_components(output_dir: str) -> bool:
+def _checkpoint_has_required_components(output_dir: str | Path) -> bool:
     checkpoint_dir = Path(output_dir)
+    if not is_json_object_file(checkpoint_dir / "model_index.json"):
+        return False
     if not all((checkpoint_dir / relative_path).is_file() for relative_path in _REQUIRED_FILES):
         return False
     return all(any((checkpoint_dir / component).glob("*.safetensors")) for component in _WEIGHT_COMPONENTS)
@@ -97,11 +102,15 @@ def _verify_checkpoint_load(output_dir: str, dtype: torch.dtype) -> None:
     del pipeline
 
 
-def build(output_dir: str, *, seed: int = 42, dtype: torch.dtype = torch.bfloat16) -> str:
+def build(
+    output_dir: str,
+    *,
+    seed: int = 42,
+    dtype: torch.dtype = torch.bfloat16,
+    verify_load: bool = False,
+    force: bool = True,
+) -> str:
     output_dir = os.path.expanduser(output_dir)
-    if os.path.isdir(output_dir):
-        shutil.rmtree(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
 
     torch.manual_seed(seed)
     tokenizer = _build_tokenizer()
@@ -143,14 +152,26 @@ def build(output_dir: str, *, seed: int = 42, dtype: torch.dtype = torch.bfloat1
         scale_factor_spatial=8,
     )
 
-    tokenizer.save_pretrained(os.path.join(output_dir, "tokenizer"))
-    text_encoder.to(dtype).save_pretrained(os.path.join(output_dir, "text_encoder"))
-    transformer.to(dtype).save_pretrained(os.path.join(output_dir, "transformer"))
-    vae.to(dtype).save_pretrained(os.path.join(output_dir, "vae"))
-    UniPCMultistepScheduler().save_pretrained(os.path.join(output_dir, "scheduler"))
-    _write_model_index(output_dir)
-    with open(os.path.join(output_dir, _METADATA_FILE), "w", encoding="utf-8") as f:
-        json.dump({"format_version": _FORMAT_VERSION}, f, indent=2, sort_keys=True)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        tokenizer.save_pretrained(os.path.join(staging, "tokenizer"))
+        text_encoder.to(dtype).save_pretrained(os.path.join(staging, "text_encoder"))
+        transformer.to(dtype).save_pretrained(os.path.join(staging, "transformer"))
+        vae.to(dtype).save_pretrained(os.path.join(staging, "vae"))
+        UniPCMultistepScheduler().save_pretrained(os.path.join(staging, "scheduler"))
+        _write_model_index(staging)
+        with open(os.path.join(staging, _METADATA_FILE), "w", encoding="utf-8") as f:
+            json.dump({"format_version": _FORMAT_VERSION}, f, indent=2, sort_keys=True)
+        if verify_load:
+            _verify_checkpoint_load(staging, dtype)
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=lambda path: _checkpoint_is_current(path) and _checkpoint_has_required_components(path),
+        force=force,
+        publish_last=("model_index.json", _METADATA_FILE),
+    )
     return output_dir
 
 
@@ -161,17 +182,17 @@ def ensure_tiny_wan_checkpoint(
     dtype: torch.dtype = torch.bfloat16,
 ) -> str:
     output_dir = os.path.expanduser(output_dir)
+    reload_failed = False
     if _checkpoint_is_current(output_dir) and _checkpoint_has_required_components(output_dir):
         try:
             _verify_checkpoint_load(output_dir, dtype)
         except Exception as error:
+            reload_failed = True
             print(f"Cached Wan checkpoint failed reload validation and will be rebuilt: {error}")
         else:
             return output_dir
 
-    output_dir = build(output_dir, seed=seed, dtype=dtype)
-    _verify_checkpoint_load(output_dir, dtype)
-    return output_dir
+    return build(output_dir, seed=seed, dtype=dtype, verify_load=True, force=reload_failed)
 
 
 def main() -> None:
