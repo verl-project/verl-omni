@@ -530,6 +530,115 @@ def _validate_separate_config(config: Any) -> None:
         raise ValueError("Separate mode requires a non-naive checkpoint engine backend.")
 
 
+def _validate_composite_v1_topology(config: Any) -> None:
+    """Require the synchronous colocated topology and reject ref/teacher/bypass paths."""
+    from verl.trainer.distillation import is_distillation_enabled
+    from verl.trainer.ppo.utils import need_reference_policy
+
+    if _select(config, "trainer.v1.trainer_mode", "sync") != "sync":
+        raise ValueError("Composite v1 training requires trainer.v1.trainer_mode=sync.")
+    if bool(_select(config, "actor_rollout_ref.separate", False)):
+        raise ValueError("Composite v1 training requires actor_rollout_ref.separate=false.")
+    if bool(_select(config, "trainer.v1.worker_side_trajectory", False)):
+        raise ValueError("Composite v1 training requires trainer.v1.worker_side_trajectory=false.")
+    if need_reference_policy(config):
+        raise ValueError("Composite trainer does not support a reference model.")
+    if is_distillation_enabled(_select(config, "distillation", None)):
+        raise ValueError("Composite trainer does not support a teacher model.")
+
+    rollout_corr = _select(config, "algorithm.rollout_correction", None)
+    if rollout_corr is not None and bool(rollout_corr.get("bypass_mode", False)):
+        raise ValueError(
+            "Composite v1 training does not support algorithm.rollout_correction.bypass_mode. "
+            "Skipping one of the paired infer calls would leave the composite engine on the wrong stage."
+        )
+
+
+def _validate_composite_v1_joint_stage_skip(config: Any) -> None:
+    """Reject joint-training skips that desync the AR/DiT composite engine stage."""
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
+
+    freeze_diffusion = bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False))
+    if freeze_diffusion:
+        return
+    if skip_old_log_prob(config):
+        raise ValueError(
+            "Composite joint training cannot skip the DiT old_log_prob stage. "
+            "The composite engine advances stage on every infer call."
+        )
+    # Joint V1 runs AR then DiT under the same SkipManager role. Until replay can
+    # restore composite engine state, caching either role can skip only one call of
+    # the pair and leave the engine on the wrong stage.
+    for role in ("old_log_prob", "actor_update"):
+        if bool(_select(config, f"omni_skip.{role}.enable", False)):
+            raise ValueError(
+                f"Composite joint V1 training cannot enable omni_skip.{role}: "
+                "AR and DiT share that stage role, so cache/replay can skip only one "
+                "call of the pair and leave the composite engine on the wrong stage. "
+                "Disable the role until replay preserves engine state, or set "
+                "actor_rollout_ref.model.freeze_diffusion=true for AR-only updates."
+            )
+
+
+def _validate_composite_v1_agent_loop(config: Any) -> None:
+    """Require the composite single-turn agent loop under DiffusionAgentLoopManagerTQ."""
+    default_agent_loop = _select(config, "actor_rollout_ref.rollout.agent.default_agent_loop", None)
+    if default_agent_loop != "composite_single_turn_agent":
+        raise ValueError(
+            "Composite v1 training requires "
+            "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent "
+            "so DiffusionAgentLoopManagerTQ constructs CompositeAgentLoopWorkerTQ."
+        )
+    manager_fqn = _select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", None)
+    if manager_fqn is None:
+        return
+
+    from verl.utils.import_utils import load_class_from_fqn
+
+    from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ
+
+    manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager")
+    if not (isinstance(manager_cls, type) and issubclass(manager_cls, DiffusionAgentLoopManagerTQ)):
+        raise ValueError(
+            "Composite v1 training keeps the default DiffusionAgentLoopManagerTQ "
+            "(or a subclass). Do not set a composite-specific agent_loop_manager_class; "
+            f"got {manager_fqn!r}."
+        )
+
+
+def validate_composite_v1_config(config: Any) -> None:
+    """Validate composite policy gradient settings for the v1 trainer.
+
+    The composite engine advances its AR/DiT stage on every infer and on every
+    actor update. v1 therefore runs one AR infer, one DiT infer, one AR update,
+    and one DiT update, in that order, and only on the synchronous trainer.
+    Shared composite constraints live in ``_validate_composite_policy_gradient_config``;
+    this covers the v1-only topology and agent-loop requirements. Joint training
+    also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
+    stage replay can preserve engine state; ``freeze_diffusion`` is unchanged.
+    """
+    _validate_composite_policy_gradient_config(config)
+    if _select(config, "algorithm.trainer_type", "policy_gradient") != "composite_policy_gradient":
+        return
+
+    _validate_composite_v1_topology(config)
+    _validate_composite_v1_joint_stage_skip(config)
+
+    lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
+    if lora_settings.enabled and not lora_settings.merge:
+        raise ValueError(
+            "Composite v1 LoRA training requires actor_rollout_ref.model.lora.merge=true "
+            "so AR and DiT sync merged weights."
+        )
+
+    _validate_composite_v1_agent_loop(config)
+
+    rollout_m = int(_select(config, "actor_rollout_ref.rollout.m", 1))
+    rollout_n = int(_select(config, "actor_rollout_ref.rollout.n", 1))
+    if rollout_m < 1 or rollout_n < 1:
+        raise ValueError("Composite training requires actor_rollout_ref.rollout.m >= 1 and rollout.n >= 1.")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
     if _select(config, "reward.streaming") is not None:
