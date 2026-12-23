@@ -174,7 +174,15 @@ def test_ar_stage_uses_the_prompt_hook_when_registered():
     async def prepare(sampling_params, **kwargs):
         seen["stage"] = sampling_params["stage"]
         seen["raw_prompt"] = kwargs["raw_prompt"]
-        return SimpleNamespace(prompt_ids=[4, 5])
+        # ``_run_ar`` reads the full prepared-prompt contract before generate.
+        return SimpleNamespace(
+            prompt_ids=[4, 5],
+            sampling_params=sampling_params,
+            images=None,
+            videos=None,
+            audios=None,
+            prompt_extra=None,
+        )
 
     async def generate(**kwargs):
         seen["prompt_ids"] = kwargs["prompt_ids"]
@@ -193,6 +201,7 @@ def test_ar_stage_uses_the_prompt_hook_when_registered():
         agent._diffusion_prompt_preparer = object()
         agent._prepare_prompt = prepare
         agent._get_routing_request_id = lambda uid: "rid"
+        agent._get_mm_processor_kwargs = lambda audios: {}
         agent.server_manager = SimpleNamespace(generate=generate)
         return await agent._run_ar({"stage": "ar"}, raw_prompt=[{"role": "user", "content": "A fox"}])
 
