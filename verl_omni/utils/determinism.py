@@ -25,7 +25,6 @@ from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 from verl.utils.config import omega_conf_to_dataclass
 
 _MISSING = object()
-_DIFFUSION_ACTOR_TARGET = "verl_omni.workers.config.diffusion."
 _POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_ENV)
 
 
@@ -53,7 +52,7 @@ def _check_seed(node: Any, field: str, default: int | None, seed: int, path: str
 
 def _engine_nodes(config: Any) -> list[tuple[str, str, Any, bool]]:
     diffusion = str(OmegaConf.select(config, "actor_rollout_ref.actor._target_", default="")).startswith(
-        _DIFFUSION_ACTOR_TARGET
+        "verl_omni.workers.config.diffusion."
     )
     engines = []
     for role in ("actor", "ref"):
