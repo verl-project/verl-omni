@@ -33,6 +33,7 @@ from verl_omni.model_merger.fsdp_model_merger import (
     _h3_conversion_plan,
     _h3_native_name,
     _pipeline_class,
+    _transformer_schema,
 )
 from verl_omni.model_merger.utils import inventory, read_json, tree_files, weight_files, write_json
 
@@ -571,6 +572,42 @@ def test_component_directory_symlinks_cannot_escape_base(tmp_path):
     with pytest.raises(ValueError, match="directory symlinks"):
         merge_model(replace(config, output_format="transformer"))
     assert not Path(config.target_dir).exists()
+
+
+def test_qwen_image_21_veomni_checkpoint_metadata_keeps_architecture_validation(tmp_path):
+    architecture = "QwenImage21Pipeline"
+    config, model = _case(tmp_path, architecture)
+    source_path = Path(config.hf_model_config_path) / "config.json"
+    source = read_json(source_path)
+    source.update(
+        model_type=type(model).__name__,
+        transformers_version="5.16.1",
+        ops_implementation={"attn_implementation": "eager"},
+        encoder_data_balance=False,
+        tie_word_embeddings=False,
+    )
+    write_json(source_path, source)
+    shapes, _ = _transformer_schema(Path(config.base_model), source_path, architecture)
+    assert shapes == {name: tuple(value.shape) for name, value in model.state_dict().items()}
+    for updates, message in (
+        ({"model_type": "WrongTransformer"}, "Unrecognized"),
+        ({"unknown_geometry": 12}, "Unrecognized"),
+        ({"num_layers": source["num_layers"] + 1}, "configuration mismatch"),
+    ):
+        write_json(source_path, source | updates)
+        with pytest.raises(ValueError, match=message):
+            _transformer_schema(Path(config.base_model), source_path, architecture)
+
+
+@pytest.mark.parametrize("architecture", ["QwenImagePipeline", "StableDiffusion3Pipeline"])
+def test_other_architectures_reject_veomni_checkpoint_metadata(tmp_path, architecture):
+    config, model = _case(tmp_path, architecture)
+    source_path = Path(config.hf_model_config_path) / "config.json"
+    shapes, _ = _transformer_schema(Path(config.base_model), source_path, architecture)
+    assert shapes == {name: tuple(value.shape) for name, value in model.state_dict().items()}
+    write_json(source_path, read_json(source_path) | {"model_type": type(model).__name__})
+    with pytest.raises(ValueError, match="Unrecognized transformer config fields"):
+        _transformer_schema(Path(config.base_model), source_path, architecture)
 
 
 def test_registry_covers_repository_diffusers_training_architectures():
