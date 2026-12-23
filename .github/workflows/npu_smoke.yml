@@ -7,6 +7,7 @@ on:
       - v0.*
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -14,11 +15,15 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
   pull_request:
     branches:
       - main
@@ -26,6 +31,7 @@ on:
     types: [labeled]
     paths:
       - "verl_omni/**"
+      - "tests/gpu_smoke/check_gpu_smoke_log.py"
       - "tests/npu_smoke/**"
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
@@ -33,11 +39,19 @@ on:
       - "tests/trainer/**"
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - .github/vllm_omni_pin.txt
       - .github/vllm_ascend_pin.txt
       - .github/verl_pin.txt
+      - .github/qwen_tts_pin.txt
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content and PR file metadata.
 permissions:
@@ -54,6 +68,7 @@ jobs:
     # Pushes to main and release branches run the full suite.
     if: >-
       github.repository_owner == 'verl-project' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.state == 'open') &&
       (github.event_name != 'pull_request' ||
        contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
        contains(github.event.pull_request.labels.*.name, 'ci-npu') ||
@@ -130,9 +145,9 @@ jobs:
         shell: bash
         run: |
           pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          # The image predates the pin bump and still ships TransferQueue 0.1.9;
-          # verl requires >=0.1.11, and --no-deps above skips it.
-          pip install "TransferQueue==0.1.11"
+          # The image ships an older TransferQueue than the pyproject.toml pin (0.1.12),
+          # and --no-deps above skips it.
+          pip install "TransferQueue==0.1.12"
       - name: Check NPU and CANN info
         shell: bash
         run: |
@@ -156,6 +171,24 @@ jobs:
           MODEL_PATH="${HOME}/.cache/modelscope/hub/models/tiny-random/Qwen-Image"
           python tests/special_e2e/build_qwen_image_tiny_random.py \
             --output-dir "${MODEL_PATH}"
+      # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
+      - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
+        if: matrix.group == 'e2e' || matrix.group == 'shard-1'
+        shell: bash
+        run: |
+          requirements=tests/npu_smoke/requirements_tts_smoke.txt
+          sdk="qwen-tts @ https://github.com/QwenLM/Qwen3-TTS/archive/$(cat .github/qwen_tts_pin.txt).tar.gz"
+          if ! python3 -m pip install --dry-run --no-index --no-deps -r "$requirements" >/dev/null 2>&1; then
+            python3 -m pip install --no-deps -r "$requirements"
+          fi
+          if ! python3 -m pip freeze | cut -d '#' -f 1 | grep -Fx "$sdk" >/dev/null; then
+            python3 -m pip install --no-deps --force-reinstall "$sdk"
+          fi
+          if ! command -v sox >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends sox
+          fi
+          bash tests/npu_smoke/prepare_tts_smoke.sh
       - name: Run NPU smoke ${{ matrix.group }} tests
         shell: bash
         env:
@@ -176,7 +209,7 @@ jobs:
           esac
       - name: Upload NPU smoke logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npu-smoke-logs-${{ matrix.group }}
           path: logs/npu_smoke/**
@@ -184,12 +217,23 @@ jobs:
 
   setup_runner:
     needs: [resolve_groups, npu_smoke]
-    if: always() && needs.resolve_groups.result != 'skipped'
+    # Report group-selection failures and smoke failures or timeouts (a timed-out
+    # shard has result 'cancelled' while the workflow itself is not cancelled).
+    if: >-
+      !cancelled() &&
+      (needs.resolve_groups.result == 'failure' || needs.npu_smoke.result != 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Check selected NPU smoke groups
+      - name: Report NPU smoke verdict
         env:
           GROUP_SELECTION_RESULT: ${{ needs.resolve_groups.result }}
           NPU_SMOKE_RESULT: ${{ needs.npu_smoke.result }}
         run: |
-          [[ "${GROUP_SELECTION_RESULT}" == 'success' && "${NPU_SMOKE_RESULT}" == 'success' ]]
+          [[ "${GROUP_SELECTION_RESULT}" == 'success' ]] || {
+            echo "::error::NPU smoke group selection ended with '${GROUP_SELECTION_RESULT}'."
+            exit 1
+          }
+          [[ "${NPU_SMOKE_RESULT}" == 'success' ]] || {
+            echo "::error::The NPU smoke job ended with '${NPU_SMOKE_RESULT}'; see its failed or timed-out matrix shard."
+            exit 1
+          }

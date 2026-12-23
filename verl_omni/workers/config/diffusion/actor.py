@@ -56,6 +56,9 @@ class DiffusionLossConfig(BaseConfig):
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
     awm_kl_coef: float = 0.1
+    art_guidance_gain: float = 1.0
+    art_mask_threshold: float = 1e-5
+    art_reference_noise_level: float = 0.8
     # OmniNFT-only modality weights and reference regularization coefficients.
     video_weight: float = 1.0
     audio_weight: float = 1.0
@@ -73,8 +76,10 @@ class DiffusionLossConfig(BaseConfig):
             "dgpo",
             "crd",
             "awm",
+            "diffusion_art",
             "dpo",
             "dmd2",
+            "tdm",
             "dance_grpo",
             "dual_grpo",
             "distill_kl",
@@ -103,6 +108,15 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        self._validate_art()
+
+    def _validate_art(self) -> None:
+        if self.art_guidance_gain <= 0:
+            raise ValueError(f"art_guidance_gain must be positive, got {self.art_guidance_gain}.")
+        if self.art_mask_threshold <= 0:
+            raise ValueError(f"art_mask_threshold must be positive, got {self.art_mask_threshold}.")
+        if self.art_reference_noise_level <= 0:
+            raise ValueError(f"art_reference_noise_level must be positive, got {self.art_reference_noise_level}.")
 
 
 @dataclass
@@ -162,8 +176,10 @@ class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
+    # Preserve the diffusion engine's AdamW defaults when no recipe overrides them.
+    betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    fused: bool = False
+    fused: bool = True
 
     def __post_init__(self):
         super().__post_init__()

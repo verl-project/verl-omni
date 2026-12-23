@@ -23,6 +23,7 @@ from hydra import compose, initialize_config_dir
 import verl_omni
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.model_base import DiffusionModelBase
+from verl_omni.utils.config import validate_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig, DiffusionPipelineConfig
 from verl_omni.workers.engine_workers import build_teacher_training_config
@@ -33,7 +34,6 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), 
 # examples/flowgrpo_trainer/ltx2 and examples/diffusionopd_trainer/ltx2.
 LTX2_T2AV = [
     "actor_rollout_ref.model.algorithm=flow_grpo",
-    "actor_rollout_ref.rollout.agent.default_agent_loop=ltx2_diffusion_single_turn_agent",
     "actor_rollout_ref.rollout.pipeline.height=256",
     "actor_rollout_ref.rollout.pipeline.width=384",
     "actor_rollout_ref.rollout.pipeline.num_frames=81",
@@ -95,15 +95,15 @@ class TestLTX2OPDComposition:
     def test_one_step_off_is_rejected_on_sync(self):
         # the recipe runs sync, so the overlapped schedule has no async step to hide behind
         with pytest.raises(ValueError, match="one_step_off"):
-            make_trainer(OPD + ["distillation.scheduler=one_step_off"])
+            validate_config(compose_cfg(LTX2_T2AV + OPD + ["distillation.scheduler=one_step_off"]))
 
     def test_teacher_without_a_distillation_loss_raises(self):
         with pytest.raises(ValueError, match="no distillation loss is active"):
-            make_trainer([override for override in OPD if "loss_mode" not in override])
+            validate_config(compose_cfg(LTX2_T2AV + [override for override in OPD if "loss_mode" not in override]))
 
     def test_distill_loss_without_a_teacher_raises(self):
         with pytest.raises(ValueError, match="no teacher is configured"):
-            make_trainer(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
+            validate_config(compose_cfg(LTX2_T2AV + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
 
 class TestLTX2TeacherDerivation:
@@ -228,7 +228,7 @@ class TestLTX2OPDRecipeLauncher:
         assert cfg.actor_rollout_ref.actor.use_kl_loss is False
         # OPD is a config composition on top of the registered (LTX2Pipeline, flow_grpo) pair
         assert cfg.actor_rollout_ref.model.algorithm == "flow_grpo"
-        assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "ltx2_diffusion_single_turn_agent"
+        assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "diffusion_single_turn_agent"
         assert overrides["actor_rollout_ref.rollout.pipeline.num_frames"] == "81"
 
     def test_standalone_pool_is_opt_in_through_the_environment(self, tmp_path):

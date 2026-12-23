@@ -116,7 +116,6 @@ GROUP_PATTERNS = {
         "verl_omni/workers/engine/lora_adapter_mixin.py",
         "verl_omni/workers/engine/veomni/diffusion_impl.py",
         "verl_omni/workers/engine/veomni/lora_utils.py",
-        "verl_omni/workers/engine/veomni/patch.py",
         "examples/flowgrpo_trainer/bagel/**",
         "examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh",
     ),

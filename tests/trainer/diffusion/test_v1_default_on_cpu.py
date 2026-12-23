@@ -15,13 +15,18 @@
 
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
+from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
+from verl_omni.utils.config import validate_config
 
 
 def compose_diffusion_config(overrides=None):
@@ -85,6 +90,56 @@ def test_offline_dpo_v0_launch_stays_silent():
         warnings.simplefilter("error")
         _deprecate_v0_trainer(config)
     assert config.trainer.use_v1 is False
+
+
+def test_registered_trainer_uses_async_groups_and_exact_refill():
+    trainer = get_diffusion_trainer_cls("colocate_async")(
+        compose_diffusion_config(
+            [
+                "trainer.v1.trainer_mode=colocate_async",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                "+data.gen_batch_size=4",
+            ]
+        )
+    )
+    assert isinstance(trainer, PolicyGradientDiffusionTrainerV1ColocateAsync)
+    assert isinstance(trainer.replay_buffer, ReplayBufferAsync)
+    assert trainer.parameter_sync_step == 1
+    assert trainer._generation_batch_size() == 1
+
+
+def test_resident_step_batch_rejected_only_by_colocate_mode():
+    overrides = ["actor_rollout_ref.rollout.free_cache_engine=false", "actor_rollout_ref.rollout.step_execution=true"]
+    with pytest.raises(ValueError, match="resident colocate_async requires request-level execution"):
+        validate_config(compose_diffusion_config([*overrides, "trainer.v1.trainer_mode=colocate_async"]))
+    validate_config(compose_diffusion_config(overrides))
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("actor_rollout_ref.rollout.nnodes=1", "colocated rollout"),
+        ("actor_rollout_ref.rollout.checkpoint_engine.backend=nccl", "backend=naive"),
+        ("trainer.v1.colocate_async.num_warmup_batches=-1", "nonnegative integer"),
+        ("+trainer.v1.colocate_async.parameter_sync_step=2", "one parameter sync"),
+        ("actor_rollout_ref.model.algorithm=diffusion_nft", "FlowGRPO"),
+        ("data.train_batch_size=0", "positive integer"),
+        ("data.train_batch_size=3", "divisible by ppo_mini_batch_size"),
+    ],
+)
+def test_invalid_config_fails_before_workers_start(override, message):
+    with pytest.raises(ValueError, match=message):
+        validate_config(
+            compose_diffusion_config(
+                [
+                    "trainer.v1.trainer_mode=colocate_async",
+                    "data.train_batch_size=4",
+                    "actor_rollout_ref.actor.ppo_mini_batch_size=2",
+                    override,
+                ]
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -162,3 +217,70 @@ def test_capture_hook_addition_rejects_an_existing_callback():
                 "verl_omni.tools.consistency_capture.install_trainer_capture",
             ]
         )
+
+
+def test_v1_resolver_rejects_composite_policy_gradient():
+    config = compose_diffusion_config(
+        [
+            "algorithm.trainer_type=composite_policy_gradient",
+            "actor_rollout_ref.model.model_type=diffusion_composite_model",
+            "actor_rollout_ref.model.train_ar=true",
+        ]
+    )
+    validate_config(config)
+    with pytest.raises(NotImplementedError, match="main_diffusion"):
+        resolve_diffusion_trainer_cls(config)
+
+
+def test_custom_manager_teardown_closes_workers_that_define_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    closed = []
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    worker = SimpleNamespace(close=SimpleNamespace(remote=lambda: "close-ref"))
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[worker],
+        agent_loop_workers_class=SimpleNamespace(close=lambda self: None),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda refs, timeout=None: closed.append((refs, timeout)),
+    )
+
+    runner._close_agent_loops()
+
+    assert closed == [(["close-ref"], 30)]
+
+
+def test_custom_manager_teardown_skips_workers_without_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[SimpleNamespace()],
+        agent_loop_workers_class=SimpleNamespace(),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda *_args, **_kwargs: pytest.fail("workers without close must not be closed"),
+    )
+
+    runner._close_agent_loops()

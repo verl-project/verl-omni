@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/03/2026
+Last updated: 12/22/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -69,9 +69,15 @@ start/rl_insight.md
 
 algo/flowgrpo.md
 algo/flowdppo.md
+algo/dancegrpo.md
+algo/dualgrpo.md
+algo/awm.md
+algo/gspo.md
+algo/dapo.md
 algo/diffusion_dpo.md
 algo/diffusionnft.md
 algo/dgpo.md
+algo/diffusionart.md
 algo/crd.md
 algo/grpo_guard.md
 algo/mixgrpo.md
@@ -105,10 +111,14 @@ examples/dgpo_trainer.md
 examples/crd_trainer.md
 examples/awm_trainer.md
 examples/dualgrpo_trainer.md
+examples/diffusionart_trainer.md
 examples/diffusionopd_trainer.md
+examples/agenticllmgrpo_trainer.md
+examples/tdm_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
+examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md
 examples/ltx2/flowgrpo_trainer_ltx2.md
 examples/ltx2/omninft_trainer_ltx2.md
 examples/ltx2/diffusionopd_trainer_ltx2.md
@@ -206,26 +216,29 @@ If possible, please add CI test(s) for your new feature. See {doc}`contributing/
 |---|---|
 | `cpu_unit_tests.yml` | New tests that run without a GPU (file name must end with `_on_cpu.py`) |
 | `gpu_smoke.yml` | GPU-requiring tests for trainer, worker, rollout, or agent-loop changes |
-| `sanity.yml` | Static / import-level checks under `tests/special_sanity/` |
+| `sanity.yml` | Static / import-level checks under `tests/special_sanity/`, and a lint of the workflow files |
 
 For GPU smoke tests, see {doc}`contributing/gpu_smoke_tests` for how to register
 tests in the right group and run them locally.
 
 #### Triggering CI on pull requests
 
+Pull requests run their test workflows only after a maintainer applies a label; see {doc}`contributing/ci_cd`.
+
 Most PR workflows are label-driven. Add a label whose name contains `ci` to run
 the matching checks:
 
 | Label | Effect |
 |---|---|
-| `auto-lint` | Persistent PR lint and CI-policy checks (`pr-lint.yml`) on every push (not removed on push) |
+| `auto-lint` | Persistent: PR lint and CI-policy checks (`pr-lint.yml`) and the PR format check (`check-pr-format.yml`) re-run on every push (not removed on push); a fork pull request's `pull_request` runs (`Lint`) still wait for a maintainer's approval |
 | `ci-core` | Core GPU smoke (2 GPUs) (training, reward, rollout modules) |
 | `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs) |
 | `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs) |
-| `ready-for-ci` | PR lint and CI-policy checks (`pr-lint.yml`), plus CPU checks, selective GPU smoke suite in parallel (Up to 8 GPUs), and full NPU smoke suite when the PR matches each workflow's path filter |
-| `ci-npu` | Full NPU smoke suite (8 NPUs) |
-| `ci-npu-core` | Core NPU smoke tests; currently the rollout test |
-| `ci-npu-e2e` | NPU end-to-end smoke tests for FlowGRPO and DanceGRPO |
+| `ready-for-ci` | The whole CI for the PR: lint and CI-policy checks, CPU checks, the GPU smoke groups the diff selects (up to 8 GPUs) and the full NPU suite when the PR matches each workflow's path filter; a green `ready-for-ci` run means every check the PR's changed paths trigger passed |
+| `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e |
+| `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop |
+| `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS |
+| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`); removed on the next push like every label containing `ci` |
 
 Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
 label after each update.

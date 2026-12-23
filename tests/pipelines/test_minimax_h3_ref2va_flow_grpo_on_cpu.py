@@ -239,7 +239,7 @@ def test_ref2va_rollout_keeps_all_reference_rows_fixed(monkeypatch):
     assert trajectory["ref_block_meta"].shape == (1, 12, 5)
     assert trajectory["all_latents"].shape == (
         1,
-        3,
+        2,
         1,
         4 * H3_VIDEO_WIDTH + 6 * H3_AUDIO_WIDTH,
     )
@@ -249,7 +249,7 @@ def test_ref2va_rollout_keeps_all_reference_rows_fixed(monkeypatch):
     for video_input, audio_input in zip(anchors["video_inputs"], anchors["audio_inputs"], strict=True):
         torch.testing.assert_close(video_input[:20], anchors["video_anchor"])
         torch.testing.assert_close(audio_input[:10], anchors["audio_anchor"])
-    torch.testing.assert_close(trajectory["all_log_probs"], torch.full((1, 3), 0.4))
+    torch.testing.assert_close(trajectory["all_log_probs"], torch.full((1, 2), 0.4))
 
 
 def test_ref2va_actor_replays_full_layout_and_scores_only_targets(monkeypatch):

@@ -76,7 +76,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.n=16 \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_TP)) \
-    actor_rollout_ref.rollout.agent.default_agent_loop=ltx2_diffusion_single_turn_agent \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.layered_summon=True \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=16 \
@@ -91,7 +90,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     +actor_rollout_ref.rollout.pipeline.output_type=pt \
     actor_rollout_ref.rollout.algo.noise_level=0.8 \
     actor_rollout_ref.rollout.algo.sde_type=cps \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,10]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,9]" \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
     actor_rollout_ref.rollout.algo.sde_contiguous=False \
     actor_rollout_ref.rollout.algo.sde_window_seed=42 \

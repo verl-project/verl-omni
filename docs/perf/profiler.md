@@ -1,11 +1,12 @@
-# Profiling FlowGRPO / diffusion training in VeRL-Omni
+# Profiling diffusion and Omni V1 training in VeRL-Omni
 
-Last updated: 12/01/2026.
+Last updated: 12/21/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
-the same configuration surface for the diffusion trainer. Four profiling tools
-are supported:
+the same configuration surface for both the diffusion trainers and Omni V1
+trainers (`omni_trainer.yaml` and `omni_megatron_trainer.yaml`). Four profiling
+tools are supported:
 
 | Tool          | Backend                                    | Use case                                  |
 |---------------|--------------------------------------------|-------------------------------------------|
@@ -20,18 +21,24 @@ Profiling is controlled by two layers of configuration that mirror upstream
 verl conventions:
 
 1. **Global** profiler config under `global_profiler` in
-   [`diffusion_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/diffusion_trainer.yaml).
+   [`diffusion_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/diffusion_trainer.yaml),
+   [`omni_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/omni_trainer.yaml),
+   and
+   [`omni_megatron_trainer.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/omni_megatron_trainer.yaml).
    Selects the tool, the steps to profile, the output directory, and global
    tool-specific options (e.g. nsys controller / worker options).
-2. **Per-role** profiler config under `actor_rollout_ref.{actor,ref,rollout}.profiler`.
-   Inherits defaults from
-   [`profiler/profiler.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/profiler/profiler.yaml)
-   and selects which ranks to profile and the role-local tool config.
+2. **Per-role** profiler config under
+   `actor_rollout_ref.{actor,ref,rollout}.profiler` (plus `critic.profiler` for
+   Omni V1 critics). Diffusion configs inherit defaults from
+   [`profiler/profiler.yaml`](https://github.com/verl-project/verl-omni/blob/main/verl_omni/trainer/config/profiler/profiler.yaml),
+   while Omni V1 configs compose upstream verl defaults, selecting which ranks
+   to profile and the role-local tool config.
 
 Trainers automatically start and stop collection for steps selected by the
-global `steps` list. Diffusion V1 places these calls around `step()`, following
-the upstream V1 trainer structure. Non-continuous windows therefore exclude
-the subsequent checkpoint, weight-sync, and validation phases.
+global `steps` list. Both Diffusion V1 and Omni V1 keep the worker profiling
+window open across `step()`, post-step checkpoint saving, and weight
+synchronization (`on_step_end()`), and close non-continuous windows before
+validation.
 
 ### Global profiler fields
 
@@ -40,6 +47,8 @@ global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
   tool: null                     # one of: nsys, npu, torch, torch_memory (null disables)
   steps: null                    # e.g. [1, 2, 5]
+  perf_profiler_trigger:
+    enabled: false               # Diffusion V1 sync and Omni V1 sync
   profile_continuous_steps: False
   save_path: outputs/profile
   relocate_results: False
@@ -87,16 +96,18 @@ actor_rollout_ref:
           stack_depth: 32
 ```
 
-The same block exists under `actor_rollout_ref.ref.profiler` and
-`actor_rollout_ref.rollout.profiler`. Generation runs in separate vLLM-Omni
-server processes, not in the actor worker, so it has its own profiler driven
-by `actor_rollout_ref.rollout.profiler` (see recipe 5).
+The same block exists under `actor_rollout_ref.ref.profiler`,
+`actor_rollout_ref.rollout.profiler`, and (in Omni V1) `critic.profiler`.
+Generation runs in separate vLLM-Omni server processes, not in the actor worker,
+so it has its own profiler driven by `actor_rollout_ref.rollout.profiler` (see
+recipe 5).
 
 In diffusion V1, distillation teachers participate in the training-worker
 profiling lifecycle. Standalone teachers (`distillation.nnodes > 0`) use
 `actor_rollout_ref.ref.profiler`; teachers colocated with the actor use the
-actor's profiler configuration. Shared worker groups are started and stopped
-once per profiling window.
+actor's profiler configuration. In Omni V1 `omni_sync`, the reference policy is
+colocated with the actor worker group (`actor_rollout_ref.actor.profiler`).
+Shared worker groups are started and stopped once per profiling window.
 
 Global values for `save_path`, `relocate_results`, and `finish_hook_*` provide
 defaults for the per-role configs. Set a field under
@@ -111,9 +122,9 @@ To configure an actor-only finish command, set
 be selected for actor profiling. See [Implementation notes](#implementation-notes)
 for finish-command timing.
 
-All the profiler keys below already exist in the composed config, so use
-plain `key=value` overrides — a `+key=value` append fails with "An item is
-already at ...".
+Use plain `key=value` overrides for fields in the composed config. For the
+trigger's built-in tuning options, use the append syntax shown in
+[Step-time regression profiler trigger](#step-time-regression-profiler-trigger).
 
 ## Quick recipes
 
@@ -323,6 +334,13 @@ layout, rather than using replica indices or physical device IDs.
 Combine with recipe 1 to capture the actor train phase and the rollout in the
 same step.
 
+In diffusion V1 `colocate_async`, rollout profiling ends at the handoff to the
+actor. The actor profiling window stays open through weight synchronization
+and the rollout handoff back. For controller-side timing, use Nsight Systems
+with NVTX tracing and inspect `colocate_weight_sync`, `colocate_resume`, and
+`colocate_route_open` in the controller report. The rollout trace does not
+contain these controller ranges.
+
 ### 6. Reward-model servers
 
 When `reward.reward_model.enable=True`, the reward model runs in its own
@@ -502,6 +520,81 @@ the actor's `analysis=True` does not configure rollout parsing.
 - [Ascend profiling guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/dev_guide/performance/ascend_profiling.rst)
   explains collection levels, Agent Loop profiling, and trace analysis.
 
+## Step-time regression profiler trigger
+
+For Diffusion V1 (`sync`) and Omni V1 (`omni_sync`), add this override to
+capture one step after a sustained slowdown. Async modes reject the trigger.
+
+```bash
+global_profiler.perf_profiler_trigger.enabled=true
+```
+
+The trigger uses `global_profiler.tool` and reuses each role's profiler settings,
+including rank selection. The trainer fails at startup if no enabled profiler
+matches the global tool and an active role.
+
+| Role | Profiler configuration |
+| --- | --- |
+| Train, reference policy, and colocated Diffusion teacher | `actor_rollout_ref.actor.profiler` |
+| Dedicated Diffusion teacher (`distillation.nnodes > 0`) | `actor_rollout_ref.ref.profiler` |
+| Omni critic | `critic.profiler` |
+| Rollout | `actor_rollout_ref.rollout.profiler` with `torch` or `npu` and `tool_config.<tool>.discrete=true` |
+
+Roles that share a worker group share a capture. Rollout uses the backend's
+replica selection. For `nsys`, configure nonempty `global_profiler.steps` so
+Ray starts the workers under Nsight. An explicit Nsight capture range limit
+counts static windows against the available ranges before a trigger can
+schedule a capture.
+
+After warmup, the trigger builds a rolling median from comparable normal steps.
+Once the baseline has enough samples, a step counts as slow when it meets both
+slowdown thresholds. Sustained slow steps request a capture of the next training
+step. Slow samples stay out of the baseline, and a normal sample clears the slow
+window. Static and triggered captures are excluded from comparison. If the next
+step already has a static capture, its existing schedule takes precedence.
+With the trigger enabled, `global_profiler.finish_hook_cmd` runs at most once
+per fit: either when a worker profiling window closes and no later capture can
+be scheduled, or on successful training exit if a worker window already closed
+and no later capture ran.
+
+To override a built-in default, append
+`+global_profiler.perf_profiler_trigger.<key>=<value>` to the launcher.
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `warmup_steps` | `5` | Completed steps to skip at the start of each fit. |
+| `baseline_window_size` | `10` | Maximum samples in the rolling median. |
+| `min_baseline_steps` | `5` | Minimum samples needed before checking for slow steps. |
+| `sustained_steps` | `3` | Consecutive slow steps needed to request a capture. |
+| `min_slowdown_ratio` | `1.25` | Minimum ratio of step time to the baseline median. |
+| `min_slowdown_s` | `0.5` | Minimum increase over the baseline median, in seconds. |
+| `cooldown_steps` | `20` | Minimum training steps between trigger decisions. |
+| `max_triggers_per_run` | `3` | Maximum triggered captures per fit. |
+| `step_metric` | `timing_s/step` | Timing metric to compare. |
+| `require_in_scope_phase` | `true` | Reject slowdowns dominated by post-step phases. |
+
+Both trainers compare batch size and rollouts per prompt. Diffusion also tracks
+trainer type, observed image count, resolution, frame count, and denoising steps.
+Omni tracks prompt and response length limits and the parameter sync interval.
+A change resets the comparison windows. Checkpoint, validation, and rollout
+failure refill steps, missing or invalid step timing, and a changed
+fingerprint each produce an insufficient-evidence result. `timing_s/step`
+includes checkpoint and weight-sync work. Rollout collection can end at sampling.
+Omni counts value estimation, critic updates, and self-teacher scoring as
+in-step phases.
+By default, the trigger declines a capture when the selected metric measures
+a post-step phase or when the summed positive checkpoint, weight-sync, and
+validation deltas exceed the summed positive in-step phase deltas. Each phase
+delta compares the median of the available samples in the two windows.
+
+After a capture, the trainer logs a compact report and writes
+`perf_trigger_step_<step>.json` under `global_profiler.save_path` when set.
+The report records the trigger reason and steps, timing windows and
+medians, slowdown ratio and seconds, workload fingerprint, five largest
+positive phase deltas, capture-step timing, and trace scope with roles, ranks,
+and backend output directories. Reports also surface capture and slowdown
+scalars under `perf_trigger/*` in the training logger.
+
 ## Lightweight profiling recipe
 
 Profiling a full FlowGRPO step produces a large trace that is slow to open.
@@ -568,8 +661,9 @@ recipe's own values, minding two couplings:
 
 - **Denoising steps vs. SDE window**: a window reaching past the last
   denoising step produces ragged per-sample tensors and fails rollout
-  post-processing. Pin `sde_window_range=[0,<num_inference_steps>]` and keep
-  `num_inference_steps >= sde_window_size` (the SD3.5 recipe's window —
+  post-processing, and the final step is not a training timestep. Pin
+  `sde_window_range=[0,<num_inference_steps - 1>]` and keep
+  `num_inference_steps > sde_window_size` (the SD3.5 recipe's window —
   size 3, range `[0,5]` — assumes 10 steps).
 - **Batch vs. micro batch**: the diffusion engine chunks batches statically,
   so the per-GPU sample count (`train_batch_size * rollout.n / num actor
@@ -582,7 +676,7 @@ recipe's own values, minding two couplings:
 * Workers are wrapped with `verl.utils.profiler.DistProfilerExtension`, which
   exposes `start_profile`/`stop_profile` Ray methods. The diffusion trainer
   invokes them around each profiled step, mirroring
-  [`verl/trainer/ppo/ray_trainer.py`](https://github.com/verl-project/verl/blob/main/verl/trainer/ppo/ray_trainer.py).
+  [`verl/trainer/ppo/v1/trainer_base.py`](https://github.com/verl-project/verl/blob/f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c/verl/trainer/ppo/v1/trainer_base.py#L1516-L1580).
   The nested actor/reference training workers receive the typed per-role profiler
   config. Actor updates label and advance each mini-batch following the pinned
   `verl/workers/engine_workers.py`, so PyTorch schedules can sub-sample updates.

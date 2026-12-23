@@ -17,6 +17,7 @@
 It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
 ## News 🔥
+- **[2026-12]** VeRL-Omni was presented at the 2026 Ascend Open Source Software Conference in Beijing. [Slides](https://drive.google.com/file/d/1myA1XE0W-tZsUQKDVtA5GysqFcr2vtzo/view?usp=drive_link) are shared.
 - **[2026-11]** **Qwen3-Omni** now supports **[True On-Policy](docs/algo/true_on_policy.md)** RL (0-diff bitwise-equal train–rollout log-probs) with [GSPO](examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh).
 - **[2026-11]** 🔥 Day 0 support for **MiniMax-H3-Image** (6-step PDD text-to-image & editing) with [DiffusionNFT](examples/diffusionnft_trainer/minimax_h3_image/README.md) LoRA and multi-reward dense-text OCR training.
 - **[2026-10]** 🎉 We have released [v0.3.0](https://github.com/verl-project/verl-omni/releases/tag/v0.3.0) for fully async diffusion/omni RL with the v1 trainer as the default.
@@ -95,9 +96,9 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <th>Status</th>
   </tr>
   <tr>
-    <td rowspan="6">Qwen-Image</td>
-    <td rowspan="6">Diffusion generator</td>
-    <td rowspan="6">Text → Image</td>
+    <td rowspan="8">Qwen-Image</td>
+    <td rowspan="8">Diffusion generator</td>
+    <td rowspan="8">Text → Image</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
     <td>✅</td>
   </tr>
@@ -122,10 +123,25 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
+    <td><a href="examples/dualgrpo_trainer/README.md">DualGRPO</a></td>
+    <td>Manual GPU smoke; v0 trainer</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>GPU smoke e2e</td>
+  </tr>
+  <tr>
     <td>Qwen-Image-Edit</td>
     <td>Diffusion generator</td>
     <td>Text + Image → Image</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
+    <td>✅</td>
+  </tr>
+  <tr>
+    <td><a href="examples/diffusionnft_trainer/qwen_image_21/README.md">Qwen-Image 2.1</a></td>
+    <td>Diffusion generator</td>
+    <td>Text → Image, Text + Image → Image</td>
+    <td>DiffusionNFT (LoRA)</td>
     <td>✅</td>
   </tr>
   <tr>

@@ -31,19 +31,21 @@ from typing import Any
 
 import hydra
 import ray
-from omegaconf import OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import batch_invariant_requested, export_batch_invariant_env, get_ppo_ray_runtime_env
+from verl.trainer.main_ppo import TaskRunnerV1
 from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
+from verl.utils.import_utils import load_class_from_fqn
 
 import verl_omni.trainer.omni  # noqa: F401  — registers @register_trainer("omni_sync")
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
 )
+from verl_omni.trainer.perf_profiler_trigger import is_perf_profiler_trigger_enabled
 from verl_omni.utils.config import (
     resolve_lora_config,
 )
@@ -52,7 +54,9 @@ from verl_omni.utils.config import (
 )
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
+    named_streaming_enabled,
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
@@ -60,6 +64,7 @@ from verl_omni.workers.config.reward import (
 )
 
 __all__ = [
+    "OmniTaskRunnerV1",
     "RayTrainerTaskRunner",
     "get_ray_trainer_cls",
     "launch_ray_task_runner",
@@ -71,15 +76,12 @@ __all__ = [
 
 
 def get_ray_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type`` and model type.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type`` and model type."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         if config.actor_rollout_ref.model.get("model_type", "language_model") == "omni_model":
             from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
@@ -87,8 +89,42 @@ def get_ray_trainer_cls(config):
             return OmniDirectPreferenceRayTrainer
         return DirectPreferenceRayTrainer
     raise ValueError(
-        f"Unsupported trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
+
+
+_TaskRunnerV1Base = getattr(getattr(TaskRunnerV1, "__ray_metadata__", None), "modified_class", TaskRunnerV1)
+
+
+@ray.remote(num_cpus=1)
+class OmniTaskRunnerV1(_TaskRunnerV1Base):
+    """``TaskRunnerV1`` subclass that keeps agent loops teacher-free during self-distillation."""
+
+    def init_agent_loop_manager(self):
+        """Initialize the agent loop manager without wiring external teacher lookups for self-distillation."""
+        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+
+        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
+        if manager_class_fqn:
+            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
+        else:
+            agent_loop_manager_cls = AgentLoopManagerTQ
+
+        agent_config = self.config
+        if is_self_distillation_enabled(self.config.get("distillation")):
+            # DIFF vs upstream: verl AgentLoop gates external teacher lookup on
+            # distillation.enabled alone; pass a copy with distillation.enabled=False.
+            agent_config = OmegaConf.create(OmegaConf.to_container(self.config, resolve=False))
+            with open_dict(agent_config):
+                agent_config.distillation.enabled = False
+
+        self.agent_loop_manager = agent_loop_manager_cls.create(
+            config=agent_config,
+            llm_client=self.trainer.get_llm_client(),
+            teacher_client=self.trainer.get_teacher_client(),
+            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+        )
 
 
 class RayTrainerTaskRunner:
@@ -101,7 +137,7 @@ class RayTrainerTaskRunner:
     def add_actor_rollout_worker(self, config):
         """Add actor (and optional rollout/ref) workers using the unified model engine."""
         from verl.single_controller.ray import RayWorkerGroup
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -144,13 +180,13 @@ class RayTrainerTaskRunner:
             config.reward.reward_model.nnodes = config.trainer.nnodes
             config.reward.reward_model.n_gpus_per_node = config.trainer.n_gpus_per_node
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+        from verl.single_controller.ray import ResourcePoolManager
 
         return ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
 
     def add_reward_model_resource_pool(self, config):
         """Register reward-model GPU pool for online sampling."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         if config.algorithm.sample_source == "online":
             if reward_role_required(config):
@@ -348,18 +384,28 @@ def uses_v1_trainer(config) -> bool:
     return not (sample_source == "offline" and trainer_type == "direct_preference")
 
 
-def run_omni(config, task_runner_class=None) -> None:
+def run_omni(config: DictConfig, task_runner_class: Any = None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
     warn_deprecated_reward_config(config)
+    if named_streaming_enabled(config):
+        raise ValueError(
+            "The Omni entrypoint does not support named reward streaming; "
+            "use verl_omni.trainer.main_diffusion_v1 for V1 synchronous diffusion training"
+        )
+    if is_perf_profiler_trigger_enabled(config):
+        if not uses_v1_trainer(config):
+            raise ValueError("global_profiler.perf_profiler_trigger requires an Omni V1 trainer")
+        if OmegaConf.select(config, "trainer.v1.trainer_mode") != "omni_sync":
+            raise ValueError("global_profiler.perf_profiler_trigger on Omni requires trainer.v1.trainer_mode=omni_sync")
     enable_rl_insight(config)
 
     if uses_v1_trainer(config):
-        from verl.trainer.main_ppo import TaskRunnerV1
-
         config.trainer.use_v1 = True
         if task_runner_class is None:
-            task_runner_class = TaskRunnerV1
+            task_runner_class = (
+                OmniTaskRunnerV1 if is_self_distillation_enabled(config.get("distillation")) else TaskRunnerV1
+            )
         launch_ray_task_runner(
             config,
             task_runner_class,

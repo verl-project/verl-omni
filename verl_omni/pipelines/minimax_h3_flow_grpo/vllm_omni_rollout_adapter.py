@@ -55,6 +55,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     validate_h3_parallel_config,
     validate_ref2va_reference_image_short_edge,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -81,7 +82,7 @@ def _pad_first_dim(value: torch.Tensor, target: int) -> torch.Tensor:
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3Pipeline", algorithm="flow_grpo")
-class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
+class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline, MiniMaxH3PromptMixin):
     """Adapt ``MiniMaxH3Pipeline`` for single-request T2VA, FL2VA, and Ref2VA FlowGRPO.
 
     Overrides:
@@ -403,7 +404,7 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline):
         # Take the step count from the schedule, not from num_steps: its boundary count is an upstream convention.
         num_transitions = h3_transition_count(video_sigmas, audio_sigmas)
         if self._flow_grpo_window_size is None:
-            selected = set(range(num_transitions))
+            selected = set(range(num_transitions - 1))
         else:
             window_size = int(self._flow_grpo_window_size)
             low, high = self._flow_grpo_window_range or [0, num_transitions]

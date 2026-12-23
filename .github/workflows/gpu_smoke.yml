@@ -11,7 +11,11 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -20,6 +24,8 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
   pull_request:
     branches:
       - main
@@ -31,7 +37,11 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -40,6 +50,8 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:
@@ -57,9 +69,11 @@ env:
 
 jobs:
   pr_lint:
+    # A skipped pr-lint on a closed pull request reports success; do not provision a runner for it.
     if: >-
       github.repository_owner == 'verl-project' &&
       github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
       (contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
        contains(github.event.pull_request.labels.*.name, 'ci-core') ||
        contains(github.event.pull_request.labels.*.name, 'ci-e2e-omni') ||
@@ -147,7 +161,11 @@ jobs:
 
   gpu_smoke:
     needs: setup_runner
-    if: needs.setup_runner.outputs.mode != 'none'
+    # pr_lint never runs on push; a job whose `if` lacks a status-check function
+    # is skipped when any earlier job in its dependency chain was skipped.
+    if: >-
+      !cancelled() && needs.setup_runner.result == 'success' &&
+      needs.setup_runner.outputs.mode != 'none'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
     timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
     env:

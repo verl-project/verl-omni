@@ -1,0 +1,44 @@
+name: check_pr_format
+
+# The checkers come from the base branch and the inputs from the event payload, so
+# pull_request_target is safe: fork PRs get the verdict without the approval step.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check_pr_format:
+    # Same opt-in as the other PR checks: closed or unlabelled PRs do not run.
+    if: >-
+      github.event.pull_request.state == 'open' &&
+      (contains(github.event.pull_request.labels.*.name, 'auto-lint') ||
+       contains(join(github.event.pull_request.labels.*.name, ','), 'ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run PR title checker
+        run: python3 tests/special_sanity/check_pr_title.py
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+      - name: Run PR description checker
+        run: python3 tests/special_sanity/check_pr_description.py
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}

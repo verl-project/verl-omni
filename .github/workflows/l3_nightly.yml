@@ -79,7 +79,7 @@ jobs:
     if: >-
       github.repository_owner == 'verl-project' && (
         github.event_name != 'pull_request' ||
-        github.event.label.name == 'L3-nightly-ci'
+        (github.event.pull_request.state == 'open' && github.event.label.name == 'L3-nightly-ci')
       )
     runs-on: ubuntu-latest
     outputs:
@@ -135,6 +135,12 @@ jobs:
           echo "found=true" >> "${GITHUB_OUTPUT}"
           artifact_id="$(printf '%s' "${artifact_row}" | awk '{ print $2 }')"
           echo "Downloading ${BASELINE_ARTIFACT_NAME} artifact ${artifact_id} from branch ${BASELINE_BRANCH}."
+          # Nightly timings are only comparable against a recent baseline; artifacts live 90 days.
+          baseline_created_at="$(printf '%s' "${artifact_row}" | awk '{ print $1 }')"
+          baseline_age_days=$(( ($(date -u +%s) - $(date -u -d "${baseline_created_at}" +%s)) / 86400 ))
+          if [ "${RUN_MODE}" = "nightly" ] && (( baseline_age_days > 28 )); then
+            echo "::warning::${BASELINE_ARTIFACT_NAME} artifact ${artifact_id} is ${baseline_age_days} days old; refresh it with workflow_dispatch mode=baseline."
+          fi
 
           rm -rf /tmp/l3-nightly-baseline "${OUTPUT_ROOT}/baseline"
           mkdir -p /tmp/l3-nightly-baseline "${OUTPUT_ROOT}/baseline"
@@ -177,7 +183,7 @@ jobs:
 
       - name: Upload L3 baseline staging artifact
         if: steps.baseline.outputs.found == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.BASELINE_STAGING_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: ${{ env.OUTPUT_ROOT }}/baseline
@@ -206,7 +212,6 @@ jobs:
       UV_SYSTEM_PYTHON: "1"
       UV_BREAK_SYSTEM_PACKAGES: "1"
       PIP_BREAK_SYSTEM_PACKAGES: "1"
-      NIGHTLY_PIN_TRANSFORMERS: "5.19.0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -227,13 +232,11 @@ jobs:
         run: |
           export UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
           git config --global http.postBuffer 524288000 || true
-          uv pip install --system --break-system-packages -e ".[gpu,dev,audio,ocr]"
-          # veomni's [gpu] extra pins torch 2.11 and would conflict with the vLLM stack.
-          # See docs/start/engine_backends.md.
-          # TODO: rm --no-deps when VeOmni supports the vLLM torch pin (torch 2.14 as of vLLM 0.33).
-          uv pip install --system --break-system-packages veomni==0.1.12 --no-deps
+          printf 'datasets>=2.20.0\n' | uv pip install --override - --system --break-system-packages \
+            -e ".[gpu,dev,audio,ocr,veomni,fa2]" "transformers[mistral-common]"
           uv pip install --system --break-system-packages torchcodec librosa soundfile av audioread
-          uv pip install --system --break-system-packages "transformers[mistral-common]==${NIGHTLY_PIN_TRANSFORMERS}"
+          transformers_version="$(python3 -c 'from importlib.metadata import version; print(version("transformers"))')"
+          printf 'NIGHTLY_PIN_TRANSFORMERS=%s\n' "${transformers_version}" >> "${GITHUB_ENV}"
           python3 -c "import importlib.metadata as m; print('[NIGHTLY] pinned deps:', 'transformers='+m.version('transformers'), 'kernels='+m.version('kernels'))"
           if ! command -v python >/dev/null 2>&1; then
             ln -sfn "$(command -v python3)" /usr/local/bin/python
@@ -241,7 +244,7 @@ jobs:
 
       - name: Download L3 baseline from setup job
         if: needs.setup.outputs.baseline-found == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ env.BASELINE_STAGING_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: ${{ env.OUTPUT_ROOT }}/baseline
@@ -294,7 +297,7 @@ jobs:
 
       - name: Upload current nightly artifacts
         if: always() && env.RUN_MODE == 'nightly'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.CURRENT_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: |
@@ -304,7 +307,7 @@ jobs:
 
       - name: Upload baseline artifact
         if: success() && env.RUN_MODE == 'baseline'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.BASELINE_ARTIFACT_NAME }}
           path: |
@@ -314,7 +317,7 @@ jobs:
 
       - name: Upload reports and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.REPORT_ARTIFACT_PREFIX }}-${{ github.run_id }}
           path: |

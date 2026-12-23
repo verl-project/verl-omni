@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from tensordict import NonTensorData
 from transfer_queue import KVBatchMeta
 from verl import DataProto
 
@@ -271,6 +272,9 @@ def test_next_train_batch_rollout_seed_index_is_unique_within_a_step(gen_batch_s
     # ``index`` restarts per generation batch; the seed position must not repeat
     # within a step (multi-batch fetches and same-step refills) and restarts with
     # the next step's seed base. With one batch per step it equals ``index``.
+    for batch, expected_seed in ((first, 9), (refill, 9), (next_step, 10)):
+        seed = batch.get("rollout_seed")
+        assert isinstance(seed, NonTensorData) and seed.data == expected_seed
     assert [int(v) for v in first["rollout_seed_index"]] == [0, 1]
     assert [int(v) for v in refill["rollout_seed_index"]] == list(range(2, 2 + gen_batch_size))
     assert [int(v) for v in next_step["rollout_seed_index"]] == [0, 1]

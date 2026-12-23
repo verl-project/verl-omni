@@ -25,7 +25,7 @@ from pathlib import Path
 import diffusers
 import pytest
 import torch
-from model_fixtures import run_forward, tiny_pipeline, tiny_transformer
+from model_fixtures import CONFIGS, run_forward, tiny_pipeline, tiny_transformer
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
 from verl_omni.model_merger.architectures import _PIPELINES, _TRANSFORMERS
@@ -93,8 +93,9 @@ def _h3_native_state(model):
         else:
             result[target] = values[0]
     rope_len = model.config.rope_freq_dim
-    result["rope.inv_freq"] = model.config.rope_theta ** (
-        -(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len))
+    # Native releases ship the buffer Diffusers computes, bit for bit.
+    result["rope.inv_freq"] = 1.0 / (
+        model.config.rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len))
     )
     return result
 
@@ -456,6 +457,22 @@ def test_minimax_h3_native_pipeline_conversion_is_complete(tmp_path, layout, req
         assert (result.output_dir / component / "config.json").is_file()
 
 
+def test_minimax_h3_native_pipeline_accepts_release_rope_buffer(tmp_path, monkeypatch):
+    # theta**-x and 1 / theta**x agree in float32 at the fixture's rope_freq_dim=4, not at the release value 16.
+    release_geometry = {"rope_freq_dim": 16, "attention_head_dim": 96, "hidden_size": 96}
+    monkeypatch.setitem(CONFIGS, "MiniMaxH3Pipeline", {**CONFIGS["MiniMaxH3Pipeline"], **release_geometry})
+    config, model = _h3_pipeline_case(tmp_path)
+
+    result = merge_model(config)
+
+    from safetensors.torch import load_file
+
+    actual = {}
+    for path in set(weight_files(result.output_dir / "transformer", "model.safetensors").values()):
+        actual.update(load_file(path))
+    assert torch.equal(actual["rope.inv_freq"], _h3_native_state(model)["rope.inv_freq"])
+
+
 def test_minimax_h3_custom_assets_require_explicit_trust(tmp_path):
     config, _ = _h3_pipeline_case(tmp_path)
     (Path(config.base_model) / "video_vae/native_module.py").write_text("VALUE = 1\n")
@@ -463,6 +480,28 @@ def test_minimax_h3_custom_assets_require_explicit_trust(tmp_path):
         merge_model(config)
     result = merge_model(replace(config, target_dir=str(tmp_path / "trusted-output"), trust_remote_code=True))
     assert (result.output_dir / "video_vae/native_module.py").read_text() == "VALUE = 1\n"
+
+
+def test_minimax_h3_native_pipeline_keeps_renamed_fp32_islands(tmp_path):
+    from safetensors.torch import load_file
+
+    config, model = _h3_pipeline_case(tmp_path)
+    result = merge_model(replace(config, dtype="bfloat16"))
+    actual = {}
+    for path in set(weight_files(result.output_dir / "transformer", "model.safetensors").values()):
+        actual.update(load_file(path))
+    expected = _h3_native_state(model)
+    islands = tuple(model._keep_in_fp32_modules)
+    plan = _h3_conversion_plan({name: tuple(value.shape) for name, value in model.state_dict().items()})
+    for target, (_, names) in plan.items():
+        in_island = any(part in name.split(".") for name in names for part in islands)
+        torch.testing.assert_close(
+            actual[target], expected[target].to(torch.float32 if in_island else torch.bfloat16), rtol=0, atol=0
+        )
+    for renamed in ("video_patch_proj", "audio_patch_proj", "final_layer.video_out", "final_layer.audio_out"):
+        assert actual[f"{renamed}.weight"].dtype == torch.float32
+        assert actual[f"{renamed}.bias"].dtype == torch.float32
+    assert actual["blocks.0.attn.qkv_proj.weight"].dtype == torch.bfloat16
 
 
 def test_component_export_from_pipeline_does_not_copy_other_assets(tmp_path):
@@ -492,17 +531,23 @@ def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture
         torch.testing.assert_close(values[key], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor"])
+@pytest.mark.parametrize(
+    "fault", ["option", "missing_model", "wrong_model", "wrong_tokenizer", "missing_processor", "bad_sample_sigmas"]
+)
 def test_pipeline_component_contract_is_not_just_an_architecture_allowlist(tmp_path, fault):
     arch = "QwenImageEditPlusPipeline" if fault == "missing_processor" else "WanPipeline"
     if fault == "wrong_tokenizer":
         arch = "FluxPipeline"
+    elif fault == "bad_sample_sigmas":
+        arch = "QwenImage21Pipeline"
     config, _ = _case(tmp_path, arch, pipeline=True)
     root = Path(config.base_model)
     path = root / "model_index.json"
     index = read_json(path)
     if fault == "option":
         index["expand_timesteps"] = "false"
+    elif fault == "bad_sample_sigmas":
+        index["sample_sigmas"] = ["diffusers", "FlowMatchEulerDiscreteScheduler"]
     elif fault == "missing_model":
         index["text_encoder"] = [None, None]
     elif fault == "wrong_model":
@@ -540,4 +585,11 @@ def test_registry_covers_repository_diffusers_training_architectures():
     # MiniMaxH3ImagePipeline uses an audio-free PDD native package (pdd_fused_heads + MiniMaxH3ImageVAE)
     # handled by minimax_h3_image_diffusion_nft.checkpoint; LoRA-only adapter export and standalone
     # MiniMaxH3Transformer3DModel publishing already reuse the registered MiniMaxH3Transformer3DModel layout.
-    assert found - {"OmniBagelForConditionalGeneration", "MiniMaxH3ImagePipeline"} == set(_TRANSFORMERS)
+    # Cosmos3 checkpoints ship native Cosmos3OmniPipeline / Cosmos3OmniDiffusersPipeline layouts rather than
+    # stock diffusers Pipeline classes and export generation-only LoRA adapters instead of full pipelines.
+    assert found - {
+        "OmniBagelForConditionalGeneration",
+        "MiniMaxH3ImagePipeline",
+        "Cosmos3OmniPipeline",
+        "Cosmos3OmniDiffusersPipeline",
+    } == set(_TRANSFORMERS)

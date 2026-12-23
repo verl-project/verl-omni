@@ -30,8 +30,6 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
-    validate_separate_config,
 )
 from verl_omni.utils.config import (
     determinism_requested,
@@ -45,6 +43,7 @@ from verl_omni.workers.config.reward import (
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
+    streaming_reward_enabled,
     warn_deprecated_reward_config,
 )
 
@@ -79,6 +78,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
     run_diffusion(config)
@@ -147,8 +147,9 @@ def run_diffusion(config, task_runner_class=None) -> None:
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
     _deprecate_v0_trainer(config)
+    validate_config(config)
     warn_deprecated_reward_config(config)
-    validate_separate_config(config)
+    streaming_reward_enabled(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)
     # Before ray.init() so actors inherit these via runtime_env.
@@ -198,19 +199,22 @@ def run_diffusion(config, task_runner_class=None) -> None:
 
 
 def _get_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type``.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type``."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         return DirectPreferenceRayTrainer
+    if trainer_type == "distillation":
+        raise NotImplementedError(
+            "algorithm.trainer_type=distillation runs on the v1 trainer; launch "
+            "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm."
+        )
     raise ValueError(
-        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 
@@ -232,7 +236,7 @@ class TaskRunner:
     def add_actor_rollout_worker(self, config):
         """Add actor (and optional rollout/ref) workers using the unified model engine."""
         from verl.single_controller.ray import RayWorkerGroup
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -289,14 +293,14 @@ class TaskRunner:
             teacher_pool = [distillation_config.n_gpus_per_node] * distillation_config.nnodes
             resource_pool_spec["teacher_pool"] = teacher_pool
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+        from verl.single_controller.ray import ResourcePoolManager
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
         return resource_pool_manager
 
     def add_reward_model_resource_pool(self, config):
         """Register reward-model GPU pool for online sampling (used by RewardLoopManager)."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         if config.algorithm.sample_source == "online":
             if reward_role_required(config):
@@ -311,7 +315,7 @@ class TaskRunner:
 
     def add_teacher_model_worker(self, config, teacher_model_cls):
         """Add standalone teacher model workers when distillation runs on its own resource pool."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         distillation_config = config.get("distillation")
         if is_distillation_enabled(distillation_config) and distillation_config.nnodes > 0:
@@ -326,7 +330,7 @@ class TaskRunner:
         if resolve_lora_config(config.actor_rollout_ref.model).enabled:
             return
 
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
         self.mapping[Role.RefPolicy] = "global_pool"

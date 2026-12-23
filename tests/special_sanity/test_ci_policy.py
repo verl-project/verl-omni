@@ -14,6 +14,7 @@
 
 """Exercise the CI policy against pull request diffs in temporary Git repositories."""
 
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from shlex import split
 
 import pytest
 import yaml
+from check_pr_lint import is_pin_bump
 
 CHECKER = Path(__file__).with_name("check_ci_policy.py").resolve()
 WORKFLOWS = CHECKER.parents[2] / ".github" / "workflows"
@@ -32,7 +34,10 @@ READY_FOR_CI_LABEL = "ready-for-ci"
 SANITY_CHECK = "tests/special_sanity/check_existing.py"
 WORKFLOW = ".github/workflows/sanity.yml"
 RUFF_CONFIG = '[project]\nname = "example"\n[tool.ruff.lint]\nselect = ["F"]\n'
+DEPENDENCY_CONFIG = '[project]\nname = "example"\ndependencies = ["verl==1.0"]\n[tool.ruff.lint]\nselect = ["F"]\n'
 SOURCE_PATH = "verl_omni/example.py"
+PIN_FILE = ".github/verl_pin.txt"
+PIN_BUMP_MESSAGE = "Pin bump: check and implementation changes may land together."
 
 
 def git(repo: Path, *args: str) -> str:
@@ -50,6 +55,11 @@ def commit(repo: Path, changes: dict[str, str | None]) -> str:
     git(repo, "add", "--all")
     git(repo, "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
     return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_pr_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PR_TITLE", "")
 
 
 @pytest.fixture
@@ -97,6 +107,11 @@ def repo(tmp_path: Path) -> Path:
         ({SOURCE_PATH: "feature\n", ".pre-commit-config.yaml": "repos: []\n"}, ".pre-commit-config.yaml"),
         ({SOURCE_PATH: "feature\n", "ruff.toml": "lint.ignore = ['F401']\n"}, "ruff.toml"),
         ({SOURCE_PATH: "feature\n", "verl_omni/ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/ruff.toml"),
+        ({"verl_omni/ruff.toml": "lint.ignore = ['ALL']\n"}, None),
+        (
+            {"verl_omni/.mypy.ini": "[mypy]\n", "examples/demo/run.sh": "python3 t.py\n"},
+            "verl_omni/.mypy.ini",
+        ),
         ({SOURCE_PATH: "feature\n", "verl_omni/.ruff.toml": "lint.ignore = ['ALL']\n"}, "verl_omni/.ruff.toml"),
         ({SOURCE_PATH: "feature\n", "verl_omni/pyproject.toml": "[tool.ruff]\n"}, "verl_omni/pyproject.toml"),
         ({SOURCE_PATH: "feature\n", ".ruff.toml": "lint.ignore = ['F401']\n"}, ".ruff.toml"),
@@ -136,6 +151,127 @@ def test_check_ignores_changes_only_on_target_branch(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    "pin_change",
+    [
+        {PIN_FILE: "verl @ git+https://github.com/verl-project/verl@abc123\n"},
+        {"pyproject.toml": DEPENDENCY_CONFIG},
+        {"pyproject.toml": RUFF_CONFIG + '[tool.uv]\noverride-dependencies = ["kernels==0.16.1"]\n'},
+        {"docker/Dockerfile.cuda": "FROM nvcr.io/nvidia/pytorch:25.01-py3\n"},
+        {"uv.lock": "version = 1\n"},
+        {"requirements.txt": "verl==1.0\n"},
+        {"tests/npu_smoke/requirements_tts_smoke.txt": "torchaudio==2.5.0\n"},
+    ],
+)
+def test_pin_bump_may_mix_checks_and_implementation(repo: Path, pin_change: dict[str, str]) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {WORKFLOW: "changed\n", SANITY_CHECK: "weakened\n", SOURCE_PATH: "feature\n", **pin_change})
+    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert PIN_BUMP_MESSAGE in result.stdout
+
+
+@pytest.mark.parametrize(
+    "lint_config_change",
+    [
+        {"pyproject.toml": DEPENDENCY_CONFIG + "[tool.mypy]\nignore_errors = true\n"},
+        {"ruff.toml": 'lint.select = ["F"]\n'},
+        {".mypy.ini": "[mypy]\nignore_errors = True\n"},
+        {"verl_omni/pyproject.toml": "[tool.ruff]\n"},
+    ],
+)
+def test_pin_bump_exemption_does_not_cover_lint_config_maintenance(
+    repo: Path, lint_config_change: dict[str, str]
+) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(
+        repo,
+        {
+            WORKFLOW: "changed\n",
+            SOURCE_PATH: "feature\n",
+            PIN_FILE: "verl @ git+https://github.com/verl-project/verl@abc123\n",
+            **lint_config_change,
+        },
+    )
+    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert PIN_BUMP_MESSAGE not in result.stdout
+    assert any(path in result.stdout for path in lint_config_change)
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        ([PIN_FILE], True),
+        ([".github/vllm_omni_pin.txt"], True),
+        (["pyproject.toml"], True),
+        (["docker/Dockerfile.cuda"], True),
+        (["docker/Dockerfile.rocm-prebuilt"], True),
+        (["uv.lock"], True),
+        (["requirements.txt"], True),
+        (["docs/requirements-docs.txt"], False),
+        (["examples/dpo_demo/requirements.txt"], False),
+        (["tests/npu_smoke/requirements_tts_smoke.txt"], True),
+        (["verl_omni/example.py", "docs/requirements-docs.txt"], False),
+        ([".github/verl_pin.json"], False),
+        (["docker/Dockerfile"], False),
+        (["verl_omni/requirements_helper.py"], False),
+        (["requirements.txt.bak"], False),
+        (["pyproject.toml.bak"], False),
+        (["verl_omni/example.py", "tests/test_example_on_cpu.py"], False),
+    ],
+)
+def test_is_pin_bump_matches_dependency_pin_files(repo: Path, paths: list[str], expected: bool) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {path: DEPENDENCY_CONFIG if path == "pyproject.toml" else "changed\n" for path in paths})
+    assert is_pin_bump(base, head, root=str(repo)) is expected
+    assert is_pin_bump(base, base, root=str(repo)) is False
+
+
+def test_a_refactor_title_may_carry_check_maintenance_with_implementation(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {WORKFLOW: "changed\n", SOURCE_PATH: "feature\n"})
+    plain = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert plain.returncode == 1, plain.stdout + plain.stderr
+    refactor = subprocess.run(
+        [sys.executable, str(CHECKER), base, head],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PR_TITLE": "[BREAKING][worker] refactor: fold DPO into the NFT engine"},
+    )
+    assert refactor.returncode == 0, refactor.stdout + refactor.stderr
+    assert "Refactor PR: check and implementation changes may land together." in refactor.stdout
+    lint_head = commit(repo, {"ruff.toml": 'lint.select = ["F"]\n'})
+    refactor_with_lint = subprocess.run(
+        [sys.executable, str(CHECKER), base, lint_head],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PR_TITLE": "[worker] refactor: fold DPO into the NFT engine"},
+    )
+    assert refactor_with_lint.returncode == 1, refactor_with_lint.stdout + refactor_with_lint.stderr
+
+
+def test_a_deleted_pyproject_fails_closed_without_a_traceback(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(
+        repo, {WORKFLOW: "changed\n", SOURCE_PATH: "feature\n", PIN_FILE: "verl@abc123\n", "pyproject.toml": None}
+    )
+    result = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=repo, capture_output=True, text=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert "pyproject.toml" in result.stdout
+
+
+def test_pyproject_lint_config_change_is_not_a_pin_bump(repo: Path) -> None:
+    dependencies = commit(repo, {"pyproject.toml": DEPENDENCY_CONFIG})
+    lint_only = commit(repo, {"pyproject.toml": DEPENDENCY_CONFIG + "[tool.mypy]\nignore_errors = true\n"})
+    assert is_pin_bump(dependencies, lint_only, root=str(repo)) is False
+    bumped = commit(repo, {"pyproject.toml": DEPENDENCY_CONFIG.replace("verl==1.0", "verl==1.1")})
+    assert is_pin_bump(lint_only, bumped, root=str(repo)) is True
+
+
 _GHA_TOKEN_RE = re.compile(r"\s*(?:(\|\||&&|==|!=|[(),!])|'([^']*)'|([A-Za-z_][A-Za-z0-9_.*-]*))")
 
 
@@ -169,10 +305,13 @@ def _gha_equals(left: object, right: object) -> bool:
 def _eval_gha_if(
     expr: str,
     *,
-    action: str,
-    labels: tuple[str, ...],
+    action: str = "",
+    labels: tuple[str, ...] = (),
     event_label: str = "",
     bypass_label_gate: bool | None = None,
+    pr_state: str = "open",
+    cancelled: bool = False,
+    context: dict[str, object] | None = None,
 ) -> bool:
     tokens = _tokenize_gha_expr(expr)
     env: dict[str, object] = {
@@ -182,7 +321,10 @@ def _eval_gha_if(
         "github.event.action": action,
         "github.event.label.name": event_label,
         "github.event.pull_request.labels.*.name": list(labels),
+        "github.event.pull_request.state": pr_state,
     }
+    if context:
+        env.update(context)
     pos = 0
 
     def peek() -> tuple[str, str] | None:
@@ -247,11 +389,15 @@ def _eval_gha_if(
 
     def parse_call(name: str) -> object:
         consume("(")
-        args = [parse_or()]
-        while peek() == ("OP", ","):
-            consume(",")
+        args: list[object] = []
+        if peek() != ("OP", ")"):
             args.append(parse_or())
+            while peek() == ("OP", ","):
+                consume(",")
+                args.append(parse_or())
         consume(")")
+        if name == "cancelled" and not args:
+            return cancelled
         if name == "contains" and len(args) == 2:
             haystack, needle = args
             if isinstance(haystack, list):
@@ -278,33 +424,44 @@ def _workflow(name: str) -> dict:
 
 def test_lint_uses_persistent_auto_lint_label() -> None:
     lint = _workflow(LINT_WORKFLOW)
-    assert set(lint["on"]["pull_request"]["types"]) == {"opened", "labeled", "synchronize", "reopened"}
+    assert set(lint["on"]["pull_request"]["types"]) == {"opened", "labeled", "synchronize", "reopened", "edited"}
     bypass_input = lint["on"]["workflow_call"]["inputs"]["bypass_label_gate"]
     assert bypass_input["type"] == "boolean"
     assert bypass_input["default"] == "false"
     assert "concurrency" not in lint
 
+    comment_cleanup_if = lint["jobs"]["comment-cleanup"]["if"]
+    assert _eval_gha_if(comment_cleanup_if, action="synchronize", labels=(), pr_state="open") is True
+    assert _eval_gha_if(comment_cleanup_if, action="edited", labels=(), pr_state="closed") is False
+
     lint_job = lint["jobs"]["lint"]
-    assert "concurrency" in lint_job
+    assert "concurrency" not in lint_job
     lint_if = lint_job["if"]
     lint_cases = [
-        ("labeled", ("ci-core",), "ci-core", True, True),
-        ("labeled", (), "", True, True),
-        ("labeled", (AUTO_LINT_LABEL,), AUTO_LINT_LABEL, None, True),
-        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, None, True),
-        ("labeled", (AUTO_LINT_LABEL, "bug"), "bug", None, False),
-        ("labeled", (READY_FOR_CI_LABEL, "bug"), "bug", None, False),
-        ("labeled", ("ci-core",), "ci-core", None, False),
-        ("synchronize", (AUTO_LINT_LABEL,), "", None, True),
-        ("synchronize", (AUTO_LINT_LABEL, READY_FOR_CI_LABEL), "", None, True),
-        ("synchronize", (READY_FOR_CI_LABEL,), "", None, False),
-        ("reopened", (AUTO_LINT_LABEL,), "", None, True),
-        ("reopened", (READY_FOR_CI_LABEL,), "", None, False),
-        ("opened", (AUTO_LINT_LABEL,), "", None, True),
-        ("opened", (READY_FOR_CI_LABEL,), "", None, False),
-        ("opened", (), "", None, False),
+        ("labeled", ("ci-core",), "ci-core", True, "open", True),
+        ("labeled", (), "", True, "open", True),
+        ("labeled", (AUTO_LINT_LABEL,), AUTO_LINT_LABEL, None, "open", True),
+        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, None, "open", True),
+        ("labeled", (AUTO_LINT_LABEL, "bug"), "bug", None, "open", False),
+        ("labeled", (READY_FOR_CI_LABEL, "bug"), "bug", None, "open", False),
+        ("labeled", ("ci-core",), "ci-core", None, "open", False),
+        ("synchronize", (AUTO_LINT_LABEL,), "", None, "open", True),
+        ("synchronize", (AUTO_LINT_LABEL, READY_FOR_CI_LABEL), "", None, "open", True),
+        ("synchronize", (READY_FOR_CI_LABEL,), "", None, "open", False),
+        ("reopened", (AUTO_LINT_LABEL,), "", None, "open", True),
+        ("reopened", (READY_FOR_CI_LABEL,), "", None, "open", False),
+        ("opened", (AUTO_LINT_LABEL,), "", None, "open", True),
+        ("opened", (READY_FOR_CI_LABEL,), "", None, "open", False),
+        ("opened", (), "", None, "open", False),
+        ("edited", (AUTO_LINT_LABEL,), "", None, "open", True),
+        ("edited", (READY_FOR_CI_LABEL,), "", None, "open", True),
+        ("edited", (), "", None, "open", True),
+        ("edited", (), "", None, "closed", False),
+        ("labeled", (READY_FOR_CI_LABEL,), READY_FOR_CI_LABEL, None, "closed", False),
+        ("synchronize", (AUTO_LINT_LABEL,), "", None, "closed", False),
+        ("labeled", (), "", True, "closed", False),
     ]
-    for action, labels, event_label, bypass, expected in lint_cases:
+    for action, labels, event_label, bypass, pr_state, expected in lint_cases:
         assert (
             _eval_gha_if(
                 lint_if,
@@ -312,9 +469,10 @@ def test_lint_uses_persistent_auto_lint_label() -> None:
                 labels=labels,
                 event_label=event_label,
                 bypass_label_gate=bypass,
+                pr_state=pr_state,
             )
             is expected
-        ), (action, labels, event_label, bypass)
+        ), (action, labels, event_label, bypass, pr_state)
 
     drop_labels = _workflow("drop-ci-labels.yml")
     drop_run = drop_labels["jobs"]["drop_label"]["steps"][0]["run"]
@@ -355,7 +513,8 @@ def test_pr_lint_checker_is_wired_into_local_hook_and_lint_workflow() -> None:
     lint_run = split(lint_step["run"])
     assert "tests/special_sanity/check_ci_policy.py" in lint_run
     assert hook["id"] in lint_run
-    assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA"}
+    assert set(lint_step["env"]) == {"BASE_SHA", "HEAD_SHA", "PR_TITLE"}
+    assert lint_step["env"]["PR_TITLE"] == "${{ github.event.pull_request.title }}"
 
 
 @pytest.mark.parametrize(
@@ -369,6 +528,53 @@ def test_accelerator_jobs_wait_for_lint(workflow: str, accelerator_job: str) -> 
     assert "needs.pr_lint.result == 'success'" in jobs[accelerator_job]["if"]
 
 
+def test_pull_request_target_workflows_stay_on_the_base_branch() -> None:
+    """A pull_request_target token acts for the base repo: never check out PR code, and gate checks on labels."""
+    prt_workflows: dict[str, dict] = {}
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = _workflow(path.name)
+        triggers = doc.get("on")
+        has_prt = (
+            triggers == "pull_request_target"
+            or (isinstance(triggers, list) and "pull_request_target" in triggers)
+            or (isinstance(triggers, dict) and "pull_request_target" in triggers)
+        )
+        if has_prt:
+            prt_workflows[path.name] = doc
+
+    assert set(prt_workflows) == {"check-pr-format.yml", "drop-ci-labels.yml"}
+
+    label_cases = [
+        ("open", (), False),
+        ("open", ("bug",), False),
+        ("open", ("auto-lint",), True),
+        ("open", ("ready-for-ci",), True),
+        ("open", ("ci-core", "bug"), True),
+        ("open", ("L3-nightly-ci",), True),
+        ("closed", ("auto-lint",), False),
+        ("closed", ("ready-for-ci",), False),
+    ]
+    for workflow, doc in prt_workflows.items():
+        for name, job in doc["jobs"].items():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout"):
+                    assert workflow != "drop-ci-labels.yml", f"{workflow}:{name} must not check out any code"
+                    with_block = step.get("with", {})
+                    assert "ref" not in with_block, f"{workflow}:{name} would check out the pull request head"
+                    assert with_block.get("repository") in (None, "${{ github.repository }}"), (
+                        f"{workflow}:{name} would check out a repository other than the base"
+                    )
+            if workflow == "drop-ci-labels.yml":
+                continue
+            gate = job.get("if")
+            assert gate, f"{workflow}:{name} has no label gate"
+            for action in doc["on"]["pull_request_target"]["types"]:
+                for pr_state, labels, expected in label_cases:
+                    assert _eval_gha_if(gate, action=action, labels=labels, pr_state=pr_state) is expected, (
+                        f"{workflow}:{name} gate is {expected} for action={action} state={pr_state} labels={labels}"
+                    )
+
+
 def test_lint_workflow_runs_fast_native_sanity_hooks() -> None:
     steps = _workflow(LINT_WORKFLOW)["jobs"]["lint"]["steps"]
     lint_run = next(step["run"] for step in steps if step.get("name") == "Run pre-commit lint hooks")
@@ -376,6 +582,9 @@ def test_lint_workflow_runs_fast_native_sanity_hooks() -> None:
         "check-pr-lint",
         "ruff",
         "ruff-format",
+        "mypy",
+        "check-docs-time-info",
+        "check-docstrings",
         "check-license",
         "validate-structure",
         "check-device-api-usage",
@@ -398,6 +607,53 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
     gpu_pr_lint_if = gpu_smoke["jobs"]["pr_lint"]["if"]
     for label in ("ready-for-ci", "ci-core", "ci-e2e-omni", "ci-e2e-diffusion"):
         assert label in gpu_pr_lint_if
+    gpu_smoke_if = gpu_smoke["jobs"]["gpu_smoke"]["if"]
+    assert "cancelled()" in gpu_smoke_if
+    for is_cancelled, setup_result, mode, expected in (
+        (False, "success", "all", True),
+        (False, "success", "none", False),
+        (False, "failure", "all", False),
+        (False, "skipped", "all", False),
+        (True, "success", "all", False),
+    ):
+        assert (
+            _eval_gha_if(
+                gpu_smoke_if,
+                cancelled=is_cancelled,
+                context={
+                    "needs.setup_runner.result": setup_result,
+                    "needs.setup_runner.outputs.mode": mode,
+                },
+            )
+            is expected
+        ), (is_cancelled, setup_result, mode)
+
+    npu_smoke = _workflow("npu_smoke.yml")
+    npu_verdict_if = npu_smoke["jobs"]["setup_runner"]["if"]
+    for is_cancelled, resolve_result, smoke_result, expected in (
+        (False, "success", "success", True),
+        (False, "success", "failure", True),
+        (False, "success", "cancelled", True),
+        (False, "failure", "skipped", True),
+        (False, "success", "skipped", False),
+        (False, "skipped", "skipped", False),
+        (True, "success", "failure", False),
+        (True, "success", "cancelled", False),
+        (True, "failure", "skipped", False),
+    ):
+        assert (
+            _eval_gha_if(
+                npu_verdict_if,
+                cancelled=is_cancelled,
+                context={
+                    "needs.resolve_groups.result": resolve_result,
+                    "needs.npu_smoke.result": smoke_result,
+                },
+            )
+            is expected
+        ), (is_cancelled, resolve_result, smoke_result)
+    for event_name in ("push", "pull_request"):
+        assert "tests/gpu_smoke/check_gpu_smoke_log.py" in npu_smoke["on"][event_name]["paths"]
 
     sanity = _workflow("sanity.yml")
     sanity_install = next(
@@ -409,4 +665,11 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
 
     cpu_tests = _workflow("cpu_unit_tests.yml")
     for event_name in ("push", "pull_request"):
-        assert "tests/special_e2e/check_diffusion_numerical_health.py" in cpu_tests["on"][event_name]["paths"]
+        for required_path in (
+            "tests/gpu_smoke/check_gpu_smoke_log.py",
+            "tests/gpu_smoke/lib_gpu_smoke.sh",
+            "tests/nightly/collect_metrics.py",
+            "tests/npu_smoke/**",
+            "tests/special_e2e/check_diffusion_numerical_health.py",
+        ):
+            assert required_path in cpu_tests["on"][event_name]["paths"]

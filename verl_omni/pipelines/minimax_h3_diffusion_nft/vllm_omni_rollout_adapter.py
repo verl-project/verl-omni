@@ -48,13 +48,13 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 
-__all__ = ["MiniMaxH3DiffusionNFTPipeline"]
+from .rollout_prompt import MiniMaxH3PromptMixin
 
-_VIDEO_PATCH_SIZE = (1, 2, 2)
+__all__ = ["MiniMaxH3DiffusionNFTPipeline"]
 
 
 @VllmOmniPipelineBase.register("MiniMaxH3Pipeline", algorithm="diffusion_nft")
-class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline):
+class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline, MiniMaxH3PromptMixin):
     """Rollout pipeline for MiniMax H3 used by DiffusionNFT."""
 
     #: Declares the joint video/audio rollout streams so the diffusion strategy
@@ -176,7 +176,7 @@ class MiniMaxH3DiffusionNFTPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pi
         if capture is None:
             return output
 
-        video_rows = minimax_h3_patchify_video_latent(capture["video_latent"], patch_size=_VIDEO_PATCH_SIZE)
+        video_rows = minimax_h3_patchify_video_latent(capture["video_latent"], patch_size=(1, 2, 2))
         audio_rows = minimax_h3_pack_audio_latent(capture["audio_latent"])
         latents_clean = pack_video_audio_rows(video_rows, audio_rows).float()
         num_video_rows = int(video_rows.shape[0])

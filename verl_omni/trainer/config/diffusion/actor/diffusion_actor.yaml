@@ -86,6 +86,15 @@ diffusion_loss:
   # AWM coefficient of the velocity-space KL toward the EMA (old) adapter
   awm_kl_coef: 0.1
 
+  # DiffusionART multiplier on the unit-RMS guidance direction G(c)
+  art_guidance_gain: 1.0
+
+  # DiffusionART drift threshold delta above which outward updates are masked
+  art_mask_threshold: 1e-5
+
+  # DiffusionART reference-SDE noise level nu of the trust-region drift score
+  art_reference_noise_level: 0.8
+
   # OmniNFT video loss weight
   video_weight: 1.0
 

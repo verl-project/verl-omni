@@ -15,11 +15,19 @@
 
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 
-def test_diffusers_fsdp_engine_npu(monkeypatch):
+@pytest.fixture
+def fsdp_init_method():
+    # All ranks belong to one local training group and share one fresh store.
+    with TemporaryDirectory(prefix="verl-fsdp-", dir="/tmp") as directory:
+        yield f"file://{directory}/rendezvous"
+
+
+def test_diffusers_fsdp_engine_npu(monkeypatch, fsdp_init_method):
     """Run Qwen-Image LoRA inference and a finite-gradient FSDP update on NPUs."""
     import ray
     import torch
@@ -47,6 +55,7 @@ def test_diffusers_fsdp_engine_npu(monkeypatch):
     runtime_env = {
         "env_vars": {
             "DEVICE_NAME": "npu",
+            "DIST_INIT_METHOD": os.environ.get("DIST_INIT_METHOD", fsdp_init_method),
             "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
             "ASCEND_RT_VISIBLE_DEVICES": os.getenv(
                 "ASCEND_RT_VISIBLE_DEVICES", ",".join(str(i) for i in range(requested))

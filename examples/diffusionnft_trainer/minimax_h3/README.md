@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA DiffusionNFT
 
-Last updated: 09/23/2026
+Last updated: 12/18/2026
 
 These recipes train rank-64 MiniMax H3 LoRA adapters with online DiffusionNFT
 for text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -85,7 +85,7 @@ Input is `train.txt`/`test.txt` (one prompt per line) or
 
 Offline pipeline for MiniMax H3 FL2VA (text+image to audio-video) RL training:
 turn a prompt list into FLUX reference images, pair them into train/test JSONL,
-and feed the FL2VA `prepare_data.py` converter.
+and feed the FL2VA `prepare_fl2va_data.py` converter.
 
 #### Pipeline
 
@@ -99,7 +99,7 @@ prompts.txt ──► gen_flux_images.py ──► images/{index:06d}.jpg
               (same index)          train.jsonl / test.jsonl
                                              │
                                              ▼
-                              prepare_data.py --frame_mode first
+                              prepare_fl2va_data.py --frame_mode first
                                              │
                                              ▼
                                 train.parquet / test.parquet
@@ -148,7 +148,7 @@ torchrun --nproc_per_node=8 examples/diffusionnft_trainer/minimax_h3/gen_flux_im
 
 Pairs each prompt with its same-index image, verifies all images exist,
 shuffles with a fixed seed, and writes `train.jsonl` / `test.jsonl` with
-relative image paths — the input format of `prepare_data.py`:
+relative image paths — the input format of `prepare_fl2va_data.py`:
 
 ```bash
 python3 examples/diffusionnft_trainer/minimax_h3/build_fl2va_jsonl.py \
@@ -166,7 +166,7 @@ python3 examples/diffusionnft_trainer/minimax_h3/build_fl2va_jsonl.py \
   (`assets/consist-id.txt`)
 - Images: FLUX.1-dev, 400x640, 30 steps, guidance 3.5, per-index seeds
 - Split: seed-42 shuffle -> 27,687 train / 128 test
-- Convert: `prepare_data.py --frame_mode first`, then train with
+- Convert: `prepare_fl2va_data.py --frame_mode first`, then train with
   `rollout.pipeline.task=fl2va` and `frame_indices='[0]'`. The rollout
   pipeline LANCZOS-resizes condition images to the sampling resolution, so
   training at e.g. 288x464 (same ~1:1.61 aspect) works directly.
@@ -251,9 +251,9 @@ MiniMax H3 t2va requires an explicit named `aspect_ratio` (one of
 `21:9/16:9/4:3/1:1/3:4/9:16`); the launch script sets `16:9` and explicit
 `height`/`width` control the actual canvas (must be multiples of 32).
 
-The H3-specific agent loop (`minimax_h3_diffusion_single_turn_agent`) is
-required: it tokenizes raw text once and sends those token IDs directly to
-the H3 text encoder.
+MiniMax H3 stays on `diffusion_single_turn_agent`. Its prompt preparer
+tokenizes raw text once and sends those token IDs directly to the H3 text
+encoder.
 
 Training rollouts sample with `INFER_STEPS=10` diffusion steps for
 throughput; validation always uses 40. Raise `INFER_STEPS` (e.g. 50) for
@@ -334,7 +334,7 @@ Prepare `train.jsonl` and `test.jsonl`. Each row has a prompt and either an
 Convert it with:
 
 ```bash
-python examples/diffusionnft_trainer/minimax_h3/prepare_data.py \
+python examples/diffusionnft_trainer/minimax_h3/prepare_fl2va_data.py \
   --input_dir /path/to/raw \
   --output_dir /path/to/parquet \
   --frame_mode first_last
@@ -382,9 +382,9 @@ python tests/special_e2e/minimax_h3_checkpoint_parity.py \
   --diffusers-transformer "$MODEL_PATH/transformer"
 ```
 
-The H3-specific agent loop is required: it tokenizes raw text once and lets
-vLLM-Omni prepend the `<Picture N>` vision presentation. Replacing it with the
-generic diffusion agent loop changes the prompt contract.
+The H3 prompt preparer tokenizes raw text once and lets vLLM-Omni prepend the
+`<Picture N>` vision presentation. A different prompt path changes the prompt
+contract.
 
 CPU offload is enabled and the default rollout TP is 4: with TP=2, the
 colocated dummy-load phase places a full text encoder beside one DiT shard

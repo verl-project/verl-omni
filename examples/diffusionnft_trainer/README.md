@@ -1,10 +1,13 @@
 # DiffusionNFT Trainer
 
-Last updated: 10/15/2026
+Last updated: 12/07/2026
 
 This example shows how to post-train `Qwen-Image` with DiffusionNFT on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
 DiffusionNFT is a direct-preference / forward-process algorithm. Unlike PPO-style FlowGRPO training, this example trains from final clean latents and uses an `old` LoRA adapter as the rollout policy while updating the `default` adapter.
+
+The [Qwen-Image 2.1 recipe](../../docs/examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md)
+covers data preparation and LoRA training for text-to-image OCR and reference-guided image editing.
 
 MiniMax H3 DiffusionNFT recipes support text-to-audio-video (T2VA), first-frame
 image-to-audio-video (FL2VA), and multimodal reference-to-audio-video (Ref2VA):
@@ -57,9 +60,10 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository:
 Place the raw dataset under `$WORKSPACE/data/ocr` (where `WORKSPACE` defaults to `$HOME`), then preprocess it into parquet files:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr"
 ```
 
 The script reads:
@@ -74,10 +78,10 @@ This produces:
 - `$WORKSPACE/data/ocr/train.parquet`
 - `$WORKSPACE/data/ocr/test.parquet`
 
-Override `WORKSPACE` when launching if your data is elsewhere:
+The launcher reads the `WORKSPACE` set in the preparation step:
 
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
+bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
 ## Prepare the models

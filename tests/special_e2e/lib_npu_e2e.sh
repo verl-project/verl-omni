@@ -37,17 +37,19 @@ python3 - <<'PY'
 import os
 
 expected = int(os.environ["NUM_NPUS"])
+masks = {}
 for name in ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"):
     devices = os.environ[name].split(",")
     runtime = name == "ASCEND_RT_VISIBLE_DEVICES"
     valid_size = len(devices) == expected if runtime else len(devices) >= expected
-    if (
-        not valid_size
-        or any(not device.isdecimal() for device in devices)
-        or len({int(device) for device in devices}) != len(devices)
-    ):
+    ids = {int(device) for device in devices if device.isdecimal()}
+    if not valid_size or len(ids) != len(devices):
         count = "exactly" if runtime else "at least"
         raise SystemExit(f"{name} must list {count} {expected} distinct NPU IDs: {devices}")
+    masks[name] = ids
+missing = masks["ASCEND_RT_VISIBLE_DEVICES"] - masks["ASCEND_VISIBLE_DEVICES"]
+if missing:
+    raise SystemExit(f"ASCEND_VISIBLE_DEVICES does not cover runtime NPU IDs: {sorted(missing)}")
 
 import torch
 import torch_npu  # noqa: F401

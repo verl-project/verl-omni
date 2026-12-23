@@ -16,8 +16,6 @@
 """
 
 from pathlib import Path
-from threading import Event
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -82,15 +80,6 @@ def test_omni_separate_async_inherits_verl_tq_checkpoint_and_hybrid_switch():
     assert trainer.hybrid_rollout_config.enable_switch is False
 
 
-def test_pin_ships_dynamic_resource_controller():
-    # verl#6556 is in the pin; v1 trainers do not construct it (see RFC #52).
-    from verl.experimental.fully_async_policy.dynamic_schedule import DynamicResourceController, build_policy
-
-    policy = build_policy("default", deactivate_ratio=0.3, only_hybrid=False)
-    assert DynamicResourceController is not None
-    assert policy is not None
-
-
 def test_init_tokenizer_wires_omni_model_config():
     from types import SimpleNamespace
 
@@ -99,7 +88,7 @@ def test_init_tokenizer_wires_omni_model_config():
     trainer = OmniPPOTrainerSeparateAsync.__new__(OmniPPOTrainerSeparateAsync)
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"model": {"path": "/dummy"}}})
 
-    fake_cfg = SimpleNamespace(tokenizer="fake_tok", processor="fake_proc")
+    fake_cfg = SimpleNamespace(tokenizer="fake_tok", processor="fake_proc", architecture="fake_arch")
     with patch(
         "verl_omni.trainer.omni.ray_omni_trainer_separate_async.omega_conf_to_dataclass",
         return_value=fake_cfg,
@@ -108,51 +97,20 @@ def test_init_tokenizer_wires_omni_model_config():
 
     assert trainer.tokenizer == "fake_tok"
     assert trainer.processor == "fake_proc"
+    assert trainer._model_architecture == "fake_arch"
 
 
-@pytest.mark.parametrize("failed_pool", [None, "actor", "rollout"])
-def test_parallel_startup_waits_for_both_pools(monkeypatch, failed_pool):
-    config = _compose_config(["+trainer.v1.separate_async.parallel_init_standalone=true"])
-    trainer = object.__new__(OmniPPOTrainerSeparateAsync)
-    trainer.config = config
-    trainer._enable_hybrid_replicas = False
-    actor_started, rollout_started = Event(), Event()
-    server = MagicMock()
-
-    def init_actor():
-        actor_started.set()
-        assert rollout_started.wait(timeout=3)
-        if failed_pool == "actor":
-            raise RuntimeError("actor startup failed")
-
-    def init_rollout(*, config, start_rank):
-        assert start_rank == 0
-        assert config is not trainer.config
-        rollout_started.set()
-        assert actor_started.wait(timeout=3)
-        if failed_pool == "rollout":
-            raise RuntimeError("rollout startup failed")
-        return server
-
-    def parent_setup(self):
-        self.actor_rollout_wg = SimpleNamespace(init_model=init_actor)
-        self._init_actor_model()
-        self.llm_server_manager = SimpleNamespace(rollout_replicas=[])
-
-    manager = MagicMock()
-    monkeypatch.setattr(OmniPPOTrainer, "_setup", parent_setup)
-    monkeypatch.setattr(ray_omni_trainer_separate_async.LLMServerManager, "create", init_rollout)
-    monkeypatch.setattr(ray_omni_trainer_separate_async, "OmniCheckpointEngineManager", manager)
-    if failed_pool:
-        with pytest.raises(RuntimeError, match=f"{failed_pool} startup failed"):
-            trainer._setup()
-        manager.assert_not_called()
-        assert not hasattr(trainer, "standalone_server_manager")
-    else:
+def test_parallel_startup_rejects_hybrid_replicas():
+    config = _compose_config(
+        [
+            "+trainer.v1.separate_async.parallel_init_standalone=true",
+            "trainer.v1.separate_async.hybrid_rollout.enable_switch=true",
+        ]
+    )
+    trainer = OmniPPOTrainerSeparateAsync(config)
+    with patch.object(OmniPPOTrainer, "_setup") as setup, pytest.raises(ValueError, match="hybrid replicas"):
         trainer._setup()
-        assert trainer.standalone_server_manager is server
-        manager.assert_called_once()
-    assert trainer._standalone_startup is None
+    setup.assert_not_called()
 
 
 class TestLoraAwareWiring:

@@ -41,11 +41,6 @@ __all__ = [
     "split_fused_moe_lora_targets",
 ]
 
-# Fused MoE experts (e.g. Qwen3OmniMoeThinkerTextExperts) are nn.Module + 3D
-# nn.Parameter, not nn.Linear. PEFT must target them via target_parameters.
-_FUSED_MOE_EXPERTS_MODULE = "experts"
-_FUSED_MOE_DEFAULT_TARGET_PARAMETERS = ("gate_up_proj", "down_proj")
-
 
 def _get_fsdp_module_cls():
     try:
@@ -159,7 +154,11 @@ def apply_fsdp2(model, fsdp_kwargs, config, ignored_names: Sequence[str] = ()):
 
 @contextmanager
 def fsdp_summon_full_params(module, *, writeback: bool = False, with_grads: bool = False, recurse: bool = True):
-    """Summon unsharded params for FSDP1/FSDP2, matching verl's fsdp_merge_unmerge pattern."""
+    """Yield with an FSDP1 module's parameters unsharded, matching verl's fsdp_merge_unmerge pattern.
+
+    On an FSDP2 (``fully_shard``) module this enters the FSDP1 context for each nested
+    ``fully_shard`` submodule and skips the root; that context leaves FSDP2 parameters sharded.
+    """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
     version = fsdp_version(module)
@@ -237,13 +236,16 @@ def split_fused_moe_lora_targets(
     else:
         modules = list(target_modules)
 
+    # Fused MoE experts (e.g. Qwen3OmniMoeThinkerTextExperts) are nn.Module + 3D
+    # nn.Parameter, not nn.Linear. PEFT must target them via target_parameters.
+    fused_moe_experts_module = "experts"
     params = [] if target_parameters is None else list(target_parameters)
-    if _FUSED_MOE_EXPERTS_MODULE not in modules:
+    if fused_moe_experts_module not in modules:
         return sorted(modules), (sorted(params) if params else None)
 
-    modules = [name for name in modules if name != _FUSED_MOE_EXPERTS_MODULE]
+    modules = [name for name in modules if name != fused_moe_experts_module]
     if not params:
-        params = list(_FUSED_MOE_DEFAULT_TARGET_PARAMETERS)
+        params = ["gate_up_proj", "down_proj"]
     return sorted(modules), sorted(params)
 
 

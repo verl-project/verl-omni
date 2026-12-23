@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+import re
+import warnings
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +36,33 @@ def _select(config: Any, path: str, default: Any = None) -> Any:
         else:
             value = getattr(value, part, default)
     return default if value is None else value
+
+
+def is_diffusion_step_execution_enabled(rollout_config: Any) -> bool:
+    """Detect rollout or engine options that select diffusion step execution."""
+    if _select(rollout_config, "step_execution", False):
+        return True
+
+    omni_kwargs = _select(rollout_config, "engine_kwargs.vllm_omni")
+    if not hasattr(omni_kwargs, "items"):
+        return False
+
+    mode_keys = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+    for key, value in omni_kwargs.items():
+        if not isinstance(key, str):
+            continue
+        key = key.replace("-", "_")
+        if re.sub(r"^stage_[0-9]+_", "", key) in mode_keys and value:
+            return True
+        if key == "stage_overrides" and isinstance(value, Mapping):
+            if any(
+                isinstance(stage_key, str) and stage_key.replace("-", "_") in mode_keys and enabled
+                for stage in value.values()
+                if isinstance(stage, Mapping)
+                for stage_key, enabled in stage.items()
+            ):
+                return True
+    return False
 
 
 def _validate_delta_sharded(config: Any) -> None:
@@ -283,8 +312,231 @@ def _validate_true_on_policy(config: Any) -> None:
         raise ValueError("actor_rollout_ref.model.true_on_policy=true is not supported with: " + "; ".join(violations))
 
 
+def _validate_omni_colocate_async(config: Any) -> None:
+    # main_omni sets trainer.use_v1 after this check, so the mode name is the gate.
+    if _select(config, "trainer.v1.trainer_mode") != "omni_colocate_async":
+        return
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError(
+            "omni_colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive"
+        )
+
+
+def _validate_diffusion_colocate_async(config: Any) -> None:
+    if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
+        return
+
+    rollout = _select(config, "actor_rollout_ref.rollout")
+    if _select(rollout, "nnodes") != 0 or _select(rollout, "checkpoint_engine.backend") != "naive":
+        raise ValueError("colocate_async requires colocated rollout (nnodes=0) and checkpoint_engine.backend=naive")
+    if not _select(rollout, "free_cache_engine") and _select(rollout, "step_execution"):
+        raise ValueError("resident colocate_async requires request-level execution (step_execution=false)")
+    colocate = _select(config, "trainer.v1.colocate_async", {})
+    sync_step = (
+        colocate.get("parameter_sync_step", 1)
+        if isinstance(colocate, Mapping)
+        else getattr(colocate, "parameter_sync_step", 1)
+    )
+    if sync_step != 1:
+        raise ValueError("colocate_async supports one parameter sync per step (parameter_sync_step=1)")
+    warmup = _select(colocate, "num_warmup_batches")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError("colocate_async.num_warmup_batches must be a nonnegative integer")
+    if (
+        _select(config, "algorithm.trainer_type") != "policy_gradient"
+        or _select(config, "actor_rollout_ref.model.algorithm") != "flow_grpo"
+    ):
+        raise ValueError("colocate_async currently supports FlowGRPO policy-gradient training")
+    train_batch_size = _select(config, "data.train_batch_size")
+    mini_batch_size = _select(config, "actor_rollout_ref.actor.ppo_mini_batch_size")
+    if any(
+        isinstance(size, bool) or not isinstance(size, int) or size <= 0 for size in (train_batch_size, mini_batch_size)
+    ):
+        raise ValueError("colocate_async requires positive integer train_batch_size and ppo_mini_batch_size")
+    if train_batch_size % mini_batch_size:
+        raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
+
+
+def _instantiate_algorithm_config(config: Any) -> None:
+    """Build ``algorithm`` so its dataclass ``__post_init__`` runs before Ray.
+
+    ``DiffusionAlgoConfig`` is not constructed on the launch path, so the
+    ``trainer_type`` allowlist in ``__post_init__`` would otherwise never run.
+    """
+    algorithm = _select(config, "algorithm", None)
+    if algorithm is None or not _select(algorithm, "_target_", None):
+        return
+    from verl.utils.config import omega_conf_to_dataclass
+
+    omega_conf_to_dataclass(algorithm)
+
+
+def _set(config: Any, path: str, value: Any) -> None:
+    """Write a dotted path on an OmegaConf node or a plain nested mapping/object."""
+    if OmegaConf.is_config(config):
+        OmegaConf.update(config, path, value, merge=False)
+        return
+    parts = path.split(".")
+    node = config
+    for part in parts[:-1]:
+        if isinstance(node, Mapping):
+            node = node[part]
+        else:
+            node = getattr(node, part)
+    last = parts[-1]
+    if isinstance(node, Mapping):
+        node[last] = value
+    else:
+        setattr(node, last, value)
+
+
+def _apply_deprecated_trainer_train_ar(config: Any) -> None:
+    """Map ``trainer.train_ar=true`` onto the composite trainer keys; reject conflicts.
+
+    Old DualGRPO launches set ``trainer.train_ar=true`` to select
+    ``CompositePolicyGradientRayTrainer``. That alias now remaps to
+    ``algorithm.trainer_type=composite_policy_gradient`` and
+    ``actor_rollout_ref.model.train_ar=true``, warns, and rejects an
+    incompatible ``algorithm.trainer_type``. Removed in v0.5.0.
+    """
+    if not bool(_select(config, "trainer.train_ar", False)):
+        return
+
+    warnings.warn(
+        "trainer.train_ar is deprecated and will be removed in v0.5.0. "
+        "Set algorithm.trainer_type='composite_policy_gradient' and "
+        "actor_rollout_ref.model.train_ar=true instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+    trainer_type = _select(config, "algorithm.trainer_type", "policy_gradient")
+    if trainer_type not in ("policy_gradient", "composite_policy_gradient"):
+        raise ValueError(
+            f"trainer.train_ar=true conflicts with algorithm.trainer_type={trainer_type!r}; "
+            "expected 'policy_gradient' (to be remapped) or 'composite_policy_gradient'."
+        )
+
+    model_train_ar = _select(config, "actor_rollout_ref.model.train_ar", False)
+    if model_train_ar is not None and not isinstance(model_train_ar, bool):
+        raise ValueError(
+            f"trainer.train_ar=true conflicts with actor_rollout_ref.model.train_ar={model_train_ar!r}; "
+            "expected a bool."
+        )
+
+    _set(config, "algorithm.trainer_type", "composite_policy_gradient")
+    _set(config, "actor_rollout_ref.model.train_ar", True)
+
+
+def _validate_composite_policy_gradient_config(config: Any) -> None:
+    """Reject AR/DiT settings that the ordinary policy-gradient trainer would ignore.
+
+    ``algorithm.trainer_type=composite_policy_gradient`` selects the composite trainer
+    and requires ``actor_rollout_ref.model.train_ar=true`` and
+    ``model.model_type=diffusion_composite_model``. ``train_ar=true`` and
+    ``model.model_type=diffusion_composite_model`` require that trainer type.
+    ``freeze_diffusion`` is composite-only and, when set, requires a non-dummy
+    ``actor_rollout_ref.rollout.load_format``. ``freeze_diffusion=false`` with a
+    non-zero ``reward.reward_functions.ar`` weight is rejected. Omitting that term
+    trains AR on the mean of ``reward/combined``. ``freeze_diffusion`` requiring
+    ``train_ar`` is checked on ``DiffusionModelConfig`` before the checkpoint load.
+    """
+    trainer_type = _select(config, "algorithm.trainer_type", "policy_gradient")
+    train_ar = bool(_select(config, "actor_rollout_ref.model.train_ar", False))
+    freeze_diffusion = bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False))
+    model_type = _select(config, "actor_rollout_ref.model.model_type", "diffusion_model")
+    if freeze_diffusion and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.freeze_diffusion=true requires algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if train_ar and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.train_ar=true requires algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if model_type == "diffusion_composite_model" and trainer_type != "composite_policy_gradient":
+        raise ValueError(
+            "actor_rollout_ref.model.model_type='diffusion_composite_model' requires "
+            "algorithm.trainer_type='composite_policy_gradient'."
+        )
+    if trainer_type != "composite_policy_gradient":
+        return
+    if not train_ar:
+        raise ValueError(
+            "algorithm.trainer_type='composite_policy_gradient' requires actor_rollout_ref.model.train_ar=true."
+        )
+    if model_type != "diffusion_composite_model":
+        raise ValueError(
+            "algorithm.trainer_type='composite_policy_gradient' requires "
+            "actor_rollout_ref.model.model_type='diffusion_composite_model' so the composite engine "
+            f"handles AR packed-token tensors; got {model_type!r}."
+        )
+    if not freeze_diffusion:
+        ar_cfg = _select(config, "reward.reward_functions.ar", None)
+        if ar_cfg is not None:
+            weight = float(ar_cfg.get("weight", 1.0))
+            if weight != 0:
+                raise ValueError(
+                    "reward.reward_functions.ar.weight must be 0 when actor_rollout_ref.model.freeze_diffusion "
+                    "is false, so the weighted AR score is not folded into the DiT reward/combined outcome; "
+                    f"got {weight!r}. Omit reward.reward_functions.ar to train AR on the mean of reward/combined."
+                )
+    if freeze_diffusion:
+        # Require pretrained DiT weights when weight sync cannot supply them.
+        # ``str(None)`` is ``"None"`` and would slip past a substring check.
+        load_format = _select(config, "actor_rollout_ref.rollout.load_format", "dummy")
+        if not isinstance(load_format, str) or "dummy" in load_format:
+            raise ValueError(
+                "actor_rollout_ref.model.freeze_diffusion=true skips the DiT training engine, so the first "
+                "weight sync exports only text_encoder.* and cannot supply DiT weights to a dummy-loaded rollout. "
+                "Set actor_rollout_ref.rollout.load_format to a non-dummy format (for example safetensors) so the "
+                f"rollout loads pretrained DiT weights; got {load_format!r}."
+            )
+
+
+def _validate_separate_config(config: Any) -> None:
+    """Validate the synchronous separate trainer/generator topology."""
+    separate = _select(config, "actor_rollout_ref.separate", False)
+    if not isinstance(separate, bool):
+        raise ValueError("actor_rollout_ref.separate must be a bool.")
+    if not separate:
+        return
+
+    if (config.algorithm.trainer_type, config.algorithm.sample_source) != ("policy_gradient", "online"):
+        raise ValueError(
+            "Separate mode requires algorithm.trainer_type='policy_gradient' and algorithm.sample_source='online'."
+        )
+    if config.actor_rollout_ref.hybrid_engine:
+        raise ValueError("Separate mode requires actor_rollout_ref.hybrid_engine=false.")
+
+    # A resolver ValueError means LoRA was requested in some spelling; its flat-key
+    # hint is a dead end where the flat key is refused too.
+    separate_lora_error = (
+        "Separate mode currently supports full finetuning only; "
+        "actor_rollout_ref.model.lora.rank, actor_rollout_ref.model.lora_rank, and "
+        "actor_rollout_ref.model.lora_adapter_path must respectively be 0, 0, and null."
+    )
+    try:
+        lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
+    except ValueError as e:
+        raise ValueError(separate_lora_error) from e
+    if lora_settings.enabled:
+        raise ValueError(separate_lora_error)
+
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.nnodes <= 0 or rollout.n_gpus_per_node <= 0:
+        raise ValueError("Separate mode requires positive rollout nnodes and n_gpus_per_node.")
+    if rollout.checkpoint_engine.backend == "naive":
+        raise ValueError("Separate mode requires a non-naive checkpoint engine backend.")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
+    if _select(config, "reward.streaming") is not None:
+        from verl_omni.workers.config.reward import streaming_reward_enabled
+
+        streaming_reward_enabled(config)
+
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
         sp_size = _select(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", 1)
         if sp_size != 1:
@@ -293,6 +545,10 @@ def validate_config(config: Any) -> None:
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)
+
+    _validate_omni_colocate_async(config)
+
+    _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):
         strategy = _select(config, "actor_rollout_ref.actor.strategy")
@@ -323,6 +579,17 @@ def validate_config(config: Any) -> None:
 
     _validate_dynamic_resource_scheduling(config)
 
+    _apply_deprecated_trainer_train_ar(config)
+    _instantiate_algorithm_config(config)
+    _validate_composite_policy_gradient_config(config)
+    _validate_separate_config(config)
+    # Omni actors have no ``diffusion_loss``; distillation gates are diffusion-only.
+    actor = _select(config, "actor_rollout_ref.actor", None)
+    if actor is not None and _select(actor, "diffusion_loss", None) is not None:
+        from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
+
+        validate_distillation_config(config)
+
 
 def _validate_dynamic_resource_scheduling(config: Any) -> None:
     """Refuse the fully_async_policy scheduler on v1/v0 entrypoints.
@@ -347,9 +614,9 @@ def _validate_dynamic_resource_scheduling(config: Any) -> None:
 # LoRA config surface
 # ---------------------------------------------------------------------------
 
-# The only nested model.lora keys verl-omni reads. Everything else nested is
+# Nested model.lora keys consumed by the resolver or the upstream rollout. Other keys are
 # either Megatron grammar (below) or a mistake.
-NESTED_LORA_READ_KEYS = frozenset({"rank", "merge"})
+NESTED_LORA_READ_KEYS = frozenset({"rank", "merge", "resync_base", "enable_tower_connector_lora"})
 
 # Nested model.lora keys that verl's pinned default config tree injects into
 # every composed config (origin: verl/trainer/config/model/hf_model.yaml).
@@ -367,6 +634,10 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
         "dropout_position",
         "lora_A_init_method",
         "lora_B_init_method",
+        "normalize_moe_lora",
+        "share_expert_adapters",
+        "experts_shared_outer_loras",
+        "lora_plus_ratio",
         "a2a_experimental",
         "dtype",
         "adapter_path",
@@ -375,8 +646,6 @@ MEGATRON_PINNED_LORA_KEYS = frozenset(
         "freeze_language_model",
     }
 )
-
-KNOWN_POLICY_STATES = ("default", "old", "reference", "moving_reference")
 
 
 @dataclass(frozen=True)
@@ -427,6 +696,9 @@ def resolve_lora_config(model_config: Any) -> LoRASettings:
                 "this build needs a verl pin bump."
             )
 
+    if nested.get("resync_base", False):
+        raise ValueError("actor_rollout_ref.model.lora.resync_base=true is unsupported by verl-omni weight sync.")
+
     # A CLI override can arrive as the string "8"; compare ints, not the raw values.
     rank = int(_select(model_config, "lora_rank", 0) or 0)
     nested_rank = int(nested.get("rank", 0) or 0)
@@ -472,10 +744,12 @@ def _normalize_policy_state_adapters(value: Any) -> tuple[str, ...]:
     "default" is the trained policy and must be the primary adapter; a config
     listing e.g. ["old", "default"] must not silently promote "old" to primary.
     """
+    # "fake" is TDM's trainable fake-score adapter; "ema" covers EMA snapshots.
+    known_policy_states = ("default", "old", "reference", "moving_reference", "ema", "fake")
     adapters: list[str] = []
     for adapter in value or ():
-        if adapter not in KNOWN_POLICY_STATES:
-            raise ValueError(f"Unknown policy state adapter {adapter!r}; expected one of {list(KNOWN_POLICY_STATES)}.")
+        if adapter not in known_policy_states:
+            raise ValueError(f"Unknown policy state adapter {adapter!r}; expected one of {list(known_policy_states)}.")
         if adapter not in adapters:
             adapters.append(adapter)
     return ("default", *(adapter for adapter in adapters if adapter != "default"))

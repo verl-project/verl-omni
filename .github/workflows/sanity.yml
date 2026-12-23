@@ -17,6 +17,8 @@ on:
       - .github/triton_cpu_pin.txt
       - .github/verl_pin.txt
       - .github/workflows/*.yml
+      - .github/actions/**
+      - .github/actionlint.yaml
       - .readthedocs.yaml
       - pyproject.toml
       - "tests/special_sanity/**"
@@ -40,6 +42,17 @@ jobs:
         python-version: ["3.12"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Lint workflow files with actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+        run: |
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          tarball="${tmp_dir}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "${tarball}" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${tarball}" | sha256sum -c -
+          tar xvzf "${tarball}" -C "${tmp_dir}" actionlint
+          "${tmp_dir}/actionlint" -color -pyflakes=
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
@@ -47,6 +60,7 @@ jobs:
           cache: pip
           cache-dependency-path: |
             pyproject.toml
+            .github/install_vllm_cpu.py
             .github/triton_cpu_pin.txt
             .github/vllm_omni_pin.txt
             .github/verl_pin.txt
@@ -61,11 +75,11 @@ jobs:
           test "$(git -C "${tmp_dir}" rev-parse FETCH_HEAD)" = "${pin}"
       - name: Install the current repository
         run: |
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu "https://github.com/vllm-project/vllm/releases/download/v0.33.0rc3/vllm-0.33.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl"
+          python .github/install_vllm_cpu.py
           pip install uv
           uv pip install --python "$(command -v python)" --constraint .github/triton_cpu_pin.txt -e ".[dev]" "ruff==0.12.2"
       - name: Run sanity test
         run: |
           pytest -s -x tests/special_sanity
-      - name: Assert documentation requirement for functions
+      - name: Check docstrings of symbols imported by the legacy diffusion entry point
         run: python3 tests/special_sanity/validate_imported_docs.py

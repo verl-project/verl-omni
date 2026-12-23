@@ -34,7 +34,7 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
 from verl.protocol import DataProto
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.workers.config import FSDPEngineConfig
-from vllm.model_executor.layers.fused_moe import fused_experts
+from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
 from vllm_omni.model_executor.models.qwen3_omni import hf_numerics, qwen3_omni_moe_thinker
 
 from verl_omni.models.transformers.qwen3_omni import ExactMRotaryEmbedding

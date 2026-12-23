@@ -1,7 +1,7 @@
 (separate_async_omni)=
 # Separate-Async RL Training for Omni AR Models
 
-Last updated: 10/07/2026
+Last updated: 12/18/2026
 
 `trainer.v1.trainer_mode=omni_separate_async` runs training and rollout on
 separate GPU pools for omni AR models (Qwen3-Omni thinker, MiniCPM-o 4.5
@@ -127,7 +127,7 @@ FSDP LoRA remains the default. Key overrides:
 
 | knob | default | meaning |
 |---|---|---|
-| `trainer.v1.separate_async.num_warmup_batches` | 4 | prompt batches submitted before the first step |
+| `trainer.v1.separate_async.num_warmup_batches` | 1 | prompt batches submitted before the first step |
 | `trainer.v1.separate_async.parameter_sync_step` | 4 | push weights to standalone replicas every N steps |
 | `actor_rollout_ref.rollout.checkpoint_engine.backend` | — | must be non-naive (`nccl`, `nixl`, `mooncake`, `omni_delta_sharded`) |
 | `trainer.v1.separate_async.hybrid_rollout.enable_switch` | false | lend colocated trainer GPUs to generation when the replay buffer is short |
@@ -137,6 +137,18 @@ backend, and `data.train_batch_size == parameter_sync_step * ppo_mini_batch_size
 The trainer reads `parameter_sync_step` from `v1.separate_async` (the key the
 parent validates and syncs on), not from a mode-specific stub. The MMK12
 example sets `parameter_sync_step=8` so `128 == 8 * 16`.
+
+Set `trainer.reuse_proximal_anchor=true` to opt in on a supported Omni Megatron
+adapter. With one optimizer update, the training forward supplies both the live
+policy log-probs and the detached proximal anchor.
+
+Reuse requires GRPO with vanilla PPO or GSPO, one unshuffled full-batch PPO
+mini-batch and epoch, and `parameter_sync_step=1`. Critic training, distillation,
+reward KL, rollout bypass, importance sampling, rejection sampling, dynamic
+context parallelism, and R2 routing replay use the ordinary path. R2 needs the
+independent old-policy forward to record routes. Rollout-vs-actor diagnostics
+still use the rollout log-probs. `actor/proximal_anchor_reused` records the selected
+path. The update-vs-anchor ratio is one by construction on the reuse path.
 
 MiniCPM-o 4.5 runs the same trainer with the AVQA recipe (2 trainer + 2
 rollout GPUs as **two TP=1 replicas**; fall back to one TP=2 replica by

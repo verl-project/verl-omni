@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 11/12/2026
+Last updated: 12/18/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -142,6 +142,53 @@ Healthy signals (gsm8k, 4×H800, LoRA r=32):
 - `actor/loss` ≈ 1e-5, `actor/grad_norm` ∈ [1e-3, 1e-2], no OOM
   (`actor/perf/max_memory_allocated_gb` < 45).
 - `val-core/openai/gsm8k/acc/mean@1` rising with steps.
+
+## GSPO loss aggregation and group sampling
+
+`actor_rollout_ref.actor.loss_agg_mode` interacts strongly with
+`actor_rollout_ref.rollout.n` — the actor-config default
+`loss_agg_mode=token-mean`, when combined with `rollout.n>1` and not
+overridden, crashed the measured MiniCPM-o 4.5 talker run: response
+lengths there follow a heavy-tailed speech-codec distribution, and the
+length-weighted `agg_loss` lets the longest suppressed samples dominate
+the gradient.
+
+- **`rollout.n=1`** — each `uid` group holds a single sample, so GRPO
+  advantages degenerate to the raw score (uncentered; the sign follows the
+  reward — a positive-outcome reward gives every sample a positive
+  advantage, a zero or negative one does not). Every positively-scored
+  sequence is reinforced and per-token entropy climbs; on the measured arm
+  the run still learns — validation reward 0.29 → 0.52, response length
+  116 → 68.
+- **`rollout.n>1` + `token-mean`** — advantages are correctly group-centered,
+  but the loss is weighted by token count regardless of advantage sign. On
+  the measured arm the longest *suppressed* samples dominated the gradient
+  and training drifted away from the reward optimum — the length weighting
+  amplifies whatever the longest samples carry, and there their negative
+  advantages outweighed the shorter winners.
+- **`rollout.n>1` + `seq-mean-token-mean`** — each sequence's loss is
+  normalized by its own length (the aggregation the
+  [GSPO paper](https://arxiv.org/abs/2507.18071) recommends, and which
+  `compute_policy_loss_gspo` documents as differing from the default). The
+  heavy tail stops dominating.
+
+Measured on a MiniCPM-o 4.5 talker length-control run (8×H100, LoRA + GSPO
+with KL-to-reference, 32 steps per arm):
+
+| Config | Response length | Validation reward | Entropy |
+|---|---|---|---|
+| `n=1` | 116 → 68 (learns) | 0.29 → 0.52 | 4.1 → 6.7 climbing |
+| `n=4`, `token-mean` | 124 → **282 (drifts)** | 0.29 → **0.03 (crashes)** | 4.2 → 2.8 collapsing |
+| `n=4`, `seq-mean-token-mean` | 115 → 129 (stable) | **0.20 → 0.43 (rises)** | 3.9 → 4.9 flat |
+
+These measurements establish the contrast over 32 steps on one workload;
+neither aggregation mode can rescue a degenerate group of more than one
+sample (samples sharing one reward have zero centered advantages either
+way — a singleton with a positive reward keeps its raw-score advantage).
+
+**Guidance:** when raising `rollout.n` on a heavy-tailed workload, set
+`actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean` in the same
+change. The two settings travel together.
 
 ## Training with `math_dapo`
 
@@ -423,8 +470,9 @@ and returns a binary exact-match score against the tagged dataset label.
 
 ### Run NPU training
 
-Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload, a
-16-NPU topology, rollout TP=4, and four rollout workers without changing the
+Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload and a
+16-NPU topology, rollout TP=2 with eight rollout workers by default
+(`ROLLOUT_TP=4`, four workers, is the validated override), without changing the
 existing generic NPU script.
 
 ```bash
@@ -765,7 +813,7 @@ binary `<answer>` exact-match reward): `critic/rewards/mean` rose from ~0.73 to
 ## VeOmni full-parameter Thinker training
 
 [`run_qwen3_omni_thinker_gspo_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh)
-uses VeOmni **0.1.12** (PyPI) with FSDP2 and expert parallelism for the
+uses VeOmni **0.1.14** (PyPI) with FSDP2 and expert parallelism for the
 actor/reference, and vLLM-Omni for text rollout. Follow the
 [installation guide](../../docs/start/install.md#optional-engine-backends) on
 every node and prepare the MMK12 parquet files above. The Ray cluster must
@@ -780,10 +828,12 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh
 ```
 
 The full text backbone is trainable; vision/audio encoders remain frozen.
-Supported inputs are **text and images**, with packed inputs and Ulysses size 1.
-Audio/video inputs, Talker training, LoRA and direct-preference training are
-not supported. Defaults use rollout TP=2 and actor EP=8; EP must divide the
-GPU world size and expert count.
+This GPU recipe uses **text and images**, with packed inputs and Ulysses size 1.
+The adapter also supports audio packing, video features, and Ascend NPU training
+for the [NExT-QA VeOmni NPU recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#next-qa-with-veomni-on-ascend-npu),
+where NPU setup, results, and validation limits are documented. Talker training,
+LoRA and direct-preference training are not supported. Defaults use rollout TP=2
+and actor EP=8; EP must divide the GPU world size and expert count.
 
 The recipe uses LR `2e-6` with cosine decay to zero and no warmup. Validation
 explicitly sets `temperature=0.0`. Hydra overrides go last, for example
@@ -817,7 +867,11 @@ examples/gspo_trainer/
 │   ├── run_qwen3_omni_thinker_gspo_lora_mmk12_v1_nitrobrew_opd_npu.sh  ← V1 OPD script (NPU, MMK12, full-vocabulary)
 │   ├── run_qwen3_omni_thinker_gspo_avqa_v1.sh    ← V1 launch script (NPU, AVQA)
 │   ├── run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh  ← V1 launch script (NPU, NExT-QA)
+│   ├── run_qwen3_omni_thinker_gspo_veomni.sh         ← V1 launch script (GPU, VeOmni, MMK12)
+│   ├── run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh  ← V1 launch script (NPU, VeOmni, NExT-QA)
 │   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_separate_async_npu_v1.sh  ← V1 launch script (NPU, separate-async, math_dapo)
+│   ├── run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh  ← V1 self-distillation script (GPU, LoRA, MMK12; SDPO_MODE=sdpo|opsd)
+│   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh  ← V1 OPD script (NPU, separate-async, math_dapo, full-vocabulary Nitrobrew)
 ├── data_process/
 │   ├── mmk12.py                                      ← MMK12 → verl RL parquet converter
 │   ├── avqa.py                                       ← AVQA → verl RL parquet converter
@@ -829,3 +883,18 @@ examples/gspo_trainer/
 ```
 
 For the GPU Megatron Geo3K image-conditioned recipe, see the [Qwen3-Omni guide](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#geo3k-image-conditioned-megatron-separate-async).
+
+Two launchers the sections above do not cover:
+
+- `run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh` runs multimodal on-policy
+  self-distillation with LoRA on MMK12 (`distillation.self_teacher.enabled=true`),
+  reusing the student's own rollout servers instead of a teacher pool.
+  `SDPO_MODE=sdpo` (default) distills from winning sibling rollouts plus verifier
+  feedback, falling back to GSPO on all-fail groups; `SDPO_MODE=opsd` distills
+  from the ground-truth reference solutions. Every Ray worker needs
+  `math-verify` and `qwen-vl-utils`.
+- `run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh`
+  runs GSPO with the `dapo` reward manager on the `omni_separate_async` V1 trainer
+  across 16 NPUs (4 trainer, 8 standalone rollout at TP=2, 4 teacher at TP=2),
+  adding the full-vocabulary Nitrobrew KL on a teacher checkpoint to the task
+  reward (`distillation.enabled=true`).
