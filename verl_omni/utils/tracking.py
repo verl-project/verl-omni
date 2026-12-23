@@ -33,10 +33,6 @@ from verl_omni.utils.reward_score.reward_utils import normalize_video_tensor
 
 logger = logging.getLogger(__name__)
 
-_FFMPEG_TIMEOUT_S = 600
-# GIF is far larger than H.264 at the same size, so SwanLab previews are capped.
-_SWANLAB_GIF_MAX_SIDE = 512
-
 
 def batch_items(values: Any, batch_size: int, name: str) -> list[Any]:
     """Normalize an optional scalar or batched value to one item per sample."""
@@ -226,7 +222,7 @@ def _export_video(
         try:
             # No pipes, and close_fds=False lets CPython use posix_spawn, which creates no
             # exec-status pipe either, so a concurrent fork inherits nothing from this call.
-            subprocess.run(command, stdin=subprocess.DEVNULL, close_fds=False, check=True, timeout=_FFMPEG_TIMEOUT_S)
+            subprocess.run(command, stdin=subprocess.DEVNULL, close_fds=False, check=True, timeout=600)
         except Exception:
             output_path.unlink(missing_ok=True)
             raise
@@ -332,10 +328,12 @@ def _swanlab_gif(output: Any, swanlab: Any, *, fps: int) -> Any:
     fps = _resolve_video_fps(output, fps)
     frames, _, _ = _video_tensor_to_rgb24(output)
     images = []
+    # GIF is far larger than H.264 at the same size, so SwanLab previews are capped.
+    max_side = 512
     for frame in frames:
         # Downscale before keeping the frame, so only capped previews wait for the encode.
         image = Image.fromarray(frame)
-        image.thumbnail((_SWANLAB_GIF_MAX_SIDE, _SWANLAB_GIF_MAX_SIDE))
+        image.thumbnail((max_side, max_side))
         images.append(image)
     # swanlab.Video reads the file while it is constructed, so the temp file can go right after.
     with tempfile.TemporaryDirectory(prefix="val_gif_") as gif_dir:

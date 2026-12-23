@@ -22,6 +22,8 @@ from verl_omni.workers.utils.losses import ppo_loss_with_proximal_anchor
 class OmniMegatronEngine(MegatronEngineWithLMHead):
     """Use verl's LM flow with the registered pipeline's Megatron model call."""
 
+    supports_cpu_optimizer_affinity = True
+
     def __init__(self, model_config, engine_config, optimizer_config, checkpoint_config):
         self.model_adapter_cls = OmniModelBase.get_class(model_config)
         model_config = self.model_adapter_cls.prepare_megatron_config(model_config, engine_config)

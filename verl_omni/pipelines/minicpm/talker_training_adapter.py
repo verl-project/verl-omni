@@ -349,7 +349,7 @@ def _minicpm_talker_forward(
     for key in ("input_ids", "position_ids", "inputs_embeds", "output_hidden_states"):
         llm_kwargs.pop(key, None)
     with torch.no_grad():
-        thinker_outputs = _TALKER_STATE["original_forward"](self, data=data, output_hidden_states=True, **llm_kwargs)
+        thinker_outputs = self._talker_original_forward(self, data=data, output_hidden_states=True, **llm_kwargs)
         hidden_states = thinker_outputs.hidden_states[tts_proj_layer]  # [b, text_len, llm_hidden]
 
     # Stage 2: per-sample response spans and the teacher-forced talker.
@@ -376,11 +376,6 @@ def _minicpm_talker_forward(
         audio_codes=code_rows,
     )
     return CausalLMOutputWithPast(logits=logits, past_key_values=None)
-
-
-# The remote forward, captured at configure time (the class-level attribute
-# survives the instance-level rebinding verl calls).
-_TALKER_STATE: dict = {"original_forward": None}
 
 
 def _get_input_embeddings(self):
@@ -450,7 +445,7 @@ class MiniCPMTalkerAdapter(OmniModelBase):
         _apply_remote_code_patches(module)
 
         # verl calls module(**kwargs); install the two-stage talker forward.
-        _TALKER_STATE["original_forward"] = module.__class__.forward
+        module._talker_original_forward = module.__class__.forward
         module.forward = types.MethodType(_minicpm_talker_forward, module)
         # The talker's policy vocabulary is the codec table.
         module.get_input_embeddings = types.MethodType(_get_input_embeddings, module)

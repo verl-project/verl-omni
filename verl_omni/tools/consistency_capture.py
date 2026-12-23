@@ -29,7 +29,6 @@ from typing import Any
 from uuid import uuid4
 
 _CONTEXT_KEY = "_diffusion_consistency_capture"
-_WRAPPED = "__diffusion_consistency_capture_wrapped__"
 _ENGINE_CONTEXT: ContextVar[dict | None] = ContextVar("diffusion_capture_batch", default=None)
 _MISSING = object()
 
@@ -142,8 +141,9 @@ def install_trainer_capture() -> None:
     from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
     from verl_omni.workers.engine.fsdp.diffusers_impl import DiffusersFSDPEngine, PPODiffusersFSDPEngine
 
+    wrapped_attr = "__diffusion_consistency_capture_wrapped__"
     original_recompute = PolicyGradientDiffusionTrainerV1._compute_old_log_prob
-    if not getattr(original_recompute, _WRAPPED, False):
+    if not getattr(original_recompute, wrapped_attr, False):
 
         @wraps(original_recompute)
         def recompute_with_capture(self, data, *args, **kwargs):
@@ -169,11 +169,11 @@ def install_trainer_capture() -> None:
                 else:
                     data.meta_info[_CONTEXT_KEY] = previous
 
-        setattr(recompute_with_capture, _WRAPPED, True)
+        setattr(recompute_with_capture, wrapped_attr, True)
         PolicyGradientDiffusionTrainerV1._compute_old_log_prob = recompute_with_capture
 
     original_run = DiffusersFSDPEngine._run_forward_backward_batch
-    if not getattr(original_run, _WRAPPED, False):
+    if not getattr(original_run, wrapped_attr, False):
 
         @wraps(original_run)
         def run_with_capture(self, data, loss_function, forward_only, *args, **kwargs):
@@ -184,11 +184,11 @@ def install_trainer_capture() -> None:
             finally:
                 _ENGINE_CONTEXT.reset(token)
 
-        setattr(run_with_capture, _WRAPPED, True)
+        setattr(run_with_capture, wrapped_attr, True)
         DiffusersFSDPEngine._run_forward_backward_batch = run_with_capture
 
     original_step = PPODiffusersFSDPEngine.forward_step
-    if not getattr(original_step, _WRAPPED, False):
+    if not getattr(original_step, wrapped_attr, False):
 
         @wraps(original_step)
         def step_with_capture(self, micro_batch, loss_function, forward_only, step, *args, **kwargs):
@@ -201,5 +201,5 @@ def install_trainer_capture() -> None:
                 _write("engine_forward", context, snapshot, sigma_timestep_contract=contract)
             return loss, output
 
-        setattr(step_with_capture, _WRAPPED, True)
+        setattr(step_with_capture, wrapped_attr, True)
         PPODiffusersFSDPEngine.forward_step = step_with_capture

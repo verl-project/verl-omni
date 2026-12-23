@@ -587,6 +587,20 @@ def test_compute_diffusion_nft_group_advantages(norm_by_std: bool, global_std: b
         torch.testing.assert_close(advantages[2:4].mean(), torch.tensor(0.0), atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("norm_by_std", [True, False])
+@pytest.mark.parametrize("global_std", [True, False])
+def test_compute_diffusion_nft_group_advantages_single_row(norm_by_std: bool, global_std: bool) -> None:
+    rewards = torch.tensor([4.5])
+    uid = np.array(["p1"], dtype=object)
+
+    advantages = diffusion_algos.DiffusionNFTLoss._compute_group_advantages(
+        rewards=rewards, uid=uid, norm_by_std=norm_by_std, global_std=global_std
+    )
+
+    assert advantages.shape == (1,)
+    torch.testing.assert_close(advantages, torch.zeros_like(rewards), atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("adv_mode", ["continuous", "positive_only", "negative_only", "one_only", "binary"])
 def test_diffusion_nft_advantage_to_reward_prob(adv_mode: str) -> None:
     adv_clip_max = 5.0

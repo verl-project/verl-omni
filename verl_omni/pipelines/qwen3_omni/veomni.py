@@ -25,24 +25,6 @@ from typing import Any
 import torch
 from tensordict import TensorDict
 
-_MODEL_TYPE = "qwen3_omni_moe"
-_MODALITY_TOKEN_ATTRS = {
-    "image": "image_token_id",
-    "video": "video_token_id",
-    "audio": "audio_token_id",
-}
-_VEOMNI_PLACEHOLDER_IDS = {
-    "image": -200,
-    "video": -300,
-    "audio": -400,
-}
-# Feature tensor each modality arrives under in verl's packed model inputs.
-_MODALITY_TENSOR_KEYS = {
-    "image": "pixel_values",
-    "video": "pixel_values_videos",
-    "audio": "input_features",
-}
-
 
 def _get_thinker_config(config: Any) -> Any:
     return getattr(config, "thinker_config", config)
@@ -75,9 +57,14 @@ def build_modality_masks(
     thinker_config = _get_thinker_config(config)
     available = set(available)
     masks: dict[str, torch.Tensor] = {}
+    modality_tokens = (
+        ("image", "image_token_id", -200),
+        ("video", "video_token_id", -300),
+        ("audio", "audio_token_id", -400),
+    )
 
-    for modality, token_attr in _MODALITY_TOKEN_ATTRS.items():
-        token_ids = {_VEOMNI_PLACEHOLDER_IDS[modality]}
+    for modality, token_attr, placeholder_id in modality_tokens:
+        token_ids = {placeholder_id}
         token_id = getattr(thinker_config, token_attr, None)
         if token_id is not None:
             token_ids.add(int(token_id))
@@ -188,7 +175,8 @@ def map_qwen3_omni_moe_param(
 
 def setup_backend(model_config, engine_config) -> None:
     """Validate the Thinker backend and install its optional integrations."""
-    if model_config.hf_config.model_type != _MODEL_TYPE or model_config.model_stage != "thinker":
+    model_type = "qwen3_omni_moe"
+    if model_config.hf_config.model_type != model_type or model_config.model_stage != "thinker":
         raise NotImplementedError("The Qwen3-Omni VeOmni adapter supports the Thinker stage only.")
     if getattr(model_config, "trainer_type", "policy_gradient") != "policy_gradient":
         raise NotImplementedError(
@@ -216,7 +204,7 @@ def setup_backend(model_config, engine_config) -> None:
 
     from verl.workers.engine.veomni.utils.veomni_utils import MOE_PARAM_HANDERS
 
-    MOE_PARAM_HANDERS[_MODEL_TYPE] = map_qwen3_omni_moe_param
+    MOE_PARAM_HANDERS[model_type] = map_qwen3_omni_moe_param
 
 
 def prepare_inputs(model_inputs: dict, micro_batch: TensorDict, model_config) -> dict:
@@ -239,7 +227,13 @@ def prepare_inputs(model_inputs: dict, micro_batch: TensorDict, model_config) ->
         if model_inputs["input_features"].shape[0] == 0:
             model_inputs.pop("input_features")
             model_inputs.pop("audio_feature_lengths")
-    available = {modality for modality, key in _MODALITY_TENSOR_KEYS.items() if model_inputs.get(key) is not None}
+    # Feature tensor each modality arrives under in verl's packed model inputs.
+    modality_tensor_keys = {
+        "image": "pixel_values",
+        "video": "pixel_values_videos",
+        "audio": "input_features",
+    }
+    available = {modality for modality, key in modality_tensor_keys.items() if model_inputs.get(key) is not None}
     prompt_mask = _build_prompt_region_mask(micro_batch, model_inputs["input_ids"].size(-1))
     if prompt_mask is None:
         raise ValueError("Qwen3-Omni VeOmni requires jagged input_ids and response_mask to locate prompt placeholders.")

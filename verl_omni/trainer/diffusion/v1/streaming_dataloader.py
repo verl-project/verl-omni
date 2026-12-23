@@ -52,19 +52,15 @@ from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEO
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-_SYNC_POLL_INTERVAL_S = 0.05
-_ASYNC_POLL_INTERVAL_S = 2.0
-_DEFAULT_WATERMARK_BATCHES = 2
-
 
 def resolve_poll_interval(trainer_mode: str, configured) -> float:
     """Return the TQ poll cadence; ``None`` keeps the diffusion defaults (fast sync, 2 s separate_async)."""
     if configured is None:
-        return _ASYNC_POLL_INTERVAL_S if trainer_mode == "separate_async" else _SYNC_POLL_INTERVAL_S
+        return 2.0 if trainer_mode == "separate_async" else 0.05
     return float(configured)
 
 
-def resolve_watermark_batches(mode_config, default: float = _DEFAULT_WATERMARK_BATCHES) -> float:
+def resolve_watermark_batches(mode_config, default: float = 2) -> float:
     """Return the in-flight watermark in batches, honouring a configured ``num_warmup_batches`` fallback."""
     watermark = mode_config.get("watermark_batches", None)
     if watermark is None:

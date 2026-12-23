@@ -180,8 +180,8 @@ Two caveats, so this is not applied blindly:
 
 - Pass tunables down from the config dataclass
   ([pipelines.md](pipelines.md#tunables-and-imports)); a lower layer takes the value
-  as an argument instead of redeclaring the default. A one-use constant lives at
-  its use site.
+  as an argument instead of redeclaring the default. Keep one-use constants local
+  (see [Module-level constants and state](#module-level-constants-and-state)).
 - When you own a signature, remove a parameter the function no longer uses instead
   of keeping it and `del`-ing it. An override keeps the signature its base defines.
 - End an `if`/`elif` dispatch over a closed set of values with an `else` that raises,
@@ -207,6 +207,39 @@ Two caveats, so this is not applied blindly:
   work inside it; neither locks nor in-place tensor operations are blanket bans.
 - Give long-lived caches a bound or eviction policy and resources a clear owner.
   Do not scatter `empty_cache()` calls as speculative memory fixes.
+
+## Module-level constants and state
+
+Keep variables and constants in the narrowest scope that matches their real
+consumers; do not hoist values speculatively for hypothetical future reuse:
+
+| Where it is used | Where it belongs |
+| --- | --- |
+| One function/method or single use site | Local variable or inline value at the use site (e.g. `max_side = 512`) |
+| One class (config default, validation set, field list) | Class attribute, field default, or `__post_init__` local |
+| One module across 2+ functions/classes, compiled regex, or long multiline template | Private `_NAME` at module scope (not in `__all__`) |
+| Shared across production modules or external API contract | Public `NAME` (no leading `_`) in owning module and `__all__` |
+| Request/async-scoped or process-scoped state | Instance field, `ContextVar`, or bounded `functools.lru_cache` |
+
+- `check-pr-lint` (`VO030`–`VO033`, Ruff `PLW0603`; see
+  [pr_lint_checks.md](../../docs/contributing/pr_lint_checks.md)) enforces the
+  deterministic subset incrementally across `verl_omni/`: no import-time `asyncio`
+  primitives, no runtime-mutated bare module containers (only `*_REGISTRY` names
+  are exempt; pre-existing registry internals and locked reward caches stay
+  grandfathered via baseline diffing), no new `global` statements (use
+  `@lru_cache(maxsize=1)` for zero-arg emit-once helpers), no unused
+  private/unexported bindings, no unconsumed `workers/config/` or
+  `trainer/config/` `__all__` constants, no single-scope config constants, and
+  no private/unexported single-use scalar constants (excluding long multiline
+  templates and lookup tables) or single-element membership constants.
+- Reserve leading `_` at module scope for module-private symbols genuinely shared
+  within that file (2+ scopes), compiled regexes, lookup tables, locks/`ContextVar`s,
+  or long multiline templates — never as cover for single-use scalars or hidden
+  mutable globals. Cross-package imports must use public names (`VO003`).
+- Every cache must have an explicit owner, bound, and eviction/lifetime story.
+  Design tradeoffs (hot-path allocations, multi-entry tables, public APIs
+  outside config modules) are judged in code review rather than rejected
+  mechanically.
 
 ## Example shell recipes
 

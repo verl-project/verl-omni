@@ -42,10 +42,10 @@ from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import (
     pdd_step_indices,
 )
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.rollout_kernels import (
-    ATTENTION_SEGMENTS as ROLLOUT_ATTENTION_SEGMENTS,
+    install_rollout_kernels,
+    rollout_attention_segments,
+    rollout_kernel_calls,
 )
-from verl_omni.pipelines.minimax_h3_image_diffusion_nft.rollout_kernels import CALLS as ROLLOUT_KERNEL_CALLS
-from verl_omni.pipelines.minimax_h3_image_diffusion_nft.rollout_kernels import install_rollout_kernels
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.workers.config import DiffusionModelConfig
 
@@ -174,7 +174,6 @@ class MiniMaxH3ImageDiffusionNFT(DiffusionModelBase):
                     "latents_sha256": [tensor_sha256(row.detach().float().cpu()) for row in clean],
                     "latents_dtype": str(clean.dtype),
                     "sigmas": sigmas.detach().float().cpu(),
-                    "block_calls": dict(ROLLOUT_KERNEL_CALLS),
                 },
             )
         return context["xt"], sigmas * PDD_TIMESTEP_SCALE, context
@@ -194,7 +193,9 @@ class MiniMaxH3ImageDiffusionNFT(DiffusionModelBase):
         step: int,
     ) -> tuple[dict, Optional[dict]]:
         """Unpack image rows and resolve each sample's PDD step; there is no negative branch."""
-        del step, negative_prompt_embeds, negative_prompt_embeds_mask
+        del negative_prompt_embeds, negative_prompt_embeds_mask
+        if debug_enabled():
+            debug_dump("train_kernels", {"step": int(step), "block_calls": rollout_kernel_calls(module)})
         num_rows, latent_h, latent_w = parse_image_latent_meta(micro_batch["latent_meta"])
         pdd_steps, sigmas = _exact_sigmas(timesteps, _pdd_sigmas(micro_batch))
         condition_rows = micro_batch.get("condition_video_rows", None)
@@ -362,12 +363,8 @@ class MiniMaxH3ImageDiffusionNFT(DiffusionModelBase):
     def _forward_packed(cls, module, head, model_inputs: dict, text_lengths: list[int]) -> torch.Tensor:
         """One module call for the whole micro-batch: the samples are consecutive documents of one packed sequence.
 
-        Every op of the DiT is row-wise except attention, which runs per document (``ATTENTION_SEGMENTS``), and the
-        per-step output head (``pdd_segments``).
-
-        Note: ``ATTENTION_SEGMENTS`` is a module-level dict keyed by total packed sequence length; concurrent
-        micro-batch forwards with the same total length would collide, so callers must serialize calls to
-        ``_forward_packed``.
+        Every op of the DiT is row-wise except attention, which runs per document via
+        ``rollout_attention_segments``, and the per-step output head (``pdd_segments``).
         """
         if getattr(module, "gradient_checkpointing", False) and torch.is_grad_enabled():
             raise NotImplementedError(
@@ -416,26 +413,23 @@ class MiniMaxH3ImageDiffusionNFT(DiffusionModelBase):
             video_offset += num_video
             timestep_offset += int(unique_timesteps.numel())
 
-        ROLLOUT_ATTENTION_SEGMENTS.clear()
-        ROLLOUT_ATTENTION_SEGMENTS[row_offset] = packed_segments
-        ROLLOUT_ATTENTION_SEGMENTS[text_offset] = text_segments
         head.pdd_segments = head_segments
         try:
-            result = module(
-                hidden_states=torch.cat(video_rows, dim=0).unsqueeze(0),
-                audio_hidden_states=image_rows.new_zeros((1, 0, IMAGE_AUDIO_ROW_WIDTH)),
-                encoder_hidden_states=torch.cat(text_rows, dim=0).unsqueeze(0),
-                timestep=torch.cat(timesteps).to(device),
-                timestep_indices=torch.cat(timestep_indices).to(device),
-                token_tags=torch.cat(tags).to(device),
-                position_ids=torch.cat(positions).to(device),
-                video_indices=torch.cat(video_indices).to(device),
-                audio_indices=no_audio.to(device),
-                text_indices=torch.cat(text_indices).to(device),
-                return_dict=False,
-            )
+            with rollout_attention_segments({row_offset: packed_segments, text_offset: text_segments}):
+                result = module(
+                    hidden_states=torch.cat(video_rows, dim=0).unsqueeze(0),
+                    audio_hidden_states=image_rows.new_zeros((1, 0, IMAGE_AUDIO_ROW_WIDTH)),
+                    encoder_hidden_states=torch.cat(text_rows, dim=0).unsqueeze(0),
+                    timestep=torch.cat(timesteps).to(device),
+                    timestep_indices=torch.cat(timestep_indices).to(device),
+                    token_tags=torch.cat(tags).to(device),
+                    position_ids=torch.cat(positions).to(device),
+                    video_indices=torch.cat(video_indices).to(device),
+                    audio_indices=no_audio.to(device),
+                    text_indices=torch.cat(text_indices).to(device),
+                    return_dict=False,
+                )
         finally:
-            ROLLOUT_ATTENTION_SEGMENTS.clear()
             head.pdd_segments = None
         velocity = result[0]
         return torch.cat(

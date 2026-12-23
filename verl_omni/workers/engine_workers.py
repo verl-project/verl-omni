@@ -199,7 +199,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         initialize_global_process_group_ray(timeout_second=None)
 
-        set_numa_affinity()
+        from verl_omni.tools.numa import spread_optimizer_workers
+
+        if is_npu_available or not spread_optimizer_workers(config, EngineRegistry, self.rank, torch.get_num_threads()):
+            set_numa_affinity()
 
         self.config = config
         self.model_config = self.config.model_config

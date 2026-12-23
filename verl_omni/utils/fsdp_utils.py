@@ -41,11 +41,6 @@ __all__ = [
     "split_fused_moe_lora_targets",
 ]
 
-# Fused MoE experts (e.g. Qwen3OmniMoeThinkerTextExperts) are nn.Module + 3D
-# nn.Parameter, not nn.Linear. PEFT must target them via target_parameters.
-_FUSED_MOE_EXPERTS_MODULE = "experts"
-_FUSED_MOE_DEFAULT_TARGET_PARAMETERS = ("gate_up_proj", "down_proj")
-
 
 def _get_fsdp_module_cls():
     try:
@@ -241,13 +236,16 @@ def split_fused_moe_lora_targets(
     else:
         modules = list(target_modules)
 
+    # Fused MoE experts (e.g. Qwen3OmniMoeThinkerTextExperts) are nn.Module + 3D
+    # nn.Parameter, not nn.Linear. PEFT must target them via target_parameters.
+    fused_moe_experts_module = "experts"
     params = [] if target_parameters is None else list(target_parameters)
-    if _FUSED_MOE_EXPERTS_MODULE not in modules:
+    if fused_moe_experts_module not in modules:
         return sorted(modules), (sorted(params) if params else None)
 
-    modules = [name for name in modules if name != _FUSED_MOE_EXPERTS_MODULE]
+    modules = [name for name in modules if name != fused_moe_experts_module]
     if not params:
-        params = list(_FUSED_MOE_DEFAULT_TARGET_PARAMETERS)
+        params = ["gate_up_proj", "down_proj"]
     return sorted(modules), sorted(params)
 
 

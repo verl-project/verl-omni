@@ -42,8 +42,6 @@ __all__ = [
     "_REGISTRY",
 ]
 
-_DEVICE_PEAK_OVERRIDE_ENV = "VERL_OMNI_DEVICE_FLOPS_TFLOPS"
-
 
 # TODO: drop after introducing VERL_DEVICE_FLOPS_TFLOPS in verl
 def get_device_peak_tflops() -> float:
@@ -53,20 +51,21 @@ def get_device_peak_tflops() -> float:
     override and otherwise falls back to upstream
     :func:`verl.utils.profiler.flops_counter.get_device_flops`.
     """
-    raw = os.environ.get(_DEVICE_PEAK_OVERRIDE_ENV)
+    override_env = "VERL_OMNI_DEVICE_FLOPS_TFLOPS"
+    raw = os.environ.get(override_env)
     if raw:
         try:
             value = float(raw)
             if value > 0:
                 return value
             warnings.warn(
-                f"{_DEVICE_PEAK_OVERRIDE_ENV}={raw!r} must be positive; falling back to "
+                f"{override_env}={raw!r} must be positive; falling back to "
                 "verl.utils.profiler.flops_counter.get_device_flops().",
                 stacklevel=2,
             )
         except ValueError:
             warnings.warn(
-                f"{_DEVICE_PEAK_OVERRIDE_ENV}={raw!r} is not a valid float; falling back to "
+                f"{override_env}={raw!r} is not a valid float; falling back to "
                 "verl.utils.profiler.flops_counter.get_device_flops().",
                 stacklevel=2,
             )
