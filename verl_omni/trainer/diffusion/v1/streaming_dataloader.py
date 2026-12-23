@@ -143,9 +143,19 @@ class _DiffusionDataloaderMixin:
 
     def shutdown(self) -> None:
         manager = getattr(self, "agent_loop_manager", None)
-        if manager is not None and named_streaming_enabled(self.config):
-            wait_for_agent_rpcs(worker.close_reward_streaming.remote() for worker in manager.agent_loop_workers)
+        if manager is not None:
+            if named_streaming_enabled(self.config):
+                wait_for_agent_rpcs(worker.close_reward_streaming.remote() for worker in manager.agent_loop_workers)
+            elif self._agent_loop_workers_close(manager):
+                wait_for_agent_rpcs((worker.close.remote() for worker in manager.agent_loop_workers), timeout=30)
         super().shutdown()
+
+    def _agent_loop_workers_close(self, manager) -> bool:
+        """The default manager's workers close; a custom manager's only when their class defines ``close``."""
+        if not self.config.actor_rollout_ref.rollout.agent.get("agent_loop_manager_class"):
+            return True
+        worker_cls = getattr(manager, "agent_loop_workers_class", None)
+        return callable(getattr(worker_cls, "close", None))
 
     def _raise_fatal_reward_error(self) -> None:
         """Surface a fatal background reward error from the agent-loop workers."""

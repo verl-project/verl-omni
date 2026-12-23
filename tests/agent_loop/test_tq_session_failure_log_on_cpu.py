@@ -93,3 +93,24 @@ async def test_absorbed_session_error_is_logged_with_a_guard_signature(monkeypat
 
     assert terminal_tags["u1"] == {"status": "failure"}
     assert _load_checker().find_swallowed_errors(caplog.text.splitlines())
+
+
+def test_wait_for_agent_rpcs_honours_its_timeout():
+    import time
+
+    import ray
+
+    from verl_omni.agent_loop.diffusion_agent_loop_tq import wait_for_agent_rpcs
+
+    ray.init(num_cpus=1, include_dashboard=False, logging_level="error")
+    try:
+
+        @ray.remote
+        def pause(seconds):
+            time.sleep(seconds)
+
+        with pytest.raises(ray.exceptions.GetTimeoutError):
+            wait_for_agent_rpcs([pause.remote(5)], timeout=0.2)
+        wait_for_agent_rpcs([pause.remote(0)], timeout=5)
+    finally:
+        ray.shutdown()

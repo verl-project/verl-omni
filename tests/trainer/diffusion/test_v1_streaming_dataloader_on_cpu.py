@@ -26,6 +26,7 @@ from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, Stream
 from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni.trainer.data_actor_runtime_env as runtime_env_module
+import verl_omni.trainer.diffusion.v1.streaming_dataloader as sd
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
@@ -583,3 +584,45 @@ def test_sync_refill_of_failed_groups_dispatches_single_prompt_generation_batche
         with pytest.raises(ValueError, match="must be a positive multiple of gen_batch_size"):
             actor._refill_exact(1)
         assert dispatched == []
+
+
+def _shutdown_actor(monkeypatch, *, manager_fqn, worker_cls, streaming):
+    actor = DiffusionStreamingDataloader.__new__(DiffusionStreamingDataloader)
+    actor.config = OmegaConf.create(
+        {"actor_rollout_ref": {"rollout": {"agent": {"agent_loop_manager_class": manager_fqn}}}}
+    )
+    closed = []
+    worker = SimpleNamespace(close=SimpleNamespace(remote=lambda: closed.append("close") or "close-ref"))
+    worker.close_reward_streaming = SimpleNamespace(remote=lambda: closed.append("reward") or "reward-ref")
+    actor.agent_loop_manager = SimpleNamespace(agent_loop_workers=[worker], agent_loop_workers_class=worker_cls)
+    waited = []
+    monkeypatch.setattr(sd, "named_streaming_enabled", lambda _config: streaming)
+    monkeypatch.setattr(
+        sd, "wait_for_agent_rpcs", lambda requests, timeout=None: waited.append((list(requests), timeout))
+    )
+    monkeypatch.setattr(sd.StreamingDataloader, "shutdown", lambda self: closed.append("base"))
+    actor.shutdown()
+    return closed, waited
+
+
+@pytest.mark.parametrize(
+    ("manager_fqn", "worker_cls", "expected"),
+    [
+        (None, SimpleNamespace(), "close-ref"),
+        ("custom.Manager", SimpleNamespace(close=lambda self: None), "close-ref"),
+        ("custom.Manager", SimpleNamespace(), None),
+    ],
+    ids=["default-manager", "custom-with-close", "custom-without-close"],
+)
+def test_shutdown_closes_agent_loop_workers_only_when_they_define_close(monkeypatch, manager_fqn, worker_cls, expected):
+    closed, waited = _shutdown_actor(monkeypatch, manager_fqn=manager_fqn, worker_cls=worker_cls, streaming=False)
+
+    assert closed == (["close", "base"] if expected else ["base"])
+    assert waited == ([(["close-ref"], 30)] if expected else [])
+
+
+def test_shutdown_closes_reward_streaming_instead_under_named_streaming(monkeypatch):
+    closed, waited = _shutdown_actor(monkeypatch, manager_fqn=None, worker_cls=SimpleNamespace(), streaming=True)
+
+    assert closed == ["reward", "base"]
+    assert waited == [(["reward-ref"], None)]

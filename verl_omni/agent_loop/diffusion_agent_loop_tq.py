@@ -44,6 +44,103 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+async def write_diffusion_trajectories_to_tq(
+    outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
+    *,
+    uid: str,
+    trajectory: dict | None,
+    validate: bool,
+    global_steps: int | None = None,
+    **kwargs,
+) -> int:
+    """Write the finished sessions of one prompt as batched TransferQueue rows.
+
+    Kept as a module-level helper so composite (and other non-subclass) workers can
+    call it directly. Accessing ``DiffusionAgentLoopWorkerTQ._write_trajectories_to_tq``
+    returns a method already bound to the Ray ``ActorClass``, so
+    ``ActorClass._write_trajectories_to_tq(self, ...)`` double-binds ``self`` and raises.
+    """
+    partition_id = "val" if validate else "train"
+    # Track the rollout model version this trajectory was generated against.
+    step = trajectory["step"] if trajectory else global_steps
+
+    # Sessions of one group usually produce identical field sets; per-session
+    # reward scoring can differ, so partition rows by field signature to keep
+    # each put stackable.
+    rows: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
+    for session_id, internal in outputs:
+        # Diffusion single-turn agent loops produce one output per session.
+        key = f"{uid}_{session_id}_0"
+
+        field: dict[str, Any] = {
+            "prompts": internal.prompt_ids.squeeze(0),
+            "responses": internal.response_diffusion_output.squeeze(0),
+            "__num_turns__": internal.num_turns,
+            "uid": uid,
+        }
+        if internal.response_logprobs is not None:
+            field["rollout_log_probs"] = internal.response_logprobs.squeeze(0)
+        if internal.reward_score is not None:
+            field["rm_scores"] = torch.tensor([internal.reward_score], dtype=torch.float32)
+
+        extra = internal.extra_fields
+        # Whole-sample retries may finish on a newer model than the prompt
+        # submission. Each row carries the version of its actual sample.
+        sample_step = extra.get("global_steps", step)
+        min_step = extra.get("min_global_steps", sample_step)
+        max_step = extra.get("max_global_steps", sample_step)
+        for extra_key, value in extra.items():
+            if isinstance(value, torch.Tensor):
+                field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
+            elif extra_key == "audio_sample_rate":
+                field[extra_key] = value
+
+        # Non-tensor dataset fields forwarded as-is.
+        for non_tensor_key in ["reward_model", "reward_inputs", "data_source", "extra_info", "raw_prompt"]:
+            if non_tensor_key in kwargs:
+                field[non_tensor_key] = kwargs[non_tensor_key]
+
+        field["extra_fields"] = DiffusionAgentLoopWorkerTQ._trajectory_metadata(extra, min_step, max_step)
+
+        prompt_len = int(internal.prompt_ids.shape[-1])
+        tag = {
+            "status": "success",
+            "prompt_len": prompt_len,
+            "response_len": 1,
+            "response_shape": tuple(int(dim) for dim in field["responses"].shape),
+            "seq_len": prompt_len + 1,
+            "global_steps": sample_step,
+            "min_global_steps": min_step,
+            "max_global_steps": max_step,
+        }
+        for name in ("rollout_retries", "rollout_retry_wait_s"):
+            if name in extra:
+                tag[name] = extra[name]
+        # Identity of the prompt group for the trainer's v0 prompt-major
+        # row reordering: position inside its generation batch plus the
+        # per-run generation-batch number. ``index`` alone repeats across
+        # generation batches (DAPO refills, incomplete-group replacement,
+        # multi-chunk dispatches), so the pair is what stays unique.
+        prompt_index = kwargs.get("index")
+        if prompt_index is not None:
+            tag["prompt_index"] = int(prompt_index)
+        gen_batch_seq = kwargs.get("gen_batch_seq")
+        if gen_batch_seq is not None:
+            tag["gen_batch_seq"] = int(gen_batch_seq)
+        rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
+
+    capture_dir = None if validate else os.getenv(CAPTURE_DIR_ENV)
+    put_batch = tq.async_kv_batch_put
+    if capture_dir:
+        put_batch = partial(put_with_rollout_probe, put_batch, directory=capture_dir)
+    for group_rows in rows.values():
+        keys = [key for key, _field, _tag in group_rows]
+        fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
+        tags = [tag for _key, _field, tag in group_rows]
+        await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+    return min(tag["min_global_steps"] for group_rows in rows.values() for _key, _field, tag in group_rows)
+
+
 class _StreamingRewardError(RuntimeError):
     """A named scoring failure must stop sampling even when failed rollouts can be replaced."""
 
@@ -55,7 +152,7 @@ def _raise_reward_failure(errors: list[BaseException]) -> None:
                 raise error
 
 
-def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
+def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef], timeout: float | None = None) -> None:
     """Wait for submitted RPCs even if submitting a later one fails."""
     refs = []
     try:
@@ -63,8 +160,8 @@ def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
             refs.append(request)
     finally:
         if refs:
-            ray.wait(refs, num_returns=len(refs))
-    ray.get(refs)
+            ray.wait(refs, num_returns=len(refs), timeout=timeout)
+    ray.get(refs, timeout=timeout)
 
 
 @ray.remote
@@ -312,86 +409,15 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         global_steps: int | None = None,
         **kwargs,
     ) -> int:
-        """Write a prompt's finished sessions and return their oldest model version."""
-        partition_id = "val" if validate else "train"
-        # Track the rollout model version this trajectory was generated against.
-        step = trajectory["step"] if trajectory else global_steps
-
-        # Sessions of one group usually produce identical field sets; per-session
-        # reward scoring can differ, so partition rows by field signature to keep
-        # each put stackable.
-        rows: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
-        for session_id, internal in outputs:
-            # Diffusion single-turn agent loops produce one output per session.
-            key = f"{uid}_{session_id}_0"
-
-            field: dict[str, Any] = {
-                "prompts": internal.prompt_ids.squeeze(0),
-                "responses": internal.response_diffusion_output.squeeze(0),
-                "__num_turns__": internal.num_turns,
-                "uid": uid,
-            }
-            if internal.response_logprobs is not None:
-                field["rollout_log_probs"] = internal.response_logprobs.squeeze(0)
-            if internal.reward_score is not None:
-                field["rm_scores"] = torch.tensor([internal.reward_score], dtype=torch.float32)
-
-            extra = internal.extra_fields
-            # Whole-sample retries may finish on a newer model than the prompt
-            # submission. Each row carries the version of its actual sample.
-            sample_step = extra.get("global_steps", step)
-            min_step = extra.get("min_global_steps", sample_step)
-            max_step = extra.get("max_global_steps", sample_step)
-            for extra_key, value in extra.items():
-                if isinstance(value, torch.Tensor):
-                    field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
-                elif extra_key == "audio_sample_rate":
-                    field[extra_key] = value
-
-            # Non-tensor dataset fields forwarded as-is.
-            for non_tensor_key in ["reward_model", "reward_inputs", "data_source", "extra_info", "raw_prompt"]:
-                if non_tensor_key in kwargs:
-                    field[non_tensor_key] = kwargs[non_tensor_key]
-
-            field["extra_fields"] = self._trajectory_metadata(extra, min_step, max_step)
-
-            prompt_len = int(internal.prompt_ids.shape[-1])
-            tag = {
-                "status": "success",
-                "prompt_len": prompt_len,
-                "response_len": 1,
-                "response_shape": tuple(int(dim) for dim in field["responses"].shape),
-                "seq_len": prompt_len + 1,
-                "global_steps": sample_step,
-                "min_global_steps": min_step,
-                "max_global_steps": max_step,
-            }
-            for name in ("rollout_retries", "rollout_retry_wait_s"):
-                if name in extra:
-                    tag[name] = extra[name]
-            # Identity of the prompt group for the trainer's v0 prompt-major
-            # row reordering: position inside its generation batch plus the
-            # per-run generation-batch number. ``index`` alone repeats across
-            # generation batches (DAPO refills, incomplete-group replacement,
-            # multi-chunk dispatches), so the pair is what stays unique.
-            prompt_index = kwargs.get("index")
-            if prompt_index is not None:
-                tag["prompt_index"] = int(prompt_index)
-            gen_batch_seq = kwargs.get("gen_batch_seq")
-            if gen_batch_seq is not None:
-                tag["gen_batch_seq"] = int(gen_batch_seq)
-            rows.setdefault(tuple(field.keys()), []).append((key, field, tag))
-
-        capture_dir = None if validate else os.getenv(CAPTURE_DIR_ENV)
-        put_batch = tq.async_kv_batch_put
-        if capture_dir:
-            put_batch = partial(put_with_rollout_probe, put_batch, directory=capture_dir)
-        for group_rows in rows.values():
-            keys = [key for key, _field, _tag in group_rows]
-            fields = list_of_dict_to_tensordict([field for _key, field, _tag in group_rows])
-            tags = [tag for _key, _field, tag in group_rows]
-            await put_batch(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
-        return min(tag["min_global_steps"] for group_rows in rows.values() for _key, _field, tag in group_rows)
+        """Write the finished sessions of one prompt as batched TransferQueue rows."""
+        return await write_diffusion_trajectories_to_tq(
+            outputs,
+            uid=uid,
+            trajectory=trajectory,
+            validate=validate,
+            global_steps=global_steps,
+            **kwargs,
+        )
 
 
 class DiffusionAgentLoopManagerTQ(AgentLoopManagerTQ):
@@ -399,7 +425,12 @@ class DiffusionAgentLoopManagerTQ(AgentLoopManagerTQ):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.agent_loop_workers_class = DiffusionAgentLoopWorkerTQ
+        if self.rollout_config.agent.default_agent_loop == "composite_single_turn_agent":
+            from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
+
+            self.agent_loop_workers_class = CompositeAgentLoopWorkerTQ
+        else:
+            self.agent_loop_workers_class = DiffusionAgentLoopWorkerTQ
 
     async def _init_agent_loop_workers(self):
         if named_streaming_enabled(self.config) and not all(
