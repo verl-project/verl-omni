@@ -284,7 +284,7 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         """Run the text-encoder rewrite stage and return AR rollout metadata."""
         sampling_params = request_batch.sampling_params_list[0]
         ar_logprobs = coalesce_not_none(sampling_params.extra_args.get("ar_logprobs", None), ar_logprobs)
-        temperature = float(coalesce_not_none(sampling_params.extra_args.get("temperature", 1.0), temperature))
+        temperature = coalesce_not_none(sampling_params.extra_args.get("temperature", None), temperature)
         top_p = coalesce_not_none(sampling_params.extra_args.get("top_p", None), top_p)
         top_k = int(coalesce_not_none(sampling_params.extra_args.get("top_k", None), top_k))
         response_length = int(
@@ -293,18 +293,14 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         repetition_penalty = coalesce_not_none(
             sampling_params.extra_args.get("repetition_penalty", None), repetition_penalty
         )
-        do_sample = temperature > 0
         ar_kwargs: dict[str, Any] = {
             "max_new_tokens": response_length,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
             "repetition_penalty": repetition_penalty,
-            "do_sample": do_sample,
+            "do_sample": True,
         }
-        if do_sample:
-            ar_kwargs["temperature"] = temperature
-            if top_p is not None:
-                ar_kwargs["top_p"] = top_p
-            if top_k is not None:
-                ar_kwargs["top_k"] = top_k
         if sampling_params.seed is not None:
             ar_kwargs["seed"] = int(sampling_params.seed)
 

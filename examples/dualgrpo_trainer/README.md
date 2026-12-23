@@ -1,6 +1,6 @@
 # DualGRPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/23/2026
 
 This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
 
@@ -71,7 +71,7 @@ Dual rewards are applied for the AR (LLM) and DiT stages:
   - `yuvalkirstain/PickScore_v1`
   - `laion/CLIP-ViT-H-14-laion2B-s32B-b79K`
 
-  Its config weight is `0.0`, so PickScore stays out of the DiT combined score. The trainer still reads the raw score stored under `reward/ar`, averages it over the `n` images of each reasoning trace, and uses that mean as the AR reward. Keep the reward-function key named `ar`; the trainer looks up `reward/ar` by that name.
+  On joint DualGRPO its config weight is `0.0`, so PickScore stays out of the DiT combined score. The trainer still reads the raw score stored under `reward/ar`, averages it over the `n` images of each reasoning trace, and uses that mean as the AR reward. `run_qwen_image_ar_grpo.sh` instead sets `reward.reward_functions.ar.weight=1.0`. Keep the reward-function key named `ar`; the trainer looks up `reward/ar` by that name.
 
 ## Run training
 
@@ -91,8 +91,8 @@ To try LoRA on the async full-weight script, append the adapter overrides. For e
 
 ```bash
 bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh \
-  actor_rollout_ref.model.lora_rank=32 \
-  actor_rollout_ref.model.lora_alpha=64 \
+  actor_rollout_ref.model.lora_rank=8 \
+  actor_rollout_ref.model.lora_alpha=16 \
   actor_rollout_ref.model.exclude_modules=".*visual.*" \
   actor_rollout_ref.model.lora.merge=True \
   actor_rollout_ref.model.ar.optim.lr=2e-6
@@ -112,8 +112,8 @@ That launcher trains full weights. LoRA on the same frozen-DiT baseline uses the
 
 ```bash
 bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
-  actor_rollout_ref.model.lora_rank=32 \
-  actor_rollout_ref.model.lora_alpha=64 \
+  actor_rollout_ref.model.lora_rank=8 \
+  actor_rollout_ref.model.lora_alpha=16 \
   actor_rollout_ref.model.exclude_modules=".*visual.*" \
   actor_rollout_ref.model.lora.merge=True
 ```
