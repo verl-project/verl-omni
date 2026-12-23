@@ -15,12 +15,6 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
-_DEPRECATED_TRAINER_TRAIN_AR_MESSAGE = (
-    "trainer.train_ar is deprecated and will be removed in v0.5.0. "
-    "Set algorithm.trainer_type='composite_policy_gradient' and "
-    "actor_rollout_ref.model.train_ar=true instead."
-)
-
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
     """Read a dotted path from an OmegaConf node or a plain config object.
@@ -409,7 +403,13 @@ def _apply_deprecated_trainer_train_ar(config: Any) -> None:
     if not bool(_select(config, "trainer.train_ar", False)):
         return
 
-    warnings.warn(_DEPRECATED_TRAINER_TRAIN_AR_MESSAGE, DeprecationWarning, stacklevel=3)
+    warnings.warn(
+        "trainer.train_ar is deprecated and will be removed in v0.5.0. "
+        "Set algorithm.trainer_type='composite_policy_gradient' and "
+        "actor_rollout_ref.model.train_ar=true instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
     trainer_type = _select(config, "algorithm.trainer_type", "policy_gradient")
     if trainer_type not in ("policy_gradient", "composite_policy_gradient"):
