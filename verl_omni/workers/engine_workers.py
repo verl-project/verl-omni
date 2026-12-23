@@ -268,6 +268,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -280,8 +281,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -525,7 +527,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
-            _prepare_loss_batch(self.loss_fn, data, self.engine.get_data_parallel_group(), self.device_name)
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -594,7 +600,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
             with adapter_ctx:
-                _prepare_loss_batch(loss_function, data, self.engine.get_data_parallel_group(), self.device_name)
                 output = self.engine.infer_batch(data, loss_function=loss_function)
         delta_time = timer.last
 
@@ -723,8 +728,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
-        self.actor.set_loss_fn(loss_fn=loss_fn)
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        self.actor.set_loss_fn(loss_fn=loss_fn, prepare_batch_fn=prepare_batch_fn)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -1490,27 +1495,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
-
-
-def _prepare_loss_batch(
-    loss_fn: Callable | None,
-    data: TensorDict,
-    dp_group: torch.distributed.ProcessGroup | None,
-    device: str,
-) -> None:
-    """Call the loss function's optional ``prepare_batch(data, dp_group, device)`` hook.
-
-    The hook runs once per mini-batch on every DP rank before micro-batch splitting
-    and may run collectives on ``dp_group``.
-    """
-    if loss_fn is None:
-        return
-    target = loss_fn
-    while isinstance(target, partial):
-        target = target.func
-    prepare_batch = getattr(target, "prepare_batch", None)
-    if prepare_batch is not None:
-        prepare_batch(data, dp_group, device)
 
 
 def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:

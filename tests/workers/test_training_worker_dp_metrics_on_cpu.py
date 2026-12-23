@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from contextlib import nullcontext
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,8 +22,9 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
 from verl.utils.profiler import DistProfiler
 from verl.utils.py_functional import append_to_dict
+from verl.workers.engine.utils import prepare_micro_batches
 
-from verl_omni.workers.engine_workers import TrainingWorker, _aggregate_dp_metrics, _prepare_loss_batch
+from verl_omni.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, _aggregate_dp_metrics
 
 
 def _rank_metric(values: tuple[float, ...], aggregation: AggregationType) -> Metric:
@@ -50,17 +50,6 @@ def test_dp_metric_aggregation_equal_and_ragged_lengths(aggregation: Aggregation
     assert _aggregate_dp_metrics(metrics, dp_size=2) == ragged_expected
 
 
-def test_prepare_loss_batch_without_hook() -> None:
-    data = TensorDict({"sample_id": torch.arange(2)}, batch_size=[2])
-
-    def loss() -> None:
-        pytest.fail("batch preparation called the loss")
-
-    _prepare_loss_batch(partial(loss), data, None, "cpu")
-    _prepare_loss_batch(None, data, None, "cpu")
-    assert list(data.keys()) == ["sample_id"]
-
-
 @pytest.fixture
 def worker():
     worker = object.__new__(TrainingWorker)
@@ -69,10 +58,8 @@ def worker():
         get_data_parallel_rank=lambda: 0,
         get_data_parallel_group=Mock(return_value=object()),
         train_mode=lambda **kwargs: nullcontext(),
-        eval_mode=lambda **kwargs: nullcontext(),
         is_mp_src_rank_with_outputs=lambda: True,
         train_batch=Mock(),
-        infer_batch=Mock(),
         lr_scheduler_step=lambda: None,
     )
     worker.engine_config = SimpleNamespace(
@@ -80,13 +67,12 @@ def worker():
         use_dynamic_bsz=False,
         max_token_len_per_gpu=64,
         micro_batch_size_per_gpu=1,
-        infer_max_token_len_per_gpu=64,
-        infer_micro_batch_size_per_gpu=1,
         use_fused_kernels=False,
     )
     worker.model_config = {}
     worker.flops_counter = None
     worker.device_name = "cpu"
+    worker.prepare_batch_fn = None
     worker.profiler = DistProfiler(rank=0)
     worker._postprocess_output = lambda output, **kwargs: tu.get_tensordict(
         tensor_dict={}, non_tensor_dict={"metrics": output["metrics"]}
@@ -94,52 +80,63 @@ def worker():
     return worker
 
 
-@pytest.mark.parametrize("entry_point", ["train_mini_batch", "infer_batch"])
-def test_worker_prepares_loss_before_micro_batch_split(worker, entry_point: str) -> None:
+def test_train_mini_batch_prepares_loss_before_micro_batch_split(worker) -> None:
     prepared = []
+    loss = Mock()
 
-    def loss(data, offset):
-        return int(data["sample_id"].item()) + offset
-
-    def prepare_batch(data, dp_group, device):
+    def prepare_batch(data, *, dp_group, dp_size):
         assert dp_group is worker.engine.get_data_parallel_group.return_value
-        assert device == "cpu"
+        assert dp_size == 2
         sample_ids = tuple(data["sample_id"].tolist())
         prepared.append(sample_ids)
-        tu.assign_non_tensor(data, prepared_ids=sample_ids)
+        return {"sample_ids": sample_ids}
 
-    def run_batch(data, loss_function):
-        assert loss_function is worker.loss_fn
-        assert data["prepared_ids"] == tuple(data["sample_id"].tolist())
-        scores = []
-        for micro_batch in tu.make_iterator(data, mini_batch_size=1, epochs=1, seed=0, dataloader_kwargs={}):
-            assert micro_batch["prepared_ids"] == data["prepared_ids"]
-            scores.append(loss_function(micro_batch))
-        return {"model_output": {}, "metrics": {"score": scores}}
+    def run_batch(batch, loss_function):
+        assert loss_function is loss
+        batch_info = tu.get_non_tensor_data(batch, "loss_batch_info", None)
+        assert batch_info == {"sample_ids": tuple(batch["sample_id"].tolist())}
+        micro_batches, _ = prepare_micro_batches(batch)
+        assert len(micro_batches) == 2
+        for micro_batch in micro_batches:
+            assert tu.get_non_tensor_data(micro_batch, "loss_batch_info", None) == batch_info
+        return {"model_output": {}, "metrics": {}}
 
-    loss.prepare_batch = prepare_batch
-    worker.loss_fn = partial(loss, offset=1)
+    worker.set_loss_fn(loss, prepare_batch_fn=prepare_batch)
     worker.engine.train_batch.side_effect = run_batch
-    worker.engine.infer_batch.side_effect = run_batch
     data = TensorDict({"sample_id": torch.arange(4)}, batch_size=[4])
     tu.assign_non_tensor(data, num_mini_batch=2)
 
-    output = getattr(worker, entry_point)(data)
+    worker.train_mini_batch(data)
 
-    assert tu.get(output, "metrics")["score"] == [1, 2, 3, 4]
-    assert prepared == ([(0, 1), (2, 3)] if entry_point == "train_mini_batch" else [(0, 1, 2, 3)])
+    assert prepared == [(0, 1), (2, 3)]
+    assert worker.engine.train_batch.call_count == 2
 
 
-def test_infer_batch_skips_preparation_without_loss(worker) -> None:
-    worker.loss_fn = Mock()
-    worker.engine.infer_batch.return_value = {"metrics": {}}
+def test_set_loss_fn_without_prepare_batch_fn_clears_hook(worker) -> None:
+    prepare_batch = Mock(return_value={"count": 2})
+    worker.set_loss_fn(Mock(), prepare_batch_fn=prepare_batch)
+    loss = Mock()
+    worker.set_loss_fn(loss)
+    worker.engine.train_batch.return_value = {"model_output": {}, "metrics": {}}
     data = TensorDict({"sample_id": torch.arange(2)}, batch_size=[2])
-    tu.assign_non_tensor(data, compute_loss=False)
 
-    worker.infer_batch(data)
+    worker.train_batch(data)
 
-    worker.engine.infer_batch.assert_called_once_with(data, loss_function=None)
-    worker.loss_fn.prepare_batch.assert_not_called()
+    assert worker.prepare_batch_fn is None
+    prepare_batch.assert_not_called()
+    worker.engine.train_batch.assert_called_once_with(data, loss_function=loss)
+    assert tu.get_non_tensor_data(data, "loss_batch_info", None) is None
+
+
+def test_actor_set_loss_fn_forwards_prepare_batch_fn() -> None:
+    worker = object.__new__(ActorRolloutRefWorker)
+    worker.actor = Mock()
+    loss = Mock()
+    prepare_batch = Mock()
+
+    worker.set_loss_fn(loss, prepare_batch_fn=prepare_batch)
+
+    worker.actor.set_loss_fn.assert_called_once_with(loss_fn=loss, prepare_batch_fn=prepare_batch)
 
 
 def test_train_mini_batch_aggregates_ragged_dp_metrics(worker) -> None:
