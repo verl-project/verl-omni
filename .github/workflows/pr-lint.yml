@@ -83,3 +83,4 @@ jobs:
           tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
           tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py
           tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py
+          tests/special_sanity/test_drop_ci_labels.py

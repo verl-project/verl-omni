@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/22/2026.
+Last updated: 12/23/2026.
 
 Apply the `ready-for-ci` label to run the `Lint` workflow
 (`.github/workflows/pr-lint.yml`) as part of full PR CI (single-use;
@@ -65,7 +65,8 @@ uv run --no-project --python 3.12 --with pytest --with pyyaml --with ruff==0.12.
   tests/special_sanity/test_ast_rules.py tests/special_sanity/test_comments.py \
   tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py \
   tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py \
-  tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py
+  tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py \
+  tests/special_sanity/test_drop_ci_labels.py
 ```
 
 ## Rule Catalog

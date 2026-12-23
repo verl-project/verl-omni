@@ -306,10 +306,9 @@ jobs:
     needs:
       - setup_runner
       - gpu_smoke
-    if: always()
+    if: always() && needs.setup_runner.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
-        if: needs.setup_runner.outputs.mlp-task-id != ''
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"
