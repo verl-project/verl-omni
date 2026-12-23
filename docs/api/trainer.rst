@@ -9,6 +9,8 @@ dispatches to a trainer subclass selected by ``algorithm.trainer_type``:
 
 - ``policy_gradient`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.PolicyGradientRayTrainer`
   (FlowGRPO, MixGRPO, DanceGRPO, GRPO-Guard; multi-timestep reverse-process PG)
+- ``composite_policy_gradient`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer`
+  (DualGRPO; AR text encoder and DiT updated in turn)
 - ``direct_preference`` → :class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.DirectPreferenceRayTrainer`
   (DPO, DiffusionNFT, AWM; single forward-timestep preference updates)
 
@@ -21,6 +23,7 @@ Rollout and reward engines are initialized only when ``algorithm.sample_source=o
 
    verl_omni.trainer.diffusion.ray_diffusion_trainer.BaseRayDiffusionTrainer
    verl_omni.trainer.diffusion.ray_diffusion_trainer.PolicyGradientRayTrainer
+   verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer
    verl_omni.trainer.diffusion.ray_diffusion_trainer.DirectPreferenceRayTrainer
    verl_omni.trainer.main_diffusion.TaskRunner
 
@@ -44,6 +47,18 @@ generation, reward scoring, advantage estimation over denoising timesteps, and
 actor updates.
 
 .. autoclass:: verl_omni.trainer.diffusion.ray_diffusion_trainer.PolicyGradientRayTrainer
+   :members: fit
+
+Composite Policy Gradient Ray Trainer
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:class:`~verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer`
+subclasses the policy-gradient trainer for DualGRPO: it samples ``rollout.m``
+autoregressive traces per prompt and ``rollout.n`` images per trace, then applies
+the policy-gradient loss to the text encoder and to the DiT in turn. A reference
+model or teacher is not supported.
+
+.. autoclass:: verl_omni.trainer.diffusion.ray_diffusion_trainer.CompositePolicyGradientRayTrainer
    :members: fit
 
 Direct Preference Ray Trainer

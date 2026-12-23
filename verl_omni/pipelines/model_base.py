@@ -127,8 +127,25 @@ class DiffusionModelBase(ABC):
         return cls.forward(module, model_config, model_inputs, negative_model_inputs)
 
     @classmethod
+    def forward_backward_batch(
+        cls, engine: Any, data: TensorDict, loss_function: Callable, forward_only: bool = False
+    ) -> Any:
+        """Optional custom actor update; return ``None`` to use the engine default."""
+        return None
+
+    @classmethod
+    def configure_optimizers(cls, engine: Any) -> None:
+        """Optionally replace the primary optimizer after the engine builds it."""
+        return None
+
+    @classmethod
+    def after_optimizer_step(cls, engine: Any, data: TensorDict) -> None:
+        """Optional hook that runs after the primary optimizer step succeeds."""
+        return None
+
+    @classmethod
     def validate_engine_config(cls, engine_config) -> None:
-        """Validate adapter requirements before NFT engine initialization."""
+        """Validate adapter requirements before engine initialization."""
         return
 
     @classmethod
@@ -207,6 +224,30 @@ class DiffusionModelBase(ABC):
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Validate LoRA settings; default no-op. Override for rollout-sync-constrained models."""
         return
+
+    @classmethod
+    def veomni_export_fp32_module_names(cls, transformer: torch.nn.Module) -> set[str]:
+        """Return exact base module paths for FP32 rollout export before key remapping.
+
+        By default, select the types VeOmni excludes from mixed precision. Each
+        path covers only tensors owned directly by that module. Override this
+        hook when rollout needs a different selection, or return an empty set
+        to use the configured export dtype for all floating-point tensors.
+        """
+        get_ignored = getattr(transformer, "get_ignore_modules_in_mixed_precision", None)
+        ignored_types = get_ignored() if get_ignored is not None else None
+        if not ignored_types:
+            return set()
+        return {name for name, layer in transformer.named_modules() if isinstance(layer, ignored_types)}
+
+    @classmethod
+    def veomni_export_weight_keys(
+        cls, params: dict[str, torch.Tensor], module: torch.nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Map VeOmni base and adapter keys into the rollout checkpoint namespace."""
+        from verl.utils.model import convert_weight_keys
+
+        return convert_weight_keys(params, module)
 
     @classmethod
     def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:

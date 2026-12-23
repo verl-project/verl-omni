@@ -61,6 +61,8 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.path=$model_name \
     actor_rollout_ref.model.tokenizer_path=$model_name/tokenizer \
     actor_rollout_ref.model.algorithm=dual_grpo \
+    algorithm.trainer_type=composite_policy_gradient \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
@@ -127,7 +129,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     '+reward.reward_functions.dit.name=compute_score_unified_reward' \
     '+reward.reward_functions.dit.weight=1.0' \
     '+reward.reward_functions.dit.on_malformed=zero' \
-    trainer.train_ar=True \
     trainer.logger='["console", "swanlab"]' \
     trainer.project_name=dual_grpo \
     trainer.experiment_name=qwen_image_dualgrpo_async_reward \

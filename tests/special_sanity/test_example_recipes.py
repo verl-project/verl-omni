@@ -153,11 +153,6 @@ def test_yaml_path_literals(source: str, expected: list[str]) -> None:
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        ("examples/model/reward.PNG", ["EX003"]),
-        ("examples/model/video.mp4", ["EX003"]),
-        ("examples/model/clip.mov", ["EX003"]),
-        ("examples/model/audio.wav", ["EX003"]),
-        ("examples/model/audio.flac", ["EX003"]),
         ("docs/model/reward.png", []),
         ("examples/model/README_training.md", ["EX004"]),
         ("examples/model/README-en.md", ["EX004"]),

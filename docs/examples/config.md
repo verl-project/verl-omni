@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/16/2026
+Last updated: 12/22/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -67,7 +67,7 @@ algorithm:
   rollout_correction: { ... }   # mirrors upstream RolloutCorrectionConfig
 ```
 
-- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …) or `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART).
+- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `composite_policy_gradient` (DualGRPO; requires `actor_rollout_ref.model.train_ar=true`), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (TDM via `algorithm.distillation_method=tdm`).
 - `algorithm.sample_source`: `online` (rollout + reward engines) or `offline` (actor-only, precomputed batches).
 - `algorithm.adv_estimator`: Advantage estimator name; defaults to `actor_rollout_ref.model.algorithm` (e.g. `flow_grpo`).
 - `algorithm.norm_adv_by_std_in_grpo`: Normalize advantages by within-group std (GRPO-style).
@@ -188,6 +188,13 @@ actor_rollout_ref:
 - `actor_rollout_ref.model.tokenizer_path`: Optional tokenizer path if not under `path` (falls back to `<path>/tokenizer` or `path`).
 - `actor_rollout_ref.model.config_path`: Optional transformer config path. If null, backends use `<path>/<transformer_subfolder>`.
 - `actor_rollout_ref.model.transformer_subfolder`: Subfolder with diffusion transformer weights/config (default `transformer`).
+- `actor_rollout_ref.model.train_ar`: Jointly train an AR text encoder with the DiT.
+  Defaults to `false`. Required when `algorithm.trainer_type=composite_policy_gradient`,
+  which selects `CompositePolicyGradientRayTrainer` on the v0 `main_diffusion` path.
+- `actor_rollout_ref.model.freeze_diffusion`: AR-only training use (`train_ar=true`).
+  When `true`, skip the DiT policy-gradient update and do not build the DiT training engine.
+  Weight sync then exports only `text_encoder.*`, so `actor_rollout_ref.rollout.load_format` must be
+  non-dummy (for example `safetensors`) and the rollout must load pretrained DiT weights itself.
 - `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
 - `actor_rollout_ref.model.use_regional_compile`: Compile repeated Diffusers transformer blocks before FSDP2 sharding. This currently requires `actor_rollout_ref.actor.strategy=fsdp2` and `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1`.
 - `actor_rollout_ref.model.regional_compile_options`: Keyword arguments forwarded to Diffusers `compile_repeated_blocks` and then to `torch.compile`. By default, `fullgraph=False` permits eager boundaries around code that cannot be compiled, while `dynamic=True` supports input-dependent shapes. Other `torch.compile` keyword arguments can also be supplied after validation for the target workload.
@@ -431,7 +438,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.algo.noise_level`: Magnitude of SDE noise inside the active window (larger → more diversity, often lower quality).
 - `actor_rollout_ref.rollout.algo.sde_type`: SDE variant: `sde` or `cps`.
 - `actor_rollout_ref.rollout.algo.sde_window_size`: Active SDE window length in denoising steps; `null` = all steps.
-- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory.
+- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory. Keep `end` below `num_inference_steps` so the final denoising step is not a training timestep; with `sde_type=cps` that step adds no noise, so a window reaching it, or a set `sde_window_size` with no range, is rejected.
 - `actor_rollout_ref.rollout.algo.sample_strategy`: MixGRPO sliding-window scheduler: `random` (fresh window each step) or `progressive` (advance by `sde_window_size` every `iters_per_group` iterations).
 - `actor_rollout_ref.rollout.algo.iters_per_group`: Training iterations spent at each progressive window position (must be `> 0` when `sample_strategy=progressive`).
 - `actor_rollout_ref.rollout.algo.sde_window_seed`: Base seed for random window draws (`sample_strategy=random`).
@@ -482,9 +489,6 @@ These sit on the diffusion trainer YAML (in addition to shared verl trainer fiel
   v0 diffusion trainer for every model. Wan2.2 DanceGRPO on CUDA defaults to V1
   via `run_wan22_5b_t2v_hpsv3_v1.sh`; the v0 auto-detect launcher is deprecated
   for CUDA.
-- `trainer.train_ar`: Jointly train an AR text encoder with the DiT.
-  Defaults to `false`; `true` selects `CompositePolicyGradientRayTrainer` on the
-  v0 `main_diffusion` path.
 - `trainer.v1.*`: V1 mode / sampler / async placeholders (`trainer_mode`, `max_off_policy_threshold`, …). See {doc}`../start/diffusion_v1`.
 
 ### `reward` — visual reward manager
@@ -495,7 +499,7 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 - `reward.custom_reward_function.path` / `name`: Single custom score function.
 - `reward.reward_functions`: Multi-reward dict (`{name: {path, name, weight}}`). A term uses a same-name entry in `reward.models` automatically; set `model` only when the names differ.
 - `reward.models`: Optional named `engine` and `native` reward models. See {doc}`../algo/named_reward_models` for lifecycle, pool, placement, and extension details.
-- `reward.aggregation`: Multi-reward aggregation (`weighted_sum` only).
+- `reward.aggregation`: Multi-reward aggregation — `weighted_sum` (default) or `preserve_components`, which keeps per-term rewards and requires named `reward.models` plus the OmniNFT direct-preference trainer.
 - `reward.reward_manager`: Defaults to `VisualRewardManager` from `pkg://verl_omni.reward_loop.reward_manager`.
 - `reward.reward_model.*`: Optional model-based RM (resource pool, rollout engine knobs). See {doc}`../algo/async_reward` and {doc}`../start/http_scorer`.
 
@@ -510,18 +514,18 @@ Diffusion recipes compose `reward@reward: reward` (`verl_omni/trainer/config/rew
 ```yaml
 algorithm:
   _target_: verl_omni.trainer.config.OmniAlgoConfig
-  trainer_type: direct_preference
-  sample_source: offline
-  paired_preference: true
-  adv_estimator: dpo
+  trainer_type: policy_gradient
+  sample_source: online
+  paired_preference: false
+  adv_estimator: grpo
   norm_adv_by_std_in_grpo: true
   global_std: true
 ```
 
-- `algorithm.trainer_type`: `policy_gradient` (online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
-- `algorithm.sample_source`: `online` or `offline`.
-- `algorithm.paired_preference`: `true` for pair-based algorithms such as offline DPO.
-- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `dpo` on the omni trainer YAML).
+- `algorithm.trainer_type`: `policy_gradient` (default; online GSPO / GRPO / PPO) or `direct_preference` (offline / online DPO).
+- `algorithm.sample_source`: `online` (default) or `offline`.
+- `algorithm.paired_preference`: `false` by default; `true` for pair-based algorithms such as offline DPO.
+- `algorithm.adv_estimator`: Placeholder for shared trainer utilities (default `grpo` on the omni trainer YAML).
 - `algorithm.norm_adv_by_std_in_grpo` / `global_std`: Same meaning as diffusion; mainly relevant for policy-gradient omni runs.
 
 ### `actor_rollout_ref.model` — `OmniModelConfig`
@@ -631,6 +635,10 @@ Which loss block is active depends on `algorithm.trainer_type`:
 ### `trainer.v1`
 
 - `trainer.v1.trainer_mode`: Omni recipes set `omni_sync` (vs diffusion `sync` / async placeholders).
+- `trainer.v1.watchdog.*`: Disabled by default in `omni_trainer.yaml` and `omni_megatron_trainer.yaml`.
+  On Omni V1, `enable_nonfinite_grad` and `max_staleness` read live metrics; `reward_zero_grad` and
+  `ratio_out_of_bounds` stay off because Omni V1 does not emit their inputs. See {doc}`../start/diffusion_v1`
+  for shared watchdog semantics.
 
 ---
 

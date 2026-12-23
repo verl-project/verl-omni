@@ -1140,6 +1140,13 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+    watchdog:
+      enabled: false
+      window_size: 3
+      warmup_steps: 5
+      cooldown_steps: 20
+      enable_nonfinite_grad: true
+      max_staleness: null
   reuse_proximal_anchor: false
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
@@ -1179,6 +1186,8 @@ global_profiler:
       steps: null
       stages: null
       strict: false
+  perf_profiler_trigger:
+    enabled: false
 skip:
   _target_: verl.utils.skip.SkipManagerConfig
   rollout_tq:

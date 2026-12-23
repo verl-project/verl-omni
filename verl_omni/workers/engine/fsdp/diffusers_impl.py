@@ -14,10 +14,10 @@
 """FSDP engines for diffusion models."""
 
 import gc
-import itertools
 import json
 import logging
 import os
+import shutil
 import warnings
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
@@ -35,6 +35,7 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.debug import log_gpu_memory_usage
 from verl.utils.device import get_device_id, get_device_name
+from verl.utils.fs import copy_to_local
 from verl.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -72,7 +73,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
-from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
+from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
 logger = logging.getLogger(__file__)
@@ -87,28 +88,34 @@ def _cast_loaded_diffusers_module(
     *,
     preserve_fp32_modules: bool = True,
 ) -> None:
-    """Cast to ``torch_dtype`` while preserving diffusers-declared fp32 islands.
+    """Cast to ``torch_dtype`` while preserving fp32 islands and non-persistent buffers.
 
-    ``from_pretrained`` applies ``torch_dtype`` to every checkpoint tensor except
-    ``_keep_in_fp32_modules`` entries. Modules built via ``from_config`` start in
-    fp32, so they must land on the same mixed layout — otherwise FSDP2 shards
-    differ between rank 0 and meta-initialized ranks and collectives mismatch.
+    ``from_pretrained`` applies ``torch_dtype`` to checkpoint tensors except
+    ``_keep_in_fp32_modules`` entries, leaving non-persistent buffers (such as
+    rotary ``inv_freq``) in their init dtype. Modules built via ``from_config``
+    start in fp32, so they must land on the same layout — otherwise FSDP2
+    shards differ between rank 0 and meta-initialized ranks and collectives
+    mismatch.
     """
-    keep_in_fp32 = getattr(module, "_keep_in_fp32_modules", None)
-    if isinstance(keep_in_fp32, str):
-        keep_in_fp32 = [keep_in_fp32]
-    if preserve_fp32_modules and keep_in_fp32:
+    raw_keep = getattr(module, "_keep_in_fp32_modules", None) if preserve_fp32_modules else None
+    fp32_modules = (raw_keep,) if isinstance(raw_keep, str) else tuple(raw_keep or ())
+    if fp32_modules:
         logger.info(
             "Casting to %s except fp32 islands declared by %s._keep_in_fp32_modules=%s",
             torch_dtype,
             type(module).__name__,
-            keep_in_fp32,
+            list(fp32_modules),
         )
-        for name, tensor in itertools.chain(module.named_parameters(), module.named_buffers()):
-            if tensor.is_floating_point() and not any(part in name.split(".") for part in keep_in_fp32):
-                tensor.data = tensor.data.to(torch_dtype)
-        return
-    module.to(torch_dtype)
+    for prefix, submodule in module.named_modules():
+        if prefix and fp32_modules and any(part in fp32_modules for part in prefix.split(".")):
+            continue
+        for name, param in submodule.named_parameters(recurse=False):
+            if param.is_floating_point() and name not in fp32_modules:
+                param.data = param.data.to(torch_dtype)
+        non_persistent = submodule._non_persistent_buffers_set
+        for name, buf in submodule.named_buffers(recurse=False):
+            if buf.is_floating_point() and name not in non_persistent and name not in fp32_modules:
+                buf.data = buf.data.to(torch_dtype)
 
 
 def _fsdp_param_dtype(
@@ -150,6 +157,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+        self.aux_optimizers: dict[str, torch.optim.Optimizer] = {}
+        self.aux_lr_schedulers: dict[str, torch.optim.lr_scheduler.LRScheduler] = {}
+        self.expected_aux_optimizers: tuple[str, ...] = ()
+        self._pending_aux_optimizer_state: dict[str, dict] | None = None
+        self.raise_on_non_finite_optimizer_step = False
 
         self.mode = None
 
@@ -391,6 +403,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             param_dtype,
             preserve_fp32_modules=preserve_fp32_modules,
         )
+        # ``apply_lora_dtype`` disables PEFT input casting assuming FSDP casts
+        # fp32 LoRA weights down to ``param_dtype``. Re-enable it when declared
+        # fp32 islands force ``param_dtype=None``.
+        if param_dtype is None and getattr(self.model_config, "lora_dtype", None) is not None:
+            set_lora_input_casting(module, enabled=True)
         mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
 
         auto_wrap_policy = get_fsdp_wrap_policy(
@@ -515,6 +532,28 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             raise NotImplementedError(f"LR scheduler type {lr_scheduler_type} is not supported")
         return lr_scheduler
 
+    def ensure_aux_optimizer(self, name: str, params, optimizer_config) -> None:
+        """Lazily build an auxiliary optimizer and restore its checkpoint state."""
+        if name in self.aux_optimizers:
+            return
+        from verl.workers.config.optimizer import build_optimizer
+
+        optimizer = build_optimizer(params, optimizer_config)
+        self.aux_optimizers[name] = optimizer
+        self.aux_lr_schedulers[name] = self._build_lr_scheduler(optimizer)
+        pending = self._pending_aux_optimizer_state
+        state = pending.pop(name, None) if pending is not None else None
+        if pending is not None and not pending:
+            self._pending_aux_optimizer_state = None
+        if state is not None:
+            self._restore_aux_optimizer_state(name, state)
+
+    def _restore_aux_optimizer_state(self, name: str, state: dict) -> None:
+        if state.get("optimizer") is not None:
+            self.aux_optimizers[name].load_state_dict(state["optimizer"])
+        if state.get("lr_scheduler") is not None:
+            self.aux_lr_schedulers[name].load_state_dict(state["lr_scheduler"])
+
     def _build_model_optimizer(self):
         from diffusers import ContextParallelConfig
         from verl.utils.model import print_model_size
@@ -567,6 +606,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         self.scheduler = scheduler
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
+        if not self.engine_config.forward_only:
+            DiffusionModelBase.get_class(self.model_config).configure_optimizers(self)
 
     def train_mode(self, **kwargs):
         """
@@ -575,6 +616,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         Includes parameter and optimizer offload entry/exit.
         """
         return EngineTrainModeCtx(self, **kwargs)
+
+    def train_batch(self, data: TensorDict, loss_function: Callable) -> Any:
+        outputs = super().train_batch(data, loss_function)
+        DiffusionModelBase.get_class(self.model_config).after_optimizer_step(self, data)
+        return outputs
 
     def eval_mode(self, **kwargs):
         """
@@ -720,6 +766,37 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         Zero gradients and enforce FSDP grad-clipping logic.
         """
         self.optimizer.zero_grad()
+        for optimizer in self.aux_optimizers.values():
+            optimizer.zero_grad()
+
+    def _optimizer_step_impl(
+        self, optimizer, clip_grad, *, zero_grad_after: bool, raise_on_non_finite: bool, parameters=None
+    ):
+        if parameters is None:
+            if isinstance(self.module, FSDP):
+                grad_norm = self.module.clip_grad_norm_(clip_grad)
+            elif isinstance(self.module, FSDPModule):
+                grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=clip_grad)
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(self.module.parameters(), max_norm=clip_grad)
+        elif isinstance(self.module, FSDPModule):
+            grad_norm = fsdp2_clip_grad_norm_(parameters, max_norm=clip_grad)
+        else:
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_norm=clip_grad)
+
+        if isinstance(grad_norm, DTensor):
+            grad_norm = grad_norm.full_tensor()
+
+        if not torch.isfinite(grad_norm):
+            optimizer.zero_grad()
+            if raise_on_non_finite:
+                raise FloatingPointError(f"Optimizer produced a non-finite gradient norm: {grad_norm}.")
+            logger.warning("grad_norm is not finite: %s; skipping this optimizer step.", grad_norm)
+        else:
+            optimizer.step()
+        if zero_grad_after:
+            optimizer.zero_grad()
+        return grad_norm.item()
 
     def optimizer_step(self):
         """
@@ -729,32 +806,32 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             grad_norm (float): Norm of gradients before clipping.
         """
         assert self.optimizer_config.clip_grad is not None
+        return self._optimizer_step_impl(
+            self.optimizer,
+            self.optimizer_config.clip_grad,
+            zero_grad_after=False,
+            raise_on_non_finite=self.raise_on_non_finite_optimizer_step,
+        )
 
-        if isinstance(self.module, FSDP):
-            grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
-        elif isinstance(self.module, FSDPModule):
-            grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=self.optimizer_config.clip_grad)
-        else:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.module.parameters(), max_norm=self.optimizer_config.clip_grad
-            )
-
-        if isinstance(grad_norm, DTensor):
-            grad_norm = grad_norm.full_tensor()
-
-        # if grad_norm is not finite, skip the update
-        if not torch.isfinite(grad_norm):
-            logger.warning("grad_norm is not finite: %s; skipping this optimizer step.", grad_norm)
-            self.optimizer.zero_grad()
-        else:
-            self.optimizer.step()
-        return grad_norm.item()
+    def aux_optimizer_step(self, name: str, clip_grad: float) -> float:
+        """Step an auxiliary optimizer with fail-closed gradient validation."""
+        optimizer = self.aux_optimizers[name]
+        parameters = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+        return self._optimizer_step_impl(
+            optimizer,
+            clip_grad,
+            zero_grad_after=True,
+            raise_on_non_finite=True,
+            parameters=parameters,
+        )
 
     def lr_scheduler_step(self):
         """
         Advance FSDP scheduler and return updated learning rate.
         """
         self.lr_scheduler.step()
+        for scheduler in self.aux_lr_schedulers.values():
+            scheduler.step()
         lr = self.lr_scheduler.get_last_lr()[0]  # only return the first group
         return lr
 
@@ -777,13 +854,24 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 load_fsdp_model_to_gpu(self.module)
             if optimizer and self.optimizer is not None:
                 load_fsdp_optimizer(self.optimizer, device)
+            if optimizer:
+                for aux_optimizer in self.aux_optimizers.values():
+                    load_fsdp_optimizer(aux_optimizer, device)
         elif device == "cpu":
             if model:
                 offload_fsdp_model_to_cpu(self.module)
             if optimizer and self.optimizer is not None:
                 offload_fsdp_optimizer(self.optimizer)
+            if optimizer:
+                for aux_optimizer in self.aux_optimizers.values():
+                    offload_fsdp_optimizer(aux_optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def _aux_optimizer_state_path(self, local_path: str) -> str:
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+        return os.path.join(local_path, f"aux_optim_world_size_{world_size}_rank_{rank}.pt")
 
     def save_checkpoint(
         self,
@@ -802,9 +890,33 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         ):
             load_fsdp_model_to_gpu(self.module)
 
+        save_aux = bool(self.aux_optimizers) and (
+            self.checkpoint_manager.should_save_optimizer or self.checkpoint_manager.should_save_extra
+        )
+        state_path = None
+        if save_aux:
+            os.makedirs(local_path, exist_ok=True)
+            state_path = self._aux_optimizer_state_path(local_path)
+            torch.save(
+                {
+                    name: {
+                        "optimizer": optimizer.state_dict() if self.checkpoint_manager.should_save_optimizer else None,
+                        "lr_scheduler": self.aux_lr_schedulers[name].state_dict()
+                        if self.checkpoint_manager.should_save_extra
+                        else None,
+                    }
+                    for name, optimizer in self.aux_optimizers.items()
+                },
+                state_path,
+            )
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
+        if save_aux and hdfs_path is not None:
+            from verl.utils import hdfs_io
+
+            hdfs_io.makedirs(hdfs_path, exist_ok=True)
+            hdfs_io.copy(src=state_path, dst=os.path.join(hdfs_path, os.path.basename(state_path)))
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -819,6 +931,18 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         """
         import torch
 
+        local_state_path = self._aux_optimizer_state_path(local_path)
+        remote_state_path = self._aux_optimizer_state_path(hdfs_path) if hdfs_path is not None else None
+        requires_aux = bool(self.aux_optimizers) or bool(self.expected_aux_optimizers)
+        load_aux = self.checkpoint_manager.should_load_optimizer or self.checkpoint_manager.should_load_extra
+        state = None
+        if requires_aux and load_aux:
+            source = (
+                local_state_path if os.path.exists(local_state_path) or remote_state_path is None else remote_state_path
+            )
+            state = torch.load(copy_to_local(source), map_location="cpu", weights_only=False)
+        elif load_aux and os.path.exists(local_state_path):
+            state = torch.load(local_state_path, map_location="cpu", weights_only=False)
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.module)
 
@@ -826,12 +950,28 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
 
+        self._pending_aux_optimizer_state = None
+        if state is not None:
+            pending = {
+                name: {
+                    "optimizer": entry.get("optimizer") if self.checkpoint_manager.should_load_optimizer else None,
+                    "lr_scheduler": entry.get("lr_scheduler") if self.checkpoint_manager.should_load_extra else None,
+                }
+                for name, entry in state.items()
+            }
+            for name in list(self.aux_optimizers):
+                if name in pending:
+                    self._restore_aux_optimizer_state(name, pending.pop(name))
+            self._pending_aux_optimizer_state = pending or None
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
 
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
+            for optimizer in self.aux_optimizers.values():
+                offload_fsdp_optimizer(optimizer)
 
     def get_per_tensor_param(
         self, layered_summon=False, base_sync_done=False, adapter_name: str | None = None, **kwargs
@@ -1083,6 +1223,11 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
+            self, data, loss_function, forward_only
+        )
+        if custom_output is not None:
+            return custom_output
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="all_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1639,6 +1784,10 @@ class CompositeFSDPEngine(BaseEngine):
     """Composite engine delegating to separate AR and DiT FSDP backends.
     Intialize two seperate engines.
     Two seperate paths for inference, since rollout phase got intermediate results as inputs.
+
+    With ``model.freeze_diffusion=true``, only the AR engine is built and
+    :meth:`next_stage` stays on the AR sub-engine (DiT rollout still lives in
+    the separate rollout worker).
     """
 
     DIT_CHECKPOINT_SUBDIR = "transformer"
@@ -1648,6 +1797,9 @@ class CompositeFSDPEngine(BaseEngine):
         """Build an HF config pointing at the diffusion pipeline text-encoder subfolder."""
         subfolder = getattr(diffusion_model_config, "text_encoder_subfolder", None) or self.AR_CHECKPOINT_SUBDIR
         text_encoder_path = os.path.join(diffusion_model_config.local_path, subfolder)
+        ar_target_modules = getattr(diffusion_model_config.ar, "target_modules", None)
+        if ar_target_modules is None:
+            ar_target_modules = getattr(diffusion_model_config, "target_modules", None)
         return HFModelConfig(
             path=text_encoder_path,
             trust_remote_code=diffusion_model_config.trust_remote_code,
@@ -1655,7 +1807,7 @@ class CompositeFSDPEngine(BaseEngine):
             enable_gradient_checkpointing=diffusion_model_config.enable_gradient_checkpointing,
             lora_rank=diffusion_model_config.lora_rank,
             lora_alpha=diffusion_model_config.lora_alpha,
-            target_modules=diffusion_model_config.target_modules,
+            target_modules=ar_target_modules,
             target_parameters=diffusion_model_config.target_parameters,
             exclude_modules=diffusion_model_config.exclude_modules,
             lora_adapter_path=getattr(diffusion_model_config, "lora_adapter_path", None),
@@ -1688,6 +1840,7 @@ class CompositeFSDPEngine(BaseEngine):
         self.checkpoint_config = checkpoint_config
         self.rank = torch.distributed.get_rank()
         self.mode = None
+        self.freeze_diffusion = bool(getattr(model_config, "freeze_diffusion", False))
 
         # seperate engines, composite modules
         ar_model_config = self.build_ar_hf_model_config(model_config)
@@ -1700,13 +1853,16 @@ class CompositeFSDPEngine(BaseEngine):
             checkpoint_config=checkpoint_config,
             diffusion_model_config=model_config,
         )
-        model_config.model_type = "diffusion_model"
-        self.dit_engine = PPODiffusersFSDPEngine(
-            model_config=model_config,
-            engine_config=engine_config,
-            optimizer_config=optimizer_config,
-            checkpoint_config=checkpoint_config,
-        )
+        if self.freeze_diffusion:
+            self.dit_engine = None
+        else:
+            model_config.model_type = "diffusion_model"
+            self.dit_engine = PPODiffusersFSDPEngine(
+                model_config=model_config,
+                engine_config=engine_config,
+                optimizer_config=optimizer_config,
+                checkpoint_config=checkpoint_config,
+            )
 
         # default: first stage
         self.ar_stage = True
@@ -1718,13 +1874,16 @@ class CompositeFSDPEngine(BaseEngine):
 
     def initialize(self) -> None:
         self.ar_engine.initialize()
-        self.dit_engine.initialize()
-        # Rollout sync and disable_adapter assume matched PEFT on both sides.
-        self._assert_matched_peft_contract()
+        if self.dit_engine is not None:
+            self.dit_engine.initialize()
+            # Rollout sync and disable_adapter assume matched PEFT on both sides.
+            self._assert_matched_peft_contract()
 
     @staticmethod
     def _unwrap_peft_model(engine) -> Any | None:
         """Return the PEFT-wrapped module for ``engine``, or ``None`` if full-weight."""
+        if engine is None:
+            return None
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
         if peft_model is None or not hasattr(peft_model, "peft_config"):
@@ -1733,6 +1892,8 @@ class CompositeFSDPEngine(BaseEngine):
 
     def _assert_matched_peft_contract(self) -> None:
         """Reject DiT/AR PEFT mismatches (both full weights or both LoRA only)."""
+        if self.dit_engine is None:
+            return
         dit_peft = self._unwrap_peft_model(self.dit_engine)
         ar_peft = self._unwrap_peft_model(self.ar_engine)
         if (dit_peft is None) == (ar_peft is None):
@@ -1745,8 +1906,21 @@ class CompositeFSDPEngine(BaseEngine):
             "Mismatched PEFT breaks rollout weight sync and disable_adapter."
         )
 
-    def next_stage(self) -> None:
-        """Switch stage and engine"""
+    def next_stage(self, data: TensorDict | None = None) -> None:
+        """Switch stage and engine.
+
+        Default is to toggle. Pass ``toggle_on=False`` on ``data`` to keep the
+        current engine (e.g. AR old_log_prob when DiT old_log_prob is skipped).
+        """
+        if data is not None and not tu.get_non_tensor_data(data, "toggle_on", default=True):
+            return
+        # When ``freeze_diffusion``, train AR only.
+        # Stage stays on AR after every infer/train call.
+        if self.freeze_diffusion:
+            self.ar_stage = True
+            self.current_engine = self.ar_engine
+            return
+
         self.ar_stage = not self.ar_stage
         if self.ar_stage:
             self.current_engine = self.ar_engine
@@ -1787,14 +1961,14 @@ class CompositeFSDPEngine(BaseEngine):
         # A bare train_batch (no surrounding train mode) still switches immediately.
         outputs = super().train_batch(data, loss_function)
         if self._mode_depth == 0:
-            self.next_stage()
+            self.next_stage(data)
         else:
             self._stage_switch_pending = True
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:
         outputs = super().infer_batch(data, loss_function)
-        self.next_stage()
+        self.next_stage(data)
         return outputs
 
     def get_data_parallel_rank(self):
@@ -1811,7 +1985,8 @@ class CompositeFSDPEngine(BaseEngine):
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         self.ar_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
-        self.dit_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
+        if self.dit_engine is not None:
+            self.dit_engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     def save_checkpoint(
         self,
@@ -1821,14 +1996,22 @@ class CompositeFSDPEngine(BaseEngine):
         max_ckpt_to_keep: Optional[int] = None,
         **kwargs,
     ) -> None:
-        dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
-        self.dit_engine.save_checkpoint(
-            local_path=dit_path,
-            hdfs_path=hdfs_path,
-            global_step=global_step,
-            max_ckpt_to_keep=max_ckpt_to_keep,
-            **kwargs,
-        )
+        if self.dit_engine is not None:
+            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+            self.dit_engine.save_checkpoint(
+                local_path=dit_path,
+                hdfs_path=hdfs_path,
+                global_step=global_step,
+                max_ckpt_to_keep=max_ckpt_to_keep,
+                **kwargs,
+            )
+        else:
+            # AR-only: clear leftover transformer/ from a prior joint step in this folder.
+            dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
+            if os.path.isdir(dit_path):
+                if self.rank == 0:
+                    shutil.rmtree(dit_path)
+                torch.distributed.barrier()
         ar_path = os.path.join(local_path, self.AR_CHECKPOINT_SUBDIR)
         self.ar_engine.save_checkpoint(
             local_path=ar_path,
@@ -1845,12 +2028,29 @@ class CompositeFSDPEngine(BaseEngine):
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
         dit_path = os.path.join(local_path, self.DIT_CHECKPOINT_SUBDIR)
-        self.dit_engine.load_checkpoint(
-            local_path=dit_path,
-            hdfs_path=hdfs_path,
-            del_local_after_load=del_local_after_load,
-            **kwargs,
-        )
+        has_dit_checkpoint = os.path.isdir(dit_path)
+        if self.freeze_diffusion:
+            if has_dit_checkpoint:
+                raise ValueError(
+                    f"Checkpoint {local_path!r} contains {self.DIT_CHECKPOINT_SUBDIR}/ from joint "
+                    "AR+DiT training, but actor_rollout_ref.model.freeze_diffusion=true skips the DiT "
+                    "engine and would restore only AR state. Resume from an AR-only checkpoint, or "
+                    "point trainer.default_local_dir at a new directory."
+                )
+        elif not has_dit_checkpoint:
+            raise ValueError(
+                f"Checkpoint {local_path!r} has no {self.DIT_CHECKPOINT_SUBDIR}/ subdirectory, but "
+                "actor_rollout_ref.model.freeze_diffusion=false requires joint AR+DiT state. Resume "
+                "from a joint checkpoint, or set freeze_diffusion=true for AR-only training with a "
+                "new trainer.default_local_dir."
+            )
+        if self.dit_engine is not None:
+            self.dit_engine.load_checkpoint(
+                local_path=dit_path,
+                hdfs_path=hdfs_path,
+                del_local_after_load=del_local_after_load,
+                **kwargs,
+            )
         ar_path = os.path.join(local_path, self.AR_CHECKPOINT_SUBDIR)
         self.ar_engine.load_checkpoint(
             local_path=ar_path,
@@ -1876,7 +2076,6 @@ class CompositeFSDPEngine(BaseEngine):
             default_config = {  # shared basic configs
                 "r": model_config.lora_rank,
                 "lora_alpha": model_config.lora_alpha,
-                # "target_modules": model_config.target_modules,
                 "target_parameters": model_config.target_parameters,
                 "exclude_modules": model_config.exclude_modules,
                 "bias": "none",
@@ -1910,6 +2109,15 @@ class CompositeFSDPEngine(BaseEngine):
     def get_lora_peft_config(self, adapter_name: str = "default") -> dict[str, Any] | None:
         """PEFT metadata for colocated diffusion rollout LoRA apply."""
         self._assert_matched_peft_contract()
+        # currently only support lora.merge=True
+        merge_lora = resolve_lora_config(self.model_config).merge
+        if self.dit_engine is None:
+            ar_peft_model = self._unwrap_peft_model(self.ar_engine)
+            if ar_peft_model is None or merge_lora:
+                return None
+            ar_peft_config = ar_peft_model.peft_config.get(adapter_name, None)
+            return self._merge_composite_peft_configs(None, ar_peft_config, self.model_config)
+
         dit_peft_model = self._unwrap_peft_model(self.dit_engine)
         # no lora peft config (contract: AR is also full-weight)
         if dit_peft_model is None:
@@ -1919,8 +2127,6 @@ class CompositeFSDPEngine(BaseEngine):
         ar_peft_model = self._unwrap_peft_model(self.ar_engine)
         ar_peft_config = ar_peft_model.peft_config.get(adapter_name, None)
 
-        # currently only support lora.merge=True
-        merge_lora = resolve_lora_config(self.model_config).merge
         peft_config = None
         if not merge_lora:
             peft_config = self._merge_composite_peft_configs(dit_peft_config, ar_peft_config, self.model_config)
@@ -1930,12 +2136,17 @@ class CompositeFSDPEngine(BaseEngine):
         self, layered_summon=False, base_sync_done=False, adapter_name: str | None = None, **kwargs
     ):
         self._assert_matched_peft_contract()
-        dit_params, dit_peft = self.dit_engine.get_per_tensor_param(
-            layered_summon=layered_summon,
-            base_sync_done=base_sync_done,
-            adapter_name=adapter_name,
-            **kwargs,
-        )
+
+        if self.dit_engine is None:
+            dit_params = None
+            dit_peft = None
+        else:
+            dit_params, dit_peft = self.dit_engine.get_per_tensor_param(
+                layered_summon=layered_summon,
+                base_sync_done=base_sync_done,
+                adapter_name=adapter_name,
+                **kwargs,
+            )
         ar_params, ar_peft = self.ar_engine.get_per_tensor_param(
             layered_summon=layered_summon,
             base_sync_done=base_sync_done,
@@ -1945,6 +2156,10 @@ class CompositeFSDPEngine(BaseEngine):
         # currently only support lora.merge=True
         merge_lora = resolve_lora_config(self.model_config).merge
 
+        def ar_only() -> Iterator[tuple[str, torch.Tensor]]:
+            for name, tensor in ar_params:
+                yield f"text_encoder.{name}", tensor
+
         def merged() -> Iterator[tuple[str, torch.Tensor]]:
             yield from dit_params
             for name, tensor in ar_params:
@@ -1953,31 +2168,39 @@ class CompositeFSDPEngine(BaseEngine):
         merged_peft_config = (
             None if merge_lora else self._merge_composite_peft_configs(dit_peft, ar_peft, self.model_config)
         )
-        return merged(), merged_peft_config
+        return merged() if dit_params is not None else ar_only(), merged_peft_config
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Merge DiT + AR local shards for ``omni_delta_sharded`` (full-weight only).
 
         DiT already yields ``transformer.*`` names; AR names from verl's FSDP engine
         are unprefixed and get the same ``text_encoder.`` prefix as
-        :meth:`get_per_tensor_param`.
+        :meth:`get_per_tensor_param`. When ``freeze_diffusion`` is set only AR
+        shards are exported (rollout DiT keeps its base weights).
         """
         self._assert_matched_peft_contract()
-        if self._unwrap_peft_model(self.dit_engine) is not None:
+        if self._unwrap_peft_model(self.ar_engine) is not None:
             raise NotImplementedError(
                 "omni_delta_sharded shard export supports full-weight training only; LoRA runs "
                 "keep the adapter (merge=false) or merged full-weight (merge=true) sync paths."
             )
 
-        dit_gen, _ = self.dit_engine.get_per_tensor_param_shard(**kwargs)
+        if self.dit_engine is not None:
+            dit_gen, _ = self.dit_engine.get_per_tensor_param_shard(**kwargs)
+        else:
+            dit_gen = None
         ar_gen, _ = self.ar_engine.get_per_tensor_param_shard(**kwargs)
+
+        def ar_only():
+            for name, local, spec in ar_gen:
+                yield f"text_encoder.{name}", local, spec
 
         def merged():
             yield from dit_gen
             for name, local, spec in ar_gen:
                 yield f"text_encoder.{name}", local, spec
 
-        return merged(), None
+        return merged() if dit_gen is not None else ar_only(), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """Identity HF delta entry for both DiT and AR composite weights."""
@@ -2006,10 +2229,13 @@ class CompositeFSDPEngine(BaseEngine):
         self._assert_matched_peft_contract()
         # Full-weight composite: verl's AR ``disable_adapter`` and DiT PEFT helpers
         # both assume a PEFT module; no-op when neither side injected LoRA.
-        if self._unwrap_peft_model(self.dit_engine) is None:
+        if self._unwrap_peft_model(self.ar_engine) is None:
             return nullcontext()
 
         ar_ctx = self.ar_engine.disable_adapter()
+        # freeze_diffusion: no DiT engine — AR PEFT only.
+        if self.dit_engine is None:
+            return ar_ctx
         dit_ctx = self.dit_engine.disable_adapter()
 
         class _CombinedAdapterCtx:

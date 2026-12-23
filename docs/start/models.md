@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/15/2026.
+Last updated: 12/18/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -50,8 +50,12 @@ requirements.
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
 | [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
+| [DualGRPO](../algo/dualgrpo.md) (LoRA, v0 trainer; manual GPU smoke) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh` | 4×GPU (actor, rollout and reward colocated) |
 
-**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
+**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated). The
+DualGRPO recipe instead scores the DiT with
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-2b` and reads PickScore for the text
+encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
 
 ### Qwen-Image-Edit
 
@@ -120,6 +124,7 @@ alignment and does not directly enforce source-image preservation.
 | [DiffusionOPD](../algo/diffusion_opd.md) (multi-teacher / MOPD) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
 | [CRD](../algo/crd.md) (SD3.5-Medium LoRA, V1 sync) | `examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 2×GPU (1 actor/rollout, 1 reward) |
 | [DGPO](../algo/dgpo.md) (LoRA, V1 sync) | `examples/dgpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
+| [AWM](../algo/awm.md) (Medium LoRA, V1 sync) | `examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
 
 **Reward model:** `Qwen/Qwen2.5-VL-3B-Instruct` (OCR VLM judge, TP=1, dedicated pool) for Flow-GRPO OCR, DGPO and DiffusionOPD. The DiNa-LRM recipe scores clean latents over HTTP instead of decoding images; see [SD3.5 FlowGRPO with a latent reward model](../examples/flowgrpo_trainer_sd35_drm.md). DiffusionOPD monitors OCR (and PickScore on the mixed-task recipe) but does not put those scores in the loss — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 
@@ -173,7 +178,7 @@ generative VLM judge; the Edit recipes use PickScore
 
 **Reward model:** HPSv2 (`HPS_v2.1_compressed.pt`, local checkpoint, CPU
 reward workers). Prompts are user-supplied text files converted to parquet by
-`examples/dancegrpo_trainer/flux1/dataprocess/prepare_prompts.py`. See
+`examples/dancegrpo_trainer/flux1/data_process/prepare_prompts.py`. See
 [Examples - FLUX.1-dev DanceGRPO](../examples/flux1/dancegrpo_trainer_flux1.md).
 
 ### MiniMax-H3-Image
@@ -480,7 +485,9 @@ trainer's README in `examples/`.
 | OmniNFT | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
-| [DiffusionART](../algo/diffusionart.md) | WIP | — | — | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionART](../algo/diffusionart.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | —|
+| [DualGRPO](../algo/dualgrpo.md) | Manual smoke (v0) | — | — | — | — | — | — | — | — | — | — | — | —|
+| [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 

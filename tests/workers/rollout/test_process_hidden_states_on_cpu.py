@@ -187,19 +187,25 @@ class TestPatchInstallIsolation:
         return mod
 
     def test_gpu_import_failure_still_patches_npu(self, monkeypatch):
-        monkeypatch.setattr(phs, "_applied", False)
+        phs.apply_hidden_states_patches.cache_clear()
         # None in sys.modules makes `from ... import GPUARModelRunner` raise ImportError.
         monkeypatch.setitem(sys.modules, "vllm_omni.worker.gpu_ar_model_runner", None)
         npu_calls = []
         monkeypatch.setattr(phs, "_patch_npu_runner", lambda: npu_calls.append(1))
-        phs.apply_hidden_states_patches()
-        assert npu_calls == [1]
+        try:
+            phs.apply_hidden_states_patches()
+            assert npu_calls == [1]
+        finally:
+            phs.apply_hidden_states_patches.cache_clear()
 
     def test_structural_gpu_patch_failure_raises(self, monkeypatch):
-        monkeypatch.setattr(phs, "_applied", False)
+        phs.apply_hidden_states_patches.cache_clear()
         monkeypatch.setitem(
             sys.modules, "vllm_omni.worker.gpu_ar_model_runner", self._fake_gpu_module(has_runner_attr=False)
         )
         monkeypatch.setattr(phs, "_patch_npu_runner", lambda: None)
-        with pytest.raises(AttributeError):
-            phs.apply_hidden_states_patches()
+        try:
+            with pytest.raises(AttributeError):
+                phs.apply_hidden_states_patches()
+        finally:
+            phs.apply_hidden_states_patches.cache_clear()
