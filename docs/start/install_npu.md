@@ -8,6 +8,7 @@ For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, se
 
 * **Python**: Version >= 3.11
 * **CANN**: Version == 9.1.0
+  * Reward `full_determinism` additionally needs CANN >= 9.2.0; the NPU smoke skips its two determinism cases on 9.1.0.
 
 ## Install
 
@@ -31,10 +32,10 @@ Install the CPU build first; otherwise later steps pull the CUDA build of `torch
 
 ```bash
 uv pip install --force-reinstall \
-    torch==2.10.0+cpu torchvision==0.25.0+cpu torchaudio==2.10.0+cpu \
+    torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu \
     --extra-index-url https://download.pytorch.org/whl/cpu/ \
     --index-strategy unsafe-best-match
-uv pip install --force-reinstall torch-npu==2.10.0.post7 \
+uv pip install --force-reinstall torch-npu==2.13.0.post1 \
     --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
     --extra-index-url https://download.pytorch.org/whl/cpu/ \
     --index-strategy unsafe-best-match
@@ -51,7 +52,7 @@ source "${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/set_env.sh"
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 cd ..
-git clone --depth 1 -b v0.33.0 https://github.com/vllm-project/vllm.git
+git clone --depth 1 -b v0.35.0 https://github.com/vllm-project/vllm.git
 cd vllm
 VLLM_TARGET_DEVICE=empty uv pip install -e ".[audio]"
 uv pip uninstall -y triton || true

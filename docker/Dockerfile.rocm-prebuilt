@@ -14,8 +14,8 @@
 # A checkout bind-mounted from the host is owned by the host user; trust only that path:
 #   git config --global --add safe.directory /workspace/verl-omni
 
-# Base provides torch 2.13 + ROCm 10.0, vLLM 0.33.0 (gfx90a / gfx942 / gfx950) and flash_attn.
-ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.33.0
+# Base provides torch 2.13 + ROCm 10.1, vLLM 0.35.0 (gfx90a / gfx942 / gfx950) and flash_attn.
+ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.35.0
 
 FROM ${BASE_IMAGE}
 
@@ -61,12 +61,14 @@ RUN VERL_REF="${VERL_GIT_REF:-$(tr -d '[:space:]' < .github/verl_pin.txt)}" \
 # Step 3 — verl-omni's core dependencies, read from its own metadata against a placeholder package so source
 # edits do not invalidate this layer. vllm, vllm-omni and verl are installed above. verl-omni overrides
 # vLLM-Omni's exact diffusers / accelerate pins, as on the other platforms; torchao >=0.16 is required by peft.
+# pip ignores [tool.uv] override-dependencies, so pyproject's tensordict floor is applied here.
 COPY pyproject.toml setup.py README.md ./
 COPY verl_omni/version ./verl_omni/version
 RUN touch verl_omni/__init__.py \
     && pip install --no-deps -e . \
     && python3 -c "import re; from importlib.metadata import requires; \
-print('\n'.join(r for r in requires('verl-omni') if 'extra ==' not in r \
+print('\n'.join('tensordict>=0.11.0' if r.startswith('tensordict') else r \
+for r in requires('verl-omni') if 'extra ==' not in r \
 and re.split(r'[\s<>=!@;\[]', r, maxsplit=1)[0] not in ('vllm', 'vllm-omni', 'verl')))" \
         > /tmp/verl-omni-requirements.txt \
     && pip install -r /tmp/verl-omni-requirements.txt diffusers==0.43.0 accelerate==1.15.0 "torchao>=0.16.0" \

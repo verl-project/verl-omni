@@ -77,6 +77,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
@@ -102,7 +103,7 @@ _SEED = 42
 _VIDEO_LATENT_CHANNELS = 24
 _AUDIO_LATENT_CHANNELS = 32
 _PATCH_VOLUME = 4  # MiniMax-H3 uses a (1, 2, 2) video patch.
-_CHECKPOINT_FORMAT_VERSION = 6
+_CHECKPOINT_FORMAT_VERSION = 8
 _VLLM_TEXT_VOCAB_SIZE = 512
 _VLLM_TEXT_NUM_LAYERS = 1
 
@@ -477,12 +478,14 @@ def _write_offline_source(root: Path) -> None:
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(_SEED)
+        # attention_head_dim and rope_freq_dim keep the production geometry: vllm-omni's fused
+        # qkv+rope path routes NPU to MindIE, which rejects head_dim != 128.
         dit = MiniMaxH3Transformer3DModel(
             in_channels=_VIDEO_LATENT_CHANNELS,
             audio_in_channels=_AUDIO_LATENT_CHANNELS,
             hidden_size=64,
             num_attention_heads=2,
-            attention_head_dim=32,
+            attention_head_dim=128,
             num_layers=2,
             num_refiner_layers=1,
             ffn_dim=128,
@@ -490,7 +493,7 @@ def _write_offline_source(root: Path) -> None:
             freq_dim=64,
             time_embed_hidden_dim=64,
             time_embed_dim=32,
-            rope_freq_dim=4,
+            rope_freq_dim=16,
         )
         dit.save_pretrained(root / "transformer")
     _copy_tree(root / "transformer", root / "transformer_ref")
@@ -590,6 +593,10 @@ def _write_expanded_transformer(source_dir: Path, target_dir: Path, *, config: d
                 resized_tensors.get(name, tuple(tensor.shape)),
                 generator,
             )
+    # vllm-omni registers rope.inv_freq as an empty persistent buffer and only fills it for the modular layout.
+    tensors["rope.inv_freq"] = MiniMaxH3RotaryPosEmbed(
+        int(config.get("rope_inv_freq_len") or config["rope_freq_dim"]), float(config.get("rope_theta", 10000.0))
+    ).inv_freq
     save_file(tensors, target_dir / "diffusion_pytorch_model.safetensors")
     (target_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -776,11 +783,21 @@ def ensure_tiny_minimax_h3_checkpoint(
         _populate,
         is_complete=lambda path: _checkpoint_is_complete(path, offline=offline),
         force=not skip_if_exists,
-        allow_in_place_update=not (offline and skip_if_exists),
+        allow_in_place_update=not (offline and skip_if_exists)
+        or _is_builder_checkpoint_metadata(output / "tiny_checkpoint.json"),
         publish_last=("FL2VA/model_index.json", "Ref2VA/model_index.json", "tiny_checkpoint.json"),
     )
     print(f"self-contained tiny MiniMax-H3 checkpoint assembled at {output}", flush=True)
     return str(output)
+
+
+def _is_builder_checkpoint_metadata(path: Path) -> bool:
+    """True when ``path`` is the metadata this builder writes: a mapping with an integer format version."""
+    try:
+        metadata = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(metadata, dict) and isinstance(metadata.get("format_version"), int)
 
 
 def _assemble_checkpoint(output: Path, hf_root: Path) -> None:

@@ -75,10 +75,11 @@ class _NativePipeline:
         self.transformers_ref = _WeightOnlyDiT()
         self.video_vae = self.audio_vae = None
         # Newer vLLM-Omni's load_weights reads these; None means the optional
-        # FastH3 / VDN / regenerate components are absent in this deployment.
+        # FastH3 / VDN / regenerate / startup-LoRA-fusion components are absent in this deployment.
         self._fasth3 = self._fasth3_checkpoint = None
         self._vdn = None
         self._regenerate = None
+        self._startup_lora_fusion = None
 
     def _finish_adaln_sidecar(self, component):
         """This fixture configures no AdaLN sidecar; newer vLLM-Omni's load_weights still calls this."""

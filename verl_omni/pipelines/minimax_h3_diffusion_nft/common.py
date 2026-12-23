@@ -256,9 +256,11 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
     import vllm_omni.model_executor.models.minimax_h3.encoder_processing as _h3_encoder_processing
     from vllm_omni.model_executor.models.minimax_h3 import preprocessing as _h3_preprocessing
 
-    def _scaled_shape(image: Any, *, max_area: int | None = None) -> tuple[int, int]:
-        # Mirrors vLLM-Omni's resolve_minimax_h3_reference_image_shape signature: the Ref2VA
-        # encoder passes max_area on every call (None unless the request is timeline-guided).
+    def _scaled_shape(
+        image: Any, *, max_area: int | None = None, reference_resize_mode: str | None = None
+    ) -> tuple[int, int]:
+        # Mirrors vLLM-Omni's resolve_minimax_h3_reference_image_shape signature: the Ref2VA encoder
+        # passes max_area (None unless timeline-guided) and reference_resize_mode (from extra_args).
         width, height = image.size
         ratio = width / height
         if not 0.4 <= ratio <= 2.5:
@@ -269,7 +271,11 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
             raise _h3_preprocessing.OmniClientError(
                 f"reference image dimensions must be in [256, 5760] pixels, got {width}x{height}"
             )
+        if reference_resize_mode not in (None, "max", "diffusers"):
+            raise _h3_preprocessing.OmniClientError("MiniMax H3 reference_resize_mode must be 'max' or 'diffusers'")
         scale = short_edge / min(width, height)
+        if reference_resize_mode == "max":
+            scale = min(1.0, scale)
         if max_area is not None:
             # Keep vLLM-Omni's cap: a guided reference must not exceed the output canvas area.
             scale = min(scale, math.sqrt(max_area / (width * height)))

@@ -713,6 +713,7 @@ async def test_resident_standalone_pause_uses_supported_engine_mode(
         _split_stage_ids_by_type=lambda stage_ids: ([], [0]),
         _cancel_pending_submits=lambda: None,
         _engine_core_rpc=engine_rpc,
+        _check_idle_lifecycle=lambda: None,
     )
     engine = _FakeAsyncOmni()
 

@@ -44,6 +44,7 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
+_STAGE_HANDOFF_CONNECTOR = "stage_handoff"
 
 
 def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
@@ -306,11 +307,20 @@ class ARStrategy(OmniStrategyBase):
             device_count = len([device for device in visible_devices.split(",") if device.strip()])
             devices = ",".join(str(device_id) for device_id in range(device_count))
             text_encoder_tp_size = getattr(self.server.config, "text_encoder_tp_size", 1)
+            if len(stages) > 1:
+                # A declared hop makes vLLM-Omni wire one SharedMemoryConnector scope across stages;
+                # stage 0 thereby gets role=sender, inert while async_chunk is false.
+                deploy_dict["connectors"] = {_STAGE_HANDOFF_CONNECTOR: {"name": "SharedMemoryConnector"}}
             deploy_dict["stages"] = [
                 {
                     "stage_id": stage.stage_id,
                     "devices": devices,
                     "tensor_parallel_size": tp_size,
+                    **(
+                        {"input_connectors": {f"from_stage_{stages[index - 1].stage_id}": _STAGE_HANDOFF_CONNECTOR}}
+                        if index
+                        else {}
+                    ),
                     # Only diffusion stages own text_encoder_tp_size.
                     **(
                         {"text_encoder_tp_size": text_encoder_tp_size}
@@ -323,7 +333,7 @@ class ARStrategy(OmniStrategyBase):
                     **({"enable_expert_parallel": True} if stage.stage_id in expert_parallel_stage_ids else {}),
                     "engine_extras": stage_extras[stage.stage_id],
                 }
-                for stage in stages
+                for index, stage in enumerate(stages)
             ]
         else:
             raise RuntimeError(

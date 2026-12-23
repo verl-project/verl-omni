@@ -182,8 +182,9 @@ def test_unsupported_engine_or_sequence_parallel_fails_early(strategy, sp):
     Adapter.validate_engine_config(SimpleNamespace(strategy="fsdp2", ulysses_sequence_parallel_size=1))
 
 
-def test_upstream_preprocessor_rejects_more_than_four_images(tmp_path):
+def test_upstream_preprocessor_rejects_more_than_the_max_images(tmp_path):
     from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
+        MAX_QWEN_IMAGE_21_INPUT_IMAGES,
         get_qwen_image_21_pre_process_func,
     )
 
@@ -191,11 +192,40 @@ def test_upstream_preprocessor_rejects_more_than_four_images(tmp_path):
     (tmp_path / "vae" / "config.json").write_text("{}")
     preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(tmp_path)))
     request = SimpleNamespace(
-        prompt={"multi_modal_data": {"image": [object()] * 5}},
+        prompt={"multi_modal_data": {"image": [object()] * (MAX_QWEN_IMAGE_21_INPUT_IMAGES + 1)}},
         sampling_params=SimpleNamespace(true_cfg_scale=1.0, sigmas=None, extra_args={}),
     )
-    with pytest.raises(ValueError, match="At most 4"):
+    with pytest.raises(ValueError, match=f"At most {MAX_QWEN_IMAGE_21_INPUT_IMAGES}"):
         preprocess(request)
+
+
+def test_rollout_rejects_more_than_four_reference_images_before_denoising():
+    """The vLLM-Omni preprocessor passes up to ten images; the four-slot NFT layout must refuse them first."""
+    from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import (
+        QwenImage21DiffusionNFTPipeline,
+    )
+
+    pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._prepare_generation_context = Mock()
+    pipeline.diffuse = Mock()
+    sample = SimpleNamespace(
+        true_cfg_scale=1.0, height=32, width=32, num_outputs_per_prompt=1, num_inference_steps=1, sigmas=None
+    )
+    req = SimpleNamespace(
+        prompts=[
+            {"prompt_ids": [1], "multi_modal_data": {"image": [object()] * 5}, "extra_args": {"prompt_text": "x"}}
+        ],
+        requests=[SimpleNamespace(request_id="first", sampling_params=sample)],
+        sampling_params_list=[sample],
+        num_reqs=1,
+        request_ids=["first"],
+        is_dummy_run=lambda: False,
+    )
+    with pytest.raises(ValueError, match="at most four reference images"):
+        pipeline.forward(req)
+    pipeline._prepare_generation_context.assert_not_called()
+    pipeline.diffuse.assert_not_called()
 
 
 def test_missing_slots_and_padding_slots_are_rejected():
