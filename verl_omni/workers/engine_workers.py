@@ -41,7 +41,7 @@ from verl.utils.distributed import initialize_global_process_group_ray, set_numa
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.torch_functional import allgather_dict_into_dict
@@ -271,6 +271,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -283,8 +284,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -472,15 +474,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if val and isinstance(val[0], Metric):
+                                output[key] = _aggregate_dp_metrics(val, dp_size=dp_size)
+                            elif val and isinstance(val[0], list):
+                                output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 if return_model_output:
@@ -528,6 +530,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -724,8 +731,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
-        self.actor.set_loss_fn(loss_fn=loss_fn)
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        self.actor.set_loss_fn(loss_fn=loss_fn, prepare_batch_fn=prepare_batch_fn)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -1491,3 +1498,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
+    merged = metric_lists[0].init_list()
+    for metric in metric_lists:
+        merged.extend(metric)
+    value = merged.aggregate()
+    if merged.aggregation == AggregationType.SUM:
+        value = value / dp_size
+    return float(value)
