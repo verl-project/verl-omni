@@ -918,7 +918,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         if save_aux and hdfs_path is not None:
-            from verl.utils import hdfs_io
+            from verl.utils.misc import hdfs_io
 
             hdfs_io.makedirs(hdfs_path, exist_ok=True)
             hdfs_io.copy(src=state_path, dst=os.path.join(hdfs_path, os.path.basename(state_path)))
