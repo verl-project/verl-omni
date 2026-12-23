@@ -30,7 +30,7 @@ def worker():
         micro_batch_size_per_gpu=1,
         use_fused_kernels=False,
     )
-    worker.loss_fn = Mock()
+    worker.set_loss_fn(Mock())
     worker.profiler = DistProfiler(rank=0)
     worker.engine = SimpleNamespace(
         get_data_parallel_group=lambda: None,
