@@ -190,9 +190,11 @@ class DiffusionTaskRunnerV1:
         if named_streaming_enabled(self.config):
             self._close_reward_streaming()
             return
-        if self.agent_loop_manager is None or self.config.actor_rollout_ref.rollout.agent.get(
-            "agent_loop_manager_class"
-        ):
+        if self.agent_loop_manager is None:
+            return
+        worker_cls = getattr(self.agent_loop_manager, "agent_loop_workers_class", None)
+        custom_manager = self.config.actor_rollout_ref.rollout.agent.get("agent_loop_manager_class")
+        if custom_manager and not callable(getattr(worker_cls, "close", None)):
             return
         ray.get([worker.close.remote() for worker in self.agent_loop_manager.agent_loop_workers], timeout=30)
 
