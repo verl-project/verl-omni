@@ -118,7 +118,7 @@ def test_real_sd3_peft_gradients_match_with_gradient_checkpointing():
     """Catch adapter/gradient-checkpoint switching bugs that a scalar fake model cannot expose."""
     from diffusers import SD3Transformer2DModel
     from peft import LoraConfig
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from tests.workers.crd_fsdp_checkpoint import make_batch, make_reference_engine
 

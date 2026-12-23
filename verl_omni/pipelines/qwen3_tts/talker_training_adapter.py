@@ -16,13 +16,14 @@
 # TODO: Use native Transformers Qwen3-TTS support when it becomes available.
 
 import logging
+import os
 import types
 from collections.abc import Mapping
 from typing import Any
 
 import torch
 from transformers import AutoModelForTextToWaveform
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.pipelines.qwen3_tts.rollout_utils import QWEN3_TTS_REPLAY_KEY
@@ -32,6 +33,9 @@ from verl_omni.pipelines.qwen3_tts.talker_forward import (
     tts_actor_logits,
 )
 
+logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
 
 def _speaker_embedding(model, batch_size, device, dtype):
     return model._verl_tts_speaker_embedding.to(device=device, dtype=dtype).expand(batch_size, -1)
@@ -40,28 +44,30 @@ def _speaker_embedding(model, batch_size, device, dtype):
 def _qwen3_tts_forward(
     self,
     input_ids=None,
-    attention_mask=None,
     tts_text_ids=None,
     tts_audio_codes=None,
-    response_len=None,
-    text_len=None,
+    tts_sample_offsets=None,
+    tts_prompt_lens=None,
+    tts_response_lens=None,
     **kwargs,
 ):
     from transformers.modeling_outputs import CausalLMOutputWithPast
 
-    required_inputs = (input_ids, attention_mask, tts_text_ids, tts_audio_codes, response_len, text_len)
+    required_inputs = (input_ids, tts_text_ids, tts_audio_codes, tts_sample_offsets, tts_prompt_lens, tts_response_lens)
     if any(value is None for value in required_inputs):
         raise RuntimeError("Qwen3-TTS forward is missing exact rollout codec fields.")
-    speaker = _speaker_embedding(self, input_ids.shape[0], input_ids.device, next(self.talker.parameters()).dtype)
+    batch_size = tts_prompt_lens.shape[0]
+    logger.info("Qwen3-TTS talker micro-batch packed %d samples (%d tokens)", batch_size, input_ids.shape[1])
+    speaker = _speaker_embedding(self, batch_size, input_ids.device, next(self.talker.parameters()).dtype)
     return CausalLMOutputWithPast(
         logits=tts_actor_logits(
             self,
             input_ids,
-            attention_mask,
             tts_text_ids,
             tts_audio_codes,
-            response_len,
-            text_len,
+            tts_sample_offsets,
+            tts_prompt_lens,
+            tts_response_lens,
             speaker,
         )
     )
@@ -98,8 +104,6 @@ class Qwen3TTSTalkerAdapter(OmniModelBase):
 
     @classmethod
     def configure_model(cls, module, model_config):
-        if getattr(model_config, "use_remove_padding", False):
-            raise ValueError("Qwen3-TTS Talker training requires actor_rollout_ref.model.use_remove_padding=false.")
         speaker_path = model_config.override_config.get("tts_spk_embed_path")
         if not speaker_path:
             raise ValueError("Qwen3-TTS GRPO requires tts_spk_embed_path for the validated non-streaming replay.")
@@ -121,7 +125,7 @@ class Qwen3TTSTalkerAdapter(OmniModelBase):
         for name, parameter in module.named_parameters():
             parameter.requires_grad_(name.startswith(("talker.model.", "talker.codec_head.")))
             trainable += int(parameter.requires_grad)
-        logging.getLogger(__name__).info("Qwen3-TTS talker adapter enabled %d trainable parameter tensors", trainable)
+        logger.info("Qwen3-TTS talker adapter enabled %d trainable parameter tensors", trainable)
         return module
 
     @classmethod
@@ -143,8 +147,15 @@ class Qwen3TTSTalkerAdapter(OmniModelBase):
 
     @classmethod
     def prepare_model_inputs(cls, model_inputs, micro_batch, model_config):
+        """Validate the replay payloads and append the packed-sample fields the forward reads.
+
+        Raises:
+            RuntimeError: If ``extra_fields`` or the jagged ``input_ids``/``prompts``/``responses`` of the
+                micro-batch are missing or disagree.
+            TypeError: If ``extra_fields`` or a replay payload is not a mapping.
+            ValueError: If a text or codec payload has an invalid shape.
+        """
         del model_config
-        # The online V1 trainer retains AgentLoopOutput.extra_fields as one mapping per sample.
         sample_extra_fields = tu.get(micro_batch, "extra_fields")
         if sample_extra_fields is None:
             raise RuntimeError(f"Qwen3-TTS actor inputs require the {QWEN3_TTS_REPLAY_KEY!r} replay payload.")
@@ -152,7 +163,13 @@ class Qwen3TTSTalkerAdapter(OmniModelBase):
             not isinstance(item, Mapping) for item in sample_extra_fields
         ):
             raise TypeError("Qwen3-TTS actor extra_fields must be a list of mappings.")
-        if len(sample_extra_fields) != model_inputs["input_ids"].shape[0]:
+        input_ids, prompts, responses = (micro_batch[key] for key in ("input_ids", "prompts", "responses"))
+        if not (input_ids.is_nested and prompts.is_nested and responses.is_nested):
+            raise RuntimeError(
+                "Qwen3-TTS actor inputs must be packed: input_ids, prompts and responses have to be jagged."
+            )
+        sample_offsets = input_ids.offsets()
+        if len(sample_extra_fields) != sample_offsets.numel() - 1:
             raise RuntimeError("Qwen3-TTS actor extra_fields do not match the actor batch size.")
         if any(QWEN3_TTS_REPLAY_KEY not in item for item in sample_extra_fields):
             raise RuntimeError(f"Qwen3-TTS actor inputs require the {QWEN3_TTS_REPLAY_KEY!r} replay payload.")
@@ -163,31 +180,30 @@ class Qwen3TTSTalkerAdapter(OmniModelBase):
         if any("text_ids" not in item or "audio_codes" not in item for item in fields):
             raise RuntimeError("Qwen3-TTS replay payloads must contain text_ids and audio_codes.")
 
-        texts = [torch.as_tensor(item["text_ids"], dtype=torch.long).reshape(-1) for item in fields]
-        codes = [torch.as_tensor(item["audio_codes"], dtype=torch.long) for item in fields]
+        device = model_inputs["input_ids"].device
+        texts = [torch.as_tensor(item["text_ids"], dtype=torch.long, device=device).reshape(-1) for item in fields]
+        codes = [torch.as_tensor(item["audio_codes"], dtype=torch.long, device=device) for item in fields]
         if any(item.numel() < 3 for item in texts):
             raise ValueError("Qwen3-TTS actor text fields must contain at least three prefix tokens.")
         if any(item.ndim != 2 or item.shape[-1] != 16 for item in codes):
             raise ValueError("Qwen3-TTS codec codes must have shape (frames, 16).")
         if any(item.shape[0] == 0 for item in codes):
             raise ValueError("Qwen3-TTS actor codec fields must contain at least one frame.")
-        device = model_inputs["input_ids"].device
-        text_buffer = torch.zeros((len(fields), max(item.numel() for item in texts)), dtype=torch.long, device=device)
-        code_buffer = torch.zeros(
-            (len(fields), max(item.shape[0] for item in codes), 16), dtype=torch.long, device=device
-        )
-        text_lens = torch.empty(len(fields), dtype=torch.long, device=device)
-        response_lens = torch.empty_like(text_lens)
-        for index, (text, code) in enumerate(zip(texts, codes, strict=True)):
-            text_buffer[index, : text.numel()] = text.to(device)
-            code_buffer[index, : code.shape[0]] = code.to(device)
-            text_lens[index], response_lens[index] = text.numel(), code.shape[0]
+        prompt_lens = prompts.offsets().diff()
+        response_lens = responses.offsets().diff()
+        if not torch.equal(sample_offsets.diff(), prompt_lens + response_lens):
+            raise RuntimeError("Qwen3-TTS actor input_ids do not match the packed prompt and response lengths.")
+        if any(prompt_len < 1 for prompt_len in prompt_lens.tolist()):
+            raise RuntimeError("Qwen3-TTS actor prompts must contain at least one token.")
+        if response_lens.tolist() != [item.shape[0] for item in codes]:
+            raise RuntimeError("Qwen3-TTS replay payload frame counts do not match the actor response lengths.")
         model_inputs.update(
             {
-                "tts_text_ids": text_buffer,
-                "tts_audio_codes": code_buffer,
-                "text_len": text_lens,
-                "response_len": response_lens,
+                "tts_text_ids": texts,
+                "tts_audio_codes": codes,
+                "tts_sample_offsets": sample_offsets,
+                "tts_prompt_lens": prompt_lens,
+                "tts_response_lens": response_lens,
             }
         )
         return model_inputs

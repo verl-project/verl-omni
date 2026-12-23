@@ -27,18 +27,14 @@ import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
 from omegaconf import DictConfig, OmegaConf
+from verl.utils.logger.tracking import RLInsightLogger
 from verl.utils.profiler import build_rollout_dist_profiler
-from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, TokenOutput
 from verl.workers.rollout.utils import run_uvicorn
-from verl.workers.rollout.vllm_rollout import ServerAdapter
-from verl.workers.rollout.vllm_rollout.utils import (
-    VLLM_LORA_INT_ID,
-    VLLM_LORA_NAME,
-    VLLM_LORA_PATH,
-)
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
+from verl.workers.rollout.vllm.utils.vllm_utils import VLLM_LORA_INT_ID, VLLM_LORA_NAME, VLLM_LORA_PATH
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
+from verl.workers.rollout.vllm.vllm_rollout import ServerAdapter
 from vllm.entrypoints.openai.api_server import build_app
 from vllm_omni.engine.arg_utils import OmniEngineArgs, OrchestratorArgs, orchestrator_field_names
 from vllm_omni.engine.messages import CollectiveRPCRequestMessage, CollectiveRPCResultMessage
@@ -345,7 +341,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 tool_config=profiler.tool_config,
             )
         if getattr(self.config, "full_determinism", False):
-            from verl.workers.engine.utils import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism
 
             rollout_seed = getattr(self.config, "seed", 42)
             enable_full_determinism(seed=rollout_seed)

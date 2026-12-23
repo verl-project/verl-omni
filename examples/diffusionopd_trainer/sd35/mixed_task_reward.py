@@ -23,7 +23,7 @@ every row.
 
 import os
 
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from verl_omni.utils.reward_score.genrm_ocr import compute_score_ocr
 from verl_omni.utils.reward_score.pickscore_reward import compute_score_pickscore

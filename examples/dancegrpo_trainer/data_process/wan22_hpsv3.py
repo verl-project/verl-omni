@@ -24,7 +24,7 @@ import os
 import re
 
 import pandas as pd
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 
 def _contains_chinese(text: str) -> bool:

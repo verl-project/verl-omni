@@ -416,7 +416,7 @@ def test_build_trajectory_relpath_preserves_nonzero_rollout_n_on_validate():
 def test_tq_worker_select_traced_samples_and_non_tensor_unwrapping(monkeypatch):
     """TQ trace selection returns all indices when uncapped and unwraps NonTensorData."""
     from tensordict import NonTensorData
-    from verl.utils.rollout_trace import RolloutTraceConfig
+    from verl.utils.logger.rollout_trace import RolloutTraceConfig
 
     monkeypatch.setattr(RolloutTraceConfig, "get_backend", staticmethod(lambda: "mlflow"))
     monkeypatch.setattr(

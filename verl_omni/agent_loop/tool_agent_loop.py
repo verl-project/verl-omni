@@ -31,7 +31,7 @@ from typing import Any
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput, register
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import FunctionCall
-from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.logger.rollout_trace import rollout_trace_op
 
 from verl_omni.tools.agent_helper.image_gen_utils import (
     build_forced_reflection,

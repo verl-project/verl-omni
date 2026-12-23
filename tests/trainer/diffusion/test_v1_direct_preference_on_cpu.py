@@ -29,7 +29,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 

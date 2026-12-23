@@ -17,7 +17,7 @@ The delta checkpoint engine streams per-flush sparse payloads; the server adapte
 forwards each flush's sentinel tensors (``__delta_spec__`` / ``__positions__`` /
 ``__values__``) through the existing bucketed ZMQ channel. This module stitches them
 back into whole flushes and applies each in place with verl's delta loader
-(``verl.workers.rollout.sglang_rollout.delta_loader.apply_delta``), reused unchanged:
+(``verl.workers.rollout.sglang.utils.delta_loader.apply_delta``), reused unchanged:
 same wire contract, same per-flush checksum, same NaN-masked ``load_weights`` apply.
 
 Pure torch; importable without vllm/vllm_omni so CPU tests can drive it.
@@ -89,7 +89,7 @@ class DeltaFlushReceiver:
             self.finish()
 
     def _apply(self, values: torch.Tensor) -> None:
-        from verl.workers.rollout.sglang_rollout.delta_loader import apply_delta
+        from verl.workers.rollout.sglang.utils.delta_loader import apply_delta
 
         if self._spec_tensor is None:
             raise RuntimeError("delta stream: values arrived before the flush spec")

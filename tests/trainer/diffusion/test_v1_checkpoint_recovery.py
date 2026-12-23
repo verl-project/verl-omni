@@ -25,13 +25,13 @@ import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager.visual import _reward_extra_info
 from verl_omni.trainer.diffusion.v1 import tq_utils
-from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloaderAsync
 
 
 @pytest.fixture(scope="module")
@@ -59,34 +59,42 @@ def initialized_tq():
 def test_typed_empty_pool_survives_ray_and_recovers(initialized_tq):
     from verl_omni.workers.rollout.diffusion_llm_server import (
         DiffusionWholeSampleRetryLLMServerClient,
-        PausableRequestLoadBalancer,
         RolloutPoolUnavailable,
     )
     from verl_omni.workers.rollout.replica import DiffusionLLMServerManager
 
-    manager = object.__new__(DiffusionLLMServerManager)
-    manager._load_balancer_cls = PausableRequestLoadBalancer
-    manager.rollout_config = OmegaConf.create({"full_determinism": True})
-    manager.server_addresses = manager.server_handles = []
-    asyncio.run(manager._init_global_load_balancer())
-    router = manager.global_load_balancer
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {"path": "/dummy"},
+                "rollout": {
+                    "name": "vllm_omni",
+                    "full_determinism": True,
+                    "disaggregation": {"enabled": False},
+                    "trace": {"enable_otel": False},
+                },
+            }
+        }
+    )
 
     async def run():
-        with pytest.raises(RolloutPoolUnavailable):
-            await router.acquire_server.remote("request")
-        client = DiffusionWholeSampleRetryLLMServerClient(
-            OmegaConf.create({}), router, only_hybrid=True, retry_wait_s=0.01, request_timeout_s=0.1
-        )
-        await router.add_servers.remote({"server": "handle"})
-        assert await client._acquire_server("request") == ("server", "handle")
-        await router.remove_servers.remote(["server"])
-        with pytest.raises(TimeoutError):
-            await client.generate("request", prompt_ids=[1], sampling_params={})
+        # The pausable balancer is embedded in the manager actor; the client routes through its RPCs.
+        manager = await DiffusionLLMServerManager.create(config)
+        try:
+            with pytest.raises(RolloutPoolUnavailable):
+                await manager.acquire_server.remote("request")
+            client = DiffusionWholeSampleRetryLLMServerClient(
+                OmegaConf.create({}), manager, only_hybrid=True, retry_wait_s=0.01, request_timeout_s=0.1
+            )
+            await manager.add_servers.remote({"server": "handle"})
+            assert await client._acquire_server("request") == ("server", "handle")
+            await manager.remove_servers.remote(["server"])
+            with pytest.raises(TimeoutError):
+                await client.generate("request", prompt_ids=[1], sampling_params={})
+        finally:
+            ray.kill(manager)
 
-    try:
-        asyncio.run(run())
-    finally:
-        ray.kill(router)
+    asyncio.run(run())
 
 
 def test_preinitialized_ray_forwards_transfer_queue_environment(initialized_tq, tmp_path, monkeypatch):
@@ -210,15 +218,19 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
         assert restored[f"{finished}_{session}_0"]["rollout_retry_wait_s"] == session * 0.25
 
     submitted = []
-    trainer = object.__new__(PolicyGradientDiffusionTrainerV1ColocateAsync)
-    trainer.trainer_mode = "colocate_async"
-    trainer.global_steps = 4
-    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"seed": 7}}, "trainer": {}})
-    trainer._rollout_seed_step = None
-    trainer._rollout_seed_next_index = 0
-    trainer.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
+    # In-flight reissue is the data actor's ``load_checkpoint`` path; the manager it dispatches through is faked.
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.trainer_mode = "colocate_async"
+    actor.global_steps = 4
+    actor.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"seed": 7}}, "trainer": {"v1": {"sampler": {}}}})
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=2.0
+    )
+    actor._rollout_seed_step = None
+    actor._rollout_seed_next_index = 0
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
     try:
-        assert trainer._reissue_inflight_prompts(partition_id) == 1
+        assert actor._reissue_inflight_prompts(partition_id) == 1
         items = tq.kv_list(partition_id)[partition_id]
         assert items[pending]["status"] == "pending" and items[finished]["status"] == "finished"
         assert pending_trajectory not in items and consumed_trajectory not in items

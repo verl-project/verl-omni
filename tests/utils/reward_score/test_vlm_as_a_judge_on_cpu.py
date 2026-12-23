@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 from verl_omni.utils.reward_score import genrm_ocr, reward_utils, unified_reward, vlm_as_a_judge
 

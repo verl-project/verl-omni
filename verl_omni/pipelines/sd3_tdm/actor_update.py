@@ -19,9 +19,9 @@ from typing import Callable
 
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id
-from verl.utils.metric import Metric
+from verl.utils.distributed.device import get_device_id
+from verl.utils.logger.metric import Metric
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelBase

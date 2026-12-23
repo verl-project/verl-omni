@@ -23,7 +23,7 @@ import ray
 import torch
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TrainingWorkerConfig
 
 from verl_omni.pipelines.utils import build_scheduler
@@ -89,7 +89,7 @@ def create_training_config(
     tokenizer_path = os.path.join(path, "tokenizer")
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     model_overrides = [
         "path=" + path,

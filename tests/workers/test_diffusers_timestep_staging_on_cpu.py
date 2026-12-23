@@ -24,8 +24,8 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import FSDPEngineConfig
 
 import verl_omni

@@ -25,6 +25,7 @@ from verl import DataProto
 from verl.single_controller.base.worker import DispatchInfo
 
 import verl_omni
+from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 
 
 def make_nft_trainer():
@@ -62,9 +63,14 @@ def test_nft_initializes_old_adapter_before_first_weight_sync(monkeypatch):
         sleep_replicas=lambda: None, update_weights=lambda step: events.append("sync")
     )
     trainer.resource_pool_manager = SimpleNamespace(create_resource_pool=lambda: None, resource_pool_dict={})
+
+    def init_dataloader():
+        # trainer.total_training_steps is null in the composed config, so the budget awaits the data actor.
+        trainer.val_dataset = []
+        trainer.steps_per_epoch = trainer.total_training_steps = None
+
     for method in (
         "_init_tokenizer",
-        "_init_dataloader",
         "_init_dump_executor",
         "_init_resource_pool_mgr",
         "_normalize_dynamic_bsz_config",
@@ -72,12 +78,22 @@ def test_nft_initializes_old_adapter_before_first_weight_sync(monkeypatch):
         "_init_online_rollout_stack",
     ):
         monkeypatch.setattr(trainer, method, MagicMock())
+    monkeypatch.setattr(trainer, "_init_dataloader", init_dataloader)
+    monkeypatch.setattr(trainer, "get_llm_client", lambda: "llm_client")
+    monkeypatch.setattr(trainer, "get_reward_handles", lambda: None)
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value, **kwargs: value)
+    dataset_info = {"steps_per_epoch": 2, "train_dataset_size": 4}
+    actor = SimpleNamespace(
+        get_train_dataloader_info=SimpleNamespace(remote=lambda: dataset_info),
+        init_agent_loop_manager=SimpleNamespace(remote=lambda **kwargs: dataset_info),
+    )
     monkeypatch.setattr(trainer, "_load_checkpoint", lambda: events.append("load"))
 
-    trainer.init()
+    trainer.init(streaming_dataloader=actor)
 
     trainer.actor_rollout_wg.copy_adapter.assert_called_once_with(source="default", target="old")
     assert events == ["copy", "load", "sync"]
+    assert trainer.total_training_steps == dataset_info["steps_per_epoch"] * trainer.config.trainer.total_epochs
 
 
 @pytest.mark.parametrize("step,refresh", [(1, None), (2, "copy"), (76, "ema")])

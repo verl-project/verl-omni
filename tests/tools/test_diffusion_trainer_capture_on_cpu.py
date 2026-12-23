@@ -127,7 +127,8 @@ def hooks(monkeypatch, tmp_path):
     modules = {
         "verl": ModuleType("verl"),
         "verl.utils": ModuleType("verl.utils"),
-        "verl.utils.tensordict_utils": ModuleType("verl.utils.tensordict_utils"),
+        "verl.utils.tensor": ModuleType("verl.utils.tensor"),
+        "verl.utils.tensor.tensordict_utils": ModuleType("verl.utils.tensor.tensordict_utils"),
         "verl_omni": ModuleType("verl_omni"),
         "verl_omni.trainer": ModuleType("verl_omni.trainer"),
         "verl_omni.trainer.diffusion": ModuleType("verl_omni.trainer.diffusion"),
@@ -144,6 +145,7 @@ def hooks(monkeypatch, tmp_path):
     package_names = {
         "verl",
         "verl.utils",
+        "verl.utils.tensor",
         "verl_omni",
         "verl_omni.trainer",
         "verl_omni.trainer.diffusion",
@@ -157,8 +159,8 @@ def hooks(monkeypatch, tmp_path):
         if name in package_names:
             module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
-    modules["verl.utils"].tensordict_utils = modules["verl.utils.tensordict_utils"]
-    modules["verl.utils.tensordict_utils"].get_non_tensor_data = get_non_tensor_data
+    modules["verl.utils.tensor"].tensordict_utils = modules["verl.utils.tensor.tensordict_utils"]
+    modules["verl.utils.tensor.tensordict_utils"].get_non_tensor_data = get_non_tensor_data
     trainer_module = modules["verl_omni.trainer.diffusion.v1.trainer_base"]
     trainer_module.PolicyGradientDiffusionTrainerV1 = PolicyGradientDiffusionTrainerV1
     engine_module = modules["verl_omni.workers.engine.fsdp.diffusers_impl"]
@@ -417,7 +419,7 @@ def test_native_dataproto_to_tensordict_metadata_transport():
     if importlib.util.find_spec("verl") is None:
         pytest.skip("optional verl package is unavailable")
     from verl import DataProto
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
 

@@ -21,7 +21,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, PREVIEW_ARTIFACT, PRIMARY_ARTIFACT
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_METADATA_FIELDS

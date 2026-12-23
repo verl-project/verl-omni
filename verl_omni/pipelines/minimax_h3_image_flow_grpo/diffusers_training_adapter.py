@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import (
     minimax_h3_image_pdd_grid,

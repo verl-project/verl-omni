@@ -31,7 +31,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
 from verl_omni.trainer.diffusion.distillation.tdm import (
@@ -2665,7 +2665,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
             problems.append(
-                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "trainer.v1.trainer_mode must not be separate_async (its data actor can serve rollouts of an "
                 "older policy than the old adapter that recomputes v_old)"
             )
         return problems

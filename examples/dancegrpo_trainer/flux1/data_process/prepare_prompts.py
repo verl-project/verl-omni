@@ -18,7 +18,7 @@ import argparse
 import os
 
 import pandas as pd
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 
 def _load_prompts(path: str) -> list[str]:

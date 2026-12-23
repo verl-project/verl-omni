@@ -40,7 +40,7 @@ from hydra import compose, initialize_config_dir
 from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from verl import DataProto
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager
 from verl_omni.reward_loop.reward_manager.visual import _sampling_params_from_rollout

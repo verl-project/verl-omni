@@ -120,7 +120,7 @@ def test_gspo_npu_e2e_smoke_mirrors_gpu_recipe():
         "reward.reward_manager.source=register",
         "++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.compilation_config.cudagraph_mode=PIECEWISE",
         "+actor_rollout_ref.model.override_config.attn_implementation=sdpa",
-        "actor_rollout_ref.model.use_remove_padding=false",
+        "actor_rollout_ref.model.use_remove_padding=true",
         "--head-dim 128",
     )
     assert all(setting in smoke for setting in required_settings)

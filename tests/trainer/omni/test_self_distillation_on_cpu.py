@@ -26,9 +26,9 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.trainer.distillation import distillation_loss
 from verl.trainer.ppo.utils import Role
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
 from verl_omni.trainer.distillation.self_distillation import (
@@ -1027,7 +1027,6 @@ class TestSelfDistillationTrainerWiring:
         trainer = OmniPPOTrainerSeparateAsync.__new__(OmniPPOTrainerSeparateAsync)
         trainer.tokenizer = tok
         trainer.processor = None
-        trainer.standalone_server_manager = object()
         trainer.config = OmegaConf.create(
             {
                 "data": {"mm_processor_kwargs": {}},
@@ -1080,8 +1079,8 @@ class TestSelfDistillationTrainerWiring:
             trainer._init_teacher_loop_manager()
 
         # Policy self-distillation on separate_async must request the base LLMServerClient
-        # (not FullyAsyncLLMServerClient) from standalone_server_manager so prompt_ids/prompt_logprobs survive.
-        from verl.workers.rollout.llm_server import LLMServerClient
+        # (not FullyAsyncLLMServerClient) so prompt_ids/prompt_logprobs survive.
+        from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
         from verl.workers.rollout.replica import TokenOutput
 
         trainer.config = OmegaConf.create(
@@ -1144,21 +1143,16 @@ class TestSelfDistillationTrainerWiring:
         real_client._acquire_server = _acquire
         real_client._release_server = _release
 
-        client_cls_calls: list[object] = []
-
-        class _FakeStandaloneManager:
-            def get_client(self, client_cls=None, **kwargs):
-                client_cls_calls.append(client_cls)
-                return real_client
-
-        trainer.standalone_server_manager = _FakeStandaloneManager()
+        trainer.llm_server_manager = object()
         metrics: dict[str, float] = {}
         with (
+            patch.object(LLMServerManager, "build_client", return_value=real_client) as build_client,
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_get", return_value=tq_data),
             patch("verl_omni.trainer.omni.trainer_base.tq.kv_batch_put", return_value=batch),
         ):
             trainer._compute_self_teacher_log_probs(batch, metrics)
-        assert client_cls_calls == [None]
+        # The base client is built on the rollout manager without a FullyAsync client_cls.
+        build_client.assert_called_once_with(trainer.llm_server_manager, trainer.config)
         assert metrics["self_distillation/valid_ratio"] == pytest.approx(1.0)
         assert metrics["self_distillation/source_reference_ratio"] == pytest.approx(1.0)
 
@@ -1217,14 +1211,22 @@ class TestSelfDistillationTrainerWiring:
         assert _run_update(fallback_to_pg=True)["distillation_only"] is False
         assert _run_update(fallback_to_pg=False)["distillation_only"] is True
 
-    def test_omni_task_runner_v1_hides_distillation_from_agent_loop(self):
+    def test_omni_task_runner_v1_hides_distillation_from_the_data_actor(self):
+        """The data actor builds the agent loop manager from the config it is created with."""
         seen_configs: list[object] = []
 
-        class _FakeAgentLoopManager:
-            @classmethod
-            def create(cls, *, config, llm_client, teacher_client, reward_loop_worker_handles):
-                seen_configs.append(config)
-                return SimpleNamespace(config=config)
+        node_id = "a1" * 28  # ray.NodeID.from_hex: the node-affinity strategy validates the hex length
+        node = SimpleNamespace(get_node_id=lambda: node_id)
+
+        class _FakeActor:
+            @staticmethod
+            def options(**kwargs):
+                return _FakeActor
+
+            @staticmethod
+            def remote(**kwargs):
+                seen_configs.append(kwargs["config"])
+                return "actor"
 
         runner_cls = OmniTaskRunnerV1.__ray_metadata__.modified_class
         runner = runner_cls.__new__(runner_cls)
@@ -1234,17 +1236,24 @@ class TestSelfDistillationTrainerWiring:
                 "distillation": {"enabled": True, "self_teacher": {"enabled": True}},
             }
         )
-        runner.trainer = SimpleNamespace(
-            get_llm_client=lambda: "llm",
-            get_teacher_client=lambda: None,
-            get_reward_handles=lambda: None,
-        )
-        with patch("verl.trainer.ppo.v1.AgentLoopManagerTQ", _FakeAgentLoopManager):
-            runner.init_agent_loop_manager()
+        runner.trainer = SimpleNamespace(tokenizer=None, processor=None, filter_groups_metric=None)
+        with (
+            patch(
+                "verl_omni.trainer.omni.streaming_dataloader.create_omni_streaming_dataloader_actor_cls",
+                lambda config: _FakeActor,
+            ),
+            patch(
+                "verl_omni.trainer.main_omni.ray.get_runtime_context",
+                lambda: node,
+            ),
+        ):
+            runner.init_streaming_dataloader()
 
         assert len(seen_configs) == 1
+        # DIFF vs upstream: verl AgentLoop gates external teacher lookup on distillation.enabled alone.
         assert seen_configs[0].distillation.enabled is False
         assert runner.config.distillation.enabled is True
+        assert runner.streaming_dataloader == "actor"
 
     def test_summarize_metrics_empty_batch(self):
         assert summarize_self_distillation_metrics([]) == {}
@@ -1450,12 +1459,11 @@ class TestSelfDistillationTrainerWiring:
                 distillation_loss=OmniDistillationLossConfig(loss_mode="forward_kl_topk", topk=2),
                 self_teacher=SelfDistillationConfig(enabled=True, mode="sdpo", teacher_source=teacher_source),
             )
-            trainer.standalone_server_manager = object() if is_separate_async else None
             trainer.reward_loop_manager = SimpleNamespace(
                 reward_loop_worker_handles=None if colocated_rm else ["rm_worker"]
             )
             batch = KVBatchMeta(keys=["k0"], tags=[{}], partition_id="train")
-            trainer.replay_buffer = SimpleNamespace(sample=lambda **kw: (batch, {}))
+            trainer.streaming_dataloader = SimpleNamespace(sample=SimpleNamespace(remote=lambda *args: (batch, {}, 0)))
             trainer.on_sample_begin = lambda: events.append("sample_begin")
             trainer.on_sample_end = lambda: events.append("sample_end")
             trainer._compute_reward_colocate = lambda b, metrics: events.append("reward") or b
@@ -1487,7 +1495,8 @@ class TestSelfDistillationTrainerWiring:
             OmniPPOTrainerSync, colocated_rm=True, is_separate_async=False, teacher_source="ema"
         )
         ema_metrics: dict[str, float] = {}
-        t_ema._step_once(ema_metrics, {}, sample_batch_size=1)
+        with patch("ray.get", lambda value, **kwargs: value):  # the actor-handle fake returns plain values
+            t_ema._step_once(ema_metrics, {}, sample_batch_size=1)
         assert ev_ema == [
             "sample_begin",
             "sample_end",
@@ -1503,7 +1512,8 @@ class TestSelfDistillationTrainerWiring:
         t_async, ev_async = _make_trainer(
             OmniPPOTrainerSeparateAsync, colocated_rm=False, is_separate_async=True, teacher_source="policy"
         )
-        t_async._step_once({}, {}, sample_batch_size=1)
+        with patch("ray.get", lambda value, **kwargs: value):
+            t_async._step_once({}, {}, sample_batch_size=1)
         assert ev_async == ["sample_begin", "sample_end", "self_teacher:asleep=False", "update_actor"]
 
     def test_post_tokenization_budget_overshoot_shrinks_or_falls_back(self):

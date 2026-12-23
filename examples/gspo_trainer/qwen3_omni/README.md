@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/18/2026
+Last updated: 12/22/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -103,10 +103,13 @@ only the AudioMCQ recipe overrides, and the toy adds its small-model overrides.
 `OmniMegatronEngine` follows verl's Megatron LM forward flow and selects its
 model-specific config preparation and forward through the registered pipeline
 adapter. The Qwen3-Omni pipeline owns the support checks, config mapping and
-explicit BSHD model call that passes audio tensors and lets the Thinker build M-RoPE.
-It uses BSHD, PP1 and CP1;
-the development audio bridge does not implement packed sequences, dynamic
-micro-batching is disabled, and MTP, dynamic CP and router replay are rejected.
+explicit packed THD model call that passes audio tensors and lets the Thinker build M-RoPE.
+It requires `use_remove_padding=true` and runs PP1 and CP1; dynamic micro-batching
+is disabled, and MTP, fused kernels, dynamic CP and router replay are rejected.
+The Thinker receives the dense `[batch, seq]` ids and keep mask that verl's THD
+path builds for VLMs, padded to the `packed_seq_params` handed to the model.
+Megatron-Bridge's Qwen3-Omni Thinker raises on `packed_seq_params` until its
+packed-sequence forward lands, so GPU runs need that Bridge change.
 Optimizer, old-policy snapshots, losses and weight export remain
 upstream implementations.
 An engine-private config view exposes the nested Thinker text dimensions to
@@ -155,6 +158,9 @@ from a clean checkout:
 2. verl #7901, or an equivalent replacement for closed verl #7767, must land
    with regression coverage for equal-length multimodal position IDs, followed
    by the same verl pin bump here.
+3. Megatron-Bridge's Qwen3-Omni Thinker forward must accept `packed_seq_params`:
+   v0.6.2 and main raise `NotImplementedError` for it, so the packed THD call
+   above stops at the first model forward on those releases.
 
 The 150-step acceptance run used the development dependency overrides described
 above; it validates this integration path but is not evidence that the public
@@ -436,9 +442,9 @@ continue from the tokens already produced.
 Use it when long-tail completions leave GPUs idle in `omni_sync` but a separate
 rollout pool is not available.
 
-`trainer.v1.colocate_async.num_warmup_batches` is the number of prompt batches
-submitted before the first update. This launcher sets it to 2, so training
-starts with that prefetch window already in flight.
+`trainer.v1.colocate_async.watermark_batches` is the target in-flight session inventory,
+in train batches: the actor refills the queue up to it before the first update. This
+launcher sets it to 2, so training starts with that prefetch window already in flight.
 
 Two rollout overrides are deliberate for this mode:
 
@@ -454,7 +460,7 @@ Two rollout overrides are deliberate for this mode:
 The [standalone Geo3K launcher](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh)
 reuses `verl_omni/trainer/config/omni_megatron_trainer.yaml` and the existing
 Qwen3-Omni Megatron adapter. It trains the Thinker language model with frozen
-vision/audio towers. The dependency prerequisites and BSHD/PP1/CP1 limitations
+vision/audio towers. The dependency prerequisites and packed THD/PP1/CP1 limitations
 in the AudioMCQ section also apply.
 
 Prepare [Geometry3K](https://huggingface.co/datasets/hiyouga/geometry3k) with the
@@ -475,7 +481,7 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_asy
 Defaults use eight GPUs: four TP4/EP4 actor GPUs and four TP4 rollout GPUs,
 GRPO advantages with GSPO clipping (`0.0003`/`0.0004`), LR `1e-6`, and 16 prompts
 with 8 samples each. Prompt/response limits are 1024/3072 tokens; old-policy and
-actor microbatches are both one. Dynamic batching, remove padding, reference KL
+actor microbatches are both one. Dynamic batching, reference KL
 and LR warmup are disabled. Precision-aware optimization offloads FP32 optimizer
 states to CPU; the trajectory-lag threshold is one. The launcher requests 150
 updates, full validation before training and every 10 updates, and no checkpoints.

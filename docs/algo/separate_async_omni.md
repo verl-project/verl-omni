@@ -1,7 +1,7 @@
 (separate_async_omni)=
 # Separate-Async RL Training for Omni AR Models
 
-Last updated: 12/18/2026
+Last updated: 12/22/2026
 
 `trainer.v1.trainer_mode=omni_separate_async` runs training and rollout on
 separate GPU pools for omni AR models (Qwen3-Omni thinker, MiniCPM-o 4.5
@@ -117,7 +117,7 @@ Full-parameter Megatron uses the same
 bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh
 ```
 
-That launcher is Thinker-only, BSHD, PP=CP=1, AudioMCQ. It is experimental and
+That launcher is Thinker-only, packed THD, PP=CP=1, AudioMCQ. It is experimental and
 not clean-checkout reproducible yet; see
 [`examples/gspo_trainer/qwen3_omni/README.md`](../examples/qwen3_omni/gspo_trainer_qwen3_omni.md).
 The same trainer mode also has an image+audio AVQA Megatron launcher using
@@ -127,7 +127,7 @@ FSDP LoRA remains the default. Key overrides:
 
 | knob | default | meaning |
 |---|---|---|
-| `trainer.v1.separate_async.num_warmup_batches` | 1 | prompt batches submitted before the first step |
+| `trainer.v1.separate_async.watermark_batches` | 2 | target in-flight session inventory, in train batches |
 | `trainer.v1.separate_async.parameter_sync_step` | 4 | push weights to standalone replicas every N steps |
 | `actor_rollout_ref.rollout.checkpoint_engine.backend` | — | must be non-naive (`nccl`, `nixl`, `mooncake`, `omni_delta_sharded`) |
 | `trainer.v1.separate_async.hybrid_rollout.enable_switch` | false | lend colocated trainer GPUs to generation when the replay buffer is short |

@@ -33,9 +33,9 @@ import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopManager
+from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 
 from ..utils.gpu_test_topology import empty_gpu_cache, resolve_diffusion_agent_loop_gpu_topology
 
@@ -214,6 +214,7 @@ def init_config() -> DictConfig:
         attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
         config.actor_rollout_ref.model.attn_backend = attn_backend
         config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+        OmegaConf.resolve(config)
 
         yield config
 
@@ -233,9 +234,10 @@ def test_single_turn(init_config, agent_reward_loop: bool):
     try:
         dit_reward_handle = _FakeRewardLoopWorkerHandle()
         llm_server_manager = LLMServerManager.create(config=init_config)
+        ray.get(llm_server_manager.init_standalone_pool.remote(config=init_config))
         agent_loop_manager = CompositeAgentLoopManager.create(
             config=init_config,
-            llm_client=llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(llm_server_manager, init_config),
             reward_loop_worker_handles=[dit_reward_handle] if agent_reward_loop else None,
         )
 

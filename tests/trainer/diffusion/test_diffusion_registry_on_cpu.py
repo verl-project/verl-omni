@@ -202,7 +202,7 @@ class TestDiffusionLossRegistry(unittest.TestCase):
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
         from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig

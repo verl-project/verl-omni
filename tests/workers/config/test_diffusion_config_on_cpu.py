@@ -43,7 +43,7 @@ def test_requested_artifacts_are_available_in_rollout_validation_and_model_confi
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     config_dir = str(Path(__file__).resolve().parents[3] / "verl_omni/trainer/config")
     with initialize_config_dir(config_dir=config_dir, version_base=None):
@@ -345,7 +345,7 @@ class TestDiffusionModelConfigPolicyAdapters:
         from unittest.mock import patch
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -375,7 +375,7 @@ class TestDiffusionModelConfigPolicyAdapters:
         from unittest.mock import patch
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -409,7 +409,7 @@ class TestDiffusionModelConfigPolicyAdapters:
 
         from hydra import compose, initialize_config_dir
         from hydra.errors import InstantiationException
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -441,7 +441,7 @@ class TestDiffusionRolloutConfigHydra:
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -477,7 +477,7 @@ class TestFSDPDiffusionActorConfig:
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -504,7 +504,7 @@ class TestFSDPDiffusionActorConfig:
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 
@@ -524,7 +524,7 @@ class TestFSDPDiffusionActorConfig:
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
 

@@ -23,7 +23,7 @@ pytest.importorskip("cachetools")
 pytest.importorskip("vllm")
 
 from verl.utils.dataset.rl_dataset import RLHFDataset
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 from verl_omni.utils.dataset.omni_rl_datasets import QwenOmniRLHFDataset
 

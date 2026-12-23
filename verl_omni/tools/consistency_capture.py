@@ -136,7 +136,7 @@ def install_trainer_capture() -> None:
     if not os.environ.get("DIFFUSION_CAPTURE_DIR"):
         return
 
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
     from verl_omni.workers.engine.fsdp.diffusers_impl import DiffusersFSDPEngine, PPODiffusersFSDPEngine

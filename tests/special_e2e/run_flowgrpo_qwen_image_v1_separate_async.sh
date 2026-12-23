@@ -40,14 +40,15 @@ TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-2}
 CKPT_BACKEND=${CKPT_BACKEND:-nccl}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
 
-# Fully on-policy knobs so the short smoke finishes without waiting on
-# off-policy backlog (sync_compatible pauses standalone during actor update).
-NUM_WARMUP_BATCHES=${NUM_WARMUP_BATCHES:-0}
+# Strictly on-policy: drop stale trajectories rather than wait, over the smallest
+# in-flight watermark verl's async data actor accepts.
+NUM_WARMUP_BATCHES=${NUM_WARMUP_BATCHES:-1}
 PARAMETER_SYNC_STEP=${PARAMETER_SYNC_STEP:-2}
 MAX_OFF_POLICY_THRESHOLD=${MAX_OFF_POLICY_THRESHOLD:-1}
 MAX_OFF_POLICY_STRATEGY=${MAX_OFF_POLICY_STRATEGY:-drop}
 ENABLE_SWITCH=${ENABLE_SWITCH:-0}
-SYNC_COMPATIBLE=${SYNC_COMPATIBLE:-$((1 - ENABLE_SWITCH))}
+# sync_compatible=true requires num_warmup_batches=0, which verl's watermark check rejects.
+SYNC_COMPATIBLE=${SYNC_COMPATIBLE:-0}
 enable_switch=false
 if [[ "${ENABLE_SWITCH}" == "1" ]]; then
     enable_switch=true
@@ -94,7 +95,7 @@ except Exception as e:
     # are mutually exclusive, so probe the HCCL module before failing.
     if backend == "nccl":
         try:
-            from verl.utils.device import is_torch_npu_available
+            from verl.utils.distributed.device import is_torch_npu_available
 
             if is_torch_npu_available(check_device=True):
                 importlib.import_module("verl.checkpoint_engine.hccl_checkpoint_engine")

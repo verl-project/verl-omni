@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Experiment-tracking helpers layered on verl.utils.tracking."""
+"""Experiment-tracking helpers layered on verl.utils.logger.tracking."""
 
 import logging
 import os

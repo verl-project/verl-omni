@@ -1,16 +1,17 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
-"""Omni Megatron engine using pipeline-selected BSHD model forwards."""
+"""Omni Megatron engine using pipeline-selected packed THD model forwards."""
 
 from functools import partial
 
 import torch
-import verl.utils.torch_functional as verl_F
-from verl.utils import tensordict_utils as tu
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.device import get_device_id
+from verl.utils.distributed.device import get_device_id
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 from verl.workers.utils.losses import ppo_loss
 
 from verl_omni.pipelines.model_base import OmniModelBase
@@ -43,28 +44,33 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
         return super().postprocess_micro_batch_func(output, data, forward_only, loss_function, local_cp_size)
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
-        """Use verl's non-fused LM flow, selecting Omni's direct BSHD model call."""
+        """Use verl's non-fused LM flow, selecting Omni's direct packed THD model call."""
         batch = next(batch_iter).to(get_device_id())
         use_fused_kernels = tu.get_non_tensor_data(
             batch, key="use_fused_kernels", default=self.engine_config.use_fused_kernels
         )
         if use_fused_kernels:
-            raise ValueError("Omni Megatron BSHD forward does not support per-batch fused kernels.")
-        if tu.get_non_tensor_data(batch, key="local_cp_size", default=None) is not None:
-            raise ValueError("Omni Megatron BSHD forward does not support dynamic CP.")
+            raise ValueError("Qwen3-Omni Megatron does not support fused kernels.")
+        local_cp_size = tu.get_non_tensor_data(batch, key="local_cp_size", default=None)
+        if local_cp_size is not None:
+            raise ValueError("Qwen3-Omni Megatron does not support dynamic CP.")
 
         calculate_entropy = tu.get_non_tensor_data(batch, key="calculate_entropy", default=False)
         calculate_sum_pi_squared = tu.get_non_tensor_data(batch, key="calculate_sum_pi_squared", default=False)
         distillation_use_topk = tu.get_non_tensor_data(batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(batch, key="distillation_only", default=False)
+        score_centering = tu.get_non_tensor_data(batch, key="score_centering", default=False)
         pad_mode = tu.get_non_tensor_data(batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         if pad_mode != DatasetPadMode.NO_PADDING:
             raise NotImplementedError(f"Pad mode {pad_mode} is not supported for megatron engine")
+        pad_to_length_bucket = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None
 
         model_inputs = self.prepare_model_inputs(batch)
         input_ids = model_inputs["input_ids"]
         attention_mask = model_inputs["attention_mask"]
         loss_mask = model_inputs["loss_mask"]
+        cp_layout = self._get_context_parallel_layout(unwrap_model(model))
+
         temperature = batch["temperature"]
         if not isinstance(temperature, torch.Tensor):
             temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
@@ -78,9 +84,13 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
             calculate_entropy=calculate_entropy,
             distillation_use_topk=distillation_use_topk,
             distillation_only=distillation_only,
+            score_centering=score_centering,
             logits_processor_func=logits_processor_func,
             batch=batch,
-            data_format="bshd",
+            data_format="thd",
+            pad_to_length_bucket=pad_to_length_bucket,
+            cp_layout=cp_layout,
+            local_cp_size=local_cp_size,
         )
         response_attention_mask = None
         if attention_mask is not None and not loss_mask.is_nested:
@@ -96,8 +106,9 @@ class OmniMegatronEngine(MegatronEngineWithLMHead):
                 "loss_mask": loss_mask,
                 "response_attention_mask": response_attention_mask,
             },
-            vision_model=hasattr(self.model_config.hf_config, "vision_config"),
             pad_token_id=self.model_config.tokenizer.pad_token_id,
-            forced_max_seqlen=tu.get_non_tensor_data(batch, key="forced_max_seqlen", default=None),
+            local_cp_size=local_cp_size,
+            pad_to_length_bucket=pad_to_length_bucket,
+            cp_layout=cp_layout,
         )
-        return output, partial(postprocess_micro_batch_func, data=batch, local_cp_size=None)
+        return output, partial(postprocess_micro_batch_func, data=batch, local_cp_size=local_cp_size)
