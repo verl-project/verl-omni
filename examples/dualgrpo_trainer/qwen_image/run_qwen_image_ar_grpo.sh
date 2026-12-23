@@ -95,6 +95,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.max_num_seqs=${MAX_NUM_SEQS} \
     reward.num_workers=1 \
     reward.reward_model.enable=False \
+    reward.accelerator_workers.enabled=True \
     reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
     reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \

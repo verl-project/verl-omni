@@ -131,7 +131,7 @@ bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
 
 `data.train_files` and `data.val_files` are `$WORKSPACE/data/r2i_bench/qwen_image/{train,test}.parquet`.
 
-`reward.reward_functions.ar.device` defaults to `cuda:4` on the async script, matching a 4-GPU actor pool followed by the reward pool. If you change the actor pool size, point that device at a GPU in the reward pool. The AR-only baseline shares actor GPUs and uses PickScore on `cuda:0`.
+`reward.reward_functions.ar.device` defaults to `cuda:4` on the async script, matching a 4-GPU actor pool followed by the reward pool. If you change the actor pool size, point that device at a GPU in the reward pool. The AR-only baseline shares actor GPUs, sets `reward.accelerator_workers.enabled=True` so PickScore workers reserve a colocated accelerator bundle, and uses worker-local `cuda:0`.
 
 ### Shared trainer settings
 
@@ -223,5 +223,5 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 | Variant | Script | Default GPUs | Notes |
 | --- | --- | --- | --- |
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
-| AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). PickScore on `cuda:0` with weight `1.0`, AR lr `2e-6`. |
+| AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). Accelerator reward workers + PickScore on worker-local `cuda:0` with weight `1.0`, AR lr `2e-6`. |
 | LoRA (experimental) | async or AR-only script + overrides | same as base script | No dedicated launcher. See [LoRA](#lora). `lora.merge=True`, AR lr `2e-6`. |

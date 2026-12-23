@@ -18,8 +18,9 @@ Two launch modes share that rollout shape:
   `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh`.
 - **AR-only baseline.** `actor_rollout_ref.model.freeze_diffusion=True` keeps the
   DiT frozen; only the text-encoder rewriter is updated, and scoring is
-  PickScore-only (`reward.reward_functions.ar.weight=1.0`). Launcher:
-  `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh`.
+  PickScore-only (`reward.reward_functions.ar.weight=1.0`) on colocated
+  accelerator reward workers (`reward.accelerator_workers.enabled=True`).
+  Launcher: `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh`.
 
 ## Registration
 
