@@ -165,7 +165,7 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
                 "critic": {},
                 "algorithm": {"sample_source": "online", "trainer_type": "policy_gradient"},
                 "reward": {"reward_model": {"enable": False, "rollout": {"full_determinism": False, "seed": 42}}},
-                "trainer": {},
+                "trainer": {"resume_mode": "disable"},
                 "ray_kwargs": {"ray_init": {}},
             }
         )
