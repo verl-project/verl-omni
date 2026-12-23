@@ -70,13 +70,10 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import contextlib
-import fcntl
 import json
 import os
 import shutil
 import tempfile
-import uuid
 from pathlib import Path
 
 import torch
@@ -85,6 +82,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration, Qwen3VLTextConfig, Qwen3VLVisionConfig
+
+try:
+    from tests.special_e2e.checkpoint_publish import publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import publish_checkpoint_atomically
 
 _HF_TINY_REPO = "tiny-random/minimax-h3"
 _HF_TINY_REVISION = "9018dbdcdb02a427905537035e8431c4a738d7c0"
@@ -764,16 +766,27 @@ def ensure_tiny_minimax_h3_checkpoint(
         print(f"tiny MiniMax-H3 checkpoint already present at {output}", flush=True)
         return str(output)
 
-    if offline:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-            staging = Path(tmp)
-            _write_offline_source(staging)
-            built = staging / "checkpoint"
-            _assemble_checkpoint(built, staging)
-            _publish_offline_checkpoint(built, output)
-    else:
-        _assemble_checkpoint(output, _download_hf_tiny(hf_cache_dir))
+    hf_root = None if offline else _download_hf_tiny(hf_cache_dir)
+
+    def _populate(staged_dir: Path) -> None:
+        if offline:
+            with tempfile.TemporaryDirectory(dir=staged_dir.parent) as source_tmp:
+                source_root = Path(source_tmp)
+                _write_offline_source(source_root)
+                _assemble_checkpoint(staged_dir, source_root)
+        else:
+            assert hf_root is not None
+            _assemble_checkpoint(staged_dir, hf_root)
+
+    publish_checkpoint_atomically(
+        output,
+        _populate,
+        is_complete=lambda path: _checkpoint_is_complete(path, offline=offline),
+        force=not skip_if_exists,
+        allow_in_place_update=not (offline and skip_if_exists)
+        or _is_builder_checkpoint_metadata(output / "tiny_checkpoint.json"),
+        publish_last=("FL2VA/model_index.json", "Ref2VA/model_index.json", "tiny_checkpoint.json"),
+    )
     print(f"self-contained tiny MiniMax-H3 checkpoint assembled at {output}", flush=True)
     return str(output)
 
@@ -787,43 +800,12 @@ def _is_builder_checkpoint_metadata(path: Path) -> bool:
     return isinstance(metadata, dict) and isinstance(metadata.get("format_version"), int)
 
 
-@contextlib.contextmanager
-def _publish_lock(output: Path):
-    """Hold an exclusive lock next to ``output`` so builders revalidate and publish one at a time."""
-    lock_path = output.with_name(output.name + ".lock")
-    with open(lock_path, "w") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file, fcntl.LOCK_UN)
-
-
-def _publish_offline_checkpoint(built: Path, output: Path) -> None:
-    """Install a freshly built checkpoint; never overwrite a complete or a foreign directory."""
-    with _publish_lock(output):
-        if _checkpoint_is_complete(output, offline=True):
-            return
-        try:
-            built.rename(output)
-        except OSError:
-            # A stale checkpoint this builder owns (older format or interrupted) is replaced.
-            if not _is_builder_checkpoint_metadata(output / "tiny_checkpoint.json"):
-                raise
-            quarantine = output.with_name(f"{output.name}.stale-{uuid.uuid4().hex[:8]}")
-            output.rename(quarantine)
-            built.rename(output)
-            shutil.rmtree(quarantine, ignore_errors=True)
-
-
 def _assemble_checkpoint(output: Path, hf_root: Path) -> None:
     source_qwen_config = Qwen3VLConfig.from_pretrained(
         hf_root / "text_encoder",
         local_files_only=True,
     )
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
+    output.mkdir(parents=True, exist_ok=True)
 
     _write_partition(
         output,

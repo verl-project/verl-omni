@@ -66,7 +66,8 @@ algorithm:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
 
-  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
+  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), composite_policy_gradient (DualGRPO, AR-only),
+  # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
 
   # Distillation method used when trainer_type is distillation; only tdm is implemented
@@ -264,9 +265,8 @@ trainer:
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
 
-  # Jointly train an AR text encoder with the diffusion DiT. When true,
-  # main_diffusion selects CompositePolicyGradientRayTrainer; keep false for
-  # diffusion-only runs.
+  # Deprecated alias. true maps to algorithm.trainer_type=composite_policy_gradient
+  # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
@@ -414,7 +414,7 @@ global_profiler:
   # Steps scheduled for static profiling (e.g. [1, 2, 5]). null disables static profiling.
   steps: null
 
-  # Optional step-time regression trigger (Diffusion V1 sync).
+  # Optional step-time regression trigger (Diffusion V1 sync and Omni V1 sync).
   # Reuses existing profiler tool, role, rank, and save_path settings with built-in defaults.
   perf_profiler_trigger:
 

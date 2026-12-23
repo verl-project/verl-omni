@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from veomni.distributed.offloading import (
     build_activation_offloading_context,
@@ -40,7 +41,6 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.model import convert_weight_keys
 from verl.utils.py_functional import append_to_dict
 from verl.utils.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
@@ -79,6 +79,9 @@ def _in_engine_parallel_state(method):
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
 
+    model_fwd_context = nullcontext()
+    model_bwd_context = nullcontext()
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -92,6 +95,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         if is_lora:
             _validate_veomni_lora_support(model_config)
 
+        self._adapter = DiffusionModelBase.get_class(model_config)
+        self._fp32_modules: set[str] = set()
+        self._adapter.validate_engine_config(engine_config)
         self.model_config = model_config
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
@@ -272,12 +278,14 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise ValueError(
                     "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
                 )
-            DiffusionModelBase.get_class(self.model_config).configure_veomni_lora(module.get_base_model())
+            self._adapter.configure_veomni_lora(module.get_base_model())
             pretty_print_trainable_parameters(module)
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)
             parallelize_kwargs = {"adapter_path": adapter_path, "is_peft_model": True}
 
+        base = module.get_base_model() if lora_config else module
+        self._fp32_modules = self._adapter.veomni_export_fp32_module_names(base)
         index_path = os.path.join(weights_path, "model.safetensors.index.json")
         if os.path.exists(index_path):
             from veomni.models.checkpoint import parse_fqn_to_index_mapping_from_json
@@ -348,6 +356,17 @@ class VeOmniDiffusionEngine(BaseEngine):
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             activation_gpu_limit=self.engine_config.activation_gpu_limit,
         )
+        if (
+            self.engine_config.enable_activation_offload
+            and self.model_config.enable_gradient_checkpointing
+            and not self.engine_config.enable_reentrant
+            and self.engine_config.activation_gpu_limit > 0
+        ):
+            logger.warning(
+                "veomni_config.activation_gpu_limit=%s has no effect when enable_gradient_checkpointing=True "
+                "and enable_reentrant=False; PyTorch non-reentrant checkpointing bypasses model_bwd_context.",
+                self.engine_config.activation_gpu_limit,
+            )
 
     def initialize(self):
         self._build_model_optimizer()
@@ -453,15 +472,17 @@ class VeOmniDiffusionEngine(BaseEngine):
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
         model_inputs, negative_model_inputs = self.prepare_model_inputs(micro_batch=micro_batch, step=step)
-        raw_output = forward_and_sample_previous_step(
-            module=self.module,
-            scheduler=self.scheduler,
-            model_config=self.model_config,
-            model_inputs=model_inputs,
-            negative_model_inputs=negative_model_inputs,
-            scheduler_inputs=micro_batch,
-            step=step,
-        )
+        fwd_ctx = nullcontext() if forward_only else self.model_fwd_context
+        with fwd_ctx:
+            raw_output = forward_and_sample_previous_step(
+                module=self.module,
+                scheduler=self.scheduler,
+                model_config=self.model_config,
+                model_inputs=model_inputs,
+                negative_model_inputs=negative_model_inputs,
+                scheduler_inputs=micro_batch,
+                step=step,
+            )
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
@@ -532,12 +553,19 @@ class VeOmniDiffusionEngine(BaseEngine):
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             with ctx:
                 for step in range(num_timesteps):
+                    # custom_save_on_cpu only lowers cur_gpu_ram_in_mb on unpack, so autograd branches that backward
+                    # never visits (e.g. log_prob in mean-only losses) would use up the budget across timesteps.
+                    for offload_ctx in (self.model_fwd_context, self.model_bwd_context):
+                        if hasattr(offload_ctx, "cur_gpu_ram_in_mb"):
+                            offload_ctx.cur_gpu_ram_in_mb = 0.0
+
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only, step=step
                     )
 
                     if not forward_only:
-                        loss.backward()
+                        with self.model_bwd_context:
+                            loss.backward()
                         if not return_model_output:
                             # Training consumers only need metrics; do not retain every timestep's latents.
                             meta_info.pop("model_output", None)
@@ -689,7 +717,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         return config.to_peft_dict()
 
     def _lora_per_tensor_param(self, base_sync_done: bool, adapter_name: str | None):
-        """Export adapter (or base) weights for a rollout LoRA sync, in PEFT on-disk key format."""
+        """Return PEFT adapter weights or base weights with original module paths for FP32 selection."""
         from veomni.lora.state_dict import get_lora_state_dict
 
         peft_model, lora_config = self._get_lora_model_and_config(adapter_name)
@@ -703,27 +731,37 @@ class VeOmniDiffusionEngine(BaseEngine):
                     f"adapter={adapter_name or 'default'!r}; the rollout would keep the previous policy."
                 )
         else:
-            # First sync ships base weights; strip the wrapper so keys match the plain transformer.
             params = {
-                name.replace(".base_layer", ""): param
-                for name, param in peft_model.get_base_model().state_dict().items()
-                if "lora_" not in name
+                name: param for name, param in peft_model.get_base_model().state_dict().items() if "lora_" not in name
             }
 
-        return convert_weight_keys(params, peft_model), lora_config.to_peft_dict()
+        return params, lora_config.to_peft_dict()
 
     def get_per_tensor_param(self, **kwargs):
         load_model_to_gpu(self.module, get_device_id())
 
         peft_config_dict = None
+        base_sync_done = kwargs.get("base_sync_done", False)
         if self._is_lora:
             params, peft_config_dict = self._lora_per_tensor_param(
-                base_sync_done=kwargs.get("base_sync_done", False),
+                base_sync_done=base_sync_done,
                 adapter_name=kwargs.get("adapter_name"),
             )
         else:
             params = self.module.state_dict()
-            params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+
+        module = getattr(self.module, "_fsdp_wrapped_module", self.module)
+
+        def export_keys(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            if self._is_lora and not base_sync_done:
+                weights = {name.replace(".base_layer.", "."): param for name, param in weights.items()}
+            return self._adapter.veomni_export_weight_keys(weights, module)
+
+        fp32_keys = set()
+        if self._fp32_modules:
+            projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
+            fp32_keys.update(export_keys(projections))
+        params = export_keys(params)
 
         if self._is_offload_param:
             offload_model_to_cpu(self.module)
@@ -733,10 +771,13 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         def param_generator():
             for name, param in params.items():
-                tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                tensor = tensor.to(device, non_blocking=True)
-                if tensor.is_floating_point() and tensor.dtype != export_dtype:
-                    tensor = tensor.to(export_dtype, non_blocking=True)
+                # Offloaded shards must return to the collective device before the gather.
+                tensor = param.to(device, non_blocking=True)
+                if isinstance(tensor, DTensor):
+                    tensor = tensor.full_tensor()
+                dtype = torch.float32 if name in fp32_keys else export_dtype
+                if tensor.is_floating_point() and tensor.dtype != dtype:
+                    tensor = tensor.to(dtype, non_blocking=True)
                 yield f"transformer.{name}", tensor
 
         return param_generator(), peft_config_dict
@@ -775,8 +816,11 @@ class EngineEvalModeCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, VeOmniDiffusionEngine)
-        if self.engine.engine_config.fsdp_size > 1 and hasattr(self.engine.module, "reshard"):
-            self.engine.module.reshard()
+        if self.engine._parallel_state.fsdp_enabled:
+            # FSDPModule.reshard() is non-recursive; reshard child blocks as well as root.
+            for module in self.engine.module.modules():
+                if isinstance(module, FSDPModule):
+                    module.reshard()
         super().__exit__(exc_type, exc_value, traceback)
 
 

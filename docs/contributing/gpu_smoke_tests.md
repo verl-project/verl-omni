@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/22/2026.
+Last updated: 12/23/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -249,16 +249,21 @@ of oversubscribing devices.
 
 ### Other CI workflows on PRs
 
-Several non-GPU workflows also run when a PR carries any label whose name
-contains `ci` (including the labels above):
+On pull requests, `.github/workflows/pr-ci.yml` runs `pr-lint.yml` and (when
+the diff matches `cpu_unit_tests.yml`'s `paths:` filter) a single
+`cpu_unit_tests.yml` pass before starting `gpu_smoke.yml` and `npu_smoke.yml`.
+Several standalone non-GPU workflows also run when a PR carries any label whose
+name contains `ci`:
 
 - `pre-commit.yml`
-- `cpu_unit_tests.yml`
 - `sanity.yml`
 - `doc.yml`
-- `check-pr-title.yml`
 
-So adding `ci-core` triggers both the core GPU smoke group and the CPU checks.
+`check-pr-format.yml` checks PR title and description automatically on every
+open pull request without a label.
+
+So adding `ci-core` runs lint, matching CPU unit tests, the core GPU smoke
+group, and the standalone CPU checks.
 
 ### Label auto-removal
 

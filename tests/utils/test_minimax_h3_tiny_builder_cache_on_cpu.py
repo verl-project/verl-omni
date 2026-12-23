@@ -99,71 +99,44 @@ def test_expanded_transformer_carries_its_rope_frequencies(tmp_path, builder, fr
     )
 
 
-def _fresh_build(root: Path) -> Path:
-    built = root / "staging" / "checkpoint"
-    built.mkdir(parents=True)
-    (built / "tiny_checkpoint.json").write_text(json.dumps({"format_version": 99}))
-    return built
+@pytest.mark.parametrize(
+    ("content", "owned"),
+    [
+        ('{"format_version": 6}', True),
+        ('{"format_version": "6"}', False),
+        ("{}", False),
+        ("not json", False),
+    ],
+)
+def test_builder_metadata_requires_an_integer_format_version(tmp_path, builder, content, owned):
+    marker = tmp_path / "tiny_checkpoint.json"
+    marker.write_text(content)
+
+    assert builder._is_builder_checkpoint_metadata(marker) is owned
+    assert builder._is_builder_checkpoint_metadata(tmp_path / "absent.json") is False
 
 
-def test_publish_installs_a_fresh_checkpoint(tmp_path, builder):
-    output = tmp_path / "out"
-    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
-
-    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {"format_version": 99}
-    assert not (tmp_path / "staging" / "checkpoint").exists()
-
-
-def test_publish_replaces_a_stale_checkpoint_the_builder_owns(tmp_path, builder):
-    output = tmp_path / "out"
-    output.mkdir()
-    (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": builder._CHECKPOINT_FORMAT_VERSION - 1}))
-    (output / "transformer").mkdir()
-    (output / "transformer" / "config.json").write_text("{}")
-
-    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
-
-    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {"format_version": 99}
-    assert not (output / "transformer").exists()
-    assert not output.with_name(output.name + ".stale").exists()
-
-
-def test_publish_keeps_a_complete_checkpoint_published_first(tmp_path, builder):
-    output = tmp_path / "out"
-    _write_checkpoint(output, builder._CHECKPOINT_FORMAT_VERSION, offline=True)
-    built = _fresh_build(tmp_path)
-
-    builder._publish_offline_checkpoint(built, output)
-
-    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {
-        "format_version": builder._CHECKPOINT_FORMAT_VERSION
-    }
-    assert built.exists()
-    assert (tmp_path / "out.lock").is_file()
-
-
-def test_publish_refuses_to_touch_a_foreign_directory(tmp_path, builder):
+@pytest.mark.parametrize(
+    ("marker", "in_place"),
+    [('{"format_version": 6}', True), ("not this builder's metadata", False), (None, False)],
+    ids=["owned-stale", "foreign-metadata", "no-metadata"],
+)
+def test_offline_publish_updates_in_place_only_a_directory_this_builder_owns(
+    monkeypatch, tmp_path, builder, marker, in_place
+):
     output = tmp_path / "out"
     output.mkdir()
-    (output / "keep.txt").write_text("user data")
-    (output / "tiny_checkpoint.json").write_text("not this builder's metadata")
+    if marker is not None:
+        (output / "tiny_checkpoint.json").write_text(marker)
+    calls = []
+    monkeypatch.setattr(
+        builder,
+        "publish_checkpoint_atomically",
+        lambda output_dir, populate, **kwargs: calls.append(kwargs) or output_dir,
+    )
 
-    with pytest.raises(OSError):
-        builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
+    builder.ensure_tiny_minimax_h3_checkpoint(str(output), offline=True)
 
-    assert (output / "keep.txt").read_text() == "user data"
-    assert (output / "tiny_checkpoint.json").read_text() == "not this builder's metadata"
-
-
-def test_publish_leaves_pre_existing_sibling_directories_alone(tmp_path, builder):
-    output = tmp_path / "out"
-    output.mkdir()
-    (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": builder._CHECKPOINT_FORMAT_VERSION - 1}))
-    unrelated = tmp_path / "out.stale"
-    unrelated.mkdir()
-    (unrelated / "keep.txt").write_text("user data")
-
-    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
-
-    assert (unrelated / "keep.txt").read_text() == "user data"
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith("out.stale-")]
+    assert len(calls) == 1
+    assert calls[0]["allow_in_place_update"] is in_place
+    assert calls[0]["force"] is False
