@@ -18,7 +18,7 @@ VARIANT=${VARIANT:-all}
 TASK=${TASK:-all}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-1}
 MODEL_ROOT=${MODEL_ROOT:-${HOME}/models/tiny-random}
-DATA_ROOT=${DATA_ROOT:-${HOME}/data/dummy_cosmos3_flowgrpo}
+DATA_ROOT=${DATA_ROOT:-}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.45}
 ATTN_BACKEND=${ATTN_BACKEND:-native}
 ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-TORCH_SDPA}
@@ -29,13 +29,31 @@ I2V_NUM_FRAMES=${I2V_NUM_FRAMES:-9}
 NUM_INFERENCE_STEPS=${NUM_INFERENCE_STEPS:-4}
 # V1 TransferQueue (9 CPUs) + 4-GPU colocated placement group (12 CPUs) + runner exceed 16 CPUs.
 RAY_NUM_CPUS=${RAY_NUM_CPUS:-40}
+STEP1_RATIO_TOL=${STEP1_RATIO_TOL:-0.05}
+STEP1_KL_TOL=${STEP1_KL_TOL:-0.05}
+STEP1_ROLLOUT_LOGPROB_DIFF_TOL=${STEP1_ROLLOUT_LOGPROB_DIFF_TOL:-0.05}
+STEP1_ROLLOUT_KL_TOL=${STEP1_ROLLOUT_KL_TOL:-0.05}
 
 EXTRA_ARGS=("$@")
 
-if (( NUM_GPUS <= 0 )); then
-    echo "NUM_GPUS must be a positive integer, got ${NUM_GPUS}" >&2
-    exit 1
-fi
+require_positive_int() {
+    local name="$1"
+    local value="$2"
+    if [[ ! "${value}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "${name} must be a canonical positive decimal integer, got '${value}'" >&2
+        exit 1
+    fi
+}
+
+require_positive_int "NUM_GPUS" "${NUM_GPUS}"
+require_positive_int "TOTAL_TRAIN_STEPS" "${TOTAL_TRAIN_STEPS}"
+require_positive_int "MAX_PROMPT_LENGTH" "${MAX_PROMPT_LENGTH}"
+require_positive_int "HEIGHT" "${HEIGHT}"
+require_positive_int "WIDTH" "${WIDTH}"
+require_positive_int "I2V_NUM_FRAMES" "${I2V_NUM_FRAMES}"
+require_positive_int "NUM_INFERENCE_STEPS" "${NUM_INFERENCE_STEPS}"
+require_positive_int "RAY_NUM_CPUS" "${RAY_NUM_CPUS}"
+
 if (( NUM_INFERENCE_STEPS < 4 )); then
     echo "NUM_INFERENCE_STEPS must be >= 4 for sde_window_range=[0,3], got ${NUM_INFERENCE_STEPS}" >&2
     exit 1
@@ -54,6 +72,35 @@ case "${TASK}" in
         exit 1
         ;;
 esac
+
+_TMP_PATHS=()
+cleanup_tmp_paths() {
+    if (( ${#_TMP_PATHS[@]} > 0 )); then
+        rm -rf -- "${_TMP_PATHS[@]}"
+    fi
+}
+trap cleanup_tmp_paths EXIT
+
+if [[ -z "${DATA_ROOT}" ]]; then
+    DATA_ROOT="$(mktemp -d)"
+    _TMP_PATHS+=("${DATA_ROOT}")
+fi
+
+effective_train_steps="${TOTAL_TRAIN_STEPS}"
+if (( ${#EXTRA_ARGS[@]} > 0 )); then
+    for arg in "${EXTRA_ARGS[@]}"; do
+        case "${arg}" in
+            trainer.total_training_steps=*|+trainer.total_training_steps=*|++trainer.total_training_steps=*)
+                effective_train_steps="${arg#*=}"
+                ;;
+        esac
+    done
+fi
+require_positive_int "trainer.total_training_steps" "${effective_train_steps}"
+expected_steps=()
+for ((step = 1; step <= effective_train_steps; step++)); do
+    expected_steps+=("${step}")
+done
 
 n_resp_per_prompt=2
 micro_bsz_per_gpu=1
@@ -101,7 +148,12 @@ run_case() {
     fi
 
     echo "===== Cosmos3 FlowGRPO smoke: variant=${variant}, task=${task}, num_gpus=${NUM_GPUS} ====="
-    python3 -m verl_omni.trainer.main_diffusion_v1 \
+    local metrics_file smoke_log
+    metrics_file="$(mktemp)"
+    smoke_log="$(mktemp)"
+    _TMP_PATHS+=("${metrics_file}" "${smoke_log}")
+
+    VERL_FILE_LOGGER_PATH="${metrics_file}" python3 -m verl_omni.trainer.main_diffusion_v1 \
         data.train_files="${data_dir}/train.parquet" \
         data.val_files="${data_dir}/test.parquet" \
         data.train_batch_size=${train_batch_size} \
@@ -171,7 +223,7 @@ run_case() {
         reward.reward_model.enable=False \
         reward.custom_reward_function.path="${reward_path}" \
         reward.custom_reward_function.name=compute_score \
-        trainer.logger=console \
+        trainer.logger='["console","file"]' \
         trainer.project_name=verl-test \
         trainer.experiment_name="flowgrpo-cosmos3-${variant}-${task}-v1-sync-e2e" \
         trainer.log_val_generations=0 \
@@ -186,7 +238,40 @@ run_case() {
         trainer.v1.trainer_mode=sync \
         trainer.v1.worker_side_trajectory=true \
         ray_kwargs.ray_init.num_cpus=${RAY_NUM_CPUS} \
-        "${EXTRA_ARGS[@]}"
+        ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH="${metrics_file}" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} 2>&1 | tee "${smoke_log}"
+
+    python3 "${REPO_ROOT}/tests/gpu_smoke/check_gpu_smoke_log.py" --log "${smoke_log}"
+    python3 "${REPO_ROOT}/tests/special_e2e/check_diffusion_numerical_health.py" \
+        --jsonl "${metrics_file}" \
+        --log "${smoke_log}" \
+        --steps "${expected_steps[@]}" \
+        --step1-ratio-tol "${STEP1_RATIO_TOL}" \
+        --step1-kl-tol "${STEP1_KL_TOL}" \
+        --step1-rollout-logprob-diff-tol "${STEP1_ROLLOUT_LOGPROB_DIFF_TOL}" \
+        --step1-rollout-kl-tol "${STEP1_ROLLOUT_KL_TOL}" \
+        --require-positive-grad-norm
+    python3 - "${metrics_file}" "${expected_steps[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+metrics_path = Path(sys.argv[1])
+expected = [int(step) for step in sys.argv[2:]]
+by_step = {}
+for raw_line in metrics_path.read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    record = json.loads(line)
+    by_step.setdefault(record["step"], {}).update(record.get("data", {}))
+for step in expected:
+    nonfinite = by_step.get(step, {}).get("train/nonfinite_grad_steps")
+    if isinstance(nonfinite, bool) or not isinstance(nonfinite, int | float) or nonfinite != 0:
+        raise SystemExit(
+            f"FAIL: expected train/nonfinite_grad_steps == 0 at step {step}, got {nonfinite!r}."
+        )
+PY
 }
 
 if [[ "${VARIANT}" == "all" ]]; then

@@ -220,15 +220,35 @@ def _metadata_payload(
     }
 
 
+def _has_weight_file(component_dir: Path) -> bool:
+    if not component_dir.is_dir():
+        return False
+    return any(path.is_file() for pattern in ("*.safetensors", "*.bin") for path in component_dir.glob(pattern))
+
+
 def _checkpoint_is_current(output_dir: Path, expected: dict[str, Any]) -> bool:
     if not is_json_object_file(output_dir / "model_index.json"):
         return False
-    if not (output_dir / "text_tokenizer" / "chat_template.jinja").is_file():
+    if not is_json_object_file(output_dir / "transformer" / "config.json") or not _has_weight_file(
+        output_dir / "transformer"
+    ):
+        return False
+    if not is_json_object_file(output_dir / "vae" / "config.json") or not _has_weight_file(output_dir / "vae"):
+        return False
+    if not is_json_object_file(output_dir / "scheduler" / "scheduler_config.json"):
+        return False
+    tokenizer_dir = output_dir / "text_tokenizer"
+    chat_template_path = tokenizer_dir / "chat_template.jinja"
+    if not is_json_object_file(tokenizer_dir / "tokenizer_config.json"):
+        return False
+    if not (tokenizer_dir / "tokenizer.json").is_file() or not chat_template_path.is_file():
         return False
     metadata_path = output_dir / _CHECKPOINT_METADATA_FILE
     if not is_json_object_file(metadata_path):
         return False
     try:
+        if not chat_template_path.read_text(encoding="utf-8").strip():
+            return False
         return json.loads(metadata_path.read_text(encoding="utf-8")) == expected
     except (OSError, ValueError):
         return False
@@ -336,6 +356,11 @@ def build(
             json.dumps(metadata, indent=2, sort_keys=True),
             encoding="utf-8",
         )
+        # Invalidate stale completion metadata right before in-place replacement so an
+        # interrupted rebuild cannot leave the previous config's marker authorizing reuse.
+        existing_metadata = root / _CHECKPOINT_METADATA_FILE
+        if existing_metadata.is_file() and (force or not _checkpoint_is_current(root, metadata)):
+            existing_metadata.unlink(missing_ok=True)
 
     publish_checkpoint_atomically(
         root,
