@@ -74,6 +74,7 @@ def test_real_hf_processor_returns_sampled_video_time(processor_module):
             return {"video_grid_thw": [[16, 2, 2]]}
 
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    _set_placeholder_tokens(processor)
     processor.tokenizer = Tokenizer()
     processor.video_processor = VideoProcessor()
     processor.audio_token = "<|audio_pad|>"
@@ -98,7 +99,7 @@ def test_processor_preserves_nonvideo_inputs(processor_module, monkeypatch):
     calls = []
     monkeypatch.setattr(processor_module.Qwen3OmniMoeProcessor, "__call__", lambda self, **kw: calls.append(kw))
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
-    processor.audio_token = "<|audio_pad|>"
+    _set_placeholder_tokens(processor)
     images, audio = [object()], [object()]
     processor(text="question", images=images, audio=audio, return_tensors="pt")
     assert calls == [{"text": "question", "images": images, "videos": None, "audio": audio, "return_tensors": "pt"}]
@@ -123,8 +124,14 @@ def _audio_capturing_processor(processor_module, monkeypatch):
     calls = []
     monkeypatch.setattr(processor_module.Qwen3OmniMoeProcessor, "__call__", lambda self, **kw: calls.append(kw))
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
-    processor.audio_token = "<|audio_pad|>"
+    _set_placeholder_tokens(processor)
     return processor, calls
+
+
+def _set_placeholder_tokens(processor):
+    processor.audio_token = "<|audio_pad|>"
+    processor.image_token = "<|image_pad|>"
+    processor.video_token = "<|video_pad|>"
 
 
 def test_collapses_expanded_audio_runs_to_one_placeholder_per_audio_item(processor_module, monkeypatch):
@@ -134,7 +141,7 @@ def test_collapses_expanded_audio_runs_to_one_placeholder_per_audio_item(process
         "<|audio_bos|>" + "<|audio_pad|>" * 50 + "<|audio_eos|> describe <|image_pad|> then <|video_pad|>",
         "<|audio_pad|>" * 73 + " answer",
     ]
-    processor(text=expanded, audio=audios)
+    processor(text=expanded, audio=audios, images=[object()], videos=[object()])
     assert calls[0]["text"] == [
         "<|audio_bos|><|audio_pad|><|audio_eos|> describe <|image_pad|> then <|video_pad|>",
         "<|audio_pad|> answer",
@@ -164,23 +171,9 @@ def test_audio_free_request_is_forwarded_unchanged(processor_module, monkeypatch
 )
 def test_rejects_audio_runs_that_do_not_match_audio_items(processor_module, text, audio):
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
-    processor.audio_token = "<|audio_pad|>"
+    _set_placeholder_tokens(processor)
     with pytest.raises(ValueError, match="audio placeholder runs"):
         processor(text=text, audio=audio)
-
-
-@pytest.mark.parametrize("audio", [None, []], ids=["none", "empty"])
-@pytest.mark.parametrize(
-    "text",
-    ["<|audio_bos|>" + "<|audio_pad|>" * 4 + "<|audio_eos|> describe", ["q " + "<|audio_pad|>" * 3, "plain"]],
-    ids=["str", "list"],
-)
-def test_drops_audio_placeholders_when_the_request_has_no_audio(processor_module, text, audio):
-    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
-    processor.audio_token = "<|audio_pad|>"
-    out = processor._collapse_audio_placeholders(text, audio)
-    expected = "<|audio_bos|><|audio_eos|> describe" if isinstance(text, str) else ["q ", "plain"]
-    assert out == expected
 
 
 def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
@@ -208,6 +201,7 @@ def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
         temporal_patch_size = 2
 
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    _set_placeholder_tokens(processor)
     processor.tokenizer = Tokenizer()
     processor.feature_extractor = FeatureExtractor()
     processor.image_processor = MediaProcessor()
@@ -229,3 +223,58 @@ def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
     # The parent alone exhausts its audio lengths on the expanded runs.
     with pytest.raises(StopIteration):
         processor_module.Qwen3OmniMoeProcessor.__call__(processor, text=expanded, audio=audios)
+
+
+@pytest.mark.parametrize("audio", [None, []], ids=["none", "empty"])
+@pytest.mark.parametrize("as_list", [False, True], ids=["str", "list"])
+def test_drops_every_placeholder_when_the_request_has_no_media(processor_module, audio, as_list):
+    """verl keeps special tokens when decoding the trajectory, so a random model's response carries placeholders."""
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    _set_placeholder_tokens(processor)
+    text = (
+        "<|im_start|>assistant\n<|image_pad|><|audio_pad|><|audio_pad|>x<|video_pad|><|audio_bos|><|audio_pad|><|audio_eos|>"
+        " done<|im_end|>"
+    )
+    text = [text] if as_list else text
+    out = processor._collapse_audio_placeholders(text, audio, images=None, videos=[])
+    expected = "<|im_start|>assistant\nx<|audio_bos|><|audio_eos|> done<|im_end|>"
+    assert out == ([expected] if as_list else expected)
+
+
+@pytest.mark.parametrize(
+    ("media_kwargs", "expected"),
+    [
+        ({"images": [object()]}, "a <|image_pad|><|image_pad|> b  c "),
+        ({"videos": [object()]}, "a  b <|video_pad|> c "),
+        (
+            {"images": [object()], "videos": [object()], "audio": [object()]},
+            "a <|image_pad|><|image_pad|> b <|video_pad|> c <|audio_pad|>",
+        ),
+    ],
+    ids=["image-only", "video-only", "all-media"],
+)
+def test_drops_only_the_placeholder_kinds_left_without_media(processor_module, media_kwargs, expected):
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    _set_placeholder_tokens(processor)
+    text = "a <|image_pad|><|image_pad|> b <|video_pad|> c <|audio_pad|>"
+    out = processor._collapse_audio_placeholders(
+        text, media_kwargs.get("audio"), **{k: v for k, v in media_kwargs.items() if k != "audio"}
+    )
+    assert out == expected
+
+
+def test_generated_placeholders_never_reach_the_parent_without_media(processor_module):
+    """With no media the parent's grid and length iterators are empty: one stray pad is a StopIteration."""
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    _set_placeholder_tokens(processor)
+
+    class MediaProcessor:
+        merge_size = 2
+
+    processor.image_processor = processor.video_processor = MediaProcessor()
+    text = "<|im_start|>assistant\n<|image_pad|><|audio_pad|><|audio_pad|><|video_pad|> done<|im_end|>"
+    cleaned = processor._collapse_audio_placeholders(text, None, images=None, videos=None)
+    out = processor_module.Qwen3OmniMoeProcessor.replace_multimodal_special_tokens(
+        processor, [cleaned], iter([]), iter([]), iter([]), iter([]), False, 13.0, 2.0
+    )
+    assert out == [cleaned]

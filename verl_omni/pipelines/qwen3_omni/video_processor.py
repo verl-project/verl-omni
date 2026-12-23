@@ -60,29 +60,42 @@ class Qwen3OmniVideoProcessor(Qwen3OmniMoeProcessor):
             kwargs.pop("do_sample_frames", None)
             video_kwargs.update(fps=rates[0], do_sample_frames=False)
             kwargs["videos_kwargs"] = video_kwargs
-        text = self._collapse_audio_placeholders(text, audio)
+        text = self._collapse_audio_placeholders(text, audio, images=images, videos=videos)
         return super().__call__(text=text, images=images, videos=videos, audio=audio, **kwargs)
 
-    def _collapse_audio_placeholders(self, text, audio):
-        """Shrink each run of audio placeholders to one token per audio item; drop them when there is no audio."""
+    def _collapse_audio_placeholders(self, text, audio, images=None, videos=None):
+        """Shrink each audio placeholder run to one token per audio item; drop placeholders left without media.
+
+        verl decodes the whole trajectory with special tokens kept, so a generated response may carry
+        image, video or audio placeholders. A kind with no media item has no legitimate placeholder:
+        drop them, or the parent consumes its grid or length iterators on phantom media.
+        """
         if isinstance(text, str):
             texts = [text]
         elif isinstance(text, list):
             texts = text
         else:
             return text
+        counts = [
+            len(media) if isinstance(media, list | tuple) else int(media is not None)
+            for media in (audio, images, videos)
+        ]
+        vacant = [
+            tok
+            for tok, count in zip((self.audio_token, self.image_token, self.video_token), counts, strict=True)
+            if count == 0
+        ]
+        stray = re.compile("|".join(rf"(?:{re.escape(tok)})+" for tok in vacant)) if vacant else None
+        if stray and any(stray.search(sample) for sample in texts):
+            texts = [stray.sub("", sample) for sample in texts]
+            text = texts[0] if isinstance(text, str) else texts
         run_pattern = rf"(?:{re.escape(self.audio_token)})+"
         run_count = sum(len(re.findall(run_pattern, sample)) for sample in texts)
         if run_count == 0:
             return text
-        audio_count = 0 if audio is None else len(audio) if isinstance(audio, list | tuple) else 1
-        if audio_count == 0:
-            # No audio to expand: drop the placeholders, as the pre-collapse decode did with special tokens.
-            stripped = [re.sub(run_pattern, "", sample) for sample in texts]
-            return stripped[0] if isinstance(text, str) else stripped
-        if run_count != audio_count:
+        if run_count != counts[0]:
             raise ValueError(
-                f"Qwen3-Omni text carries {run_count} audio placeholder runs for {audio_count} audio items; "
+                f"Qwen3-Omni text carries {run_count} audio placeholder runs for {counts[0]} audio items; "
                 "give each audio item exactly one placeholder."
             )
         collapsed = [re.sub(run_pattern, self.audio_token, sample) for sample in texts]
