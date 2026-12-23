@@ -33,8 +33,6 @@ from .contracts import (
 from .images import ImageResolver
 
 UNICOT_DATASET_ID = "Fr0zencr4nE/UniCoT-Self-Reflection-6K"
-UNICOT_REFLECTION_CLEANER_VERSION = "summary_strip_eval_nfkc_ws_char_limit_v1"
-UNICOT_TERMINAL_EDIT_POLICY_VERSION = "exact_sentinel_v1"
 DEFAULT_TERMINAL_EDIT_SENTINEL = "Everything is good. No editing needed."
 
 
@@ -56,8 +54,8 @@ def unicot_converter_config(config: UniCoTParserConfig | None = None) -> dict[st
     parser_config = config or UniCoTParserConfig()
     return {
         "unicot_fallback_max_chars": parser_config.fallback_max_chars,
-        "unicot_reflection_cleaner": UNICOT_REFLECTION_CLEANER_VERSION,
-        "unicot_terminal_edit_policy": UNICOT_TERMINAL_EDIT_POLICY_VERSION,
+        "unicot_reflection_cleaner": "summary_strip_eval_nfkc_ws_char_limit_v1",
+        "unicot_terminal_edit_policy": "exact_sentinel_v1",
         "unicot_terminal_edit_sentinels": [_normalize_terminal_edit(DEFAULT_TERMINAL_EDIT_SENTINEL)],
     }
 

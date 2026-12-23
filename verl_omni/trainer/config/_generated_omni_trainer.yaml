@@ -1139,6 +1139,8 @@ global_profiler:
       steps: null
       stages: null
       strict: false
+  perf_profiler_trigger:
+    enabled: false
 skip:
   _target_: verl.utils.skip.SkipManagerConfig
   rollout_tq:
@@ -1178,6 +1180,8 @@ agentic_image_gen:
   force_first_warmup_steps: 10
   force_first_end_step: 20
   force_reflection_after_judge: true
+  refuse_premature_judge: true
   rewrite_judge_before_generate: true
   e2e_root: null
   run_dir: null
+  val_viz_cases_path: null

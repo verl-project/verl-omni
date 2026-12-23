@@ -45,7 +45,6 @@ __all__ = [
 ]
 
 _MEDIA_TOKEN_PATTERN = re.compile(r"<(image|video|audio)(?:_\d+)?>")
-_SUPPORTED_MODALITIES = {"audio", "image", "video"}
 _TEXT_MODEL_KEYS = {
     "input_ids",
     "attention_mask",
@@ -120,7 +119,7 @@ def get_batch_modality(batch_dict: dict[str, Any]) -> str:
     if not isinstance(extra_info, dict):
         raise ValueError(f"Offline MLLM DPO batch extra_info must contain modality, got {type(extra_info).__name__}.")
     modality = extra_info.get("modality")
-    if modality not in _SUPPORTED_MODALITIES:
+    if modality not in {"audio", "image", "video"}:
         raise ValueError(f"Unsupported offline MLLM DPO batch modality: {modality!r}.")
     return str(modality)
 

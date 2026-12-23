@@ -178,6 +178,44 @@ class TestMultiTeacherGrouping:
         assert torch.allclose(kl[[0, 2]], _naive_reverse_kl(z[[0, 2]], w0, s[[0, 2]]), atol=1e-5, rtol=1e-4)
         assert torch.allclose(kl[[1, 3]], _naive_reverse_kl(z[[1, 3]], w1, s[[1, 3]]), atol=1e-5, rtol=1e-4)
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_grouped_gradients_without_saved_logit_copies(self, reverse, dtype):
+        z, w, s = _make_inputs(seed=15, n=7, v=2051)
+        s[4, 1024] = -60.0
+        z, w, s = z.to(dtype), w.to(dtype), s.to(dtype).requires_grad_()
+        key_ids = torch.tensor([3, 9, 3, 9, 9, 3, 9])
+        unembeds = {9: w * 0.7, 5: w * 0.3, 3: w}
+        temperature, clamp = 0.8, -9.0
+        cfg = type("C", (), {"distillation_loss": _LossConfig(temperature, clamp)})()
+        upstream = torch.linspace(-1.0, 1.0, steps=len(key_ids))
+        compute = compute_nitrobrew_multi_reverse_kl if reverse else compute_nitrobrew_multi_kl
+
+        def check_storage(tensor):
+            if tensor.ndim == 2 and tensor.shape[1] == s.shape[1]:
+                assert tensor.untyped_storage().data_ptr() == s.untyped_storage().data_ptr()
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(check_storage, lambda tensor: tensor):
+            loss = compute(s[None], z[None], key_ids, unembeds, cfg, "thd")["distillation_losses"][0]
+        (gradient,) = torch.autograd.grad(loss, s, upstream)
+
+        expected_loss = torch.empty_like(loss)
+        expected_grad = torch.empty_like(gradient)
+        for key in (3, 9):
+            mask = key_ids == key
+            group_logits = s.detach()[mask].requires_grad_()
+            if reverse:
+                group_loss = _NitrobrewReverseKL.apply(z[mask], unembeds[key], group_logits, 1024, temperature)
+            else:
+                group_loss = _NitrobrewKL.apply(z[mask], unembeds[key], group_logits, 1024, temperature, clamp)
+            (group_grad,) = torch.autograd.grad(group_loss, group_logits, upstream[mask])
+            expected_loss[mask] = group_loss.detach()
+            expected_grad[mask] = group_grad
+
+        torch.testing.assert_close(loss, expected_loss, rtol=0, atol=0)
+        torch.testing.assert_close(gradient, expected_grad, rtol=0, atol=0)
+
     def test_single_teacher_equivalent(self):
         z, w, s = _make_inputs(seed=9, n=4)
         key_ids = torch.zeros(4, dtype=torch.long)
@@ -215,9 +253,14 @@ class TestUlyssesSharding:
         monkeypatch.setattr(nl, "slice_input_tensor", _fake_slice)
 
         z, w, s = _make_inputs(seed=14, n=4)
-        key_ids = torch.tensor([0, 0, 1, 1])  # full-packed ids; rank-0 shard keeps 0,0
+        key_ids = torch.tensor([1, 0, 0, 1])
         cfg = type("C", (), {"distillation_loss": _LossConfig()})()
         out = nl.compute_nitrobrew_multi_kl(s[:2][None], z[None], key_ids, {0: w, 1: w * 1.1}, cfg, "thd")
         kl = out["distillation_losses"][0]
-        expected = _naive_clamped_forward_kl(z[:2], w, s[:2], clamp=_LossConfig().log_prob_min_clamp)
+        expected = torch.cat(
+            [
+                _naive_clamped_forward_kl(z[:1], w * 1.1, s[:1]),
+                _naive_clamped_forward_kl(z[1:2], w, s[1:2]),
+            ]
+        )
         assert torch.allclose(kl, expected, atol=1e-5, rtol=1e-4)
