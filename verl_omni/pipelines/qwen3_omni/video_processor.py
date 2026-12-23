@@ -64,7 +64,7 @@ class Qwen3OmniVideoProcessor(Qwen3OmniMoeProcessor):
         return super().__call__(text=text, images=images, videos=videos, audio=audio, **kwargs)
 
     def _collapse_audio_placeholders(self, text, audio):
-        """Shrink each run of audio placeholders to one token, one run per audio item."""
+        """Shrink each run of audio placeholders to one token per audio item; drop them when there is no audio."""
         if isinstance(text, str):
             texts = [text]
         elif isinstance(text, list):
@@ -76,6 +76,10 @@ class Qwen3OmniVideoProcessor(Qwen3OmniMoeProcessor):
         if run_count == 0:
             return text
         audio_count = 0 if audio is None else len(audio) if isinstance(audio, list | tuple) else 1
+        if audio_count == 0:
+            # No audio to expand: drop the placeholders, as the pre-collapse decode did with special tokens.
+            stripped = [re.sub(run_pattern, "", sample) for sample in texts]
+            return stripped[0] if isinstance(text, str) else stripped
         if run_count != audio_count:
             raise ValueError(
                 f"Qwen3-Omni text carries {run_count} audio placeholder runs for {audio_count} audio items; "

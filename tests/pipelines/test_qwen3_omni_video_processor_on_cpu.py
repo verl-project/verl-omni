@@ -159,15 +159,28 @@ def test_audio_free_request_is_forwarded_unchanged(processor_module, monkeypatch
     [
         ("<|audio_pad|> <|audio_pad|>", [object()]),
         ("<|audio_pad|>", [object(), object()]),
-        ("<|audio_pad|>", None),
     ],
-    ids=["extra-run", "extra-audio", "no-audio"],
+    ids=["extra-run", "extra-audio"],
 )
 def test_rejects_audio_runs_that_do_not_match_audio_items(processor_module, text, audio):
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
     processor.audio_token = "<|audio_pad|>"
     with pytest.raises(ValueError, match="audio placeholder runs"):
         processor(text=text, audio=audio)
+
+
+@pytest.mark.parametrize("audio", [None, []], ids=["none", "empty"])
+@pytest.mark.parametrize(
+    "text",
+    ["<|audio_bos|>" + "<|audio_pad|>" * 4 + "<|audio_eos|> describe", ["q " + "<|audio_pad|>" * 3, "plain"]],
+    ids=["str", "list"],
+)
+def test_drops_audio_placeholders_when_the_request_has_no_audio(processor_module, text, audio):
+    processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
+    processor.audio_token = "<|audio_pad|>"
+    out = processor._collapse_audio_placeholders(text, audio)
+    expected = "<|audio_bos|><|audio_eos|> describe" if isinstance(text, str) else ["q ", "plain"]
+    assert out == expected
 
 
 def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
