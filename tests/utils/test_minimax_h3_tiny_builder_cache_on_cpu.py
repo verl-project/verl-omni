@@ -31,7 +31,21 @@ def builder():
     return module
 
 
-def _write_checkpoint(output: Path, format_version: int) -> None:
+_OFFLINE_RUNTIME_FILES = (
+    "tokenizer/tokenizer_config.json",
+    "tokenizer/chat_template.jinja",
+    "processor/config.json",
+    "processor/processor_config.json",
+    "processor/tokenizer_config.json",
+    "processor/chat_template.jinja",
+    "video_vae/tiny_h3_video_vae.py",
+    "video_vae/tiny_video_vae.pt",
+    "audio_vae/tiny_h3_audio_vae.py",
+    "audio_vae/tiny_audio_vae.pt",
+)
+
+
+def _write_checkpoint(output: Path, format_version: int, *, offline: bool = False) -> None:
     for variant in ("", "FL2VA", "Ref2VA"):
         base = output / variant if variant else output
         for rel in ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors"):
@@ -50,6 +64,10 @@ def _write_checkpoint(output: Path, format_version: int) -> None:
             for part in ("video_vae/config.json", "audio_vae/config.json"):
                 (base / part).parent.mkdir(parents=True, exist_ok=True)
                 (base / part).write_text("{}")
+            if offline:
+                for part in _OFFLINE_RUNTIME_FILES:
+                    (base / part).parent.mkdir(parents=True, exist_ok=True)
+                    (base / part).write_text("{}")
     (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": format_version}))
 
 
@@ -79,3 +97,73 @@ def test_expanded_transformer_carries_its_rope_frequencies(tmp_path, builder, fr
     assert torch.equal(
         written["rope.inv_freq"], MiniMaxH3RotaryPosEmbed(config[freq_key], config["rope_theta"]).inv_freq
     )
+
+
+def _fresh_build(root: Path) -> Path:
+    built = root / "staging" / "checkpoint"
+    built.mkdir(parents=True)
+    (built / "tiny_checkpoint.json").write_text(json.dumps({"format_version": 99}))
+    return built
+
+
+def test_publish_installs_a_fresh_checkpoint(tmp_path, builder):
+    output = tmp_path / "out"
+    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
+
+    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {"format_version": 99}
+    assert not (tmp_path / "staging" / "checkpoint").exists()
+
+
+def test_publish_replaces_a_stale_checkpoint_the_builder_owns(tmp_path, builder):
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": builder._CHECKPOINT_FORMAT_VERSION - 1}))
+    (output / "transformer").mkdir()
+    (output / "transformer" / "config.json").write_text("{}")
+
+    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
+
+    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {"format_version": 99}
+    assert not (output / "transformer").exists()
+    assert not output.with_name(output.name + ".stale").exists()
+
+
+def test_publish_keeps_a_complete_checkpoint_published_first(tmp_path, builder):
+    output = tmp_path / "out"
+    _write_checkpoint(output, builder._CHECKPOINT_FORMAT_VERSION, offline=True)
+    built = _fresh_build(tmp_path)
+
+    builder._publish_offline_checkpoint(built, output)
+
+    assert json.loads((output / "tiny_checkpoint.json").read_text()) == {
+        "format_version": builder._CHECKPOINT_FORMAT_VERSION
+    }
+    assert built.exists()
+    assert (tmp_path / "out.lock").is_file()
+
+
+def test_publish_refuses_to_touch_a_foreign_directory(tmp_path, builder):
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "keep.txt").write_text("user data")
+    (output / "tiny_checkpoint.json").write_text("not this builder's metadata")
+
+    with pytest.raises(OSError):
+        builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
+
+    assert (output / "keep.txt").read_text() == "user data"
+    assert (output / "tiny_checkpoint.json").read_text() == "not this builder's metadata"
+
+
+def test_publish_leaves_pre_existing_sibling_directories_alone(tmp_path, builder):
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": builder._CHECKPOINT_FORMAT_VERSION - 1}))
+    unrelated = tmp_path / "out.stale"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("user data")
+
+    builder._publish_offline_checkpoint(_fresh_build(tmp_path), output)
+
+    assert (unrelated / "keep.txt").read_text() == "user data"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("out.stale-")]
