@@ -91,7 +91,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": True, "run_npu": True},
+            {"run_cpu": True, "run_gpu": True, "run_npu": True},
         ),
         (
             ["ready-for-ci"],
@@ -99,7 +99,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["docs/index.md"],
             False,
-            {"run_lint": True, "run_cpu": False, "run_gpu": False, "run_npu": False},
+            {"run_cpu": False, "run_gpu": False, "run_npu": False},
         ),
         (
             ["ready-for-ci"],
@@ -107,7 +107,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["tests/workers/test_example_on_cpu.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": False, "run_npu": False},
+            {"run_cpu": True, "run_gpu": False, "run_npu": False},
         ),
         (
             ["ready-for-ci"],
@@ -115,7 +115,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["tests/utils/test_a_on_cpu.py", "tests/utils/helper.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": True, "run_npu": True},
+            {"run_cpu": True, "run_gpu": True, "run_npu": True},
         ),
         (
             ["ready-for-ci"],
@@ -123,7 +123,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["tests/gpu_smoke/run_gpu_smoke_core.sh"],
             False,
-            {"run_lint": True, "run_cpu": False, "run_gpu": True, "run_npu": False},
+            {"run_cpu": False, "run_gpu": True, "run_npu": False},
         ),
         (
             ["ready-for-ci"],
@@ -131,7 +131,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             [],
             False,
-            {"run_lint": True, "run_cpu": False, "run_gpu": False, "run_npu": False},
+            {"run_cpu": False, "run_gpu": False, "run_npu": False},
         ),
         (
             ["ready-for-ci"],
@@ -139,7 +139,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             [],
             True,
-            {"run_lint": True, "run_cpu": True, "run_gpu": True, "run_npu": True},
+            {"run_cpu": True, "run_gpu": True, "run_npu": True},
         ),
         (
             ["ci-core"],
@@ -147,7 +147,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": True, "run_npu": False},
+            {"run_cpu": True, "run_gpu": True, "run_npu": False},
         ),
         (
             ["ci-npu-e2e"],
@@ -155,7 +155,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": False, "run_npu": True},
+            {"run_cpu": True, "run_gpu": False, "run_npu": True},
         ),
         (
             ["ci-core"],
@@ -163,7 +163,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["docs/index.md"],
             False,
-            {"run_lint": False, "run_cpu": False, "run_gpu": False, "run_npu": False},
+            {"run_cpu": False, "run_gpu": False, "run_npu": False},
         ),
         (
             ["L3-nightly-ci", "ci-doc", "L4-npu-ci", "bug"],
@@ -171,7 +171,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": False, "run_cpu": False, "run_gpu": False, "run_npu": False},
+            {"run_cpu": False, "run_gpu": False, "run_npu": False},
         ),
         (
             ["READY-FOR-CI"],
@@ -179,7 +179,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "VERL-Project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": True, "run_npu": True},
+            {"run_cpu": True, "run_gpu": True, "run_npu": True},
         ),
         (
             ["ready-for-ci"],
@@ -187,7 +187,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "contrib",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": True, "run_gpu": False, "run_npu": False},
+            {"run_cpu": True, "run_gpu": False, "run_npu": False},
         ),
         (
             ["ready-for-ci"],
@@ -195,7 +195,7 @@ def test_load_workflow_push_filters_reads_real_leaf_workflows_and_fails_closed(t
             "verl-project",
             ["verl_omni/foo.py"],
             False,
-            {"run_lint": True, "run_cpu": False, "run_gpu": False, "run_npu": False},
+            {"run_cpu": False, "run_gpu": False, "run_npu": False},
         ),
     ],
 )
@@ -240,7 +240,6 @@ def test_cli_outputs_compact_json_and_fails_closed_on_bad_labels(
     )
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == {
-        "run_lint": True,
         "run_cpu": True,
         "run_gpu": True,
         "run_npu": False,
@@ -261,7 +260,6 @@ def test_cli_outputs_compact_json_and_fails_closed_on_bad_labels(
     )
     assert fail_open_rc == 0
     assert json.loads(capsys.readouterr().out) == {
-        "run_lint": True,
         "run_cpu": True,
         "run_gpu": True,
         "run_npu": True,

@@ -454,6 +454,18 @@ def test_pr_ci_orchestrates_lint_cpu_and_smoke_once() -> None:
     for non_admitting in ("L3-nightly-ci", "ci-doc", "L4-npu-ci", "bug"):
         assert _eval_gha_if(plan_if, action="labeled", event_label=non_admitting, pr_state="open") is False
 
+    assert jobs["plan"]["outputs"]["run_lint"] == "${{ steps.gate.outputs.run_lint }}"
+    plan_steps = jobs["plan"]["steps"]
+    assert plan_steps[0].get("id") == "gate"
+    checkout_idx = next(
+        idx for idx, step in enumerate(plan_steps) if str(step.get("uses", "")).startswith("actions/checkout")
+    )
+    assert checkout_idx > 0
+    for step in plan_steps[checkout_idx:]:
+        assert step.get("if") == "steps.gate.outputs.run_lint == 'true'"
+    gate_labels = set(re.findall(r'\. == "([^"]+)"', plan_steps[0]["run"]))
+    assert gate_labels == set(PR_CI_LABELS)
+
     assert jobs["pr_lint"]["uses"] == f"./.github/workflows/{LINT_WORKFLOW}"
     assert jobs["cpu_unit_tests"]["uses"] == "./.github/workflows/cpu_unit_tests.yml"
     assert jobs["gpu_smoke"]["uses"] == "./.github/workflows/gpu_smoke.yml"
@@ -463,14 +475,13 @@ def test_pr_ci_orchestrates_lint_cpu_and_smoke_once() -> None:
     assert _eval_gha_if(jobs["pr_lint"]["if"], context={"needs.plan.outputs.run_lint": "false"}) is False
 
     cpu_if = jobs["cpu_unit_tests"]["if"]
-    for is_cancelled, plan_res, run_cpu, run_lint, lint_res, expected in (
-        (False, "success", "true", "true", "success", True),
-        (False, "success", "true", "true", "failure", False),
-        (False, "success", "true", "true", "skipped", False),
-        (False, "success", "true", "false", "skipped", True),
-        (False, "success", "false", "true", "success", False),
-        (False, "failure", "true", "false", "skipped", False),
-        (True, "success", "true", "true", "success", False),
+    for is_cancelled, plan_res, run_cpu, lint_res, expected in (
+        (False, "success", "true", "success", True),
+        (False, "success", "true", "failure", False),
+        (False, "success", "true", "skipped", False),
+        (False, "success", "false", "success", False),
+        (False, "failure", "true", "success", False),
+        (True, "success", "true", "success", False),
     ):
         assert (
             _eval_gha_if(
@@ -479,12 +490,11 @@ def test_pr_ci_orchestrates_lint_cpu_and_smoke_once() -> None:
                 context={
                     "needs.plan.result": plan_res,
                     "needs.plan.outputs.run_cpu": run_cpu,
-                    "needs.plan.outputs.run_lint": run_lint,
                     "needs.pr_lint.result": lint_res,
                 },
             )
             is expected
-        ), (is_cancelled, plan_res, run_cpu, run_lint, lint_res)
+        ), (is_cancelled, plan_res, run_cpu, lint_res)
 
     for smoke_job, output_key in (("gpu_smoke", "run_gpu"), ("npu_smoke", "run_npu")):
         assert set(jobs[smoke_job]["needs"]) == {"plan", "pr_lint", "cpu_unit_tests"}

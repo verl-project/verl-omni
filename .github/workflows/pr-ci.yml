@@ -35,40 +35,62 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run_lint: ${{ steps.plan.outputs.run_lint }}
+      run_lint: ${{ steps.gate.outputs.run_lint }}
       run_cpu: ${{ steps.plan.outputs.run_cpu }}
       run_gpu: ${{ steps.plan.outputs.run_gpu }}
       run_npu: ${{ steps.plan.outputs.run_npu }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-        with:
-          enable-cache: false
-      - id: plan
-        name: Resolve PR CI stages
+      - id: gate
+        name: Recheck live PR state and PR-CI labels
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
           live_state="$(jq -r '.state' <<< "${pr_json}")"
           live_head="$(jq -r '.head.sha' <<< "${pr_json}")"
-          if [[ "${live_state}" != "open" || "${live_head}" != "${HEAD_SHA}" ]]; then
+          run_lint="false"
+          live_labels="[]"
+          changed_files=0
+          if [[ "${live_state}" == "open" && "${live_head}" == "${HEAD_SHA}" ]]; then
+            live_labels="$(jq -c '[.labels[]?.name]' <<< "${pr_json}")"
+            changed_files="$(jq -r '.changed_files // 0' <<< "${pr_json}")"
+            if jq -e '
+              map(ascii_downcase)
+              | any(. == "ready-for-ci" or . == "ci-core" or . == "ci-e2e-omni" or . == "ci-e2e-diffusion" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")
+            ' <<< "${live_labels}" >/dev/null; then
+              run_lint="true"
+            fi
+          else
             echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping stale PR CI plan."
-            printf 'run_lint=false\nrun_cpu=false\nrun_gpu=false\nrun_npu=false\n' >> "$GITHUB_OUTPUT"
-            exit 0
           fi
-          live_labels="$(jq -c '[.labels[]?.name]' <<< "${pr_json}")"
-          changed_count="$(jq -r '.changed_files // 0' <<< "${pr_json}")"
-          if (( changed_count > 3000 )); then
+          echo "run_lint=${run_lint}" >> "$GITHUB_OUTPUT"
+          echo "labels=${live_labels}" >> "$GITHUB_OUTPUT"
+          echo "changed-files=${changed_files}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: steps.gate.outputs.run_lint == 'true'
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        if: steps.gate.outputs.run_lint == 'true'
+        with:
+          enable-cache: false
+      - id: plan
+        name: Resolve CPU and smoke stages
+        if: steps.gate.outputs.run_lint == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          LIVE_LABELS: ${{ steps.gate.outputs.labels }}
+          CHANGED_FILES_COUNT: ${{ steps.gate.outputs.changed-files }}
+        run: |
+          if (( CHANGED_FILES_COUNT > 3000 )); then
             plan_json="$(uv run --no-project --python 3.12 --with pyyaml python tests/special_sanity/select_pr_ci_plan.py \
               --fail-open \
-              --labels-json "${live_labels}" \
+              --labels-json "${LIVE_LABELS}" \
               --base-ref "${BASE_REF}" \
               --repo-owner "${REPO_OWNER}")"
           else
@@ -78,7 +100,7 @@ jobs:
               --jq '.[] | .filename, (.previous_filename // empty)' > changed_files.txt
             plan_json="$(uv run --no-project --python 3.12 --with pyyaml python tests/special_sanity/select_pr_ci_plan.py \
               --changed-files-file changed_files.txt \
-              --labels-json "${live_labels}" \
+              --labels-json "${LIVE_LABELS}" \
               --base-ref "${BASE_REF}" \
               --repo-owner "${REPO_OWNER}")"
           fi
@@ -94,16 +116,16 @@ jobs:
     needs: [plan, pr_lint]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      needs.plan.outputs.run_cpu == 'true' &&
-      (needs.plan.outputs.run_lint != 'true' || needs.pr_lint.result == 'success')
+      needs.pr_lint.result == 'success' &&
+      needs.plan.outputs.run_cpu == 'true'
     uses: ./.github/workflows/cpu_unit_tests.yml
 
   gpu_smoke:
     needs: [plan, pr_lint, cpu_unit_tests]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      needs.plan.outputs.run_gpu == 'true' &&
       needs.pr_lint.result == 'success' &&
+      needs.plan.outputs.run_gpu == 'true' &&
       (needs.plan.outputs.run_cpu != 'true' || needs.cpu_unit_tests.result == 'success')
     uses: ./.github/workflows/gpu_smoke.yml
 
@@ -111,7 +133,7 @@ jobs:
     needs: [plan, pr_lint, cpu_unit_tests]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      needs.plan.outputs.run_npu == 'true' &&
       needs.pr_lint.result == 'success' &&
+      needs.plan.outputs.run_npu == 'true' &&
       (needs.plan.outputs.run_cpu != 'true' || needs.cpu_unit_tests.result == 'success')
     uses: ./.github/workflows/npu_smoke.yml

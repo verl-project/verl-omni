@@ -2,12 +2,12 @@
 
 Last updated: 12/23/2026.
 
-Apply the `ready-for-ci` label (or a targeted GPU/NPU smoke label when the diff
-matches that smoke suite's `paths:` filter) to run the `Lint` reusable workflow
-(`.github/workflows/pr-lint.yml`) as the first stage of `.github/workflows/pr-ci.yml`
-(single-use; `drop-ci-labels.yml` removes labels containing `ci` on push).
-`pr-ci.yml` runs `pr_lint` once before `cpu_unit_tests` and before allocating
-GPU or NPU smoke runners. The workflow runs every hook in `.pre-commit-config.yaml`
+Apply `ready-for-ci` or any targeted GPU/NPU smoke label (`ci-core`, `ci-e2e-*`,
+`ci-npu*`) to run the `Lint` reusable workflow (`.github/workflows/pr-lint.yml`)
+as the unconditional first stage of `.github/workflows/pr-ci.yml` (single-use;
+`drop-ci-labels.yml` removes labels containing `ci` on push).
+`pr-ci.yml` gates `pr_lint` directly from live PR labels before dispatching
+matching `cpu_unit_tests` and before allocating GPU or NPU smoke runners. The workflow runs every hook in `.pre-commit-config.yaml`
 except `autogen-trainer-cfg`, which needs the training stack installed and runs in `pre-commit.yml`
 instead (`grep -o 'pre-commit run [a-z-]*' .github/workflows/pr-lint.yml` prints the list),
 CI-policy enforcement (`check_ci_policy.py`), and the checker regression suites listed under

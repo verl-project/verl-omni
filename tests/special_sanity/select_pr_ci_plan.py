@@ -114,9 +114,7 @@ def build_plan(
     run_gpu = is_upstream and gpu_match and bool(label_set.intersection(GPU_LABELS))
     run_npu = is_upstream and npu_match and bool(label_set.intersection(NPU_LABELS))
     run_cpu = cpu_match and bool(label_set.intersection(PR_CI_LABELS))
-    run_lint = ("ready-for-ci" in label_set) or run_gpu or run_npu
     return {
-        "run_lint": run_lint,
         "run_cpu": run_cpu,
         "run_gpu": run_gpu,
         "run_npu": run_npu,

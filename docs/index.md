@@ -236,7 +236,7 @@ the matching checks:
 | `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
-| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`); removed on the next push like every label containing `ci` |
+| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`), alongside standalone checks (does not trigger `pr-ci.yml` lint or CPU unit tests; apply `ready-for-ci` for those); removed on the next push like every label containing `ci` |
 
 Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
 label after each update.

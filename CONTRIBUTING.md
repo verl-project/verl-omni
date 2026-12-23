@@ -39,11 +39,10 @@ pre-commit run --all-files
 pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
-Pull requests labeled `ready-for-ci` (or a targeted GPU/NPU smoke label matching
-that workflow's `paths:` filter) run the `Lint` reusable workflow (`pr-lint.yml`:
-Ruff lint/format, sanity hooks, CI-policy enforcement, and incremental
-`check-pr-lint`) once inside `pr-ci.yml`, followed by matching `cpu_unit_tests`,
-before allocating GPU or NPU smoke runners. Stage your changes and run
+Pull requests labeled `ready-for-ci` or a targeted GPU/NPU smoke label run the
+`Lint` reusable workflow (`pr-lint.yml`: Ruff lint/format, sanity hooks,
+CI-policy enforcement, and incremental `check-pr-lint`) once inside `pr-ci.yml`,
+followed by matching `cpu_unit_tests`, before allocating GPU or NPU smoke runners. Stage your changes and run
 `uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
 baseline semantics, and checker regression command.
