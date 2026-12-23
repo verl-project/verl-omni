@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +45,11 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
 from tokenizers.trainers import BpeTrainer
 from transformers import Qwen2TokenizerFast
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/cosmos3-edge")
 _CHECKPOINT_METADATA_FILE = "tiny_checkpoint_metadata.json"
@@ -217,16 +221,16 @@ def _metadata_payload(
 
 
 def _checkpoint_is_current(output_dir: Path, expected: dict[str, Any]) -> bool:
-    if not (output_dir / "model_index.json").is_file():
+    if not is_json_object_file(output_dir / "model_index.json"):
         return False
     if not (output_dir / "text_tokenizer" / "chat_template.jinja").is_file():
         return False
     metadata_path = output_dir / _CHECKPOINT_METADATA_FILE
-    if not metadata_path.is_file():
+    if not is_json_object_file(metadata_path):
         return False
     try:
         return json.loads(metadata_path.read_text(encoding="utf-8")) == expected
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
 
 
@@ -239,6 +243,7 @@ def build(
     base_fps: int = 24,
     seed: int = 42,
     dtype: torch.dtype = torch.bfloat16,
+    force: bool = True,
 ) -> str:
     """Construct and save an offline tiny-random Cosmos3 checkpoint."""
     if num_layers <= 0:
@@ -247,7 +252,6 @@ def build(
         raise ValueError(f"base_fps must be positive, got {base_fps}.")
 
     root = Path(output_dir).expanduser()
-    root.mkdir(parents=True, exist_ok=True)
     spec = _variant_spec(variant, base_fps=base_fps)
 
     tokenizer = _build_tiny_text_tokenizer(vocab_size=256)
@@ -309,15 +313,6 @@ def build(
         latents_std=[1.0] * 48,
     )
 
-    transformer_dir = root / "transformer"
-    transformer.to(dtype).save_pretrained(str(transformer_dir))
-    _augment_transformer_config(transformer_dir / "config.json", spec=spec, mrope_section=mrope_section)
-
-    vae.to(dtype).save_pretrained(str(root / "vae"))
-    _save_text_tokenizer(tokenizer, root / "text_tokenizer")
-    _write_karras_unipc_scheduler(root / "scheduler")
-    _write_model_index(root, spec)
-
     dtype_name = str(dtype).replace("torch.", "")
     metadata = _metadata_payload(
         variant=variant,
@@ -327,7 +322,28 @@ def build(
         seed=seed,
         dtype_name=dtype_name,
     )
-    (root / _CHECKPOINT_METADATA_FILE).write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
+
+    def _populate(staging_dir: Path) -> None:
+        transformer_dir = staging_dir / "transformer"
+        transformer.to(dtype).save_pretrained(str(transformer_dir))
+        _augment_transformer_config(transformer_dir / "config.json", spec=spec, mrope_section=mrope_section)
+
+        vae.to(dtype).save_pretrained(str(staging_dir / "vae"))
+        _save_text_tokenizer(tokenizer, staging_dir / "text_tokenizer")
+        _write_karras_unipc_scheduler(staging_dir / "scheduler")
+        _write_model_index(staging_dir, spec)
+        (staging_dir / _CHECKPOINT_METADATA_FILE).write_text(
+            json.dumps(metadata, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    publish_checkpoint_atomically(
+        root,
+        _populate,
+        is_complete=lambda path: _checkpoint_is_current(path, metadata),
+        force=force,
+        publish_last=("model_index.json", _CHECKPOINT_METADATA_FILE),
+    )
     return str(root)
 
 
@@ -363,6 +379,7 @@ def ensure_tiny_cosmos3_checkpoint(
         base_fps=base_fps,
         seed=seed,
         dtype=dtype,
+        force=not skip_if_exists,
     )
 
 
@@ -380,8 +397,6 @@ def main() -> None:
 
     dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[args.dtype]
     target = Path(args.output_dir).expanduser()
-    if args.force and target.is_dir():
-        shutil.rmtree(target)
     built = ensure_tiny_cosmos3_checkpoint(
         target,
         variant=args.variant,
