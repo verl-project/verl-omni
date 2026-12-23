@@ -16,6 +16,8 @@ permissions:
 
 jobs:
   comment-cleanup:
+    # Merged or closed pull requests have no merge ref for base..head checks.
+    if: github.event.pull_request.state == 'open'
     name: code-quality commit check
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -31,17 +33,17 @@ jobs:
         run: python3 tests/special_sanity/check_comment_cleanup.py "$BASE_SHA" "$HEAD_SHA"
 
   lint:
+    # No job concurrency: duplicate runs for one head (a push followed by an
+    # edit, or approving a fork PR's pending runs) must each report a result.
     if: >-
-      inputs.bypass_label_gate == true ||
-      github.event.action == 'edited' ||
-      (github.event.action == 'labeled' &&
-       (github.event.label.name == 'auto-lint' ||
-        github.event.label.name == 'ready-for-ci')) ||
-      (github.event.action != 'labeled' &&
-       contains(github.event.pull_request.labels.*.name, 'auto-lint'))
-    concurrency:
-      group: pr-lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+      github.event.pull_request.state == 'open' &&
+      (inputs.bypass_label_gate == true ||
+       github.event.action == 'edited' ||
+       (github.event.action == 'labeled' &&
+        (github.event.label.name == 'auto-lint' ||
+         github.event.label.name == 'ready-for-ci')) ||
+       (github.event.action != 'labeled' &&
+        contains(github.event.pull_request.labels.*.name, 'auto-lint')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

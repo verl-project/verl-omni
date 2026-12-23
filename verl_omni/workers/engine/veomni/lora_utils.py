@@ -17,9 +17,6 @@ import torch
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 
-# veomni.lora implements Kaiming-uniform A / zero B only; other PEFT spellings are ignored.
-_VEOMNI_SUPPORTED_LORA_INIT = ("true", "kaiming")
-
 
 def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
     """Reject LoRA settings that ``veomni.lora`` would silently ignore."""
@@ -56,8 +53,9 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
         )
 
     init_weights = model_config.lora_init_weights
+    # veomni.lora implements Kaiming-uniform A / zero B only; other PEFT spellings are ignored.
     # A loaded adapter overwrites the initial weights, so the init scheme is irrelevant.
-    if model_config.lora_adapter_path is None and str(init_weights).strip().lower() not in _VEOMNI_SUPPORTED_LORA_INIT:
+    if model_config.lora_adapter_path is None and str(init_weights).strip().lower() not in ("true", "kaiming"):
         raise NotImplementedError(
             "VeOmni diffusion backend initializes LoRA with Kaiming-uniform A and zero B; "
             f"model.lora_init_weights={init_weights!r} cannot be honored and would be "
