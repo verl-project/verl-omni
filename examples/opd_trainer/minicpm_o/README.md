@@ -138,8 +138,11 @@ The conditioning span is the text between the last `<|tts_bos|>` and the last
 
 ### Notes and limits
 
-- `use_remove_padding` must stay false: rmpad flattening invalidates the
-  replay span coordinates.
+- The actor runs packed (`use_remove_padding=true`; verl's FSDP engine accepts
+  packed inputs only): the frozen thinker still sees its padded per-sample
+  text batch, while every sample's talker rows are packed into one decoder
+  sequence with restarting position ids and the codec logits land on the
+  packed response rows.
 - GSPO aggregation and group sampling interact strongly on talker rollouts:
   `rollout.n=1` degenerates GRPO advantages to the raw score, and
   `rollout.n>1` with the default `loss_agg_mode=token-mean` lets the longest
