@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("state", ["complete", "partial", "wrong_seed", "unowned", "symlink"])
+@pytest.mark.parametrize("state", ["complete", "partial", "wrong_seed", "corrupt_json", "unowned", "symlink"])
 def test_cached_reward_validation_needs_no_framework_import(tmp_path, state):
     """Reuse or reject existing assets without loading torch/Transformers just to inspect files."""
     checkpoint = tmp_path / "reward checkpoint"
@@ -40,6 +40,8 @@ def test_cached_reward_validation_needs_no_framework_import(tmp_path, state):
         (checkpoint / "model.safetensors").unlink()
     elif state == "wrong_seed":
         marker.write_text(marker.read_text().replace("42", "43"))
+    elif state == "corrupt_json":
+        marker.write_text('{"builder": "qwen25_vl_reward_npu"}\nextra')
     elif state == "unowned":
         marker.unlink()
     elif state == "symlink":

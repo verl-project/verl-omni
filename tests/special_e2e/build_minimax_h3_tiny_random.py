@@ -82,6 +82,11 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration, Qwen3VLTextConfig, Qwen3VLVisionConfig
 
+try:
+    from tests.special_e2e.checkpoint_publish import publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import publish_checkpoint_atomically
+
 _HF_TINY_REPO = "tiny-random/minimax-h3"
 _HF_TINY_REVISION = "9018dbdcdb02a427905537035e8431c4a738d7c0"
 # gpu_smoke globally selects hf-mirror.com, but that mirror cannot serve this
@@ -754,21 +759,26 @@ def ensure_tiny_minimax_h3_checkpoint(
         print(f"tiny MiniMax-H3 checkpoint already present at {output}", flush=True)
         return str(output)
 
-    if offline:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-            staging = Path(tmp)
-            _write_offline_source(staging)
-            built = staging / "checkpoint"
-            _assemble_checkpoint(built, staging)
-            # Publish only complete checkpoints and never overwrite a shared cache.
-            try:
-                built.rename(output)
-            except OSError:
-                if not _checkpoint_is_complete(output, offline=True):
-                    raise
-    else:
-        _assemble_checkpoint(output, _download_hf_tiny(hf_cache_dir))
+    hf_root = None if offline else _download_hf_tiny(hf_cache_dir)
+
+    def _populate(staged_dir: Path) -> None:
+        if offline:
+            with tempfile.TemporaryDirectory(dir=staged_dir.parent) as source_tmp:
+                source_root = Path(source_tmp)
+                _write_offline_source(source_root)
+                _assemble_checkpoint(staged_dir, source_root)
+        else:
+            assert hf_root is not None
+            _assemble_checkpoint(staged_dir, hf_root)
+
+    publish_checkpoint_atomically(
+        output,
+        _populate,
+        is_complete=lambda path: _checkpoint_is_complete(path, offline=offline),
+        force=not skip_if_exists,
+        allow_in_place_update=not (offline and skip_if_exists),
+        publish_last=("FL2VA/model_index.json", "Ref2VA/model_index.json", "tiny_checkpoint.json"),
+    )
     print(f"self-contained tiny MiniMax-H3 checkpoint assembled at {output}", flush=True)
     return str(output)
 
@@ -778,9 +788,7 @@ def _assemble_checkpoint(output: Path, hf_root: Path) -> None:
         hf_root / "text_encoder",
         local_files_only=True,
     )
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
+    output.mkdir(parents=True, exist_ok=True)
 
     _write_partition(
         output,
