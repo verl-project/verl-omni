@@ -108,6 +108,7 @@ from verl_omni.trainer.perf_profiler_trigger import (
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
@@ -1108,6 +1109,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=get_collate_fn(self.config.data),
+            generator=determinism_generator(self.config),
         )
         self.steps_per_epoch = None
         if self.config.trainer.total_training_steps is not None:

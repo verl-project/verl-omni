@@ -45,6 +45,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, wait_for_agent_rpcs
 from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, get_collate_fn
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.skip.manager import upstream_skip_config
 from verl_omni.workers.config.reward import named_streaming_enabled
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
@@ -90,6 +91,7 @@ class _DiffusionDataloaderMixin:
             drop_last=True,
             collate_fn=get_collate_fn(config.data),
             sampler=create_rl_sampler(config.data, train_dataset),
+            generator=determinism_generator(config),
         )
         self.train_dataloader_it = None
         # Per-run monotonic generation-batch number; pairs with the batch-local

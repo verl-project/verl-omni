@@ -739,10 +739,13 @@ class VeOmniDiffusionEngine(BaseEngine):
         return params, lora_config.to_peft_dict()
 
     def get_per_tensor_param(self, **kwargs):
-        load_model_to_gpu(self.module, get_device_id())
+        """Export rollout weights, leaving offloaded base shards on CPU for adapter-only syncs."""
+        base_sync_done = kwargs.get("base_sync_done", False)
+        adapter_only = self._is_lora and base_sync_done
+        if not (self._is_offload_param and adapter_only):
+            load_model_to_gpu(self.module, get_device_id())
 
         peft_config_dict = None
-        base_sync_done = kwargs.get("base_sync_done", False)
         if self._is_lora:
             params, peft_config_dict = self._lora_per_tensor_param(
                 base_sync_done=base_sync_done,
@@ -761,7 +764,8 @@ class VeOmniDiffusionEngine(BaseEngine):
         fp32_keys = set()
         if self._fp32_modules:
             projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
-            fp32_keys.update(export_keys(projections))
+            if projections:
+                fp32_keys.update(export_keys(projections))
         params = export_keys(params)
 
         if self._is_offload_param:

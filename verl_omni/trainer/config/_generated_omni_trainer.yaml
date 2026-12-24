@@ -1118,6 +1118,10 @@ trainer:
       cooldown_steps: 20
       enable_nonfinite_grad: true
       max_staleness: null
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   ray_master_port_range: null
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
