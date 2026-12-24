@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU tests for OmniDirectPreferenceRayTrainer guardrails and helpers."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -20,10 +21,12 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
+from torch.utils.data import Dataset, default_collate
 from verl.protocol import DataProto
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
+from verl_omni.utils.dataset.offline_mllm_dpo_dataset import ModalityGroupedBatchSampler
 
 
 def _make_config(**overrides):
@@ -77,6 +80,64 @@ def _make_config(**overrides):
 
 def _make_trainer(config):
     return OmniDirectPreferenceRayTrainer(config)
+
+
+class _IndexedModalityDataset(Dataset):
+    def __len__(self) -> int:
+        return 24
+
+    def get_modality(self, index: int) -> str:
+        return ("image", "audio", "video")[index % 3]
+
+    def __getitem__(self, index: int) -> dict[str, int | float]:
+        return {"sample_id": index, "sample_level_scores": 0.0}
+
+
+def _run_dpo_batches(checkpoint_dir: Path, resume_from: Path | None = None) -> list[list[int]]:
+    config = _make_config(
+        data={"dataloader_num_workers": 0},
+        actor_rollout_ref={"actor": {"checkpoint": {}, "shuffle": False}, "rollout": {"n": 1}},
+        global_profiler={"steps": None, "profile_continuous_steps": False},
+        trainer={
+            "project_name": "test",
+            "experiment_name": "dpo_resume",
+            "logger": [],
+            "total_epochs": 2,
+            "total_training_steps": None,
+            "val_before_train": False,
+            "test_freq": -1,
+            "save_freq": 1 if resume_from is None else -1,
+            "esi_redundant_time": 0,
+            "default_local_dir": str(checkpoint_dir),
+            "default_hdfs_dir": None,
+            "resume_mode": "disable" if resume_from is None else "resume_path",
+            "resume_from_path": str(resume_from) if resume_from is not None else None,
+            "del_local_ckpt_after_load": False,
+        },
+    )
+    dataset = _IndexedModalityDataset()
+    sampler = ModalityGroupedBatchSampler(dataset, batch_size=config.data.train_batch_size, num_batches=5, seed=42)
+    trainer = OmniDirectPreferenceRayTrainer(
+        config, train_dataset=dataset, val_dataset=dataset, train_sampler=sampler, collate_fn=default_collate
+    )
+    trainer.use_reference_policy = False
+    trainer.resource_pool_manager = MagicMock()
+    trainer.resource_pool_manager.get_n_gpus.return_value = 1
+    trainer.checkpoint_manager = MagicMock()
+    trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg.update_actor.return_value = TensorDict({"metrics": {}}, batch_size=0)
+
+    trainer.fit()
+    return [call.args[0]["sample_id"].tolist() for call in trainer.actor_rollout_wg.update_actor.call_args_list]
+
+
+@pytest.mark.parametrize("step", [2, 5, 7], ids=["first_epoch", "epoch_boundary", "second_epoch"])
+def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int) -> None:
+    uninterrupted = _run_dpo_batches(tmp_path)
+    assert len(uninterrupted) == 10
+
+    resumed = _run_dpo_batches(tmp_path, resume_from=tmp_path / f"global_step_{step}")
+    assert resumed == uninterrupted[step:]
 
 
 class TestOmniDirectPreferenceRayTrainerInit:
