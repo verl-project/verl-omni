@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/21/2026
+Last updated: 12/22/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -44,6 +44,13 @@ to the rollout workers. Qwen-Image also passed its full-parameter engine check
 and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
 checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
 
+## VeOmni diffusion LoRA weight sync
+
+With `actor_rollout_ref.actor.veomni_config.param_offload=true`, VeOmni leaves
+offloaded base weights on the CPU when syncing only the LoRA adapter. This
+applies once rollout has the base weights. For base exports or full-parameter
+training, VeOmni still loads the model onto the GPU or NPU.
+
 ## VeOmni diffusion optimizer
 
 The diffusion engine passes `actor_rollout_ref.actor.optim.betas`, `eps` and
@@ -51,6 +58,21 @@ The diffusion engine passes `actor_rollout_ref.actor.optim.betas`, `eps` and
 the previous runtime settings. Recipes that already set these fields now
 use their overrides. For example, set `actor_rollout_ref.actor.optim.fused=false`
 to disable fused AdamW for the actor.
+
+## VeOmni diffusion rollout precision
+
+`actor_rollout_ref.actor.veomni_config.model_dtype` sets the default dtype for
+floating-point weights sent to rollout. Before sharding, the engine looks up
+the module types returned by the base transformer's
+`get_ignore_modules_in_mixed_precision()`. It exports their floating-point
+weights in FP32. If the method is absent or returns no types, all floating-point
+weights use `model_dtype`. This export policy leaves training precision unchanged.
+
+If rollout needs a different selection, override
+`DiffusionModelBase.veomni_export_fp32_module_names` in the model adapter.
+Return exact module paths before `veomni_export_weight_keys` renames the keys.
+For example, `{"dit.proj"}` selects `dit.proj.weight` and `dit.proj.bias` but
+excludes `dit.proj.child.weight`. Return `set()` to disable FP32 exceptions.
 
 ## Qwen3-Omni Thinker kernel dependencies
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -40,6 +40,11 @@ from transformers import (
     Qwen2VLImageProcessor,
     Qwen2VLProcessor,
 )
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/qwen-image-edit-plus")
 _CHECKPOINT_METADATA_FILE = "tiny_checkpoint_metadata.json"
@@ -288,13 +293,13 @@ def _write_checkpoint_metadata(output_dir: str) -> None:
         json.dump(metadata, f, indent=2, sort_keys=True)
 
 
-def _checkpoint_is_current(output_dir: str) -> bool:
-    if not os.path.isfile(os.path.join(output_dir, "model_index.json")):
+def _checkpoint_is_current(output_dir: str | Path) -> bool:
+    output_path = Path(output_dir)
+    if not is_json_object_file(output_path / "model_index.json"):
         return False
     try:
-        with open(os.path.join(output_dir, _CHECKPOINT_METADATA_FILE)) as f:
-            metadata = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        metadata = json.loads((output_path / _CHECKPOINT_METADATA_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return False
     return metadata == {"format_version": 1, "chat_template": _CHATML_TEMPLATE}
 
@@ -305,22 +310,32 @@ def build(
     hidden_size: int = 16,
     seed: int = 42,
     dtype: torch.dtype = torch.bfloat16,
+    force: bool = True,
 ) -> str:
     """Construct and save a tiny random-weight Qwen-Image-Edit-Plus checkpoint."""
     output_dir = os.path.expanduser(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
 
     tokenizer = _build_tiny_chatml_tokenizer()
     components = get_dummy_components(tokenizer=tokenizer, hidden_size=hidden_size, seed=seed)
-    components["transformer"].to(dtype).save_pretrained(os.path.join(output_dir, "transformer"))
-    components["vae"].to(dtype).save_pretrained(os.path.join(output_dir, "vae"))
-    components["text_encoder"].to(dtype).save_pretrained(os.path.join(output_dir, "text_encoder"))
 
-    tokenizer.save_pretrained(os.path.join(output_dir, "tokenizer"))
-    _build_tiny_processor(tokenizer).save_pretrained(os.path.join(output_dir, "processor"))
-    FlowMatchEulerDiscreteScheduler().save_pretrained(os.path.join(output_dir, "scheduler"))
-    _write_model_index(output_dir)
-    _write_checkpoint_metadata(output_dir)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        components["transformer"].to(dtype).save_pretrained(os.path.join(staging, "transformer"))
+        components["vae"].to(dtype).save_pretrained(os.path.join(staging, "vae"))
+        components["text_encoder"].to(dtype).save_pretrained(os.path.join(staging, "text_encoder"))
+        tokenizer.save_pretrained(os.path.join(staging, "tokenizer"))
+        _build_tiny_processor(tokenizer).save_pretrained(os.path.join(staging, "processor"))
+        FlowMatchEulerDiscreteScheduler().save_pretrained(os.path.join(staging, "scheduler"))
+        _write_model_index(staging)
+        _write_checkpoint_metadata(staging)
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_current,
+        force=force,
+        publish_last=("model_index.json", _CHECKPOINT_METADATA_FILE),
+    )
     return output_dir
 
 
@@ -336,7 +351,7 @@ def ensure_tiny_qwen_image_edit_checkpoint(
     output_dir = os.path.expanduser(output_dir)
     if skip_if_exists and _checkpoint_is_current(output_dir):
         return output_dir
-    return build(output_dir, hidden_size=hidden_size, seed=seed, dtype=dtype)
+    return build(output_dir, hidden_size=hidden_size, seed=seed, dtype=dtype, force=not skip_if_exists)
 
 
 def main() -> None:
@@ -355,8 +370,6 @@ def main() -> None:
     args = parser.parse_args()
 
     dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[args.dtype]
-    if args.force and os.path.isdir(os.path.expanduser(args.output_dir)):
-        shutil.rmtree(os.path.expanduser(args.output_dir))
     output_dir = ensure_tiny_qwen_image_edit_checkpoint(
         args.output_dir,
         hidden_size=args.hidden_size,

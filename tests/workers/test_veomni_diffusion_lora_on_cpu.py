@@ -132,6 +132,27 @@ def test_veomni_really_matches_nothing_for_all_linear():
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("lora_rank", [0, 4])
+@pytest.mark.parametrize("base_sync_done", [False, True])
+def test_offload_skips_full_load_only_for_adapter_sync(monkeypatch, lora_rank, base_sync_done):
+    module = _lora_module() if lora_rank else _ToyTransformer()
+    engine = make_veomni_engine(module, lora_rank=lora_rank, target_modules=["to_q", "to_k"])
+    expected, config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+    veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_not_called()
+
+    engine._is_offload_param = True
+    params, offloaded_config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+
+    if lora_rank and base_sync_done:
+        veomni_impl.load_model_to_gpu.assert_not_called()
+    else:
+        veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_called_once_with(module)
+    assert offloaded_config == config
+    torch.testing.assert_close(params, expected, rtol=0, atol=0)
+
+
 def test_adapter_sync_exports_peft_formatted_lora_tensors(monkeypatch):
     engine = make_veomni_engine(_lora_module(), lora_rank=4, target_modules=["to_q", "to_k"])
 

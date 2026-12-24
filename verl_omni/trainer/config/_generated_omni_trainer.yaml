@@ -1101,6 +1101,10 @@ trainer:
       cooldown_steps: 20
       enable_nonfinite_grad: true
       max_staleness: null
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   ray_master_port_range: null
 global_profiler:
   _target_: verl.utils.profiler.ProfilerConfig
@@ -1181,6 +1185,8 @@ agentic_image_gen:
   force_first_warmup_steps: 10
   force_first_end_step: 20
   force_reflection_after_judge: true
+  refuse_premature_judge: true
   rewrite_judge_before_generate: true
   e2e_root: null
   run_dir: null
+  val_viz_cases_path: null
