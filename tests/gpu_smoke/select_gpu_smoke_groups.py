@@ -101,6 +101,7 @@ GROUP_PATTERNS = {
         "tests/special_e2e/*h3*",
         "tests/special_e2e/tiny_imagebind/**",
         "tests/special_e2e/*qwen_image*",
+        "tests/special_e2e/*dual_grpo*",
         "tests/special_e2e/*bagel*",
         "tests/special_e2e/*pickscore*",
         "tests/pipelines/test_minimax_h3*",
@@ -118,6 +119,7 @@ GROUP_PATTERNS = {
         "verl_omni/workers/engine/veomni/lora_utils.py",
         "examples/flowgrpo_trainer/bagel/**",
         "examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh",
+        "examples/dualgrpo_trainer/**",
     ),
 }
 

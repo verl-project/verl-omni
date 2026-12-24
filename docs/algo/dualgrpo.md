@@ -1,6 +1,6 @@
 # DualGRPO
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 DualGRPO is the reinforcement-learning stage of
 [Think-Then-Generate](https://arxiv.org/abs/2601.10332): an LLM text encoder
@@ -14,8 +14,9 @@ Two launch modes share that rollout shape:
 
 - **Joint DualGRPO.** The encoder and the DiT are updated together from
   image-grounded rewards (PickScore for the AR stage with weight `0.0` in the
-  DiT combined score; UnifiedReward for the DiT). Launcher:
-  `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh`.
+  DiT combined score; UnifiedReward for the DiT). Launchers:
+  `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` (v0)
+  and `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh` (V1).
 - **AR-only baseline.** `actor_rollout_ref.model.freeze_diffusion=True` keeps the
   DiT frozen; only the text-encoder rewriter is updated, and scoring is
   PickScore-only (`reward.reward_functions.ar.weight=1.0`) on colocated
@@ -27,7 +28,8 @@ Two launch modes share that rollout shape:
 - Loss: `register_diffusion_loss("dual_grpo")` → `DualGRPOLoss` (token PPO for
   the AR encoder, the [Flow-GRPO](flowgrpo.md) loss for the DiT) in
   [`diffusion_algos.py`](../../verl_omni/trainer/diffusion/diffusion_algos.py).
-- Trainer: `algorithm.trainer_type=composite_policy_gradient` selects `CompositePolicyGradientRayTrainer`;
+- Trainer: `algorithm.trainer_type=composite_policy_gradient` selects `CompositePolicyGradientRayTrainer` on v0
+  and the sync V1 composite path on `main_diffusion_v1`;
   advantages come from `algorithm.adv_estimator=flow_grpo`.
 
 ## Configuration

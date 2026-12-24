@@ -1,6 +1,6 @@
 # DualGRPO Trainer
 
-Last updated: 12/23/2026
+Last updated: 12/24/2026
 
 This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
 
@@ -100,6 +100,17 @@ bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh \
 
 `actor_rollout_ref.model.lora.merge` must be `True`: the vLLM-Omni rollout engine cannot update AR LoRA weights, so the actor syncs merged full weights.
 
+**V1 LoRA joint training** (TransferQueue sync trainer) is also shipped:
+
+```bash
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh
+```
+
+That launcher uses `python3 -m verl_omni.trainer.main_diffusion_v1` with
+`trainer.use_v1=true`, `trainer.v1.trainer_mode=sync`,
+`trainer.v1.sampler.drop_incomplete_groups=True`, and
+`actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent`.
+
 ### AR-only training baseline
 
 To isolate how much DualGRPO gains from jointly updating the DiT, run an AR-only baseline that trains only the text-encoder rewriter. Rollout still samples `m` reasoning traces and `n` images per trace so the AR reward can be averaged from image scores, but the DiT stays frozen: no DiT old-log-prob recompute, no DiT policy-gradient update, and the composite training engine does not build a DiT actor.
@@ -135,9 +146,9 @@ bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
 
 ### Shared trainer settings
 
-Each script runs `python3 -m verl_omni.trainer.main_diffusion`, the legacy v0
-trainer, which is **deprecated** and emits a `DeprecationWarning` at launch; no
-V1 DualGRPO recipe exists yet. The scripts pass:
+The async / AR-only scripts run `python3 -m verl_omni.trainer.main_diffusion`,
+the legacy v0 trainer (**deprecated**, emits a `DeprecationWarning` at launch).
+V1 joint LoRA uses `main_diffusion_v1` as above. Shared Hydra knobs include:
 
 - `algorithm.adv_estimator=flow_grpo` both AR and DiT use a GRPO-style advantage estimator
 - `actor_rollout_ref.model.model_type=diffusion_composite_model` two-stage AR + DiT rollout pipeline
@@ -147,7 +158,7 @@ V1 DualGRPO recipe exists yet. The scripts pass:
 - `actor_rollout_ref.actor.optim.lr=3e-5` for the DiT; AR uses `actor_rollout_ref.model.ar.optim.lr` (`5e-6` full weight, `2e-6` LoRA), with `weight_decay=0.0001`. Other AR optimizer fields fall back to the DiT optimizer config unless overridden under `actor_rollout_ref.model.ar.optim.*`
 - `actor_rollout_ref.actor.diffusion_loss.loss_mode=dual_grpo` for DualGRPO loss compute
 - `actor_rollout_ref.rollout.name=vllm_omni` set rollout engine
-- `actor_rollout_ref.rollout.agent.agent_loop_manager_class=...CompositeAgentLoopManager` and `default_agent_loop=composite_single_turn_agent` for two-stage rollout
+- `actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent` for two-stage rollout. V0 also sets `agent_loop_manager_class=...CompositeAgentLoopManager`. V1 keeps the default `DiffusionAgentLoopManagerTQ`, which constructs `CompositeAgentLoopWorkerTQ` from that default loop.
 - `actor_rollout_ref.rollout.m=4` and `actor_rollout_ref.rollout.n=4` are number of AR traces and DiT samples per trace
 - `actor_rollout_ref.rollout.pipeline.height=512` and `width=512`, `true_cfg_scale=1.0`
 - `actor_rollout_ref.rollout.algo.sde_type=sde`, `noise_level=1.2`, `sde_window_size=2`, `sde_window_range=[0,5]`
@@ -204,9 +215,9 @@ See the [Metrics Documentation](../../docs/start/metrics.md) for diffusion train
 
 ## End-to-end smoke test
 
-A minimal async-reward DualGRPO smoke lives at
+A minimal DualGRPO smoke lives at
 [`tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh`](https://github.com/verl-project/verl-omni/blob/main/tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh).
-It exercises dummy parquet → `composite_single_turn_agent` (AR rewrite + DiT images) → streaming `MultiVisualRewardManager` on a dedicated reward pool → AR `reward/ar` aggregation → LoRA update. It is not in the GPU CI list (FA2 is not supported for this path).
+It launches `main_diffusion_v1` in sync mode with `trainer.v1.sampler.drop_incomplete_groups=True`, and exercises dummy parquet → `composite_single_turn_agent` (AR rewrite + DiT images) → streaming `MultiVisualRewardManager` on a dedicated reward pool → AR `reward/ar` aggregation → LoRA update. GPU CI runs it in the `ci-e2e-diffusion` group.
 
 Requires tiny checkpoints at `~/models/tiny-random/Qwen-Image` and `~/models/tiny-random/qwen3-vl`. Defaults to 4 GPUs (3 actor/rollout + 1 reward). From the repository root:
 
@@ -223,5 +234,6 @@ Override layout or paths with `NUM_GPUS`, `NUM_GPUS_ACTOR`, `NUM_GPUS_REWARD`, `
 | Variant | Script | Default GPUs | Notes |
 | --- | --- | --- | --- |
 | Full weight + async reward | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 4 actor/rollout + 2 reward | Dedicated reward pool, reward TP=2 so one reward worker, UnifiedReward 8B, `gpu_memory_utilization=0.6`, PickScore on `cuda:4`, AR lr `5e-6`. |
+| V1 LoRA joint | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh` | `NUM_GPUS=4`, colocated | Sync V1 trainer, named UnifiedReward 2B engine, `lora.merge=True`, AR lr `2e-6`. |
 | AR-only full weight | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh` | `NUM_GPUS=4`, shared | DiT frozen (`freeze_diffusion=True`). Accelerator reward workers + PickScore on worker-local `cuda:0` with weight `1.0`, AR lr `2e-6`. |
-| LoRA (experimental) | async or AR-only script + overrides | same as base script | No dedicated launcher. See [LoRA](#lora). `lora.merge=True`, AR lr `2e-6`. |
+| LoRA (experimental) | async or AR-only script + overrides | same as base script | No dedicated v0 launcher. See [LoRA](#lora). `lora.merge=True`, AR lr `2e-6`. |
