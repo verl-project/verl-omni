@@ -1,7 +1,7 @@
 (performance)=
 # Performance Reference
 
-Last updated: 09/10/2026
+Last updated: 12/16/2026
 
 Below are reference benchmark results for VeRL-Omni training runs.
 
@@ -31,13 +31,20 @@ For Qwen-Image FlowGRPO or DiffusionNFT training with FSDP/FSDP2 on GPU and
 actor_rollout_ref.actor.enable_timestep_staging=true
 ```
 
-This default-false option keeps the caller's trajectory on CPU, copies shared
-prompt conditions once per micro-batch, and transfers only the current step's
-inputs before forward/backward. PPO transfers the current/next latent pair and
-matching loss fields; NFT keeps the clean latent and any shared noise on device
+This default-false option keeps the caller's trajectory on CPU and copies shared
+prompt conditions once per micro-batch. By default, each transfer brings in a
+single timestep's inputs before forward/backward. PPO transfers the current and next
+latents and matching loss fields. NFT keeps the clean latent and any shared noise on device
 and transfers per-step noise when supplied. Dtypes, step order and gradient
 accumulation are unchanged. Unused driver tensors are not copied to the device.
 Consumed tensor inputs must be on CPU and must not require gradients.
+
+With staging enabled, `actor_rollout_ref.actor.timestep_staging_chunk_size`
+sets how many consecutive inputs to transfer together. It defaults to `1`.
+Larger chunks reduce transfer calls at the cost of holding more inputs on the
+device. For PPO, a chunk size greater than one transfers each latent endpoint
+once per micro-batch and reuses the endpoint shared by consecutive chunks.
+The actor still computes and backpropagates each timestep separately.
 
 The validated scope is `QwenImagePipeline` with `flow_grpo` or `diffusion_nft`
 on GPU, FSDP/FSDP2 and SP=1; see the
@@ -47,9 +54,9 @@ validation rejects sequence parallelism. Inference keeps its existing input/outp
 opt-in still works, but retaining those outputs reintroduces trajectory-length
 dependent output memory.
 
-Direct engine callers can set `tu.assign_non_tensor(batch, enable_timestep_staging=True)`
-on a training batch. The public actor worker supplies this metadata from its actor
-configuration; the reference engine uses the unchanged upstream `FSDPEngineConfig`.
+Direct engine callers can assign `enable_timestep_staging` and
+`timestep_staging_chunk_size` as non-tensor metadata on a training batch.
+The public actor worker reads both settings from the actor configuration.
 
 Transfers are synchronous: there is no prefetch, pinned-memory pool, or overlap
 guarantee. Full CPU trajectory storage is unchanged. Measure both peak allocated/
