@@ -2,7 +2,8 @@
 # Cosmos3-Nano (16B) first-frame I2V LoRA FlowGRPO with VideoAlign reward (V1 synchronous trainer).
 #
 # Prerequisites:
-#   1. Download nvidia/Cosmos3-Nano and KlingTeam/VideoReward (or pass local paths via env vars).
+#   1. Download nvidia/Cosmos3-Nano (local dir containing text_tokenizer/, default:
+#      $WORKSPACE/models/Cosmos3-Nano) and KlingTeam/VideoReward.
 #      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
 #   2. Prepare first-frame I2V parquet splits:
 #        python3 examples/flowgrpo_trainer/data_process/cosmos3_i2v.py \
@@ -19,7 +20,8 @@
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}
-MODEL_PATH=${MODEL_PATH:-nvidia/Cosmos3-Nano}
+MODEL_PATH=${MODEL_PATH:-$WORKSPACE/models/Cosmos3-Nano}
+TOKENIZER_PATH=${TOKENIZER_PATH:-$MODEL_PATH/text_tokenizer}
 VIDEOALIGN_MODEL_PATH=${VIDEOALIGN_MODEL_PATH:-$WORKSPACE/models/VideoReward/checkpoint-11352/model.pth}
 VIDEOALIGN_BASE_MODEL_PATH=${VIDEOALIGN_BASE_MODEL_PATH:-Qwen/Qwen2-VL-2B-Instruct}
 VIDEOALIGN_DEVICES=${VIDEOALIGN_DEVICES:-[0,1,2,3]}
@@ -55,8 +57,12 @@ LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-24}
 SAVE_FREQ=${SAVE_FREQ:-20}
 TEST_FREQ=${TEST_FREQ:-10}
 
-if (( NUM_GPUS <= 0 || ROLLOUT_TP <= 0 || NUM_GPUS % ROLLOUT_TP != 0 )); then
-    echo "NUM_GPUS (${NUM_GPUS}) and ROLLOUT_TP (${ROLLOUT_TP}) must be positive with NUM_GPUS divisible by ROLLOUT_TP." >&2
+if [[ ! "$NUM_GPUS" =~ ^[1-9][0-9]*$ || ! "$ROLLOUT_TP" =~ ^[1-9][0-9]*$ ]] || (( NUM_GPUS % ROLLOUT_TP != 0 )); then
+    echo "NUM_GPUS (${NUM_GPUS}) and ROLLOUT_TP (${ROLLOUT_TP}) must be positive integers with NUM_GPUS divisible by ROLLOUT_TP." >&2
+    exit 1
+fi
+if [[ ! -d "$MODEL_PATH" || ! -d "$TOKENIZER_PATH" ]]; then
+    echo "MODEL_PATH must point to a local Cosmos3 checkpoint containing text_tokenizer/ (got MODEL_PATH='${MODEL_PATH}', TOKENIZER_PATH='${TOKENIZER_PATH}')." >&2
     exit 1
 fi
 
@@ -104,7 +110,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     algorithm.global_std=False \
     actor_rollout_ref.model.algorithm=flow_grpo \
     "actor_rollout_ref.model.path=$MODEL_PATH" \
-    "actor_rollout_ref.model.tokenizer_path=$MODEL_PATH/text_tokenizer" \
+    "actor_rollout_ref.model.tokenizer_path=$TOKENIZER_PATH" \
     actor_rollout_ref.model.attn_backend=$ATTN_BACKEND \
     actor_rollout_ref.model.enable_gradient_checkpointing=$ENABLE_GRADIENT_CHECKPOINTING \
     actor_rollout_ref.model.lora_rank=64 \
