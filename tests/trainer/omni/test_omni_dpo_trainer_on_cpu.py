@@ -131,6 +131,12 @@ def _run_dpo_batches(checkpoint_dir: Path, resume_from: Path | None = None) -> l
     return [call.args[0]["sample_id"].tolist() for call in trainer.actor_rollout_wg.update_actor.call_args_list]
 
 
+def test_dpo_resamples_each_epoch(tmp_path: Path) -> None:
+    batches = _run_dpo_batches(tmp_path)
+    assert len(batches) == 10
+    assert batches[:5] != batches[5:]
+
+
 @pytest.mark.parametrize("step", [2, 5, 7], ids=["first_epoch", "epoch_boundary", "second_epoch"])
 def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int) -> None:
     uninterrupted = _run_dpo_batches(tmp_path)
