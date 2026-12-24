@@ -180,7 +180,8 @@ class TestMultiTeacherGrouping:
 
     @pytest.mark.parametrize("reverse", [False, True])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-    def test_grouped_gradients_without_saved_logit_copies(self, reverse, dtype):
+    @pytest.mark.parametrize("response_rows", [None, torch.tensor([False, True, True, False, True, False, True])])
+    def test_grouped_gradients_without_saved_logit_copies(self, reverse, dtype, response_rows):
         z, w, s = _make_inputs(seed=15, n=7, v=2051)
         s[4, 1024] = -60.0
         z, w, s = z.to(dtype), w.to(dtype), s.to(dtype).requires_grad_()
@@ -197,13 +198,15 @@ class TestMultiTeacherGrouping:
             return tensor
 
         with torch.autograd.graph.saved_tensors_hooks(check_storage, lambda tensor: tensor):
-            loss = compute(s[None], z[None], key_ids, unembeds, cfg, "thd")["distillation_losses"][0]
+            loss = compute(s[None], z[None], key_ids, unembeds, cfg, "thd", response_rows)["distillation_losses"][0]
         (gradient,) = torch.autograd.grad(loss, s, upstream)
 
-        expected_loss = torch.empty_like(loss)
-        expected_grad = torch.empty_like(gradient)
+        expected_loss = torch.zeros_like(loss)
+        expected_grad = torch.zeros_like(gradient)
         for key in (3, 9):
             mask = key_ids == key
+            if response_rows is not None:
+                mask &= response_rows
             group_logits = s.detach()[mask].requires_grad_()
             if reverse:
                 group_loss = _NitrobrewReverseKL.apply(z[mask], unembeds[key], group_logits, 1024, temperature)
@@ -223,11 +226,14 @@ class TestMultiTeacherGrouping:
         expected = _naive_forward_kl(z, w, s)
         assert torch.allclose(out["distillation_losses"][0], expected, atol=1e-5, rtol=1e-4)
 
-    def test_missing_teacher_raises(self):
+    @pytest.mark.parametrize(
+        "response_rows", [None, torch.tensor([True, True, False, False]), torch.zeros(4, dtype=torch.bool)]
+    )
+    def test_missing_teacher_raises(self, response_rows):
         z, w, s = _make_inputs(seed=10, n=4)
         key_ids = torch.tensor([0, 0, 5, 5])  # no unembed for id 5
         with pytest.raises(RuntimeError, match="no registered teacher unembedding"):
-            compute_nitrobrew_multi_kl(s[None], z[None], key_ids, {0: w}, self._config(), "thd")
+            compute_nitrobrew_multi_kl(s[None], z[None], key_ids, {0: w}, self._config(), "thd", response_rows)
 
     def test_kd_temperature_applied(self):
         z, w, s = _make_inputs(seed=11, n=4)
@@ -264,3 +270,33 @@ class TestUlyssesSharding:
             ]
         )
         assert torch.allclose(kl, expected, atol=1e-5, rtol=1e-4)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_shards_response_rows_with_padding(self, monkeypatch, rank):
+        import verl_omni.trainer.distillation.nitrobrew_loss as nl
+
+        def shard(tensor, dim):
+            return torch.cat([tensor, torch.zeros_like(tensor.narrow(dim, 0, 1))], dim=dim).chunk(2, dim=dim)[rank]
+
+        monkeypatch.setattr(nl, "get_ulysses_sequence_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(nl, "slice_input_tensor", shard)
+        z, w, s = _make_inputs(seed=7, n=5)
+        logits = shard(s[None], 1).requires_grad_()
+        cfg = type("C", (), {"distillation_loss": _LossConfig(log_prob_min_clamp=None)})()
+        result = nl.compute_nitrobrew_multi_kl(
+            logits,
+            z[None],
+            torch.zeros(5, dtype=torch.long),
+            {0: w},
+            cfg,
+            "thd",
+            response_rows=torch.tensor([False, False, False, True, False]),
+        )["distillation_losses"]
+        reference = logits.detach().clone().requires_grad_()
+        selected = torch.tensor([rank == 1, False, False])
+        expected = _naive_forward_kl(shard(z, 0), w, reference[0]) * selected
+        torch.testing.assert_close(result[0], expected, atol=1e-5, rtol=1e-4)
+        result.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(logits.grad, reference.grad, atol=1e-5, rtol=1e-4)
+        assert torch.count_nonzero(logits.grad[0, ~selected]) == 0

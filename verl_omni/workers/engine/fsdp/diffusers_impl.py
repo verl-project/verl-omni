@@ -74,6 +74,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -1025,23 +1026,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             "sp_size",
         ]
         if timesteps_key == "all_timesteps":
+            shared_keys.append("valid_trajectory")
             latents = data.get("all_latents", None)
             if not isinstance(latents, torch.Tensor) or latents.ndim != 4 or latents.shape[1] != num_steps + 1:
                 raise ValueError("Staged PPO all_latents must have shape (batch, timesteps + 1, tokens, channels).")
             required = ("all_timesteps", "all_latents", "advantages", "prompt_embeds")
-            step_fields = dict.fromkeys(
-                (
-                    "all_timesteps",
-                    "old_log_probs",
-                    "advantages",
-                    "ref_log_prob",
-                    "ref_prev_sample_mean",
-                    "teacher_prev_sample_mean",
-                    "old_prev_sample_mean",
-                    "rollout_is_weights",
-                ),
-                1,
-            )
+            step_fields = dict.fromkeys(("all_timesteps", *PPO_LOSS_STEP_FIELDS), 1)
             step_fields["all_latents"] = 2
         else:
             latents = data.get("latents_clean", None)
@@ -1330,37 +1320,7 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-
-            # TODO (mike): refactor the data preparation logic here
-            if micro_batch.get("ref_log_prob", None) is not None:
-                data["ref_log_prob"] = micro_batch["ref_log_prob"][:, step]
-
-            if micro_batch.get("ref_prev_sample_mean", None) is not None:
-                data["ref_prev_sample_mean"] = micro_batch["ref_prev_sample_mean"][:, step]
-
-            if micro_batch.get("teacher_prev_sample_mean", None) is not None:
-                data["teacher_prev_sample_mean"] = micro_batch["teacher_prev_sample_mean"][:, step]
-
-            if micro_batch.get("old_prev_sample_mean", None) is not None:
-                data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
-
-            if micro_batch.get("rollout_is_weights", None) is not None:
-                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
-
+            data = prepare_ppo_loss_data(micro_batch, step)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"

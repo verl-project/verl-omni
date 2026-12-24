@@ -53,6 +53,7 @@ from verl_omni.workers.config import (
     VeOmniDiffusionEngineConfig,
     VeOmniDiffusionOptimizerConfig,
 )
+from verl_omni.workers.engine.diffusion_loss_inputs import prepare_ppo_loss_data
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
 
 logger = logging.getLogger(__file__)
@@ -486,36 +487,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-
-            if micro_batch.get("ref_log_prob", None) is not None:
-                data["ref_log_prob"] = micro_batch["ref_log_prob"][:, step]
-
-            if micro_batch.get("ref_prev_sample_mean", None) is not None:
-                data["ref_prev_sample_mean"] = micro_batch["ref_prev_sample_mean"][:, step]
-
-            if micro_batch.get("teacher_prev_sample_mean", None) is not None:
-                data["teacher_prev_sample_mean"] = micro_batch["teacher_prev_sample_mean"][:, step]
-
-            if micro_batch.get("old_prev_sample_mean", None) is not None:
-                data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
-
-            if micro_batch.get("rollout_is_weights", None) is not None:
-                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
-
+            data = prepare_ppo_loss_data(micro_batch, step)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
