@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -305,6 +305,46 @@ Pull requests targeting those branches run via `.github/workflows/pr-ci.yml`
 
 Labels are not mutually exclusive. Applying both ci-npu-core and ci-npu-e2e
 runs both groups.
+
+## Multi-Node NPU Smoke
+
+`.github/workflows/npu_multinode_smoke.yml` runs the two V1 smokes on two
+16-NPU worker nodes through the in-cluster RayJob submitter: Qwen3-Omni Thinker
+GSPO and Qwen-Image FlowGRPO. It is standalone: `pr-ci.yml` does not gate or
+call it.
+
+| Trigger | Effect |
+|---|---|
+| Schedule (`0 18 * * *`, 02:00 Asia/Shanghai) and `workflow_dispatch` | Both smokes with `TOTAL_TRAIN_STEPS=2` |
+| Pull request labeled `ci-npu-multinode` | Both smokes with `TOTAL_TRAIN_STEPS=1`, only when the diff matches the workflow's `paths:` filter |
+
+The GitHub job runs on the zero-NPU submitter pool
+`linux-aarch64-a3-800i-omni-0`, with cluster DNS (`--dns 10.247.3.10`), and this
+A3 image:
+
+```text
+swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a3:v011-vllm033-omni033
+```
+
+It stages the checkout under the shared `/root/.cache/verl_ci/verl-omni`, submits
+a RayJob with `WORKER_REPLICAS=2` through
+`tests/npu_smoke/multinode/submit_and_wait_rayjob.sh`, and watches it to
+completion. The RayJob head pod has no NPUs and runs the driver
+`tests/special_e2e/run_npu_multinode_smoke.sh`; the two 16-NPU worker pods are sized by
+`npu_multinode_patches.json` and placed on distinct hosts by the submitter's
+RayJob template (required hostname anti-affinity).
+Inside the head pod, `tests/npu_smoke/multinode/run_multinode_testing.sh` installs
+the checkout on every pod, the launcher runs `preflight_npu_multinode.py` (two
+worker nodes with 16 free NPUs each, shared-filesystem visibility, expected
+worker env) and both smokes with `++trainer.nnodes=2` overrides, and
+`actor_placement_probe.py` proves the actor workers landed on both nodes.
+Logs land under `/root/.cache/verl_omni_ci/<run>-<attempt>/logs` on the shared
+cache and are uploaded as the `npu-multinode-smoke-logs` artifact; a final step
+deletes the run's RayJobs.
+
+`tests/utils/test_npu_multinode_launcher_on_cpu.py` covers the launcher command
+lines, the preflight selection, the placement probe and the
+`NPU_E2E_SKIP_DEVICE_COUNT_CHECK` knob on CPU.
 
 ## Runtime Environment
 
