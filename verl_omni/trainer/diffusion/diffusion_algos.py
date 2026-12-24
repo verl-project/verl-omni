@@ -326,6 +326,7 @@ class FlowGRPOLoss(DiffusionLossFn):
         advantages: torch.Tensor,
         config: DiffusionActorConfig,
         rollout_is_weights: Optional[torch.Tensor] = None,
+        defer_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the clipped policy objective and related metrics for FlowGRPO.
 
@@ -346,6 +347,7 @@ class FlowGRPOLoss(DiffusionLossFn):
                 IS weights and RS rejection (rejected samples have weight 0). When provided,
                 the per-element policy loss is multiplied by these (detached) weights before
                 the mean reduction.
+            defer_metrics (bool): Keep metrics as detached scalars on the input device.
         """
         assert config is not None, "config is required for FlowGRPOLoss!"
         loss_cfg = config.diffusion_loss
@@ -376,14 +378,16 @@ class FlowGRPOLoss(DiffusionLossFn):
             ratio_std = ratio.std(unbiased=ratio.numel() > 1)
 
         pg_metrics = {
-            "actor/ppo_kl": ppo_kl.detach().item(),
-            "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-            "actor/pg_clipfrac_higher": pg_clipfrac_higher.detach().item(),
-            "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
-            "actor/ratio_mean": ratio_mean.detach().item(),
-            "actor/ratio_std": ratio_std.detach().item(),
+            "actor/ppo_kl": ppo_kl,
+            "actor/pg_clipfrac": pg_clipfrac,
+            "actor/pg_clipfrac_higher": pg_clipfrac_higher,
+            "actor/pg_clipfrac_lower": pg_clipfrac_lower,
+            "actor/ratio_mean": ratio_mean,
+            "actor/ratio_std": ratio_std,
         }
-        return pg_loss, pg_metrics
+        if defer_metrics:
+            return pg_loss, pg_metrics
+        return pg_loss, {key: value.item() for key, value in pg_metrics.items()}
 
     def __call__(
         self,
@@ -398,6 +402,7 @@ class FlowGRPOLoss(DiffusionLossFn):
             advantages=data["advantages"],
             config=config,
             rollout_is_weights=data.get("rollout_is_weights", None),
+            defer_metrics=tu.get_non_tensor_data(data, "defer_diffusion_metrics", default=False),
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 

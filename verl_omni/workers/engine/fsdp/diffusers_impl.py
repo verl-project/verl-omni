@@ -21,6 +21,7 @@ import os
 import shutil
 import warnings
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
 
@@ -53,6 +54,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.utils.memory_utils import aggressive_empty_cache
+from verl.utils.metric import AggregationType, Metric
 from verl.utils.model import convert_weight_keys
 from verl.utils.py_functional import append_to_dict
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -653,7 +655,29 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    @staticmethod
+    def _materialize_step_scalars(output_lst):
+        """Batch the transfer of detached losses and mean metrics before DP aggregation."""
+        pending = defaultdict(list)
+        for output in output_lst:
+            losses = output.get("loss", [])
+            for index, value in enumerate(losses):
+                if isinstance(value, torch.Tensor):
+                    pending[value.device, value.dtype].append((losses, index, value))
+            for metrics in output.get("metrics", []):
+                for key, value in metrics.items():
+                    if isinstance(value, torch.Tensor):
+                        pending[value.device, value.dtype].append((metrics, key, value))
+
+        for entries in pending.values():
+            values = torch.stack([value.reshape(()) for _, _, value in entries]).tolist()
+            for (container, key, _), value in zip(entries, values, strict=True):
+                if isinstance(key, str):
+                    value = Metric(aggregation=AggregationType.MEAN, value=value)
+                container[key] = value
+
     def postprocess_batch_func(self, output_lst, indices, data: TensorDict):
+        self._materialize_step_scalars(output_lst)
         model_output = {}
         losses = []
         aggregated_metrics = {}
@@ -1321,6 +1345,7 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
 
         if loss_function is not None:
             data = prepare_ppo_loss_data(micro_batch, step)
+            tu.assign_non_tensor(data, defer_diffusion_metrics=True)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -1329,7 +1354,7 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
 
         output = {
             "model_output": model_output,
-            "loss": loss.detach().item(),
+            "loss": loss.detach(),
             "metrics": metrics,
         }
 
