@@ -27,7 +27,6 @@ import re
 from pathlib import Path
 
 import datasets
-from verl.utils.hdfs_io import copy, makedirs
 
 DEFAULT_DATASET = "CarperAI/pickapic_v1_no_images_training_sfw"
 DEFAULT_DATA_SOURCE = "pickapic_v1"
@@ -192,6 +191,8 @@ def main() -> None:
     print(f"Wrote {len(train_dataset)} train / {len(validation_dataset)} validation prompts to {output_dir}")
 
     if args.hdfs_dir:
+        from verl.utils.hdfs_io import copy, makedirs
+
         makedirs(args.hdfs_dir)
         copy(src=str(output_dir), dst=args.hdfs_dir)
 

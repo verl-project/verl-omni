@@ -99,8 +99,18 @@ def test_cosmos3_i2v_convert_split_and_validation(tmp_path: Path):
         json.dumps({"prompt": "Two images", "images": ["images/frame_0.png", "images/frame_0.png"]}) + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="exactly one reference image"):
+    with pytest.raises(ValueError, match="exactly one string reference image"):
         mod.convert_split(tmp_path, "bad")
+
+    non_str_image_jsonl = tmp_path / "non_str_image.jsonl"
+    non_str_image_jsonl.write_text(
+        json.dumps({"prompt": "A wave", "image": ["images/frame_0.png"]}) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="must be a string path"):
+        mod.convert_split(tmp_path, "non_str_image")
+
+    with pytest.raises(ValueError, match="max_samples must be -1"):
+        mod.convert_split(tmp_path, "train", max_samples=0)
 
     blank_image_jsonl = tmp_path / "blank_image.jsonl"
     blank_image_jsonl.write_text(json.dumps({"prompt": "A wave", "image": "   "}) + "\n", encoding="utf-8")

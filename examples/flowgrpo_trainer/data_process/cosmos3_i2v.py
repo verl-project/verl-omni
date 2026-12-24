@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from verl.utils.hdfs_io import copy, makedirs
 
 DEFAULT_DATA_SOURCE = "cosmos3_i2v"
 
@@ -35,14 +34,16 @@ DEFAULT_DATA_SOURCE = "cosmos3_i2v"
 def _resolve_image_name(example: dict[str, Any]) -> str:
     image = example.get("image")
     if image is not None:
-        resolved = str(image).strip()
+        if not isinstance(image, str):
+            raise ValueError(f"Cosmos3 I2V 'image' field must be a string path, got {type(image).__name__}.")
+        resolved = image.strip()
         if not resolved:
             raise ValueError("Each Cosmos3 I2V row must specify a non-empty reference image path.")
         return resolved
     images = example.get("images")
-    if not isinstance(images, list) or len(images) != 1 or images[0] is None:
-        raise ValueError("Each Cosmos3 I2V row must contain exactly one reference image.")
-    resolved = str(images[0]).strip()
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], str):
+        raise ValueError("Each Cosmos3 I2V row must contain exactly one string reference image path.")
+    resolved = images[0].strip()
     if not resolved:
         raise ValueError("Each Cosmos3 I2V row must specify a non-empty reference image path.")
     return resolved
@@ -57,6 +58,8 @@ def convert_split(
     negative_prompt: str = "",
 ) -> pd.DataFrame:
     """Convert ``<input_dir>/<split>.jsonl`` into a Cosmos3 I2V parquet DataFrame."""
+    if max_samples < -1 or max_samples == 0:
+        raise ValueError(f"max_samples must be -1 (all) or a positive integer, got {max_samples}.")
     rows: list[dict[str, Any]] = []
     jsonl_path = input_dir / f"{split}.jsonl"
     if not jsonl_path.is_file():
@@ -123,10 +126,10 @@ def main() -> None:
     parser.add_argument("--train-size", type=int, default=-1)
     parser.add_argument("--val-size", type=int, default=-1)
     args = parser.parse_args()
-    if args.train_size < -1:
-        parser.error(f"--train-size must be >= -1, got {args.train_size}")
-    if args.val_size < -1:
-        parser.error(f"--val-size must be >= -1, got {args.val_size}")
+    if args.train_size < -1 or args.train_size == 0:
+        parser.error(f"--train-size must be -1 (all) or positive, got {args.train_size}")
+    if args.val_size < -1 or args.val_size == 0:
+        parser.error(f"--val-size must be -1 (all) or positive, got {args.val_size}")
 
     input_dir = args.input_dir.expanduser()
     output_dir = args.output_dir.expanduser()
@@ -151,6 +154,8 @@ def main() -> None:
     print(f"Wrote {len(train_df)} train / {len(val_df)} validation I2V samples to {output_dir}")
 
     if args.hdfs_dir:
+        from verl.utils.hdfs_io import copy, makedirs
+
         makedirs(args.hdfs_dir)
         copy(src=str(output_dir), dst=args.hdfs_dir)
 

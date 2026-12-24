@@ -1,6 +1,6 @@
 # Train Cosmos3 with FlowGRPO (V1 Sync Trainer)
 
-Last updated: 12/20/2026
+Last updated: 12/23/2026
 
 Online LoRA FlowGRPO recipes for NVIDIA Cosmos3 visual world models covering
 Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
@@ -148,8 +148,10 @@ Verified on `nvidia/Cosmos3-Edge@09e9b1216e26`:
 
 ## Key Architecture Notes
 
-- **Tokenizer path:** Always point `actor_rollout_ref.model.tokenizer_path` to
-  `<checkpoint>/text_tokenizer` so `chat_template.jinja` loads cleanly.
+- **Local checkpoint & tokenizer path:** Download `nvidia/Cosmos3-Edge` to a
+  local directory (`MODEL_PATH`, default `$WORKSPACE/models/Cosmos3-Edge`) so
+  `TOKENIZER_PATH` (default `$MODEL_PATH/text_tokenizer`) resolves
+  `chat_template.jinja` cleanly.
 - **FP32 LoRA master weights:** Keep `actor_rollout_ref.model.lora_dtype=float32`
   to prevent BF16 LoRA ratcheting and preserve rollout-to-actor parity alongside
   Cosmos3's `_keep_in_fp32_modules=["time_embedder"]` (`lora_alpha=64, lr=1e-4`

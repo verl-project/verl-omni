@@ -2,7 +2,8 @@
 # Cosmos3-Edge (4B) T2I LoRA FlowGRPO with PickScore reward (V1 synchronous trainer).
 #
 # Prerequisites:
-#   1. Download nvidia/Cosmos3-Edge (or let MODEL_PATH point to your local checkout).
+#   1. Download nvidia/Cosmos3-Edge to a local directory containing text_tokenizer/
+#      (default: $WORKSPACE/models/Cosmos3-Edge).
 #      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
 #   2. Prepare Pick-a-Pic v1 prompts:
 #        python3 examples/flowgrpo_trainer/data_process/cosmos3_t2i.py \
@@ -15,7 +16,8 @@
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}
-MODEL_PATH=${MODEL_PATH:-nvidia/Cosmos3-Edge}
+MODEL_PATH=${MODEL_PATH:-$WORKSPACE/models/Cosmos3-Edge}
+TOKENIZER_PATH=${TOKENIZER_PATH:-$MODEL_PATH/text_tokenizer}
 PICKSCORE_MODEL_PATH=${PICKSCORE_MODEL_PATH:-yuvalkirstain/PickScore_v1}
 DATA_DIR=${DATA_DIR:-$WORKSPACE/data/pickapic_v1/cosmos3_t2i}
 NUM_GPUS=${NUM_GPUS:-4}
@@ -39,8 +41,12 @@ VAL_INFERENCE_STEPS=${VAL_INFERENCE_STEPS:-20}
 SAVE_FREQ=${SAVE_FREQ:-30}
 TEST_FREQ=${TEST_FREQ:-10}
 
-if (( NUM_GPUS <= 0 || ROLLOUT_TP <= 0 || NUM_GPUS % ROLLOUT_TP != 0 )); then
-    echo "NUM_GPUS (${NUM_GPUS}) and ROLLOUT_TP (${ROLLOUT_TP}) must be positive with NUM_GPUS divisible by ROLLOUT_TP." >&2
+if [[ ! "$NUM_GPUS" =~ ^[1-9][0-9]*$ || ! "$ROLLOUT_TP" =~ ^[1-9][0-9]*$ ]] || (( NUM_GPUS % ROLLOUT_TP != 0 )); then
+    echo "NUM_GPUS (${NUM_GPUS}) and ROLLOUT_TP (${ROLLOUT_TP}) must be positive integers with NUM_GPUS divisible by ROLLOUT_TP." >&2
+    exit 1
+fi
+if [[ ! -d "$MODEL_PATH" || ! -d "$TOKENIZER_PATH" ]]; then
+    echo "MODEL_PATH must point to a local Cosmos3 checkpoint containing text_tokenizer/ (got MODEL_PATH='${MODEL_PATH}', TOKENIZER_PATH='${TOKENIZER_PATH}')." >&2
     exit 1
 fi
 
@@ -84,7 +90,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     algorithm.global_std=False \
     actor_rollout_ref.model.algorithm=flow_grpo \
     "actor_rollout_ref.model.path=$MODEL_PATH" \
-    "actor_rollout_ref.model.tokenizer_path=$MODEL_PATH/text_tokenizer" \
+    "actor_rollout_ref.model.tokenizer_path=$TOKENIZER_PATH" \
     actor_rollout_ref.model.attn_backend=$ATTN_BACKEND \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.model.lora_rank=64 \
