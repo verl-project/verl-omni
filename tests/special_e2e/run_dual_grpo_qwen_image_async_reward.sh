@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# DualGRPO async-reward e2e smoke (minimal runtime), composite agent loop.
+# DualGRPO async-reward e2e smoke (minimal runtime) on the v1 trainer
+# (main_diffusion_v1, sync + TransferQueue), composite agent loop.
 #
 # Exercises:
 #   dummy parquet -> composite_single_turn_agent (AR rewrite + DiT images) ->
@@ -19,7 +20,6 @@
 # Usage:
 #     CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
 #     bash tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh
-# Note: it is not added into GPU CI list since FA2 is not supported.
 
 set -euo pipefail
 
@@ -79,9 +79,12 @@ python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --train_size "${synthetic_train_size}" \
     --val_size 4
 
-python3 -m verl_omni.trainer.main_diffusion \
-    trainer.use_v1=false \
+python3 -m verl_omni.trainer.main_diffusion_v1 \
+    trainer.use_v1=true \
+    trainer.v1.trainer_mode=sync \
+    trainer.v1.sampler.drop_incomplete_groups=True \
     algorithm.adv_estimator=flow_grpo \
+    algorithm.trainer_type=composite_policy_gradient \
     data.train_files="${dummy_train_path}" \
     data.val_files="${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
@@ -90,6 +93,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.algorithm=dual_grpo \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
@@ -98,8 +102,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.exclude_modules=".*visual.*" \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.actor.optim.lr=1e-4 \
-    algorithm.trainer_type=composite_policy_gradient \
-    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${mini_bsz} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
@@ -118,7 +120,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.m=${rollout_m} \
     actor_rollout_ref.rollout.n=${rollout_n} \
     actor_rollout_ref.rollout.agent.num_workers=1 \
-    +actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager \
     actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent \
     actor_rollout_ref.rollout.ar.response_length=32 \
     actor_rollout_ref.rollout.load_format=safetensors \

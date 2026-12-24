@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci-e2e-diffusion GPU smoke tests (4-GPU): end-to-end diffusion training paths.
 # Models with a landed v1 recipe run on the V1 sync trainer (Qwen-Image-Edit,
-# FlowGRPO, online DPO, DiffusionNFT, MiniMax-H3 T2VA/FL2VA/Ref2VA) and the async V1
+# FlowGRPO, online DPO, DiffusionNFT, DualGRPO, MiniMax-H3 T2VA/FL2VA/Ref2VA) and the async V1
 # trainers keep their dedicated tests (FlowGRPO separate_async, two-teacher
 # OPD). Bagel PickScore stays on v0 until its v1 recipe lands (#511); the
 # sync-separate smoke keeps the deprecated v0 distributed path covered
@@ -116,5 +116,14 @@ run_test 16 "V1 colocate TransferQueue checkpoint recovery" \
 run_test 17 "DiffusionART v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
     bash tests/special_e2e/run_diffusionart_qwen_image.sh "${diffusion_trainer_args[@]}"
+
+# DualGRPO AR needs local flash-attn; skip the native/SDPA overrides.
+dual_grpo_trainer_args=()
+if [[ -n "${RAY_MASTER_PORT_RANGE:-}" ]]; then
+    dual_grpo_trainer_args+=("trainer.ray_master_port_range=[${RAY_MASTER_PORT_RANGE}]")
+fi
+run_test 18 "DualGRPO v1 sync trainer e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+    bash tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh "${dual_grpo_trainer_args[@]}"
 
 gpu_smoke_summary
