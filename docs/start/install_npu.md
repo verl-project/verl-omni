@@ -1,6 +1,6 @@
 # Installation (NPU)
 
-Last updated: 11/10/2026
+Last updated: 12/18/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -143,9 +143,16 @@ for all supported Ascend devices. The image includes CANN, `torch-npu`,
 
 Pass `BASE_IMAGE` and `SOC_VERSION` from the same row, and set
 `FLA_NPU_PACKAGE` to the row's `flash-linear-attention-npu-<variant>`
-(`a2`/`a3`/`a5`, same version). The Dockerfile has a
-single `FROM`, so the build pulls only that image. Omitting both build args
-uses the A3 row.
+(`a2`/`a3`/`a5`, same version). The build defaults to A3.
+
+Omit `--target` for the standard `runtime` image. BuildKit skips the
+`veomni` stage when building `runtime`.
+
+To install VeOmni, add `--target veomni` to the build command below.
+Both targets use the same CANN base image. The `veomni` target reads the
+VeOmni, Diffusers and PEFT requirements from the selected verl-omni
+checkout. VeOmni 0.1.14 requires `datasets>=2.20.0,<=2.21.0`.
+Install model-specific reward packages separately.
 
 | Device | `BASE_IMAGE` | `SOC_VERSION` |
 | --- | --- | --- |
@@ -169,6 +176,7 @@ docker build \
   -f docker/Dockerfile.npu \
   --build-arg BASE_IMAGE=$BASE_IMAGE \
   --build-arg SOC_VERSION=$SOC_VERSION \
+  --build-arg FLA_NPU_PACKAGE=flash-linear-attention-npu-a5==26.9.1 \
   -t $IMAGE \
   .
 ```
