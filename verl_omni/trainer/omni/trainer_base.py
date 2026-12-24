@@ -70,6 +70,7 @@ from verl_omni.trainer.perf_profiler_trigger import (
     ProfileWindowMixin,
     build_perf_profiler_controller,
 )
+from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
@@ -301,6 +302,21 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             self._on_profiling_train_end()
         finally:
             self._cleanup_active_profiling()
+
+    def _compute_old_log_prob(self, batch: Any, metrics: dict[str, Any]) -> Any:
+        batch = super()._compute_old_log_prob(batch, metrics)
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        bypass_mode = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
+        if bypass_mode or not bool(self.config.actor_rollout_ref.rollout.get("calculate_log_probs", False)):
+            return batch
+
+        data = tq.kv_batch_get(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=["old_log_probs", "rollout_log_probs", "response_mask"],
+        )
+        metrics.update(compute_rollout_corr_metrics_from_batch(data.to_padded_tensor(), bypass_mode=False))
+        return batch
 
     def _compute_metrics(
         self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int

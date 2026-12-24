@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test eligibility, the existing actor RPC, and diagnostics for proximal reuse."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,10 +13,10 @@ import torch
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
-from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 
 from verl_omni.trainer.omni import ray_omni_trainer_separate_async as omni_separate_async
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
+from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 
 CONFIG_DIR = Path(__file__).resolve().parents[3] / "verl_omni" / "trainer" / "config"
 
@@ -64,12 +67,17 @@ def build_trainer():
         (["trainer.reuse_proximal_anchor=true", "actor_rollout_ref.actor.megatron.router_replay.mode=R2"], 2),
     ],
 )
-def test_ineligible_batch_uses_existing_old_log_prob_rpc(build_trainer, monkeypatch, overrides, count):
+def test_ineligible_batch_uses_existing_old_log_prob_rpc(
+    build_trainer: Callable[..., OmniPPOTrainerSeparateAsync],
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: list[str],
+    count: int,
+) -> None:
     trainer = build_trainer(*overrides)
     batch = KVBatchMeta(partition_id="train", keys=[str(i) for i in range(count)], tags=[{}] * count)
     metrics = {}
     original = Mock(return_value=batch)
-    monkeypatch.setattr(PPOTrainerSeparateAsync, "_compute_old_log_prob", original)
+    monkeypatch.setattr(OmniPPOTrainer, "_compute_old_log_prob", original)
 
     assert trainer._compute_old_log_prob(batch, metrics) is batch
     original.assert_called_once_with(batch, metrics)
@@ -77,12 +85,14 @@ def test_ineligible_batch_uses_existing_old_log_prob_rpc(build_trainer, monkeypa
 
 
 @pytest.mark.parametrize("architecture", ["MiniCPMO", "UnregisteredArchitecture"])
-def test_other_omni_architecture_uses_existing_old_log_prob_rpc(build_trainer, monkeypatch, architecture):
+def test_other_omni_architecture_uses_existing_old_log_prob_rpc(
+    build_trainer: Callable[..., OmniPPOTrainerSeparateAsync], monkeypatch: pytest.MonkeyPatch, architecture: str
+) -> None:
     trainer = build_trainer("trainer.reuse_proximal_anchor=true")
     trainer._model_architecture = architecture
     batch = KVBatchMeta(partition_id="train", keys=["0", "1"], tags=[{}, {}])
     original = Mock(return_value=batch)
-    monkeypatch.setattr(PPOTrainerSeparateAsync, "_compute_old_log_prob", original)
+    monkeypatch.setattr(OmniPPOTrainer, "_compute_old_log_prob", original)
     metrics = {}
 
     assert trainer._compute_old_log_prob(batch, metrics) is batch
@@ -94,7 +104,9 @@ def _nested(rows):
     return torch.nested.as_nested_tensor([torch.tensor(row) for row in rows], layout=torch.jagged)
 
 
-def test_reuse_updates_once_and_keeps_rollout_diagnostics(build_trainer, monkeypatch):
+def test_reuse_updates_once_and_keeps_rollout_diagnostics(
+    build_trainer: Callable[..., OmniPPOTrainerSeparateAsync], monkeypatch: pytest.MonkeyPatch
+) -> None:
     trainer = build_trainer(
         "trainer.reuse_proximal_anchor=true",
         "actor_rollout_ref.actor.megatron.expert_model_parallel_size=2",
@@ -152,3 +164,5 @@ def test_reuse_updates_once_and_keeps_rollout_diagnostics(build_trainer, monkeyp
     assert metrics["actor/entropy"] == pytest.approx(0.4)
     assert "training/rollout_actor_probs_pearson_corr" in metrics
     assert "rollout_corr/kl" in metrics
+    assert metrics["rollout_corr/logprob_abs_diff_mean"] == pytest.approx(0.2)
+    assert metrics["rollout_corr/logprob_abs_diff_max"] == pytest.approx(0.3)
