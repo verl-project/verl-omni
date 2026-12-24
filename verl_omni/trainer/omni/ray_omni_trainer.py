@@ -404,8 +404,11 @@ class OmniDirectPreferenceRayTrainer:
             actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load
         )
 
+        is_epoch_boundary = self.global_steps % len(self.train_dataloader) == 0 
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
+            if is_epoch_boundary:
+                return self.global_steps
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
@@ -645,6 +648,10 @@ class OmniDirectPreferenceRayTrainer:
         meta_info = self._omni_dpo_meta_info()
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
+            sampler = self.train_dataloader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+
             for batch_dict in self.train_dataloader:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
