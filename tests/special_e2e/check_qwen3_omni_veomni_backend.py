@@ -14,13 +14,12 @@
 """Two-GPU VeOmni backend smoke: asymmetric images, EP=2 and full-weight export.
 
 Run with ``torchrun --standalone --nproc_per_node=2``. Builds a tiny checkpoint
-without downloading weights. Requires the GPU training environment with VeOmni.
+without downloading weights. Checks the export on a vLLM-Omni Thinker with TP=2 and EP=2.
 """
 
 import argparse
 import os
 import tempfile
-from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +28,7 @@ import torch.distributed as dist
 from build_qwen3_omni_tiny_random import _build_tiny_config
 from tensordict import TensorDict
 from transformers import AutoConfig
-from veomni.arguments import OpsImplementationConfig
+from veomni.arguments import AcceleratorConfig, FSDPConfig, OpsImplementationConfig
 from veomni.distributed import parallel_state
 from veomni.models.auto import build_foundation_model
 from verl.trainer.config import CheckpointConfig
@@ -40,53 +39,15 @@ from verl_omni.workers.engine.veomni.omni_impl import OmniVeOmniEngine
 
 
 def _init_parallel_state() -> None:
-    """Initialize 2-GPU EP=2 FSDP2 parallel state across VeOmni 0.1.12 and 0.1.14+."""
-    if hasattr(parallel_state, "init_parallel_state_from_config"):
-        from veomni.arguments import AcceleratorConfig, FSDPConfig
-
-        accelerator = AcceleratorConfig(
-            dp_replicate_size=1,
-            dp_shard_size=2,
-            ep_size=2,
-            ulysses_size=1,
-            fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
-        )
-        parallel_state.init_parallel_state_from_config(accelerator, name=None)
-        return
-    parallel_state.init_parallel_state(dp_size=2, dp_replicate_size=1, dp_shard_size=2, extra_parallel_sizes=(2,))
-
-
-def _build_engine_ops_kwargs(
-    ops: OpsImplementationConfig,
-    attn_implementation: str,
-    engine_config_cls: type = VeOmniEngineConfig,
-) -> dict[str, str]:
-    """Forward non-None VeOmni op defaults into VeOmniEngineConfig across 0.1.12 and 0.1.14+."""
-    engine_fields = {f.name for f in fields(engine_config_cls)}
-    kwargs: dict[str, str] = {"attn_implementation": attn_implementation}
-    for name in (
-        "moe_implementation",
-        "cross_entropy_loss_implementation",
-        "rms_norm_implementation",
-        "rotary_pos_emb_implementation",
-        "load_balancing_loss_implementation",
-    ):
-        value = getattr(ops, name, None)
-        if value is not None and name in engine_fields:
-            kwargs[name] = value
-
-    for source, fallback in (
-        ("gated_mlp_implementation", "swiglu_mlp_implementation"),
-        ("swiglu_mlp_implementation", "gated_mlp_implementation"),
-    ):
-        value = getattr(ops, source, None)
-        if value is None:
-            continue
-        target = source if source in engine_fields else fallback
-        if target in engine_fields:
-            kwargs[target] = value
-        break
-    return kwargs
+    """Initialize an unnamed FSDP2 mesh with both ranks in one expert group."""
+    accelerator = AcceleratorConfig(
+        dp_replicate_size=1,
+        dp_shard_size=2,
+        ep_size=2,
+        ulysses_size=1,
+        fsdp_config=FSDPConfig(fsdp_mode="fsdp2"),
+    )
+    parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
 
 def _build_checkpoint(path):
@@ -128,6 +89,83 @@ def _build_checkpoint(path):
     model.save_pretrained(path, state_dict=state)
 
 
+def _expected_thinker_shard(
+    name: str, param: torch.Tensor, weights: dict[str, torch.Tensor], num_experts: int, rank: int, size: int
+) -> torch.Tensor:
+    key = "thinker." + name.removeprefix("language_model.")
+    if key.endswith((".w13_weight", ".w2_weight")):
+        prefix = key.split(".experts.")[0]
+        projections = ("gate", "up") if key.endswith(".w13_weight") else ("down",)
+        experts = [
+            torch.cat([weights.pop(f"{prefix}.experts.{i}.{proj}_proj.weight") for proj in projections])
+            for i in range(num_experts)
+        ]
+        return torch.stack(experts).chunk(size)[rank]
+
+    # Audio and text export separate Q/K/V projections. Vision already packs them.
+    if ".qkv_proj." in key:
+        parts = [weights.pop(key.replace(".qkv_proj.", f".{proj}_proj.")) for proj in "qkv"]
+        return torch.cat([part.chunk(size)[rank] for part in parts])
+    full = weights.pop(key)
+    if ".attn.qkv." in key:
+        return torch.cat([part.chunk(size)[rank] for part in full.chunk(3)])
+    if full.shape == param.shape:
+        return full
+    dim = 0 if full.shape[0] != param.shape[0] else 1
+    return full.chunk(size, dim=dim)[rank]
+
+
+def _check_vllm_weights(path: Path, weights: dict[str, torch.Tensor]) -> None:
+    from verl.utils.device import get_device_name
+    from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm_omni.config.model import OmniModelConfig
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeThinkerForConditionalGeneration,
+    )
+
+    rank, size = dist.get_rank(), dist.get_world_size()
+    architecture = Qwen3OmniMoeThinkerForConditionalGeneration.__name__
+    config = VllmConfig(
+        model_config=OmniModelConfig(
+            model=str(path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            model_arch=architecture,
+            hf_overrides={"architectures": [architecture]},
+        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=size, enable_expert_parallel=True),
+    )
+    with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16), torch.device(get_device_name()):
+        init_distributed_environment(local_rank=int(os.environ["LOCAL_RANK"]))
+        initialize_model_parallel(tensor_model_parallel_size=size)
+        try:
+            model = Qwen3OmniMoeThinkerForConditionalGeneration(vllm_config=config)
+            patch_vllm_moe_model_weight_loader(model)
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.fill_(float("nan"))
+                loaded = model.load_weights(weights.items())
+            params = dict(model.named_parameters())
+            assert params.keys() <= loaded, f"Missing vLLM-Omni parameters: {params.keys() - loaded}"
+            remaining = weights.copy()
+            for name, param in params.items():
+                expected = _expected_thinker_shard(
+                    name, param, remaining, model.config.text_config.num_experts, rank, size
+                )
+                torch.testing.assert_close(param, expected, rtol=0, atol=0, msg=lambda msg, name=name: f"{name}: {msg}")
+            assert not remaining, f"Unused exported weights: {sorted(remaining)}"
+            print(f"PASS rank={rank} vLLM-Omni TP=2 EP=2: {len(params)} parameters match the export", flush=True)
+        finally:
+            destroy_model_parallel()
+
+
 def run(path: Path, moe_implementation: str, attn_implementation: str):
     """Exercise the real sharded engine with image inputs on only one rank."""
     rank = dist.get_rank()
@@ -148,16 +186,16 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
         local_path=str(path),
         enable_gradient_checkpointing=True,
         enable_activation_offload=False,
+        true_on_policy=False,
+        use_fused_kernels=True,
+        fused_kernel_options={"impl_backend": "torch"},
     )
-    # Forward non-None VeOmni op defaults (v0.1.12); on v0.1.14+, unset (None)
-    # op selectors fall back to VeOmniEngineConfig's str defaults ("eager").
-    # The CPU checkpoint fixture above is separate.
-    ops = OpsImplementationConfig(attn_implementation=attn_implementation, moe_implementation=moe_implementation)
     engine = OmniVeOmniEngine(
         model_config=model_config,
         engine_config=VeOmniEngineConfig(
             expert_parallel_size=2,
-            **_build_engine_ops_kwargs(ops, attn_implementation=attn_implementation),
+            attn_implementation=attn_implementation,
+            moe_implementation=moe_implementation,
         ),
         optimizer_config=VeOmniOptimizerConfig(lr=1e-5, total_training_steps=2),
         checkpoint_config=CheckpointConfig(),
@@ -250,6 +288,7 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
         dist.broadcast(reference, src=0)
         torch.testing.assert_close(weight, reference, rtol=0, atol=0, msg=lambda msg, name=name: f"{name}: {msg}")
     print(f"PASS rank={rank} EP=2 export: {len(weights)} tensors match across ranks", flush=True)
+    _check_vllm_weights(path, weights)
 
 
 def main():

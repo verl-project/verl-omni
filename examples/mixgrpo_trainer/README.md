@@ -1,6 +1,6 @@
 # MixGRPO Trainer
 
-Last updated: 06/30/2026
+Last updated: 12/18/2026
 
 This example shows how to post-train `Qwen-Image` with MixGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
@@ -27,9 +27,10 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository:
 Place the raw dataset under `$WORKSPACE/data/ocr` (where `WORKSPACE` defaults to `$HOME`), then preprocess it into parquet files:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr/qwen_image
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr/qwen_image"
 ```
 
 This produces:
@@ -45,7 +46,10 @@ This produces:
 
 ## Run training
 
-Launch the example from the repository root:
+Launch the example from the repository root. Both scripts run on the legacy v0
+trainer (`trainer.use_v1=false`, entrypoint `main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch; no V1 Mix-GRPO recipe
+exists yet.
 
 **GPU (4 GPUs):**
 

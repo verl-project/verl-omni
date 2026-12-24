@@ -22,7 +22,7 @@ from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import OLD_POLICY_DECAY_SCHEDULES
 
-__all__ = ["DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
+__all__ = ["DeterminismConfig", "DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
 
 
 @dataclass
@@ -30,6 +30,8 @@ class DiffusionAlgoConfig(BaseConfig):
     """Diffusion-specific algorithm config."""
 
     trainer_type: str = "policy_gradient"
+    # Distillation method when trainer_type="distillation"; only "tdm" is implemented.
+    distillation_method: str = "tdm"
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
     norm_adv_by_std_in_grpo: bool = True
@@ -53,6 +55,15 @@ class DiffusionAlgoConfig(BaseConfig):
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
     def __post_init__(self):
+        valid_trainer_types = {"policy_gradient", "composite_policy_gradient", "direct_preference", "distillation"}
+        if self.trainer_type not in valid_trainer_types:
+            raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
+        valid_distillation_methods = {"tdm"}
+        if self.distillation_method not in valid_distillation_methods:
+            raise ValueError(
+                f"Invalid distillation_method: {self.distillation_method}. "
+                f"Must be one of {sorted(valid_distillation_methods)}"
+            )
         valid_adv_modes = {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         if self.adv_mode not in valid_adv_modes:
             raise ValueError(f"Invalid adv_mode: {self.adv_mode}. Must be one of {sorted(valid_adv_modes)}")
@@ -87,6 +98,26 @@ class DiffusionAlgoConfig(BaseConfig):
                 )
         if self.train_timestep_count is not None and self.train_timestep_count <= 0:
             raise ValueError(f"train_timestep_count must be positive, got {self.train_timestep_count}.")
+
+
+@dataclass
+class DeterminismConfig(BaseConfig):
+    """Unified determinism switch and master seed."""
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: bool = False
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: Optional[int] = None
+
+    def __post_init__(self):
+        if not self.enable:
+            return
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:
+            raise ValueError(
+                "trainer.determinism.seed must be an integer in [0, 4294967296) when "
+                f"trainer.determinism.enable=true, got {self.seed!r}."
+            )
 
 
 @dataclass

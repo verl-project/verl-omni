@@ -1,4 +1,4 @@
-# Format checks enforced on CI:
+# Format convention this file follows; CI enforces it only for the YAMLs listed in tests/special_sanity/test_config_docs.py:
 # 1. Comments must appear above each field.
 # 2. There must be a blank line between each field.
 # 3. Inline comments (after a field on the same line) are not allowed.
@@ -65,8 +65,29 @@ actor_rollout_ref:
       # Save only LoRA model weights with the FSDP checkpoint saver.
       save_lora_only: false
 
+# Profiler settings inherited from verl.
+global_profiler:
+
+  # Optional step-time regression trigger for Omni V1 sync.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
+
 # Trainer configuration.
 trainer:
+
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
 
   # Port range for torch distributed rendezvous, sliced per worker group. Leave null for ephemeral
   # ports; set it only to isolate concurrent training jobs on one machine.
@@ -77,6 +98,27 @@ trainer:
 
     # Use the omni trainer mode for omni models.
     trainer_mode: omni_sync
+
+    # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
+    watchdog:
+
+      # Disabled by default; uses existing reduced scalar metrics on the trainer driver.
+      enabled: false
+
+      # Consecutive complete observations required for sustained warnings.
+      window_size: 3
+
+      # Accepted observations skipped for sustained rules after start or resume.
+      warmup_steps: 5
+
+      # Minimum accepted observations between alerts for recovered/recurrent episodes.
+      cooldown_steps: 20
+
+      # Warn immediately on a nonfinite gradient norm.
+      enable_nonfinite_grad: true
+
+      # Optional maximum trajectory staleness in model versions; null disables this rule.
+      max_staleness: null
 
 
 # Config for the algorithm.

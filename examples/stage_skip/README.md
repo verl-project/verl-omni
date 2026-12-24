@@ -1,13 +1,14 @@
 # Per-Stage Skip: Cache and Replay RL Pipeline Stages
 
-Last updated: 11/17/2026
+Last updated: 12/16/2026
 
 Stage skip replays the output of one RL pipeline stage for configured global
 steps instead of running it: reward scoring, old log-probs, reference outputs,
 advantages, or the actor update. It extends rollout
-skip, which replays generations, to the stages computed after them. Everything
-is built on verl's `SkipManager` (`BaseSkip`, `SKIP_REGISTRY`,
-`@SkipManager.annotate`) and every role starts disabled.
+skip, which replays generations, to the stages computed after them. The local
+`verl_omni.utils.skip.annotate_stage` decorator wraps each stage. It uses
+verl's `SkipManager` to look up the `BaseSkip` implementation registered
+for that role in `SKIP_REGISTRY`. All roles start disabled.
 
 Use it to:
 

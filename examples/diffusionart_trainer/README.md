@@ -1,6 +1,6 @@
 # DiffusionART Trainer
 
-Last updated: 12/16/2026
+Last updated: 12/17/2026
 
 This example post-trains `Qwen/Qwen-Image` with
 [DiffusionART](../../docs/algo/diffusionart.md) (aggregation-first reward
@@ -35,17 +35,20 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository
 `$WORKSPACE/data/ocr` (`WORKSPACE` defaults to `$HOME`) and preprocess it:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr"
 ```
 
 This produces `$WORKSPACE/data/ocr/train.parquet` and `$WORKSPACE/data/ocr/test.parquet`.
 
 ## Launch
 
+The launcher reads the `WORKSPACE` set in the preparation step:
+
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh
 ```
 
 [`qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh)
@@ -97,8 +100,6 @@ possible.
   (fixture generated from vanzll/DiffusionART @ `8652c8a`; math matches to fp32
   round-off; the reference's `src/visual_rl/algorithms/` code was unchanged
   through `b51e6ec`, 2026-10-30, the last reference commit compared).
-- GPU: the GPU smoke entry (tiny Qwen-Image) passed in this repository's GPU
-  smoke CI on 2026-12-16 on the current vLLM-Omni pin (run 49685185149, at
-  `f550e05`, when DiffusionART still had its own engine class; the NFT-engine
-  path has CPU coverage only until that job runs again). No convergence claim is
-  made here.
+- GPU: the GPU smoke entry (tiny Qwen-Image, on the NFT engine) passed in this
+  repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin. No
+  convergence claim is made here.

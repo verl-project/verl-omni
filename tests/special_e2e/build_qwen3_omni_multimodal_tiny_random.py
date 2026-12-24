@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 
 import torch
 from tokenizers import Tokenizer
@@ -44,6 +45,11 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
 from tokenizers.trainers import BpeTrainer
 from transformers import AutoModelForMultimodalLM, Qwen2TokenizerFast
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/Qwen3-Omni-Multimodal")
 
@@ -234,7 +240,7 @@ def _build_tiny_processor(tokenizer):
     )
 
 
-def build(output_dir: str, *, seed: int = 42, dtype: torch.dtype = torch.bfloat16) -> str:
+def build(output_dir: str, *, seed: int = 42, dtype: torch.dtype = torch.bfloat16, force: bool = True) -> str:
     """Construct and save a tiny random-weight Qwen3-Omni Thinker checkpoint."""
     torch.manual_seed(seed)
 
@@ -262,15 +268,25 @@ def build(output_dir: str, *, seed: int = 42, dtype: torch.dtype = torch.bfloat1
             setattr(sub_config, name, token_id)
 
     model = AutoModelForMultimodalLM.from_config(config).to(dtype)
+    output_dir = os.path.expanduser(output_dir)
 
-    os.makedirs(output_dir, exist_ok=True)
-    model.save_pretrained(output_dir)
-    # Save the full multimodal processor (tokenizer + image/video/audio configs);
-    # the vLLM-Omni rollout loader requires preprocessor_config.json to exist.
-    processor = _build_tiny_processor(tokenizer)
-    processor.save_pretrained(output_dir)
-    _save_preprocessor_config(output_dir, processor)
-    _write_chat_template_config(output_dir)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        model.save_pretrained(staging)
+        # Save the full multimodal processor (tokenizer + image/video/audio configs);
+        # the vLLM-Omni rollout loader requires preprocessor_config.json to exist.
+        processor = _build_tiny_processor(tokenizer)
+        processor.save_pretrained(staging)
+        _save_preprocessor_config(staging, processor)
+        _write_chat_template_config(staging)
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_complete,
+        force=force,
+        publish_last=("config.json", "preprocessor_config.json", "chat_template.json"),
+    )
     return output_dir
 
 
@@ -307,17 +323,24 @@ def _write_chat_template_config(output_dir: str) -> None:
         json.dump({"chat_template": _CHATML_TEMPLATE}, f, indent=2, sort_keys=True)
 
 
-def _checkpoint_has_required_mm_token_ids(output_dir: str) -> bool:
+def _checkpoint_has_required_mm_token_ids(output_dir: str | Path) -> bool:
     """Check generation token IDs and the text-config field vLLM-Omni requires."""
     import json
 
-    config_path = os.path.join(output_dir, "config.json")
-    if not os.path.isfile(config_path):
+    config_path = Path(output_dir) / "config.json"
+    if not config_path.is_file():
         return False
-    with open(config_path, encoding="utf-8") as f:
-        cfg = json.load(f)
-    thinker = cfg.get("thinker_config") or {}
-    if not isinstance(thinker.get("text_config", {}).get("tie_word_embeddings"), bool):
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    thinker = cfg.get("thinker_config")
+    if not isinstance(thinker, dict):
+        return False
+    text_config = thinker.get("text_config")
+    if not isinstance(text_config, dict) or not isinstance(text_config.get("tie_word_embeddings"), bool):
         return False
     required = (
         "image_token_id",
@@ -329,6 +352,14 @@ def _checkpoint_has_required_mm_token_ids(output_dir: str) -> bool:
     return all(thinker.get(name) is not None for name in required)
 
 
+def _checkpoint_is_complete(output_dir: str | Path) -> bool:
+    output_path = Path(output_dir)
+    return all(
+        is_json_object_file(output_path / name)
+        for name in ("config.json", "chat_template.json", "preprocessor_config.json")
+    ) and _checkpoint_has_required_mm_token_ids(output_path)
+
+
 def ensure_tiny_qwen3_omni_multimodal_checkpoint(
     output_dir: str,
     *,
@@ -338,14 +369,9 @@ def ensure_tiny_qwen3_omni_multimodal_checkpoint(
 ) -> str:
     """Build the tiny checkpoint only if it is not already present."""
     output_dir = os.path.expanduser(output_dir)
-    required_files = ("config.json", "chat_template.json", "preprocessor_config.json")
-    if (
-        skip_if_exists
-        and all(os.path.isfile(os.path.join(output_dir, name)) for name in required_files)
-        and _checkpoint_has_required_mm_token_ids(output_dir)
-    ):
+    if skip_if_exists and _checkpoint_is_complete(output_dir):
         return output_dir
-    return build(output_dir, seed=seed, dtype=dtype)
+    return build(output_dir, seed=seed, dtype=dtype, force=not skip_if_exists)
 
 
 def main() -> None:

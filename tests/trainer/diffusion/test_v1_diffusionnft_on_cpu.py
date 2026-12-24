@@ -22,6 +22,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
+from verl.single_controller.base.worker import DispatchInfo
 
 import verl_omni
 
@@ -87,6 +88,7 @@ def test_nft_tq_rows_and_old_policy_schedule(monkeypatch, step, refresh):
     trainer.tokenizer = SimpleNamespace(pad_token_id=0)
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
     trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg._query_dispatch_info.return_value = [DispatchInfo(dp_rank=0, is_mp_src=True)]
     events = []
     trainer.actor_rollout_wg.copy_adapter.side_effect = lambda **kwargs: events.append("copy")
     trainer.actor_rollout_wg.ema_update_adapter.side_effect = lambda **kwargs: events.append("ema")

@@ -29,6 +29,7 @@ from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
+from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
 from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopOutput,
     DiffusionAgentLoopWorker,
@@ -39,6 +40,7 @@ from verl_omni.agent_loop.diffusion_agent_loop_tq import (
     DiffusionAgentLoopManagerTQ,
     DiffusionAgentLoopWorkerTQ,
     create_diffusion_agent_loop_manager,
+    write_diffusion_trajectories_to_tq,
 )
 from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or_entropy
@@ -66,18 +68,26 @@ class _FakeRemoteComputeScore:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("create", [create_diffusion_agent_loop_manager, DiffusionAgentLoopManagerTQ.create])
-async def test_factory_and_class_creation_use_diffusion_tq_workers(monkeypatch, create):
+@pytest.mark.parametrize(
+    ("default_agent_loop", "worker_cls"),
+    [
+        ("diffusion_single_turn_agent", DiffusionAgentLoopWorkerTQ),
+        ("composite_single_turn_agent", CompositeAgentLoopWorkerTQ),
+    ],
+)
+async def test_factory_and_class_creation_select_tq_workers(monkeypatch, create, default_agent_loop, worker_cls):
     def initialize(self):
         self.agent_loop_workers_class = object
+        self.rollout_config = SimpleNamespace(agent=SimpleNamespace(default_agent_loop=default_agent_loop))
 
     async def init_workers(self):
-        assert self.agent_loop_workers_class is DiffusionAgentLoopWorkerTQ
-        self.agent_loop_workers = ["diffusion_worker"]
+        assert self.agent_loop_workers_class is worker_cls
+        self.agent_loop_workers = ["selected_worker"]
 
     monkeypatch.setattr(diffusion_agent_loop_tq.AgentLoopManagerTQ, "__init__", initialize)
     monkeypatch.setattr(DiffusionAgentLoopManagerTQ, "_init_agent_loop_workers", init_workers)
     manager = await create()
-    assert manager.agent_loop_workers == ["diffusion_worker"]
+    assert manager.agent_loop_workers == ["selected_worker"]
 
 
 @pytest.mark.asyncio
@@ -129,6 +139,7 @@ class _DummyDiffusionAgentLoopWorker:
     def __init__(self, reward_loop_worker_handle: _FakeRewardLoopWorkerHandle):
         self.reward_loop_worker_handles = [reward_loop_worker_handle]
         self.async_reward_client = create_async_reward_client(self.reward_loop_worker_handles, StreamingRewardConfig())
+        self.config = OmegaConf.create({"algorithm": {"trainer_type": "policy_gradient"}})
 
 
 @pytest.mark.asyncio
@@ -642,6 +653,57 @@ async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch, n
         worker.raise_if_reward_failed()
 
 
+def test_actor_class_write_attr_is_already_bound():
+    """Ray binds ActorClass._write_trajectories_to_tq to the ActorClass itself.
+
+    Composite used to call ``ActorClass._write_...(self, rows, ...)``, which
+    double-binds ``self`` and fails every rollout group (seen as empty sync
+    replay-buffer materialization).
+    """
+    import inspect
+
+    attr = DiffusionAgentLoopWorkerTQ._write_trajectories_to_tq
+    assert inspect.ismethod(attr)
+    assert attr.__self__ is DiffusionAgentLoopWorkerTQ
+
+
+@pytest.mark.asyncio
+async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkeypatch):
+    """Module helper is what composite must call — no ActorClass-bound self."""
+    captured = {}
+    internal = SimpleNamespace(
+        prompt_ids=torch.tensor([[1, 2]]),
+        response_diffusion_output=torch.zeros(1, 3, 2, 2),
+        response_logprobs=None,
+        reward_score=None,
+        num_turns=1,
+        extra_fields={},
+    )
+
+    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda rows: rows)
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+
+    await write_diffusion_trajectories_to_tq(
+        [(0, internal)],
+        uid="sample",
+        trajectory={"validate": False, "step": 7},
+        validate=False,
+        global_steps=7,
+        index=3,
+        gen_batch_seq=1,
+    )
+
+    assert captured["keys"] == ["sample_0_0"]
+    assert captured["partition_id"] == "train"
+    assert captured["tags"][0]["prompt_index"] == 3
+    assert captured["tags"][0]["gen_batch_seq"] == 1
+    assert captured["tags"][0]["global_steps"] == 7
+
+
 def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
     """TQ agent loop worker (rollout.n=2) that records the request seed per (uid, session)."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
@@ -795,6 +857,69 @@ async def test_agent_scoring_and_validate_metadata(mode):
         assert received is None and output.reward_score == existing
     else:
         assert received.meta_info == {"validate": mode == "validate"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_agent_scoring_reward_free_tdm_sets_zero(validate):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.reward_loop_worker_handles = None
+    worker.async_reward_client = None
+    worker.config = OmegaConf.create({"algorithm": {"trainer_type": "distillation"}, "reward": {}})
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == 0.0
+    assert output.extra_fields["reward_extra_info"] == {}
+    assert handle.compute_score.received_data is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("validate", "expected"), [(False, 0.0), (True, None)])
+async def test_agent_scoring_tdm_colocated_rm_validation_not_synthesized(validate, expected):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.reward_loop_worker_handles = None
+    worker.async_reward_client = None
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {"trainer_type": "distillation"},
+            "reward": {"reward_model": {"enable": True}},
+        }
+    )
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == expected
+    assert handle.compute_score.received_data is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("validate", "expected"), [(False, 0.0), (True, 1.0)])
+async def test_agent_scoring_tdm_multi_scorer_only_scores_validation(validate, expected):
+    handle = _FakeRewardLoopWorkerHandle()
+    worker = _DummyDiffusionAgentLoopWorker(handle)
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {"trainer_type": "distillation"},
+            "reward": {"reward_functions": {"jpeg": {"path": "jpeg.py", "name": "jpeg"}}},
+        }
+    )
+    image = torch.zeros(3, 2, 2, dtype=torch.uint8)
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2], response_diffusion_output=image, reward_score=None, metrics=AgentLoopMetrics()
+    )
+    await worker._compute_score(output, torch.tensor([[1, 2]]), image.unsqueeze(0), {}, validate=validate)
+    assert output.reward_score == expected
+    if validate:
+        assert handle.compute_score.received_data.meta_info == {"validate": True}
+    else:
+        assert handle.compute_score.received_data is None
 
 
 def test_composite_constructor_retains_combined_reward_handle(monkeypatch):

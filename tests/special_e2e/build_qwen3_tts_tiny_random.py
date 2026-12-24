@@ -25,6 +25,11 @@ from safetensors.torch import save_file
 # The qwen3-tts pipeline wraps the rope registry before qwen_tts loads.
 import verl_omni.pipelines.qwen3_tts  # noqa: F401
 
+try:
+    from tests.special_e2e.checkpoint_publish import publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import publish_checkpoint_atomically
+
 
 def _copy_files(source: Path, destination: Path, names: tuple[str, ...]) -> None:
     for name in names:
@@ -74,7 +79,6 @@ def build(source_model_path: Path, output_dir: Path, seed: int = 42) -> Path:
     from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Model
 
     torch.manual_seed(seed)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     model_config = Qwen3TTSConfig.from_pretrained(source_model_path)
     model_config.talker_config.num_code_groups = 16
@@ -84,34 +88,42 @@ def build(source_model_path: Path, output_dir: Path, seed: int = 42) -> Path:
         rope_scaling["mrope_section"], model_config.talker_config.head_dim
     )
     model = Qwen3TTSForConditionalGeneration(model_config).to(torch.bfloat16)
-    _save_model(model, output_dir)
-    _write_config(
-        source_model_path / "config.json",
-        output_dir / "config.json",
-        _set_model_codebooks,
-    )
-    _copy_files(
-        source_model_path,
-        output_dir,
-        ("generation_config.json", "merges.txt", "preprocessor_config.json", "tokenizer_config.json", "vocab.json"),
-    )
 
     tokenizer_source = source_model_path / "speech_tokenizer"
-    tokenizer_output = output_dir / "speech_tokenizer"
-    tokenizer_output.mkdir(exist_ok=True)
     tokenizer_config = Qwen3TTSTokenizerV2Config.from_pretrained(tokenizer_source)
     tokenizer_config.encoder_valid_num_quantizers = 16
     tokenizer_config.encoder_config.num_quantizers = 16
     tokenizer_config.decoder_config.num_quantizers = 16
     tokenizer = Qwen3TTSTokenizerV2Model(tokenizer_config).to(torch.bfloat16)
-    _save_model(tokenizer, tokenizer_output)
-    _write_config(
-        tokenizer_source / "config.json",
-        tokenizer_output / "config.json",
-        _set_tokenizer_quantizers,
+
+    def _populate(staging_dir: Path) -> None:
+        _save_model(model, staging_dir)
+        _write_config(
+            source_model_path / "config.json",
+            staging_dir / "config.json",
+            _set_model_codebooks,
+        )
+        _copy_files(
+            source_model_path,
+            staging_dir,
+            ("generation_config.json", "merges.txt", "preprocessor_config.json", "tokenizer_config.json", "vocab.json"),
+        )
+        tokenizer_output = staging_dir / "speech_tokenizer"
+        tokenizer_output.mkdir(exist_ok=True)
+        _save_model(tokenizer, tokenizer_output)
+        _write_config(
+            tokenizer_source / "config.json",
+            tokenizer_output / "config.json",
+            _set_tokenizer_quantizers,
+        )
+        _copy_files(tokenizer_source, tokenizer_output, ("configuration.json", "preprocessor_config.json"))
+
+    return publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        force=True,
+        publish_last=("speech_tokenizer/config.json", "config.json"),
     )
-    _copy_files(tokenizer_source, tokenizer_output, ("configuration.json", "preprocessor_config.json"))
-    return output_dir
 
 
 def main() -> None:

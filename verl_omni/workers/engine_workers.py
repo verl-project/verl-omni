@@ -41,10 +41,9 @@ from verl.utils.distributed import initialize_global_process_group_ray, set_numa
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 from verl.utils.torch_functional import allgather_dict_into_dict
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import (
@@ -80,6 +79,7 @@ from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
+from verl_omni.workers.utils.padding import normalize_position_ids
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -135,9 +135,8 @@ def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     def get_peft_model_from_engine(engine: BaseEngine) -> torch.nn.Module | None:
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
-        if peft_model is not None and getattr(peft_model, "peft_config", None):
-            if peft_model.peft_config.get(adapter_name) is not None:
-                return peft_model
+        if peft_model is not None and _get_engine_lora_config(engine, adapter_name) is not None:
+            return peft_model
         return None
 
     if engine is None:
@@ -200,7 +199,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         initialize_global_process_group_ray(timeout_second=None)
 
-        set_numa_affinity()
+        from verl_omni.tools.numa import spread_optimizer_workers
+
+        if is_npu_available or not spread_optimizer_workers(config, EngineRegistry, self.rank, torch.get_num_threads()):
+            set_numa_affinity()
 
         self.config = config
         self.model_config = self.config.model_config
@@ -269,6 +271,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -281,8 +284,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -397,7 +401,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Returns:
 
         """
-        maybe_fix_3d_position_ids(data)
+        normalize_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
@@ -470,15 +474,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if val and isinstance(val[0], Metric):
+                                output[key] = _aggregate_dp_metrics(val, dp_size=dp_size)
+                            elif val and isinstance(val[0], list):
+                                output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 if return_model_output:
@@ -493,6 +497,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
         return_model_output = tu.get(data, key="return_model_output", default=False)
@@ -525,6 +530,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -559,6 +569,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def infer_batch(self, data: TensorDict) -> TensorDict:
+        normalize_position_ids(data)
         # add mfu calculator
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
@@ -720,8 +731,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
-        self.actor.set_loss_fn(loss_fn=loss_fn)
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        self.actor.set_loss_fn(loss_fn=loss_fn, prepare_batch_fn=prepare_batch_fn)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -1055,7 +1066,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        tu.assign_non_tensor(data, enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False))
+        tu.assign_non_tensor(
+            data,
+            enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False),
+            timestep_staging_chunk_size=self.config.actor.get("timestep_staging_chunk_size", 1),
+        )
         tu.assign_non_tensor(
             data,
             use_no_sync_for_gradient_accumulation=self.config.actor.get("use_no_sync_for_gradient_accumulation", False),
@@ -1487,3 +1502,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
+    merged = metric_lists[0].init_list()
+    for metric in metric_lists:
+        merged.extend(metric)
+    value = merged.aggregate()
+    if merged.aggregation == AggregationType.SUM:
+        value = value / dp_size
+    return float(value)

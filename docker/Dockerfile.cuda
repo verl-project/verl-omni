@@ -5,7 +5,7 @@
 #
 # Override the verl pin (vllm/kernels versions come from the pyproject extras):
 #   docker build -f docker/Dockerfile.cuda -t verl-omni:gpu \
-#     --build-arg VERL_GIT_REF=2b4ed6826a39205838d0ca004bdd942334dbe4b6 .
+#     --build-arg VERL_GIT_REF=f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c .
 #
 # Build with dev extras (pytest, pre-commit, …):
 #   docker build -f docker/Dockerfile.cuda --target dev -t verl-omni:gpu-dev .
@@ -26,7 +26,7 @@ FROM nvidia/cuda:13.0.2-cudnn-devel-ubuntu${UBUNTU_VERSION} AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG VERL_GIT_REF
 
-# Python >= 3.10 (3.12 recommended), CUDA 13.0
+# Python >= 3.11 (3.12 recommended), CUDA 13.0
 ENV PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=0 \

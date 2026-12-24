@@ -11,7 +11,11 @@ on:
       - "tests/agent_loop/**"
       - "tests/reward_loop/**"
       - "tests/workers/**"
+      - "tests/models/**"
+      - "tests/trainer/**"
+      - "tests/pipelines/**"
       - "tests/special_e2e/**"
+      - "tests/utils/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -20,30 +24,13 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
-  pull_request:
-    branches:
-      - main
-      - v0.*
-    types: [labeled]
-    paths:
-      - "verl_omni/**"
-      - "tests/gpu_smoke/**"
-      - "tests/agent_loop/**"
-      - "tests/reward_loop/**"
-      - "tests/workers/**"
-      - "tests/special_e2e/**"
-      - "pyproject.toml"
-      - .github/workflows/gpu_smoke.yml
-      - .github/qwen_tts_pin.txt
-      - .github/vllm_omni_pin.txt
-      - .github/verl_pin.txt
-      - .github/boogu_image_pin.txt
-      - .github/actions/gpu-smoke-prepare/**
-      - .github/actions/gpu-smoke-upload-logs/**
+      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
+      - "!tests/**/*_on_cpu.py"
+  workflow_call:
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-gpu_smoke-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content and PR file metadata.
@@ -56,18 +43,6 @@ env:
   DYNAMIC_RUNNER_ENDPOINT: "https://sd7upeujs1b9g1a958pn0.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:
-  pr_lint:
-    if: >-
-      github.repository_owner == 'verl-project' &&
-      github.event_name == 'pull_request' &&
-      (contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-core') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-e2e-omni') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-e2e-diffusion'))
-    uses: ./.github/workflows/pr-lint.yml
-    with:
-      bypass_label_gate: true
-
   setup_runner:
     # Pull request label mapping:
     #   ready-for-ci               -> diff-selected GPU smoke groups in parallel, up to 8 GPUs
@@ -75,10 +50,9 @@ jobs:
     #   ci-e2e-omni                -> omni trainer e2e coverage on one 2-GPU runner
     #   ci-e2e-diffusion           -> diffusion trainer e2e coverage on one 4-GPU runner
     # Push events also run all groups on one 8-GPU runner.
-    needs: pr_lint
     if: >-
       !cancelled() && github.repository_owner == 'verl-project' &&
-      (github.event_name == 'push' || needs.pr_lint.result == 'success')
+      (github.event_name == 'push' || github.event.pull_request.state == 'open')
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.resolve-mode.outputs.mode }}
@@ -90,35 +64,52 @@ jobs:
       mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
     steps:
       - id: resolve-mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           mode="none"
-          pr_labels="${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}"
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+          changed_files=0
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
             mode="all"
-          elif [[ ",${pr_labels}," == *",ready-for-ci,"* ]]; then
-            mode="all"
-          elif [[ ",${pr_labels}," == *",ci-core,"* ]]; then
-            mode="ci-core"
-          elif [[ ",${pr_labels}," == *",ci-e2e-omni,"* ]]; then
-            mode="ci-e2e-omni"
-          elif [[ ",${pr_labels}," == *",ci-e2e-diffusion,"* ]]; then
-            mode="ci-e2e-diffusion"
+          else
+            pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+            live_state="$(jq -r '.state' <<< "${pr_json}")"
+            live_head="$(jq -r '.head.sha' <<< "${pr_json}")"
+            if [[ "${live_state}" == "open" && "${live_head}" == "${HEAD_SHA}" ]]; then
+              changed_files="$(jq -r '.changed_files // 0' <<< "${pr_json}")"
+              mode="$(jq -r '
+                [.labels[]?.name | ascii_downcase] as $labels |
+                if ($labels | index("ready-for-ci")) != null then "all"
+                elif ($labels | index("ci-core")) != null then "ci-core"
+                elif ($labels | index("ci-e2e-omni")) != null then "ci-e2e-omni"
+                elif ($labels | index("ci-e2e-diffusion")) != null then "ci-e2e-diffusion"
+                else "none"
+                end
+              ' <<< "${pr_json}")"
+            else
+              echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping GPU runner allocation."
+            fi
           fi
           echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "changed-files=${changed_files}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: steps.resolve-mode.outputs.mode != 'none'
       - id: resolve-groups
         if: steps.resolve-mode.outputs.mode != 'none'
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANGED_FILES_COUNT: ${{ steps.resolve-mode.outputs.changed-files }}
         run: |
           mode="${{ steps.resolve-mode.outputs.mode }}"
 
-          if [[ "${mode}" == "all" && "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "${mode}" == "all" && "${{ github.event_name }}" == "pull_request" && "${CHANGED_FILES_COUNT}" -le 3000 ]]; then
             gh api \
               "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
               --paginate \
-              --jq '.[].filename' > changed_files.txt
+              --jq '.[] | .filename, (.previous_filename // empty)' > changed_files.txt
             plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --changed-files-file changed_files.txt)"
           elif [[ "${mode}" == "all" ]]; then
             plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --all)"
@@ -147,7 +138,9 @@ jobs:
 
   gpu_smoke:
     needs: setup_runner
-    if: needs.setup_runner.outputs.mode != 'none'
+    if: >-
+      !cancelled() && needs.setup_runner.result == 'success' &&
+      needs.setup_runner.outputs.mode != 'none'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
     timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
     env:
@@ -288,10 +281,9 @@ jobs:
     needs:
       - setup_runner
       - gpu_smoke
-    if: always()
+    if: always() && needs.setup_runner.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
-        if: needs.setup_runner.outputs.mlp-task-id != ''
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"

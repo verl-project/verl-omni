@@ -35,6 +35,9 @@ defaults:
   # DMD2 distribution matching, separate from OPD.
   - diffusion/dmd@dmd: diffusion_dmd
 
+  # TDM trajectory distribution matching.
+  - diffusion/tdm@tdm: diffusion_tdm
+
   # load the reference default config, then apply the fields in the current yaml
   # self config override anything above
   - _self_
@@ -63,8 +66,12 @@ algorithm:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
 
-  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …) or direct_preference (DPO, DiffusionNFT, AWM)
+  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), composite_policy_gradient (DualGRPO, AR-only),
+  # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
+
+  # Distillation method used when trainer_type is distillation; only tdm is implemented
+  distillation_method: tdm
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
   sample_source: online
@@ -158,6 +165,18 @@ algorithm:
 
 # config for the trainer
 trainer:
+
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
 
   # Number of epochs in training
   total_epochs: 30
@@ -258,9 +277,8 @@ trainer:
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
 
-  # Jointly train an AR text encoder with the diffusion DiT. When true,
-  # main_diffusion selects CompositePolicyGradientRayTrainer; keep false for
-  # diffusion-only runs.
+  # Deprecated alias. true maps to algorithm.trainer_type=composite_policy_gradient
+  # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
@@ -283,6 +301,15 @@ trainer:
 
       # Minimum accepted observations between alerts for recovered/recurrent episodes.
       cooldown_steps: 20
+
+      # Warn immediately on a nonfinite gradient norm.
+      enable_nonfinite_grad: true
+
+      # Warn on sustained flat group rewards with near-zero gradients. null enables only for ratio-producing diffusion losses.
+      enable_reward_zero_grad: null
+
+      # Warn when the mean policy ratio stays outside the configured bounds. null enables only for ratio-producing diffusion losses.
+      enable_ratio_out_of_bounds: null
 
       # Maximum per-prompt reward std for the joint flat-reward/zero-gradient warning.
       reward_std_max: 1.0e-8
@@ -399,7 +426,7 @@ global_profiler:
   # Steps scheduled for static profiling (e.g. [1, 2, 5]). null disables static profiling.
   steps: null
 
-  # Optional step-time regression trigger (Diffusion V1 sync).
+  # Optional step-time regression trigger (Diffusion V1 sync and Omni V1 sync).
   # Reuses existing profiler tool, role, rank, and save_path settings with built-in defaults.
   perf_profiler_trigger:
 
@@ -568,17 +595,16 @@ transfer_queue:
       # Set to null to disable hard pinning when offload is enabled and enable it otherwise.
       hard_pin: true
 
-# SkipManager configs (mirrors verl/trainer/config/ppo_trainer.yaml `skip`).
-# V1 replays rollouts via rollout_tq, V0 via rollout; no-op until enabled.
+# V1 uses verl's rollout_tq for replay. The V0 diffusion trainer implements rollout locally.
 skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
   _target_: verl.utils.skip.SkipManagerConfig
 
-  # Configs for RolloutSkip.
+  # V0 diffusion rollout replay.
   rollout:
 
-    # Whether to enable RolloutSkip.
+    # Whether to enable rollout replay on V0.
     enable: false
 
     # Directory to save rollout data.
@@ -600,21 +626,6 @@ skip:
     dump_dir: "~/.verl/rollout_dump"
 
     # Steps to skip rollout.
-    steps: []
-
-    # Action to take when rollout is skipped (cache | repeat).
-    action: cache
-
-  # Configs for AsyncRolloutSkip (fully async policy).
-  async_rollout:
-
-    # Whether to enable AsyncRolloutSkip.
-    enable: false
-
-    # Directory to save rollout data.
-    dump_dir: "~/.verl/rollout_dump"
-
-    # Steps to skip rollout (rollouter global_steps from sample_id).
     steps: []
 
     # Action to take when rollout is skipped (cache | repeat).

@@ -17,7 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -25,7 +27,6 @@ from omegaconf.errors import ConfigKeyError
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.utils.skip import SkipManager
 from verl.utils.skip.rollout_skip import RolloutTqSkip
 
@@ -37,7 +38,13 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
 )
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
-from verl_omni.utils.skip import STAGE_SKIP_ROLES, init_skip_manager, log_skip_summary, skip_stage_metrics
+from verl_omni.utils.skip import (
+    STAGE_SKIP_ROLES,
+    annotate_stage,
+    init_skip_manager,
+    log_skip_summary,
+    skip_stage_metrics,
+)
 from verl_omni.utils.skip.stage_skip import DiffusionRolloutSkip
 
 DUMP_DIR = "dump"
@@ -92,13 +99,13 @@ class DummyTrainer:
     def _bump(self, role: str) -> None:
         self.calls[role] = self.calls.get(role, 0) + 1
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def compute_old_log_prob(self, data: DataProto) -> DataProto:
         value = 7.0 + self.calls.get("old_log_prob", 0)  # per-call distinct so replay mismatches are visible
         self._bump("old_log_prob")
         return DataProto.from_single_dict(data={"old_log_probs": torch.full((len(data.batch["x"]), 2), value)})
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def update_actor(self, data: DataProto) -> DataProto:
         self._bump("actor_update")
         return DataProto.from_single_dict(data={}, meta_info={"metrics": {"actor/loss": 1.0}})
@@ -473,10 +480,39 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     assert injected == {"x_0_0": 0, "x_1_0": 1, "y_0_0": 2, "y_1_0": 3}
 
 
-def test_v0_rollout_replays_through_verl_agent_loop_hook(tmp_path, reset_skip_manager):
-    """The V0 trainer calls verl's annotated AgentLoopManager.generate_sequences directly."""
-    skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
+@pytest.mark.parametrize(("use_v1", "role"), [(False, "rollout"), (True, "rollout_tq")])
+def test_rollout_skip_without_stage_config(tmp_path, reset_skip_manager, use_v1, role):
+    skip = {"rollout": {"enable": False, "steps": []}, "rollout_tq": {"enable": False, "steps": []}}
+    skip[role].update({"enable": True, "steps": [1], "dump_dir": str(tmp_path)})
     config = make_config(tmp_path, skip=skip)
+    config.trainer.use_v1 = use_v1
+    del config.omni_skip
+    init_skip_manager(config)
+    assert SkipManager.skip_instances[role].is_enabled()
+
+
+@pytest.mark.parametrize(
+    ("use_v1", "role", "steps", "message"),
+    [
+        (True, "rollout", [1], "Use skip.rollout_tq on V1"),
+        (False, "rollout_tq", [1], "Use skip.rollout on V0"),
+        (False, "rollout", [], "skip.rollout.steps must be non-empty"),
+    ],
+)
+def test_inert_rollout_skip_rejected_without_stage_config(tmp_path, reset_skip_manager, use_v1, role, steps, message):
+    config = make_config(tmp_path, skip={role: {"enable": True, "steps": steps}})
+    config.trainer.use_v1 = use_v1
+    del config.omni_skip
+    with pytest.raises(ValueError, match=message):
+        init_skip_manager(config)
+
+
+@pytest.mark.parametrize("trainer_type", ["policy_gradient", "direct_preference"])
+def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, trainer_type):
+    """A cache hit bypasses the V0 trainer's agent loop."""
+    skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
+    config = make_config(tmp_path, trainer_type=trainer_type, skip=skip)
+    config.trainer.use_v1 = False
     init_skip_manager(config)
     SkipManager.set_step(3)
     rollout = SkipManager.skip_instances["rollout"]
@@ -486,9 +522,53 @@ def test_v0_rollout_replays_through_verl_agent_loop_hook(tmp_path, reset_skip_ma
     prompts = DataProto.from_single_dict(data={"x": torch.zeros(1, 4)})
     prompts.non_tensor_batch["uid"] = ["fresh-uid"]
 
-    replayed = AgentLoopManager.generate_sequences(None, prompts)
+    replayed = BaseRayDiffusionTrainer._generate_sequences(None, prompts)
     torch.testing.assert_close(replayed.batch["responses"], torch.ones(1, 4))
     assert replayed.non_tensor_batch["uid"] == ["fresh-uid"]
+
+
+def test_v0_validation_generates_without_reading_or_overwriting_rollout_cache(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
+    config.trainer.use_v1 = False
+    init_skip_manager(config)
+    SkipManager.set_step(1)
+    cached = DataProto.from_single_dict(data={"responses": torch.ones(1, 4)})
+    SkipManager.skip_instances["rollout"].prepare_data(step=1, result=cached)
+    fresh = DataProto.from_single_dict(data={"responses": torch.zeros(1, 4)})
+    manager = Mock()
+    manager.generate_sequences.return_value = fresh
+    trainer = SimpleNamespace(async_rollout_manager=manager)
+    prompts = _batch(1)
+
+    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
+    manager.generate_sequences.assert_not_called()
+
+    validation = _batch(1)
+    validation.meta_info["validate"] = True
+    assert BaseRayDiffusionTrainer._generate_sequences(trainer, validation) is fresh
+    manager.generate_sequences.assert_called_once_with(validation)
+
+    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
+
+
+def test_composite_rollout_replay_restamps_each_stream(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
+    config.trainer.use_v1 = False
+    config.algorithm.trainer_type = "composite_policy_gradient"
+    config.actor_rollout_ref.rollout = {"m": 1, "n": 2}
+    init_skip_manager(config)
+    SkipManager.set_step(1)
+    manager = SimpleNamespace(generate_sequences=lambda prompts: (_batch(2), _batch(4)))
+    trainer = SimpleNamespace(async_rollout_manager=manager)
+    prompts = _batch(2)
+    BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    prompts.non_tensor_batch["uid"] = np.array(["a", "b"], dtype=object)
+    manager.generate_sequences = lambda prompts: pytest.fail("expected a cache hit")
+    ar, diffusion = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
+    assert list(ar.non_tensor_batch["uid"]) == ["a", "b"]
+    assert list(diffusion.non_tensor_batch["uid"]) == ["a", "a", "b", "b"]
 
 
 def _write_metrics(path: Path, rows: list[tuple[int, dict]]) -> Path:
@@ -559,6 +639,24 @@ def test_compare_script_fails_when_nothing_is_comparable(tmp_path):
     assert "no comparable" in result.stdout
 
 
+def test_diffusion_rollout_publish_failure_raises_and_leaves_cache_miss(tmp_path, monkeypatch):
+    skip = DiffusionRolloutSkip(
+        OmegaConf.create({"enable": True, "dump_dir": str(tmp_path), "steps": [1], "action": "cache"}),
+        make_config(tmp_path),
+    )
+    replace = Path.replace
+
+    def fail_metadata_publish(path, target):
+        if path.name == "meta.json":
+            raise OSError("disk full")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_metadata_publish)
+    with pytest.raises(OSError, match="disk full"):
+        skip.prepare_data(step=1, result=_batch())
+    assert not skip.meet_precondition(1, None)
+
+
 def test_diffusion_rollout_skip_restamps_input_metadata(tmp_path, reset_skip_manager):
     config = OmegaConf.create(
         {
@@ -593,8 +691,6 @@ def test_diffusion_rollout_skip_restamps_input_metadata(tmp_path, reset_skip_man
 @pytest.mark.parametrize("keyword_prompts", [False, True])
 @pytest.mark.parametrize("malformed", ["tuple", "row_count"])
 def test_diffusion_rollout_rejects_invalid_cache_before_restamping(tmp_path, monkeypatch, keyword_prompts, malformed):
-    from verl.utils.skip.rollout_skip import RolloutSkip
-
     skip = DiffusionRolloutSkip(
         OmegaConf.create({"enable": True, "dump_dir": str(tmp_path), "steps": [1], "action": "cache"}),
         make_config(tmp_path),
@@ -602,7 +698,7 @@ def test_diffusion_rollout_rejects_invalid_cache_before_restamping(tmp_path, mon
     cached = _batch(1)
     cached.non_tensor_batch["uid"] = ["cached-uid"]
     result = (cached, {}) if malformed == "tuple" else cached
-    monkeypatch.setattr(RolloutSkip, "warp_function", lambda *args, **kwargs: result)
+    monkeypatch.setattr(DataProto, "load_from_disk", lambda path: result)
     prompts = _batch(2)
     prompts.non_tensor_batch["uid"] = ["fresh-0", "fresh-1"]
     args, kwargs = ((None,), {"prompts": prompts}) if keyword_prompts else ((None, prompts), {})

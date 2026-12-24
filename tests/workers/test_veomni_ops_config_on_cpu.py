@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for VeOmni gated_mlp_implementation dual-compat and backend smoke helpers."""
+"""CPU tests for VeOmni diffusion configuration, adapter hooks and backend smoke helpers."""
 
 import importlib.util
 import sys
@@ -21,6 +21,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 from verl.utils.config import omega_conf_to_dataclass
 
@@ -77,7 +78,7 @@ def diffusion_actor_module(monkeypatch):
 
 
 @pytest.fixture
-def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
+def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     _install_package_stubs(
         monkeypatch,
         (
@@ -95,11 +96,6 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
         "verl.utils.checkpoint.fsdp_checkpoint_manager",
         SimpleNamespace(FSDPCheckpointManager=MagicMock()),
     )
-    patch_mod = _load_source(
-        "verl_omni.workers.engine.veomni.patch",
-        "verl_omni/workers/engine/veomni/patch.py",
-    )
-    monkeypatch.setitem(sys.modules, "verl_omni.workers.engine.veomni.patch", patch_mod)
     monkeypatch.setitem(
         sys.modules,
         "verl_omni.workers.engine.veomni.lora_utils",
@@ -161,26 +157,183 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
             prepare_micro_batches=MagicMock(),
         ),
     )
-    impl_mod = _load_source(
+    return _load_source(
         "veomni_diffusion_impl_ops_test",
         "verl_omni/workers/engine/veomni/diffusion_impl.py",
     )
-    return impl_mod.VeOmniDiffusionEngine
+
+
+@pytest.fixture
+def diffusion_engine_cls(diffusion_engine_module, monkeypatch):
+    engine_cls = diffusion_engine_module.VeOmniDiffusionEngine
+    # Tests constructing engines without __init__ use the default adapter.
+    monkeypatch.setattr(engine_cls, "_adapter", diffusion_engine_module.DiffusionModelBase, raising=False)
+    return engine_cls
+
+
+def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_engine_module):
+    impl = diffusion_engine_module
+    adapter = MagicMock()
+    adapter.validate_engine_config.side_effect = ValueError("incompatible precision")
+    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
+    config = SimpleNamespace(lora_rank=0, lora_adapter_path=None)
+    engine_config = object()
+    with pytest.raises(ValueError, match="incompatible precision"):
+        impl.VeOmniDiffusionEngine(config, engine_config, None, None)
+    adapter.validate_engine_config.assert_called_once_with(engine_config)
+
+
+@pytest.mark.parametrize("ignored_types", [None, ()])
+def test_empty_mixed_precision_exclusions_use_default_dtype(diffusion_engine_module, ignored_types):
+    module = torch.nn.Linear(2, 2)
+    module.get_ignore_modules_in_mixed_precision = lambda: ignored_types
+    assert diffusion_engine_module.DiffusionModelBase.veomni_export_fp32_module_names(module) == set()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_engine_discovers_fp32_modules_before_sharding(
+    monkeypatch, tmp_path, diffusion_engine_module, diffusion_actor_module, override
+):
+    impl = diffusion_engine_module
+    monkeypatch.setitem(
+        sys.modules, "veomni.arguments", SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=object)
+    )
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    impl.build_activation_offloading_context.return_value = (None, None)
+
+    class Transformer(torch.nn.Module):
+        def get_ignore_modules_in_mixed_precision(self):
+            impl.build_parallelize_model.assert_not_called()
+            return (torch.nn.Linear,)
+
+    class Adapter(impl.DiffusionModelBase):
+        @classmethod
+        def veomni_export_fp32_module_names(cls, transformer):
+            impl.build_parallelize_model.assert_not_called()
+            assert transformer is module
+            return {"norm"}
+
+    module = Transformer()
+    module.heads = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
+    module.norm = torch.nn.LayerNorm(2)
+    impl.build_foundation_model.return_value = module
+    impl.build_parallelize_model.return_value = module
+
+    adapter = Adapter if override else impl.DiffusionModelBase
+    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
+    monkeypatch.setattr(impl.VeOmniDiffusionEngine, "_init_device_mesh", lambda self: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    model_config = SimpleNamespace(lora_rank=0, lora_adapter_path=None, enable_gradient_checkpointing=False)
+    engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=True)
+    engine = impl.VeOmniDiffusionEngine(model_config, engine_config, None, None)
+    assert engine._fp32_modules == set()
+    engine._parallel_state = None
+    engine._get_veomni_model_paths = lambda: ("other-config", str(tmp_path))
+    engine._build_ops_config = lambda: None
+    engine._build_model_optimizer()
+    params, _ = engine.get_per_tensor_param()
+    weights = dict(params)
+    head_dtype = torch.bfloat16 if override else torch.float32
+    assert weights["transformer.heads.0.weight"].dtype == head_dtype
+    assert weights["transformer.heads.1.bias"].dtype == head_dtype
+    assert weights["transformer.norm.weight"].dtype == (torch.float32 if override else torch.bfloat16)
+
+
+@pytest.mark.parametrize("param_offload", [False, True])
+def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module, param_offload):
+    impl = diffusion_engine_module
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    model = torch.nn.Module()
+    model.dit = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2) for name in ("proj", "other")})
+    model.dit.proj.child = torch.nn.Linear(2, 2, bias=False)
+    model.dit.wrapped = torch.nn.ModuleDict({"base_layer": torch.nn.Linear(2, 2)})
+    model.dit.register_buffer("ids", torch.arange(2))
+    peft = MagicMock()
+    peft.get_base_model.return_value = model
+    config = MagicMock()
+    config.to_peft_dict.return_value = {"r": 2}
+    state = {"base_model.model.dit.wrapped.lora_A.weight": torch.ones(2, 2)}
+    monkeypatch.setitem(
+        sys.modules, "veomni.lora.state_dict", SimpleNamespace(get_lora_state_dict=lambda *a, **kw: state)
+    )
+
+    class Adapter(impl.DiffusionModelBase):
+        @classmethod
+        def veomni_export_weight_keys(cls, params, module):
+            assert params, "Unexpected empty weight mapping"
+            assert not any(".base_layer." in key for key in params)
+            return {k.removeprefix("dit."): v for k, v in params.items()}
+
+    engine = object.__new__(impl.VeOmniDiffusionEngine)
+    engine.module = peft
+    engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
+    engine._adapter = Adapter
+    engine._is_lora = True
+    engine._is_offload_param = param_offload
+    engine._fp32_modules = {"dit.proj", "dit.wrapped.base_layer"}
+    engine._get_lora_model_and_config = lambda _: (peft, config)
+    base, metadata = engine.get_per_tensor_param()
+    assert metadata == {"r": 2}
+    assert {k: v.dtype for k, v in base} == {
+        "transformer.proj.weight": torch.float32,
+        "transformer.proj.bias": torch.float32,
+        "transformer.proj.child.weight": torch.bfloat16,
+        "transformer.other.weight": torch.bfloat16,
+        "transformer.other.bias": torch.bfloat16,
+        "transformer.wrapped.weight": torch.float32,
+        "transformer.wrapped.bias": torch.float32,
+        "transformer.ids": torch.int64,
+    }
+    impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+    if param_offload:
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.offload_model_to_cpu.assert_not_called()
+    impl.load_model_to_gpu.reset_mock()
+    impl.offload_model_to_cpu.reset_mock()
+
+    update, _ = engine.get_per_tensor_param(base_sync_done=True)
+    assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
+    if param_offload:
+        impl.load_model_to_gpu.assert_not_called()
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+        impl.offload_model_to_cpu.assert_not_called()
+
+
+def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatch, diffusion_engine_module):
+    impl = diffusion_engine_module
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    events = []
+
+    class Shard:
+        def to(self, device, non_blocking):
+            events.append(("to", device))
+            return self
+
+        def full_tensor(self):
+            events.append("gather")
+            return torch.ones(1)
+
+    monkeypatch.setattr(impl, "DTensor", Shard)
+    impl.offload_model_to_cpu.side_effect = lambda module: events.append("offload")
+    engine = object.__new__(impl.VeOmniDiffusionEngine)
+    engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
+    engine._adapter = impl.DiffusionModelBase
+    engine._is_lora = False
+    engine._is_offload_param = True
+    engine.module = SimpleNamespace(
+        _checkpoint_conversion_mapping={"^": "wrapped_"}, state_dict=lambda: {"wrapped_proj.weight": Shard()}
+    )
+    engine._fp32_modules = engine._adapter.veomni_export_fp32_module_names(engine.module)
+    params, _ = engine.get_per_tensor_param()
+    assert {k: v.dtype for k, v in params} == {"transformer.proj.weight": torch.bfloat16}
+    assert events == ["offload", ("to", "cpu"), "gather"]
 
 
 @dataclass
-class _OpsV0112:
-    attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused_triton"
-    cross_entropy_loss_implementation: str = "liger_kernel"
-    rms_norm_implementation: str = "liger_kernel"
-    swiglu_mlp_implementation: str = "liger_kernel"
-    rotary_pos_emb_implementation: str = "liger_kernel"
-    load_balancing_loss_implementation: str = "triton"
-
-
-@dataclass
-class _OpsV0114:
+class _OpsConfig:
     attn_implementation: str | None = "flash_attention_2"
     moe_implementation: str | None = None
     cross_entropy_loss_implementation: str | None = None
@@ -189,320 +342,174 @@ class _OpsV0114:
     rotary_pos_emb_implementation: str | None = None
     load_balancing_loss_implementation: str | None = None
 
-    @staticmethod
-    def normalize_hub_attention_backend(name: str) -> str:
-        return name
 
-
-@dataclass
-class _LegacyVerlEngineConfig:
-    attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
-    cross_entropy_loss_implementation: str = "eager"
-    rms_norm_implementation: str = "eager"
-    swiglu_mlp_implementation: str = "eager"
-    rotary_pos_emb_implementation: str = "eager"
-    load_balancing_loss_implementation: str = "eager"
-
-
-@dataclass
-class _DualVerlEngineConfig(_LegacyVerlEngineConfig):
-    gated_mlp_implementation: str = "eager"
-
-
-def test_diffusion_engine_config_accepts_gated_and_legacy_mlp_aliases(diffusion_actor_module):
-    cfg_cls = diffusion_actor_module.VeOmniDiffusionEngineConfig
-
-    default_cfg = cfg_cls()
-    assert default_cfg.gated_mlp_implementation is None
-    assert default_cfg.swiglu_mlp_implementation is None
-
-    canonical = cfg_cls(gated_mlp_implementation="liger_kernel")
-    assert canonical.gated_mlp_implementation == "liger_kernel"
-    assert canonical.swiglu_mlp_implementation is None
-
-    legacy = cfg_cls(swiglu_mlp_implementation="liger_kernel")
-    assert legacy.gated_mlp_implementation is None
-    assert legacy.swiglu_mlp_implementation == "liger_kernel"
-
-    overridden = cfg_cls(gated_mlp_implementation="eager", swiglu_mlp_implementation="liger_kernel")
-    assert overridden.gated_mlp_implementation == "eager"
-    assert overridden.swiglu_mlp_implementation == "liger_kernel"
-
-
-@pytest.mark.parametrize(
-    ("ops_cls", "target_field"),
-    [
-        (_OpsV0112, "swiglu_mlp_implementation"),
-        (_OpsV0114, "gated_mlp_implementation"),
-    ],
-    ids=["veomni-0.1.12", "veomni-0.1.14"],
-)
-@pytest.mark.parametrize(
-    ("extra_overrides", "expected_gated", "expected_swiglu", "expected_mlp"),
-    [
-        ([], None, None, "eager"),
-        (
-            ["actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel"],
-            None,
-            "liger_kernel",
-            "liger_kernel",
-        ),
-        (
-            [
-                "actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel",
-                "actor_rollout_ref.actor.veomni_config.gated_mlp_implementation=eager",
-            ],
-            "eager",
-            "liger_kernel",
-            "eager",
-        ),
-        (
-            [
-                "actor_rollout_ref.actor.veomni_config.swiglu_mlp_implementation=liger_kernel",
-                "actor_rollout_ref.actor.veomni_config.gated_mlp_implementation=triton",
-            ],
-            "triton",
-            "liger_kernel",
-            "triton",
-        ),
-    ],
-    ids=["default", "legacy-only", "inherited-legacy-overridden-to-eager", "inherited-legacy-overridden-to-triton"],
-)
-def test_diffusion_veomni_yaml_composes_and_resolves_mlp_overrides(
-    monkeypatch,
-    diffusion_actor_module,
-    diffusion_engine_cls,
-    ops_cls,
-    target_field,
-    extra_overrides,
-    expected_gated,
-    expected_swiglu,
-    expected_mlp,
-):
-    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
-        cfg = compose(
-            config_name="diffusion_trainer",
-            overrides=["diffusion/model_engine=veomni_diffusion", *extra_overrides],
-        )
-
-    actor_engine_cfg = cfg.actor_rollout_ref.actor.veomni_config
-    ref_engine_cfg = cfg.actor_rollout_ref.ref.veomni_config
-    assert actor_engine_cfg.gated_mlp_implementation == expected_gated
-    assert actor_engine_cfg.swiglu_mlp_implementation == expected_swiglu
-    assert ref_engine_cfg.gated_mlp_implementation is None
-    assert ref_engine_cfg.swiglu_mlp_implementation is None
-
-    parsed = omega_conf_to_dataclass(actor_engine_cfg)
-    assert isinstance(parsed, diffusion_actor_module.VeOmniDiffusionEngineConfig)
-    assert parsed.gated_mlp_implementation == expected_gated
-    assert parsed.swiglu_mlp_implementation == expected_swiglu
-
-    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=ops_cls))
-    engine = object.__new__(diffusion_engine_cls)
-    engine.engine_config = parsed
-    ops = engine._build_ops_config()
-    assert isinstance(ops, ops_cls)
-    assert getattr(ops, target_field) == expected_mlp
-
-
-@pytest.mark.parametrize(
-    ("ops_cls", "target_field"),
-    [
-        (_OpsV0112, "swiglu_mlp_implementation"),
-        (_OpsV0114, "gated_mlp_implementation"),
-    ],
-    ids=["veomni-0.1.12", "veomni-0.1.14"],
-)
 @pytest.mark.parametrize(
     ("engine_overrides", "expected_mlp"),
     [
         ({}, "eager"),
-        ({"gated_mlp_implementation": "eager"}, "eager"),
-        ({"gated_mlp_implementation": "liger_kernel"}, "liger_kernel"),
         ({"swiglu_mlp_implementation": "liger_kernel"}, "liger_kernel"),
+        ({"gated_mlp_implementation": "liger_kernel"}, "liger_kernel"),
         ({"gated_mlp_implementation": "eager", "swiglu_mlp_implementation": "liger_kernel"}, "eager"),
-        ({"gated_mlp_implementation": "triton", "swiglu_mlp_implementation": "liger_kernel"}, "triton"),
+        ({"gated_mlp_implementation": "liger_kernel", "swiglu_mlp_implementation": "eager"}, "liger_kernel"),
+    ],
+    ids=["default", "legacy-only", "canonical-only", "explicit-eager-wins", "explicit-liger-wins"],
+)
+def test_build_ops_config_resolves_gated_and_swiglu_fields(
+    monkeypatch, diffusion_actor_module, diffusion_engine_cls, engine_overrides, expected_mlp
+):
+    config = diffusion_actor_module.VeOmniDiffusionEngineConfig(**engine_overrides)
+    assert config.gated_mlp_implementation == engine_overrides.get("gated_mlp_implementation")
+    assert config.swiglu_mlp_implementation == engine_overrides.get("swiglu_mlp_implementation")
+
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = config
+    assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ([], ((0.9, 0.95), 1e-8, True)),
+        (["betas=[0.9,0.999]", "eps=1e-6", "fused=False"], ((0.9, 0.999), 1e-6, False)),
     ],
 )
-def test_build_ops_config_bridges_gated_and_swiglu_fields(
-    monkeypatch,
-    diffusion_actor_module,
-    diffusion_engine_cls,
-    ops_cls,
-    target_field,
-    engine_overrides,
-    expected_mlp,
+def test_veomni_adamw_options_reach_optimizer(
+    monkeypatch, tmp_path, diffusion_actor_module, diffusion_engine_cls, overrides, expected
 ):
-    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=ops_cls))
-    engine = object.__new__(diffusion_engine_cls)
-    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(**engine_overrides)
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "diffusion/model_engine=veomni_diffusion",
+                "actor_rollout_ref.actor.optim.total_training_steps=2",
+                *[f"actor_rollout_ref.actor.optim.{item}" for item in overrides],
+            ],
+        )
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.optim)
+    ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.optim)
+    assert isinstance(actor, diffusion_actor_module.VeOmniDiffusionOptimizerConfig)
+    assert (tuple(ref.betas), ref.eps, ref.fused) == ((0.9, 0.95), 1e-8, True)
 
-    ops = engine._build_ops_config()
-    assert isinstance(ops, ops_cls)
-    assert getattr(ops, target_field) == expected_mlp
-    assert ops.attn_implementation == "eager"
+    def optim_config(**kwargs):
+        return SimpleNamespace(no_decay_modules=[], no_decay_params=[], **kwargs)
 
-
-def test_build_ops_config_canonical_overrides_legacy_on_plain_config_stub(monkeypatch, diffusion_engine_cls):
-    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsV0114))
-    engine = object.__new__(diffusion_engine_cls)
-
-    engine.engine_config = SimpleNamespace(
-        attn_implementation="eager",
-        swiglu_mlp_implementation="liger_kernel",
-    )
-    assert engine._build_ops_config().gated_mlp_implementation == "liger_kernel"
-
-    engine.engine_config = SimpleNamespace(
-        attn_implementation="eager",
-        gated_mlp_implementation="eager",
-        swiglu_mlp_implementation="liger_kernel",
-    )
-    assert engine._build_ops_config().gated_mlp_implementation == "eager"
-
-
-def test_build_ops_config_allows_minimal_stub_without_mlp_fields(monkeypatch, diffusion_engine_cls):
-    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsV0112))
-    engine = object.__new__(diffusion_engine_cls)
-    engine.engine_config = SimpleNamespace(attn_implementation="flash_attention_3_hub")
-
-    ops = engine._build_ops_config()
-    assert ops.attn_implementation == "eager"
-
-
-def _load_backend_check_module(monkeypatch, parallel_state_stub, ops_cls=_OpsV0114):
-    @dataclass
-    class _FSDPConfig:
-        fsdp_mode: str = "fsdp2"
-
-    @dataclass
-    class _AcceleratorConfig:
-        dp_replicate_size: int = -1
-        dp_shard_size: int = -1
-        ep_size: int = 1
-        ulysses_size: int = 1
-        fsdp_config: _FSDPConfig | None = None
-
-    _install_package_stubs(
-        monkeypatch,
-        (
-            "veomni",
-            "veomni.distributed",
-            "veomni.models",
-            "verl_omni",
-            "verl_omni.workers",
-            "verl_omni.workers.engine",
-            "verl_omni.workers.engine.veomni",
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "build_qwen3_omni_tiny_random",
-        SimpleNamespace(_build_tiny_config=MagicMock()),
-    )
     monkeypatch.setitem(
         sys.modules,
         "veomni.arguments",
-        SimpleNamespace(
-            OpsImplementationConfig=ops_cls,
-            AcceleratorConfig=_AcceleratorConfig,
-            FSDPConfig=_FSDPConfig,
-        ),
+        SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=optim_config),
     )
-    monkeypatch.setitem(sys.modules, "veomni.distributed.parallel_state", parallel_state_stub)
-    monkeypatch.setitem(sys.modules, "veomni.models.auto", SimpleNamespace(build_foundation_model=MagicMock()))
+    sys.modules["veomni.distributed.offloading"].build_activation_offloading_context.return_value = (None, None)
+    engine = object.__new__(diffusion_engine_cls)
+    engine.optimizer_config = actor
+    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=False)
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine._parallel_state = None
+    engine._build_veomni_lora_config = lambda: None
+    engine._build_ops_config = lambda: None
+    engine._get_veomni_model_paths = lambda: (str(tmp_path), str(tmp_path))
+    engine._build_scheduler = lambda: None
+    engine._build_model_optimizer()
+    options = sys.modules["veomni.optim"].build_optimizer.call_args.kwargs
+    assert (options["betas"], options["eps"], options["fused"]) == expected
+
+
+@pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
+def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "diffusion/model_engine=veomni_diffusion",
+                f"actor_rollout_ref.{role}.veomni_config.gated_mlp_implementation=eager",
+                f"actor_rollout_ref.{role}.veomni_config.swiglu_mlp_implementation=liger_kernel",
+            ],
+        )
+
+    parsed = omega_conf_to_dataclass(cfg.actor_rollout_ref[role].veomni_config)
+    assert isinstance(parsed, diffusion_actor_module.VeOmniDiffusionEngineConfig)
+    assert parsed.gated_mlp_implementation == "eager"
+    assert parsed.swiglu_mlp_implementation == "liger_kernel"
+    other = cfg.actor_rollout_ref[other_role].veomni_config
+    assert other.gated_mlp_implementation is None
+    assert other.swiglu_mlp_implementation is None
+
+
+@pytest.mark.parametrize(
+    ("legacy_fields", "expected_mlp"),
+    [({}, "eager"), ({"swiglu_mlp_implementation": "liger_kernel"}, "liger_kernel")],
+    ids=["missing-both", "legacy-only"],
+)
+def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engine_cls, legacy_fields, expected_mlp):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation="eager", **legacy_fields)
+    assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
+
+
+def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
+    """Check the smoke script's configuration even in CPU jobs without VeOmni."""
+    init = MagicMock()
+    arguments = SimpleNamespace(
+        AcceleratorConfig=SimpleNamespace, FSDPConfig=SimpleNamespace, OpsImplementationConfig=_OpsConfig
+    )
+    monkeypatch.setitem(sys.modules, "veomni.arguments", arguments)
     monkeypatch.setitem(
         sys.modules,
-        "verl_omni.workers.engine.veomni.omni_impl",
-        SimpleNamespace(OmniVeOmniEngine=MagicMock()),
+        "veomni.distributed",
+        SimpleNamespace(parallel_state=SimpleNamespace(init_parallel_state_from_config=init)),
     )
-    return _load_source(
-        "check_qwen3_omni_veomni_backend_cpu_test",
-        "tests/special_e2e/check_qwen3_omni_veomni_backend.py",
-    )
+    for module in ("build_qwen3_omni_tiny_random", "veomni.models.auto", "verl_omni.workers.engine.veomni.omni_impl"):
+        monkeypatch.setitem(sys.modules, module, MagicMock())
 
+    smoke = _load_source("qwen3_omni_backend_check", "tests/special_e2e/check_qwen3_omni_veomni_backend.py")
+    smoke._init_parallel_state()
 
-def test_backend_check_init_parallel_state_prefers_config_api(monkeypatch):
-    calls = []
-
-    def init_from_config(accelerator, name):
-        calls.append((accelerator, name))
-
-    parallel_state_stub = SimpleNamespace(init_parallel_state_from_config=init_from_config)
-    mod = _load_backend_check_module(monkeypatch, parallel_state_stub)
-    mod._init_parallel_state()
-
-    assert len(calls) == 1
-    accelerator, name = calls[0]
-    assert name is None
-    actual_topology = (
-        accelerator.dp_replicate_size,
-        accelerator.dp_shard_size,
-        accelerator.ep_size,
-        accelerator.ulysses_size,
-    )
-    assert actual_topology == (1, 2, 2, 1)
-    assert accelerator.fsdp_config.fsdp_mode == "fsdp2"
-
-
-def test_backend_check_init_parallel_state_falls_back_for_v0112(monkeypatch):
-    legacy_init = MagicMock()
-    parallel_state_stub = SimpleNamespace(init_parallel_state=legacy_init)
-    mod = _load_backend_check_module(monkeypatch, parallel_state_stub, ops_cls=_OpsV0112)
-    mod._init_parallel_state()
-
-    legacy_init.assert_called_once_with(dp_size=2, dp_replicate_size=1, dp_shard_size=2, extra_parallel_sizes=(2,))
-
-
-def test_backend_check_ops_kwargs_handles_v0112_and_v0114_none_defaults(monkeypatch):
-    mod = _load_backend_check_module(monkeypatch, SimpleNamespace(init_parallel_state=MagicMock()))
-
-    v0112_kwargs = mod._build_engine_ops_kwargs(
-        _OpsV0112(attn_implementation="flash_attention_2", moe_implementation="fused_triton"),
-        attn_implementation="flash_attention_2",
-        engine_config_cls=_LegacyVerlEngineConfig,
-    )
-    assert v0112_kwargs == {
-        "attn_implementation": "flash_attention_2",
-        "moe_implementation": "fused_triton",
-        "cross_entropy_loss_implementation": "liger_kernel",
-        "rms_norm_implementation": "liger_kernel",
-        "swiglu_mlp_implementation": "liger_kernel",
-        "rotary_pos_emb_implementation": "liger_kernel",
-        "load_balancing_loss_implementation": "triton",
-    }
-
-    v0114_none_kwargs = mod._build_engine_ops_kwargs(
-        _OpsV0114(attn_implementation="flash_attention_2", moe_implementation="fused_triton"),
-        attn_implementation="flash_attention_2",
-        engine_config_cls=_DualVerlEngineConfig,
-    )
-    assert v0114_none_kwargs == {
-        "attn_implementation": "flash_attention_2",
-        "moe_implementation": "fused_triton",
-    }
-    assert all(value is not None for value in v0114_none_kwargs.values())
-
-    v0114_explicit_dual = mod._build_engine_ops_kwargs(
-        _OpsV0114(
-            attn_implementation="flash_attention_2",
-            moe_implementation="fused_triton",
-            gated_mlp_implementation="liger_kernel",
+    init.assert_called_once_with(
+        SimpleNamespace(
+            dp_replicate_size=1,
+            dp_shard_size=2,
+            ep_size=2,
+            ulysses_size=1,
+            fsdp_config=SimpleNamespace(fsdp_mode="fsdp2"),
         ),
-        attn_implementation="flash_attention_2",
-        engine_config_cls=_DualVerlEngineConfig,
+        name=None,
     )
-    assert v0114_explicit_dual["gated_mlp_implementation"] == "liger_kernel"
-    assert "swiglu_mlp_implementation" not in v0114_explicit_dual
 
-    v0114_explicit_legacy = mod._build_engine_ops_kwargs(
-        _OpsV0114(
-            attn_implementation="flash_attention_2",
-            moe_implementation="fused_triton",
-            gated_mlp_implementation="liger_kernel",
-        ),
-        attn_implementation="flash_attention_2",
-        engine_config_cls=_LegacyVerlEngineConfig,
+
+def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
+    registry = sys.modules["verl.workers.engine.base"].EngineRegistry
+    registry.register.assert_called_once_with(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
+
+
+@pytest.mark.parametrize("negative", ["absent", "both", "embeds", "mask"])
+def test_optional_negative_embeddings_reach_adapter(diffusion_engine_cls, negative):
+    import torch
+    from tensordict import TensorDict, get_defaults_to_none, set_get_defaults_to_none
+
+    engine = object.__new__(diffusion_engine_cls)
+    engine.module = object()
+    engine.model_config = object()
+    engine.use_ulysses_sp = False
+    batch = TensorDict(
+        {
+            "all_latents": torch.zeros(1, 2, 4),
+            "all_timesteps": torch.ones(1, 1),
+            "prompt_embeds": torch.zeros(1, 2, 4),
+            "prompt_embeds_mask": torch.ones(1, 2, dtype=torch.bool),
+        },
+        batch_size=[1],
     )
-    assert v0114_explicit_legacy["swiglu_mlp_implementation"] == "liger_kernel"
+    if negative in ("both", "embeds"):
+        batch["negative_prompt_embeds"] = torch.ones_like(batch["prompt_embeds"])
+    if negative in ("both", "mask"):
+        batch["negative_prompt_embeds_mask"] = torch.zeros_like(batch["prompt_embeds_mask"])
+    previous = get_defaults_to_none()
+    try:
+        set_get_defaults_to_none(False)
+        engine.prepare_model_inputs(batch, step=0)
+    finally:
+        set_get_defaults_to_none(previous)
+    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
+    assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)

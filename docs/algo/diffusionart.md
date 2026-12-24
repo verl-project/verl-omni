@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/16/2026.
+Last updated: 12/17/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -25,60 +25,65 @@ guidance and loss to that code.
 
 One training iteration (paper Algorithm 1):
 
-1. **ODE rollout.** For each prompt $c$ the rollout policy $v_{\text{old}}$
-   samples $K$ trajectories deterministically. Every visited state $s_t$, the
-   clean endpoints $x_0^{(i)}$ and the rewards $R_i$ are kept.
-2. **Aggregation-first guidance** (Eq. 5). Per prompt,
+**1. ODE rollout.** For each prompt $c$ the rollout policy $v_{\text{old}}$
+samples $K$ trajectories deterministically. Every visited state $s_t$, the
+clean endpoints $x_0^{(i)}$ and the rewards $R_i$ are kept.
 
-   $$
-   \mathrm{Cov}(R, x_0 \mid c) = \frac{1}{K}\sum_{i=1}^{K}(R_i - \bar R_c)(x_0^{(i)} - \bar x_{0,c}),
-   \qquad
-   G(c) = \frac{\mathrm{Cov}}{\mathrm{RMS}(\mathrm{Cov})}.
-   $$
+**2. Aggregation-first guidance** (Eq. 5). Per prompt,
 
-   The covariance is the first-order change of the endpoint mean under an
-   exponential reward tilt of the rollout distribution (paper Lemma 2); RMS
-   normalisation removes the reward scale, so there is no guidance-strength
-   coefficient to tune. Prompts with constant rewards, a single sample, or an
-   exactly zero covariance get $G(c) = 0$ and contribute nothing (or, with
-   `algorithm.art_restore_zero_signal`, train toward $v_{\text{old}}$).
-3. **Frozen target.** $v^{\text{ART}}_{\text{tgt}}(s_t) = v_{\text{old}}(s_t) + G(c)$
-   for every state of prompt $c$. In the paper's convention
-   $u_t = x_0 - \epsilon$; verl-omni's adapters predict $v = \epsilon - x_0$, so
-   the target implemented here is $v_{\text{old}}(s_t) - G(c)$.
-4. **Two-update restoration** (Sec. 4.2). The rollout batch is split into two
-   disjoint halves, each holding $K/2$ trajectories of every prompt (the
-   reference's split since 2026-10-16; `algorithm.art_split_groups_across_updates`),
-   and one MSE step
-   $\mathcal{L}(s_t) = w(s_t)\,\mathrm{MSE}(v_\theta(s_t), v^{\text{ART}}_{\text{tgt}}(s_t))$
-   is taken on each. With $d(s_t) = v_\theta(s_t) - v_{\text{old}}(s_t)$ the
-   second step's descent direction is
-   $v^{\text{ART}}_{\text{tgt}} - v_\theta = -G(c) - d(s_t)$ in verl-omni's
-   $v = \epsilon - x_0$ convention ($G(c) - d(s_t)$ in the paper's
-   $u_t = x_0 - \epsilon$ convention): the same guidance plus a restoration toward
-   $v_{\text{old}}$ that grows with each state's drift, which replaces the EMA
-   schedule DiffusionNFT needs for stability.
-5. **Trust-region mask** (Sec. 4.3). ODE transitions have no finite KL, so the
-   paper measures drift through Flow-GRPO's ODE-to-SDE reference transition
-   $q(\cdot \mid s_t) = \mathcal{N}(\mu(s_t, v), \sigma_{\text{ref}}^2(t) I)$ with
-   $\mu(s_t, v) = x_t + h[(1 + \nu^2/2)v - \tfrac{\nu^2}{2(1-t)}x_t]$ and
-   $\sigma_{\text{ref}}^2(t) = \nu^2 \tfrac{t}{1-t} h$ ($h = t - t_{\text{next}}$,
-   $\nu = 0.8$; at $t = 1$, $\mu = x_t + hv$ and $\sigma^2_{\text{ref}} = \nu^2$):
+$$
+\mathrm{Cov}(R, x_0 \mid c) = \frac{1}{K}\sum_{i=1}^{K}(R_i - \bar R_c)(x_0^{(i)} - \bar x_{0,c}),
+\qquad
+G(c) = \frac{\mathrm{Cov}}{\mathrm{RMS}(\mathrm{Cov})}.
+$$
 
-   $$
-   m(s_t) = \frac{\|\mu(s_t, v_\theta) - \mu(s_t, v_{\text{old}})\|_2^2}{2 D\, \sigma_{\text{ref}}^2(t)},
-   \qquad
-   w(s_t) = t\,\big[1 - \mathbb{1}\{m(s_t) \ge \delta\}\,\mathbb{1}\{\langle d(s_t), G(c) - d(s_t)\rangle > 0\}\big],
-   $$
+The covariance is the first-order change of the endpoint mean under an
+exponential reward tilt of the rollout distribution (paper Lemma 2); RMS
+normalisation removes the reward scale, so there is no guidance-strength
+coefficient to tune. Prompts with constant rewards, a single sample, or an
+exactly zero covariance get $G(c) = 0$ and contribute nothing (or, with
+`algorithm.art_restore_zero_signal`, train toward $v_{\text{old}}$).
 
-   with $\delta = 10^{-5}$. An item is masked only when its drift is large
-   *and* the update would move it further away from $v_{\text{old}}$; inward
-   corrections are always kept. The factor $t$ emphasises high-noise states.
-6. **Pairwise variant** (Sec. 4.4, App. C.3). Each prompt's $K$ endpoints form
-   $K/2$ random disjoint pairs; winner/loser labels $(1, 0)$, or $(1/2, 1/2)$ for
-   ties, replace $R_i$ in the covariance. Tie rows get no guidance; when the
-   batch holds at least one decided pair they act as *restore anchors* and
-   train toward $v_{\text{old}}$ only.
+**3. Frozen target.** $v_{\text{tgt}}^{\text{ART}}(s_t) = v_{\text{old}}(s_t) + G(c)$
+for every state of prompt $c$. In the paper's convention
+$u_t = x_0 - \epsilon$; verl-omni's adapters predict $v = \epsilon - x_0$, so
+the target implemented here is $v_{\text{old}}(s_t) - G(c)$.
+
+**4. Two-update restoration** (Sec. 4.2). The rollout batch is split into two
+disjoint halves, each holding $K/2$ trajectories of every prompt (the
+reference's split since 2026-10-16; `algorithm.art_split_groups_across_updates`),
+and one MSE step
+$\mathcal{L}(s_t) = w(s_t) \cdot \mathrm{MSE}(v_\theta(s_t), v_{\text{tgt}}^{\text{ART}}(s_t))$
+is taken on each. With $d(s_t) = v_\theta(s_t) - v_{\text{old}}(s_t)$ the
+second step's descent direction is
+$v_{\text{tgt}}^{\text{ART}} - v_\theta = -G(c) - d(s_t)$ in verl-omni's
+$v = \epsilon - x_0$ convention ($G(c) - d(s_t)$ in the paper's
+$u_t = x_0 - \epsilon$ convention): the same guidance plus a restoration toward
+$v_{\text{old}}$ that grows with each state's drift, which replaces the EMA
+schedule DiffusionNFT needs for stability.
+
+**5. Trust-region mask** (Sec. 4.3). ODE transitions have no finite KL, so the
+paper measures drift through Flow-GRPO's ODE-to-SDE reference transition
+$q(\cdot \mid s_t) = \mathcal{N}(\mu(s_t, v), \sigma_{\text{ref}}^2(t) I)$ with
+$\mu(s_t, v) = x_t + h[(1 + \nu^2/2)v - \tfrac{\nu^2}{2(1-t)}x_t]$ and
+$\sigma_{\text{ref}}^2(t) = \nu^2 \tfrac{t}{1-t} h$ ($h = t - t_{\text{next}}$,
+$\nu = 0.8$; at $t = 1$, $\mu = x_t + hv$ and $\sigma_{\text{ref}}^2 = \nu^2$):
+
+$$
+m(s_t) = \frac{\lVert\mu(s_t, v_\theta) - \mu(s_t, v_{\text{old}})\rVert_2^2}{2 D \sigma_{\text{ref}}^2(t)},
+\qquad
+w(s_t) = t \cdot \big[1 - \mathbb{1}\lbrace m(s_t) \ge \delta\rbrace \cdot \mathbb{1}\lbrace\langle d(s_t), G(c) - d(s_t)\rangle > 0\rbrace\big],
+$$
+
+with $\delta = 10^{-5}$. An item is masked only when its drift is large
+*and* the update would move it further away from $v_{\text{old}}$; inward
+corrections are always kept. The factor $t$ emphasises high-noise states.
+
+**6. Pairwise variant** (Sec. 4.4, App. C.3). Each prompt's $K$ endpoints form
+$K/2$ random disjoint pairs; winner/loser labels $(1, 0)$, or $(1/2, 1/2)$ for
+ties, replace $R_i$ in the covariance. Tie rows get no guidance; when the
+batch holds at least one decided pair they act as *restore anchors* and
+train toward $v_{\text{old}}$ only.
 
 Because $G(c)$ is a per-prompt covariance normalised to unit RMS, any per-prompt
 *positive* affine rescaling of the rewards $R' = aR + b$ with $a > 0$ (group
@@ -224,7 +229,7 @@ cost; that claim has not been reproduced in verl-omni. Requires
 
 | Metric | Meaning | Healthy pattern |
 |---|---|---|
-| `actor/policy_loss` | Masked `1/\|B\|` average of $w(s_t)\,\mathrm{MSE}$. | On the first update of a rollout (zero drift) each kept item contributes $t \cdot \text{gain}^2$ and masked or inactive items contribute 0; lower on the second. A sustained rise means $v_\theta$ is drifting away from the frozen targets. |
+| `actor/policy_loss` | Masked `1/\|B\|` average of $w(s_t) \cdot \mathrm{MSE}$. | On the first update of a rollout (zero drift) each kept item contributes $t \cdot \text{gain}^2$ and masked or inactive items contribute 0; lower on the second. A sustained rise means $v_\theta$ is drifting away from the frozen targets. |
 | `actor/unmasked_loss` | Same MSE before masking, over active items. | Tracks `policy_loss`; a widening gap means the mask is removing many items. |
 | `actor/active_frac` | Fraction of items whose prompt has non-zero guidance. | Near 1. A drop means many prompts have constant rewards (saturated or broken reward). |
 | `actor/mask_frac` | Fraction of active items zeroed by the trust region. | Near 0 on the first update, small on the second. Values approaching 1 mean the policy moved too far in one rollout: lower the learning rate before touching `art_mask_threshold`. |
@@ -253,7 +258,6 @@ CPU math tests plus golden equivalence to the authors' code
 vanzll/DiffusionART @ `8652c8a`). The reference's `src/visual_rl/algorithms/`
 code was unchanged from that commit through `b51e6ec` (2026-10-30), the last
 reference commit compared; later reference commits have not been compared. The
-GPU smoke entry (tiny Qwen-Image, 4 steps) passed in this repository's GPU smoke
-CI on 2026-12-16 on the current vLLM-Omni pin (run 49685185149, at `f550e05`,
-when DiffusionART still had its own engine class; the NFT-engine path has CPU
-coverage only until that job runs again). No convergence claim is made here.
+GPU smoke entry (tiny Qwen-Image, 4 steps, on the NFT engine) passed in this
+repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin. No
+convergence claim is made here.

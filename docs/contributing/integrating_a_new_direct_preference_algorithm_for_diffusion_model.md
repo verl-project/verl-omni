@@ -1,6 +1,6 @@
 # How to Integrate a New Direct-Preference Algorithm for Diffusion Model
 
-Last updated: 07/06/2026.
+Last updated: 12/20/2026.
 
 This guide explains how to add a direct-preference diffusion algorithm to
 VeRL-Omni. Direct-preference algorithms train from final samples, rewards, or
@@ -61,9 +61,12 @@ A new direct-preference algorithm usually needs **five pieces**:
 2. **A data-source contract** via `algorithm.sample_source=offline` or
    `algorithm.sample_source=online`.
 3. **A loss** registered with `@register_diffusion_loss(...)`.
-4. **An algorithm-specific FSDP engine** registered with
-   `@EngineRegistry.register(model_type=...)` when the actor batch differs
-   from PPO's reverse-trajectory contract.
+4. **No new engine**: the algorithm runs on an existing direct-preference
+   engine and carries what differs in the training adapter's `DiffusionModelBase`
+   hooks the engine dispatches (all four on `NFTDiffusersFSDPEngine`, only
+   `prepare_model_inputs` on `DPODiffusersFSDPEngine`). A new
+   engine class is for a new actor-batch and forward-pass contract or a new
+   model topology only.
 5. **Model and rollout adapters** only when the algorithm changes the
    architecture-specific input/output contract.
 
@@ -129,11 +132,15 @@ samples remain together. The reference DPO path uses:
   pair.
 - `DPOLoss` to compare model and reference prediction errors pairwise.
 
-For online algorithms such as DiffusionNFT, keep:
+For unpaired online algorithms such as DiffusionNFT, keep:
 
 ```bash
 algorithm.paired_preference=false
 ```
+
+Online DPO sets `paired_preference=true` as well: `_update_actor` then disables
+the actor shuffle so adjacent chosen and rejected rows stay in one mini batch.
+The launchers under `examples/dpo_trainer/qwen_image/` show the setting.
 
 The rollout batch should contain final clean samples rather than reverse
 trajectories. The reference DiffusionNFT path uses:
@@ -184,40 +191,27 @@ forward-process tensors such as `reward_prob` and `train_timesteps`.
 
 ---
 
-## Step 4 — Register the FSDP Engine
+## Step 4 — Reuse the Shared FSDP Engine
 
-Direct-preference algorithms usually need their own engine because their actor
-batch does not match PPO's reverse-trajectory contract. Register the engine in
-[`verl_omni/workers/engine/fsdp/diffusers_impl.py`](../../verl_omni/workers/engine/fsdp/diffusers_impl.py):
+Direct-preference algorithms run on the existing engines. DiffusionNFT, CRD,
+DGPO, AWM and DiffusionART use `NFTDiffusersFSDPEngine`
+(`model_type=diffusion_nft_model`), which dispatches the training adapter's
+`DiffusionModelBase` hooks `prepare_training_inputs`, `prepare_model_inputs`,
+`prepare_model_outputs` and `prepare_loss_inputs`; each carries what differs
+there. Offline and online DPO use `DPODiffusersFSDPEngine`
+(`model_type=diffusion_dpo_model`), which builds its pair inputs and outputs in
+the engine and dispatches only the adapter's `prepare_model_inputs`, so an
+override of the other three hooks has no effect there. Do not register an engine
+per algorithm. A new engine class is for a new actor-batch and forward-pass contract
+or a new model topology only, and the shared core under `workers/` stays
+algorithm-agnostic ([trainer rules](../../.agents/rules/trainer.md)).
 
-```python
-@EngineRegistry.register(
-    model_type="<your_algo>_model",
-    backend=["fsdp", "fsdp2"],
-    device=["cuda", "npu"],
-)
-class MyDirectPreferenceDiffusersFSDPEngine(DiffusersFSDPEngine):
-    """FSDP engine for <your_algo>."""
-
-    def forward_backward_batch(self, data, loss_function, forward_only=False):
-        ...
-
-    def prepare_model_inputs(self, micro_batch, step: int):
-        ...
-
-    def prepare_model_outputs(self, output, micro_batch):
-        ...
-```
-
-Then set:
+Set, for the family you extend:
 
 ```bash
-actor_rollout_ref.model.model_type=<your_algo>_model
+actor_rollout_ref.model.model_type=diffusion_nft_model   # DiffusionNFT, DGPO, CRD, AWM, DiffusionART
+actor_rollout_ref.model.model_type=diffusion_dpo_model   # DPO, offline and online
 ```
-
-DPO uses `model_type=diffusion_dpo_model` and
-`DPODiffusersFSDPEngine`. DiffusionNFT uses
-`model_type=diffusion_nft_model` and `NFTDiffusersFSDPEngine`.
 
 ---
 
@@ -315,9 +309,11 @@ under `algorithm`.
 
 ---
 
-## Step 8 — Add Smoke Tests
+## Step 8 — Smoke Tests (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/`:
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it, as an end-to-end smoke test under
+`tests/special_e2e/`:
 
 - Use [`tests/special_e2e/run_offline_dpo_sd35.sh`](../../tests/special_e2e/run_offline_dpo_sd35.sh)
   as the reference for offline pair training.
@@ -341,8 +337,10 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       added to `DiffusionLossConfig.valid_modes`.
 - [ ] Online algorithms that need rollout-to-actor transformation implement
       `DiffusionLossFn.prepare_actor_batch(...)`.
-- [ ] FSDP engine is registered with `@EngineRegistry.register(model_type=...)`
-      or an existing compatible direct-preference engine is reused.
+- [ ] The algorithm runs on an existing direct-preference engine, with its
+      differences in the `DiffusionModelBase` hooks that engine dispatches (all
+      four on `NFTDiffusersFSDPEngine`; `prepare_model_inputs` only on
+      `DPODiffusersFSDPEngine`). No engine is registered for it.
 - [ ] Launch script sets `actor_rollout_ref.model.model_type` to the matching
       engine key.
 - [ ] Model and rollout adapters are registered only for the contexts the
@@ -351,5 +349,5 @@ FSDP engine dispatch, and any algorithm-specific adapter contract.
       `rollout_adapter=old`.
 - [ ] Example README documents whether the algorithm is offline or online and
       lists the key config flags.
-- [ ] Smoke test covers the selected data source, trainer, loss, engine, and
-      adapter path.
+- [ ] If a reviewer asked for a smoke test, it covers the selected data source,
+      trainer, loss, engine, and adapter path.

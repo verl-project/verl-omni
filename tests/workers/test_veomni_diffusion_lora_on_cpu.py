@@ -86,7 +86,7 @@ def test_lora_config_maps_verl_omni_fields_to_veomni_names():
     assert "lora_adapter" not in config
 
 
-def test_lora_config_requires_veomni_0_1_12(monkeypatch):
+def test_lora_config_requires_pinned_veomni_lora(monkeypatch):
     engine = make_veomni_engine(lora_rank=64, target_modules=["to_q"])
     real_import = builtins.__import__
 
@@ -96,7 +96,7 @@ def test_lora_config_requires_veomni_0_1_12(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", import_without_veomni_lora)
-    with pytest.raises(RuntimeError, match="veomni>=0.1.12"):
+    with pytest.raises(RuntimeError, match=r"veomni==0\.1\.14"):
         engine._build_veomni_lora_config()
 
 
@@ -130,6 +130,27 @@ def test_veomni_really_matches_nothing_for_all_linear():
 # --------------------------------------------------------------------------
 # weight export
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lora_rank", [0, 4])
+@pytest.mark.parametrize("base_sync_done", [False, True])
+def test_offload_skips_full_load_only_for_adapter_sync(monkeypatch, lora_rank, base_sync_done):
+    module = _lora_module() if lora_rank else _ToyTransformer()
+    engine = make_veomni_engine(module, lora_rank=lora_rank, target_modules=["to_q", "to_k"])
+    expected, config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+    veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_not_called()
+
+    engine._is_offload_param = True
+    params, offloaded_config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+
+    if lora_rank and base_sync_done:
+        veomni_impl.load_model_to_gpu.assert_not_called()
+    else:
+        veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_called_once_with(module)
+    assert offloaded_config == config
+    torch.testing.assert_close(params, expected, rtol=0, atol=0)
 
 
 def test_adapter_sync_exports_peft_formatted_lora_tensors(monkeypatch):

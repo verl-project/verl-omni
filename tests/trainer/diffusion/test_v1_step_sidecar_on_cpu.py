@@ -24,6 +24,7 @@ import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 from verl import DataProto
+from verl.single_controller.base.worker import DispatchInfo
 from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.v1 import tq_utils
@@ -68,7 +69,7 @@ def queue(monkeypatch):
     return SimpleNamespace(put=put, get=get, clear=clear)
 
 
-def _trainer(*, direct_preference=False):
+def _trainer(*, direct_preference=False, dp_size=1):
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
     trainer.config = OmegaConf.create(
         {
@@ -102,7 +103,8 @@ def _trainer(*, direct_preference=False):
     trainer.worker_side_trajectory = False
     trainer.skip_old_log_prob = False
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
-    trainer.actor_rollout_wg = SimpleNamespace()
+    dispatch = [DispatchInfo(dp_rank=rank, is_mp_src=True) for rank in range(dp_size)]
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: dispatch)
     trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
     trainer.tokenizer = SimpleNamespace(
         pad_token_id=0,
@@ -268,8 +270,7 @@ def test_parameter_sync_cycle_combines_rows_for_metrics_and_dump(queue):
 
 
 def test_balance_padding_is_excluded_from_sidecar(queue):
-    trainer = _trainer()
-    trainer.actor_rollout_wg._query_dispatch_info = lambda mesh: [0, 1, 2, 3]
+    trainer = _trainer(dp_size=4)
     meta = _seed_rollouts(queue, ["c_1_0", "c_0_0", "a_0_0"], [8, 4, 2])
 
     trainer._train_sampled_batch({}, {}, meta)

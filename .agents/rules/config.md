@@ -26,7 +26,9 @@ class DiffusionAlgoConfig(BaseConfig):
 ```
 
 - **Always inherit `BaseConfig`** (`from verl.base_config import BaseConfig`) or an
-  existing subclass — 16/16 do. Never a bare `@dataclass`.
+  existing subclass — every class under `verl_omni/trainer/config/` and
+  `verl_omni/workers/config/` does (`rg '^class \w+\(' <dir>` lists them). Never a
+  bare `@dataclass`.
 - **Nothing is `frozen=True`.** Mutability is controlled by `BaseConfig`'s
   `_mutable_fields` allowlist; extend it rather than replace it:
   ```python
@@ -61,6 +63,10 @@ def __post_init__(self):
 Don't reach for `Literal[...]` — it appears nowhere in these directories; plain
 `str` plus a `valid_*` set is the established pattern. `check-pr-lint` (`VO011`)
 enforces these dataclass shape, `super().__post_init__()`, and `__all__` rules.
+Do not hoist a single-dataclass validation set or field default to module scope
+under `verl_omni/workers/config/` or `verl_omni/trainer/config/`, and only add
+config constants to `__all__` when another production module (`verl_omni/`,
+`examples/`, `scripts/`, or `tools/`) imports them (`VO032`–`VO033`).
 
 `__post_init__` also does real I/O in places (tokenizer loading, path resolution,
 `import kernels` in `workers/config/diffusion/model.py`), so it is not free to call.

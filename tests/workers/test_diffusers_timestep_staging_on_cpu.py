@@ -119,6 +119,14 @@ def _engine(algorithm, staging):
         engine.module.weight.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]], dtype=torch.float64))
     engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.01)
     engine.optimizer_config = SimpleNamespace(clip_grad=1000.0)
+    engine.model_config = SimpleNamespace(
+        architecture="StableDiffusion3Pipeline", algorithm="flow_grpo", external_lib=None
+    )
+    engine.aux_optimizers = {}
+    engine.aux_lr_schedulers = {}
+    engine.expected_aux_optimizers = ()
+    engine._pending_aux_optimizer_state = None
+    engine.raise_on_non_finite_optimizer_step = False
     observed = SimpleNamespace(steps=[], prompts=[], prior_inputs=[], previous=[], backward=0)
 
     def forward_step(data, loss_function, forward_only, step):
@@ -166,14 +174,15 @@ def _engine(algorithm, staging):
 )
 @pytest.mark.parametrize("steps", [1, 4, 12])
 @pytest.mark.parametrize("retain", [False, True])
-def test_staging_matches_updates_and_preserves_inputs(transfer_spy, algorithm, noise_mode, steps, retain):
+@pytest.mark.parametrize("chunk_size", [1, 3])
+def test_staging_matches_updates_and_preserves_inputs(transfer_spy, algorithm, noise_mode, steps, retain, chunk_size):
     candidate, observed = _engine(algorithm, staging=True)
     reference, _ = _engine(algorithm, staging=False)
     source = _batch(algorithm, steps, noise_mode)
     frozen = source.clone()
     for _ in range(2):
         batch = source.clone()
-        tu.assign_non_tensor(batch, return_model_output=retain)
+        tu.assign_non_tensor(batch, return_model_output=retain, timestep_staging_chunk_size=chunk_size)
         torch.manual_seed(99)
         actual = candidate.train_batch(batch, loss_function=lambda **kwargs: None)
         torch.manual_seed(99)
@@ -208,7 +217,29 @@ def test_staging_matches_updates_and_preserves_inputs(transfer_spy, algorithm, n
     assert all("prompt_embeds" in keys for keys in staged_copies)
     assert all("all_latents" not in keys and "train_timesteps" not in keys for keys in staged_copies)
     assert all(ref() is None for _, _, ref in transfer_spy.steps)
-    assert all(shape[1] <= 2 for shape, _, _ in transfer_spy.steps)
+    assert all(shape[1] <= chunk_size + 1 for shape, _, _ in transfer_spy.steps)
+
+
+@pytest.mark.parametrize("steps,chunk_size,copy_widths", [(1, 8, [2]), (6, 2, [3, 2, 2]), (7, 3, [4, 3, 1])])
+def test_staging_transfers_each_latent_endpoint_once(transfer_spy, monkeypatch, steps, chunk_size, copy_widths):
+    engine, _ = _engine("ppo", staging=True)
+    batch = _batch("ppo", steps)
+    original_cat = torch.cat
+    cached_storage_sizes = []
+
+    def observe_cat(tensors, dim=0):
+        cached_storage_sizes.append(tensors[0].untyped_storage().nbytes())
+        return original_cat(tensors, dim=dim)
+
+    monkeypatch.setattr(torch, "cat", observe_cat)
+    observed = 0
+    for index, staged in enumerate(engine._iter_staged_steps(batch, {"all_latents": 2}, [], steps, chunk_size)):
+        torch.testing.assert_close(staged["all_latents"], batch["all_latents"][:, index : index + 2], rtol=0, atol=0)
+        observed += 1
+    assert observed == steps
+    assert [shape[1] for shape, _, _ in transfer_spy.steps] == copy_widths
+    endpoint_bytes = batch["all_latents"][:, :1].nbytes
+    assert cached_storage_sizes == [endpoint_bytes] * (len(copy_widths) - 1)
 
 
 @pytest.mark.parametrize("algorithm", ["ppo", "nft"])
@@ -309,7 +340,12 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
     config_dir = Path(verl_omni.__file__).parent / "trainer/config"
     overrides = ["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2"]
     if enabled:
-        overrides.append("actor_rollout_ref.actor.enable_timestep_staging=true")
+        overrides.extend(
+            [
+                "actor_rollout_ref.actor.enable_timestep_staging=true",
+                "actor_rollout_ref.actor.timestep_staging_chunk_size=3",
+            ]
+        )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
         cfg = compose(config_name="diffusion_trainer", overrides=overrides)
     validate_config(cfg)
@@ -318,19 +354,25 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
     assert type(actor.engine) is FSDPEngineConfig
     ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref)
     assert not ref.enable_timestep_staging
+    assert ref.timestep_staging_chunk_size == 1
     assert type(ref.engine) is FSDPEngineConfig
 
     received = []
 
     def train_mini_batch(data):
-        received.append(tu.get_non_tensor_data(data, "enable_timestep_staging", default=None))
+        received.append(
+            (
+                tu.get_non_tensor_data(data, "enable_timestep_staging", default=None),
+                tu.get_non_tensor_data(data, "timestep_staging_chunk_size", default=None),
+            )
+        )
         return None
 
     worker = SimpleNamespace(config=cfg.actor_rollout_ref, actor=SimpleNamespace(train_mini_batch=train_mini_batch))
     batch = TensorDict({}, batch_size=[2])
-    tu.assign_non_tensor(batch, enable_timestep_staging=not enabled)
+    tu.assign_non_tensor(batch, enable_timestep_staging=not enabled, timestep_staging_chunk_size=17)
     unwrap(ActorRolloutRefWorker.update_actor)(worker, batch)
-    assert received == [enabled]
+    assert received == [(enabled, 3 if enabled else 1)]
 
 
 @pytest.mark.parametrize("entrypoint", ["main_diffusion", "main_diffusion_v1"])
@@ -371,9 +413,49 @@ def test_worker_without_staging_config_resets_batch_flag():
 
 
 @pytest.mark.parametrize(
+    "enabled,chunk_size,error", [(True, 0, "positive integer"), (False, 2, "requires enable_timestep_staging")]
+)
+def test_invalid_public_staging_chunk_size(enabled, chunk_size, error):
+    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                f"actor_rollout_ref.actor.enable_timestep_staging={enabled}",
+                f"actor_rollout_ref.actor.timestep_staging_chunk_size={chunk_size}",
+            ],
+        )
+    with pytest.raises(ValueError, match=error):
+        validate_config(cfg)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3])
+def test_public_dpo_config_rejects_nondefault_staging_chunk_size(chunk_size):
+    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "algorithm.trainer_type=direct_preference",
+                "actor_rollout_ref.model.algorithm=dpo",
+                "actor_rollout_ref.model.model_type=diffusion_dpo_model",
+                "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2",
+                "actor_rollout_ref.actor.enable_timestep_staging=true",
+                f"actor_rollout_ref.actor.timestep_staging_chunk_size={chunk_size}",
+            ],
+        )
+    if chunk_size == 1:
+        validate_config(cfg)
+    else:
+        with pytest.raises(ValueError, match="DPO.*timestep_staging_chunk_size=1"):
+            validate_config(cfg)
+
+
+@pytest.mark.parametrize(
     "algorithm,noise_mode", [("ppo", "per_step"), ("nft", "per_step"), ("nft", "static"), ("nft", "generated")]
 )
-def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise_mode):
+@pytest.mark.parametrize("chunk_size", [1, 3])
+def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise_mode, chunk_size):
     """Exercise real forward_step/adapters with a tiny CPU projection, not a transformer or FSDP."""
     engines = []
     for staging in (False, True):
@@ -401,7 +483,7 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
         engine._set_adapter = lambda name: None
         engines.append(engine)
 
-    batch = _batch(algorithm, noise_mode=noise_mode)
+    batch = _batch(algorithm, steps=4, noise_mode=noise_mode)
     if algorithm == "ppo":
         batch["all_timesteps"] = engines[0].scheduler.timesteps[:4].expand(4, -1).clone()
     tu.assign_non_tensor(batch, return_model_output=True)
@@ -414,11 +496,11 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
         loss = prediction.square().mean() * (1 + weight.square())
         return loss / tu.get_non_tensor_data(data, "gradient_accumulation_steps", default=None), {}
 
-    results = []
-    for engine in engines:
-        torch.manual_seed(99)
-        results.append(engine.train_batch(batch.clone(), loss_function))
-    reference, candidate = results
+    torch.manual_seed(99)
+    reference = engines[0].train_batch(batch.clone(), loss_function)
+    tu.assign_non_tensor(batch, timestep_staging_chunk_size=chunk_size)
+    torch.manual_seed(99)
+    candidate = engines[1].train_batch(batch, loss_function)
     torch.testing.assert_close(torch.tensor(candidate["loss"]), torch.tensor(reference["loss"]), rtol=0, atol=0)
     for key in reference["model_output"]:
         torch.testing.assert_close(candidate["model_output"][key], reference["model_output"][key], rtol=0, atol=0)

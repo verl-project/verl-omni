@@ -28,7 +28,7 @@ gh pr list --repo verl-project/verl-omni --state open --search "<short area keyw
 - If an open PR already addresses it → **do not open another.**
 - If your approach differs materially → explain the difference in the issue.
 - **No low-value busywork PRs** (single typo, one style tweak, one mutable
-  default). Mechanical cleanups are acceptable only bundled with substantive work.
+  default). Scope and cleanup bundling follow `AGENTS.md` §1.
 - If the work is duplicate/trivial → **stop** and report what's missing.
 
 ## PR title format
@@ -38,8 +38,8 @@ gh pr list --repo verl-project/verl-omni --state open --search "<short area keyw
 ```
 
 - **modules** (comma-separated if several). The gate is
-  `tests/special_sanity/check_pr_title.py`, not `AGENTS.md` — it accepts the official
-  `AGENTS.md` set (`vllm_omni`, `diffusion`, `omni`, `rollout`, `trainer`, `reward`,
+  `tests/special_sanity/check_pr_title.py`, not `AGENTS.md` — it accepts the core
+  set (`vllm_omni`, `diffusion`, `omni`, `rollout`, `trainer`, `reward`,
   `model`, `algo`, `fsdp`, `ray`, `worker`, `data`, `cfg`, `ckpt`, `doc`, `ci`,
   `tests`, `docker`, `misc`) **plus** `training_utils`, `single_controller`,
   `recipe`, `perf`, `env`, `tool`. Prefer the official set; the extras are real

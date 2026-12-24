@@ -1,23 +1,30 @@
 # CI/CD Layers
 
-Last updated: 11/06/2026.
+Last updated: 12/23/2026.
 
 VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or convergence validation can evolve independently.
 
 | Layer | Purpose | Trigger | Hardware | Blocking scope | Output |
 | --- | --- | --- | --- | --- | --- |
-| L1 CPU API tests | Validate CPU-only APIs, configs, data utilities, adapters, rewards, and unit behavior | Pull requests with a label whose name contains `ci`; pushes to `main` and `v0.*` | CPU | Required before merge | Pass/fail and coverage artifacts |
-| L2 GPU smoke tests | Validate tiny-random GPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-core`, `ci-e2e-omni`, or `ci-e2e-diffusion`; pushes to `main` and `v0.*` | GPU | Required before merge for GPU-touching changes | Smoke logs and summaries |
-| L3 nightly regression | Detect numerical drift and performance regressions | Scheduled or manual | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
+| L1 CPU API tests | Validate CPU-only APIs, configs, data utilities, adapters, rewards, and unit behavior | Pull requests with a PR-CI label (`ready-for-ci`, `ci-core`, `ci-e2e-*`, or `ci-npu*`) via `pr-ci.yml`; pushes to `main` and `v0.*` | CPU | Required before merge | Pass/fail and coverage artifacts |
+| L2 GPU smoke tests | Validate tiny-random GPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-core`, `ci-e2e-omni`, or `ci-e2e-diffusion` via `pr-ci.yml` (after `pr_lint` and `cpu_unit_tests`), and pushes to `main` and `v0.*`, when the change matches `gpu_smoke.yml`'s `paths:` filter | GPU | Required before merge for GPU-touching changes | Smoke logs and summaries |
+| NPU smoke tests | Validate tiny-random NPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-npu`, `ci-npu-core`, or `ci-npu-e2e` via `pr-ci.yml` (after `pr_lint` and `cpu_unit_tests`), and pushes to `main` and `v0.*`, when the change matches `npu_smoke.yml`'s `paths:` filter | NPU | Required before merge for NPU-supported paths | Smoke logs and summaries |
+| L3 nightly regression | Detect numerical drift and performance regressions | Scheduled, manual, or the `L3-nightly-ci` label on a pull request | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
 | L4 convergence tests | Validate real recipe convergence | Weekly, release candidate, or manual | Production GPU cluster | Release readiness gate | Reward/loss curves and convergence reports |
 
 L3 has one runnable scheduled workflow. It runs different algorithm cases on the v1 sync trainer. L4 remains a planned layer.
+
+## Test CI Starts Only After a Maintainer Opts In
+
+The test workflows (lint, CPU tests, GPU smoke and NPU smoke) do not run on a pull request by themselves. A maintainer applies `ready-for-ci` once per pull request, after reading the diff, and `.github/workflows/pr-ci.yml` orchestrates `pr_lint`, `cpu_unit_tests`, `gpu_smoke` and `npu_smoke` in a single run on that commit: `pr_lint` runs first, then a single `cpu_unit_tests` pass (when the diff matches `cpu_unit_tests.yml`'s `paths:` filter), and only when those pass do the matching GPU and NPU smoke jobs start in parallel. A green `ready-for-ci` run therefore means every check the PR's changed paths trigger ran green: a change confined to paths outside a workflow's `paths:` filter, such as an `examples/` recipe, skips that stage. A narrower `ci-*` label from the table in `docs/index.md` runs a subset. Unreviewed pull-request code therefore never reaches the lint, CPU, GPU or NPU runners, and unlabelled pull requests trigger no `pull_request` approval prompts. `check_pr_format` (PR title and description) runs automatically on every open pull request on open, push, reopen or edit. It runs on `pull_request_target` from the base branch with a read-only token and executes no pull request code, so fork pull requests get the verdict without maintainer approval.
+
+`.github/workflows/drop-ci-labels.yml` removes every label containing `ci` on each push or reopen, so a result always belongs to one commit, and cancels the pull request's runs of the previous head that are still queued or running. Without that cancel a label-triggered workflow, which a push does not re-trigger, keeps its stale run until it finishes or, if it was queued, starts it on the superseded commit after the opt-in was withdrawn. It also cancels active `pull_request` runs when a pull request closes or merges (leaving labels untouched and protecting runs shared with any still-open sibling pull request on the same fork branch), and when a maintainer manually removes a CI label it cancels active label-triggered workflows that no remaining label admits (rechecking live pull request state and labels right before cancellation so a re-added label is not cancelled). Because `pr-ci.yml` runs lint, CPU tests, GPU smoke and NPU smoke in one workflow run, removing one of two co-attached smoke labels before `setup_runner` or `resolve_groups` runs is handled by the live label recheck in `gpu_smoke.yml` and `npu_smoke.yml` (skipping revoked runner allocation without interrupting the remaining smoke). Once `setup_runner` or `resolve_groups` has resolved the smoke job (whether queued or running), `pr-ci.yml` stays active until all PR-CI labels are removed or a maintainer cancels the parent `pr_ci` run. A cancelled `gpu_smoke` or `l3_nightly` run runs its `cleanup` job only when a dynamic runner was actually provisioned, destroying that runner without spinning up a cleanup job for skipped runs. A later push does not need a second run when it is a small trivial change, such as a wording fix from review, or a merge of `main` into the branch; any other change gets the label again. The maintainer who merges judges which case a push is.
 
 ## L1 CPU API Tests
 
 L1 is the default merge gate for code that can be validated without GPU hardware. Tests must run on CPU, avoid Ray clusters, avoid real checkpoint downloads, and use mocks or tiny in-memory fixtures when model boundaries need to be exercised.
 
-The L1 workflow is [`.github/workflows/cpu_unit_tests.yml`](../../.github/workflows/cpu_unit_tests.yml). It selects files ending in `_on_cpu.py`, runs `pytest` with coverage enabled for `verl_omni`, uploads coverage artifacts, and writes a short summary to the GitHub job summary. Tests run in parallel via `pytest-xdist` (one worker per runner core, test files distributed whole with `--dist loadfile`). L1 tests must not use Ray: worker processes are shared across files and Ray state is process-global. The single exception is `tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py`, which runs as its own sequential pytest invocation in a fresh process.
+The L1 workflow is [`.github/workflows/cpu_unit_tests.yml`](../../.github/workflows/cpu_unit_tests.yml). It selects files ending in `_on_cpu.py`, runs `pytest` with coverage enabled for `verl_omni`, uploads coverage artifacts, and writes a short summary to the GitHub job summary. Tests run in parallel via `pytest-xdist` (one worker per runner core, test files distributed whole with `--dist loadfile`). The parallel suite must stay Ray-free because Ray state is process-global. CI runs `tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py` and `tests/special_distributed/test_v1_actor_dispatch_on_cpu.py` sequentially, each in a fresh pytest process.
 
 Add or update L1 tests when changing:
 
@@ -61,9 +68,7 @@ Run one case manually with:
 bash tests/nightly/model_name_my_algo/run_model_name_my_algo.sh
 ```
 
-The GitHub workflow is `.github/workflows/l3_nightly.yml`. The job runs the
-all cases in `ALL_L3_CASES` sequentially in strict nightly mode every day at 22:00
-Asia/Shanghai and can also be triggered manually with `workflow_dispatch`.
+The GitHub workflow is `.github/workflows/l3_nightly.yml`. The job runs all the cases in `ALL_L3_CASES` sequentially in strict nightly mode every day at 22:00 Asia/Shanghai and can also be triggered manually with `workflow_dispatch`. On a pull request, the label `L3-nightly-ci` runs the nightly cases on the pull request's head; like every label containing `ci`, it is removed on the next push.
 For a new case, add the case name to `ALL_L3_CASES` and to the `case` input options.
 
 Nightly jobs run with `BOOTSTRAP_MISSING_BASELINE=0` so missing or stale

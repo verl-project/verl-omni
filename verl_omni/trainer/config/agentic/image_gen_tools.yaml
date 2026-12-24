@@ -1,4 +1,4 @@
-# Format checks enforced on CI:
+# Format convention this file follows; CI enforces it only for the YAMLs listed in tests/special_sanity/test_config_docs.py:
 # 1. Comments must appear above each field.
 # 2. There must be a blank line between each field.
 # 3. Inline comments (after a field on the same line) are not allowed.
@@ -83,7 +83,10 @@ force_first_end_step: 20
 # Insert a forced reflection turn after a successful judge_image.
 force_reflection_after_judge: true
 
-# Rewrite a premature first-turn judge_image call into generate_image.
+# Refuse a judge_image call made while no image exists yet, answering with an observation.
+refuse_premature_judge: true
+
+# Deprecated alias for refuse_premature_judge; kept for backward compatibility.
 rewrite_judge_before_generate: true
 
 # Optional dump root for traj / hermes / images (null → repo ``outputs/e2e``).
@@ -91,3 +94,6 @@ e2e_root: null
 
 # Explicit run directory (null → e2e_root / trainer.experiment_name).
 run_dir: null
+
+# Optional JSON file listing holdout visualization cases (null disables val viz).
+val_viz_cases_path: null
