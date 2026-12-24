@@ -111,6 +111,7 @@ from verl_omni.trainer.perf_profiler_trigger import (
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
@@ -495,14 +496,15 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             self.on_validate_begin()
             val_metrics = self._validate()
             self.on_validate_end()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             self.logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dump_executor()
                 self._shutdown_dataloaders()
                 return
@@ -1108,6 +1110,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             drop_last=True,
             collate_fn=get_collate_fn(self.config.data),
             sampler=create_rl_sampler(self.config.data, self.train_dataset),
+            generator=determinism_generator(self.config),
         )
         self.train_dataloader_it = None
         # Per-run monotonic generation-batch number; pairs with the batch-local
@@ -1124,6 +1127,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=get_collate_fn(self.config.data),
+            generator=determinism_generator(self.config),
         )
 
         self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size

@@ -274,21 +274,24 @@ ImageBind but does not put their scores in the loss — see
 
 | Property | Detail |
 |----------|--------|
-| **Checkpoint** | Local MiniMax-H3 repo root with `FL2VA/` (vLLM-Omni rollout) and `transformer/` (Diffusers `MiniMaxH3Transformer3DModel` for FSDP); the Ref2VA recipes require `Ref2VA/` and `transformer_ref/` (dual-DiT actor) instead — the launchers exit if either directory is missing |
+| **Checkpoint** | T2VA uses `FL2VA/` for rollout. The Diffusers actor loads `transformer/` at the repository root, while the VeOmni actor loads `FL2VA/transformer/`. Ref2VA uses `Ref2VA/` and `transformer_ref/` for its dual-DiT actor. |
 | **Architecture** | MiniMax H3 transformer (CFG-distilled; no negative prompts) |
 | **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA); Text + multiple reference Images → Video + Audio (Ref2VA) |
-| **Pipeline** | Online DiffusionNFT with joint video and audio rollouts |
+| **Pipeline** | FlowGRPO and DiffusionNFT with joint video and audio rollouts |
 | **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 text encoder) |
 
-FlowGRPO for MiniMax-H3 runs on the V1 sync trainer. For checkpoint layout,
-data prep, and Diffusers pin, see
-[Examples - MiniMax-H3 DiffusionNFT](../examples/minimax_h3/diffusionnft_trainer_minimax_h3.md).
+See the [FlowGRPO](../examples/minimax_h3/flowgrpo_trainer_minimax_h3.md) and
+[DiffusionNFT](../examples/minimax_h3/diffusionnft_trainer_minimax_h3.md) recipes
+for checkpoint layout and data preparation. The Ascend T2VA FlowGRPO launchers
+default to FSDP2. The synchronous V1 launcher supports VeOmni on Ascend with
+`TRAIN_ENGINE=veomni` and actor sequence parallelism fixed at 1.
 
 **Supported trainers:**
 
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
 | Flow-GRPO (T2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh` | 8×GPU (TP=2) |
+| Flow-GRPO (T2VA LoRA, V1 sync, VeOmni) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh` | [6×A5 example (TP=2)](install_npu.md#minimax-h3-veomni-on-a5) |
 | Flow-GRPO (FL2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1.sh` | 8×GPU (TP=4) |
 | Flow-GRPO (Ref2VA LoRA, V1 sync) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1.sh` | 8×GPU (TP=2) |
 | Flow-GRPO (Ref2VA LoRA, V1 sync, NPU) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1_npu.sh` | 16×NPU (TP=4) |
@@ -456,8 +459,8 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
 | CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
 | Synchformer DeSync | OmniNFT Synchformer checkpoint | Audio + Video | LTX-2.3 (OmniNFT) | Native named-model workers |
-| CLAP | `laion/larger_clap_general` | Audio | LTX-2.3 (Flow-GRPO), MiniMax-H3 (DiffusionNFT) | Local transformers load |
-| ImageBind | Local `.pth` | Audio + Video | LTX-2.3 (Flow-GRPO), MiniMax-H3 (DiffusionNFT) | Local ImageBind package (CC-BY-NC-SA 4.0) |
+| CLAP | `laion/larger_clap_general` | Audio | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local transformers load |
+| ImageBind | Local `.pth` | Audio + Video | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local ImageBind package (CC-BY-NC-SA 4.0) |
 | DiNa-LRM | HTTP latent scorer | Diffusion latents | SD3.5 (Flow-GRPO DRM) | Separate `diffusion-rm` process, safetensors HTTP |
 | HTTP scorer | External HTTP service | Image/audio | Any model | Pickle image or JSON audio protocol |
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |

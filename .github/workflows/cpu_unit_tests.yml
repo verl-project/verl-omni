@@ -20,30 +20,11 @@ on:
       - .github/triton_cpu_pin.txt
       - .github/vllm_omni_pin.txt
       - .github/verl_pin.txt
-  pull_request:
-    branches:
-      - main
-      - v0.*
-    types: [labeled]
-    paths:
-      - "verl_omni/**"
-      - "tests/**/*_on_cpu.py"
-      - "tests/gpu_smoke/check_gpu_smoke_log.py"
-      - "tests/gpu_smoke/lib_gpu_smoke.sh"
-      - "tests/nightly/collect_metrics.py"
-      - "tests/npu_smoke/**"
-      - "tests/special_e2e/check_diffusion_numerical_health.py"
-      - "pyproject.toml"
-      - .github/install_vllm_cpu.py
-      - .github/workflows/cpu_unit_tests.yml
-      - .github/qwen_tts_pin.txt
-      - .github/triton_cpu_pin.txt
-      - .github/vllm_omni_pin.txt
-      - .github/verl_pin.txt
+  workflow_call:
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-cpu_unit_tests-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content.
@@ -52,9 +33,7 @@ permissions:
 
 jobs:
   cpu_unit_tests:
-    if: >-
-      github.event_name != 'pull_request' ||
-      contains(join(github.event.pull_request.labels.*.name, ','), 'ci')
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

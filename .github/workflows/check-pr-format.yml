@@ -4,7 +4,7 @@ name: check_pr_format
 # pull_request_target is safe: fork PRs get the verdict without the approval step.
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited, labeled]
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -15,11 +15,7 @@ permissions:
 
 jobs:
   check_pr_format:
-    # Same opt-in as the other PR checks: closed or unlabelled PRs do not run.
-    if: >-
-      github.event.pull_request.state == 'open' &&
-      (contains(github.event.pull_request.labels.*.name, 'auto-lint') ||
-       contains(join(github.event.pull_request.labels.*.name, ','), 'ci'))
+    if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
