@@ -51,6 +51,7 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         }
     )
     trainer.use_reference_policy = False
+    trainer._is_composite = False
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None
