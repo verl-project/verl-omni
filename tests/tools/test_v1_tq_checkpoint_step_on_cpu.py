@@ -74,6 +74,36 @@ def test_invalid_checkpoint_directory_name(tmp_path):
     assert report["checkpoint_step"] is None
 
 
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("fifo", marks=pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")),
+        "directory",
+    ],
+)
+def test_non_regular_manifest_returns_invalid(tmp_path, kind):
+    checkpoint = tmp_path / "global_step_7"
+    queue = checkpoint / "transfer_queue"
+    queue.mkdir(parents=True)
+    manifest = queue / "metadata.json"
+    if kind == "fifo":
+        os.mkfifo(manifest)
+    else:
+        manifest.mkdir()
+
+    outcome = subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), str(checkpoint)], capture_output=True, text=True, timeout=5
+    )
+
+    assert not outcome.stderr
+    assert outcome.returncode == 2
+    report = json.loads(outcome.stdout)
+    assert report["status"] == "invalid"
+    assert report["reason"] == "expected metadata.json to be a regular file"
+    assert report["checkpoint_step"] == 7
+    assert report["queue_step"] is None
+
+
 def test_manifest_decoder_recursion_error(tmp_path, monkeypatch, capsys):
     checkpoint = tmp_path / "global_step_7"
     queue = checkpoint / "transfer_queue"

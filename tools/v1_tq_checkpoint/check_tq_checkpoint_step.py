@@ -55,6 +55,8 @@ def inspect_step(checkpoint: Path) -> dict[str, str | int | None]:
 
     manifest = queue / "metadata.json"
     try:
+        if not stat.S_ISREG(manifest.stat().st_mode):
+            return {**result, "status": "invalid", "reason": f"expected {manifest.name} to be a regular file"}
         meta = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError) as exc:
         return {**result, "status": "invalid", "reason": f"cannot read {manifest.name}: {exc}"}
