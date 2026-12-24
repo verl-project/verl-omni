@@ -131,16 +131,14 @@ def test_request_score_sends_protocol_header_and_parses_score(monkeypatch):
     response = _FakeResponse({"protocol_version": client.PROTOCOL_VERSION, "raw_scores": [2.5]})
     session = _FakeSession(response)
 
-    async def fake_session():
-        return session
-
-    monkeypatch.setattr(client, "_session", fake_session)
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
     score = asyncio.run(client._request_score("http://drm.test/v1/score", b"payload", timeout=3.0))
 
     assert score == pytest.approx(2.5)
     url, request = session.requests[0]
     assert url == "http://drm.test/v1/score"
     assert request["data"] == b"payload"
+    assert request["timeout"].total == 3.0
     assert request["headers"][client.PROTOCOL_HEADER] == client.PROTOCOL_VERSION
 
 
@@ -153,10 +151,8 @@ def test_request_score_sends_protocol_header_and_parses_score(monkeypatch):
     ],
 )
 def test_request_score_rejects_invalid_responses(monkeypatch, result, message):
-    async def fake_session():
-        return _FakeSession(_FakeResponse(result))
-
-    monkeypatch.setattr(client, "_session", fake_session)
+    session = _FakeSession(_FakeResponse(result))
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
     with pytest.raises(RuntimeError, match=message):
         asyncio.run(client._request_score("http://drm.test/v1/score", b"payload", timeout=3.0))
 
@@ -165,10 +161,7 @@ def test_request_score_rejects_invalid_responses(monkeypatch, result, message):
 def test_compute_score_retries_http_and_protocol_errors(monkeypatch, status, message):
     session = _FakeSession(_FakeResponse({"protocol_version": "wrong"}, status=status))
 
-    async def fake_session():
-        return session
-
-    monkeypatch.setattr(client, "_session", fake_session)
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
     with pytest.raises(RuntimeError, match=f"failed after 3 attempts.*{message}"):
         asyncio.run(client.compute_score(**_reward_inputs(), max_retries=2, retry_backoff=0))
     assert len(session.requests) == 3

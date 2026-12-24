@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, call
 
 import pytest
 
-from verl_omni.utils.reward_score.http_transport import retry_request
+from verl_omni.utils.reward_score.http_transport import SessionManager, retry_request
 
 
 @pytest.mark.asyncio
@@ -46,3 +46,37 @@ async def test_cancellation_during_backoff_stops_requests(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await retry_request(request, max_retries=2, retry_backoff=0.5, retry_on=(TimeoutError,), scorer="HTTP")
     request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sessions_are_reused_within_one_scorer_and_isolated_between_scorers():
+    first, second = SessionManager(), SessionManager()
+    try:
+        session = await first.get_session()
+        other = await second.get_session()
+        assert await first.get_session() is session
+        assert other is not session
+
+        await session.close()
+        reopened = await first.get_session()
+        assert not reopened.closed
+        await first.close()
+        assert reopened.closed
+        assert await second.get_session() is other
+        assert not other.closed
+    finally:
+        await first.close()
+        await second.close()
+
+
+def test_loop_change_replaces_and_closes_the_previous_session():
+    manager = SessionManager()
+    with asyncio.Runner() as original, asyncio.Runner() as current:
+        previous = original.run(manager.get_session())
+        try:
+            replacement = current.run(manager.get_session())
+            assert previous.closed
+            assert not replacement.closed
+            assert current.run(manager.get_session()) is replacement
+        finally:
+            current.run(manager.close())

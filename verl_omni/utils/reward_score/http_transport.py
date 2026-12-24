@@ -18,6 +18,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
+import aiohttp
+
 T = TypeVar("T")
 
 
@@ -50,3 +52,32 @@ async def retry_request(
             await asyncio.sleep(retry_backoff * 2**attempt)
 
     raise RuntimeError(f"{scorer} scoring failed after {max_retries + 1} attempts: {last_error}") from last_error
+
+
+class SessionManager:
+    """Own one scorer's session, replacing it on loop changes unless the scorer rejects them."""
+
+    def __init__(self, *, loop_change_error: str | None = None) -> None:
+        self._session: aiohttp.ClientSession | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_change_error = loop_change_error
+
+    async def get_session(self) -> aiohttp.ClientSession:
+        """Open the connection pool lazily on the calling event loop."""
+        loop = asyncio.get_running_loop()
+        if self._session is not None and not self._session.closed and self._loop is not loop:
+            if self._loop_change_error is not None:
+                raise RuntimeError(self._loop_change_error)
+            await self.close()
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+            self._loop = loop
+        return self._session
+
+    async def close(self) -> None:
+        """Release the cached session and its event loop."""
+        session = self._session
+        self._session = None
+        self._loop = None
+        if session is not None and not session.closed:
+            await session.close()

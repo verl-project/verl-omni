@@ -23,9 +23,12 @@ import numpy as np
 
 from verl_omni.utils.reward_score.http_transport import (
     RetryableHTTPError,
+    SessionManager,
     is_transient_status,
     retry_request,
 )
+
+_session_manager = SessionManager(loop_change_error="Audio HTTP scorer session cannot be shared across event loops.")
 
 
 def _scalar_metadata(extra_info: dict | None) -> dict[str, str | int | float | bool | None]:
@@ -105,23 +108,8 @@ def _validate_response(payload: Any) -> dict:
     return {"score": score, **diagnostics}
 
 
-async def _session() -> aiohttp.ClientSession:
-    loop = asyncio.get_running_loop()
-    session = getattr(compute_score, "_session", None)
-    session_loop = getattr(compute_score, "_session_loop", None)
-    if session is not None and not session.closed:
-        if session_loop is not loop:
-            raise RuntimeError("Audio HTTP scorer session cannot be shared across event loops.")
-        return session
-    if session is None or session.closed:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-        compute_score._session = session
-        compute_score._session_loop = loop
-    return session
-
-
 async def _request_score(server_url: str, payload: dict, timeout: float) -> dict:
-    session = await _session()
+    session = await _session_manager.get_session()
     try:
         async with session.post(
             server_url,

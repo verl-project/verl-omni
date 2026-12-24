@@ -30,8 +30,10 @@ from typing import NoReturn
 import aiohttp
 import torch
 
-from verl_omni.utils.reward_score.http_transport import RetryableHTTPError, retry_request
+from verl_omni.utils.reward_score.http_transport import RetryableHTTPError, SessionManager, retry_request
 from verl_omni.utils.reward_score.image_preference_utils import decoded_reward_image
+
+_session_manager = SessionManager()
 
 
 def _parse_geneval_metadata(ground_truth: str) -> dict:
@@ -65,24 +67,8 @@ def _image_to_jpeg(solution_image, extra_info: dict | None) -> bytes:
     return buffer.getvalue()
 
 
-_SESSION: aiohttp.ClientSession | None = None
-_SESSION_LOOP: asyncio.AbstractEventLoop | None = None
-
-
-async def _session() -> aiohttp.ClientSession:
-    """Reuse one HTTP session per event loop, like the other HTTP scorer clients."""
-    global _SESSION, _SESSION_LOOP
-    loop = asyncio.get_running_loop()
-    if _SESSION is None or _SESSION.closed or _SESSION_LOOP is not loop:
-        if _SESSION is not None and not _SESSION.closed:
-            await _SESSION.close()
-        _SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-        _SESSION_LOOP = loop
-    return _SESSION
-
-
 async def _post(server_url: str, payload: bytes, timeout: float) -> bytes:
-    session = await _session()
+    session = await _session_manager.get_session()
     request_timeout = aiohttp.ClientTimeout(total=timeout)
     # Following a redirect could send the image to another server and make us unpickle its reply.
     async with session.post(server_url, data=payload, timeout=request_timeout, allow_redirects=False) as response:

@@ -105,10 +105,7 @@ async def _score(server_url, **kwargs):
             "geneval", image, json.dumps(GOOD), {"media_kind": "image"}, server_url=server_url, **kwargs
         )
     finally:
-        # The client keeps one session per event loop; close it on this test's loop.
-        if client._SESSION is not None:
-            await client._SESSION.close()
-        client._SESSION = client._SESSION_LOOP = None
+        await client._session_manager.close()
 
 
 @pytest.mark.asyncio

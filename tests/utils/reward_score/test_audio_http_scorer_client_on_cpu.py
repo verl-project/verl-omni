@@ -118,12 +118,7 @@ async def _run_retry_e2e(status):
             await client.compute_score(**kwargs)
         assert state["attempts"] == 3
     finally:
-        session = getattr(client.compute_score, "_session", None)
-        if session is not None and not session.closed:
-            await session.close()
-        for name in ("_session", "_session_loop"):
-            if hasattr(client.compute_score, name):
-                delattr(client.compute_score, name)
+        await client._session_manager.close()
         await runner.cleanup()
 
 
@@ -182,21 +177,14 @@ def test_unknown_reward_configuration_is_not_silently_swallowed():
 
 
 def test_open_session_from_another_event_loop_fails_closed():
-    class Session:
-        closed = False
-
-    client.compute_score._session = Session()
-    client.compute_score._session_loop = object()
-    try:
-
-        async def get_session():
+    with asyncio.Runner() as owner, asyncio.Runner() as other:
+        session = owner.run(client._session_manager.get_session())
+        try:
             with pytest.raises(RuntimeError, match="cannot be shared across event loops"):
-                await client._session()
-
-        asyncio.run(get_session())
-    finally:
-        del client.compute_score._session
-        del client.compute_score._session_loop
+                other.run(client._session_manager.get_session())
+            assert owner.run(client._session_manager.get_session()) is session
+        finally:
+            owner.run(client._session_manager.close())
 
 
 def test_compute_score_serializes_waveform_off_the_event_loop(monkeypatch):
