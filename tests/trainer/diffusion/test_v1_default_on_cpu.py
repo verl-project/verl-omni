@@ -219,16 +219,29 @@ def test_capture_hook_addition_rejects_an_existing_callback():
         )
 
 
-def test_v1_resolver_rejects_composite_policy_gradient():
+def test_v1_resolver_routes_composite_policy_gradient_to_sync():
     config = compose_diffusion_config(
         [
             "algorithm.trainer_type=composite_policy_gradient",
             "actor_rollout_ref.model.model_type=diffusion_composite_model",
             "actor_rollout_ref.model.train_ar=true",
+            "trainer.v1.trainer_mode=sync",
         ]
     )
     validate_config(config)
-    with pytest.raises(NotImplementedError, match="main_diffusion"):
+    assert resolve_diffusion_trainer_cls(config) is get_diffusion_trainer_cls("sync")
+
+
+def test_v1_resolver_rejects_composite_non_sync_mode():
+    config = compose_diffusion_config(
+        [
+            "algorithm.trainer_type=composite_policy_gradient",
+            "actor_rollout_ref.model.model_type=diffusion_composite_model",
+            "actor_rollout_ref.model.train_ar=true",
+            "trainer.v1.trainer_mode=separate_async",
+        ]
+    )
+    with pytest.raises(NotImplementedError, match="trainer_mode='separate_async'"):
         resolve_diffusion_trainer_cls(config)
 
 
