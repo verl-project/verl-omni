@@ -555,8 +555,19 @@ def _validate_composite_v1_topology(config: Any) -> None:
 
 
 def _validate_composite_v1_joint_stage_skip(config: Any) -> None:
-    """Reject joint-training skips that desync the AR/DiT composite engine stage."""
+    """Reject skips that leave composite AR rows or AR/DiT engine stage unrestored."""
     from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
+
+    # RolloutTqSkip dumps/restores only the sampled diffusion partition. Composite
+    # training still needs the AR side partition for every prompt UID, including
+    # freeze_diffusion and m=n=1, so reject replay until both streams are covered.
+    if bool(_select(config, "skip.rollout_tq.enable", False)):
+        raise ValueError(
+            "Composite v1 training cannot enable skip.rollout_tq: "
+            "rollout replay restores only the diffusion partition and leaves AR rows "
+            "missing for _read_composite_ar_batch. Disable skip.rollout_tq until replay "
+            "serializes and restores both streams."
+        )
 
     freeze_diffusion = bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False))
     if freeze_diffusion:
@@ -613,9 +624,11 @@ def validate_composite_v1_config(config: Any) -> None:
     actor update. v1 therefore runs one AR infer, one DiT infer, one AR update,
     and one DiT update, in that order, and only on the synchronous trainer.
     Shared composite constraints live in ``_validate_composite_policy_gradient_config``;
-    this covers the v1-only topology and agent-loop requirements. Joint training
+    this covers the v1-only topology and agent-loop requirements. Composite v1
+    rejects ``skip.rollout_tq`` until replay restores AR rows, and joint training
     also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
-    stage replay can preserve engine state; ``freeze_diffusion`` is unchanged.
+    stage replay can preserve engine state; ``freeze_diffusion`` still allows those
+    omni_skip roles but not ``skip.rollout_tq``.
     """
     _validate_composite_policy_gradient_config(config)
     if _select(config, "algorithm.trainer_type", "policy_gradient") != "composite_policy_gradient":

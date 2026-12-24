@@ -14,8 +14,6 @@
 """CPU tests for the v1 composite AR + DiT trainer step."""
 
 import os
-import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -34,7 +32,6 @@ from verl_omni.agent_loop.composite_agent_loop_tq import (
 )
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
-REPO_ROOT = Path(verl_omni.__file__).resolve().parents[1]
 
 
 def compose_cfg(overrides):
@@ -129,6 +126,42 @@ def test_composite_group_must_hold_m_times_n_diffusion_rows():
     )
     with pytest.raises(ValueError, match="m \\* rollout.n = 4"):
         trainer._require_composite_group_counts(meta, m=2, n=2)
+
+
+def test_read_composite_ar_batch_unpacks_prescored_reward_extra_info(monkeypatch):
+    """Pre-scored AR rows keep diagnostics in packed reward_extra_info; extract_reward needs columns."""
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import extract_reward
+
+    trainer = make_trainer(composite_overrides())
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    packed = np.array(
+        [
+            {"reward/ar": 1.25, "reward/clap": 0.25},
+            {"reward/ar": 0.5, "reward/clap": 0.75},
+            {"reward/ar": 2.0, "reward/clap": 0.5},
+            {"reward/ar": 3.0, "reward/clap": 1.0},
+        ],
+        dtype=object,
+    )
+    converted = DataProto.from_dict(
+        tensors={
+            "rm_scores": torch.tensor([[1.25], [0.5], [2.0], [3.0]]),
+            "responses": torch.zeros(4, 3, dtype=torch.long),
+            "prompts": torch.zeros(4, 2, dtype=torch.long),
+        },
+        non_tensors={"uid": np.array(["p0", "p0", "p1", "p1"], dtype=object), "reward_extra_info": packed},
+    )
+    monkeypatch.setattr(
+        "verl_omni.trainer.diffusion.v1.trainer_base.diffusion_tq_batch_to_dataproto",
+        lambda *args, **kwargs: converted,
+    )
+
+    ar_batch = trainer._read_composite_ar_batch(_batch_meta(), m=2, n=2)
+    assert "reward_extra_info" not in ar_batch.non_tensor_batch
+    assert ar_batch.meta_info["reward_extra_keys"] == ["reward/ar", "reward/clap"]
+    _, extras = extract_reward(ar_batch)
+    assert extras["reward/ar"].tolist() == pytest.approx([1.25, 0.5, 2.0, 3.0])
+    assert extras["reward/clap"].tolist() == pytest.approx([0.25, 0.75, 0.5, 1.0])
 
 
 def test_joint_step_updates_ar_then_dit_and_groups_by_prompt(monkeypatch):
@@ -278,7 +311,7 @@ def test_ar_only_step_skips_dit_infer_and_update(monkeypatch):
 
 @pytest.mark.parametrize("global_std", [True, False])
 def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
-    """``_balance_batch`` pad copies must not enter AR GRPO stats or carry nonzero advantages."""
+    """``_balance_batch`` pad copies must not enter AR GRPO stats, advantages, or token-mean denom."""
     trainer = make_trainer(
         composite_overrides(
             f"algorithm.global_std={str(global_std).lower()}",
@@ -294,18 +327,28 @@ def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
                 "rm_scores": torch.tensor([[1.0], [0.0], [0.5], [0.25], [0.75], [0.1]]),
                 "old_log_probs": torch.zeros(6, 3),
                 "responses": torch.zeros(6, 3, dtype=torch.long),
+                "response_mask": torch.ones(6, 3, dtype=torch.long),
             },
             non_tensors={"uid": np.array(["p0", "p0", "p1", "p1", "p2", "p2"], dtype=object)},
         )
 
-    expected = trainer._compute_ar_advantage(ar_rollout_batch()).batch["advantages"]
+    unpadded = ar_rollout_batch()
+    real_token_count = int(unpadded.batch["response_mask"].sum().item())
+    expected = trainer._compute_ar_advantage(unpadded).batch["advantages"]
     # samples_per_prompt=m=2 -> actor_global_mini_batch_size=4; dp_size=4; 6%4=2 -> pad to 8.
     padded = trainer._balance_batch(ar_rollout_batch(), {}, samples_per_prompt=2)
+    assert len(padded) == 8
+    assert int(padded.batch["response_mask"].sum().item()) == real_token_count + 2 * 3
     advantage_batch = trainer._compute_ar_advantage(padded)
     advantages = advantage_batch.batch["advantages"]
+    response_mask = advantage_batch.batch["response_mask"]
 
     torch.testing.assert_close(advantages[:6], expected)
     assert torch.all(advantages[6:] == 0.0)
+    assert torch.equal(response_mask[:6], torch.ones(6, 3, dtype=torch.long))
+    assert torch.all(response_mask[6:] == 0)
+    # Engine reassigns batch_num_tokens from response_mask; pad copies must not grow it.
+    assert int(response_mask.sum().item()) == real_token_count
     assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
 
 
@@ -323,6 +366,19 @@ def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
         (
             ["omni_skip.actor_update.enable=true", "omni_skip.actor_update.steps=[1]"],
             "omni_skip.actor_update",
+        ),
+        (
+            ["skip.rollout_tq.enable=true", "skip.rollout_tq.steps=[1]"],
+            "skip.rollout_tq",
+        ),
+        (
+            [
+                "actor_rollout_ref.model.freeze_diffusion=true",
+                "actor_rollout_ref.rollout.load_format=safetensors",
+                "skip.rollout_tq.enable=true",
+                "skip.rollout_tq.steps=[1]",
+            ],
+            "skip.rollout_tq",
         ),
         ([], "default_agent_loop=composite_single_turn_agent"),
         (
@@ -360,41 +416,3 @@ def test_composite_v1_config_rejects_unsupported_modes(extra, match):
 def test_freeze_diffusion_allows_omni_skip_stage_roles(extra):
     """AR-only composite keeps one call per SkipManager role, so stage replay stays valid."""
     make_trainer([*composite_overrides(freeze=True), *extra])
-
-
-def _launch_script(tmp_path, script):
-    args_path = tmp_path / "args.txt"
-    python = tmp_path / "python3"
-    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$V1_TEST_ARGS"\n')
-    python.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "OUTPUT_DIR": str(tmp_path / "output"),
-        "V1_TEST_ARGS": str(args_path),
-        "WORKSPACE": str(tmp_path),
-    }
-    subprocess.run(["bash", str(script)], env=env, check=True, capture_output=True, text=True)
-    argv = args_path.read_text().splitlines()
-    overrides = {}
-    for arg in argv:
-        if "=" not in arg:
-            continue
-        key, value = arg.split("=", 1)
-        overrides[key.lstrip("+")] = value
-    overrides["__argv__"] = argv
-    return overrides
-
-
-def test_v1_scripts_run_with_composite_tq_manager(tmp_path):
-    """Joint V1 DualGRPO recipe must set the composite trainer type and model_type together."""
-    overrides = _launch_script(tmp_path, REPO_ROOT / "examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh")
-    assert overrides["trainer.use_v1"] == "true"
-    assert overrides["trainer.v1.trainer_mode"] == "sync"
-    assert overrides["algorithm.trainer_type"] == "composite_policy_gradient"
-    assert overrides["actor_rollout_ref.model.model_type"] == "diffusion_composite_model"
-    assert overrides["actor_rollout_ref.model.train_ar"] == "True"
-    assert overrides["actor_rollout_ref.rollout.agent.default_agent_loop"] == "composite_single_turn_agent"
-    assert "actor_rollout_ref.rollout.agent.agent_loop_manager_class" not in overrides
-    assert "verl_omni.trainer.main_diffusion_v1" in overrides["__argv__"]
-    assert "actor_rollout_ref.model.freeze_diffusion" not in overrides

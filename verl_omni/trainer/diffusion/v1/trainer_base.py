@@ -1837,7 +1837,22 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         )
         if len(ar_batch) != len(keys):
             raise ValueError(f"Composite AR partition returned {len(ar_batch)} rows for {len(keys)} trace keys.")
+        self._unpack_ar_reward_extra_info(ar_batch)
         return ar_batch
+
+    @staticmethod
+    def _unpack_ar_reward_extra_info(ar_batch: DataProto) -> None:
+        """Promote packed AR ``reward_extra_info`` dicts into ``extract_reward`` columns."""
+        packed = ar_batch.non_tensor_batch.pop("reward_extra_info", None)
+        if packed is None:
+            return
+        infos = [info if isinstance(info, dict) else {} for info in packed]
+        reward_extra_keys = list(dict.fromkeys(key for info in infos for key in info))
+        if not reward_extra_keys:
+            return
+        for key in reward_extra_keys:
+            ar_batch.non_tensor_batch[key] = np.array([info.get(key) for info in infos])
+        ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
     def _clear_composite_ar_rows_for_step(self, batch_meta: KVBatchMeta) -> None:
         if self._is_composite:
@@ -1900,7 +1915,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     def _compute_ar_advantage(self, ar_batch: DataProto) -> DataProto:
         """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens.
 
-        Rows padded by ``_balance_batch`` are left out of the advantage statistics and get zero advantages.
+        Rows padded by ``_balance_batch`` are left out of the advantage statistics and get
+        zero advantages. Their ``response_mask`` is cleared so token-mean loss does not
+        count copied tokens in ``batch_num_tokens``.
         """
         ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
         ar_scores = ar_reward_tensor
@@ -1947,6 +1964,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             values = real_values.new_zeros((len(ar_batch), *real_values.shape[1:]))
             values[is_real.to(values.device)] = real_values
             ar_batch.batch[key] = values.expand(-1, response_length).contiguous()
+        response_mask = ar_batch.batch["response_mask"]
+        ar_batch.batch["response_mask"] = response_mask.masked_fill(
+            torch.from_numpy(is_pad).to(response_mask.device).unsqueeze(-1), 0
+        )
         return ar_batch
 
     def _attach_diffusion_sample_rewards(self, data: DataProto) -> DataProto:
@@ -1964,7 +1985,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             data.batch["sample_level_rewards"] = scores
         return data
 
-    @SkipManager.annotate(role="old_log_prob")
+    @annotate_stage("old_log_prob")
     def _compute_ar_old_log_prob(self, batch: DataProto) -> DataProto:
         """Recompute AR token log-probs. This infer call advances the composite stage."""
         from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
@@ -1988,7 +2009,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             result.meta_info["metrics"] = {"perf/ar/mfu/actor_infer": mfu}
         return result
 
-    @SkipManager.annotate(role="actor_update")
+    @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
         """Update the AR policy. Mini-batches cover ``ppo_mini_batch_size * rollout.m`` traces."""
         from verl.workers.utils.padding import left_right_2_no_padding
@@ -2488,7 +2509,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
     def _dump_ar_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, max_samples=None):
         """Dump AR validation samples as JSONL under ``{dump_path}/ar``."""
-        from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+        from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
         full_count = len(inputs)
         retained = full_count if max_samples is None else min(max_samples, full_count)
@@ -2501,7 +2522,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 key: list(values)[:retained] if len(values) == full_count else values
                 for key, values in reward_extra_infos_dict.items()
             }
-        RayPPOTrainer._write_generations(
+        PPOTrainer._write_generations(
             inputs,
             outputs,
             gts,
