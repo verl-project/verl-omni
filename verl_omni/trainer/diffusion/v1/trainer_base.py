@@ -198,6 +198,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     """
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
+    _is_composite: bool = False
 
     def __init__(self, config: DictConfig) -> None:
         self.config = config
