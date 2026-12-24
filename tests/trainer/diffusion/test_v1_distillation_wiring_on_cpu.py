@@ -19,6 +19,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 import verl_omni
+from verl_omni.utils.config import validate_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -73,11 +74,13 @@ class TestV1DistillationInit:
 
     def test_enabled_but_no_distill_loss_raises(self):
         with pytest.raises(ValueError, match="distill"):
-            make_trainer(
-                [
-                    "distillation.enabled=true",
-                    "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
-                ]
+            validate_config(
+                compose_cfg(
+                    [
+                        "distillation.enabled=true",
+                        "distillation.teacher_models.teacher_model.model_path=/ckpt/teacher",
+                    ]
+                )
             )
 
     def test_separate_async_supports_distillation(self):
@@ -122,11 +125,11 @@ class TestOneStepOffScheduler:
 
     def test_one_step_off_requires_separate_async(self):
         with pytest.raises(ValueError, match="one_step_off"):
-            make_trainer(ENABLE + ["distillation.scheduler=one_step_off"])
+            validate_config(compose_cfg(ENABLE + ["distillation.scheduler=one_step_off"]))
 
     def test_one_step_off_requires_standalone_teachers(self):
         with pytest.raises(ValueError, match="one_step_off"):
-            make_separate_async_trainer(["distillation.scheduler=one_step_off"])
+            validate_config(compose_cfg(ENABLE + SEPARATE_ASYNC + ["distillation.scheduler=one_step_off"]))
 
     def test_one_step_off_accepted_on_separate_async(self):
         trainer = make_separate_async_trainer(
@@ -141,14 +144,18 @@ class TestOneStepOffScheduler:
 
     def test_one_step_off_rejects_sync_compatible(self):
         with pytest.raises(ValueError, match="sync_compatible"):
-            make_separate_async_trainer(
-                [
-                    "distillation.scheduler=one_step_off",
-                    "distillation.n_gpus_per_node=1",
-                    "distillation.nnodes=1",
-                    "trainer.v1.separate_async.sync_compatible=true",
-                    "trainer.v1.separate_async.num_warmup_batches=0",
-                ]
+            validate_config(
+                compose_cfg(
+                    ENABLE
+                    + SEPARATE_ASYNC
+                    + [
+                        "distillation.scheduler=one_step_off",
+                        "distillation.n_gpus_per_node=1",
+                        "distillation.nnodes=1",
+                        "trainer.v1.separate_async.sync_compatible=true",
+                        "trainer.v1.separate_async.num_warmup_batches=0",
+                    ]
+                )
             )
 
     def test_one_step_off_trains_previous_batch(self, monkeypatch):
@@ -179,11 +186,15 @@ class TestOneStepOffScheduler:
 
     def test_one_step_off_requires_two_warmup_batches(self):
         with pytest.raises(ValueError, match="num_warmup_batches"):
-            make_separate_async_trainer(
-                [
-                    "distillation.scheduler=one_step_off",
-                    "distillation.n_gpus_per_node=1",
-                    "distillation.nnodes=1",
-                    "trainer.v1.separate_async.num_warmup_batches=1",
-                ]
+            validate_config(
+                compose_cfg(
+                    ENABLE
+                    + SEPARATE_ASYNC
+                    + [
+                        "distillation.scheduler=one_step_off",
+                        "distillation.n_gpus_per_node=1",
+                        "distillation.nnodes=1",
+                        "trainer.v1.separate_async.num_warmup_batches=1",
+                    ]
+                )
             )

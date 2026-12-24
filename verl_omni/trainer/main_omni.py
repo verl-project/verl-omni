@@ -31,7 +31,7 @@ from typing import Any
 
 import hydra
 import ray
-from omegaconf import OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import batch_invariant_requested, export_batch_invariant_env, get_ppo_ray_runtime_env
 from verl.trainer.main_ppo import TaskRunnerV1
@@ -44,13 +44,17 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
 )
+from verl_omni.trainer.perf_profiler_trigger import is_perf_profiler_trigger_enabled
 from verl_omni.utils.config import (
     resolve_lora_config,
 )
 from verl_omni.utils.config import (
     validate_config as validate_omni_config,
+)
+from verl_omni.utils.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
 )
 from verl_omni.utils.fs import resolve_model_local_dir
 from verl_omni.utils.rl_insight import enable_rl_insight
@@ -76,15 +80,12 @@ __all__ = [
 
 
 def get_ray_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type`` and model type.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type`` and model type."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         if config.actor_rollout_ref.model.get("model_type", "language_model") == "omni_model":
             from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
@@ -92,7 +93,8 @@ def get_ray_trainer_cls(config):
             return OmniDirectPreferenceRayTrainer
         return DirectPreferenceRayTrainer
     raise ValueError(
-        f"Unsupported trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 
@@ -334,6 +336,7 @@ def launch_ray_task_runner(
     enable_transfer_queue_env: bool = False,
 ) -> None:
     """Initialize Ray (if needed) and run ``task_runner_class.run(config)`` remotely."""
+    prepare_determinism(config)
     maybe_set_determinism_env(config)
 
     # Mirror verl's main_ppo: export before ray.init() so get_ppo_ray_runtime_env()
@@ -353,6 +356,7 @@ def launch_ray_task_runner(
 
         platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
         runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
+        validate_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -386,15 +390,21 @@ def uses_v1_trainer(config) -> bool:
     return not (sample_source == "offline" and trainer_type == "direct_preference")
 
 
-def run_omni(config, task_runner_class=None) -> None:
+def run_omni(config: DictConfig, task_runner_class: Any = None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
+    OmegaConf.resolve(config)
     warn_deprecated_reward_config(config)
     if named_streaming_enabled(config):
         raise ValueError(
             "The Omni entrypoint does not support named reward streaming; "
             "use verl_omni.trainer.main_diffusion_v1 for V1 synchronous diffusion training"
         )
+    if is_perf_profiler_trigger_enabled(config):
+        if not uses_v1_trainer(config):
+            raise ValueError("global_profiler.perf_profiler_trigger requires an Omni V1 trainer")
+        if OmegaConf.select(config, "trainer.v1.trainer_mode") != "omni_sync":
+            raise ValueError("global_profiler.perf_profiler_trigger on Omni requires trainer.v1.trainer_mode=omni_sync")
     enable_rl_insight(config)
 
     if uses_v1_trainer(config):

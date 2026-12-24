@@ -587,6 +587,20 @@ def test_compute_diffusion_nft_group_advantages(norm_by_std: bool, global_std: b
         torch.testing.assert_close(advantages[2:4].mean(), torch.tensor(0.0), atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("norm_by_std", [True, False])
+@pytest.mark.parametrize("global_std", [True, False])
+def test_compute_diffusion_nft_group_advantages_single_row(norm_by_std: bool, global_std: bool) -> None:
+    rewards = torch.tensor([4.5])
+    uid = np.array(["p1"], dtype=object)
+
+    advantages = diffusion_algos.DiffusionNFTLoss._compute_group_advantages(
+        rewards=rewards, uid=uid, norm_by_std=norm_by_std, global_std=global_std
+    )
+
+    assert advantages.shape == (1,)
+    torch.testing.assert_close(advantages, torch.zeros_like(rewards), atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("adv_mode", ["continuous", "positive_only", "negative_only", "one_only", "binary"])
 def test_diffusion_nft_advantage_to_reward_prob(adv_mode: str) -> None:
     adv_clip_max = 5.0
@@ -1236,6 +1250,22 @@ def test_grpo_guard_mismatched_scale_batch_size_raises() -> None:
             **kwargs,
             std_dev_t=torch.full((4, 1, 1), 0.5),
             sqrt_dt=torch.full((3,), 0.4),
+        )
+
+
+@pytest.mark.parametrize("loss_cls", [diffusion_algos.FlowDPPOLoss, diffusion_algos.GRPOGuardLoss])
+def test_losses_scaled_by_std_dev_t_reject_deterministic_step(loss_cls) -> None:
+    config = SimpleNamespace(diffusion_loss=SimpleNamespace(adv_clip_max=5.0, clip_ratio=1e-2))
+    with pytest.raises(ValueError, match=f"{loss_cls.__name__} divides by std_dev_t"):
+        loss_cls.compute_loss(
+            old_log_prob=torch.zeros(4),
+            log_prob=torch.zeros(4),
+            advantages=torch.ones(4),
+            config=config,
+            old_prev_sample_mean=torch.zeros(4, 2, 2),
+            prev_sample_mean=torch.zeros(4, 2, 2),
+            std_dev_t=torch.tensor([0.5, 0.5, 0.5, 0.0]).view(4, 1, 1),
+            sqrt_dt=torch.full((4,), 0.4),
         )
 
 

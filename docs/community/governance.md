@@ -1,6 +1,6 @@
 # Governance
 
-Last updated: 12/18/2026
+Last updated: 12/22/2026
 
 VeRL-Omni is an open-source project. Committer status is earned through contribution, maintenance, and stewardship — not purchased or assigned by company affiliation.
 
@@ -37,6 +37,7 @@ Committers have write access and merge rights. They typically have deep expertis
 - [@AndyZhou952](https://github.com/AndyZhou952) (Jingan Zhou): Trainer and algorithm core; Diffusion Models
 - [@chenyingshu](https://github.com/chenyingshu) (Susan, Yingshu Chen): Trainer and algorithm core; Reward system; Pipeline and model adaptation; Datasets and examples
 - [@cr-gao](https://github.com/cr-gao) (Chenrui Gao): Workers and training engines
+- [@hbhflw2000](https://github.com/hbhflw2000) (LIU Wei): Trainer and algorithm core
 - [@knlnguyen1901](https://github.com/knlnguyen1901) (Long Nguyen): Rollout and agent loop; Pipeline and model adaptation
 - [@mengchengTang](https://github.com/mengchengTang) (Mengcheng Tang): Ascend NPU adaptation; Profiling and observability
 - [@NancyFyong](https://github.com/NancyFyong) (Zhiyong Feng): Trainer and algorithm core; Rollout and agent loop; Pipeline and model adaptation; Datasets and examples
@@ -54,7 +55,7 @@ Directory rules cover the whole tree unless a more specific path below overrides
 
 | Path | Committers |
 | --- | --- |
-| `verl_omni/trainer/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong), [@WenzheWang](https://github.com/WenzheWang), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |
+| `verl_omni/trainer/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong), [@WenzheWang](https://github.com/WenzheWang), [@WEIXILIN0307](https://github.com/WEIXILIN0307), [@hbhflw2000](https://github.com/hbhflw2000) |
 | `verl_omni/workers/` | [@cr-gao](https://github.com/cr-gao), [@zhtmike](https://github.com/zhtmike) |
 | `verl_omni/agent_loop/` <br> `verl_omni/workers/rollout/` <br> `verl_omni/utils/vllm_omni/` | [@knlnguyen1901](https://github.com/knlnguyen1901), [@Sky-Trigger](https://github.com/Sky-Trigger), [@NancyFyong](https://github.com/NancyFyong), [@ZihaoW123](https://github.com/ZihaoW123), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |
 | `verl_omni/reward_loop/` <br> `verl_omni/utils/reward_score/` | [@ruihanglix](https://github.com/ruihanglix), [@chenyingshu](https://github.com/chenyingshu), [@Sky-Trigger](https://github.com/Sky-Trigger), [@ZihaoW123](https://github.com/ZihaoW123), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |

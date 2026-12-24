@@ -176,8 +176,10 @@ class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
+    # Preserve the diffusion engine's AdamW defaults when no recipe overrides them.
+    betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    fused: bool = False
+    fused: bool = True
 
     def __post_init__(self):
         super().__post_init__()
@@ -266,8 +268,10 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     strategy: str = "fsdp"
     grad_clip: float = 1.0
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
-    # Stage training inputs from CPU one timestep at a time.
+    # Stage training inputs from CPU instead of transferring the full trajectory.
     enable_timestep_staging: bool = False
+    # Maximum number of timesteps transferred together when staging is enabled.
+    timestep_staging_chunk_size: int = 1
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False

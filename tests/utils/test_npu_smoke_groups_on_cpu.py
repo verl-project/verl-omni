@@ -32,6 +32,10 @@ def shell_runtime(tmp_path):
     root = tmp_path / "repo"
     scripts = root / "tests/npu_smoke"
     shutil.copytree(REPO_ROOT / "tests/npu_smoke", scripts)
+    # lib_npu_smoke.sh judges every test log with the shared checker.
+    checker_dir = root / "tests/gpu_smoke"
+    checker_dir.mkdir()
+    shutil.copy(REPO_ROOT / "tests/gpu_smoke/check_gpu_smoke_log.py", checker_dir)
     bins = tmp_path / "bin"
     bins.mkdir()
     evidence = tmp_path / "evidence"
@@ -337,6 +341,7 @@ def test_empty_shard_is_not_reported_as_a_pass(shell_runtime):
         ("pull_request", ["ci-npu"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["ready-for-ci"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["ci-npu-core"], ["core"], ["core"]),
+        ("pull_request", ["CI-NPU-Core"], ["core"], ["core"]),
         ("pull_request", ["ci-npu-e2e"], ["e2e"], ["e2e"]),
         ("pull_request", ["ci-npu-core", "ci-npu-e2e"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["unrelated"], [], []),
@@ -351,7 +356,7 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
     assert workflow["jobs"]["npu_smoke"]["strategy"]["matrix"] == {
         "group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}"
     }
-    step = workflow["jobs"]["resolve_groups"]["steps"][0]
+    step = next(s for s in workflow["jobs"]["resolve_groups"]["steps"] if s.get("id") == "resolve-groups")
     output = tmp_path / "github-output"
     env = dict(os.environ, EVENT_NAME=event, PR_LABELS=json.dumps(labels), GITHUB_OUTPUT=str(output))
     result = subprocess.run(
@@ -360,5 +365,49 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
     assert result.returncode == (0 if groups else 1), result.stderr
     if groups:
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["run"] == "true"
         assert json.loads(values["groups"]) == groups
         assert json.loads(values["jobs"]) == jobs
+
+
+def test_parallel_runner_dumps_failed_logs_and_ignores_stale_summaries(shell_runtime):
+    """Failed parallel shards surface failed test logs, swallowed errors, and fallback group logs."""
+    _, scripts, _, env = shell_runtime
+    log_dir = Path(env["LOG_DIR"])
+    stale_dir = log_dir / "e2e"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "summary.log").write_text("9  FAIL  1s  stale_case\n", encoding="utf-8")
+
+    (scripts / "run_npu_smoke_core.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "cat >\"${LOG_DIR}/summary.log\" <<'EOF'\n"
+        "0     PASS     1s        passing_case\n"
+        "1     FAIL     2s        failing_case\n"
+        "EOF\n"
+        'printf "passing-only-marker\\n" >"${LOG_DIR}/test_0.log"\n'
+        "{\n"
+        '  printf "Error in _run_prompt for uid=old-0\\n"\n'
+        '  seq 1 320 | sed "s/^/tail-line-/"\n'
+        '} >"${LOG_DIR}/test_1.log"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (scripts / "run_npu_smoke_e2e.sh").write_text(
+        "#!/usr/bin/env bash\necho 'fresh-e2e-crash-marker'\nexit 1\n",
+        encoding="utf-8",
+    )
+    env["NPU_SMOKE_PARALLEL"] = "1"
+    result = subprocess.run(
+        ["bash", str(scripts / "run_npu_smoke_tests.sh"), "--num-npus", "8"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 1
+    assert "failing_case" in result.stdout
+    assert "Error in _run_prompt for uid=old-0" in result.stdout
+    assert "tail-line-320" in result.stdout
+    assert "passing-only-marker" not in result.stdout
+    assert "fresh-e2e-crash-marker" in result.stdout
+    assert "stale_case" not in result.stdout

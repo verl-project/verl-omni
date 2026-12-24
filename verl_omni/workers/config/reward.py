@@ -47,7 +47,6 @@ DEPRECATED_VISUAL_MANAGER_MESSAGE = (
 
 __all__ = [
     "DEPRECATED_AUDIO_MANAGER_MESSAGE",
-    "DEPRECATED_USE_ACCELERATOR_MESSAGE",
     "DEPRECATED_VISUAL_MANAGER_MESSAGE",
     "REWARD_TERM_METADATA_KEYS",
     "EngineRewardModelConfig",
@@ -81,8 +80,6 @@ __all__ = [
     "warn_deprecated_reward_config",
 ]
 
-_ENGINE_BACKENDS = {"engine"}
-_NATIVE_BACKENDS = {"native"}
 REWARD_TERM_METADATA_KEYS = frozenset(
     {
         "path",
@@ -602,7 +599,7 @@ def has_reward_models(config) -> bool:
 
 def is_engine_backend(backend: str | None) -> bool:
     """Return whether a backend name selects the managed engine path."""
-    return backend in _ENGINE_BACKENDS
+    return backend == "engine"
 
 
 def has_engine_reward_models(config) -> bool:
@@ -612,7 +609,7 @@ def has_engine_reward_models(config) -> bool:
 
 def has_native_reward_models(config) -> bool:
     """Return whether any configured named model uses the native backend."""
-    return any(model.get("backend") in _NATIVE_BACKENDS for model in get_reward_model_entries(config).values())
+    return any(model.get("backend") == "native" for model in get_reward_model_entries(config).values())
 
 
 def has_fsdp_reward_models(config) -> bool:
@@ -724,10 +721,21 @@ def _streaming_blocker(config, models) -> str | None:
         return "Named reward streaming requires reward.aggregation=weighted_sum"
     if has_fsdp_reward_models(config):
         return "Native FSDP does not support streaming rewards"
-    if any(model.get("backend") != "native" for model in models.values()):
-        return "Named reward streaming currently supports only native reward models"
-    if any((model.get("placement") or {}).get("resource", "accelerator") != "accelerator" for model in models.values()):
-        return "Named reward streaming requires accelerator placement on every native model"
+    for model in models.values():
+        backend = model.get("backend")
+        if is_engine_backend(backend):
+            base = config["reward"].get("reward_model", {}).get("rollout") or {}
+            rollout = model.get("rollout") or {}
+            engine = rollout.get("name", "???")
+            if engine == "???":
+                engine = base.get("name", "vllm")
+            if engine not in {"vllm", "sglang", "???"}:
+                return "Named reward streaming requires a vllm or sglang engine"
+        elif backend == "native":
+            if (model.get("placement") or {}).get("resource", "accelerator") != "accelerator":
+                return "Named reward streaming requires accelerator placement on every native model"
+        else:
+            return "Named reward streaming requires native or engine reward models"
     if not reward_pool_is_separate(config):
         return "Named reward streaming requires reward.reward_model.enable_resource_pool=true"
     if any(model.get("offload", True) is not False for model in models.values()):

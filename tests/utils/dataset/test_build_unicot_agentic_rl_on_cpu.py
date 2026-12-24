@@ -80,6 +80,7 @@ def _build(
     mix_ratio: float = 0.5,
     val_ratio: float = 0.2,
     seed: int = 7,
+    snapshot_dir: Path | None = None,
 ) -> Path:
     """Build real parquet outputs from small local source snapshots."""
     output = tmp_path / "output"
@@ -89,6 +90,7 @@ def _build(
         reflection_dir=str(reflection_dir),
         breakdown_dir=str(breakdown_dir),
         local_save_dir=str(output),
+        snapshot_dir=str(snapshot_dir) if snapshot_dir else None,
         train_size=train_size,
         val_size=val_size,
         mix_ratio=mix_ratio,
@@ -395,8 +397,8 @@ def test_non_object_rows_are_reported_without_losing_valid_rows(tmp_path, source
 @pytest.mark.parametrize("override", [False, True])
 def test_report_weights_match_all_emitted_ground_truth(tmp_path, monkeypatch, override):
     """The report must capture defaults and overrides for every task and source."""
-    expected = {"w_reflect": 1.0, "w_plan": 1.0, "w_format": 1.0, "w_tool": 1.0, "w_result": 1.0}
-    for dim in ("REFLECT", "PLAN", "FORMAT", "TOOL", "RESULT"):
+    expected = {"w_reflect": 1.0, "w_plan": 1.0, "w_format": 1.0, "w_tool": 1.0, "w_result": 1.0, "w_improve": 1.0}
+    for dim in ("REFLECT", "PLAN", "FORMAT", "TOOL", "RESULT", "IMPROVE"):
         monkeypatch.delenv(f"RPCO_W_{dim}", raising=False)
     if override:
         monkeypatch.setenv("RPCO_W_REFLECT", " 0.25 ")
@@ -424,3 +426,32 @@ def test_build_rejects_nonfinite_reward_weights(tmp_path, monkeypatch, dim, valu
     monkeypatch.setenv(env_name, value)
     with pytest.raises(ValueError, match=env_name):
         _build(tmp_path, reflection_rows=[_reflection_row("r")], breakdown_rows=[_breakdown_row("b")])
+
+
+def test_snapshot_pair_rejects_mixed_builds(tmp_path):
+    rows = [_reflection_row(f"r{i}", 1) for i in range(20)]
+    first, second, snapshot = (tmp_path / name for name in ("first", "second", "snapshot"))
+    for folder in (first, second, snapshot):
+        folder.mkdir()
+    a = _build(first, reflection_rows=rows, breakdown_rows=[])
+    b = _build(second, reflection_rows=rows, breakdown_rows=[])
+    builder.snapshot_pair(a / "train.parquet", a / "val.parquet", snapshot)
+    pinned = (snapshot / "val.parquet").read_bytes()
+    (b / "val.parquet").replace(a / "val.parquet")
+    assert (snapshot / "val.parquet").read_bytes() == pinned
+    with pytest.raises(ValueError, match="different builds"):
+        builder.snapshot_pair(a / "train.parquet", a / "val.parquet", snapshot)
+
+
+def test_rebuild_pins_own_pair_before_shared_outputs_are_replaced(tmp_path):
+    snapshot = tmp_path / "private"
+    snapshot.mkdir()
+    rows = [_reflection_row(f"first{i}", 1) for i in range(20)]
+    output = _build(tmp_path, reflection_rows=rows, breakdown_rows=[], snapshot_dir=snapshot)
+    other = tmp_path / "other"
+    other.mkdir()
+    second = _build(other, reflection_rows=[_reflection_row(f"second{i}", 1) for i in range(20)], breakdown_rows=[])
+    for split in ("train", "val"):
+        (second / f"{split}.parquet").replace(output / f"{split}.parquet")
+        assert all(row["data_id"].startswith("first") for row in _read(snapshot, split)["extra_info"])
+        assert all(row["data_id"].startswith("second") for row in _read(output, split)["extra_info"])

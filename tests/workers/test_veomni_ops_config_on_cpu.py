@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for VeOmni gated MLP configuration and backend smoke helpers."""
+"""CPU tests for VeOmni diffusion configuration, adapter hooks and backend smoke helpers."""
 
 import importlib.util
 import sys
@@ -21,6 +21,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 from verl.utils.config import omega_conf_to_dataclass
 
@@ -77,7 +78,7 @@ def diffusion_actor_module(monkeypatch):
 
 
 @pytest.fixture
-def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
+def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     _install_package_stubs(
         monkeypatch,
         (
@@ -156,11 +157,179 @@ def diffusion_engine_cls(monkeypatch, diffusion_actor_module):
             prepare_micro_batches=MagicMock(),
         ),
     )
-    impl_mod = _load_source(
+    return _load_source(
         "veomni_diffusion_impl_ops_test",
         "verl_omni/workers/engine/veomni/diffusion_impl.py",
     )
-    return impl_mod.VeOmniDiffusionEngine
+
+
+@pytest.fixture
+def diffusion_engine_cls(diffusion_engine_module, monkeypatch):
+    engine_cls = diffusion_engine_module.VeOmniDiffusionEngine
+    # Tests constructing engines without __init__ use the default adapter.
+    monkeypatch.setattr(engine_cls, "_adapter", diffusion_engine_module.DiffusionModelBase, raising=False)
+    return engine_cls
+
+
+def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_engine_module):
+    impl = diffusion_engine_module
+    adapter = MagicMock()
+    adapter.validate_engine_config.side_effect = ValueError("incompatible precision")
+    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
+    config = SimpleNamespace(lora_rank=0, lora_adapter_path=None)
+    engine_config = object()
+    with pytest.raises(ValueError, match="incompatible precision"):
+        impl.VeOmniDiffusionEngine(config, engine_config, None, None)
+    adapter.validate_engine_config.assert_called_once_with(engine_config)
+
+
+@pytest.mark.parametrize("ignored_types", [None, ()])
+def test_empty_mixed_precision_exclusions_use_default_dtype(diffusion_engine_module, ignored_types):
+    module = torch.nn.Linear(2, 2)
+    module.get_ignore_modules_in_mixed_precision = lambda: ignored_types
+    assert diffusion_engine_module.DiffusionModelBase.veomni_export_fp32_module_names(module) == set()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_engine_discovers_fp32_modules_before_sharding(
+    monkeypatch, tmp_path, diffusion_engine_module, diffusion_actor_module, override
+):
+    impl = diffusion_engine_module
+    monkeypatch.setitem(
+        sys.modules, "veomni.arguments", SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=object)
+    )
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    impl.build_activation_offloading_context.return_value = (None, None)
+
+    class Transformer(torch.nn.Module):
+        def get_ignore_modules_in_mixed_precision(self):
+            impl.build_parallelize_model.assert_not_called()
+            return (torch.nn.Linear,)
+
+    class Adapter(impl.DiffusionModelBase):
+        @classmethod
+        def veomni_export_fp32_module_names(cls, transformer):
+            impl.build_parallelize_model.assert_not_called()
+            assert transformer is module
+            return {"norm"}
+
+    module = Transformer()
+    module.heads = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
+    module.norm = torch.nn.LayerNorm(2)
+    impl.build_foundation_model.return_value = module
+    impl.build_parallelize_model.return_value = module
+
+    adapter = Adapter if override else impl.DiffusionModelBase
+    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: adapter)
+    monkeypatch.setattr(impl.VeOmniDiffusionEngine, "_init_device_mesh", lambda self: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    model_config = SimpleNamespace(lora_rank=0, lora_adapter_path=None, enable_gradient_checkpointing=False)
+    engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=True)
+    engine = impl.VeOmniDiffusionEngine(model_config, engine_config, None, None)
+    assert engine._fp32_modules == set()
+    engine._parallel_state = None
+    engine._get_veomni_model_paths = lambda: ("other-config", str(tmp_path))
+    engine._build_ops_config = lambda: None
+    engine._build_model_optimizer()
+    params, _ = engine.get_per_tensor_param()
+    weights = dict(params)
+    head_dtype = torch.bfloat16 if override else torch.float32
+    assert weights["transformer.heads.0.weight"].dtype == head_dtype
+    assert weights["transformer.heads.1.bias"].dtype == head_dtype
+    assert weights["transformer.norm.weight"].dtype == (torch.float32 if override else torch.bfloat16)
+
+
+@pytest.mark.parametrize("param_offload", [False, True])
+def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module, param_offload):
+    impl = diffusion_engine_module
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    model = torch.nn.Module()
+    model.dit = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2) for name in ("proj", "other")})
+    model.dit.proj.child = torch.nn.Linear(2, 2, bias=False)
+    model.dit.wrapped = torch.nn.ModuleDict({"base_layer": torch.nn.Linear(2, 2)})
+    model.dit.register_buffer("ids", torch.arange(2))
+    peft = MagicMock()
+    peft.get_base_model.return_value = model
+    config = MagicMock()
+    config.to_peft_dict.return_value = {"r": 2}
+    state = {"base_model.model.dit.wrapped.lora_A.weight": torch.ones(2, 2)}
+    monkeypatch.setitem(
+        sys.modules, "veomni.lora.state_dict", SimpleNamespace(get_lora_state_dict=lambda *a, **kw: state)
+    )
+
+    class Adapter(impl.DiffusionModelBase):
+        @classmethod
+        def veomni_export_weight_keys(cls, params, module):
+            assert params, "Unexpected empty weight mapping"
+            assert not any(".base_layer." in key for key in params)
+            return {k.removeprefix("dit."): v for k, v in params.items()}
+
+    engine = object.__new__(impl.VeOmniDiffusionEngine)
+    engine.module = peft
+    engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
+    engine._adapter = Adapter
+    engine._is_lora = True
+    engine._is_offload_param = param_offload
+    engine._fp32_modules = {"dit.proj", "dit.wrapped.base_layer"}
+    engine._get_lora_model_and_config = lambda _: (peft, config)
+    base, metadata = engine.get_per_tensor_param()
+    assert metadata == {"r": 2}
+    assert {k: v.dtype for k, v in base} == {
+        "transformer.proj.weight": torch.float32,
+        "transformer.proj.bias": torch.float32,
+        "transformer.proj.child.weight": torch.bfloat16,
+        "transformer.other.weight": torch.bfloat16,
+        "transformer.other.bias": torch.bfloat16,
+        "transformer.wrapped.weight": torch.float32,
+        "transformer.wrapped.bias": torch.float32,
+        "transformer.ids": torch.int64,
+    }
+    impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+    if param_offload:
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.offload_model_to_cpu.assert_not_called()
+    impl.load_model_to_gpu.reset_mock()
+    impl.offload_model_to_cpu.reset_mock()
+
+    update, _ = engine.get_per_tensor_param(base_sync_done=True)
+    assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
+    if param_offload:
+        impl.load_model_to_gpu.assert_not_called()
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+        impl.offload_model_to_cpu.assert_not_called()
+
+
+def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatch, diffusion_engine_module):
+    impl = diffusion_engine_module
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    events = []
+
+    class Shard:
+        def to(self, device, non_blocking):
+            events.append(("to", device))
+            return self
+
+        def full_tensor(self):
+            events.append("gather")
+            return torch.ones(1)
+
+    monkeypatch.setattr(impl, "DTensor", Shard)
+    impl.offload_model_to_cpu.side_effect = lambda module: events.append("offload")
+    engine = object.__new__(impl.VeOmniDiffusionEngine)
+    engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
+    engine._adapter = impl.DiffusionModelBase
+    engine._is_lora = False
+    engine._is_offload_param = True
+    engine.module = SimpleNamespace(
+        _checkpoint_conversion_mapping={"^": "wrapped_"}, state_dict=lambda: {"wrapped_proj.weight": Shard()}
+    )
+    engine._fp32_modules = engine._adapter.veomni_export_fp32_module_names(engine.module)
+    params, _ = engine.get_per_tensor_param()
+    assert {k: v.dtype for k, v in params} == {"transformer.proj.weight": torch.bfloat16}
+    assert events == ["offload", ("to", "cpu"), "gather"]
 
 
 @dataclass
@@ -196,6 +365,53 @@ def test_build_ops_config_resolves_gated_and_swiglu_fields(
     engine = object.__new__(diffusion_engine_cls)
     engine.engine_config = config
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ([], ((0.9, 0.95), 1e-8, True)),
+        (["betas=[0.9,0.999]", "eps=1e-6", "fused=False"], ((0.9, 0.999), 1e-6, False)),
+    ],
+)
+def test_veomni_adamw_options_reach_optimizer(
+    monkeypatch, tmp_path, diffusion_actor_module, diffusion_engine_cls, overrides, expected
+):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "diffusion/model_engine=veomni_diffusion",
+                "actor_rollout_ref.actor.optim.total_training_steps=2",
+                *[f"actor_rollout_ref.actor.optim.{item}" for item in overrides],
+            ],
+        )
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.optim)
+    ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.optim)
+    assert isinstance(actor, diffusion_actor_module.VeOmniDiffusionOptimizerConfig)
+    assert (tuple(ref.betas), ref.eps, ref.fused) == ((0.9, 0.95), 1e-8, True)
+
+    def optim_config(**kwargs):
+        return SimpleNamespace(no_decay_modules=[], no_decay_params=[], **kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "veomni.arguments",
+        SimpleNamespace(MixedPrecisionConfig=SimpleNamespace, OptimizerConfig=optim_config),
+    )
+    sys.modules["veomni.distributed.offloading"].build_activation_offloading_context.return_value = (None, None)
+    engine = object.__new__(diffusion_engine_cls)
+    engine.optimizer_config = actor
+    engine.engine_config = diffusion_actor_module.VeOmniDiffusionEngineConfig(forward_only=False)
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine._parallel_state = None
+    engine._build_veomni_lora_config = lambda: None
+    engine._build_ops_config = lambda: None
+    engine._get_veomni_model_paths = lambda: (str(tmp_path), str(tmp_path))
+    engine._build_scheduler = lambda: None
+    engine._build_model_optimizer()
+    options = sys.modules["veomni.optim"].build_optimizer.call_args.kwargs
+    assert (options["betas"], options["eps"], options["fused"]) == expected
 
 
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
@@ -259,3 +475,41 @@ def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
         ),
         name=None,
     )
+
+
+def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
+    registry = sys.modules["verl.workers.engine.base"].EngineRegistry
+    registry.register.assert_called_once_with(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
+
+
+@pytest.mark.parametrize("negative", ["absent", "both", "embeds", "mask"])
+def test_optional_negative_embeddings_reach_adapter(diffusion_engine_cls, negative):
+    import torch
+    from tensordict import TensorDict, get_defaults_to_none, set_get_defaults_to_none
+
+    engine = object.__new__(diffusion_engine_cls)
+    engine.module = object()
+    engine.model_config = object()
+    engine.use_ulysses_sp = False
+    batch = TensorDict(
+        {
+            "all_latents": torch.zeros(1, 2, 4),
+            "all_timesteps": torch.ones(1, 1),
+            "prompt_embeds": torch.zeros(1, 2, 4),
+            "prompt_embeds_mask": torch.ones(1, 2, dtype=torch.bool),
+        },
+        batch_size=[1],
+    )
+    if negative in ("both", "embeds"):
+        batch["negative_prompt_embeds"] = torch.ones_like(batch["prompt_embeds"])
+    if negative in ("both", "mask"):
+        batch["negative_prompt_embeds_mask"] = torch.zeros_like(batch["prompt_embeds_mask"])
+    previous = get_defaults_to_none()
+    try:
+        set_get_defaults_to_none(False)
+        engine.prepare_model_inputs(batch, step=0)
+    finally:
+        set_get_defaults_to_none(previous)
+    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
+    assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)

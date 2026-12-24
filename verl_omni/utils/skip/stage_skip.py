@@ -61,8 +61,6 @@ __all__ = [
 
 STAGE_SKIP_ROLES = ("reward", "old_log_prob", "ref_log_prob", "advantage", "actor_update")
 
-PAYLOAD_NAME = "stage_payload.pt"
-
 
 class StageSkip(BaseSkip):
     """Replay one pipeline stage's cached output for configured steps.
@@ -164,7 +162,7 @@ class StageSkip(BaseSkip):
         return Path(self.dump_dir).expanduser().resolve() / f"{self.exp_name}_{self.project_name}" / self.role
 
     def _payload_path(self, step: int, call_idx: int) -> Path:
-        return self._role_dir() / str(step) / str(call_idx) / PAYLOAD_NAME
+        return self._role_dir() / str(step) / str(call_idx) / "stage_payload.pt"
 
     def _step_cache_complete(self, step: int) -> bool:
         return all(self._payload_path(step, i).is_file() for i in range(self.calls_per_step))
@@ -252,9 +250,7 @@ class DiffusionRolloutSkip(StageSkip):
         response = OmegaConf.select(global_config, "data.max_response_length", default=0)
         self.role = f"GBS{size}_N{n}_in{prompt}_out{response}"
         trainer_type = OmegaConf.select(global_config, "algorithm.trainer_type", default="policy_gradient")
-        self.composite = trainer_type == "policy_gradient" and bool(
-            OmegaConf.select(global_config, "trainer.train_ar", default=False)
-        )
+        self.composite = trainer_type == "composite_policy_gradient"
         self.repeats = n
         if self.composite:
             m = OmegaConf.select(global_config, "actor_rollout_ref.rollout.m", default=1)

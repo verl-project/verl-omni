@@ -16,12 +16,12 @@ actor_rollout_ref:
       weight_decay: 0.01
       betas:
       - 0.9
-      - 0.999
+      - 0.95
       eps: 1.0e-08
       clip_grad: 1.0
       lr_scheduler_type: constant
       lr_decay_ratio: 1.0
-      fused: false
+      fused: true
       lr_warmup_steps: -1
     veomni_config:
       _target_: verl_omni.workers.config.diffusion.VeOmniDiffusionEngineConfig
@@ -202,12 +202,12 @@ actor_rollout_ref:
       weight_decay: 0.01
       betas:
       - 0.9
-      - 0.999
+      - 0.95
       eps: 1.0e-08
       clip_grad: 1.0
       lr_scheduler_type: constant
       lr_decay_ratio: 1.0
-      fused: false
+      fused: true
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
       tool: torch
@@ -435,6 +435,8 @@ actor_rollout_ref:
     config_path: null
     text_encoder_subfolder: text_encoder
     transformer_subfolder: transformer
+    train_ar: false
+    freeze_diffusion: false
     attn_backend: _flash_3_varlen_hub
     use_regional_compile: false
     regional_compile_options:
@@ -489,6 +491,7 @@ actor_rollout_ref:
       sde_contiguous: ${oc.select:actor_rollout_ref.rollout.algo.sde_contiguous,true}
     ar:
       _target_: verl_omni.workers.config.diffusion.DiffusionModelARConfig
+      target_modules: null
       override_config: {}
       optim:
         _target_: verl_omni.workers.config.diffusion.DiffusionModelAROptimizerConfig
@@ -759,6 +762,10 @@ algorithm:
     rollout_rs: null
     rollout_rs_threshold: null
 trainer:
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples

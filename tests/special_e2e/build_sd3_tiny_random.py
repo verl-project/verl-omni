@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -38,6 +39,11 @@ from transformers import (
     T5EncoderModel,
     T5Tokenizer,
 )
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/stable-diffusion-3-tiny-random")
 
@@ -209,6 +215,10 @@ def build_tiny_sd3_pipeline(
     return pipeline.to(dtype=dtype)
 
 
+def _checkpoint_is_complete(output_dir: Path) -> bool:
+    return is_json_object_file(output_dir / "model_index.json")
+
+
 def ensure_tiny_sd3_checkpoint(
     output_dir: str,
     *,
@@ -219,13 +229,17 @@ def ensure_tiny_sd3_checkpoint(
 ) -> str:
     """Build and save a tiny SD3 checkpoint locally if it does not already exist."""
     output_dir = os.path.expanduser(output_dir)
-    model_index = os.path.join(output_dir, "model_index.json")
-    if skip_if_exists and os.path.isfile(model_index):
+    if skip_if_exists and _checkpoint_is_complete(Path(output_dir)):
         return output_dir
 
-    os.makedirs(output_dir, exist_ok=True)
     pipeline = build_tiny_sd3_pipeline(hidden_size=hidden_size, seed=seed, dtype=dtype)
-    pipeline.save_pretrained(output_dir)
+    publish_checkpoint_atomically(
+        output_dir,
+        lambda staging_dir: pipeline.save_pretrained(str(staging_dir)),
+        is_complete=_checkpoint_is_complete,
+        force=not skip_if_exists,
+        publish_last=("model_index.json",),
+    )
     return output_dir
 
 
