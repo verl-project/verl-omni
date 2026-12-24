@@ -239,7 +239,8 @@ def test_engine_discovers_fp32_modules_before_sharding(
     assert weights["transformer.norm.weight"].dtype == (torch.float32 if override else torch.bfloat16)
 
 
-def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module):
+@pytest.mark.parametrize("param_offload", [False, True])
+def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module, param_offload):
     impl = diffusion_engine_module
     monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
     model = torch.nn.Module()
@@ -259,6 +260,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     class Adapter(impl.DiffusionModelBase):
         @classmethod
         def veomni_export_weight_keys(cls, params, module):
+            assert params, "Unexpected empty weight mapping"
             assert not any(".base_layer." in key for key in params)
             return {k.removeprefix("dit."): v for k, v in params.items()}
 
@@ -267,7 +269,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
     engine._adapter = Adapter
     engine._is_lora = True
-    engine._is_offload_param = False
+    engine._is_offload_param = param_offload
     engine._fp32_modules = {"dit.proj", "dit.wrapped.base_layer"}
     engine._get_lora_model_and_config = lambda _: (peft, config)
     base, metadata = engine.get_per_tensor_param()
@@ -282,8 +284,22 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
         "transformer.wrapped.bias": torch.float32,
         "transformer.ids": torch.int64,
     }
+    impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+    if param_offload:
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.offload_model_to_cpu.assert_not_called()
+    impl.load_model_to_gpu.reset_mock()
+    impl.offload_model_to_cpu.reset_mock()
+
     update, _ = engine.get_per_tensor_param(base_sync_done=True)
     assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
+    if param_offload:
+        impl.load_model_to_gpu.assert_not_called()
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+        impl.offload_model_to_cpu.assert_not_called()
 
 
 def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatch, diffusion_engine_module):
