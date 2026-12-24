@@ -76,6 +76,19 @@ def _in_engine_parallel_state(method):
     return wrapper
 
 
+class _VeOmniFSDPCheckpointManager(FSDPCheckpointManager):
+    """Read LoRA settings from VeOmni's wrapper, which has no PEFT ``peft_config``."""
+
+    def _has_lora(self) -> bool:
+        return hasattr(self.model, "veomni_lora_config")
+
+    def _get_lora_train_meta(self, unwrap_model: torch.nn.Module) -> dict[str, int | str | None] | None:
+        if not self._has_lora():
+            return None
+        config = unwrap_model.get_lora_config()
+        return {"r": config.r, "lora_alpha": int(config.lora_alpha), "task_type": config.task_type}
+
+
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
@@ -371,7 +384,7 @@ class VeOmniDiffusionEngine(BaseEngine):
 
     def initialize(self):
         self._build_model_optimizer()
-        self.checkpoint_manager = FSDPCheckpointManager(
+        self.checkpoint_manager = _VeOmniFSDPCheckpointManager(
             model=self.module,
             optimizer=self.optimizer,
             lr_scheduler=self.lr_scheduler,
