@@ -15,6 +15,8 @@
 """Check the public step-preflight command without importing training code."""
 
 import json
+import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -70,6 +72,74 @@ def test_invalid_checkpoint_directory_name(tmp_path):
     report = json.loads(outcome.stdout)
     assert report["status"] == "invalid"
     assert report["checkpoint_step"] is None
+
+
+def test_manifest_decoder_recursion_error(tmp_path, monkeypatch, capsys):
+    checkpoint = tmp_path / "global_step_7"
+    queue = checkpoint / "transfer_queue"
+    queue.mkdir(parents=True)
+    (queue / "metadata.json").write_text("[" * 2_000 + "0" + "]" * 2_000, encoding="utf-8")
+    main = runpy.run_path(str(SCRIPT))["main"]
+
+    def hit_decoder_limit(_manifest):
+        raise RecursionError("manifest nesting limit")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sys, "argv", [str(SCRIPT), str(checkpoint)])
+        scoped.setattr(json, "loads", hit_decoder_limit)
+        assert main() == 2
+
+    captured = capsys.readouterr()
+    assert not captured.err
+    report = json.loads(captured.out)
+    assert report["status"] == "invalid"
+    assert report["checkpoint_step"] == 7
+    assert report["queue_step"] is None
+    assert report["reason"] == "cannot read metadata.json: manifest nesting limit"
+
+
+def test_step_with_too_many_digits(tmp_path):
+    checkpoint = tmp_path / ("global_step_" + "1" * 4_301)
+    outcome = subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), str(checkpoint)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONINTMAXSTRDIGITS": "4300"},
+    )
+
+    assert not outcome.stderr
+    assert outcome.returncode == 2
+    report = json.loads(outcome.stdout)
+    assert report["status"] == "invalid"
+    assert report["checkpoint_step"] is None
+
+
+@pytest.mark.parametrize(
+    ("parent_name", "output_encoding"),
+    [
+        pytest.param("模型", "ascii:strict", id="non-ascii-path"),
+        pytest.param("checkpoint_\udcff", "utf-8:strict", id="surrogateescaped-path"),
+    ],
+)
+def test_report_handles_restricted_stdout(tmp_path, parent_name, output_encoding):
+    checkpoint = tmp_path / parent_name / "global_step_7"
+    queue = checkpoint / "transfer_queue"
+    queue.mkdir(parents=True)
+    (queue / "metadata.json").write_text('{"user_metadata":{"global_steps":7}}', encoding="utf-8")
+
+    outcome = subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), str(checkpoint)],
+        capture_output=True,
+        encoding="ascii",
+        env={**os.environ, "PYTHONIOENCODING": output_encoding},
+    )
+
+    assert not outcome.stderr
+    assert outcome.returncode == 0
+    report = json.loads(outcome.stdout)
+    assert report["status"] == "match"
+    assert report["checkpoint"] == str(checkpoint)
+    assert report["checkpoint_step"] == report["queue_step"] == 7
 
 
 @pytest.mark.parametrize("broken_path", ["checkpoint", "transfer_queue"])

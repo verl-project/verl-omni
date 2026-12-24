@@ -28,11 +28,16 @@ EXIT_CODES = {"match": 0, "mismatch": 2, "invalid": 2, "unverified": 3}
 def inspect_step(checkpoint: Path) -> dict[str, str | int | None]:
     """Compare the saved queue step with the named training checkpoint directory."""
     match = re.fullmatch(r"global_step_([0-9]+)", checkpoint.name)
-    result = {
+    result: dict[str, str | int | None] = {
         "checkpoint": str(checkpoint),
-        "checkpoint_step": int(match.group(1)) if match else None,
+        "checkpoint_step": None,
         "queue_step": None,
     }
+    if match:
+        try:
+            result["checkpoint_step"] = int(match.group(1))
+        except ValueError:
+            return {**result, "status": "invalid", "reason": "checkpoint step exceeds the integer conversion limit"}
     try:
         is_checkpoint_directory = match is not None and stat.S_ISDIR(checkpoint.stat().st_mode)
     except OSError:
@@ -51,7 +56,7 @@ def inspect_step(checkpoint: Path) -> dict[str, str | int | None]:
     manifest = queue / "metadata.json"
     try:
         meta = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return {**result, "status": "invalid", "reason": f"cannot read {manifest.name}: {exc}"}
     if not isinstance(meta, dict):
         return {**result, "status": "invalid", "reason": "metadata root is not an object"}
@@ -74,7 +79,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="path to one global_step_<n> directory")
     result = inspect_step(parser.parse_args().checkpoint)
-    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(result, sort_keys=True))
     return EXIT_CODES[result["status"]]
 
 
