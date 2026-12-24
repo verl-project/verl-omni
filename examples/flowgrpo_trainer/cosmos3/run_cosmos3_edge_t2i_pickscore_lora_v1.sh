@@ -1,18 +1,6 @@
 #!/usr/bin/env bash
 # Cosmos3-Edge (4B) T2I LoRA FlowGRPO with PickScore reward (V1 synchronous trainer).
-#
-# Prerequisites:
-#   1. Download nvidia/Cosmos3-Edge to a local directory containing text_tokenizer/
-#      (default: $WORKSPACE/models/Cosmos3-Edge).
-#      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
-#   2. Prepare Pick-a-Pic v1 prompts:
-#        python3 examples/flowgrpo_trainer/data_process/cosmos3_t2i.py \
-#            --output-dir "$WORKSPACE/data/pickapic_v1/cosmos3_t2i"
-#
-# Usage (4x GPU default matching the verified 120-step 4x B200 convergence run;
-# override NUM_GPUS=1 PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True for 1x 80 GB GPU):
-#   MODEL_PATH=/path/to/Cosmos3-Edge \
-#       bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh
+# See examples/flowgrpo_trainer/cosmos3/README.md for setup, data preparation, and overrides.
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}

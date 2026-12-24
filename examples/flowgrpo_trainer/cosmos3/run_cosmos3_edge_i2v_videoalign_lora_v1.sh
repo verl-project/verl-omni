@@ -1,22 +1,6 @@
 #!/usr/bin/env bash
 # Cosmos3-Edge (4B) first-frame I2V LoRA FlowGRPO with VideoAlign reward (V1 synchronous trainer).
-#
-# Prerequisites:
-#   1. Download nvidia/Cosmos3-Edge (local dir containing text_tokenizer/, default:
-#      $WORKSPACE/models/Cosmos3-Edge) and KlingTeam/VideoReward.
-#      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
-#   2. Prepare first-frame I2V parquet splits:
-#        python3 examples/flowgrpo_trainer/data_process/cosmos3_i2v.py \
-#            --input-dir "$WORKSPACE/data/cosmos3_i2v_raw" \
-#            --output-dir "$WORKSPACE/data/cosmos3_i2v"
-#
-# Usage (4x GPU default matching the verified 60-step 4x B200 convergence run;
-# override ENABLE_GRADIENT_CHECKPOINTING=False on 180 GB B200 for ~34.2 GiB peak VRAM,
-# or NUM_GPUS=1 VIDEOALIGN_DEVICES=[0] PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True for 1x 80 GB GPU):
-#   MODEL_PATH=/path/to/Cosmos3-Edge \
-#   VIDEOALIGN_MODEL_PATH=/path/to/VideoReward/checkpoint-11352/model.pth \
-#   VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
-#       bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh
+# See examples/flowgrpo_trainer/cosmos3/README.md for setup, data preparation, and overrides.
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}

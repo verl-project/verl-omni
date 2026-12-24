@@ -223,7 +223,7 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 | FlowGRPO T2I LoRA (PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
 | FlowGRPO I2V LoRA (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
 
-See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, and B200/H100 convergence summaries.
+See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, B200 convergence plots, and H100 parity notes.
 
 ### Wan2.2-TI2V-5B
 

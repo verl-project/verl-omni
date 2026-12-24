@@ -156,3 +156,101 @@ def test_cosmos3_i2v_blank_lines_do_not_consume_max_samples_and_indices_are_sequ
     assert len(df) == 2
     assert [row["extra_info"]["index"] for _, row in df.iterrows()] == [0, 1]
     assert [row["extra_info"]["raw_prompt"] for _, row in df.iterrows()] == ["First prompt", "Second prompt"]
+
+
+def test_cosmos3_i2v_rejects_conflicting_images_placeholders_and_out_of_root_paths(tmp_path: Path):
+    mod = _load_script("cosmos3_i2v")
+
+    input_dir = tmp_path / "dataset"
+    img_dir = input_dir / "images"
+    img_dir.mkdir(parents=True)
+    img_a = img_dir / "a.png"
+    img_b = img_dir / "b.png"
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(img_a)
+    Image.new("RGB", (32, 32), color=(40, 50, 60)).save(img_b)
+
+    # Matching image + 1-element images is accepted
+    (input_dir / "matching.jsonl").write_text(
+        json.dumps({"prompt": "Calm water", "image": "images/a.png", "images": ["images/a.png"]}) + "\n",
+        encoding="utf-8",
+    )
+    assert len(mod.convert_split(input_dir, "matching")) == 1
+
+    # Conflicting image vs images rejected
+    (input_dir / "conflict.jsonl").write_text(
+        json.dumps({"prompt": "Calm water", "image": "images/a.png", "images": ["images/b.png"]}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting Cosmos3 I2V"):
+        mod.convert_split(input_dir, "conflict")
+
+    # Multi-image images list still rejected even when image is set
+    (input_dir / "multi_with_image.jsonl").write_text(
+        json.dumps({"prompt": "Calm water", "image": "images/a.png", "images": ["images/a.png", "images/b.png"]})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exactly one string reference image"):
+        mod.convert_split(input_dir, "multi_with_image")
+
+    # Reserved media placeholders rejected in prompt, row negative_prompt, and CLI fallback negative_prompt
+    (input_dir / "prompt_placeholder.jsonl").write_text(
+        json.dumps({"prompt": "<image>A wave", "image": "images/a.png"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="reserved media placeholder"):
+        mod.convert_split(input_dir, "prompt_placeholder")
+
+    (input_dir / "neg_placeholder.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": "images/a.png", "negative_prompt": "<video>static"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="reserved media placeholder"):
+        mod.convert_split(input_dir, "neg_placeholder")
+
+    with pytest.raises(ValueError, match="reserved media placeholder"):
+        mod.convert_split(input_dir, "matching", negative_prompt="<image>blurry")
+
+    # Non-string negative_prompt rejected
+    (input_dir / "bad_neg_type.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": "images/a.png", "negative_prompt": 123}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="'negative_prompt' must be a string"):
+        mod.convert_split(input_dir, "bad_neg_type")
+
+    # Absolute path, relative traversal, symlink escape, and non-image bytes rejected
+    outside = tmp_path / "outside.png"
+    Image.new("RGB", (32, 32), color=(99, 88, 77)).save(outside)
+
+    (input_dir / "abs_path.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": str(outside)}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must be relative to --input-dir"):
+        mod.convert_split(input_dir, "abs_path")
+
+    (input_dir / "traversal.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": "../outside.png"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes --input-dir"):
+        mod.convert_split(input_dir, "traversal")
+
+    link_path = img_dir / "escape_link.png"
+    link_path.symlink_to(outside)
+    (input_dir / "symlink_escape.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": "images/escape_link.png"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes --input-dir"):
+        mod.convert_split(input_dir, "symlink_escape")
+
+    fake_img = img_dir / "not_an_image.png"
+    fake_img.write_text("secret text payload", encoding="utf-8")
+    (input_dir / "non_image.jsonl").write_text(
+        json.dumps({"prompt": "A wave", "image": "images/not_an_image.png"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not a valid image file"):
+        mod.convert_split(input_dir, "non_image")
