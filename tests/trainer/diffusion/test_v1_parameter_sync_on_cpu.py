@@ -14,6 +14,7 @@
 """CPU regression tests for diffusion V1 parameter-sync cycles."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -26,7 +27,14 @@ from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
-from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
+from verl_omni.trainer.diffusion.diffusion_algos import (
+    DIFFUSION_ADV_ESTIMATOR_REGISTRY,
+    ESTIMATOR_FIELDS_REGISTRY,
+    compute_flow_grpo_outcome_advantage,
+    register_diffusion_adv_est,
+)
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import compute_advantage
+from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -363,6 +371,68 @@ def test_sync_padded_single_score_has_zero_advantage(global_std):
     advantages = trainer._compute_advantage(padded).batch["advantages"]
 
     torch.testing.assert_close(advantages, torch.zeros(2, 1))
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_estimator_fields(monkeypatch, metadata):
+    @register_diffusion_adv_est("plain")
+    @register_diffusion_adv_est("scaled", trajectory_fields=("all_timesteps", "scale"))
+    def scaled_scores(sample_level_rewards, index, config, all_timesteps=None, scale=None):
+        if scale is None:
+            return sample_level_rewards, sample_level_rewards
+        assert index.tolist() == ["a", "b"]
+        assert scale.tolist() == [2, 3]
+        scores = sample_level_rewards * all_timesteps * torch.tensor(scale.tolist())[:, None]
+        return scores, scores
+
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.config = OmegaConf.create({"algorithm": {"adv_estimator": "scaled", "global_std": False}})
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.worker_side_trajectory = True
+    stored = {
+        "prompts": torch.ones(3, 1),
+        "rm_scores": torch.ones(3, 1),
+        "all_timesteps": torch.tensor([[3], [8], [4]]),
+        "uid": ["a", "pad", "b"],
+    }
+    if metadata:
+        stored["extra_fields"] = [{"scale": value} for value in (2, 0, 3)]
+    else:
+        stored["scale"] = torch.tensor([2, 0, 3])
+
+    def get_fields(select_fields, **_):
+        return {key: value for key, value in stored.items() if key in select_fields}
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", get_fields)
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["a_0_0", "pad_0_0", "b_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": idx} for idx in range(3)],
+    )
+    batch = trainer._read_training_batch(meta)
+    batch.non_tensor_batch["_balance_is_pad"] = np.array([False, True, False])
+    result = trainer._compute_advantage(batch)
+    torch.testing.assert_close(result.batch["advantages"], torch.tensor([[6.0], [0.0], [12.0]]))
+    del stored["extra_fields" if metadata else "scale"]
+    with pytest.raises(ValueError, match="requires trajectory field 'scale'"):
+        trainer._compute_advantage(trainer._read_training_batch(meta))
+    trainer.config.algorithm.adv_estimator = "plain"
+    result = trainer._compute_advantage(trainer._read_training_batch(meta))
+    torch.testing.assert_close(result.batch["advantages"], stored["rm_scores"])
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+@pytest.mark.parametrize("field", ["index", "global_std"])
+def test_reserved_field(field):
+    register_diffusion_adv_est("reserved", trajectory_fields=(field,))(compute_flow_grpo_outcome_advantage)
+    batch = DataProto.from_single_dict(
+        {"sample_level_rewards": torch.ones(2, 1), "uid": np.array(["a", "a"]), field: np.array([1, 2])}
+    )
+    with pytest.raises(ValueError, match=f"'{field}' would replace"):
+        compute_advantage(batch, "reserved")
 
 
 def test_sync_pad_rows_keep_reward_baselines(monkeypatch):

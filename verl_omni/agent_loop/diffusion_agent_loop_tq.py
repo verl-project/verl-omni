@@ -296,6 +296,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         try:
             config = self.rollout_config
             n = config.val_kwargs.n if trajectory["validate"] else config.n
+            group_size = None if trajectory["validate"] else getattr(config, "seed_group_size", None)
+            if group_size is not None and rollout_base_seed is None:
+                rollout_base_seed = secrets.randbits(63)
             for session_id in range(n):
                 run_sampling_params = dict(sampling_params)
                 if trajectory["validate"]:
@@ -303,6 +306,12 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                         run_sampling_params["seed"] = derive_validation_seed(run_sampling_params["seed"], session_id)
                     elif n > 1:
                         run_sampling_params["seed"] = secrets.randbits(63)
+                elif group_size is not None:
+                    offset = prompt_index * n
+                    run_sampling_params["seed"] = derive_rollout_seed(rollout_base_seed, 2 * (offset + session_id))
+                    run_sampling_params["initial_seed"] = derive_rollout_seed(
+                        rollout_base_seed, 2 * (offset + session_id // group_size) + 1
+                    )
                 elif rollout_base_seed is not None:
                     # Seed from the position among the step's prompts (v0
                     # semantics): each worker only sees a chunk of the batch, so
@@ -377,16 +386,21 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         **kwargs,
     ) -> _InternalDiffusionAgentLoopOutput:
         """Run one diffusion agent loop session; the TQ write is batched per prompt."""
-        return await super()._run_agent_loop(
+        output = await super()._run_agent_loop(
             sampling_params,
             agent_name=agent_name,
             validate=trajectory["validate"] if trajectory else False,
             **kwargs,
         )
+        if "initial_seed" in sampling_params:
+            output.extra_fields["initial_seed"] = sampling_params["initial_seed"]
+        return output
 
     @staticmethod
     def _trajectory_metadata(extra: dict[str, Any], min_step: int | None, max_step: int | None) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
+        if "initial_seed" in extra:
+            metadata["initial_seed"] = extra["initial_seed"]
         if "img_shapes" in extra:
             metadata["img_shapes"] = extra["img_shapes"]
         if (reward_extra_info := extra.get("reward_extra_info")) is not None:

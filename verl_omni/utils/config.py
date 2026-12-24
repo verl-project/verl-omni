@@ -323,6 +323,39 @@ def _validate_omni_colocate_async(config: Any) -> None:
         )
 
 
+def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
+    """Check that rollouts are grouped exactly when the loss needs it and that replay uses the rollout settings.
+
+    Trainers other than V1 sync pass ``supported=False``, whatever mode the configuration names.
+    """
+    grouped = _select(config, "actor_rollout_ref.rollout.seed_group_size") is not None
+    sync = _select(config, "trainer.use_v1", True) and _select(config, "trainer.v1.trainer_mode") == "sync"
+    if grouped and not (supported and sync):
+        raise ValueError("rollout.seed_group_size requires V1 sync so all branches use the same policy.")
+    loss_mode = _select(config, "actor_rollout_ref.actor.diffusion_loss.loss_mode")
+    if loss_mode is None and not grouped:
+        return
+    from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
+
+    if getattr(DIFFUSION_LOSS_REGISTRY.get(loss_mode), "uses_seed_groups", False) != grouped:
+        verb = "does not support" if grouped else "requires"
+        raise ValueError(f"diffusion_loss.loss_mode={loss_mode} {verb} rollout.seed_group_size.")
+    if not grouped:
+        estimator = _select(config, "algorithm.adv_estimator")
+        if "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
+            raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
+        return
+    rollout_only = {"sample_strategy", "iters_per_group", "sde_window_seed", "aspect_ratio", "output_type"}
+    for section in ("algo", "pipeline"):
+        model = _select(config, f"actor_rollout_ref.model.{section}")
+        rollout = _select(config, f"actor_rollout_ref.rollout.{section}")
+        for key in sorted({*model, *rollout} - rollout_only):
+            if model.get(key) != rollout.get(key):
+                raise ValueError(
+                    f"Seed groups require model.{section}.{key}={model.get(key)!r} to match {rollout.get(key)!r}."
+                )
+
+
 def _validate_diffusion_colocate_async(config: Any) -> None:
     if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
         return
@@ -555,6 +588,7 @@ def validate_config(config: Any) -> None:
 
     _validate_omni_colocate_async(config)
 
+    validate_seed_groups(config)
     _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):

@@ -320,6 +320,7 @@ actor_rollout_ref:
     'n': 1
     m: 1
     seed: 42
+    seed_group_size: null
     full_determinism: false
     multi_turn:
       _target_: verl.workers.config.MultiTurnConfig

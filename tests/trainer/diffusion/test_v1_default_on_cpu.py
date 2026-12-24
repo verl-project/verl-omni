@@ -23,6 +23,8 @@ from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
+from verl_omni.trainer.diffusion.diffusion_algos import FlowGRPOLoss
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
@@ -40,6 +42,61 @@ def test_diffusion_config_defaults_to_v1():
     config = compose_diffusion_config()
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == "sync"
+
+
+@pytest.mark.parametrize("mode", ["sync", "legacy", "colocate_async", "separate_async"])
+def test_seed_group_mode(monkeypatch, mode):
+    rollout = "actor_rollout_ref.rollout"
+    config = compose_diffusion_config(
+        [
+            f"{rollout}.n=6",
+            f"{rollout}.seed_group_size=3",
+            f"{rollout}.algo.sde_window_seed=7",
+            f"+{rollout}.pipeline.output_type=image",
+        ]
+    )
+    if mode == "sync":
+        with pytest.raises(ValueError, match="flow_grpo does not support"):
+            validate_config(config)
+        monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+        validate_config(config)
+        config.actor_rollout_ref.rollout.nnodes = 1
+        config.actor_rollout_ref.rollout.checkpoint_engine.backend = "nccl"
+        for name in ("colocate_async", "separate_async"):
+            with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+                get_diffusion_trainer_cls(name)(config)
+        return
+    if mode == "legacy":
+        with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+            PolicyGradientRayTrainer(config, None, {}, None)
+        with pytest.warns(DeprecationWarning):
+            _deprecate_v0_trainer(config)
+    else:
+        config.trainer.v1.trainer_mode = mode
+    with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "field", "value"),
+    [
+        ("", "algo.noise_level", "=0.4"),
+        ("", "algo.sde_window_range", "=[0,6]"),
+        ("", "pipeline.height", "=256"),
+        ("", "pipeline.guidance_scale", "=3.0"),
+        ("~", "algo.noise_level", ""),
+    ],
+)
+def test_group_replay(monkeypatch, prefix, field, value):
+    config = compose_diffusion_config(
+        ["actor_rollout_ref.rollout.n=6", f"{prefix}actor_rollout_ref.model.{field}{value}"]
+    )
+    validate_config(config)
+    config.actor_rollout_ref.rollout.seed_group_size = 3
+    monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+    for launch in (validate_config, get_diffusion_trainer_cls("sync")):
+        with pytest.raises(ValueError, match=field):
+            launch(config)
 
 
 def test_diffusion_rollout_standalone_budget_overrides_without_struct_error():

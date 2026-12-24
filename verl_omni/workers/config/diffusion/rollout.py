@@ -140,6 +140,8 @@ class DiffusionRolloutConfig(BaseConfig):
     # Base seed for deterministic training rollout RNG. Per-step base is
     # ``seed + global_step - 1``. null disables rollout seeding.
     seed: Optional[int] = 42
+    # V1 sessions per shared initial noise draw; null keeps independent requests.
+    seed_group_size: Optional[int] = field(default=None, kw_only=True)
     full_determinism: bool = False
 
     prompt_length: int = 512
@@ -257,8 +259,14 @@ class DiffusionRolloutConfig(BaseConfig):
         """Convert the rollout backend to vLLM-Omni's canonical config form."""
         return {"default": {"backend": self.rollout_attn_backend}}
 
+    def _validate_seed_group(self) -> None:
+        size = self.seed_group_size
+        if size is not None and (type(size) is not int or not 2 <= size <= self.n or self.n % size):
+            raise ValueError("seed_group_size must be an integer of at least 2 and divide rollout.n.")
+
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        self._validate_seed_group()
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":
