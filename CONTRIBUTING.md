@@ -39,19 +39,19 @@ pre-commit run --all-files
 pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
-Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
-sanity hooks, CI-policy enforcement, and incremental `check-pr-lint`), while
-the persistent `auto-lint` label re-runs it automatically on every push;
-labeled GPU or NPU workflows also run `Lint` before allocating accelerator
-runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
+Pull requests labeled `ready-for-ci` or a targeted GPU/NPU smoke label run the
+`Lint` reusable workflow (`pr-lint.yml`: Ruff lint/format, sanity hooks,
+CI-policy enforcement, and incremental `check-pr-lint`) once inside `pr-ci.yml`,
+followed by matching `cpu_unit_tests`, before allocating GPU or NPU smoke runners. Stage your changes and run
+`uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
 baseline semantics, and checker regression command.
 
 The test workflows start only after a maintainer applies a CI label such as
 `ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
 
-The `check_pr_format` workflow checks the PR title and description on every
-push, edit or label once a pull request carries `auto-lint` or a CI label.
+The `check_pr_format` workflow checks the PR title and description automatically
+on every open pull request on open, push, reopen or edit.
 Keep every section of the PR template and write `N/A` where a section does
 not apply.
 

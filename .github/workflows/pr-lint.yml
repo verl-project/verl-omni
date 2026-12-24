@@ -1,15 +1,7 @@
 name: Lint
 
 on:
-  pull_request:
-    types: [opened, labeled, synchronize, reopened, edited]
   workflow_call:
-    inputs:
-      bypass_label_gate:
-        description: "Skip the auto-lint label check when invoked by a caller workflow"
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
@@ -33,17 +25,7 @@ jobs:
         run: python3 tests/special_sanity/check_comment_cleanup.py "$BASE_SHA" "$HEAD_SHA"
 
   lint:
-    # No job concurrency: duplicate runs for one head (a push followed by an
-    # edit, or approving a fork PR's pending runs) must each report a result.
-    if: >-
-      github.event.pull_request.state == 'open' &&
-      (inputs.bypass_label_gate == true ||
-       github.event.action == 'edited' ||
-       (github.event.action == 'labeled' &&
-        (github.event.label.name == 'auto-lint' ||
-         github.event.label.name == 'ready-for-ci')) ||
-       (github.event.action != 'labeled' &&
-        contains(github.event.pull_request.labels.*.name, 'auto-lint')))
+    if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -83,3 +65,4 @@ jobs:
           tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
           tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py
           tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py
+          tests/special_sanity/test_drop_ci_labels.py tests/special_sanity/test_pr_ci_plan.py

@@ -48,9 +48,8 @@ _HIGHER_IS_BETTER_KEYS = {
 _PER_KEY_THRESHOLDS = {
     "timing_s/update_weights": 0.20,
 }
-# Step timings on the shared nightly runner pick up slow outliers from node
-# contention; the best observed step tracks the code, the mean tracks the node.
-_COMPARISON_STATISTIC = {"lower": "min", "higher": "max"}
+# Best quartile resists shared-runner slow bursts and single-step lucky baselines.
+_COMPARISON_STATISTIC = {"lower": "p25", "higher": "p75"}
 _SUPPORTED_MFU_CONFIGS = {
     ("qwen-image", "flowgrpo"),
     ("qwen-image", "diffusion-nft"),
@@ -143,6 +142,17 @@ def _numeric_metrics(record: dict) -> dict[str, float]:
     return numeric
 
 
+def _percentile(ordered: list[float], quantile: float) -> float:
+    if not ordered:
+        raise ValueError("Cannot compute percentile of an empty series")
+    if not 0.0 <= quantile <= 1.0:
+        raise ValueError(f"Quantile must be in [0, 1], got {quantile}")
+    pos = (len(ordered) - 1) * quantile
+    lower = int(pos)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (pos - lower)
+
+
 def _summarize(records: list[dict]) -> dict[str, dict[str, float]]:
     values: dict[str, list[float]] = {}
     for record in records:
@@ -152,11 +162,14 @@ def _summarize(records: list[dict]) -> dict[str, dict[str, float]]:
     for key, items in sorted(values.items()):
         if not items:
             continue
+        ordered = sorted(items)
         summary[key] = {
-            "count": float(len(items)),
-            "min": min(items),
-            "max": max(items),
-            "mean": sum(items) / len(items),
+            "count": float(len(ordered)),
+            "min": ordered[0],
+            "p25": _percentile(ordered, 0.25),
+            "p75": _percentile(ordered, 0.75),
+            "max": ordered[-1],
+            "mean": sum(ordered) / len(ordered),
         }
     return summary
 
@@ -203,7 +216,9 @@ def _compare_summary(current: dict, baseline: dict, threshold: float) -> tuple[b
         baseline_value = baseline_stats.get(statistic)
         current_value = current_stats.get(statistic)
         if baseline_value is None or current_value is None:
-            continue
+            raise ValueError(
+                f"Missing '{statistic}' statistic for '{key}'; pass metrics_for_compare or refresh the baseline."
+            )
         if abs(baseline_value) < 1e-12:
             rel_delta = 0.0 if abs(current_value) < 1e-12 else float("inf")
         else:
@@ -346,9 +361,14 @@ def collect(args: argparse.Namespace) -> tuple[bool, dict]:
     if baseline and baseline.exists():
         with baseline.open("r", encoding="utf-8") as file:
             baseline_payload = json.load(file)
+        baseline_summary = baseline_payload.get("summary_for_compare", {})
+        baseline_records = baseline_payload.get("metrics_for_compare")
+        if baseline_records:
+            recomputed = _summarize(baseline_records)
+            baseline_summary = {key: {**recomputed.get(key, {}), **stats} for key, stats in baseline_summary.items()}
         passed, compare_report = _compare_summary(
             summary,
-            baseline_payload.get("summary_for_compare", {}),
+            baseline_summary,
             args.threshold,
         )
         output["baseline_compare"] = compare_report
