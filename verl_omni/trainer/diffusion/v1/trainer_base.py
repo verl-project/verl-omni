@@ -2195,11 +2195,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
             reward_extra_infos_dict["reward"].extend(scores)
-            for key, values in reward_extra_info.items():
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=len(scores))
 
             if "__num_turns__" in data.non_tensor_batch:
                 sample_turns.append(data.non_tensor_batch["__num_turns__"])
@@ -2465,11 +2461,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         ar_scores = ar_reward_tensor.sum(-1).cpu().tolist()
         ar_sample_scores.extend(ar_scores)
         ar_reward_extra_infos_dict["reward"].extend(ar_scores)
-        for key, values in ar_reward_extra_info.items():
-            if isinstance(values, np.ndarray):
-                ar_reward_extra_infos_dict[key].extend(values.tolist())
-            else:
-                ar_reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+        self._extend_aligned_reward_extra_infos(
+            ar_reward_extra_infos_dict, ar_reward_extra_info, num_rows=len(ar_scores)
+        )
         if "__num_turns__" in ar_batch.non_tensor_batch:
             ar_sample_turns.append(ar_batch.non_tensor_batch["__num_turns__"])
         ar_data_sources.append(ar_batch.non_tensor_batch.get("data_source", ["unknown"] * len(ar_batch)))
@@ -2480,6 +2474,34 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             )
         else:
             ar_sample_gts.extend([None] * len(ar_batch))
+
+    @staticmethod
+    def _extend_aligned_reward_extra_infos(
+        reward_extra_infos_dict: dict[str, list],
+        reward_extra_info: dict,
+        *,
+        num_rows: int,
+    ) -> None:
+        """Append one batch of reward diagnostics, keeping every column length-aligned.
+
+        Optional keys such as ``reward/ar/errors`` may appear in only some batches.
+        ``process_validation_metrics`` indexes every column by sample, so missing
+        keys are back-filled with ``None`` for prior rows and for the current batch.
+        """
+        present: set[str] = set()
+        prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
+        for key, values in reward_extra_info.items():
+            column = values.tolist() if isinstance(values, np.ndarray) else values
+            if not isinstance(column, list):
+                column = [column]
+            if key not in reward_extra_infos_dict:
+                reward_extra_infos_dict[key] = [None] * prior_rows
+            reward_extra_infos_dict[key].extend(column)
+            present.add(key)
+        for key in reward_extra_infos_dict:
+            if key == "reward" or key in present:
+                continue
+            reward_extra_infos_dict[key].extend([None] * num_rows)
 
     def _maybe_log_ar_val_generations(self, inputs, previews, ar_inputs, ar_outputs, ar_scores):
         generations_to_log = self.config.trainer.log_val_generations

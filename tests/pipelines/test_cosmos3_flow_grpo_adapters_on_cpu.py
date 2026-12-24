@@ -361,7 +361,7 @@ def test_sparse_sde_selection_and_i2v_frame0_exclusion_matches_manual_logprob():
     assert traj["trajectory_timesteps"].shape == (1, 2)
     assert torch.allclose(traj["trajectory_timesteps"][0], torch.stack([timesteps[1], timesteps[4]]))
 
-    # Generated-only log-prob must not be diluted by clean frame 0.
+    # Verify generated-only log-prob matches manual reduction on frames 1..T-1 (NOT diluted by frame 0).
     for idx in range(2):
         x_t = traj["trajectory_latents"][:, idx]
         x_next = traj["all_next_latents"][:, idx]
@@ -377,6 +377,7 @@ def test_sparse_sde_selection_and_i2v_frame0_exclusion_matches_manual_logprob():
         )
         assert torch.allclose(traj["trajectory_log_probs"][:, idx], expected_lp, atol=1e-6)
 
+    # Verify T2I retains frame 0 in stepping and log-prob reduction.
     t2i_init = torch.randn(1, 4, 1, 2, 2, dtype=torch.float32)
     t2i_final = pipe.diffuse(
         latents=t2i_init.clone(),
@@ -423,6 +424,7 @@ def test_preprocessor_and_postprocessor_wrapping():
     assert seen["hw"] == (64, 96)
     assert "guardrails" not in req.sampling_params.extra_args
 
+    # Explicit caller guardrails policy is preserved on pretokenized requests.
     explicit_req = SimpleNamespace(
         prompt={"prompt_ids": [1, 2, 3]},
         sampling_params=SimpleNamespace(height=64, width=64, num_frames=1, extra_args={"guardrails": True}),
@@ -624,7 +626,7 @@ def test_actor_replay_unbatched_b1_loop_and_i2v_parity():
     assert torch.isfinite(log_prob).all()
     assert torch.isfinite(sqrt_dt).all()
 
-    # Solo sample 1 must match log_prob[1] bit-exactly (no cross-sample leakage).
+    # Check zero cross-sample leakage: running sample 1 alone yields bit-exact log_prob[1].
     solo_batch = micro_batch[1:2]
     m_solo, neg_solo = Cosmos3FlowGRPO.prepare_model_inputs(
         module,

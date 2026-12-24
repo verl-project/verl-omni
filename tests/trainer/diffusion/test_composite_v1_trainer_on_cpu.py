@@ -164,6 +164,97 @@ def test_read_composite_ar_batch_unpacks_prescored_reward_extra_info(monkeypatch
     assert extras["reward/clap"].tolist() == pytest.approx([0.25, 0.75, 0.5, 1.0])
 
 
+def test_extend_aligned_reward_extra_infos_pads_sparse_diagnostic_columns():
+    """Optional diagnostics that appear in only some validation batches must stay sample-aligned."""
+    from collections import defaultdict
+
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+    extras: dict[str, list] = defaultdict(list)
+    extras["reward"].extend([1.0, 2.0])
+    PolicyGradientDiffusionTrainerV1._extend_aligned_reward_extra_infos(
+        extras,
+        {"reward/ar": [1.0, 2.0], "reward/ar/errors": [1, 0]},
+        num_rows=2,
+    )
+    extras["reward"].extend([3.0, 4.0])
+    PolicyGradientDiffusionTrainerV1._extend_aligned_reward_extra_infos(
+        extras,
+        {"reward/ar": [3.0, 4.0]},
+        num_rows=2,
+    )
+    extras["reward"].extend([5.0])
+    PolicyGradientDiffusionTrainerV1._extend_aligned_reward_extra_infos(
+        extras,
+        {"reward/ar": [5.0], "reward/clap": [0.5]},
+        num_rows=1,
+    )
+
+    assert len(extras["reward"]) == 5
+    assert extras["reward/ar"] == pytest.approx([1.0, 2.0, 3.0, 4.0, 5.0])
+    assert extras["reward/ar/errors"] == [1, 0, None, None, None]
+    assert extras["reward/clap"] == [None, None, None, None, 0.5]
+
+
+def test_collect_composite_validation_ar_keeps_sparse_extras_aligned(monkeypatch):
+    from collections import defaultdict
+
+    trainer = make_trainer(composite_overrides())
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0, decode=lambda *_args, **_kwargs: "prompt")
+
+    batches = [
+        DataProto.from_dict(
+            tensors={
+                "rm_scores": torch.tensor([[1.0], [2.0]]),
+                "prompts": torch.zeros(2, 2, dtype=torch.long),
+                "responses": torch.zeros(2, 3, dtype=torch.long),
+            },
+            non_tensors={
+                "uid": np.array(["p0", "p0"], dtype=object),
+                "reward/ar": np.array([1.0, 2.0]),
+                "reward/ar/errors": np.array([1, 0]),
+            },
+            meta_info={"reward_extra_keys": ["reward/ar", "reward/ar/errors"]},
+        ),
+        DataProto.from_dict(
+            tensors={
+                "rm_scores": torch.tensor([[3.0], [4.0]]),
+                "prompts": torch.zeros(2, 2, dtype=torch.long),
+                "responses": torch.zeros(2, 3, dtype=torch.long),
+            },
+            non_tensors={
+                "uid": np.array(["p1", "p1"], dtype=object),
+                "reward/ar": np.array([3.0, 4.0]),
+            },
+            meta_info={"reward_extra_keys": ["reward/ar"]},
+        ),
+    ]
+    batch_iter = iter(batches)
+    monkeypatch.setattr(trainer, "_read_composite_ar_batch", lambda *_args, **_kwargs: next(batch_iter))
+    monkeypatch.setattr(trainer, "_clear_composite_ar_rows", lambda *_args, **_kwargs: None)
+
+    ar_reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+    ar_sample_uids: list = []
+    for _ in range(2):
+        trainer._collect_composite_validation_ar(
+            data=DataProto(),
+            batch_meta=_batch_meta(),
+            ar_sample_inputs=[],
+            ar_sample_outputs=[],
+            ar_sample_gts=[],
+            ar_sample_scores=[],
+            ar_sample_turns=[],
+            ar_sample_uids=ar_sample_uids,
+            ar_data_sources=[],
+            ar_reward_extra_infos_dict=ar_reward_extra_infos_dict,
+        )
+
+    assert ar_sample_uids == ["p0", "p0", "p1", "p1"]
+    assert len(ar_reward_extra_infos_dict["reward"]) == 4
+    assert ar_reward_extra_infos_dict["reward/ar"] == pytest.approx([1.0, 2.0, 3.0, 4.0])
+    assert ar_reward_extra_infos_dict["reward/ar/errors"] == [1, 0, None, None]
+
+
 def test_joint_step_updates_ar_then_dit_and_groups_by_prompt(monkeypatch):
     trainer = make_trainer(composite_overrides())
     trainer.tokenizer = SimpleNamespace(pad_token_id=0)
