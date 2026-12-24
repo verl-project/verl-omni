@@ -341,6 +341,7 @@ def test_empty_shard_is_not_reported_as_a_pass(shell_runtime):
         ("pull_request", ["ci-npu"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["ready-for-ci"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["ci-npu-core"], ["core"], ["core"]),
+        ("pull_request", ["CI-NPU-Core"], ["core"], ["core"]),
         ("pull_request", ["ci-npu-e2e"], ["e2e"], ["e2e"]),
         ("pull_request", ["ci-npu-core", "ci-npu-e2e"], ["core", "e2e"], ["shard-0", "shard-1"]),
         ("pull_request", ["unrelated"], [], []),
@@ -355,7 +356,7 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
     assert workflow["jobs"]["npu_smoke"]["strategy"]["matrix"] == {
         "group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}"
     }
-    step = workflow["jobs"]["resolve_groups"]["steps"][0]
+    step = next(s for s in workflow["jobs"]["resolve_groups"]["steps"] if s.get("id") == "resolve-groups")
     output = tmp_path / "github-output"
     env = dict(os.environ, EVENT_NAME=event, PR_LABELS=json.dumps(labels), GITHUB_OUTPUT=str(output))
     result = subprocess.run(
@@ -364,6 +365,7 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
     assert result.returncode == (0 if groups else 1), result.stderr
     if groups:
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["run"] == "true"
         assert json.loads(values["groups"]) == groups
         assert json.loads(values["jobs"]) == jobs
 

@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from veomni.distributed.offloading import (
     build_activation_offloading_context,
@@ -77,6 +78,9 @@ def _in_engine_parallel_state(method):
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniDiffusionEngine(BaseEngine):
     """VeOmni-backed diffusion training engine for verl-omni RL loops."""
+
+    model_fwd_context = nullcontext()
+    model_bwd_context = nullcontext()
 
     def __init__(
         self,
@@ -352,6 +356,17 @@ class VeOmniDiffusionEngine(BaseEngine):
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             activation_gpu_limit=self.engine_config.activation_gpu_limit,
         )
+        if (
+            self.engine_config.enable_activation_offload
+            and self.model_config.enable_gradient_checkpointing
+            and not self.engine_config.enable_reentrant
+            and self.engine_config.activation_gpu_limit > 0
+        ):
+            logger.warning(
+                "veomni_config.activation_gpu_limit=%s has no effect when enable_gradient_checkpointing=True "
+                "and enable_reentrant=False; PyTorch non-reentrant checkpointing bypasses model_bwd_context.",
+                self.engine_config.activation_gpu_limit,
+            )
 
     def initialize(self):
         self._build_model_optimizer()
@@ -457,15 +472,17 @@ class VeOmniDiffusionEngine(BaseEngine):
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
         model_inputs, negative_model_inputs = self.prepare_model_inputs(micro_batch=micro_batch, step=step)
-        raw_output = forward_and_sample_previous_step(
-            module=self.module,
-            scheduler=self.scheduler,
-            model_config=self.model_config,
-            model_inputs=model_inputs,
-            negative_model_inputs=negative_model_inputs,
-            scheduler_inputs=micro_batch,
-            step=step,
-        )
+        fwd_ctx = nullcontext() if forward_only else self.model_fwd_context
+        with fwd_ctx:
+            raw_output = forward_and_sample_previous_step(
+                module=self.module,
+                scheduler=self.scheduler,
+                model_config=self.model_config,
+                model_inputs=model_inputs,
+                negative_model_inputs=negative_model_inputs,
+                scheduler_inputs=micro_batch,
+                step=step,
+            )
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
@@ -536,12 +553,19 @@ class VeOmniDiffusionEngine(BaseEngine):
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             with ctx:
                 for step in range(num_timesteps):
+                    # custom_save_on_cpu only lowers cur_gpu_ram_in_mb on unpack, so autograd branches that backward
+                    # never visits (e.g. log_prob in mean-only losses) would use up the budget across timesteps.
+                    for offload_ctx in (self.model_fwd_context, self.model_bwd_context):
+                        if hasattr(offload_ctx, "cur_gpu_ram_in_mb"):
+                            offload_ctx.cur_gpu_ram_in_mb = 0.0
+
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only, step=step
                     )
 
                     if not forward_only:
-                        loss.backward()
+                        with self.model_bwd_context:
+                            loss.backward()
                         if not return_model_output:
                             # Training consumers only need metrics; do not retain every timestep's latents.
                             meta_info.pop("model_output", None)
@@ -714,10 +738,13 @@ class VeOmniDiffusionEngine(BaseEngine):
         return params, lora_config.to_peft_dict()
 
     def get_per_tensor_param(self, **kwargs):
-        load_model_to_gpu(self.module, get_device_id())
+        """Export rollout weights, leaving offloaded base shards on CPU for adapter-only syncs."""
+        base_sync_done = kwargs.get("base_sync_done", False)
+        adapter_only = self._is_lora and base_sync_done
+        if not (self._is_offload_param and adapter_only):
+            load_model_to_gpu(self.module, get_device_id())
 
         peft_config_dict = None
-        base_sync_done = kwargs.get("base_sync_done", False)
         if self._is_lora:
             params, peft_config_dict = self._lora_per_tensor_param(
                 base_sync_done=base_sync_done,
@@ -736,7 +763,8 @@ class VeOmniDiffusionEngine(BaseEngine):
         fp32_keys = set()
         if self._fp32_modules:
             projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
-            fp32_keys.update(export_keys(projections))
+            if projections:
+                fp32_keys.update(export_keys(projections))
         params = export_keys(params)
 
         if self._is_offload_param:
@@ -792,8 +820,11 @@ class EngineEvalModeCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, VeOmniDiffusionEngine)
-        if self.engine.engine_config.fsdp_size > 1 and hasattr(self.engine.module, "reshard"):
-            self.engine.module.reshard()
+        if self.engine._parallel_state.fsdp_enabled:
+            # FSDPModule.reshard() is non-recursive; reshard child blocks as well as root.
+            for module in self.engine.module.modules():
+                if isinstance(module, FSDPModule):
+                    module.reshard()
         super().__exit__(exc_type, exc_value, traceback)
 
 
