@@ -404,7 +404,7 @@ class OmniDirectPreferenceRayTrainer:
             actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load
         )
 
-        is_epoch_boundary = self.global_steps % len(self.train_dataloader) == 0 
+        is_epoch_boundary = self.global_steps % len(self.train_dataloader) == 0
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
             if is_epoch_boundary:
