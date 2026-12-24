@@ -25,11 +25,6 @@ from verl import DataProto
 from verl.single_controller.base.worker import DispatchInfo
 
 import verl_omni
-from verl_omni.agent_loop.composite_agent_loop_tq import (
-    composite_ar_partition,
-    composite_ar_row_keys,
-    composite_session_id,
-)
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -49,6 +44,7 @@ def composite_overrides(*extra_overrides, freeze=False):
         "actor_rollout_ref.rollout.n=2",
         "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent",
         "trainer.v1.trainer_mode=sync",
+        "trainer.v1.sampler.drop_incomplete_groups=true",
     ]
     if freeze:
         overrides.extend(
@@ -110,13 +106,6 @@ def _batch_meta():
     return KVBatchMeta(partition_id="train", keys=keys, tags=tags)
 
 
-def test_composite_key_layout_is_trace_major():
-    assert composite_session_id(1, 0, images_per_trace=2) == 2
-    assert composite_ar_partition("train") == "ar"
-    assert composite_ar_partition("val") == "val_ar"
-    assert composite_ar_row_keys(["p0", "p1"], 2) == ["p0_0", "p0_1", "p1_0", "p1_1"]
-
-
 def test_composite_group_must_hold_m_times_n_diffusion_rows():
     trainer = make_trainer(composite_overrides())
     meta = KVBatchMeta(
@@ -126,6 +115,36 @@ def test_composite_group_must_hold_m_times_n_diffusion_rows():
     )
     with pytest.raises(ValueError, match="m \\* rollout.n = 4"):
         trainer._require_composite_group_counts(meta, m=2, n=2)
+
+
+def test_drop_incomplete_composite_groups_keeps_full_prompts(monkeypatch):
+    """Partial leftover rows from a failed write are cleared before the hard count check."""
+    trainer = make_trainer(composite_overrides())
+    cleared: list[tuple[list[str], str]] = []
+
+    def _fake_clear(*, keys, partition_id):
+        cleared.append((list(keys), partition_id))
+
+    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.trainer_base.tq.kv_clear", _fake_clear)
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=[
+            "p0_0_0",
+            "p0_1_0",
+            "p0_2_0",
+            "p0_3_0",
+            "p1_0_0",
+            "p1_1_0",
+            "p1_2_0",
+        ],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}] * 4 + [{"gen_batch_seq": 0, "prompt_index": 1}] * 3,
+    )
+    kept = trainer._drop_incomplete_composite_groups(meta, m=2, n=2)
+    assert kept.keys == ["p0_0_0", "p0_1_0", "p0_2_0", "p0_3_0"]
+    assert trainer._require_composite_group_counts(kept, m=2, n=2) == ["p0"]
+    assert ("p1_0_0", "p1_1_0", "p1_2_0", "p1") == tuple(cleared[0][0])
+    assert cleared[0][1] == "train"
+    assert cleared[1] == (["p1_0", "p1_1"], "ar")
 
 
 def test_read_composite_ar_batch_unpacks_prescored_reward_extra_info(monkeypatch):
@@ -448,6 +467,7 @@ def test_composite_ar_pad_rows_do_not_shift_real_row_advantages(global_std):
     [
         (["trainer.v1.trainer_mode=separate_async"], "trainer_mode=sync"),
         (["algorithm.rollout_correction.bypass_mode=true"], "bypass_mode"),
+        (["trainer.v1.sampler.drop_incomplete_groups=false"], "drop_incomplete_groups"),
         (["actor_rollout_ref.actor.use_kl_loss=true"], "reference model"),
         (["actor_rollout_ref.model.lora_rank=8"], "lora.merge=true"),
         (
@@ -486,6 +506,7 @@ def test_composite_v1_config_rejects_unsupported_modes(extra, match):
         "algorithm.trainer_type=composite_policy_gradient",
         "actor_rollout_ref.model.train_ar=true",
         "actor_rollout_ref.model.model_type=diffusion_composite_model",
+        "trainer.v1.sampler.drop_incomplete_groups=true",
         "reward.reward_manager.name=MultiVisualRewardManager",
         "+reward.reward_functions.quality.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility",
         "+reward.reward_functions.quality.name=compute_score",

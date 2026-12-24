@@ -550,7 +550,14 @@ def _validate_composite_v1_topology(config: Any) -> None:
     if rollout_corr is not None and bool(rollout_corr.get("bypass_mode", False)):
         raise ValueError(
             "Composite v1 training does not support algorithm.rollout_correction.bypass_mode. "
-            "Skipping one of the paired infer calls would leave the composite engine on the wrong stage."
+            "_train_composite_batch always recomputes AR old_log_prob and hardcodes bypass_mode=False "
+            "for DiT rollout correction; V0 bypass (skipping both infers) is not implemented."
+        )
+    if not bool(_select(config, "trainer.v1.sampler.drop_incomplete_groups", False)):
+        raise ValueError(
+            "Composite v1 training requires trainer.v1.sampler.drop_incomplete_groups=true so "
+            "failure-tagged prompts with leftover diffusion rows are refilled before "
+            "_require_composite_group_counts."
         )
 
 
@@ -625,8 +632,9 @@ def validate_composite_v1_config(config: Any) -> None:
     and one DiT update, in that order, and only on the synchronous trainer.
     Shared composite constraints live in ``_validate_composite_policy_gradient_config``;
     this covers the v1-only topology and agent-loop requirements. Composite v1
-    rejects ``skip.rollout_tq`` until replay restores AR rows, and joint training
-    also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
+    requires ``drop_incomplete_groups`` so failure leftovers are refilled, rejects
+    ``bypass_mode`` and ``skip.rollout_tq`` until replay restores AR rows, and joint
+    training also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
     stage replay can preserve engine state; ``freeze_diffusion`` still allows those
     omni_skip roles but not ``skip.rollout_tq``.
     """

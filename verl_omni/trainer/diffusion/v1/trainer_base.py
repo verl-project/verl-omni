@@ -763,6 +763,17 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         teacher_handle=None,
     ) -> KVBatchMeta:
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
+        if self._is_composite:
+            # Drop before converting so AR and DiT rows stay aligned for reward extract.
+            rollout = self.config.actor_rollout_ref.rollout
+            batch_meta = self._drop_incomplete_composite_groups(batch_meta, m=int(rollout.m), n=int(rollout.n))
+            if not batch_meta.keys:
+                raise ValueError(
+                    "Composite training sampled no complete diffusion groups "
+                    f"(expected rollout.m * rollout.n = {int(rollout.m) * int(rollout.n)} "
+                    "rows per prompt). Enable trainer.v1.sampler.drop_incomplete_groups "
+                    "so failure-tagged leftovers are refilled."
+                )
         if data is None:
             data = self._read_training_batch(batch_meta)
         if getattr(self, "_is_distillation", False):
@@ -1808,6 +1819,44 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 ordered.append(uid)
         return ordered
 
+    def _drop_incomplete_composite_groups(self, batch_meta: KVBatchMeta, *, m: int, n: int) -> KVBatchMeta:
+        """Drop prompts that lack ``m * n`` diffusion rows and clear their TQ leftovers.
+
+        Failed composite writes can leave a partial diffusion set tagged ``failure``.
+        Training relies on ``drop_incomplete_groups`` to refill those prompts; validation
+        still samples failure groups, so drop them here before the hard group-count check.
+        """
+        expected = m * n
+        counts = Counter(self._trajectory_uid(key) for key in batch_meta.keys)
+        keep_keys: list[str] = []
+        keep_tags: list[dict] = []
+        drop_keys: list[str] = []
+        drop_uids: set[str] = set()
+        for key, tag in zip(batch_meta.keys, batch_meta.tags, strict=True):
+            uid = self._trajectory_uid(key)
+            if counts[uid] == expected:
+                keep_keys.append(key)
+                keep_tags.append(tag)
+            else:
+                drop_keys.append(key)
+                drop_uids.add(uid)
+        if not drop_uids:
+            return batch_meta
+
+        logger.warning(
+            "Dropping %d incomplete composite diffusion rows across %d prompts (expected %d rows per prompt); uids=%s",
+            len(drop_keys),
+            len(drop_uids),
+            expected,
+            sorted(drop_uids),
+        )
+        clear_keys = list(dict.fromkeys([*drop_keys, *sorted(drop_uids)]))
+        tq.kv_clear(keys=clear_keys, partition_id=batch_meta.partition_id)
+        ar_keys = composite_ar_row_keys(sorted(drop_uids), m)
+        if ar_keys:
+            tq.kv_clear(keys=ar_keys, partition_id=composite_ar_partition(batch_meta.partition_id))
+        return KVBatchMeta(partition_id=batch_meta.partition_id, keys=keep_keys, tags=keep_tags)
+
     def _require_composite_group_counts(self, batch_meta: KVBatchMeta, *, m: int, n: int) -> list[str]:
         """Require every sampled prompt to carry ``m * n`` diffusion rows."""
         uids = self._composite_prompt_uids(batch_meta)
@@ -2143,6 +2192,13 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
             batch_meta, _ = self._sample_rollout_batch(partition_id="val", batch_size=len(batch))
             batch_meta = canonicalize_diffusion_tq_meta(batch_meta)
+            if self._is_composite:
+                # Validation samples failure groups; drop incomplete leftovers before
+                # converting so `_collect_composite_validation_ar` never hits a partial m*n.
+                val_rollout = self.config.actor_rollout_ref.rollout.val_kwargs
+                batch_meta = self._drop_incomplete_composite_groups(
+                    batch_meta, m=int(val_rollout.m), n=int(val_rollout.n)
+                )
             # Full payload on purpose: the colocated reward model receives this
             # DataProto and may read any pipeline-emitted row field.
             data = diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=self.tokenizer.pad_token_id or 0)
