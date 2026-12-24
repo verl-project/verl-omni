@@ -65,10 +65,18 @@ bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora.sh \
 The same override works with the
 [Qwen-Image DiffusionNFT recipe](../../../docs/examples/diffusionnft_trainer.md).
 It keeps the caller's trajectory on CPU, copies shared prompt conditions once
-per micro-batch, then transfers the current timestep's inputs. FlowGRPO stages
-the current/next latent pair and matching loss fields; DiffusionNFT keeps the
-clean latent and shared noise on device and stages per-step noise when present.
-Consumed tensor inputs must be on CPU without gradients.
+per micro-batch, and transfers one timestep's inputs at a time by default.
+With staging enabled, set `actor_rollout_ref.actor.timestep_staging_chunk_size`
+(default `1`) to transfer multiple consecutive timesteps together. For
+example, append `actor_rollout_ref.actor.timestep_staging_chunk_size=3` to
+the command above. Larger chunks make fewer transfers and hold more inputs
+on the device at once. Forward and backward still run one timestep at a time.
+
+FlowGRPO stages the current and next latents and matching loss fields. With
+larger chunks it reuses the latent endpoint shared by adjacent chunks.
+DiffusionNFT keeps the clean latent and shared noise on device and stages
+per-step noise when present. Consumed tensor inputs must be on CPU without
+gradients.
 
 Qwen-Image FlowGRPO/DiffusionNFT on GPU with FSDP/FSDP2 and SP=1 is the validated
 scope. Other models, algorithms and backends are not covered by this feature's
