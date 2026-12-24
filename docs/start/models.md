@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/21/2026.
+Last updated: 12/24/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -50,11 +50,11 @@ requirements.
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
 | [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
-| [DualGRPO](../algo/dualgrpo.md) (LoRA, v0 trainer; manual GPU smoke) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh` | 4×GPU (actor, rollout and reward colocated) |
+| [DualGRPO](../algo/dualgrpo.md) (V1 LoRA GPU smoke e2e; v0 full-weight recipe) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh` | 4×GPU smoke; v0 joint recipe uses 6×GPU (4 actor/rollout + 2 async reward) |
 
 **Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated). The
 DualGRPO recipe instead scores the DiT with
-`CodeGoat24/UnifiedReward-2.0-qwen3vl-2b` and reads PickScore for the text
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-8b` and reads PickScore for the text
 encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
 
 ### Qwen-Image-Edit
@@ -489,7 +489,7 @@ trainer's README in `examples/`.
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionART](../algo/diffusionart.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | —|
-| [DualGRPO](../algo/dualgrpo.md) | Manual smoke (v0) | — | — | — | — | — | — | — | — | — | — | — | —|
+| [DualGRPO](../algo/dualgrpo.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | —|
 | [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
