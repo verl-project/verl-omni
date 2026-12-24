@@ -770,7 +770,7 @@ instead of guessing.
 
 `minicpm_video.py` also converts real annotation JSONs
 (`{"video", "question", "options", "answer"}` records) the same way
-[`avqa_video.py`](data_process/avqa_video.py) builds Qwen3 rows.
+[`avqa_video.py`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/data_process/avqa_video.py) builds Qwen3 rows.
 
 ### Run disaggregated (separate-async)
 
