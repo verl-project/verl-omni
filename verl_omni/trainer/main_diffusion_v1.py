@@ -265,11 +265,13 @@ def main(config):
         from verl_omni.reward_loop.native_fsdp import validate_executor_config
 
         validate_reward_model_terms(config)
-        if not is_cuda_available:
-            raise ValueError("Native FSDP requires a supported GPU runtime")
         for name, entry in get_reward_model_entries(config).items():
             model = parse_reward_model_config(name, entry)
             validate_executor_config(model.executor)
+            if model.placement.is_cpu:
+                continue
+            if not is_cuda_available:
+                raise ValueError("Native FSDP requires a supported GPU runtime")
             if max(model.placement.bundle_indices) >= config.reward.reward_model.n_gpus_per_node:
                 raise ValueError("Native FSDP bundle index exceeds the dedicated reward pool")
 
