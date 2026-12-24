@@ -531,7 +531,7 @@ def _validate_separate_config(config: Any) -> None:
 
 
 def _validate_composite_v1_topology(config: Any) -> None:
-    """Require the synchronous colocated topology and reject ref/teacher/bypass paths."""
+    """Require sync colocated topology; reject ref, teacher, bypass, and incomplete groups."""
     from verl.trainer.distillation import is_distillation_enabled
     from verl.trainer.ppo.utils import need_reference_policy
 
@@ -549,63 +549,39 @@ def _validate_composite_v1_topology(config: Any) -> None:
     rollout_corr = _select(config, "algorithm.rollout_correction", None)
     if rollout_corr is not None and bool(rollout_corr.get("bypass_mode", False)):
         raise ValueError(
-            "Composite v1 training does not support algorithm.rollout_correction.bypass_mode. "
-            "_train_composite_batch always recomputes AR old_log_prob and hardcodes bypass_mode=False "
-            "for DiT rollout correction; V0 bypass (skipping both infers) is not implemented."
+            "Composite v1 training does not support algorithm.rollout_correction.bypass_mode "
+            "(unimplemented; AR infer always runs and DiT correction hardcodes bypass_mode=False)."
         )
     if not bool(_select(config, "trainer.v1.sampler.drop_incomplete_groups", False)):
-        raise ValueError(
-            "Composite v1 training requires trainer.v1.sampler.drop_incomplete_groups=true so "
-            "failure-tagged prompts with leftover diffusion rows are refilled before "
-            "_require_composite_group_counts."
-        )
+        raise ValueError("Composite v1 training requires trainer.v1.sampler.drop_incomplete_groups=true.")
 
 
 def _validate_composite_v1_joint_stage_skip(config: Any) -> None:
-    """Reject skips that leave composite AR rows or AR/DiT engine stage unrestored."""
+    """Reject skips that leave AR rows or the AR/DiT engine stage unrestored."""
     from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 
-    # RolloutTqSkip dumps/restores only the sampled diffusion partition. Composite
-    # training still needs the AR side partition for every prompt UID, including
-    # freeze_diffusion and m=n=1, so reject replay until both streams are covered.
     if bool(_select(config, "skip.rollout_tq.enable", False)):
         raise ValueError(
-            "Composite v1 training cannot enable skip.rollout_tq: "
-            "rollout replay restores only the diffusion partition and leaves AR rows "
-            "missing for _read_composite_ar_batch. Disable skip.rollout_tq until replay "
-            "serializes and restores both streams."
+            "Composite v1 training cannot enable skip.rollout_tq (replay restores only the diffusion partition)."
         )
 
-    freeze_diffusion = bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False))
-    if freeze_diffusion:
+    if bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False)):
         return
     if skip_old_log_prob(config):
-        raise ValueError(
-            "Composite joint training cannot skip the DiT old_log_prob stage. "
-            "The composite engine advances stage on every infer call."
-        )
-    # Joint V1 runs AR then DiT under the same SkipManager role. Until replay can
-    # restore composite engine state, caching either role can skip only one call of
-    # the pair and leave the engine on the wrong stage.
+        raise ValueError("Composite joint training cannot skip the DiT old_log_prob stage.")
     for role in ("old_log_prob", "actor_update"):
         if bool(_select(config, f"omni_skip.{role}.enable", False)):
             raise ValueError(
-                f"Composite joint V1 training cannot enable omni_skip.{role}: "
-                "AR and DiT share that stage role, so cache/replay can skip only one "
-                "call of the pair and leave the composite engine on the wrong stage. "
-                "Disable the role until replay preserves engine state, or set "
-                "actor_rollout_ref.model.freeze_diffusion=true for AR-only updates."
+                f"Composite joint V1 training cannot enable omni_skip.{role} (AR and DiT share that stage role)."
             )
 
 
 def _validate_composite_v1_agent_loop(config: Any) -> None:
-    """Require the composite single-turn agent loop under DiffusionAgentLoopManagerTQ."""
-    default_agent_loop = _select(config, "actor_rollout_ref.rollout.agent.default_agent_loop", None)
-    if default_agent_loop != "composite_single_turn_agent":
+    """Require composite_single_turn_agent under DiffusionAgentLoopManagerTQ."""
+    if _select(config, "actor_rollout_ref.rollout.agent.default_agent_loop", None) != "composite_single_turn_agent":
         raise ValueError(
             "Composite v1 training requires "
-            "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent "
-            "so DiffusionAgentLoopManagerTQ constructs CompositeAgentLoopWorkerTQ."
+            "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent."
         )
     manager_fqn = _select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", None)
     if manager_fqn is None:
@@ -618,26 +594,12 @@ def _validate_composite_v1_agent_loop(config: Any) -> None:
     manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager")
     if not (isinstance(manager_cls, type) and issubclass(manager_cls, DiffusionAgentLoopManagerTQ)):
         raise ValueError(
-            "Composite v1 training keeps the default DiffusionAgentLoopManagerTQ "
-            "(or a subclass). Do not set a composite-specific agent_loop_manager_class; "
-            f"got {manager_fqn!r}."
+            f"Composite v1 training requires DiffusionAgentLoopManagerTQ (or a subclass); got {manager_fqn!r}."
         )
 
 
 def validate_composite_v1_config(config: Any) -> None:
-    """Validate composite policy gradient settings for the v1 trainer.
-
-    The composite engine advances its AR/DiT stage on every infer and on every
-    actor update. v1 therefore runs one AR infer, one DiT infer, one AR update,
-    and one DiT update, in that order, and only on the synchronous trainer.
-    Shared composite constraints live in ``_validate_composite_policy_gradient_config``;
-    this covers the v1-only topology and agent-loop requirements. Composite v1
-    requires ``drop_incomplete_groups`` so failure leftovers are refilled, rejects
-    ``bypass_mode`` and ``skip.rollout_tq`` until replay restores AR rows, and joint
-    training also rejects ``omni_skip.old_log_prob`` / ``omni_skip.actor_update`` until
-    stage replay can preserve engine state; ``freeze_diffusion`` still allows those
-    omni_skip roles but not ``skip.rollout_tq``.
-    """
+    """Validate composite policy gradient settings for the v1 trainer."""
     _validate_composite_policy_gradient_config(config)
     if _select(config, "algorithm.trainer_type", "policy_gradient") != "composite_policy_gradient":
         return
