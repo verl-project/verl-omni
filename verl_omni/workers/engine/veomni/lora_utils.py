@@ -64,6 +64,25 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
             f"actor_rollout_ref.actor.strategy=fsdp2 for PEFT's {init_weights!r}."
         )
 
+    if model_config.lora_adapter_path is not None:
+        from veomni.lora import VeOmniLoraConfig
+
+        config = VeOmniLoraConfig.from_pretrained(model_config.lora_adapter_path)
+        exportable = {
+            "bias": "none",
+            "use_rslora": False,
+            "rank_pattern": {},
+            "alpha_pattern": {},
+            "lora_alpha": int(config.lora_alpha),
+        }
+        lost = {name: getattr(config, name) for name, value in exportable.items() if getattr(config, name) != value}
+        if lost:
+            raise NotImplementedError(
+                f"VeOmni diffusion backend cannot export an adapter with {lost} (set in "
+                f"{model_config.lora_adapter_path}/adapter_config.json): the export keeps only the "
+                "LoRA A/B weights, r and an integer lora_alpha. Start from an adapter without these settings."
+            )
+
 
 def _reject_veomni_moe_expert_lora(model: torch.nn.Module) -> None:
     """Reject MoE expert LoRA, which ``disable_adapter`` cannot bypass for the reference policy."""

@@ -64,6 +64,7 @@ def _batch(algorithm, steps=4, noise_mode="per_step"):
             all_timesteps=timesteps,
             old_log_probs=values(4, steps),
             advantages=values(4, steps),
+            valid_trajectory=torch.tensor([True, True, True, False]),
         )
         for key in PPO_OPTIONAL:
             tensors[key] = values(4, steps, 3, 2) if key.endswith("sample_mean") else values(4, steps)
@@ -215,6 +216,8 @@ def test_staging_matches_updates_and_preserves_inputs(transfer_spy, algorithm, n
     staged_copies = [keys for keys in transfer_spy.shared if "unused_trajectory" not in keys]
     assert len(staged_copies) == 4
     assert all("prompt_embeds" in keys for keys in staged_copies)
+    if algorithm == "ppo":
+        assert all("valid_trajectory" in keys for keys in staged_copies)
     assert all("all_latents" not in keys and "train_timesteps" not in keys for keys in staged_copies)
     assert all(ref() is None for _, _, ref in transfer_spy.steps)
     assert all(shape[1] <= chunk_size + 1 for shape, _, _ in transfer_spy.steps)
@@ -507,7 +510,14 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
     torch.testing.assert_close(engines[1].module.weight, engines[0].module.weight, rtol=0, atol=0)
     torch.testing.assert_close(engines[1].module.weight.grad, engines[0].module.weight.grad, rtol=0, atol=0)
     assert len(seen_loss_data) == 16
-    for expected, actual in zip(seen_loss_data[:8], seen_loss_data[8:], strict=True):
+    for index, (expected, actual) in enumerate(zip(seen_loss_data[:8], seen_loss_data[8:], strict=True)):
+        if algorithm == "ppo":
+            micro, step = divmod(index, batch["all_timesteps"].size(1))
+            rows = slice(2 * micro, 2 * micro + 2)
+            for key in ("old_log_probs", "advantages", *PPO_OPTIONAL):
+                torch.testing.assert_close(expected[key], batch[key][rows, step])
+            torch.testing.assert_close(expected["valid_trajectory"], batch["valid_trajectory"][rows])
+        assert tu.get_non_tensor_data(expected, "defer_diffusion_metrics", default=False) is (algorithm == "ppo")
         assert set(expected.keys()) == set(actual.keys())
         for key, value in expected.items():
             if isinstance(value, torch.Tensor):
