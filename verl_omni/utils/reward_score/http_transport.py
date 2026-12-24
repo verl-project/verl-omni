@@ -21,6 +21,15 @@ from typing import TypeVar
 T = TypeVar("T")
 
 
+class RetryableHTTPError(RuntimeError):
+    """A failure the scorer has classified as transient."""
+
+
+def is_transient_status(status: int) -> bool:
+    """HTTP statuses retried by the generic image and audio scorers."""
+    return status in {408, 429} or 500 <= status < 600
+
+
 async def retry_request(
     request: Callable[[], Awaitable[T]],
     max_retries: int,

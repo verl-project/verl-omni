@@ -21,9 +21,11 @@ from typing import Any
 import aiohttp
 import numpy as np
 
-
-class _RetryableHTTPError(RuntimeError):
-    pass
+from verl_omni.utils.reward_score.http_transport import (
+    RetryableHTTPError,
+    is_transient_status,
+    retry_request,
+)
 
 
 def _scalar_metadata(extra_info: dict | None) -> dict[str, str | int | float | bool | None]:
@@ -129,15 +131,15 @@ async def _request_score(server_url: str, payload: dict, timeout: float) -> dict
             if response.status != 200:
                 detail = await response.text(errors="replace")
                 error = f"Audio scorer returned HTTP {response.status}: {detail}"
-                if response.status in {408, 429} or 500 <= response.status < 600:
-                    raise _RetryableHTTPError(error)
+                if is_transient_status(response.status):
+                    raise RetryableHTTPError(error)
                 raise RuntimeError(error)
             try:
                 result = await response.json(content_type=None)
             except (aiohttp.ContentTypeError, ValueError) as exc:
                 raise RuntimeError("Audio scorer returned malformed JSON.") from exc
     except TimeoutError as exc:
-        raise _RetryableHTTPError(f"Audio scorer timed out after {timeout} seconds.") from exc
+        raise RetryableHTTPError(f"Audio scorer timed out after {timeout} seconds.") from exc
     return _validate_response(result)
 
 
@@ -172,12 +174,10 @@ async def compute_score(
         raise ValueError("retry_backoff must be non-negative.")
     payload = await asyncio.to_thread(_serialize_request, solution_audio, ground_truth, extra_info)
 
-    last_error = None
-    for attempt in range(max_retries + 1):
-        try:
-            return await _request_score(server_url, payload, timeout)
-        except (_RetryableHTTPError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
-            last_error = exc
-        if attempt < max_retries:
-            await asyncio.sleep(retry_backoff * (2**attempt))
-    raise RuntimeError(f"Audio scoring failed after {max_retries + 1} attempts: {last_error}") from last_error
+    return await retry_request(
+        lambda: _request_score(server_url, payload, timeout),
+        scorer="Audio",
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        retry_on=(RetryableHTTPError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError),
+    )

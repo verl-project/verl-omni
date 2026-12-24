@@ -25,6 +25,8 @@ import aiohttp
 import torch
 from safetensors.torch import save as save_tensors
 
+from verl_omni.utils.reward_score.http_transport import retry_request
+
 PROTOCOL_VERSION = "1"
 PROTOCOL_HEADER = "x-drm-protocol-version"
 
@@ -154,16 +156,16 @@ async def compute_score(
     # Tensor copies and safetensors packing are synchronous, so keep them off
     # the reward worker's event loop.
     payload = await asyncio.to_thread(_serialize_request, solution_image, extra_info, noise_level, noise_seed)
-    last_error = None
-    for attempt in range(max_retries + 1):
-        try:
-            raw_score = await _request_score(server_url, payload, timeout)
-            score = raw_score * score_scale + score_bias
-            return {"score": score, "drm_raw_score": raw_score}
-        except (TimeoutError, aiohttp.ClientError, RuntimeError) as exc:
-            last_error = exc
-            if attempt < max_retries:
-                await asyncio.sleep(retry_backoff * (2**attempt))
 
-    message = f"DRM scoring failed after {max_retries + 1} attempts: {last_error}"
-    raise RuntimeError(message) from last_error
+    async def request() -> dict:
+        raw_score = await _request_score(server_url, payload, timeout)
+        score = raw_score * score_scale + score_bias
+        return {"score": score, "drm_raw_score": raw_score}
+
+    return await retry_request(
+        request,
+        scorer="DRM",
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
+    )
