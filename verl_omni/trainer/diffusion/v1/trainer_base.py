@@ -1727,6 +1727,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             return advantage_data
 
         is_real = torch.from_numpy(~is_pad)
+        # KL terms do not consume advantages, so keep row validity through shuffling and micro-batching.
+        data.batch["valid_trajectory"] = is_real.to(advantage_data.batch["advantages"].device)
         for key in ("advantages", "returns"):
             real_values = advantage_data.batch[key]
             values = real_values.new_zeros((len(data), *real_values.shape[1:]))
