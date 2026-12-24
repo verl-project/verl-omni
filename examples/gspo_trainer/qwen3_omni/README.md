@@ -22,6 +22,7 @@ defaults and accept CLI overrides.
 | NExT-QA full-parameter | VeOmni / NPU | [NExT-QA VeOmni NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh) |
 | AudioMCQ full-parameter, separate-async | Megatron / GPU | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
 | AVQA image+audio full-parameter, separate-async | Megatron / GPU | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
+| AVQA image+audio, H200 4+4 preset | Megatron or FSDP2 / GPU | [Shared AVQA recipe](run_qwen3_omni_avqa.sh) |
 | Original AVQA video+audio full-parameter, separate-async | Megatron / GPU | [AVQA video](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
 | Geo3K full-parameter, separate-async | Megatron / GPU | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
 
@@ -148,7 +149,7 @@ This full-model recipe is not reproducible from the repository pins yet. The
 following dependency work must land before this PR can be treated as runnable
 from a clean checkout:
 
-1. `verl-project/verl` must replace its `megatron-bridge==0.5.2` and paired
+1. `verl-project/verl` must replace its `megatron-bridge==0.6.2` and paired
    Megatron-Core pins with a tested upstream pair that includes the already
    upstream Qwen3-Omni support and current audio-length handling. Then this
    repository must bump `.github/verl_pin.txt` to that verl revision.
@@ -251,6 +252,49 @@ disabled. The old development `fully_async_policy` run does not validate these
 V1 lifecycle paths or Decoupled PPO (`bypass_mode=false`). A successful toy smoke
 establishes structural coverage, not full-model learning or TP4 numerical
 parity; evaluate the need for a new full-model run after reviewing the changes.
+
+## Shared AVQA recipe on eight H200 GPUs
+
+Both backends use four actor GPUs, four standalone rollout GPUs, and the same
+AVQA GSPO data and sampling settings. Each preset configures its own sharding,
+recomputation, and offload. Both freeze the audio and vision encoders and
+compute old-policy log-probabilities explicitly.
+
+Set `MODEL_PATH`, `TRAIN_FILE`, and `VAL_FILE` to the model checkpoint, the
+decontaminated image-and-audio training parquet, and the fixed validation parquet
+from the AVQA setup below. Set `OUTPUT_DIR` to keep resolved settings, logs,
+and evaluation outputs together.
+
+`AVQA_CONFIG_ONLY=1` resolves the configuration without starting training.
+`TOTAL_TRAINING_STEPS` and `TEST_FREQ` control the training and evaluation
+budgets.
+
+```bash
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_avqa.sh fsdp2
+```
+
+**Megatron requires a development stack.** Bridge 0.6.2 calls
+`audio_model._get_feat_extract_output_lengths`, which the Transformers 5.16.1
+audio encoder lacks. Config composition alone cannot detect this failure.
+The 40-step H200 run used Bridge `e7a6dbfe`, its paired Megatron-Core
+`e0a4bfed`, and Transformers 5.14.1 in a development environment. That
+Transformers version predates the current repository minimum.
+
+To override the audio path in an isolated Megatron environment, keep the
+repository's Transformers constraint and use the following Bridge and Core
+sources on both the driver and Ray workers. The full run also needs the
+[TransferQueue position-ID fix](#environment-and-data). The current pins
+with these overrides have not been validated end to end.
+
+```bash
+bridge_dir=$(mktemp -d)
+git clone --filter=blob:none https://github.com/NVIDIA-NeMo/Megatron-Bridge.git "$bridge_dir"
+git -C "$bridge_dir" checkout --detach e7a6dbfec036e2877a2bf785df94475b1b6c5eb7
+git -C "$bridge_dir" submodule update --init 3rdparty/Megatron-LM
+export PYTHONPATH="$bridge_dir/src:$bridge_dir/3rdparty/Megatron-LM${PYTHONPATH:+:$PYTHONPATH}"
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_avqa.sh megatron \
+  '++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=${oc.env:PYTHONPATH}'
+```
 
 ## AVQA image+audio full-parameter Megatron separate-async
 
