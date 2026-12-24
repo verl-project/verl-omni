@@ -210,7 +210,6 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
         partition_id = "val" if validate else "train"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
         named = self.async_reward_client is not None and self.async_reward_client.requires_drain
-        ar_written = False
         tasks = []
         try:
             tasks = [
@@ -235,31 +234,6 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
             if errors:
                 raise errors[0]
             results = sorted(outcomes, key=lambda item: item[0])
-            await self._write_ar_rows(
-                results,
-                uid=uid,
-                validate=validate,
-                global_steps=global_steps,
-                prompt=prompt,
-            )
-            ar_written = True
-            diffusion_rows = []
-            for trace_idx, _ar_output, diffusion_outputs in results:
-                for image_idx, diffusion_output in enumerate(diffusion_outputs):
-                    diffusion_rows.append(
-                        (composite_session_id(trace_idx, image_idx, images_per_trace), diffusion_output)
-                    )
-            # ActorClass._write_trajectories_to_tq is already bound, so the module helper
-            # is the callable composite workers can invoke with this instance.
-            await write_diffusion_trajectories_to_tq(
-                diffusion_rows,
-                uid=uid,
-                trajectory={"validate": validate, "step": global_steps},
-                validate=validate,
-                global_steps=global_steps,
-                **{key: value for key, value in prompt.items() if key not in {"uid", "global_steps"}},
-            )
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "finished"})
         except Exception as e:
             logger.exception("Composite rollout failed for uid=%s", uid)
             if (
@@ -271,12 +245,76 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 self._fatal_reward_error = (error_type, str(e))
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            if ar_written:
-                tq.kv_clear(
-                    keys=composite_ar_row_keys([uid], trace_count),
-                    partition_id=composite_ar_partition(partition_id),
-                )
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            return
+        # Cancellation waits for the whole write, so it cannot leave part of a prompt's rows behind.
+        await await_owned(
+            self._write_prompt(
+                results,
+                uid=uid,
+                validate=validate,
+                images_per_trace=images_per_trace,
+                global_steps=global_steps,
+                prompt=prompt,
+            ),
+            propagate=Exception,
+        )
+
+    async def _write_prompt(
+        self,
+        results,
+        *,
+        uid: str,
+        validate: bool,
+        images_per_trace: int,
+        global_steps: int | None,
+        prompt: dict,
+    ) -> None:
+        """Write a prompt's rows and tag it finished, or clear both partitions and tag it failed."""
+        partition_id = "val" if validate else "train"
+        try:
+            await self._write_ar_rows(
+                results,
+                uid=uid,
+                validate=validate,
+                global_steps=global_steps,
+                prompt=prompt,
+            )
+            diffusion_rows = []
+            for trace_idx, _ar_output, diffusion_outputs in results:
+                for image_idx, diffusion_output in enumerate(diffusion_outputs):
+                    diffusion_rows.append(
+                        (composite_session_id(trace_idx, image_idx, images_per_trace), diffusion_output)
+                    )
+            # ActorClass._write_trajectories_to_tq is already bound, so the module helper
+            # is the callable composite workers can invoke with this instance.
+            group_version = await write_diffusion_trajectories_to_tq(
+                diffusion_rows,
+                uid=uid,
+                trajectory={"validate": validate, "step": global_steps},
+                validate=validate,
+                global_steps=global_steps,
+                **{key: value for key, value in prompt.items() if key not in {"uid", "global_steps"}},
+            )
+            tag = {"status": "finished", "global_steps": group_version + 1}
+            await tq.async_kv_put(key=uid, partition_id=partition_id, tag=tag)
+        except Exception as write_error:
+            logger.exception("Composite write failed for uid=%s", uid)
+            clear_errors = await asyncio.gather(
+                tq.async_kv_clear(
+                    keys=composite_ar_row_keys([uid], len(results)),
+                    partition_id=composite_ar_partition(partition_id),
+                ),
+                tq.async_kv_clear(
+                    keys=[f"{uid}_{session_id}_0" for session_id in range(len(results) * images_per_trace)],
+                    partition_id=partition_id,
+                ),
+                return_exceptions=True,
+            )
+            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            for error in clear_errors:
+                if error is not None:
+                    raise error from write_error
 
     async def _run_trace(
         self,

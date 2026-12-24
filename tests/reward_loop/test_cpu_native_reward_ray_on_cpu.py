@@ -30,16 +30,20 @@ import ray
 import torch
 import transfer_queue as tq
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 from verl import DataProto
+from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 from verl.utils import tensordict_utils as tu
 
+from tests.agent_loop.test_composite_agent_loop_tq_on_cpu import _ar_output, _diffusion_output, _worker_cls
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
 from verl_omni.trainer.diffusion.diffusion_metric_utils import compute_reward_extra_metrics_diffusion
 from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.workers.config.reward import RewardModelSpec, parse_reward_model_config
 
@@ -103,6 +107,67 @@ def test_reward_extra_info_survives_tq_metric_read():
             metrics = compute_reward_extra_metrics_diffusion({key: [row[key] for row in rows] for key in keys})
             assert metrics["critic/reward/clap/errors/count"] == 1
             assert metrics["critic/reward/clap/errors/mean"] == 0.5
+    finally:
+        tq.close()
+
+
+def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
+    """Replace a composite prompt whose rows could not be cleared, and keep the healthy one."""
+    put, clear = tq.async_kv_batch_put, tq.async_kv_clear
+
+    async def fail_second_diffusion_put(*, keys, **kwargs):
+        if keys == ["p0_1_0"]:
+            raise RuntimeError("put failed")
+        return await put(keys=keys, **kwargs)
+
+    async def fail_clear(*, keys, **kwargs):
+        if keys[0].startswith("p0_"):
+            raise RuntimeError("clear failed")
+        return await clear(keys=keys, **kwargs)
+
+    async def write(index):
+        uid = f"p{index}"
+        await tq.async_kv_put(
+            key=uid, partition_id="train", tag={"is_prompt": True, "status": "running", "global_steps": index}
+        )
+        images = [_diffusion_output(0), _diffusion_output(1)]
+        # Rows with different fields are written in separate puts.
+        images[1].reward_score = None
+        await object.__new__(_worker_cls())._write_prompt(
+            [(0, _ar_output(score=1.0, trace_idx=0), images)],
+            uid=uid,
+            validate=False,
+            images_per_trace=2,
+            global_steps=index,
+            prompt={"gen_batch_seq": 0, "index": index},
+        )
+
+    def refill(num_prompts):
+        asyncio.run(write(2))
+        return num_prompts
+
+    ray.init(address="local", num_cpus=4, num_gpus=0, include_dashboard=False)
+    try:
+        tq.init()
+        monkeypatch.setattr(tq, "async_kv_batch_put", fail_second_diffusion_put)
+        monkeypatch.setattr(tq, "async_kv_clear", fail_clear)
+        with pytest.raises(RuntimeError, match="clear failed"):
+            asyncio.run(write(0))
+        asyncio.run(write(1))
+        assert "p0_0_0" in tq.kv_list()["train"]
+
+        trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
+        trainer.config = OmegaConf.create(
+            {"reward": {}, "trainer": {"v1": {"sampler": {"drop_incomplete_groups": True}}}}
+        )
+        trainer.global_steps = 1
+        trainer.replay_buffer = ReplayBuffer("sync", {}, None, "drop", {}, poll_interval=0.05)
+        trainer._add_prompts_to_generate = refill
+        batch, metrics = trainer._sample_training_batch(2)
+
+        assert batch.keys == ["p1_0_0", "p1_1_0", "p2_0_0", "p2_1_0"]
+        assert metrics["training/rollout_failure/refilled_prompts"] == 1
+        assert sorted(tq.kv_list()["train"]) == batch.keys
     finally:
         tq.close()
 
