@@ -316,14 +316,22 @@ async def test_facade_timeout_terminates_owned_ranks_before_return(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("failure", "cancel"), [(False, False), (True, True)])
 async def test_concurrent_close_waits_for_scoring_cleanup(monkeypatch, failure, cancel):
-    owner = MultiRewardModelManager(config(), SimpleNamespace(world_size=2)).models["pickscore"]
+    manager = object.__new__(OmniRewardLoopManager)
+    manager._score_lock = asyncio.Lock()
+    manager.multi_reward_model_manager = MultiRewardModelManager(config(), SimpleNamespace(world_size=2))
+    owner = manager.multi_reward_model_manager.models["pickscore"]
     entered, release = threading.Event(), threading.Event()
     calls = []
+    on_release = Mock()
 
-    async def compute(*args):
-        raise RuntimeError("scoring failed")
+    async def score(data, **kwargs):
+        return await owner.run_rpc("compute_score_batch", data)
 
-    owner.bind_workers([SimpleNamespace(compute_score_batch=SimpleNamespace(remote=compute))])
+    manager._compute_named_model_scores = score
+    facade = Mock()
+    facade.wake_up_reward_model.remote = AsyncMock()
+    facade.compute_score_batch.remote = AsyncMock(side_effect=RuntimeError("scoring failed"))
+    owner.bind_workers([facade])
     owner.bind_rank_workers([object(), object()])
 
     def terminate(workers, timeout, status_method):
@@ -335,11 +343,12 @@ async def test_concurrent_close_waits_for_scoring_cleanup(monkeypatch, failure, 
                 raise TimeoutError("facade death unconfirmed")
 
     monkeypatch.setattr(native_fsdp, "terminate_ranks", terminate)
-    scoring = asyncio.create_task(owner.run_rpc("compute_score_batch", object()))
+    scoring = asyncio.create_task(manager.async_compute_rm_score(object(), on_release=on_release))
     closing = []
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         closing = [asyncio.create_task(owner.close()) for _ in range(2)]
+        closing.append(asyncio.create_task(owner.sleep()))
         await asyncio.sleep(0.02)
         assert all(not task.done() for task in closing)
         if cancel:
@@ -357,10 +366,12 @@ async def test_concurrent_close_waits_for_scoring_cleanup(monkeypatch, failure, 
     for result in results[2:] if cancel else results[1:]:
         assert result is owner._termination_error
     if failure:
+        on_release.assert_not_called()
         with pytest.raises(BaseExceptionGroup) as repeated:
             await owner.close()
         assert repeated.value is owner._termination_error
     else:
+        on_release.assert_called_once_with()
         await owner.close()
 
 

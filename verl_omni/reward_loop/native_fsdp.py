@@ -27,7 +27,6 @@ import os
 import threading
 import time
 import uuid
-from functools import partial
 
 import ray
 import torch
@@ -42,6 +41,7 @@ from verl.utils.device import get_device_name, get_torch_device, is_cuda_availab
 from verl.utils.distributed import initialize_global_process_group_ray
 from verl.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.image_preference_utils import clip_feature_tensor
 from verl_omni.workers.config.reward import NativeRewardModelConfig
@@ -58,6 +58,10 @@ _CLIPSCORE = "verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer"
 
 class NativeFSDPGroupError(RuntimeError):
     """A logical replica is unusable; no rank-local retry is permitted."""
+
+
+class NativeFSDPRequestError(RuntimeError):
+    """A single request failed without invalidating the FSDP replica."""
 
 
 def validate_executor_config(executor):
@@ -344,8 +348,18 @@ class NativeFSDPExecutor:
             from .reward_model_executor import ScorerMicrobatcher
 
             scorer = CLIPScoreScorer()
+
+            def score_batch(batch):
+                results = scorer.score_with_encoder(batch, infer=replica.infer)
+                return [
+                    NativeFSDPRequestError(str(item))
+                    if isinstance(item, Exception) and not isinstance(item, ArtifactContractError)
+                    else item
+                    for item in results
+                ]
+
             self._batcher = ScorerMicrobatcher(
-                partial(scorer.score_with_encoder, infer=replica.infer),
+                score_batch,
                 max_batch_size=scorer.max_batch_size,
                 name="clipscore",
             )
@@ -443,6 +457,8 @@ class NativeFSDPManagedRewardModel(NativeManagedRewardModel):
             if health in done:
                 health.result()
             return result.result()
+        except NativeFSDPRequestError:
+            raise
         except BaseException as primary:
             try:
                 await await_owned(asyncio.to_thread(self._terminate_owned))
@@ -470,6 +486,11 @@ class NativeFSDPManagedRewardModel(NativeManagedRewardModel):
                 raise BaseExceptionGroup("FSDP replica lifecycle failed", errors)
         if method == "close_reward_model":
             await await_owned(asyncio.to_thread(self._terminate_owned))
+
+    async def _sleep(self):
+        await super()._sleep()
+        if self._closed:
+            await asyncio.to_thread(self._terminate_owned)
 
     async def _close(self):
         """Wait for active termination before reporting its retained error."""

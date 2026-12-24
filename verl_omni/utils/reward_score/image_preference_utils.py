@@ -28,6 +28,10 @@ from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil, visua
 _STOP = object()
 
 
+class SingleImageRequiredError(ValueError):
+    """A single-image scorer received a different number of decoded frames."""
+
+
 def clip_feature_tensor(features) -> torch.Tensor:
     """Return the embedding tensor from a CLIP ``get_*_features`` result."""
     if isinstance(features, torch.Tensor):
@@ -62,7 +66,7 @@ def decoded_reward_image(
     """Select the one declared decoded image; latent responses are rejected."""
     frames = visual_reward_frames(solution_image, extra_info or {})
     if len(frames) != 1:
-        raise ValueError(f"{scorer} requires a single decoded image")
+        raise SingleImageRequiredError(f"{scorer} requires a single decoded image")
     return image_tensor_to_pil(frames[0], alpha_background=alpha_background)
 
 
