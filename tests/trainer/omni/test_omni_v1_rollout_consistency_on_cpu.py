@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 import torch
@@ -54,21 +54,59 @@ def _fields(padded: bool = False) -> TensorDict:
     )
 
 
-def _monitor(trainer: OmniPPOTrainer, data: TensorDict) -> dict[str, float]:
-    batch = KVBatchMeta(partition_id="train", keys=[str(i) for i in range(len(data))], tags=[{}] * len(data))
-    original = Mock(extra_info={})
-    metrics = {}
+def _actor_fields(padded: bool = False) -> TensorDict:
+    data = _fields(padded)
+    data.pop("old_log_probs")
+    data["responses"] = _nested([[12, 13], [14]] + ([[15]] if padded else []))
+    data["log_probs"] = _nested([[-1.25, -1.5, 0.0], [0.0, -1.75, 0.0]] + ([[-9.0, 0.0]] if padded else []))
+    data["entropy"] = _nested([[0.2, 0.4, 0.0], [0.0, 0.6, 0.0]] + ([[0.8, 0.0]] if padded else []))
+    return data
+
+
+def _monitor(trainer: OmniPPOTrainer, *, padded: bool = False, empty_mask: bool = False) -> dict[str, float]:
+    data = _actor_fields(padded)
+    if empty_mask:
+        data["response_mask"].values().zero_()
+    batch = KVBatchMeta(
+        partition_id="train",
+        keys=[str(i) for i in range(len(data))],
+        tags=[{}] * len(data),
+        extra_info={"existing": 1},
+    )
+    seen_extra: dict[str, object] = {}
+
+    def _compute_log_prob(arg: KVBatchMeta) -> KVBatchMeta:
+        seen_extra.update(arg.extra_info)
+        return KVBatchMeta(partition_id=arg.partition_id, keys=list(arg.keys), tags=list(arg.tags))
+
+    trainer.actor_rollout_wg = Mock()
+    trainer.actor_rollout_wg.compute_log_prob.side_effect = _compute_log_prob
+    metrics: dict[str, float] = {}
     with (
-        patch.object(PPOTrainer, "_compute_old_log_prob", return_value=batch) as parent,
         patch("transfer_queue.kv_batch_get", return_value=data) as fetch,
+        patch("transfer_queue.kv_batch_put") as put,
     ):
-        assert trainer._compute_old_log_prob(original, metrics) is batch
-    parent.assert_called_once_with(original, metrics)
+        assert trainer._compute_old_log_prob(batch, metrics) is put.return_value
+    trainer.actor_rollout_wg.compute_log_prob.assert_called_once_with(batch)
+    assert seen_extra == {
+        "existing": 1,
+        "calculate_entropy": True,
+        "compute_loss": False,
+        "temperature": trainer.config.actor_rollout_ref.rollout.temperature,
+    }
     fetch.assert_called_once_with(
         keys=batch.keys,
         partition_id=batch.partition_id,
-        select_fields=["old_log_probs", "rollout_log_probs", "response_mask"],
+        select_fields=["entropy", "log_probs", "response_mask", "responses", "rollout_log_probs"],
     )
+    put.assert_called_once_with(keys=batch.keys, partition_id=batch.partition_id, fields=ANY)
+    fields = put.call_args.kwargs["fields"]
+    assert set(fields.keys()) == {"old_log_probs", "entropy"}
+    expected = _fields(padded).select("old_log_probs")
+    expected["entropy"] = _nested([[0.2, 0.4], [0.6]] + ([[0.8]] if padded else []))
+    for key in expected.keys():
+        torch.testing.assert_close(fields[key].offsets(), expected[key].offsets())
+        torch.testing.assert_close(fields[key].values(), expected[key].values(), rtol=0, atol=0)
     return metrics
 
 
@@ -79,13 +117,20 @@ def _monitor(trainer: OmniPPOTrainer, data: TensorDict) -> dict[str, float]:
 @pytest.mark.parametrize("config_name", ["omni_trainer", "omni_megatron_trainer"])
 def test_masked_metrics(cls: type[OmniPPOTrainer], correction: str, config_name: str) -> None:
     trainer = _trainer(cls, correction, config_name=config_name)
-    data = _fields()
-    metrics = _monitor(trainer, data)
-    assert metrics == compute_rollout_corr_metrics_from_batch(data.to_padded_tensor(), bypass_mode=False)
+    metrics = _monitor(trainer)
+    assert metrics["actor/entropy"] == pytest.approx(0.4)
+    assert metrics["training/rollout_logprobs_diff_mean"] == pytest.approx(0.5)
+    assert metrics["training/rollout_logprobs_diff_max"] == pytest.approx(0.75)
+    assert "training/rollout_actor_probs_pearson_corr" in metrics
+    expected = compute_rollout_corr_metrics_from_batch(_fields().to_padded_tensor(), bypass_mode=False)
+    assert {key: value for key, value in metrics.items() if key.startswith("rollout_corr/")} == expected
     assert metrics["rollout_corr/logprob_abs_diff_mean"] == 0.5
     assert metrics["rollout_corr/logprob_abs_diff_max"] == 0.75
     assert metrics["rollout_corr/kl"] == 0.5
-    assert _monitor(trainer, _fields(padded=True)) == metrics
+    padded = _monitor(trainer, padded=True)
+    assert padded["actor/entropy"] == pytest.approx(0.4)
+    assert padded["training/rollout_logprobs_diff_mean"] == pytest.approx(0.5)
+    assert {key: value for key, value in padded.items() if key.startswith("rollout_corr/")} == expected
 
 
 @pytest.mark.parametrize(
@@ -107,9 +152,9 @@ def test_disabled_monitor_skips_fetch(option: str) -> None:
 
 def test_empty_mask_without_correction() -> None:
     trainer = _trainer(OmniPPOTrainerSync, "algorithm.rollout_correction=null")
-    data = _fields()
-    data["response_mask"].values().zero_()
-    assert _monitor(trainer, data) == {}
+    metrics = _monitor(trainer, empty_mask=True)
+    assert not any(key.startswith("rollout_corr/") for key in metrics)
+    assert metrics["training/rollout_probs_diff_valid"] == 0
 
 
 def _reused_anchor_metrics(correction: str) -> dict[str, float]:
@@ -122,11 +167,7 @@ def _reused_anchor_metrics(correction: str) -> dict[str, float]:
     batch = KVBatchMeta(
         partition_id="train", keys=["0", "1"], tags=[{}, {}], extra_info={"reuse_proximal_anchor": True}
     )
-    data = _fields()
-    data.pop("old_log_probs")
-    data["responses"] = _nested([[12, 13], [14]])
-    data["log_probs"] = _nested([[-1.25, -1.5, 0.0], [0.0, -1.75, 0.0]])
-    data["entropy"] = _nested([[0.2, 0.4, 0.0], [0.0, 0.6, 0.0]])
+    data = _actor_fields()
     trainer.actor_rollout_wg = Mock()
     trainer.actor_rollout_wg.update_actor.return_value.extra_info = {"metrics": [{"mfu": [0.5]}]}
     metrics = {}
