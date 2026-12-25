@@ -43,11 +43,22 @@ def read_prompt_file(path: Path) -> list[str]:
 
 
 def extract_ocr_solution(caption: str) -> str:
-    """Extract the quoted target text expected by genrm_ocr from an OCR prompt."""
+    """Extract the single double-quoted target text expected by genrm_ocr."""
+    if not isinstance(caption, str):
+        raise ValueError(f"OCR prompt must be a string with double-quoted target text, got: {caption!r}")
     parts = caption.split('"')
-    if len(parts) < 3 or not parts[1].strip():
-        raise ValueError(f"OCR prompt must contain non-empty double-quoted target text, got: {caption!r}")
+    if len(parts) != 3 or not parts[1].strip():
+        raise ValueError(f"OCR prompt must contain exactly one non-empty double-quoted target text, got: {caption!r}")
     return parts[1].strip()
+
+
+def resolve_data_source(data_source: str | None, *, ocr: bool) -> str:
+    """Resolve and validate the dataset data_source label."""
+    if data_source is not None:
+        if not isinstance(data_source, str) or not data_source.strip():
+            raise ValueError("--data-source must be a non-empty string when set.")
+        return data_source.strip()
+    return "flow_grpo/ocr" if ocr else DEFAULT_DATA_SOURCE
 
 
 def split_captions(
@@ -149,6 +160,10 @@ def main() -> None:
         parser.error(f"--min-spaces must be non-negative, got {args.min_spaces}")
     if args.num_proc <= 0:
         parser.error(f"--num-proc must be positive, got {args.num_proc}")
+    try:
+        data_source = resolve_data_source(args.data_source, ocr=args.ocr)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     train_size = args.train_size or None
     if args.input_dir:
@@ -176,7 +191,6 @@ def main() -> None:
         source_label = args.dataset
         split_strategy = "normalized, deduplicated, filtered, and seeded shuffle"
 
-    data_source = args.data_source or ("flow_grpo/ocr" if args.ocr else DEFAULT_DATA_SOURCE)
     train_dataset = build_split(
         train_captions,
         "train",
