@@ -85,6 +85,7 @@ algo/diffusion_opd.md
 algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
+algo/rl_kernel_zero_mismatch.md
 algo/performance.md
 ```
 

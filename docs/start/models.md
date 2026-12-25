@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -310,6 +310,7 @@ default to FSDP2. The synchronous V1 launcher supports VeOmni on Ascend with
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
 | Flow-GRPO (T2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh` | 8×GPU (TP=2) |
+| Flow-GRPO (T2VA LoRA, V1 sync, [RL-Kernel zero mismatch](../algo/rl_kernel_zero_mismatch.md)) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rlkernel.sh` | 8×GPU (TP=4) |
 | Flow-GRPO (T2VA LoRA, V1 sync, VeOmni) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh` | [6×A5 example (TP=2)](install_npu.md#minimax-h3-veomni-on-a5) |
 | Flow-GRPO (FL2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1.sh` | 8×GPU (TP=4) |
 | Flow-GRPO (Ref2VA LoRA, V1 sync) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1.sh` | 8×GPU (TP=2) |
