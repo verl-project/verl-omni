@@ -1,22 +1,6 @@
 #!/usr/bin/env bash
 # Cosmos3-Nano (16B) first-frame I2V LoRA FlowGRPO with VideoAlign reward (V1 synchronous trainer).
-#
-# Prerequisites:
-#   1. Download nvidia/Cosmos3-Nano (local dir containing text_tokenizer/, default:
-#      $WORKSPACE/models/Cosmos3-Nano) and KlingTeam/VideoReward.
-#      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
-#   2. Prepare first-frame I2V parquet splits:
-#        python3 examples/flowgrpo_trainer/data_process/cosmos3_i2v.py \
-#            --input-dir "$WORKSPACE/data/cosmos3_i2v_raw" \
-#            --output-dir "$WORKSPACE/data/cosmos3_i2v"
-#
-# Usage (4x GPU default matching the verified 60-step 4x B200 480x832 25f convergence run
-# at ~75.1 GiB peak VRAM and ~211.5 s/step; override HEIGHT=720 WIDTH=1280 for 720p, or set
-# FSDP_SIZE=4 RESHARD_AFTER_FORWARD=True PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True on 80 GB GPUs):
-#   MODEL_PATH=/path/to/Cosmos3-Nano \
-#   VIDEOALIGN_MODEL_PATH=/path/to/VideoReward/checkpoint-11352/model.pth \
-#   VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
-#       bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_i2v_videoalign_lora_v1.sh
+# See examples/flowgrpo_trainer/cosmos3/README.md for setup, data preparation, and overrides.
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}
