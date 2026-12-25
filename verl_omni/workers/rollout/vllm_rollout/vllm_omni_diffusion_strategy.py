@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import logging
 from argparse import Namespace
 from collections.abc import Mapping
@@ -39,7 +40,14 @@ from verl_omni.pipelines.rollout_media import (
 )
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest, _alias_values_match
 from verl_omni.utils.config import coerce_expert_parallel_size, resolve_lora_config
+from verl_omni.utils.trajectory_transport import (
+    PUBLISHED_TRAJECTORY,
+    TRAJECTORY_RECEIVER,
+    receive_trajectory,
+    trajectory_receiver,
+)
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl_omni.workers.rollout.base import get_rollout_world_size
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
 
@@ -220,6 +228,7 @@ class DiffusionStrategy(OmniStrategyBase):
     model_config_cls = DiffusionModelConfig
     # Set by prepare_engine_args from engine_kwargs.vllm_omni.diffusion_load_format.
     _pipeline_registry: type[VllmOmniPipelineBase] = VllmOmniPipelineBase
+    _supports_gpu_trajectory_publication = False
 
     def worker_extension_cls(self, device_type: str) -> str:
         if device_type == "npu":
@@ -350,6 +359,7 @@ class DiffusionStrategy(OmniStrategyBase):
             algorithm=self.server.model_config.algorithm,
         )
         self._validate_diffusers_backend(registry, pipeline_path)
+        self._supports_gpu_trajectory_publication = False
         # TODO (mike): read custom_pipeline from engine_args.
         if pipeline_path is not None:
             engine_args["custom_pipeline_args"] = {"pipeline_class": pipeline_path}
@@ -359,6 +369,9 @@ class DiffusionStrategy(OmniStrategyBase):
                 algorithm=self.server.model_config.algorithm,
             )
             step_execution = getattr(self.server.config, "step_execution", False)
+            self._supports_gpu_trajectory_publication = not step_execution and getattr(
+                pipeline_cls, "supports_gpu_trajectory_publication", False
+            )
             if (
                 pipeline_cls is not None
                 and not getattr(pipeline_cls, "supports_request_batch", False)
@@ -457,6 +470,7 @@ class DiffusionStrategy(OmniStrategyBase):
             io_spec = self._diffusion_io_spec()
             if io_spec is not None and (unknown := set(requested) - io_spec.artifacts.keys()):
                 raise ValueError(f"Diffusion request asks for undeclared artifacts: {sorted(unknown)}")
+        extra_args.pop(TRAJECTORY_RECEIVER, None)
         sampling_kwargs["extra_args"] = extra_args
         if lora_request is not None:
             sampling_kwargs["lora_request"] = lora_request
@@ -474,13 +488,37 @@ class DiffusionStrategy(OmniStrategyBase):
     ) -> Any:
         if priority != 0:
             raise ValueError("DiffusionStrategy does not support nonzero request priority")
-        return await self._collect_last_output(
+        receiver = None
+        if self._supports_gpu_trajectory_publication and get_rollout_world_size(self.server.config) == 1:
+            receiver = trajectory_receiver(self.server.config.trajectory_gpu_publish_max_bytes)
+            if receiver is not None:
+                params[-1].extra_args[TRAJECTORY_RECEIVER] = receiver
+        final = await self._collect_last_output(
             self.server.engine.generate(
                 prompt=prompt,
                 request_id=request_id,
                 sampling_params_list=params,
             )
         )
+        if final is None or receiver is None:
+            return final
+        metadata = final.multimodal_output.get("metadata")
+        if not isinstance(metadata, dict) or PUBLISHED_TRAJECTORY not in metadata:
+            return final
+        fields = await asyncio.to_thread(receive_trajectory, metadata[PUBLISHED_TRAJECTORY], receiver)
+        latents = fields.pop("all_latents", None)
+        rl = metadata.get("rl", {})
+        if (
+            latents is None
+            or final.trajectory_latents is not None
+            or not isinstance(rl, dict)
+            or any(name not in rl or rl[name] is not None for name in fields)
+        ):
+            raise ValueError("GPU trajectory publication conflicts with the inline rollout schema")
+        final.trajectory_latents = final.latents = latents
+        rl.update(fields)
+        metadata.pop(PUBLISHED_TRAJECTORY)
+        return final
 
     def _diffusion_io_spec(self) -> Optional[DiffusionIOSpec]:
         """Resolve the adapter's available named artifacts, independent of engine wire layout."""
