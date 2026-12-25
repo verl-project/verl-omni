@@ -623,6 +623,21 @@ def test_minimax_h3_native_pipeline_rejects_native_actor_with_mismatched_base_ro
         merge_model(config)
 
 
+def test_minimax_h3_native_pipeline_rejects_mismatched_actor_rope_theta(tmp_path):
+    config, model = _h3_pipeline_case(tmp_path)
+    source_config = read_json(Path(config.base_model) / "transformer/config.json")
+    source_config["model_type"] = source_config.pop("_class_name")
+    source_config["rope_theta"] = 5000.0
+    write_json(Path(config.hf_model_config_path) / "config.json", source_config)
+    expected = _h3_native_state(model)
+    rank_path = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    source_state = {f"dit.{key}": expected[key] for key in expected if key != "rope.inv_freq"}
+    torch.save(source_state, rank_path)
+
+    with pytest.raises(ValueError, match="rope.inv_freq conflicts with the actor config"):
+        merge_model(config)
+
+
 @pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
 def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture):
     from safetensors.torch import load_file

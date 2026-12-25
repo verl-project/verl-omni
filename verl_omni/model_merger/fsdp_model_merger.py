@@ -409,6 +409,11 @@ def _h3_native_source_schema(
         raise ValueError("MiniMax H3 native base is missing rope.inv_freq")
     if native_shapes["rope.inv_freq"] != (raw_source_config["rope_inv_freq_len"],):
         raise ValueError("MiniMax H3 native base rope.inv_freq shape does not match the actor config")
+    rope_len = raw_source_config["rope_inv_freq_len"]
+    rope_theta = float(raw_source_config.get("rope_theta", 10000.0))
+    expected_rope = 1.0 / (rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+    if not torch.equal(expected_rope, _read_weight(native_mapping, "rope.inv_freq")):
+        raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
     source_shapes = {key: shape for key, shape in native_shapes.items() if key != "rope.inv_freq"}
     iteration_config = {
         "num_attention_heads": raw_source_config.get("num_attention_heads"),
