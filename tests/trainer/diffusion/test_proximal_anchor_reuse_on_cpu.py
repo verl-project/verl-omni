@@ -31,10 +31,13 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.profiler import DistProfiler
 
 import verl_omni
+from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import reuse_proximal_anchor
+from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+from verl_omni.utils.config import validate_config
 from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss
@@ -215,13 +218,15 @@ def test_single_update_keeps_the_rollout_diagnostics(patched_engine):
     assert {key: value for key, value in reused.items() if key.startswith("rollout_corr/")} == expected
 
 
-def test_rollout_diagnostics_leave_out_rows_without_a_separate_forward(patched_engine):
-    _, ordinary, _ = _run_step(8)
+def test_rollout_diagnostics_match_the_ordinary_stage_on_the_leftover_rows(patched_engine):
+    config = _config()
+    ordinary = _rollouts(8)
+    ordinary = ordinary.union(_trainer(config, _ActorWorkerGroup(config))._compute_old_log_prob(ordinary))
+    expected = compute_rollout_corr_metrics_from_batch(ordinary[4:], bypass_mode=False)
+    assert expected["rollout_corr/logprob_abs_diff_max"] > 0
+
     _, reused, _ = _run_step(8, REUSE)
-    diagnostics = {key: value for key, value in reused.items() if key.startswith("rollout_corr/")}
-    assert diagnostics.keys() == {key for key in ordinary if key.startswith("rollout_corr/")}
-    # A zero-filled anchor would leave a gap as large as the rollout log-probs themselves.
-    assert diagnostics["rollout_corr/logprob_abs_diff_max"] <= ordinary["rollout_corr/logprob_abs_diff_max"]
+    assert {key: value for key, value in reused.items() if key.startswith("rollout_corr/")} == expected
 
 
 @pytest.mark.parametrize("dp_size", [1, 2, 4])
@@ -252,6 +257,10 @@ def test_reused_rows_are_each_rank_first_mini_batch(dp_size, updates):
         (["algorithm.rollout_correction.bypass_mode=true"], "bypass_mode"),
         (["algorithm.rollout_correction.rollout_is=sequence"], "rollout_is"),
         (["algorithm.rollout_correction.rollout_rs=seq_mean_k1"], "rollout_rs"),
+        (["actor_rollout_ref.actor.rollout_correction.bypass_mode=true"], "actor rollout_correction"),
+        (["actor_rollout_ref.actor.rollout_correction.rollout_is=sequence"], "actor rollout_correction"),
+        (["actor_rollout_ref.actor.rollout_correction.rollout_rs=seq_mean_k1"], "actor rollout_correction"),
+        (["trainer.use_v1=false"], "the V1 trainer"),
         (["algorithm.trainer_type=direct_preference"], "trainer_type=policy_gradient"),
         (["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"], "a loss that reads the old log-probs"),
     ],
@@ -260,6 +269,14 @@ def test_startup_names_the_unmet_requirement(overrides, missing):
     assert reuse_proximal_anchor(_config(*overrides)) is False
     with pytest.raises(ValueError, match=f"reuse_proximal_anchor=true requires .*{missing}"):
         reuse_proximal_anchor(_config(REUSE, *overrides))
+
+
+def test_legacy_trainer_refuses_reuse_before_ray(monkeypatch):
+    config = _config(REUSE)
+    validate_config(config)
+    monkeypatch.setattr(main_diffusion.ray, "is_initialized", lambda: pytest.fail("Ray was reached"))
+    with pytest.raises(ValueError, match="requires the V1 trainer"):
+        main_diffusion.run_diffusion(config)
 
 
 def test_dropout_in_the_training_forward_is_refused_before_the_update(patched_engine):

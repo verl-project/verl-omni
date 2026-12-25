@@ -662,7 +662,7 @@ omni_skip:
     action: cache
 
   # Recomputed old log-probs (policy gradient only); conflicts with
-  # algorithm.rollout_correction.bypass_mode.
+  # algorithm.rollout_correction.bypass_mode and trainer.reuse_proximal_anchor.
   old_log_prob:
 
     # Whether to enable this role.
