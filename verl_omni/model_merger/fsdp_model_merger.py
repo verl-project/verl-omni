@@ -394,8 +394,8 @@ def _h3_native_source_schema(
             raise ValueError(f"MiniMax H3 native source config is missing {field}")
     for name in (*_H3_SHARED_CONFIG_FIELDS, *_H3_CONFIG_RENAMES.values()):
         if name not in native_config:
-            if name == "norm_eps" and raw_source_config.get(name) is not None:
-                raise ValueError("MiniMax H3 native/base config is missing norm_eps")
+            if name in ("norm_eps", "qk_norm_eps", "final_norm_eps") and raw_source_config.get(name) is not None:
+                raise ValueError(f"MiniMax H3 native/base config is missing {name}")
             continue
         if _canonical_config_value(native_config.get(name)) != _canonical_config_value(raw_source_config.get(name)):
             raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
@@ -405,6 +405,8 @@ def _h3_native_source_schema(
         raise ValueError("MiniMax H3 native final_adaln_out_features mismatch")
     native_mapping = weight_files(native_root, "model.safetensors")
     native_shapes = _weight_shapes(native_mapping)
+    if "rope.inv_freq" not in native_shapes:
+        raise ValueError("MiniMax H3 native base is missing rope.inv_freq")
     source_shapes = {key: shape for key, shape in native_shapes.items() if key != "rope.inv_freq"}
     iteration_config = {
         "num_attention_heads": raw_source_config.get("num_attention_heads"),
@@ -793,6 +795,7 @@ class FSDPModelMerger(BaseModelMerger):
             target,
             self.config.base_model,
             adapter_name=self.config.adapter_name,
+            strip_dit_prefix=True,
         )
         # verl defaults missing task types to CAUSAL_LM when saving checkpoint metadata. That is
         # only right for omni actors, whose saved HF config is a transformers config.

@@ -567,6 +567,27 @@ def test_minimax_h3_native_pipeline_accepts_veomni_native_actor(tmp_path):
         torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
 
+def test_minimax_h3_native_pipeline_rejects_native_actor_without_base_rope(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    config, model = _h3_pipeline_case(tmp_path)
+    source_config = read_json(Path(config.base_model) / "transformer/config.json")
+    source_config["model_type"] = source_config.pop("_class_name")
+    write_json(Path(config.hf_model_config_path) / "config.json", source_config)
+    expected = _h3_native_state(model)
+    rank_path = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    source_state = {f"dit.{key}": expected[key] for key in expected if key != "rope.inv_freq"}
+    torch.save(source_state, rank_path)
+    transformer = Path(config.base_model) / "transformer"
+    for path in set(weight_files(transformer, "model.safetensors").values()):
+        weights = load_file(path)
+        weights.pop("rope.inv_freq", None)
+        save_file(weights, path)
+
+    with pytest.raises(ValueError, match="missing rope.inv_freq"):
+        merge_model(config)
+
+
 @pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
 def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture):
     from safetensors.torch import load_file

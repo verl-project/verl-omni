@@ -103,17 +103,23 @@ def run_cli(monkeypatch, arguments):
     runpy.run_module("verl_omni.model_merger", run_name="__main__")
 
 
-def test_peft_lora_key_strips_dit_prefix():
+def test_peft_lora_key_preserves_dit_by_default_and_strips_when_requested():
     assert (
         _to_peft_lora_key("dit.transformer_blocks.0.attn.to_q.lora_A.default.weight")
+        == "base_model.model.dit.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
+    assert (
+        _to_peft_lora_key("dit.transformer_blocks.0.attn.to_q.lora_A.default.weight", strip_dit_prefix=True)
         == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
     )
     assert (
-        _to_peft_lora_key("base_model.model.dit.transformer_blocks.0.attn.to_q.lora_B.default.weight")
+        _to_peft_lora_key(
+            "base_model.model.dit.transformer_blocks.0.attn.to_q.lora_B.default.weight", strip_dit_prefix=True
+        )
         == "base_model.model.transformer_blocks.0.attn.to_q.lora_B.weight"
     )
     assert (
-        _to_peft_lora_key("transformer_blocks.0.attn.to_q.lora_A.default.weight")
+        _to_peft_lora_key("transformer_blocks.0.attn.to_q.lora_A.default.weight", strip_dit_prefix=True)
         == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
     )
 

@@ -192,13 +192,17 @@ def _load_json(path: Path) -> dict:
         return json.load(f)
 
 
-def _to_peft_lora_key(key: str, adapter_name: str = "default") -> str:
+def _to_peft_lora_key(key: str, adapter_name: str = "default", *, strip_dit_prefix: bool = False) -> str:
     """Normalize an FSDP LoRA tensor name to PEFT ``adapter_model.safetensors`` format."""
     peft_key = _lora_checkpoint_key(key, adapter_name)
+    if strip_dit_prefix:
+        if peft_key.startswith("base_model.model."):
+            remainder = peft_key.removeprefix("base_model.model.")
+            return f"base_model.model.{remainder.removeprefix('dit.')}"
+        return f"base_model.model.{peft_key.removeprefix('dit.')}"
     if peft_key.startswith("base_model.model."):
-        remainder = peft_key.removeprefix("base_model.model.")
-        return f"base_model.model.{remainder.removeprefix('dit.')}"
-    return f"base_model.model.{peft_key.removeprefix('dit.')}"
+        return peft_key
+    return f"base_model.model.{peft_key}"
 
 
 def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -259,7 +263,7 @@ def _discover_fsdp_rank_paths(input_dir: Path, world_size: int) -> list[Path]:
 
 
 def _merge_fsdp_lora_tensors(
-    rank_paths: list[Path], adapter_name: str = "default"
+    rank_paths: list[Path], adapter_name: str = "default", *, strip_dit_prefix: bool = False
 ) -> tuple[OrderedDict[str, torch.Tensor], list[str]]:
     from verl_omni.model_merger.fsdp_model_merger import reconstruct_tensor
 
@@ -286,7 +290,7 @@ def _merge_fsdp_lora_tensors(
         shards = lora_shards.pop(key)
         merged = reconstruct_tensor(shards, tuple(shards[0].shape))
 
-        peft_key = _to_peft_lora_key(key, adapter_name)
+        peft_key = _to_peft_lora_key(key, adapter_name, strip_dit_prefix=strip_dit_prefix)
         module_key = peft_key.rsplit(".lora_", maxsplit=1)[0]
         target_parts = [part for part in module_key.split(".") if part != "base_layer"]
         target_module = ".".join(target_parts[-2:]) if target_parts[-1].isdigit() else target_parts[-1]
@@ -321,6 +325,7 @@ def export_fsdp_lora_adapter(
     base_model_name_or_path: str | None = None,
     *,
     adapter_name: str = "default",
+    strip_dit_prefix: bool = False,
 ) -> dict:
     """Export PEFT LoRA adapter weights from a verl FSDP checkpoint directory.
 
@@ -339,6 +344,8 @@ def export_fsdp_lora_adapter(
         base_model_name_or_path: Optional value to write into the PEFT
             ``adapter_config.json`` as ``base_model_name_or_path``.
         adapter_name: Registered adapter selected from the checkpoint.
+        strip_dit_prefix: Strip VeOmni's ``dit.`` module prefix when exporting to
+            the canonical transformer adapter layout.
 
     Returns:
         A summary dictionary with:
@@ -358,7 +365,7 @@ def export_fsdp_lora_adapter(
     print(f"Input directory: {input_dir}")
     print(f"Output: {output_dir}")
 
-    lora_params, target_modules = _merge_fsdp_lora_tensors(rank_paths, adapter_name)
+    lora_params, target_modules = _merge_fsdp_lora_tensors(rank_paths, adapter_name, strip_dit_prefix=strip_dit_prefix)
     peft_config = _build_peft_lora_config(lora_meta, target_modules, base_model_name_or_path)
 
     output_dir.mkdir(parents=True, exist_ok=True)
