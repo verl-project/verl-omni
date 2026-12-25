@@ -633,6 +633,11 @@ class OmniDirectPreferenceRayTrainer:
                 self._shutdown_dataloaders()
                 return
 
+        if self.global_steps < self.total_training_steps:
+            self._train_loop(tracking, current_epoch)
+        self._shutdown_dataloaders()
+
+    def _train_loop(self, tracking: Tracking, current_epoch: int) -> None:
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
         self.global_steps += 1
         last_val_metrics = None
@@ -752,9 +757,7 @@ class OmniDirectPreferenceRayTrainer:
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
-                    self._shutdown_dataloaders()
                     return
 
                 if hasattr(self.train_dataset, "on_batch_end"):
                     self.train_dataset.on_batch_end(batch=batch)
-        self._shutdown_dataloaders()

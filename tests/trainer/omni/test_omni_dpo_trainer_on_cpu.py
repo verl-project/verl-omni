@@ -94,7 +94,11 @@ class _IndexedModalityDataset(Dataset):
 
 
 def _run_dpo_batches(
-    checkpoint_dir: Path, resume_from: Path | None = None, *, group_by_modality: bool = True
+    checkpoint_dir: Path,
+    resume_from: Path | None = None,
+    *,
+    group_by_modality: bool = True,
+    total_training_steps: int | None = None,
 ) -> list[list[int]]:
     config = _make_config(
         data={"dataloader_num_workers": 0, "shuffle": True, "seed": 42},
@@ -105,10 +109,10 @@ def _run_dpo_batches(
             "experiment_name": "dpo_resume",
             "logger": [],
             "total_epochs": 2,
-            "total_training_steps": None,
+            "total_training_steps": total_training_steps,
             "val_before_train": False,
             "test_freq": -1,
-            "save_freq": 1 if resume_from is None else -1,
+            "save_freq": 1,
             "esi_redundant_time": 0,
             "default_local_dir": str(checkpoint_dir),
             "default_hdfs_dir": None,
@@ -149,9 +153,33 @@ def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int, group_by_mo
     assert uninterrupted[:5] != uninterrupted[5:]
 
     resumed = _run_dpo_batches(
-        tmp_path, resume_from=tmp_path / f"global_step_{step}", group_by_modality=group_by_modality
+        tmp_path / "resumed", resume_from=tmp_path / f"global_step_{step}", group_by_modality=group_by_modality
     )
     assert resumed == uninterrupted[step:]
+
+
+@pytest.mark.parametrize(
+    "step,limit",
+    [(3, 3), (5, 5), (5, 4)],
+    ids=["mid_epoch", "epoch_boundary", "lowered_limit"],
+)
+def test_dpo_resume_at_step_limit_skips_training(tmp_path: Path, step: int, limit: int) -> None:
+    _run_dpo_batches(tmp_path, total_training_steps=step)
+    checkpoint = tmp_path / f"global_step_{step}"
+    with patch.object(_IndexedModalityDataset, "__getitem__", side_effect=AssertionError("Unexpected sample read")):
+        resumed = _run_dpo_batches(tmp_path, resume_from=checkpoint, total_training_steps=limit)
+
+    assert resumed == []
+    assert not (tmp_path / f"global_step_{step + 1}").exists()
+
+
+def test_dpo_resume_with_raised_step_limit(tmp_path: Path) -> None:
+    uninterrupted = _run_dpo_batches(tmp_path / "reference", total_training_steps=6)
+    _run_dpo_batches(tmp_path, total_training_steps=5)
+    resumed = _run_dpo_batches(tmp_path, resume_from=tmp_path / "global_step_5", total_training_steps=6)
+
+    assert resumed == [uninterrupted[5]]
+    assert (tmp_path / "global_step_6" / "data.pt").exists()
 
 
 class TestOmniDirectPreferenceRayTrainerInit:
