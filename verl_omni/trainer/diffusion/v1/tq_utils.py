@@ -33,6 +33,8 @@ from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+_NAMED_AUDIO = MEDIA_ARTIFACT_FIELD_PREFIX + "audio"
+
 
 def diffusion_persisted_tq_fields(
     algorithm: Literal["policy_gradient", "direct_preference"],
@@ -172,6 +174,31 @@ def _stack_field(value: Any, padding: float = 0.0) -> torch.Tensor | None:
     return torch.as_tensor(value)
 
 
+def _restore_mixed_audio(data: TensorDict, keys: list[str], aliases: set[str], partition_id: str) -> None:
+    # TQ omits fields absent on any row. Reuse the named column when it was already fetched.
+    rows = {}
+    for field, aliased in ((_NAMED_AUDIO, True), ("audio", False)):
+        if field in data.keys():
+            rows.update(
+                (key, wave) for key, wave in zip(keys, data[field].unbind(), strict=True) if (key in aliases) == aliased
+            )
+            continue
+        subset = [key for key in keys if (key in aliases) == aliased]
+        values = tq.kv_batch_get(keys=subset, partition_id=partition_id, select_fields=[field])
+        if field not in values.keys():
+            if aliased:
+                raise ValueError(f"Missing aliased audio field {field!r}")
+            return
+        rows.update(zip(subset, values[field].unbind(), strict=True))
+
+    waves = [rows[key] for key in keys]
+    # CT waveforms vary on the last axis. Let the normal nested-tensor path pad them.
+    if all(wave.shape == waves[0].shape for wave in waves):
+        data["audio"] = torch.stack(waves)
+    else:
+        data["audio"] = torch.nested.as_nested_tensor(waves, layout=torch.strided)
+
+
 def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
@@ -192,12 +219,25 @@ def diffusion_tq_batch_to_dataproto(
     sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
     keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id
-
-    data = tq.kv_batch_get(
-        keys=keys,
-        partition_id=partition_id,
-        select_fields=select_fields,
+    aliases = (
+        {batch_meta.keys[i] for i in sort_idx if batch_meta.tags[i].get("audio_alias")}
+        if select_fields is None or "audio" in select_fields
+        else set()
     )
+    all_aliased = bool(aliases) and len(aliases) == len(keys)
+    physical = select_fields
+    if aliases and select_fields is not None:
+        physical = [field for field in select_fields if field != "audio"]
+        if all_aliased and _NAMED_AUDIO not in physical:
+            physical.append(_NAMED_AUDIO)
+
+    data = (
+        TensorDict({}, batch_size=len(keys))
+        if aliases and physical == []
+        else tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=physical)
+    )
+    if aliases and not all_aliased:
+        _restore_mixed_audio(data, keys, aliases, partition_id)
 
     batch_dict: dict[str, torch.Tensor] = {}
     non_tensor_batch: dict[str, Any] = {}
@@ -214,6 +254,13 @@ def diffusion_tq_batch_to_dataproto(
             batch_dict[field] = stacked
             continue
         non_tensor_batch[field] = _to_object_array(value)
+
+    if all_aliased:
+        if _NAMED_AUDIO not in batch_dict:
+            raise ValueError(f"Missing aliased audio field {_NAMED_AUDIO!r}")
+        batch_dict["audio"] = batch_dict[_NAMED_AUDIO]
+        if select_fields is not None and _NAMED_AUDIO not in select_fields:
+            del batch_dict[_NAMED_AUDIO]
 
     # Unpack extra_fields dict rows into top-level non_tensor_batch keys so the
     # diffusion compute path can read min/max_global_steps and reward_extra_info.

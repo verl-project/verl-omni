@@ -13,12 +13,11 @@
 # limitations under the License.
 """Generated media must reach scorers through both reward execution paths."""
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 from verl import DataProto
 
 from verl_omni.reward_loop.reward_manager import multi
@@ -59,7 +58,8 @@ def _data(monkeypatch, transport):
     else:
         payload = {**tensors, **non_tensors, "audio": audio, "extra_fields": [metadata]}
         monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda **kwargs: payload)
-        return tq_utils.diffusion_tq_batch_to_dataproto(SimpleNamespace(keys=["sample"], partition_id="train")), audio
+        meta = KVBatchMeta(keys=["sample"], tags=[{}], partition_id="train")
+        return tq_utils.diffusion_tq_batch_to_dataproto(meta), audio
     return DataProto.from_dict(tensors=tensors, non_tensors=non_tensors), audio
 
 
