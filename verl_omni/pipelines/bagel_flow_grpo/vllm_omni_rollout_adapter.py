@@ -33,6 +33,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
+from verl_omni.pipelines.bagel_flow_grpo.bagel_corl import route_actor_weight_for_und_replica
 from verl_omni.pipelines.bagel_flow_grpo.common import (
     BAGEL_FLOWGRPO_CFG_DEFAULTS,
     maybe_to_cpu,
@@ -122,6 +123,7 @@ class _BagelSchedulerAdapter:
         self._base_noise_level: float = 0.0
         self._base_return_logprobs: bool = True
         self._step_counter: int = 0
+        self._tp_divergence_reported: bool = False
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -137,7 +139,8 @@ class _BagelSchedulerAdapter:
         Args:
             sde_window: ``(begin, end_exclusive)`` step range where SDE
                 noise is injected and log-probs are recorded.  ``None``
-                disables windowing (legacy behavior: noise at every step).
+                disables windowing, i.e. ``noise_level`` applies to every
+                step (legacy flow_grpo behaviour).
             noise_level: SDE noise level to apply inside the window.
             return_logprobs: whether log-probs are requested at all
                 (overridden to ``False`` outside the window even when
@@ -173,15 +176,18 @@ class _BagelSchedulerAdapter:
         if self._sde_window is not None:
             begin, end = self._sde_window
             in_window = begin <= i < end
-            # Outside the SDE window, run deterministic ODE (noise_level=0)
-            # and skip log-prob recording (std_dev_t=0 → log(0)=-inf).
-            cur_noise_level = self._base_noise_level if in_window else 0.0
-            cur_return_logprobs = self._base_return_logprobs and in_window
-            kwargs = {
-                **kwargs,
-                "noise_level": cur_noise_level,
-                "return_logprobs": cur_return_logprobs,
-            }
+        else:
+            # No window: "noise on every step" is the legacy flow_grpo behaviour.
+            in_window = True
+        # Pass zero noise explicitly outside the SDE window.
+        cur_noise_level = self._base_noise_level if in_window else 0.0
+        # Deterministic steps have no log probability.
+        cur_return_logprobs = bool(self._base_return_logprobs and in_window and cur_noise_level > 0.0)
+        kwargs = {
+            **kwargs,
+            "noise_level": cur_noise_level,
+            "return_logprobs": cur_return_logprobs,
+        }
 
         sample_in = sample.unsqueeze(0)
         model_output_in = model_output.unsqueeze(0)
@@ -197,16 +203,38 @@ class _BagelSchedulerAdapter:
         )
         self._step_counter += 1
         prev_sample, log_prob = out[0], out[1]
+        if cur_noise_level > 0.0:
+            prev_sample = self._sync_tp_sample(prev_sample, i)
         prev_sample = prev_sample.squeeze(0)
         if log_prob is not None:
             log_prob = log_prob.reshape(())
         return _AdapterStepOutput(prev_sample=prev_sample, log_prob=log_prob)
+
+    def _sync_tp_sample(self, prev_sample: torch.Tensor, step: int) -> torch.Tensor:
+        """Synchronize the latent state across tensor-parallel ranks."""
+        tp_group = _tp_tensor_parallel_group()
+        if tp_group is None:
+            return prev_sample
+        if not self._tp_divergence_reported:
+            checksum = prev_sample.detach().double().sum().reshape(1)
+            checksums = tp_group.all_gather(checksum, dim=0)
+            if not torch.allclose(checksums, checksums[0].expand_as(checksums)):
+                self._tp_divergence_reported = True
+                logger.warning(
+                    "BagelPipelineWithLogProb: SDE sample diverged across TP ranks at step %d "
+                    "(per-rank checksums %s); broadcasting TP rank 0's sample.",
+                    step,
+                    checksums.tolist(),
+                )
+        prev_sample = prev_sample.contiguous()
+        return tp_group.broadcast(prev_sample, src=0)
 
 
 def _pick_sde_window(
     window_size: Optional[int],
     window_range: Optional[Any],
     seed: int,
+    num_denoise_steps: Optional[int] = None,
 ) -> Optional[tuple[int, int]]:
     """Pick a random contiguous window ``[begin, begin + window_size)``.
 
@@ -220,25 +248,75 @@ def _pick_sde_window(
         window_range: ``(low, high)`` inclusive range for the window
             start.  ``None`` defaults to ``[0, window_size)``.
         seed: Seed for the RNG.
+        num_denoise_steps: Total number of denoise steps the scheduler will
+            run (``len(timesteps)``).  When given, the window is clamped to
+            ``end_exclusive <= num_denoise_steps - 1`` so that the *terminal*
+            step (index ``num_denoise_steps - 1``, which lands on ``sigma == 0``)
+            always stays outside the window.  Noise injected on that step is
+            never removed again -- there is no later step to undo it -- so it
+            would be baked into the decoded image.
 
     Returns:
         ``(begin, end_exclusive)`` or ``None`` if windowing is disabled.
+
+    Note:
+        ``window_range`` is expressed in *step indices*, but the number of
+        denoise steps is ``num_inference_steps - 1``.  A range that fits the
+        advertised ``num_inference_steps`` can therefore overrun the real
+        schedule once the step count drops (e.g. the 1-GPU recipe branch uses
+        ``num_inference_steps=4``, i.e. 3 denoise steps, against the default
+        ``[0, 7]``).  Left unclamped, a window past the last step applies noise
+        and records log-probs on *no* step at all, which silently empties the
+        GEN trajectory instead of failing.
     """
     if window_size is None or int(window_size) <= 0:
         return None
-    if window_range is None:
-        return (0, int(window_size))
 
-    low = int(window_range[0])
-    high = int(window_range[1])
-    high_inclusive = high - int(window_size)
+    size = int(window_size)
+    if num_denoise_steps is not None:
+        if int(num_denoise_steps) < 2:
+            raise ValueError("A noisy window requires at least two denoising steps")
+        size = min(size, int(num_denoise_steps) - 1)
+
+    if window_range is None:
+        low, high = 0, size
+    else:
+        low, high = max(0, int(window_range[0])), max(0, int(window_range[1]))
+
+    high_inclusive = high - size
+    if num_denoise_steps is not None:
+        last_clean_begin = max(int(num_denoise_steps) - 1 - size, 0)
+        high_inclusive = min(high_inclusive, last_clean_begin)
+        low = min(low, last_clean_begin)
+
     if high_inclusive < low:
         # Window doesn't fit; clamp to the lowest valid begin.
-        return (low, low + int(window_size))
+        return (low, low + size)
 
     rng = random.Random(seed)
     begin = rng.randint(low, high_inclusive)
-    return (begin, begin + int(window_size))
+    return (begin, begin + size)
+
+
+def _tp_tensor_parallel_group():
+    """Return vLLM's TP group when the engine runs with TP > 1, else ``None``."""
+    from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+    from vllm.distributed.parallel_state import model_parallel_is_initialized
+
+    if not model_parallel_is_initialized() or get_tensor_model_parallel_world_size() <= 1:
+        return None
+    return get_tp_group()
+
+
+def _tp_shared_sde_window(sde_window: tuple[int, int]) -> tuple[int, int]:
+    """Share the SDE window across tensor-parallel ranks."""
+    tp_group = _tp_tensor_parallel_group()
+    if tp_group is None:
+        return sde_window
+    window = torch.tensor(sde_window, dtype=torch.int64, device=tp_group.device)
+    window = tp_group.broadcast(window, src=0)
+    begin, end = window.tolist()
+    return (int(begin), int(end))
 
 
 @VllmOmniPipelineBase.register("OmniBagelForConditionalGeneration", algorithm="flow_grpo")
@@ -270,18 +348,23 @@ class BagelPipelineWithLogProb(BagelPipeline):
         Other weights (initial checkpoint load) defer to the parent.
         """
         actor_weights: list[tuple[str, torch.Tensor]] = []
+        und_head_weights: list[tuple[str, torch.Tensor]] = []
         checkpoint_weights: list[tuple[str, torch.Tensor]] = []
         for name, tensor in weights:
-            if name.startswith("transformer."):
-                actor_weights.append((f"model.{name[len('transformer.') :]}", tensor))
+            routed = route_actor_weight_for_und_replica(name)
+            if routed is not None and routed.startswith("lm_head."):
+                und_head_weights.append((routed, tensor))
+            elif routed is not None:
+                actor_weights.append((routed, tensor))
             else:
                 checkpoint_weights.append((name, tensor))
 
         loaded: set[str] = set()
         if checkpoint_weights:
             loaded |= super().load_weights(checkpoint_weights)
-        if actor_weights:
-            loaded |= self.language_model.load_weights(actor_weights)
+        for group in (actor_weights, und_head_weights):
+            if group:
+                loaded.update(self.language_model.load_weights(group))
         return loaded
 
     def _decode_token_prompt(self, token_ids: Any, *, native: bool = False) -> str | None:
@@ -326,35 +409,44 @@ class BagelPipelineWithLogProb(BagelPipeline):
             self._final_image_latent = latent
         return super()._decode_image_from_latent(bagel, vae, latent, image_shape)
 
-    def forward(self, req: OmniDiffusionRequest) -> DiffusionOutput:
-        self._ensure_bagel_prompt_text(req)
-
-        # Force trajectory recording on for RL
-        req.sampling_params.return_trajectory_latents = True
-
+    def _prepare_sde_schedule(
+        self, req: OmniDiffusionRequest
+    ) -> tuple[Optional[tuple[int, int]], float, bool, Any, Any, int]:
         extra_args = req.sampling_params.extra_args
-
-        # Apply CFG defaults so rollout and training log-prob recomputation match.
         for k, v in BAGEL_FLOWGRPO_CFG_DEFAULTS.items():
             extra_args.setdefault(k, v)
         if isinstance(extra_args.get("cfg_interval"), list):
             extra_args["cfg_interval"] = tuple(extra_args["cfg_interval"])
-
-        # Pick SDE window: noise and log-prob recording only inside this range.
         logprobs = bool(extra_args.get("logprobs", True))
         noise_level = float(extra_args.get("noise_level", 0.0))
         sde_window_size = extra_args.get("sde_window_size", None)
         sde_window_range = extra_args.get("sde_window_range", None)
         if isinstance(sde_window_range, list):
             sde_window_range = tuple(sde_window_range)
-
+        assert req.sampling_params.num_inference_steps is not None, "num_inference_steps must be set for RL rollouts"
+        setup_bagel_sigmas(self.scheduler._inner, int(req.sampling_params.num_inference_steps))
+        num_denoise_steps = len(self.scheduler._inner.timesteps)
         sde_window: Optional[tuple[int, int]] = None
-        if sde_window_size and noise_level > 0.0:
-            sde_window = _pick_sde_window(
-                window_size=int(sde_window_size),
-                window_range=sde_window_range,
-                seed=int(os.environ["LOCAL_RANK"]),
+        if sde_window_size is not None and int(sde_window_size) <= 0:
+            raise ValueError("sde_window_size must be positive")
+        if sde_window_size is not None and noise_level > 0.0:
+            sde_window = _tp_shared_sde_window(
+                _pick_sde_window(
+                    window_size=int(sde_window_size),
+                    window_range=sde_window_range,
+                    seed=int(os.environ["LOCAL_RANK"]),
+                    num_denoise_steps=num_denoise_steps,
+                )
             )
+        return sde_window, noise_level, logprobs, sde_window_size, sde_window_range, num_denoise_steps
+
+    def forward(self, req: OmniDiffusionRequest) -> DiffusionOutput:
+        self._ensure_bagel_prompt_text(req)
+        req.sampling_params.return_trajectory_latents = True
+        extra_args = req.sampling_params.extra_args
+        sde_window, noise_level, logprobs, sde_window_size, sde_window_range, num_denoise_steps = (
+            self._prepare_sde_schedule(req)
+        )
 
         # Pass scheduler kwargs; _BagelSchedulerAdapter overrides noise_level
         # and return_logprobs per-step based on the SDE window.
@@ -363,17 +455,15 @@ class BagelPipelineWithLogProb(BagelPipeline):
         # BAGEL FlowGRPO compares quadratic log-prob terms only.
         self.scheduler_kwargs["include_logprob_normalizer"] = False
 
-        # Per-request scheduler setup matching training-side sigma schedule.
-        assert req.sampling_params.num_inference_steps is not None, "num_inference_steps must be set for RL rollouts"
-        bagel_num_timesteps = int(req.sampling_params.num_inference_steps)
-        setup_bagel_sigmas(self.scheduler._inner, bagel_num_timesteps)
-
         # Reset adapter state *after* set_timesteps so inner step_index is None.
         self.scheduler.begin_forward(
             sde_window=sde_window,
             noise_level=noise_level,
             return_logprobs=logprobs,
         )
+
+        if noise_level > 0.0 and sde_window is None:
+            logger.warning("No SDE window configured. Noise will affect every denoising step.")
 
         # vllm-omni >= 0.24 (#4509) matches official BAGEL: n schedule points, n-1 denoise steps.
         self._final_image_latent = None
@@ -395,7 +485,10 @@ class BagelPipelineWithLogProb(BagelPipeline):
             if traj_timesteps is not None:
                 traj_timesteps = traj_timesteps[begin:end]
             if traj_log_probs is not None:
-                traj_log_probs = traj_log_probs[begin:end]
+                _n_logp = int(traj_log_probs.shape[0]) if hasattr(traj_log_probs, "shape") else len(traj_log_probs)
+                if _n_logp > (end - begin):
+                    # Latents and timesteps span the full trajectory. Log probabilities cover only the SDE window.
+                    traj_log_probs = traj_log_probs[begin:end]
 
         # BAGEL trajectories are time-major; add a batch axis for training consumers.
         if traj_latents is not None:
