@@ -25,7 +25,18 @@ from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 from verl.utils.config import omega_conf_to_dataclass
 
 _MISSING = object()
-_POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_ENV)
+_POLICY_ENV_KEYS = (
+    "VERL_FULL_DETERMINISM",
+    "PYTHONHASHSEED",
+    "FLASH_ATTENTION_DETERMINISTIC",
+    "VEOMNI_DETERMINISM_STRICT",
+    *BATCH_INVARIANT_ENV,
+)
+_UNIFIED_DETERMINISM_ENV = {
+    "VERL_FULL_DETERMINISM": "1",
+    "FLASH_ATTENTION_DETERMINISTIC": "1",
+    "VEOMNI_DETERMINISM_STRICT": "1",
+}
 
 
 def _policy(config: Any):
@@ -189,6 +200,36 @@ def prepare_determinism(config: Any) -> bool:
     _check_seed_conflicts(nodes, policy.seed)
     _apply_seed_policy(nodes, policy.seed)
     return True
+
+
+def determinism_env_vars(config: Any, seed: int) -> dict[str, str]:
+    """Return env vars to export before Ray init; unified policy adds strict/VeOmni keys."""
+    env_vars = {"VERL_FULL_DETERMINISM": "1", "PYTHONHASHSEED": str(seed)}
+    if _policy(config) is not None:
+        env_vars.update(_UNIFIED_DETERMINISM_ENV)
+    return env_vars
+
+
+def merge_determinism_runtime_env(config: Any, runtime_env: Any) -> Any:
+    """Merge unified-policy env vars that Ray's runtime_env omits, preserving user keys."""
+    if _policy(config) is None or not hasattr(runtime_env, "get"):
+        return runtime_env
+    missing_key = object()
+    env_vars = runtime_env.get("env_vars", missing_key)
+    if env_vars is None:
+        return runtime_env
+    existing = env_vars if env_vars is not missing_key else {}
+    updates = {key: _UNIFIED_DETERMINISM_ENV[key] for key in _UNIFIED_DETERMINISM_ENV if key not in existing}
+    seed = os.environ.get("PYTHONHASHSEED")
+    if seed is not None and "PYTHONHASHSEED" not in existing:
+        updates["PYTHONHASHSEED"] = seed
+    if not updates:
+        return runtime_env
+    if env_vars is missing_key and OmegaConf.is_config(runtime_env):
+        with open_dict(runtime_env):
+            runtime_env["env_vars"] = updates
+        return runtime_env
+    return OmegaConf.merge(runtime_env, {"env_vars": updates})
 
 
 def validate_determinism_runtime_env(config: Any, runtime_env: Any) -> None:

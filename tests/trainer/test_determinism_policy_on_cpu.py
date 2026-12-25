@@ -25,7 +25,14 @@ from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 from verl_omni.utils.determinism import prepare_determinism
 
 _ROOT = Path(__file__).resolve().parents[2]
-_DETERMINISM_ENV = (*BATCH_INVARIANT_ENV, "VERL_FULL_DETERMINISM", "PYTHONHASHSEED", "VERL_SEED")
+_DETERMINISM_ENV = (
+    *BATCH_INVARIANT_ENV,
+    "VERL_FULL_DETERMINISM",
+    "PYTHONHASHSEED",
+    "VERL_SEED",
+    "FLASH_ATTENTION_DETERMINISTIC",
+    "VEOMNI_DETERMINISM_STRICT",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -242,6 +249,8 @@ def test_v1_entrypoint_enforces_policy_runtime_env_and_preserves_user_keys(monke
     assert env_vars["OMP_NUM_THREADS"] == "2"
     assert env_vars["VERL_FULL_DETERMINISM"] == "1"
     assert env_vars["PYTHONHASHSEED"] == "314"
+    assert env_vars["FLASH_ATTENTION_DETERMINISTIC"] == "1"
+    assert env_vars["VEOMNI_DETERMINISM_STRICT"] == "1"
     assert "VERL_SEED" not in env_vars
 
 
@@ -249,6 +258,13 @@ def test_v1_entrypoint_rejects_policy_runtime_env_override(monkeypatch):
     config = _v1_runtime_env_config({"VERL_FULL_DETERMINISM": "0", "OMP_NUM_THREADS": "2"})
 
     with pytest.raises(ValueError, match="VERL_FULL_DETERMINISM"):
+        _run_v1_for_ray_init(monkeypatch, config)
+
+
+def test_v1_entrypoint_rejects_veomni_strict_override(monkeypatch):
+    config = _v1_runtime_env_config({"VEOMNI_DETERMINISM_STRICT": "0", "OMP_NUM_THREADS": "2"})
+
+    with pytest.raises(ValueError, match="VEOMNI_DETERMINISM_STRICT"):
         _run_v1_for_ray_init(monkeypatch, config)
 
 
@@ -300,6 +316,7 @@ def test_real_config_exports_determinism_env_to_ray_runtime(
     )
 
     from verl_omni.utils.config import export_full_determinism_env
+    from verl_omni.utils.determinism import merge_determinism_runtime_env
 
     config = OmegaConf.load(_ROOT / config_path)
     config.trainer.determinism.enable = True
@@ -316,11 +333,13 @@ def test_real_config_exports_determinism_env_to_ray_runtime(
         export_batch_invariant_env()
     else:
         assert "critic" not in config
-    runtime_env = get_ppo_ray_runtime_env()
+    runtime_env = merge_determinism_runtime_env(config, get_ppo_ray_runtime_env())
     env_vars = runtime_env["env_vars"]
 
     assert env_vars["VERL_FULL_DETERMINISM"] == "1"
     assert env_vars["PYTHONHASHSEED"] == "314"
+    assert env_vars["FLASH_ATTENTION_DETERMINISTIC"] == "1"
+    assert env_vars["VEOMNI_DETERMINISM_STRICT"] == "1"
     assert "VERL_SEED" not in env_vars
     if expects_batch_invariant:
         assert env_vars["VLLM_BATCH_INVARIANT"] == "1"

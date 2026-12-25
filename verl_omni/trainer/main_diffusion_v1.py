@@ -32,6 +32,7 @@ from verl.utils.import_utils import load_class_from_fqn
 
 from verl_omni.utils.config import export_full_determinism_env, validate_config
 from verl_omni.utils.determinism import (
+    merge_determinism_runtime_env,
     prepare_determinism,
     validate_determinism_runtime_env,
 )
@@ -119,6 +120,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     )
     if config.transfer_queue.enable:
         runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
+    runtime_env = merge_determinism_runtime_env(config, runtime_env)
     validate_determinism_runtime_env(config, runtime_env)
     if not ray.is_initialized():
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})

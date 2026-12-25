@@ -179,7 +179,7 @@ class VeOmniDiffusionEngine(BaseEngine):
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
 
-        supported_attention = ("eager", "flash_attention_2_hub", "flash_attention_3_hub")
+        supported_attention = ("eager", "veomni_eager", "flash_attention_2_hub", "flash_attention_3_hub")
         if self.engine_config.attn_implementation not in supported_attention:
             raise ValueError(
                 f"veomni_config.attn_implementation={self.engine_config.attn_implementation!r} is not supported "

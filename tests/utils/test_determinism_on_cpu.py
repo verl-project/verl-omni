@@ -25,6 +25,7 @@ from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
 from verl_omni.utils.determinism import (
     determinism_generator,
+    merge_determinism_runtime_env,
     prepare_determinism,
     validate_determinism_runtime_env,
 )
@@ -73,7 +74,14 @@ def _config(*, enable=True, seed=42, rollout_seed=42, data_seed=None):
 
 @pytest.fixture(autouse=True)
 def _clear_determinism_env(monkeypatch):
-    for name in (*BATCH_INVARIANT_ENV, "VERL_FULL_DETERMINISM", "PYTHONHASHSEED", "VERL_SEED"):
+    for name in (
+        *BATCH_INVARIANT_ENV,
+        "VERL_FULL_DETERMINISM",
+        "PYTHONHASHSEED",
+        "VERL_SEED",
+        "FLASH_ATTENTION_DETERMINISTIC",
+        "VEOMNI_DETERMINISM_STRICT",
+    ):
         monkeypatch.setenv(name, "original")
         monkeypatch.delenv(name, raising=False)
 
@@ -121,6 +129,72 @@ def test_enabled_switch_leaves_env_export_to_component_flags():
     assert "VLLM_BATCH_INVARIANT" not in os.environ
     assert "PYTHONHASHSEED" not in os.environ
     assert "VERL_SEED" not in os.environ
+    assert "FLASH_ATTENTION_DETERMINISTIC" not in os.environ
+    assert "VEOMNI_DETERMINISM_STRICT" not in os.environ
+
+
+def test_enabled_switch_exports_veomni_determinism_env():
+    from verl_omni.utils.config import export_full_determinism_env
+
+    config = _config(seed=314)
+    prepare_determinism(config)
+
+    assert export_full_determinism_env(config) is True
+    assert os.environ["FLASH_ATTENTION_DETERMINISTIC"] == "1"
+    assert os.environ["VEOMNI_DETERMINISM_STRICT"] == "1"
+
+    runtime_env = OmegaConf.create(
+        {
+            "env_vars": {
+                "OMP_NUM_THREADS": "2",
+                "VERL_FULL_DETERMINISM": "1",
+                "PYTHONHASHSEED": "314",
+                "FLASH_ATTENTION_DETERMINISTIC": "1",
+            }
+        }
+    )
+    runtime_env = merge_determinism_runtime_env(config, runtime_env)
+    validate_determinism_runtime_env(config, runtime_env)
+
+    assert runtime_env.env_vars["OMP_NUM_THREADS"] == "2"
+    assert runtime_env.env_vars["VEOMNI_DETERMINISM_STRICT"] == "1"
+
+
+def test_runtime_env_merge_ignores_batch_invariant_env(monkeypatch):
+    from verl_omni.utils.config import export_full_determinism_env
+
+    config = _config(seed=314)
+    prepare_determinism(config)
+    export_full_determinism_env(config)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+
+    runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+    runtime_env = merge_determinism_runtime_env(config, runtime_env)
+
+    assert runtime_env.env_vars["OMP_NUM_THREADS"] == "2"
+    assert runtime_env.env_vars["FLASH_ATTENTION_DETERMINISTIC"] == "1"
+    assert runtime_env.env_vars["VEOMNI_DETERMINISM_STRICT"] == "1"
+    assert "VLLM_BATCH_INVARIANT" not in runtime_env.env_vars
+
+
+def test_runtime_env_merge_is_noop_when_policy_disabled():
+    config = _config(enable=False)
+    runtime_env = OmegaConf.create({"env_vars": {"OMP_NUM_THREADS": "2"}})
+
+    assert merge_determinism_runtime_env(config, runtime_env) is runtime_env
+
+
+def test_component_determinism_export_keeps_veomni_env_local():
+    from verl_omni.utils.config import export_full_determinism_env
+
+    config = _config(enable=False, rollout_seed=7)
+    config.actor_rollout_ref.rollout.full_determinism = True
+
+    assert export_full_determinism_env(config) is True
+    assert os.environ["VERL_FULL_DETERMINISM"] == "1"
+    assert os.environ["PYTHONHASHSEED"] == "7"
+    assert "FLASH_ATTENTION_DETERMINISTIC" not in os.environ
+    assert "VEOMNI_DETERMINISM_STRICT" not in os.environ
 
 
 @pytest.mark.parametrize("seed", [None, True, 1.5, -1, 2**32, 2**63 - 1])

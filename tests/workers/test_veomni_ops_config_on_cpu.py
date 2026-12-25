@@ -470,6 +470,14 @@ def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engi
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
 
 
+@pytest.mark.parametrize("requested", ["eager", "veomni_eager"])
+def test_build_ops_config_accepts_eager_attention_backends(monkeypatch, diffusion_engine_cls, requested):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation=requested)
+    assert engine._build_ops_config().attn_implementation == requested
+
+
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
     """Check the smoke script's configuration even in CPU jobs without VeOmni."""
     init = MagicMock()
