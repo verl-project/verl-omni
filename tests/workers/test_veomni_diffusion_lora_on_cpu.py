@@ -401,11 +401,28 @@ def test_validation_rejects_gaussian_init():
         veomni_lora_utils._validate_veomni_lora_support(_model_config(lora_init_weights="gaussian"))
 
 
-def test_validation_ignores_init_when_loading_an_adapter():
+def test_validation_ignores_init_when_loading_an_adapter(tmp_path):
     """Loaded adapter weights replace the initialization, including the gaussian default."""
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(str(tmp_path))
     veomni_lora_utils._validate_veomni_lora_support(
-        _model_config(lora_init_weights="gaussian", lora_adapter_path="/tmp/adapter")
+        _model_config(lora_init_weights="gaussian", lora_adapter_path=str(tmp_path))
     )
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"bias": "lora_only"},
+        {"use_rslora": True},
+        {"rank_pattern": {"to_q": 2}},
+        {"alpha_pattern": {"to_q": 16}},
+        {"lora_alpha": 12.5},
+    ],
+)
+def test_validation_rejects_an_adapter_the_export_would_change(tmp_path, setting):
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"], **setting).save_pretrained(str(tmp_path))
+    with pytest.raises(NotImplementedError, match=next(iter(setting))):
+        veomni_lora_utils._validate_veomni_lora_support(_model_config(lora_adapter_path=str(tmp_path)))
 
 
 def test_build_rejects_moe_expert_lora():
