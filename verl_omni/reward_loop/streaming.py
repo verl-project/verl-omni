@@ -16,9 +16,13 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 
 import numpy as np
+import ray
+from ray.actor import ActorHandle
+from ray.exceptions import RayActorError
 from verl.protocol import DataProto
 
 from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
@@ -28,6 +32,55 @@ from verl_omni.workers.config.reward import StreamingRewardConfig
 from .replica_dispatch import dispatch_reward_groups
 
 __all__ = ["AsyncRewardClient", "create_async_reward_client", "merge_reward_outputs"]
+
+
+@dataclass
+class _RewardReplica:
+    worker: ActorHandle
+    is_local: bool = False
+    pending: int = 0
+
+    async def discover_locality(self, source_node: str) -> None:
+        try:
+            async with asyncio.timeout(1.0):
+                self.is_local = await self.worker.get_score_node_id.remote() == source_node
+        except (RayActorError, TimeoutError):
+            self.is_local = False
+
+    def priority(self) -> tuple[int, bool]:
+        return self.pending, not self.is_local
+
+
+class _LocalRewardRouter:
+    """Prefer local replicas among workers with the same outstanding work from this agent."""
+
+    def __init__(self, handles: dict[str, tuple[ActorHandle, ...]]):
+        self._groups = {name: [_RewardReplica(worker) for worker in workers] for name, workers in handles.items()}
+
+    async def discover(self) -> None:
+        source_node = ray.get_runtime_context().get_node_id()
+        await asyncio.gather(
+            *(
+                replica.discover_locality(source_node)
+                for replicas in self._groups.values()
+                if len(replicas) > 1
+                for replica in replicas
+            )
+        )
+
+    @contextmanager
+    def reserve(self):
+        selected = {}
+        for name, replicas in self._groups.items():
+            best = min(replica.priority() for replica in replicas)
+            selected[name] = random.choice([replica for replica in replicas if replica.priority() == best])
+        for replica in selected.values():
+            replica.pending += 1
+        try:
+            yield {name: (replica.worker,) for name, replica in selected.items()}
+        finally:
+            for replica in selected.values():
+                replica.pending -= 1
 
 
 def merge_reward_outputs(outputs: list[dict]) -> dict:
@@ -55,6 +108,7 @@ def create_async_reward_client(
     if isinstance(handles, list):
         return AsyncRewardClient(lambda data: random.choice(handles).compute_score.remote(data))
 
+    router = _LocalRewardRouter(handles) if config.prefer_local_workers else None
     retained = None
     if config.extra_fields is not None:
         retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
@@ -70,18 +124,31 @@ def create_async_reward_client(
                 non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array([projected], dtype=object)},
                 meta_info=data.meta_info,
             )
-        selected = {name: (random.choice(workers),) for name, workers in handles.items()}
-        outputs = await dispatch_reward_groups(data, selected, {})
+        selection = (
+            nullcontext({name: (random.choice(workers),) for name, workers in handles.items()})
+            if router is None
+            else router.reserve()
+        )
+        with selection as selected:
+            outputs = await dispatch_reward_groups(data, selected, {})
         return merge_reward_outputs([values[0] for values in outputs.values()])
 
-    return AsyncRewardClient(score, config)
+    return AsyncRewardClient(score, config, discover_locality=router.discover if router else None)
 
 
 class AsyncRewardClient:
     """Track in-flight scores for one agent worker."""
 
-    def __init__(self, score: Callable[[DataProto], Awaitable[dict]], config: StreamingRewardConfig | None = None):
+    def __init__(
+        self,
+        score: Callable[[DataProto], Awaitable[dict]],
+        config: StreamingRewardConfig | None = None,
+        *,
+        discover_locality: Callable[[], Awaitable[None]] | None = None,
+    ):
         self._score = score
+        self._discover_locality = discover_locality
+        self._discovery: asyncio.Future[None] | None = None
         self._timeout = config.timeout if config is not None else None
         self._slots = asyncio.Semaphore(config.max_inflight) if config is not None else None
         self._pending = set()
@@ -110,6 +177,13 @@ class AsyncRewardClient:
         if self._closed:
             raise RuntimeError("Streaming reward admission is closed")
         async with asyncio.timeout(self._timeout):
+            if self._discover_locality is not None:
+                if self._discovery is None:
+                    self._discovery = asyncio.ensure_future(self._discover_locality())
+                # A cancelled sample must leave discovery available to its peers.
+                await asyncio.shield(self._discovery)
+                if self._closed:
+                    raise RuntimeError("Streaming reward admission is closed")
             task = asyncio.create_task(self._score(data))
             self._pending.add(task)
             try:
@@ -120,4 +194,8 @@ class AsyncRewardClient:
     async def close(self) -> None:
         """Stop accepting samples and wait for pending scores."""
         self._closed = True
-        await await_owned(asyncio.gather(*self._pending, return_exceptions=True))
+        pending = list(self._pending)
+        if self._discovery is not None:
+            self._discovery.cancel()
+            pending.append(self._discovery)
+        await await_owned(asyncio.gather(*pending, return_exceptions=True))
