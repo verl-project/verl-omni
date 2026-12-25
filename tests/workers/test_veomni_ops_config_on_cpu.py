@@ -505,6 +505,7 @@ def test_build_ops_config_gates_veomni_eager_on_veomni_version(
         ("not-a-version", False),
         (None, False),
         ("", False),
+        ("0." + "9" * 5000, False),
     ],
 )
 def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
