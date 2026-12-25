@@ -20,6 +20,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
+from verl.utils.metric import AggregationType, Metric
 
 from verl_omni.workers.engine.fsdp import diffusers_impl
 
@@ -195,3 +196,33 @@ def test_inference_without_loss_preserves_outputs(engine_case):
     assert output["metrics"] == {}
     assert observed.backward_calls == 0
     assert engine.module.weight.grad is None
+
+
+def test_batch_postprocess_preserves_deferred_scalar_values_and_aggregation():
+    engine = object.__new__(diffusers_impl.PPODiffusersFSDPEngine)
+    output = engine.postprocess_batch_func(
+        output_lst=[
+            {
+                "loss": [torch.tensor(1.25), torch.tensor(-2.0)],
+                "metrics": [
+                    {"actor/ratio_mean": torch.tensor(0.75), "kl_coef": 0.1},
+                    {"actor/ratio_mean": torch.tensor(1.5), "kl_coef": 0.1},
+                ],
+            },
+            {
+                "loss": [torch.tensor(4.0)],
+                "metrics": [{"actor/ratio_mean": torch.tensor(1.125), "kl_coef": 0.1}],
+            },
+        ],
+        indices=None,
+        data=TensorDict(),
+    )
+
+    assert output["loss"] == [[1.25, -2.0], [4.0]]
+    metrics = output["metrics"]
+    ratio_mean = metrics["actor/ratio_mean"]
+    assert isinstance(ratio_mean, Metric)
+    assert ratio_mean.aggregation is AggregationType.MEAN
+    assert ratio_mean.values == [0.75, 1.5, 1.125]
+    assert metrics["kl_coef"] == [0.1, 0.1, 0.1]
+    assert Metric.aggregate_dp([ratio_mean, ratio_mean]) == pytest.approx(1.125)

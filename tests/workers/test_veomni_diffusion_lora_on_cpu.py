@@ -132,6 +132,27 @@ def test_veomni_really_matches_nothing_for_all_linear():
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("lora_rank", [0, 4])
+@pytest.mark.parametrize("base_sync_done", [False, True])
+def test_offload_skips_full_load_only_for_adapter_sync(monkeypatch, lora_rank, base_sync_done):
+    module = _lora_module() if lora_rank else _ToyTransformer()
+    engine = make_veomni_engine(module, lora_rank=lora_rank, target_modules=["to_q", "to_k"])
+    expected, config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+    veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_not_called()
+
+    engine._is_offload_param = True
+    params, offloaded_config = export_veomni_params(engine, monkeypatch, base_sync_done=base_sync_done)
+
+    if lora_rank and base_sync_done:
+        veomni_impl.load_model_to_gpu.assert_not_called()
+    else:
+        veomni_impl.load_model_to_gpu.assert_called_once_with(module, torch.device("cpu"))
+    veomni_impl.offload_model_to_cpu.assert_called_once_with(module)
+    assert offloaded_config == config
+    torch.testing.assert_close(params, expected, rtol=0, atol=0)
+
+
 def test_adapter_sync_exports_peft_formatted_lora_tensors(monkeypatch):
     engine = make_veomni_engine(_lora_module(), lora_rank=4, target_modules=["to_q", "to_k"])
 
@@ -380,11 +401,28 @@ def test_validation_rejects_gaussian_init():
         veomni_lora_utils._validate_veomni_lora_support(_model_config(lora_init_weights="gaussian"))
 
 
-def test_validation_ignores_init_when_loading_an_adapter():
+def test_validation_ignores_init_when_loading_an_adapter(tmp_path):
     """Loaded adapter weights replace the initialization, including the gaussian default."""
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(str(tmp_path))
     veomni_lora_utils._validate_veomni_lora_support(
-        _model_config(lora_init_weights="gaussian", lora_adapter_path="/tmp/adapter")
+        _model_config(lora_init_weights="gaussian", lora_adapter_path=str(tmp_path))
     )
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"bias": "lora_only"},
+        {"use_rslora": True},
+        {"rank_pattern": {"to_q": 2}},
+        {"alpha_pattern": {"to_q": 16}},
+        {"lora_alpha": 12.5},
+    ],
+)
+def test_validation_rejects_an_adapter_the_export_would_change(tmp_path, setting):
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"], **setting).save_pretrained(str(tmp_path))
+    with pytest.raises(NotImplementedError, match=next(iter(setting))):
+        veomni_lora_utils._validate_veomni_lora_support(_model_config(lora_adapter_path=str(tmp_path)))
 
 
 def test_build_rejects_moe_expert_lora():

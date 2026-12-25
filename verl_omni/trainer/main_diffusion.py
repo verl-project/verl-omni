@@ -21,7 +21,11 @@ import warnings
 import hydra
 import ray
 from omegaconf import OmegaConf
-from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+from verl.trainer.constants_ppo import (
+    batch_invariant_requested,
+    export_batch_invariant_env,
+    get_ppo_ray_runtime_env,
+)
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.utils import need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
@@ -30,14 +34,16 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
-    validate_separate_config,
 )
 from verl_omni.utils.config import (
     determinism_requested,
     export_full_determinism_env,
     resolve_lora_config,
     validate_config,
+)
+from verl_omni.utils.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
 )
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.rl_insight import enable_rl_insight
@@ -80,6 +86,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
     run_diffusion(config)
@@ -147,15 +154,18 @@ def run_diffusion(config, task_runner_class=None) -> None:
     """
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
+    prepare_determinism(config)
     _deprecate_v0_trainer(config)
+    validate_config(config)
     warn_deprecated_reward_config(config)
     streaming_reward_enabled(config)
-    validate_separate_config(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)
     # Before ray.init() so actors inherit these via runtime_env.
     if _determinism_requested(config):
         _export_full_determinism_env(config)
+    if OmegaConf.select(config, "critic", default=None) is not None and batch_invariant_requested(config):
+        export_batch_invariant_env()
 
     # Check if Ray is not initialized
     if not ray.is_initialized():
@@ -168,6 +178,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        validate_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -200,15 +211,12 @@ def run_diffusion(config, task_runner_class=None) -> None:
 
 
 def _get_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type``.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type``."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         return DirectPreferenceRayTrainer
     if trainer_type == "distillation":
@@ -217,7 +225,8 @@ def _get_trainer_cls(config):
             "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm."
         )
     raise ValueError(
-        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 

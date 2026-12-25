@@ -157,8 +157,11 @@ run_test() {
 
     set +e
     "$@" 2>&1 | tee "${logfile}"
-    local rc="${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}" tee_rc="${PIPESTATUS[1]}"
     set -e
+    if [[ "${tee_rc}" -ne 0 ]]; then
+        fail "[${id}] Unable to write test log: tee exit=${tee_rc}"
+    fi
 
     local end_ts; end_ts="$(date +%s)"
     local elapsed=$(( end_ts - start_ts ))
@@ -176,6 +179,9 @@ run_test() {
     if [[ "${log_guard_status}" -ne 0 ]]; then
         TEST_RESULTS+=("FAIL")
         fail "[${id}] ${name}  (${elapsed}s)  exit=${rc} log_guard=${log_guard_status}"
+    elif [[ "${tee_rc}" -ne 0 ]]; then
+        TEST_RESULTS+=("FAIL")
+        fail "[${id}] ${name}  (${elapsed}s)  exit=${rc} tee_exit=${tee_rc}"
     elif [[ "${rc}" -eq 0 ]]; then
         TEST_RESULTS+=("PASS")
         pass "[${id}] ${name}  (${elapsed}s)"

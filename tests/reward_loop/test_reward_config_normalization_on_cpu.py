@@ -522,7 +522,9 @@ def test_entrypoints_project_before_warning_or_ray(monkeypatch, module_name, run
                 "custom_reward_function": {"path": None},
                 "reward_manager": _manager(),
             },
-            "trainer": {"use_v1": False},
+            # resume_mode is required: run_diffusion validates before the
+            # deprecation warning this test intercepts.
+            "trainer": {"use_v1": False, "resume_mode": "disable"},
         }
     )
 

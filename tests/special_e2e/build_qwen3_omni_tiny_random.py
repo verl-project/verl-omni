@@ -32,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,11 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
 from tokenizers.trainers import BpeTrainer
 from transformers import AutoModelForMultimodalLM, Qwen2TokenizerFast
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/Qwen3-Omni")
 
@@ -218,6 +224,7 @@ def build(
     head_dim: int = 32,
     num_hidden_layers: int = 2,
     vocab_size_multiple: int = 1,
+    force: bool = True,
 ) -> str:
     """Construct and save a tiny random-weight Qwen3-Omni Thinker checkpoint."""
     torch.manual_seed(seed)
@@ -234,16 +241,31 @@ def build(
 
     model = AutoModelForMultimodalLM.from_config(config).to(dtype)
 
-    os.makedirs(output_dir, exist_ok=True)
-    model.save_pretrained(output_dir)
-    # Save the full multimodal processor (tokenizer + image/video/audio configs).
-    processor = _build_tiny_processor(tokenizer)
-    processor.save_pretrained(output_dir)
-    _merge_image_processor_config(output_dir, processor)
-    # Write chat_template.json — configure_tokenizer reads this explicitly.
-    chat_template_path = os.path.join(output_dir, "chat_template.json")
-    with open(chat_template_path, "w") as f:
-        json.dump({"chat_template": _CHATML_TEMPLATE}, f)
+    output_dir = os.path.expanduser(output_dir)
+
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        model.save_pretrained(staging)
+        processor = _build_tiny_processor(tokenizer)
+        processor.save_pretrained(staging)
+        _merge_image_processor_config(staging, processor)
+        chat_template_path = os.path.join(staging, "chat_template.json")
+        with open(chat_template_path, "w", encoding="utf-8") as f:
+            json.dump({"chat_template": _CHATML_TEMPLATE}, f)
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=lambda path: _checkpoint_is_compatible(
+            path,
+            head_dim=head_dim,
+            num_hidden_layers=num_hidden_layers,
+            vocab_size_multiple=vocab_size_multiple,
+        ),
+        force=force,
+        allow_in_place_update=force,
+        publish_last=("config.json", "processor_config.json", "preprocessor_config.json", "chat_template.json"),
+    )
     return output_dir
 
 
@@ -298,14 +320,26 @@ def ensure_tiny_qwen3_omni_checkpoint(
                 f"num_hidden_layers={num_hidden_layers}, vocab_size_multiple={vocab_size_multiple}. "
                 "Choose a separate output directory, or use --force to rebuild it explicitly."
             )
-    return build(
-        output_dir,
-        seed=seed,
-        dtype=dtype,
-        head_dim=head_dim,
-        num_hidden_layers=num_hidden_layers,
-        vocab_size_multiple=vocab_size_multiple,
-    )
+    try:
+        return build(
+            output_dir,
+            seed=seed,
+            dtype=dtype,
+            head_dim=head_dim,
+            num_hidden_layers=num_hidden_layers,
+            vocab_size_multiple=vocab_size_multiple,
+            force=not skip_if_exists,
+        )
+    except OSError as exc:
+        if skip_if_exists and (
+            isinstance(exc, NotADirectoryError) or exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EISDIR)
+        ):
+            raise ValueError(
+                f"Existing checkpoint at {output} is incomplete or incompatible with head_dim={head_dim}, "
+                f"num_hidden_layers={num_hidden_layers}, vocab_size_multiple={vocab_size_multiple}. "
+                "Choose a separate output directory, or use --force to rebuild it explicitly."
+            ) from exc
+        raise
 
 
 def _checkpoint_is_compatible(output: Path, *, head_dim: int, num_hidden_layers: int, vocab_size_multiple: int) -> bool:
@@ -330,7 +364,14 @@ def _checkpoint_is_compatible(output: Path, *, head_dim: int, num_hidden_layers:
         required = ("model.safetensors", "tokenizer.json", "tokenizer_config.json", "chat_template.json")
         if not all((output / name).is_file() and (output / name).stat().st_size for name in required):
             return False
-        return any((output / name).is_file() for name in ("processor_config.json", "preprocessor_config.json"))
+        if not is_json_object_file(output / "chat_template.json"):
+            return False
+        for name in ("processor_config.json", "preprocessor_config.json"):
+            pc_path = output / name
+            if pc_path.is_file():
+                processor_cfg = json.loads(pc_path.read_text(encoding="utf-8"))
+                return isinstance(processor_cfg, dict) and bool(processor_cfg.get("image_processor_type"))
+        return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
 

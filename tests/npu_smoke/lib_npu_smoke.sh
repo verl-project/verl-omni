@@ -126,7 +126,7 @@ run_test() {
     log "Log file: ${logfile}"
     sep
 
-    local start_ts end_ts elapsed rc
+    local start_ts end_ts elapsed rc log_guard_status=0
     local -a statuses
     start_ts="$(date +%s)"
     set +e
@@ -138,6 +138,9 @@ run_test() {
         fail "[${id}] Unable to write test log: tee exit=${statuses[1]}"
         [[ "${rc}" -ne 0 ]] || rc="${statuses[1]}"
     fi
+    # The V1 agent loops log and absorb rollout-session errors, so exit 0 alone
+    # does not prove a clean run; judge the log like the GPU smoke lib does.
+    python3 "${REPO_ROOT}/tests/gpu_smoke/check_gpu_smoke_log.py" --log "${logfile}" || log_guard_status=$?
 
     end_ts="$(date +%s)"
     elapsed=$((end_ts - start_ts))
@@ -145,7 +148,10 @@ run_test() {
     TEST_NAMES+=("${name}")
     TEST_DURATIONS+=("${elapsed}s")
     TEST_LOG_FILES+=("${logfile}")
-    if [[ "${rc}" -eq 0 ]]; then
+    if [[ "${log_guard_status}" -ne 0 ]]; then
+        TEST_RESULTS+=("FAIL")
+        fail "[${id}] ${name}  (${elapsed}s)  exit=${rc} log_guard=${log_guard_status}"
+    elif [[ "${rc}" -eq 0 ]]; then
         TEST_RESULTS+=("PASS")
         pass "[${id}] ${name}  (${elapsed}s)"
     else
@@ -169,6 +175,9 @@ print_summary() {
             FAIL) ((++failed)) ;;
         esac
         printf "%-4s  %-7s  %-8s  %s\n"             "${TEST_IDS[$i]}" "${result}" "${TEST_DURATIONS[$i]}" "${TEST_NAMES[$i]}"             | tee -a "${SUMMARY_LOG}"
+        if [[ "${result}" == "FAIL" ]]; then
+            echo "            log: ${TEST_LOG_FILES[$i]}" | tee -a "${SUMMARY_LOG}"
+        fi
     done
 
     sep | tee -a "${SUMMARY_LOG}"
