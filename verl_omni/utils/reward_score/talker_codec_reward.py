@@ -35,14 +35,6 @@ import math
 
 __all__ = ["compute_score", "count_frames"]
 
-# Verification preset: score ramps from this many frames to 1.0 at `full_frames`.
-DEFAULT_FLOOR_FRAMES = 25
-DEFAULT_FULL_FRAMES = 100
-
-# Length-control preset: Gaussian half-widths in frames around `target_frames`.
-DEFAULT_SIGMA_ABOVE = 45
-DEFAULT_SIGMA_BELOW = 30
-
 
 def count_frames(solution_str: str | None) -> int:
     """Count the codec frames in a decoded talker response.
@@ -69,10 +61,12 @@ def compute_score(
     extra_info: dict | None = None,
     *,
     target_frames: int | None = None,
-    floor_frames: int = DEFAULT_FLOOR_FRAMES,
-    full_frames: int = DEFAULT_FULL_FRAMES,
-    sigma_above: float = DEFAULT_SIGMA_ABOVE,
-    sigma_below: float = DEFAULT_SIGMA_BELOW,
+    # Verification preset: score ramps from floor_frames to 1.0 at full_frames.
+    floor_frames: int = 25,
+    full_frames: int = 100,
+    # Length-control preset: Gaussian half-widths in frames around target_frames.
+    sigma_above: float = 45,
+    sigma_below: float = 30,
     **kwargs,
 ) -> dict:
     """Score a talker response from its codec frame count.

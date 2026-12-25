@@ -65,8 +65,29 @@ actor_rollout_ref:
       # Save only LoRA model weights with the FSDP checkpoint saver.
       save_lora_only: false
 
+# Profiler settings inherited from verl.
+global_profiler:
+
+  # Optional step-time regression trigger for Omni V1 sync.
+  perf_profiler_trigger:
+
+    # Enable dynamic one-step profiling after a sustained step-time slowdown.
+    enabled: false
+
 # Trainer configuration.
 trainer:
+
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
 
   # Port range for torch distributed rendezvous, sliced per worker group. Leave null for ephemeral
   # ports; set it only to isolate concurrent training jobs on one machine.

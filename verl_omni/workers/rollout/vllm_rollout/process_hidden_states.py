@@ -31,6 +31,7 @@ validated and sliced.
 """
 
 import logging
+from functools import lru_cache
 
 import torch
 
@@ -41,8 +42,6 @@ TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
 # Flag key carried on the request's SamplingParams.extra_args.
 RETURN_FLAG_KEY = "return_hidden_states"
 
-_applied = False
-
 
 def request_wants_hidden_states(runner, req_id: str) -> bool:
     """True when the request opted in via ``SamplingParams.extra_args``."""
@@ -52,12 +51,9 @@ def request_wants_hidden_states(runner, req_id: str) -> bool:
     return bool(isinstance(extra, dict) and extra.get(RETURN_FLAG_KEY))
 
 
+@lru_cache(maxsize=1)
 def apply_hidden_states_patches() -> None:
     """Install the hidden-state output channel patches (idempotent)."""
-    global _applied
-    if _applied:
-        return
-
     try:
         from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
     except ImportError:
@@ -66,7 +62,6 @@ def apply_hidden_states_patches() -> None:
         _patch_runner(GPUARModelRunner)
 
     _patch_npu_runner()
-    _applied = True
     logger.info("vllm_omni hidden-states patches applied")
 
 

@@ -182,9 +182,14 @@ Each case writes these comparison outputs under its `current/<case>/` directory:
 
 Performance comparison reads step-level metrics from `metrics.jsonl`, or falls
 back to parsing the console log. It compares only steps after `PERF_SKIP_STEPS`,
-which defaults to `2`, and compares the mean value for each comparable metric.
-A key is compared when the baseline summary contains it. A baseline key missing
-from the current run fails the comparison.
+which defaults to `2`. Each comparable metric is reduced to its best quartile —
+the 25th percentile (`p25`) for lower-is-better keys, the 75th percentile
+(`p75`) for higher-is-better keys — so neither a burst of slow steps on the
+shared runner nor a single lucky outlier step in the baseline fails a
+comparison; older baselines without stored quartiles compute them from
+`metrics_for_compare`, and the report keeps both runs' means for context. A key
+is compared when the baseline summary contains it. A baseline key missing from
+the current run fails the comparison.
 
 Performance tolerance:
 

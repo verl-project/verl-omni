@@ -2,6 +2,8 @@
 
 > Add **concise** overview of what this PR aims to achieve or accomplish. Reference related GitHub issues and PRs that help with the review.
 
+> Keep every `###` section of this template in the description: the PR format check rejects a description that drops one. Write `N/A` where a section does not apply.
+
 ### Checklist Before Starting
 
 - [ ] Search for similar PRs. Paste at least one query link here: ...
@@ -18,7 +20,7 @@
 
 > Attach figures with `gh pr comment <pr> --body-file <notes.md> --attach '<figure.png#Alt text>'` (GitHub CLI 2.99 or newer; a `![alt](./figure.png)` reference in the notes is rewritten to the hosted asset, and `gh pr edit --attach` attaches to the description) or by dragging them into the web UI. Never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
 
-> Fill every block that matches this PR and delete the rest; keep **Known gaps** whenever something is missing.
+> Fill in the sub-bullets below that match this PR and delete the other sub-bullets; keep **Known gaps** whenever something is missing. The `###` sections themselves stay.
 
 - **Algorithm or model integration** (a new model, algorithm, or the recipe that proves one): a reward curve on GPU/NPU showing convergence over a long run (hardware and step count in the heading), a baseline-vs-this-PR table, a precision or agreement check, and before/after samples when the output is media. A convergence curve is required before review; if the run does not exist yet, say so under **Known gaps** and the review waits for it.
 - **Performance** (`perf` in the title): matched baseline vs candidate on the affected stage and the end-to-end step, on a named accelerator; a numerical comparison against the baseline; a chart over a table over prose.

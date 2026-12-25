@@ -110,11 +110,13 @@ def diffusion_loss(config: DiffusionActorConfig, model_output, data: TensorDict,
 
     loss_result = loss_func(config=config, model_output=model_output, data=data)
     loss_value = loss_result.loss
-    metrics_values = loss_result.metrics
-
-    metrics_values = Metric.from_dict(metrics_values, aggregation=AggregationType.MEAN)
-
-    metrics.update(metrics_values)
+    defer_metrics = tu.get_non_tensor_data(data, "defer_diffusion_metrics", default=False)
+    for key, value in loss_result.metrics.items():
+        metrics[key] = (
+            value.detach()
+            if defer_metrics and isinstance(value, torch.Tensor)
+            else Metric(value=value, aggregation=AggregationType.MEAN)
+        )
     if loss_result.add_loss_metric:
         metrics["actor/loss"] = Metric(value=loss_value, aggregation=AggregationType.MEAN)
 
