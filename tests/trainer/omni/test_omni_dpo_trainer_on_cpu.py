@@ -84,7 +84,7 @@ def _make_trainer(config):
 
 class _IndexedModalityDataset(Dataset):
     def __len__(self) -> int:
-        return 24
+        return 10
 
     def get_modality(self, index: int) -> str:
         return ("image", "audio", "video")[index % 3]
@@ -93,9 +93,11 @@ class _IndexedModalityDataset(Dataset):
         return {"sample_id": index, "sample_level_scores": 0.0}
 
 
-def _run_dpo_batches(checkpoint_dir: Path, resume_from: Path | None = None) -> list[list[int]]:
+def _run_dpo_batches(
+    checkpoint_dir: Path, resume_from: Path | None = None, *, group_by_modality: bool = True
+) -> list[list[int]]:
     config = _make_config(
-        data={"dataloader_num_workers": 0},
+        data={"dataloader_num_workers": 0, "shuffle": True, "seed": 42},
         actor_rollout_ref={"actor": {"checkpoint": {}, "shuffle": False}, "rollout": {"n": 1}},
         global_profiler={"steps": None, "profile_continuous_steps": False},
         trainer={
@@ -116,7 +118,9 @@ def _run_dpo_batches(checkpoint_dir: Path, resume_from: Path | None = None) -> l
         },
     )
     dataset = _IndexedModalityDataset()
-    sampler = ModalityGroupedBatchSampler(dataset, batch_size=config.data.train_batch_size, num_batches=5, seed=42)
+    sampler = None
+    if group_by_modality:
+        sampler = ModalityGroupedBatchSampler(dataset, batch_size=config.data.train_batch_size, seed=config.data.seed)
     trainer = OmniDirectPreferenceRayTrainer(
         config, train_dataset=dataset, val_dataset=dataset, train_sampler=sampler, collate_fn=default_collate
     )
@@ -137,12 +141,16 @@ def test_dpo_resamples_each_epoch(tmp_path: Path) -> None:
     assert batches[:5] != batches[5:]
 
 
+@pytest.mark.parametrize("group_by_modality", [True, False], ids=["grouped", "default_shuffle"])
 @pytest.mark.parametrize("step", [2, 5, 7], ids=["first_epoch", "epoch_boundary", "second_epoch"])
-def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int) -> None:
-    uninterrupted = _run_dpo_batches(tmp_path)
+def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int, group_by_modality: bool) -> None:
+    uninterrupted = _run_dpo_batches(tmp_path, group_by_modality=group_by_modality)
     assert len(uninterrupted) == 10
+    assert uninterrupted[:5] != uninterrupted[5:]
 
-    resumed = _run_dpo_batches(tmp_path, resume_from=tmp_path / f"global_step_{step}")
+    resumed = _run_dpo_batches(
+        tmp_path, resume_from=tmp_path / f"global_step_{step}", group_by_modality=group_by_modality
+    )
     assert resumed == uninterrupted[step:]
 
 

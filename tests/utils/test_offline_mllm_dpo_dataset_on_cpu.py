@@ -623,6 +623,7 @@ def test_modality_grouped_batch_sampler_reproduces_requested_epoch():
     )
 
     first_epoch = list(sampler)
+    assert list(sampler) == first_epoch
     sampler.set_epoch(1)
     second_epoch = list(sampler)
     assert first_epoch != second_epoch
