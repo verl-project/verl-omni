@@ -14,10 +14,33 @@
 """Phase-local dispatch across complete reward replicas."""
 
 import asyncio
+from collections.abc import Mapping
 
+import ray
+import torch
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
+
+
+def _ray_payload(chunk: DataProto, index: int, refs: dict[int, ray.ObjectRef] | None) -> DataProto | ray.ObjectRef:
+    if refs is None:
+        return chunk
+    if index in refs:
+        return refs[index]
+
+    # Estimate Ray's default 100 KiB inline limit without serializing the request.
+    limit = 100 * 1024
+    size = chunk.batch.bytes() if chunk.batch is not None else 0
+    for fields in chunk.non_tensor_batch.get("tool_extra_fields", ()):
+        if size >= limit:
+            break
+        if isinstance(fields, Mapping):
+            size += sum(value.nbytes for value in fields.values() if isinstance(value, torch.Tensor))
+    if size < limit:
+        return chunk
+    refs[index] = ray.put(chunk)
+    return refs[index]
 
 
 async def dispatch_reward_groups(
@@ -40,6 +63,9 @@ async def dispatch_reward_groups(
     outputs = {}
     next_index = {}
     static_chunks = {}
+    rpc_owners = rpc_owners or {}
+    first_ray_group = {}
+    shared_refs = {}
     stopped = False
     for name, workers in worker_groups.items():
         if not workers:
@@ -49,6 +75,14 @@ async def dispatch_reward_groups(
             raise ValueError(f"Reward worker group {name!r} dispatch_batch_size must be a positive integer")
         next_index[name] = 0
         if batch_size is None and len(data):
+            # Equal replica counts give identical padded slices of this dispatch's input.
+            direct = name not in rpc_owners and all(isinstance(worker, ray.actor.ActorHandle) for worker in workers)
+            first = first_ray_group.setdefault(len(workers), name) if direct else name
+            if first != name:
+                static_chunks[name] = static_chunks[first]
+                shared_refs[name] = shared_refs.setdefault(first, {})
+                outputs[name] = [None] * len(outputs[first])
+                continue
             padded, _ = pad_dataproto_to_divisor(data, len(workers))
             static_chunks[name] = padded.chunk(len(workers))
             outputs[name] = [None] * len(padded)
@@ -67,9 +101,10 @@ async def dispatch_reward_groups(
                     stop = min(start + batch_sizes[name], len(data))
                     next_index[name] = stop
                     chunk = data[start:stop]
-                owner = (rpc_owners or {}).get(name)
+                owner = rpc_owners.get(name)
                 if owner is None:
-                    result = await worker.compute_score_batch.remote(chunk)
+                    payload = _ray_payload(chunk, replica_index, shared_refs.get(name))
+                    result = await worker.compute_score_batch.remote(payload)
                 else:
                     result = await owner.run_rpc("compute_score_batch", chunk, replica_index=replica_index)
                 if len(result) != len(chunk):
