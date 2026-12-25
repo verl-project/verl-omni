@@ -15,11 +15,9 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
-import logging
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 ACTOR_FA2_BACKEND = "flash_varlen_hub"
 ACTOR_FA3_BACKEND = "_flash_3_varlen_hub"
@@ -30,6 +28,29 @@ ROLLOUT_SDPA_BACKEND = "TORCH_SDPA"
 FA_ROLLOUT_BACKENDS = ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB")
 ACTOR_BACKENDS = (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND, ACTOR_NATIVE_BACKEND, "_native_npu")
 ROLLOUT_BACKENDS = FA_ROLLOUT_BACKENDS + (ROLLOUT_SDPA_BACKEND,)
+VEOMNI_ATTENTION_BACKENDS = {
+    "eager": ACTOR_NATIVE_BACKEND,
+    "veomni_eager": ACTOR_NATIVE_BACKEND,
+    "flash_attention_2": ACTOR_FA2_BACKEND,
+    "flash_attention_2_hub": ACTOR_FA2_BACKEND,
+    "flash_attention_3": ACTOR_FA3_BACKEND,
+    "flash_attention_3_hub": ACTOR_FA3_BACKEND,
+}
+
+
+def _get(node: Any, key: str, default: Any = None) -> Any:
+    if node is not None:
+        value = node.get(key, default) if hasattr(node, "get") else getattr(node, key, default)
+        if value is not None:
+            return value
+    return default
+
+
+def _require_kernels(attn_backend: str) -> None:
+    try:
+        importlib.import_module("kernels")
+    except ImportError as e:
+        raise ImportError(f"attn_backend '{attn_backend}' requires `kernels` package.") from e
 
 
 def actor_fa_available() -> bool:
@@ -63,30 +84,46 @@ def fa_available() -> bool:
     return actor_fa_available() and rollout_fa_available()
 
 
+def _actor_attention_backend(config: Any) -> str:
+    """Resolve the actor attention family; VeOmni ignores ``model.attn_backend``."""
+    actor_cfg = config.actor_rollout_ref.actor
+    strategy = _get(actor_cfg, "strategy")
+    if strategy == "veomni":
+        engine_cfg = _get(actor_cfg, "veomni_config")
+        implementation = _get(engine_cfg, "attn_implementation", "eager")
+        if implementation not in VEOMNI_ATTENTION_BACKENDS:
+            raise ValueError(
+                f"Unknown veomni_config.attn_implementation={implementation!r}. "
+                f"Available options: {list(VEOMNI_ATTENTION_BACKENDS)}."
+            )
+        if implementation in ("flash_attention_2_hub", "flash_attention_3_hub"):
+            _require_kernels(implementation)
+        return VEOMNI_ATTENTION_BACKENDS[implementation]
+
+    attn_backend = _get(config.actor_rollout_ref.model, "attn_backend", ACTOR_FA3_BACKEND)
+    if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
+        _require_kernels(attn_backend)
+    return attn_backend
+
+
 def validate_attention_consistency(config: Any) -> None:
     """Validate that rollout and training attention backends match.
 
     Rules:
-        - If the training engine is VeOmni, skip validation.
-        - If ``attn_backend`` is ``flash_varlen_hub`` or ``_flash_3_varlen_hub``
-          (FA2/FA3), rollout must be one of ``FA_ROLLOUT_BACKENDS`` (default
-          ``FLASH_ATTN_3_HUB`` for kernels FA3 train/rollout consistency).
-        - If ``attn_backend`` is ``native`` or ``_native_npu``, rollout must be
+        - VeOmni actors map ``veomni_config.attn_implementation`` to the
+          matching FSDP attention family; eager and local flash do not require
+          ``kernels``, while VeOmni ``_hub`` variants do.
+        - ``attn_backend`` in ``flash_varlen_hub`` or ``_flash_3_varlen_hub``
+          requires ``kernels``; rollout must be one of ``FA_ROLLOUT_BACKENDS``.
+        - ``attn_backend`` in ``native`` or ``_native_npu`` requires
           ``TORCH_SDPA``.
 
     Raises:
         ValueError: If the rollout attention backend does not match the training
             attention backend.
     """
-    actor_cfg = config.actor_rollout_ref.actor
-    strategy = actor_cfg.get("strategy") if hasattr(actor_cfg, "get") else None
-    if strategy == "veomni":
-        logger.warning("strategy=veomni: attention consistency is not validated; ensure backends match manually.")
-        return  # VeOmni engine manages its own attention independently
-
-    model_cfg = config.actor_rollout_ref.model
-    attn_backend = model_cfg.get("attn_backend", ACTOR_FA3_BACKEND)
-    rollout_backend = config.actor_rollout_ref.rollout.get("rollout_attn_backend")
+    attn_backend = _actor_attention_backend(config)
+    rollout_backend = _get(config.actor_rollout_ref.rollout, "rollout_attn_backend")
 
     if attn_backend not in ACTOR_BACKENDS:
         raise ValueError(f"Unknown attn_backend={attn_backend!r}. Available options: {list(ACTOR_BACKENDS)}.")

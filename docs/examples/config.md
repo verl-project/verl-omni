@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/22/2026
+Last updated: 12/25/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -195,7 +195,8 @@ actor_rollout_ref:
   When `true`, skip the DiT policy-gradient update and do not build the DiT training engine.
   Weight sync then exports only `text_encoder.*`, so `actor_rollout_ref.rollout.load_format` must be
   non-dummy (for example `safetensors`) and the rollout must load pretrained DiT weights itself.
-- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
+- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`. FSDP hub backends require the optional `kernels` package; VeOmni actors ignore this field and do not need `kernels` when their own attention is eager.
+- `actor_rollout_ref.actor.veomni_config.attn_implementation`: VeOmni attention backend. One of `eager`, `veomni_eager`, `flash_attention_2`, `flash_attention_3`, or their `_hub` variants (`veomni_eager` requires VeOmni ≥ 0.1.15). `validate_attention_consistency` maps it to the matching rollout requirement: `eager`/`veomni_eager` require `TORCH_SDPA`, while any flash attention backend accepts `FLASH_ATTN`, `FLASH_ATTN_HUB`, or `FLASH_ATTN_3_HUB`. Only the `_hub` VeOmni variants require `kernels`; eager and local flash attention do not.
 - `actor_rollout_ref.model.use_regional_compile`: Compile repeated Diffusers transformer blocks before FSDP2 sharding. This currently requires `actor_rollout_ref.actor.strategy=fsdp2` and `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1`.
 - `actor_rollout_ref.model.regional_compile_options`: Keyword arguments forwarded to Diffusers `compile_repeated_blocks` and then to `torch.compile`. By default, `fullgraph=False` permits eager boundaries around code that cannot be compiled, while `dynamic=True` supports input-dependent shapes. Other `torch.compile` keyword arguments can also be supplied after validation for the target workload.
 - `actor_rollout_ref.model.lora_rank`: LoRA rank; `> 0` enables LoRA.

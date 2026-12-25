@@ -14,6 +14,7 @@
 
 import functools
 import gc
+import importlib.metadata
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -22,6 +23,7 @@ from typing import Callable, Optional
 
 import torch
 import torch.distributed
+from packaging.version import InvalidVersion, Version
 from tensordict import TensorDict
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
@@ -59,6 +61,17 @@ from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
+
+
+def _veomni_supports_veomni_eager() -> bool:
+    try:
+        version = importlib.metadata.version("veomni")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    try:
+        return Version(version) >= Version("0.1.15")
+    except InvalidVersion:
+        return False
 
 
 def _in_engine_parallel_state(method):
@@ -179,7 +192,16 @@ class VeOmniDiffusionEngine(BaseEngine):
     def _build_ops_config(self):
         from veomni.arguments import OpsImplementationConfig
 
-        supported_attention = ("eager", "flash_attention_2_hub", "flash_attention_3_hub")
+        supported_attention = [
+            "eager",
+            "flash_attention_2",
+            "flash_attention_3",
+            "flash_attention_2_hub",
+            "flash_attention_3_hub",
+        ]
+        if _veomni_supports_veomni_eager():
+            supported_attention.append("veomni_eager")
+        supported_attention = tuple(supported_attention)
         if self.engine_config.attn_implementation not in supported_attention:
             raise ValueError(
                 f"veomni_config.attn_implementation={self.engine_config.attn_implementation!r} is not supported "

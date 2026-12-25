@@ -261,7 +261,7 @@ def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatc
     assert ops.gated_mlp_implementation == "liger_kernel"
 
 
-@pytest.mark.parametrize("requested", ["sdpa", "flash_attention_2", "flash_attention_3", "flex_attention"])
+@pytest.mark.parametrize("requested", ["sdpa", "flex_attention"])
 def test_names_outside_the_diffusion_attention_allowlist_are_rejected(requested):
     engine = make_veomni_engine()
     engine.engine_config = VeOmniDiffusionEngineConfig(attn_implementation=requested)

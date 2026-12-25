@@ -470,6 +470,46 @@ def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engi
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
 
 
+@pytest.mark.parametrize("requested", ["flash_attention_2", "flash_attention_3"])
+def test_build_ops_config_accepts_local_flash_attention_backends(monkeypatch, diffusion_engine_cls, requested):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation=requested)
+    assert engine._build_ops_config().attn_implementation == requested
+
+
+def test_build_ops_config_gates_veomni_eager_on_veomni_version(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls
+):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation="veomni_eager")
+
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: False)
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
+
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: True)
+    assert engine._build_ops_config().attn_implementation == "veomni_eager"
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.1.14", False),
+        ("0.1.15rc1", False),
+        ("0.1.15.dev0", False),
+        ("0.1.15", True),
+        ("0.1.15.post1", True),
+        ("0.1.16.dev0", True),
+        ("not-a-version", False),
+    ],
+)
+def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
+
+
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
     """Check the smoke script's configuration even in CPU jobs without VeOmni."""
     init = MagicMock()
