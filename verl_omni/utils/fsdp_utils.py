@@ -196,8 +196,9 @@ def _to_peft_lora_key(key: str, adapter_name: str = "default") -> str:
     """Normalize an FSDP LoRA tensor name to PEFT ``adapter_model.safetensors`` format."""
     peft_key = _lora_checkpoint_key(key, adapter_name)
     if peft_key.startswith("base_model.model."):
-        return peft_key
-    return f"base_model.model.{peft_key}"
+        remainder = peft_key.removeprefix("base_model.model.")
+        return f"base_model.model.{remainder.removeprefix('dit.')}"
+    return f"base_model.model.{peft_key.removeprefix('dit.')}"
 
 
 def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:

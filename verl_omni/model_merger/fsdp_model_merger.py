@@ -393,9 +393,11 @@ def _h3_native_source_schema(
         if not isinstance(raw_source_config.get(field), int):
             raise ValueError(f"MiniMax H3 native source config is missing {field}")
     for name in (*_H3_SHARED_CONFIG_FIELDS, *_H3_CONFIG_RENAMES.values()):
-        if name in native_config and _canonical_config_value(native_config.get(name)) != _canonical_config_value(
-            raw_source_config.get(name)
-        ):
+        if name not in native_config:
+            if name == "norm_eps" and raw_source_config.get(name) is not None:
+                raise ValueError("MiniMax H3 native/base config is missing norm_eps")
+            continue
+        if _canonical_config_value(native_config.get(name)) != _canonical_config_value(raw_source_config.get(name)):
             raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
     if native_config.get("adaln_out_features") != 18 * hidden_size:
         raise ValueError("MiniMax H3 native adaln_out_features mismatch")
@@ -635,7 +637,6 @@ class FSDPModelMerger(BaseModelMerger):
                 state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
                 if not isinstance(state, Mapping) or not all(isinstance(key, str) for key in state):
                     raise ValueError("Expected a flat state dict in each model rank file")
-                state = _strip_dit_prefix(state)
                 if lora_metadata is not None:
                     normalized = {}
                     for key, value in state.items():
@@ -646,6 +647,7 @@ class FSDPModelMerger(BaseModelMerger):
                     state = normalized
                 elif any("lora_" in key for key in state):
                     state = extract_base_state_dict(state)
+                state = _strip_dit_prefix(state)
                 if states and set(state) != set(states[0]):
                     raise ValueError("Model rank files disagree on tensor names")
                 states.append(state)

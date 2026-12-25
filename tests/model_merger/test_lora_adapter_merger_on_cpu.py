@@ -31,6 +31,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
 from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
+from verl_omni.utils.fsdp_utils import _to_peft_lora_key
 
 
 @pytest.fixture
@@ -100,6 +101,21 @@ def case(tmp_path):
 def run_cli(monkeypatch, arguments):
     monkeypatch.setattr(sys, "argv", ["model_merger", *arguments])
     runpy.run_module("verl_omni.model_merger", run_name="__main__")
+
+
+def test_peft_lora_key_strips_dit_prefix():
+    assert (
+        _to_peft_lora_key("dit.transformer_blocks.0.attn.to_q.lora_A.default.weight")
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
+    assert (
+        _to_peft_lora_key("base_model.model.dit.transformer_blocks.0.attn.to_q.lora_B.default.weight")
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_B.weight"
+    )
+    assert (
+        _to_peft_lora_key("transformer_blocks.0.attn.to_q.lora_A.default.weight")
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
 
 
 def test_lora_task_type_requires_an_actor_config_marker():
