@@ -568,7 +568,7 @@ def test_minimax_h3_native_pipeline_accepts_veomni_native_actor(tmp_path):
 
 
 def test_minimax_h3_native_pipeline_rejects_native_actor_without_base_rope(tmp_path):
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import load_file
 
     config, model = _h3_pipeline_case(tmp_path)
     source_config = read_json(Path(config.base_model) / "transformer/config.json")
@@ -579,12 +579,47 @@ def test_minimax_h3_native_pipeline_rejects_native_actor_without_base_rope(tmp_p
     source_state = {f"dit.{key}": expected[key] for key in expected if key != "rope.inv_freq"}
     torch.save(source_state, rank_path)
     transformer = Path(config.base_model) / "transformer"
+    transformer_config = read_json(transformer / "config.json")
+    weights = {}
     for path in set(weight_files(transformer, "model.safetensors").values()):
-        weights = load_file(path)
-        weights.pop("rope.inv_freq", None)
-        save_file(weights, path)
+        weights.update(load_file(path))
+    weights.pop("rope.inv_freq", None)
+    shutil.rmtree(transformer)
+    transformer.mkdir()
+    from verl_omni.model_merger import utils
+
+    utils.write_weights(transformer, iter(weights.items()), 4096, weights_name="model.safetensors")
+    write_json(transformer / "config.json", transformer_config)
 
     with pytest.raises(ValueError, match="missing rope.inv_freq"):
+        merge_model(config)
+
+
+def test_minimax_h3_native_pipeline_rejects_native_actor_with_mismatched_base_rope(tmp_path):
+    from safetensors.torch import load_file
+
+    config, model = _h3_pipeline_case(tmp_path)
+    source_config = read_json(Path(config.base_model) / "transformer/config.json")
+    source_config["model_type"] = source_config.pop("_class_name")
+    write_json(Path(config.hf_model_config_path) / "config.json", source_config)
+    expected = _h3_native_state(model)
+    rank_path = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    source_state = {f"dit.{key}": expected[key] for key in expected if key != "rope.inv_freq"}
+    torch.save(source_state, rank_path)
+    transformer = Path(config.base_model) / "transformer"
+    transformer_config = read_json(transformer / "config.json")
+    weights = {}
+    for path in set(weight_files(transformer, "model.safetensors").values()):
+        weights.update(load_file(path))
+    weights["rope.inv_freq"] = weights["rope.inv_freq"][:1]
+    shutil.rmtree(transformer)
+    transformer.mkdir()
+    from verl_omni.model_merger import utils
+
+    utils.write_weights(transformer, iter(weights.items()), 4096, weights_name="model.safetensors")
+    write_json(transformer / "config.json", transformer_config)
+
+    with pytest.raises(ValueError, match="rope.inv_freq shape does not match"):
         merge_model(config)
 
 

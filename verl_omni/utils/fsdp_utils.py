@@ -294,6 +294,8 @@ def _merge_fsdp_lora_tensors(
         module_key = peft_key.rsplit(".lora_", maxsplit=1)[0]
         target_parts = [part for part in module_key.split(".") if part != "base_layer"]
         target_module = ".".join(target_parts[-2:]) if target_parts[-1].isdigit() else target_parts[-1]
+        if peft_key in lora_params:
+            raise ValueError(f"Duplicate LoRA adapter key after normalization: {peft_key}")
         lora_params[peft_key] = merged
         target_modules.add(target_module)
 

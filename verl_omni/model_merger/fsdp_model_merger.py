@@ -407,6 +407,8 @@ def _h3_native_source_schema(
     native_shapes = _weight_shapes(native_mapping)
     if "rope.inv_freq" not in native_shapes:
         raise ValueError("MiniMax H3 native base is missing rope.inv_freq")
+    if native_shapes["rope.inv_freq"] != (raw_source_config["rope_inv_freq_len"],):
+        raise ValueError("MiniMax H3 native base rope.inv_freq shape does not match the actor config")
     source_shapes = {key: shape for key, shape in native_shapes.items() if key != "rope.inv_freq"}
     iteration_config = {
         "num_attention_heads": raw_source_config.get("num_attention_heads"),

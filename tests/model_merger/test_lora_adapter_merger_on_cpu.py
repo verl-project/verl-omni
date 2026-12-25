@@ -31,7 +31,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
 from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
-from verl_omni.utils.fsdp_utils import _to_peft_lora_key
+from verl_omni.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
 
 
 @pytest.fixture
@@ -122,6 +122,26 @@ def test_peft_lora_key_preserves_dit_by_default_and_strips_when_requested():
         _to_peft_lora_key("transformer_blocks.0.attn.to_q.lora_A.default.weight", strip_dit_prefix=True)
         == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
     )
+
+
+def test_merge_fsdp_lora_rejects_normalized_key_collisions(tmp_path):
+    rank_file = tmp_path / "rank.pt"
+    torch.save(
+        {
+            "dit.proj.lora_A.default.weight": torch.ones(2, 2),
+            "proj.lora_A.default.weight": torch.zeros(2, 2),
+        },
+        rank_file,
+    )
+
+    with pytest.raises(ValueError, match="Duplicate LoRA adapter key after normalization"):
+        _merge_fsdp_lora_tensors([rank_file], strip_dit_prefix=True)
+
+    preserved, _ = _merge_fsdp_lora_tensors([rank_file])
+    assert set(preserved) == {
+        "base_model.model.dit.proj.lora_A.weight",
+        "base_model.model.proj.lora_A.weight",
+    }
 
 
 def test_lora_task_type_requires_an_actor_config_marker():
