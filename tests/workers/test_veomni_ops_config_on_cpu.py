@@ -494,7 +494,15 @@ def test_build_ops_config_rejects_veomni_eager_before_veomni_015(
 
 @pytest.mark.parametrize(
     ("version", "expected"),
-    [("0.1.14", False), ("0.1.15", True), ("0.1.15rc1", True), ("0.1.16.dev0", True)],
+    [
+        ("0.1.14", False),
+        ("0.1.15rc1", False),
+        ("0.1.15.dev0", False),
+        ("0.1.15", True),
+        ("0.1.15.post1", True),
+        ("0.1.16.dev0", True),
+        ("not-a-version", False),
+    ],
 )
 def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
     monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)

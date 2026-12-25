@@ -23,6 +23,7 @@ from typing import Callable, Optional
 
 import torch
 import torch.distributed
+from packaging.version import InvalidVersion, Version
 from tensordict import TensorDict
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
@@ -67,15 +68,10 @@ def _veomni_supports_veomni_eager() -> bool:
         version = importlib.metadata.version("veomni")
     except importlib.metadata.PackageNotFoundError:
         return False
-    parts: list[int] = []
-    for part in version.split(".")[:3]:
-        digits = ""
-        for char in part:
-            if not char.isdigit():
-                break
-            digits += char
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts) >= (0, 1, 15)
+    try:
+        return Version(version) >= Version("0.1.15")
+    except InvalidVersion:
+        return False
 
 
 def _in_engine_parallel_state(method):
