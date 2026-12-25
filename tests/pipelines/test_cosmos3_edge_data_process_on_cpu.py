@@ -275,3 +275,19 @@ def test_cosmos3_t2i_ocr_mode_extracts_quoted_ground_truth():
         mod.extract_ocr_solution("A street sign without quotes")
     with pytest.raises(ValueError, match="double-quoted target text"):
         mod.extract_ocr_solution('A blank sign saying "   "')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A neon sign reading "Open Late')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A sign reading "Open" and "Closed"')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A 12" sign reading "Open"')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution(None)
+
+    assert mod.resolve_data_source(None, ocr=False) == "pickapic_v1"
+    assert mod.resolve_data_source(None, ocr=True) == "flow_grpo/ocr"
+    assert mod.resolve_data_source("  custom/ocr  ", ocr=True) == "custom/ocr"
+    with pytest.raises(ValueError, match="--data-source must be a non-empty string"):
+        mod.resolve_data_source("", ocr=False)
+    with pytest.raises(ValueError, match="--data-source must be a non-empty string"):
+        mod.resolve_data_source("   ", ocr=True)
