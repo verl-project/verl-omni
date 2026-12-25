@@ -404,12 +404,12 @@ class OmniDirectPreferenceRayTrainer:
             actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load
         )
 
-        is_epoch_boundary = self.global_steps % len(self.train_dataloader) == 0
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
-            if is_epoch_boundary:
-                return self.global_steps
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
+            if self.global_steps > 0 and self.global_steps % len(self.train_dataloader) == 0:
+                # The final batch can be checkpointed before TorchData observes StopIteration.
+                dataloader_state_dict["_iterator_finished"] = True
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
