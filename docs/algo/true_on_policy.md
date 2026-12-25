@@ -1,6 +1,6 @@
 # True On-Policy for the Qwen3-Omni Thinker
 
-Last updated: 11/24/2026.
+Last updated: 12/24/2026.
 
 With `actor_rollout_ref.model.true_on_policy=true`, the log-probs the vLLM-Omni rollout reports for the Qwen3-Omni thinker are bitwise equal to the log-probs the FSDP actor recomputes for the same tokens with the same weights. PPO's old policy and the sampling policy are then the same distribution, with no numerical gap to correct for.
 
@@ -53,6 +53,8 @@ The trainer refuses to start unless all of these hold, and lists every violation
 
 `actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name` must be `qwen3_omni_moe`: its rollout adapter is what turns on `hf_numerics`. The rollout server refuses to start when the name is unset or not registered. Prefix caching is required off because every validated run had it off.
 
+In `pipeline_mode=thinker_only`, the default, the adapter also loads verl-omni's own thinker class on the rollout. vLLM finds that class through the `vllm.general_plugins` entry point in verl-omni's package metadata, so verl-omni has to be installed (`pip install -e .`), and an editable install that predates the entry point has to be installed again. Without it, or with a `VLLM_PLUGINS` allowlist that leaves out `verl_omni_register_models`, the thinker stage fails to start with `Model architectures ['TrueOnPolicyQwen3OmniMoeThinker'] are not supported`.
+
 `actor_rollout_ref.model.override_config.attn_implementation` may be left unset or set to `hub_fa3`, and `override_config.experts_implementation` unset or set to `vllm_fused_moe`; anything else is an error. CUDA graphs on the rollout (`enforce_eager=false`) are supported.
 
 `actor_rollout_ref.actor.fsdp_config.batch_invariant=true` also exports `VLLM_BATCH_INVARIANT=1` to the rollout. Do not add `actor_rollout_ref.rollout.full_determinism=true` for this: it seeds every request identically, so the `n` samples of a prompt come out the same and group-relative advantages vanish.
@@ -69,10 +71,11 @@ Each source of difference is fixed on the side that owns it. The HF layers keep 
 | MoE experts | verl-omni | `vllm_fused_moe`: an experts implementation registered with Transformers' `ExpertsInterface`. Its output is vLLM's `fused_experts` kernel, the one the rollout runs, which is batch-invariant under `VLLM_BATCH_INVARIANT=1`; the kernel has no backward, so the gradient is taken from Transformers' `grouped_mm` experts evaluated on the same inputs. `OmniModelConfig` selects it automatically |
 | rope frequencies | verl-omni | the thinker's text rotary embedding is replaced with one that multiplies positions and fp32 inverse frequencies elementwise, as the rollout does. It keeps the frequencies in fp32 when `fsdp_config.model_dtype=bfloat16` casts the model, and avoids the fp32 matmul some Transformers releases use, which the batch-invariant kernels run at TF32 |
 | RMSNorm, residual add, rope, MoE routing | vLLM-Omni | thinker-stage option `additional_config: {hf_numerics: true}`: HF operation order and rounding inside torch custom ops, so torch.compile cannot re-fuse them and they are still captured into CUDA graphs. The experts stay on `fused_experts`. verl-omni writes the option into the thinker stage of the generated deploy config |
+| rollout projections, expert tiles | verl-omni | `TrueOnPolicyQwen3OmniMoeThinker`: a vLLM model class that subclasses vLLM-Omni's thinker, registered with vLLM and vLLM-Omni through a `vllm.general_plugins` entry point. The rollout adapter selects it as the thinker stage's `model_arch` in `thinker_only` mode. The attention projections and `lm_head` run on `F.linear`, the call the actor's `nn.Linear` makes, where vLLM's batch-invariant mode runs a Triton matmul. Batches of at most 256 tokens run `fused_experts` on 16-row tiles, where the mode pads every expert to 64 rows. Both sit in torch custom ops |
 | batch-invariant actor ops, log-prob formula | verl | `actor_rollout_ref.actor.fsdp_config.batch_invariant`: installs vLLM's batch-invariant kernels in the actor and computes log-probs with the vLLM sampler formula (fp32 `log_softmax` + gather); verl-omni's entrypoint exports `VLLM_BATCH_INVARIANT=1` to the rollout under the same flag |
 | gate metric | verl | `training/rollout_logprobs_mismatch_count` |
 
-Dense GEMMs, the embedding, `lm_head` and synced weights need no change: they came out bitwise equal on both sides in every gate and full-depth run. That is a measured result at the pinned versions, not something the kernels guarantee, so rerun the gate after a vLLM, CUDA or cuBLAS upgrade.
+The embedding and synced weights need no change. The rollout's `F.linear` projections rely on two measured properties, on H20 with the thinker's weight shapes: cuBLAS gave a row the same bits at every batch size tried once batch-invariant mode has disabled split-K, and those bits equal the Triton matmul's. The expert tiles rely on a third: `fused_experts` gave the same bits for every tile size tried. None of the three is guaranteed by the kernels, so rerun the gate and the GPU tests below after a vLLM, Triton, CUDA or cuBLAS upgrade, and on other hardware.
 
 ## Scope
 
@@ -89,7 +92,25 @@ Not supported:
 
 ## Cost
 
-Most of the cost is on the rollout, and most of that comes from vLLM's batch-invariant mode, which `fsdp_config.batch_invariant` turns on for the rollout as well, rather than from the HF-numerics ops. On the 48-layer thinker (one H20, 32 requests of 512 tokens, CUDA graphs) the rollout ran at 2059 tok/s stock, 1128 tok/s under batch invariance and 992 tok/s with `hf_numerics` on top. Batch invariance replaces the cuBLAS GEMMs with a Triton matmul and slows the fused MoE kernel; the HF-order RMSNorm, rope and routing run as many small unfused kernels.
+The cost is on the rollout. vLLM's batch-invariant mode, which `fsdp_config.batch_invariant` turns on for the rollout as well, replaces the cuBLAS GEMMs with a Triton matmul and pads the rows of every expert to 64 in the fused MoE kernel, and the HF-order RMSNorm, rope and routing run as many small unfused kernels. In `thinker_only` mode verl-omni's thinker class runs the projections on cuBLAS again and batches of at most 256 tokens on smaller expert tiles; the other pipeline modes run vLLM-Omni's class.
+
+The numbers below are from the 48-layer thinker on H20 with vLLM 0.33.0, rollout TP=1 and CUDA graphs. Rollout alone on one GPU, 512 tokens per request:
+
+| Rollout, tok/s | 32 requests | 128 requests |
+|---|---|---|
+| mode off | 2132 | 5013 |
+| true on-policy, vLLM-Omni's thinker class | 1024 | 3028 |
+| true on-policy, verl-omni's thinker class | 1552 | 4041 |
+
+Whole training step on two GPUs, full-parameter with frozen experts, 32 responses per step, `trainer.v1.sampler.poll_interval=0.05`, an actor budget of 8192 tokens per GPU (mode off does not fit next to the rollout at the recipe's 20480), mean of steps 2 to 7. Mode off is `true_on_policy=false` and `batch_invariant=false` with the actor kept on `hub_fa3`. The first and last rows are the mean of two runs, the middle row is one run:
+
+| Step, s | 1,024-token responses | natural length, about 105 tokens |
+|---|---|---|
+| mode off | 35.3 | 10.1 |
+| true on-policy, vLLM-Omni's thinker class | 45.9 | 13.7 |
+| true on-policy, verl-omni's thinker class | 36.2 | 10.4 |
+
+Generation is still slower than with the mode off, 17.4 s against 12.7 s at 1,024 tokens. The step comes out close because the old log-prob recompute and the update are faster with the mode on, 14.8 s against 18.1 s. Two runs of the same setting differed by up to 2.8 s at 1,024 tokens, so these runs do not separate mode off from verl-omni's class in that column.
 
 The actor runs the experts twice per MoE layer when it needs gradients, once through `fused_experts` for the output and once through `grouped_mm` for the gradient.
 
@@ -108,14 +129,15 @@ CPU tests:
 ```bash
 pytest tests/utils/test_config_on_cpu.py tests/models/test_qwen3_omni_hub_fa3_attention_on_cpu.py \
     tests/models/test_qwen3_omni_vllm_fused_moe_experts_on_cpu.py tests/models/test_qwen3_omni_exact_mrope_on_cpu.py \
+    tests/models/test_qwen3_omni_true_on_policy_thinker_on_cpu.py \
     tests/pipelines/test_qwen3_omni_true_on_policy_contract_on_cpu.py tests/pipelines/test_qwen3_omni_thinker_adapter_on_cpu.py \
     tests/workers/config/test_omni_config_on_cpu.py tests/workers/rollout/rollout_vllm/test_vllm_omni_strategy_on_cpu.py
 ```
 
-`test_qwen3_omni_true_on_policy_contract_on_cpu.py` holds the cross-repository contract on every CPU run: the vLLM-Omni RMSNorm, residual add, rope and MoE routing ops are compared bitwise with the Transformers modules of the actor, and the vLLM, vLLM-Omni and verl interfaces the mode calls are checked at the pinned versions. Rerun the gate above after a pin bump that touches any of them; the CPU job cannot see kernel-level differences.
+`test_qwen3_omni_true_on_policy_contract_on_cpu.py` holds the cross-repository contract on every CPU run: the vLLM-Omni RMSNorm, residual add, rope and MoE routing ops are compared bitwise with the Transformers modules of the actor, and the vLLM, vLLM-Omni and verl interfaces the mode calls are checked at the pinned versions. `test_qwen3_omni_true_on_policy_thinker_on_cpu.py` checks the linear methods and the MoE block of verl-omni's rollout thinker class against the vLLM and vLLM-Omni ones they replace, and that the installed package registers the class with both; the attribute paths of the full thinker are only exercised by the gate. Rerun the gate above after a pin bump that touches any of them; the CPU job cannot see kernel-level differences.
 
-GPU test of the experts implementation against vLLM's kernel and the `grouped_mm` backward:
+GPU tests of the experts implementation against vLLM's kernel and the `grouped_mm` backward, and, on Hopper GPUs, of the rollout's `F.linear` and expert tiles against the batch-invariant kernels they replace:
 
 ```bash
-pytest tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py
+pytest tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py tests/models/test_qwen3_omni_true_on_policy_thinker_gpu.py
 ```

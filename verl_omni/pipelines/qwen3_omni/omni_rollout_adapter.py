@@ -131,7 +131,7 @@ class Qwen3OmniRolloutAdapter(OmniRolloutPipelineBase):
         """Override model_arch to the thinker-only class when in thinker_only mode.
 
         Under ``model.true_on_policy`` the thinker stage also runs with HF numerics, so its log-probs match
-        the HF actor bitwise.
+        the HF actor bitwise, and thinker_only mode loads verl-omni's thinker class with the faster kernels.
         """
         if stage_id != 0:
             return {}
@@ -140,6 +140,8 @@ class Qwen3OmniRolloutAdapter(OmniRolloutPipelineBase):
             extras["model_arch"] = "Qwen3OmniMoeThinkerForConditionalGeneration"
         if model_config.true_on_policy:
             extras["additional_config"] = {"hf_numerics": True}
+            if pipeline_mode == "thinker_only":
+                extras["model_arch"] = "TrueOnPolicyQwen3OmniMoeThinker"
         return extras
 
     @classmethod
