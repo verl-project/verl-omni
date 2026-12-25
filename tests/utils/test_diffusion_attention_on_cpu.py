@@ -113,6 +113,20 @@ def test_veomni_missing_attention_implementation_defaults_to_eager():
     validate_attention_consistency(config)
 
 
+def test_veomni_explicit_null_attention_implementation_is_rejected():
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {"attn_backend": "_flash_3_varlen_hub"},
+                "actor": {"strategy": "veomni", "veomni_config": {"attn_implementation": None}},
+                "rollout": {"rollout_attn_backend": "TORCH_SDPA"},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="attn_implementation must not be null"):
+        validate_attention_consistency(config)
+
+
 def test_veomni_attention_mapping_supports_attribute_configs():
     config = SimpleNamespace(
         actor_rollout_ref=SimpleNamespace(

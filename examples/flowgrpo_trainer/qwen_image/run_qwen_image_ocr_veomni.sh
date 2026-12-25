@@ -51,6 +51,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.strategy=$TRAINER_BACKEND \
     actor_rollout_ref.actor.veomni_config.strategy=$TRAINER_BACKEND \
     actor_rollout_ref.actor.veomni_config.ulysses_parallel_size=$ACTOR_SP \
+    actor_rollout_ref.actor.veomni_config.attn_implementation=flash_attention_3_hub \
     actor_rollout_ref.actor.veomni_config.param_offload=True \
     actor_rollout_ref.actor.veomni_config.optimizer_offload=True \
     actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_grpo \
@@ -73,6 +74,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=50 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.ref.veomni_config.strategy=$TRAINER_BACKEND \
+    actor_rollout_ref.ref.veomni_config.attn_implementation=flash_attention_3_hub \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=32 \
     reward.num_workers=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP)) \
     reward.reward_model.enable=True \

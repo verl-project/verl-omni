@@ -90,7 +90,18 @@ def _actor_attention_backend(config: Any) -> str:
     strategy = _get(actor_cfg, "strategy")
     if strategy == "veomni":
         engine_cfg = _get(actor_cfg, "veomni_config")
-        implementation = _get(engine_cfg, "attn_implementation", "eager")
+        key = "attn_implementation"
+        if engine_cfg is None:
+            implementation = "eager"
+        else:
+            has_key = (key in engine_cfg) if hasattr(engine_cfg, "__contains__") else hasattr(engine_cfg, key)
+            raw_value = engine_cfg.get(key) if hasattr(engine_cfg, "get") else getattr(engine_cfg, key, None)
+            if has_key and raw_value is None:
+                raise ValueError(
+                    "veomni_config.attn_implementation must not be null; set eager, veomni_eager, "
+                    "or a supported flash attention backend."
+                )
+            implementation = raw_value if has_key else "eager"
         if implementation not in VEOMNI_ATTENTION_BACKENDS:
             raise ValueError(
                 f"Unknown veomni_config.attn_implementation={implementation!r}. "
