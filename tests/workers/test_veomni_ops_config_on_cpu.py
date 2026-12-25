@@ -505,12 +505,21 @@ def test_build_ops_config_gates_veomni_eager_on_veomni_version(
         ("not-a-version", False),
         (None, False),
         ("", False),
-        ("0." + "9" * 5000, False),
     ],
 )
 def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
     monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)
     assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
+
+
+def test_veomni_eager_rejects_version_parse_value_error(monkeypatch, diffusion_engine_module):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: "0.1.15")
+
+    def reject_version(_):
+        raise ValueError("cannot parse version")
+
+    monkeypatch.setattr(diffusion_engine_module, "Version", reject_version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is False
 
 
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
