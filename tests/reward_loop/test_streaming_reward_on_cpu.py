@@ -466,8 +466,8 @@ async def test_group_fanout_and_merge():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_local", [False, True])
-async def test_local_routing_spills_while_busy_then_reuses_local_replica(monkeypatch, fail_local):
+@pytest.mark.parametrize("exit_kind", ["success", "failure", "cancel"])
+async def test_local_routing_spills_while_busy_then_reuses_local_replica(monkeypatch, exit_kind):
     from verl_omni.reward_loop import streaming
 
     monkeypatch.setattr(streaming.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "agent-node"))
@@ -480,7 +480,7 @@ async def test_local_routing_spills_while_busy_then_reuses_local_replica(monkeyp
         if replica == "local" and index == 1:
             local_started.set()
             await release_local.wait()
-            if fail_local:
+            if exit_kind == "failure":
                 raise RuntimeError("local scorer failed")
         return {"reward_score": index}
 
@@ -491,33 +491,120 @@ async def test_local_routing_spills_while_busy_then_reuses_local_replica(monkeyp
 
     local, remote = worker("local", "agent-node"), worker("remote", "other-node")
     singleton = worker("other", "other-node")
-    client = create_async_reward_client(
-        {"model": (remote, local), "other": (singleton,)},
-        StreamingRewardConfig(prefer_local_workers=True, max_inflight=2),
-    )
+    groups = {"model": (remote, local), "other": (singleton,)}
+    config = StreamingRewardConfig(prefer_local_workers=True, max_inflight=2)
+    client = create_async_reward_client(groups, config)
+    peer = create_async_reward_client(groups, config)
     first = asyncio.create_task(_score(client, _sample(1)))
     try:
         async with asyncio.timeout(5):
             await local_started.wait()
-            assert (await _score(client, _sample(2)))["reward_score"] == 4
+            if exit_kind == "cancel":
+                first.cancel()
+            spill, independent = await asyncio.gather(_score(client, _sample(2)), _score(peer, _sample(3)))
+            assert (spill["reward_score"], independent["reward_score"]) == (4, 6)
+            assert not first.done()
             release_local.set()
-            if fail_local:
+            if exit_kind == "failure":
                 with pytest.raises(RuntimeError, match="local scorer failed"):
+                    await first
+            elif exit_kind == "cancel":
+                with pytest.raises(asyncio.CancelledError):
                     await first
             else:
                 assert (await first)["reward_score"] == 2
-            assert (await _score(client, _sample(3)))["reward_score"] == 6
+            assert (await _score(client, _sample(4)))["reward_score"] == 8
     finally:
         release_local.set()
         await asyncio.gather(first, return_exceptions=True)
+        await asyncio.gather(client.close(), peer.close())
+
+    assert calls["local"] == [1, 3, 4]
+    assert calls["remote"] == [2]
+    assert sorted(calls["other"]) == [1, 2, 3, 4]
+    assert local.get_score_node_id.remote.await_count == remote.get_score_node_id.remote.await_count == 2
+    singleton.get_score_node_id.remote.assert_not_called()
+
+
+def _client_with_slow_probe(monkeypatch, timeout=None):
+    from verl_omni.reward_loop import streaming
+
+    monkeypatch.setattr(streaming.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "here"))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_probe():
+        started.set()
+        await release.wait()
+        return "elsewhere"
+
+    local, remote = Mock(), Mock()
+    local.get_score_node_id.remote = AsyncMock(return_value="here")
+    remote.get_score_node_id.remote = AsyncMock(side_effect=slow_probe)
+    local.compute_score_batch.remote = AsyncMock(return_value=[{"reward_score": 1}])
+    remote.compute_score_batch.remote = AsyncMock(return_value=[{"reward_score": 2}])
+    config = StreamingRewardConfig(prefer_local_workers=True, timeout=timeout)
+    client = create_async_reward_client({"model": (remote, local)}, config)
+    return client, local, remote, started, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["timeout", "cancel"])
+async def test_interrupted_discovery_never_submits_score(monkeypatch, exit_kind):
+    client, local, remote, started, release = _client_with_slow_probe(
+        monkeypatch, 0.05 if exit_kind == "timeout" else None
+    )
+    first = asyncio.create_task(_score(client, _sample(1)))
+    tasks = [first]
+    peer = None
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            if exit_kind == "cancel":
+                peer = asyncio.create_task(_score(client, _sample(2)))
+                tasks.append(peer)
+                await asyncio.sleep(0)
+                first.cancel()
+            await asyncio.wait({first})
+            with pytest.raises(TimeoutError if exit_kind == "timeout" else asyncio.CancelledError):
+                await first
+            local.compute_score_batch.remote.assert_not_called()
+            release.set()
+            result = await peer if peer is not None else await _score(client, _sample(2))
+            assert result["reward_score"] == 1
+            local.compute_score_batch.remote.assert_called_once()
+            remote.compute_score_batch.remote.assert_not_called()
+            remote.get_score_node_id.remote.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await client.close()
 
-    assert calls["local"] == [1, 3]
-    assert calls["remote"] == [2]
-    assert sorted(calls["other"]) == [1, 2, 3]
-    local.get_score_node_id.remote.assert_awaited_once()
-    remote.get_score_node_id.remote.assert_awaited_once()
-    singleton.get_score_node_id.remote.assert_not_called()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [False, True])
+async def test_unresponsive_node_probe_does_not_block_scoring_or_shutdown(monkeypatch, close):
+    client, local, remote, started, release = _client_with_slow_probe(monkeypatch)
+    first = asyncio.create_task(_score(client, _sample(1)))
+    tasks = [first]
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            if close:
+                tasks.append(asyncio.create_task(client.close()))
+                await asyncio.wait(tasks)
+                await tasks[1]
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                local.compute_score_batch.remote.assert_not_called()
+            else:
+                await asyncio.wait({first})
+                assert (await first)["reward_score"] == 1
+                local.compute_score_batch.remote.assert_called_once()
+            remote.compute_score_batch.remote.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
 
 
 @pytest.mark.asyncio

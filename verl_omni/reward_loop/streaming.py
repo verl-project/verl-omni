@@ -16,7 +16,7 @@
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -42,8 +42,9 @@ class _RewardReplica:
 
     async def discover_locality(self, source_node: str) -> None:
         try:
-            self.is_local = await self.worker.get_score_node_id.remote() == source_node
-        except RayActorError:
+            async with asyncio.timeout(1.0):
+                self.is_local = await self.worker.get_score_node_id.remote() == source_node
+        except (RayActorError, TimeoutError):
             self.is_local = False
 
     def priority(self) -> tuple[int, bool]:
@@ -55,9 +56,8 @@ class _LocalRewardRouter:
 
     def __init__(self, handles: dict[str, tuple[ActorHandle, ...]]):
         self._groups = {name: [_RewardReplica(worker) for worker in workers] for name, workers in handles.items()}
-        self._discovery: asyncio.Task | None = None
 
-    async def _discover(self) -> None:
+    async def discover(self) -> None:
         source_node = ray.get_runtime_context().get_node_id()
         await asyncio.gather(
             *(
@@ -68,12 +68,8 @@ class _LocalRewardRouter:
             )
         )
 
-    @asynccontextmanager
-    async def reserve(self):
-        if self._discovery is None:
-            self._discovery = asyncio.create_task(self._discover())
-        await self._discovery
-
+    @contextmanager
+    def reserve(self):
         selected = {}
         for name, replicas in self._groups.items():
             best = min(replica.priority() for replica in replicas)
@@ -133,18 +129,26 @@ def create_async_reward_client(
             if router is None
             else router.reserve()
         )
-        async with selection as selected:
+        with selection as selected:
             outputs = await dispatch_reward_groups(data, selected, {})
         return merge_reward_outputs([values[0] for values in outputs.values()])
 
-    return AsyncRewardClient(score, config)
+    return AsyncRewardClient(score, config, discover_locality=router.discover if router else None)
 
 
 class AsyncRewardClient:
     """Track in-flight scores for one agent worker."""
 
-    def __init__(self, score: Callable[[DataProto], Awaitable[dict]], config: StreamingRewardConfig | None = None):
+    def __init__(
+        self,
+        score: Callable[[DataProto], Awaitable[dict]],
+        config: StreamingRewardConfig | None = None,
+        *,
+        discover_locality: Callable[[], Awaitable[None]] | None = None,
+    ):
         self._score = score
+        self._discover_locality = discover_locality
+        self._discovery: asyncio.Future[None] | None = None
         self._timeout = config.timeout if config is not None else None
         self._slots = asyncio.Semaphore(config.max_inflight) if config is not None else None
         self._pending = set()
@@ -173,6 +177,13 @@ class AsyncRewardClient:
         if self._closed:
             raise RuntimeError("Streaming reward admission is closed")
         async with asyncio.timeout(self._timeout):
+            if self._discover_locality is not None:
+                if self._discovery is None:
+                    self._discovery = asyncio.ensure_future(self._discover_locality())
+                # A cancelled sample must leave discovery available to its peers.
+                await asyncio.shield(self._discovery)
+                if self._closed:
+                    raise RuntimeError("Streaming reward admission is closed")
             task = asyncio.create_task(self._score(data))
             self._pending.add(task)
             try:
@@ -183,4 +194,8 @@ class AsyncRewardClient:
     async def close(self) -> None:
         """Stop accepting samples and wait for pending scores."""
         self._closed = True
-        await await_owned(asyncio.gather(*self._pending, return_exceptions=True))
+        pending = list(self._pending)
+        if self._discovery is not None:
+            self._discovery.cancel()
+            pending.append(self._discovery)
+        await await_owned(asyncio.gather(*pending, return_exceptions=True))
