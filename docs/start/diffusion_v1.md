@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/09/2026
+Last updated: 12/25/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -595,6 +595,27 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   For custom recipes, declare the tensors the training pipeline consumes,
   including embedding masks and any CFG inputs. Missing required fields
   raise without reading the full row.
+- `trainer.reuse_proximal_anchor` (default `false`) takes the old log-probs of
+  each step's first mini-batch from its own training forward, which runs before
+  any optimizer step, and skips their separate `old_log_prob` forward. Later
+  mini-batches still get theirs before the first update, so the anchor stays
+  fixed. One update per step (`train_batch_size == ppo_mini_batch_size`) drops
+  the stage, two halve it, and `separate_async` reuses the first of its
+  `parameter_sync_step` local updates. Startup refuses the flag unless the run
+  uses the V1 trainer with `algorithm.trainer_type=policy_gradient`,
+  `actor_rollout_ref.model.model_type=diffusion_model`, an FSDP actor,
+  `ppo_epochs=1`, `shuffle=false` and a loss that reads the old log-probs, with
+  rollout correction (bypass, IS or RS) off in both `algorithm` and
+  `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
+  update also refuses any active dropout in the actor, such as the
+  `lora_dropout` of a LoRA loaded from `model.lora_adapter_path`.
+  A step runs the ordinary stage for all rows when its batch was padded or the
+  rows left per rank do not fill whole micro-batches of
+  `rollout.log_prob_micro_batch_size_per_gpu`
+  (`actor.ppo_micro_batch_size_per_gpu` when that is null).
+  `actor/proximal_anchor_reused` reports the share of rows reused.
+  `rollout_corr/*` covers the rows with a separate forward, or every row after
+  the update when there is none.
 - `trainer.v1.separate_async.parameter_sync_step` controls the number of local
   actor updates per rollout-weight synchronization cycle.
 - `trainer.v1.separate_async.hybrid_rollout.enable_switch` lends the colocated

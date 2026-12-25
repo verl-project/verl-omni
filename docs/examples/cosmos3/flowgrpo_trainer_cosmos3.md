@@ -1,0 +1,1 @@
+../../../examples/flowgrpo_trainer/cosmos3/README.md

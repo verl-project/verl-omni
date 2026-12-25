@@ -21,6 +21,7 @@ import os
 import shutil
 import warnings
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
 
@@ -53,6 +54,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.utils.memory_utils import aggressive_empty_cache
+from verl.utils.metric import AggregationType, Metric
 from verl.utils.model import convert_weight_keys
 from verl.utils.py_functional import append_to_dict
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -653,7 +655,29 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    @staticmethod
+    def _materialize_step_scalars(output_lst):
+        """Batch the transfer of detached losses and mean metrics before DP aggregation."""
+        pending = defaultdict(list)
+        for output in output_lst:
+            losses = output.get("loss", [])
+            for index, value in enumerate(losses):
+                if isinstance(value, torch.Tensor):
+                    pending[value.device, value.dtype].append((losses, index, value))
+            for metrics in output.get("metrics", []):
+                for key, value in metrics.items():
+                    if isinstance(value, torch.Tensor):
+                        pending[value.device, value.dtype].append((metrics, key, value))
+
+        for entries in pending.values():
+            values = torch.stack([value.reshape(()) for _, _, value in entries]).tolist()
+            for (container, key, _), value in zip(entries, values, strict=True):
+                if isinstance(key, str):
+                    value = Metric(aggregation=AggregationType.MEAN, value=value)
+                container[key] = value
+
     def postprocess_batch_func(self, output_lst, indices, data: TensorDict):
+        self._materialize_step_scalars(output_lst)
         model_output = {}
         losses = []
         aggregated_metrics = {}
@@ -1241,9 +1265,20 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine with PPO forward/backward and I/O preparation."""
 
+    supports_training_model_output = True
+
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        if (
+            not forward_only
+            and "reuse_proximal_anchor" in data
+            and any(isinstance(module, torch.nn.Dropout) and module.p > 0 for module in self.module.modules())
+        ):
+            raise ValueError(
+                "trainer.reuse_proximal_anchor=true requires a training forward without dropout, but the actor has "
+                "active dropout modules, e.g. from the lora_dropout of an adapter loaded from model.lora_adapter_path."
+            )
         custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
             self, data, loss_function, forward_only
         )
@@ -1321,6 +1356,7 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
 
         if loss_function is not None:
             data = prepare_ppo_loss_data(micro_batch, step)
+            tu.assign_non_tensor(data, defer_diffusion_metrics=True)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -1328,8 +1364,9 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             metrics = {}
 
         output = {
-            "model_output": model_output,
-            "loss": loss.detach().item(),
+            # Training callers can ask for the log-probs; the other outputs are latent-sized.
+            "model_output": model_output if forward_only else {"log_probs": model_output["log_probs"].detach()},
+            "loss": loss.detach(),
             "metrics": metrics,
         }
 

@@ -16,6 +16,7 @@ from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
 
 PPO_LOSS_STEP_FIELDS = (
+    "reuse_proximal_anchor",
     "old_log_probs",
     "advantages",
     "ref_log_prob",

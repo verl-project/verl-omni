@@ -85,6 +85,7 @@ algo/diffusion_opd.md
 algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
+algo/rl_kernel_zero_mismatch.md
 algo/performance.md
 ```
 
@@ -128,6 +129,7 @@ examples/minimax_h3/diffusionnft_trainer_minimax_h3.md
 examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md
 examples/boogu_image/flowgrpo_trainer_boogu_image.md
 examples/boogu_image/diffusionnft_trainer_boogu_image.md
+examples/cosmos3/flowgrpo_trainer_cosmos3.md
 examples/bagel/flowgrpo_trainer_bagel.md
 examples/gspo_trainer.md
 examples/qwen3_omni/gspo_trainer_qwen3_omni.md

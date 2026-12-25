@@ -36,6 +36,7 @@ from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
 PPO_OPTIONAL = (
+    "reuse_proximal_anchor",
     "ref_log_prob",
     "ref_prev_sample_mean",
     "teacher_prev_sample_mean",
@@ -517,6 +518,7 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
             for key in ("old_log_probs", "advantages", *PPO_OPTIONAL):
                 torch.testing.assert_close(expected[key], batch[key][rows, step])
             torch.testing.assert_close(expected["valid_trajectory"], batch["valid_trajectory"][rows])
+        assert tu.get_non_tensor_data(expected, "defer_diffusion_metrics", default=False) is (algorithm == "ppo")
         assert set(expected.keys()) == set(actual.keys())
         for key, value in expected.items():
             if isinstance(value, torch.Tensor):
