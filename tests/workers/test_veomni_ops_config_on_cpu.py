@@ -471,11 +471,34 @@ def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engi
 
 
 @pytest.mark.parametrize("requested", ["eager", "veomni_eager"])
-def test_build_ops_config_accepts_eager_attention_backends(monkeypatch, diffusion_engine_cls, requested):
+def test_build_ops_config_accepts_eager_attention_backends(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls, requested
+):
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: True)
     monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
     engine = object.__new__(diffusion_engine_cls)
     engine.engine_config = SimpleNamespace(attn_implementation=requested)
     assert engine._build_ops_config().attn_implementation == requested
+
+
+def test_build_ops_config_rejects_veomni_eager_before_veomni_015(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls
+):
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: False)
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation="veomni_eager")
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [("0.1.14", False), ("0.1.15", True), ("0.1.15rc1", True), ("0.1.16.dev0", True)],
+)
+def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
 
 
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
