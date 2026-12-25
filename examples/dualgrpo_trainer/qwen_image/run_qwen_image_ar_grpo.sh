@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Qwen-Image LoRA DualGRPO RL, vllm_omni rollout
+# Qwen-Image AR-only full weight DualGRPO RL, vllm_omni rollout.
+# The DiT stays frozen (base weights); only the AR text encoder is updated.
 set -eo pipefail
 set -x
 
@@ -9,7 +10,7 @@ export FLASHINFER_DISABLE_VERSION_CHECK=1
 WORKSPACE=${WORKSPACE:-$HOME}
 
 # Data preparation
-# Data source: https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts
+# Data source: https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts
 # Pre-processing:
 # python examples/dualgrpo_trainer/data_process/r2i_bench.py \
 #     --input_dir $WORKSPACE/data/r2i_bench/prompts/ \
@@ -19,17 +20,14 @@ data_train_path=$WORKSPACE/data/r2i_bench/qwen_image/train.parquet
 data_test_path=$WORKSPACE/data/r2i_bench/qwen_image/test.parquet
 
 model_name=Qwen/Qwen-Image
-DIT_REWARD_MODEL_NAME=CodeGoat24/UnifiedReward-2.0-qwen3vl-2b
 
 NUM_GPUS_ACTOR_ROLLOUT_REWARD=${NUM_GPUS:-4}
 NUM_NODES=${NUM_NODES:-1}
 ACTOR_SP=$NUM_GPUS_ACTOR_ROLLOUT_REWARD
 ROLLOUT_TP=2
-REWARD_TP=$NUM_GPUS_ACTOR_ROLLOUT_REWARD
 IMAGE_RESOLUTION=512
 
 ENGINE=vllm_omni
-REWARD_ENGINE=vllm
 # Step-wise continuous batching (mutually exclusive with request-level packing).
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-256}
 
@@ -50,19 +48,14 @@ python3 -m verl_omni.trainer.main_diffusion \
     data.max_prompt_length=1024 \
     actor_rollout_ref.model.model_type=diffusion_composite_model \
     actor_rollout_ref.model.path=$model_name \
-    actor_rollout_ref.model.tokenizer_path=$model_name/tokenizer \
     actor_rollout_ref.model.algorithm=dual_grpo \
-    algorithm.trainer_type=composite_policy_gradient \
-    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
-    actor_rollout_ref.model.lora_rank=8 \
-    actor_rollout_ref.model.lora_alpha=16 \
-    actor_rollout_ref.model.exclude_modules=".*visual.*" \
-    actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
-    actor_rollout_ref.actor.optim.lr=3e-5 \
     actor_rollout_ref.model.ar.optim.lr=2e-6 \
+    algorithm.trainer_type=composite_policy_gradient \
+    actor_rollout_ref.model.train_ar=True \
+    actor_rollout_ref.model.freeze_diffusion=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
@@ -78,7 +71,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.clip_ratio_high=0.28 \
     actor_rollout_ref.actor.clip_ratio_c=10.0 \
     actor_rollout_ref.rollout.ar_calculate_log_probs=True \
-    actor_rollout_ref.rollout.calculate_log_probs=True \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=4 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     actor_rollout_ref.rollout.name=$ENGINE \
@@ -103,30 +95,19 @@ python3 -m verl_omni.trainer.main_diffusion \
     ++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.max_num_seqs=${MAX_NUM_SEQS} \
     reward.num_workers=1 \
     reward.reward_model.enable=False \
-    reward.reward_model.enable_resource_pool=False \
+    reward.accelerator_workers.enabled=True \
+    reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
+    reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \
-    +reward.models.unified_reward.backend=engine \
-    +reward.models.unified_reward.offload=True \
-    +reward.models.unified_reward.model_path=$DIT_REWARD_MODEL_NAME \
-    +reward.models.unified_reward.n_gpus_per_node=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / NUM_NODES)) \
-    +reward.models.unified_reward.nnodes=$NUM_NODES \
-    +reward.models.unified_reward.rollout.name=$REWARD_ENGINE \
-    +reward.models.unified_reward.rollout.tensor_model_parallel_size=$REWARD_TP \
-    +reward.models.unified_reward.rollout.gpu_memory_utilization=0.3 \
+    reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
     "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.pickscore_reward" \
     '+reward.reward_functions.ar.name=compute_score_pickscore' \
-    '+reward.reward_functions.ar.weight=0.0' \
+    '+reward.reward_functions.ar.weight=1.0' \
     '+reward.reward_functions.ar.device=cuda:0' \
-    "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.vlm_as_a_judge" \
-    '+reward.reward_functions.dit.name=compute_score_unified_reward' \
-    '+reward.reward_functions.dit.model=unified_reward' \
-    '+reward.reward_functions.dit.weight=1.0' \
-    '+reward.reward_functions.dit.use_rollout_sampling_params=True' \
-    '+reward.reward_functions.dit.on_malformed=zero' \
     trainer.logger='["console", "swanlab"]' \
     trainer.project_name=dual_grpo \
-    trainer.experiment_name=qwen_image_dualgrpo_lora \
-    trainer.validation_data_dir=validation_data_lora \
+    trainer.experiment_name=qwen_image_dualgrpo_ar_grpo \
+    trainer.validation_data_dir=validation_data_ar_grpo \
     trainer.log_val_generations=8 \
     trainer.val_before_train=False \
     trainer.n_gpus_per_node=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / NUM_NODES)) \
