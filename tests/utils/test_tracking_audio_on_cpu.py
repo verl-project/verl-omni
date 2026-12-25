@@ -287,20 +287,18 @@ def test_audio_failures_preserve_scores_and_use_only_available_clips(monkeypatch
     monkeypatch.setattr(tracking, "_write_wav", writer)
 
     samples = {key: tracking.ValidationAudio(key, torch.ones(8), 16000) for key in ("one", "two")}
-    paths = tracking.log_validation_audio(
-        table, ["wandb", "swanlab", "tensorboard", "mlflow"], samples, {"two": 0.5, "one": 0.25}, 7, str(tmp_path)
-    )
+    paths = tracking.export_validation_audio(samples, tmp_path, 7)
+    rows = [("one", "first", 0.25, samples["one"]), ("two", "second", 0.5, samples["two"])]
+    tracking.log_validation_audio(table, ["wandb", "swanlab", "tensorboard"], rows, 7)
 
     assert set(paths) == {"two"}
-    saved = tmp_path / paths["two"]
-    assert saved.is_file()
+    assert (tmp_path / paths["two"]).is_file()
     wandb.log.assert_called_once_with({"val/audios/sample_1": "encoded"}, step=7, commit=False)
     swanlab.log.assert_called_once()
     unavailable = "[audio unavailable]"
     for backend, first, second in [
         ("wandb", "val/audios/sample_1", unavailable),
         ("swanlab", unavailable, unavailable),
-        ("tensorboard", unavailable, str(saved)),
-        ("mlflow", unavailable, unavailable),
+        ("tensorboard", "first", "second"),
     ]:
         table.log.assert_any_call([backend], [("one", first, 0.25), ("two", second, 0.5)], 7)

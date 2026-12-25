@@ -77,7 +77,7 @@ from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training
 from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.tracking import ValidationAudio, log_validation_audio
+from verl_omni.utils.tracking import ValidationAudio, export_validation_audio, log_validation_audio
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 
 __all__ = ["OmniPPOTrainer"]
@@ -170,7 +170,11 @@ class _ValidationReplayBuffer:
             global_steps=global_steps, partition_id=partition_id, batch_size=batch_size
         )
         if partition_id == "val":
-            self._on_batch(batch.keys)
+            try:
+                self._on_batch(batch.keys)
+            except BaseException:
+                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                raise
         return batch, metrics
 
 
@@ -194,7 +198,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     _training_watchdog: TrainingWatchdog | None = None
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
     _profile_window_active: bool = False
-    _validation_audio: dict[str, ValidationAudio] | None = None
+    _validation_audio: dict[str, ValidationAudio | None] | None = None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -388,13 +392,15 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if not keys:
             return
         data = tq.kv_batch_get(keys=keys, partition_id="val", select_fields=["raw_prompt", "extra_fields"])
-        prompts = _extract_non_tensor_list(data, "raw_prompt", len(keys))
-        extras = _extract_non_tensor_list(data, "extra_fields", len(keys))
-        if prompts is None or extras is None:
-            raise ValueError("Validation audio requires raw_prompt and extra_fields in the validation queue.")
+        prompts = _extract_non_tensor_list(data, "raw_prompt", len(keys)) or [None] * len(keys)
+        extras = _extract_non_tensor_list(data, "extra_fields", len(keys)) or [None] * len(keys)
         for key, prompt, extra in zip(keys, prompts, extras, strict=True):
-            if not isinstance(extra, dict) or extra.get("audio") is None or extra.get("audio_sample_rate") is None:
-                raise ValueError(f"Validation audio requires audio and audio_sample_rate for {key}.")
+            if not isinstance(extra, dict) or extra.get("audio") is None:
+                # Text-only sessions still occupy a row in the validator's score list.
+                samples[key] = None
+                continue
+            if prompt is None or extra.get("audio_sample_rate") is None:
+                raise ValueError(f"Validation audio requires raw_prompt and audio_sample_rate for {key}.")
             text = prompt if isinstance(prompt, str) else last_user_prompt(prompt)
             samples[key] = ValidationAudio(text, extra["audio"], extra["audio_sample_rate"])
 
@@ -402,11 +408,10 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         samples = self._validation_audio
         if samples is None:
             return super()._maybe_log_val_generations(inputs, outputs, scores)
-        trainer = self.config.trainer
-        # When dumping, wait for the keyed rows so media and scores share a single join.
-        if not trainer.get("validation_data_dir"):
-            by_key = dict(zip(samples, scores[: len(samples)], strict=True))
-            log_validation_audio(self.validation_generations_logger, trainer.logger, samples, by_key, self.global_steps)
+        rows = [
+            (clip.prompt if clip else inputs[i], outputs[i], scores[i], clip) for i, clip in enumerate(samples.values())
+        ]
+        log_validation_audio(self.validation_generations_logger, self.config.trainer.logger, rows, self.global_steps)
 
     def _dump_generations(
         self,
@@ -422,16 +427,10 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             if "validation_audio_path" in reward_extra_infos_dict:
                 raise ValueError("Reward diagnostics conflict with the reserved validation_audio_path field.")
             keys = reward_extra_infos_dict["uid"]
-            by_key = {key: score for key, score in zip(keys, scores, strict=True) if key in samples}
-            paths = log_validation_audio(
-                self.validation_generations_logger,
-                self.config.trainer.logger,
-                samples,
-                by_key,
-                self.global_steps,
-                dump_path,
-            )
-            inputs = [samples[key].prompt if key in samples else text for key, text in zip(keys, inputs, strict=True)]
+            paths = export_validation_audio(samples, Path(dump_path), self.global_steps)
+            inputs = [
+                clip.prompt if (clip := samples.get(key)) else text for key, text in zip(keys, inputs, strict=True)
+            ]
             reward_extra_infos_dict = {
                 **reward_extra_infos_dict,
                 "validation_audio_path": [paths.get(key) for key in keys],

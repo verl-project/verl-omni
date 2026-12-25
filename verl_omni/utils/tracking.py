@@ -505,7 +505,10 @@ class ValidationAudio:
         self.sample_rate = int(self.sample_rate)
 
 
-def _export_validation_audio(samples: dict[str, ValidationAudio], root: Path, step: int) -> dict[str, str]:
+def export_validation_audio(samples: dict[str, ValidationAudio | None], root: Path, step: int) -> dict[str, str]:
+    """Return relative WAV paths by final session key, preserving the selected row numbers."""
+    if not any(samples.values()):
+        return {}
     # A resumed step can select different prompts while its previous JSONL is still in use.
     directory = Path("audio") / str(step) / uuid.uuid4().hex
     try:
@@ -515,6 +518,8 @@ def _export_validation_audio(samples: dict[str, ValidationAudio], root: Path, st
         return {}
     paths = {}
     for number, (key, sample) in enumerate(samples.items(), 1):
+        if sample is None:
+            continue
         relative = directory / f"sample_{number}.wav"
         try:
             _write_wav(sample.waveform, sample.sample_rate, root / relative)
@@ -525,14 +530,12 @@ def _export_validation_audio(samples: dict[str, ValidationAudio], root: Path, st
     return paths
 
 
-def _log_audio_clips(backend: str, samples: dict[str, ValidationAudio], step: int) -> dict[str, str]:
+def _log_audio_clips(backend: str, clips: dict[int, ValidationAudio], step: int) -> dict[int, str]:
     """Return media references only for clips successfully published to this backend."""
-    if backend not in ("wandb", "swanlab"):
-        return {}
     references = {}
     media = {}
-    for number, (key, sample) in enumerate(samples.items(), 1):
-        name = f"val/audios/sample_{number}"
+    for index, sample in clips.items():
+        name = f"val/audios/sample_{index + 1}"
         try:
             if backend == "wandb":
                 import wandb
@@ -545,35 +548,30 @@ def _log_audio_clips(backend: str, samples: dict[str, ValidationAudio], step: in
         except Exception as error:
             logger.warning("Could not encode %s for %s: %s", name, backend, error)
             continue
-        references[key] = name
+        references[index] = name
     return references if _log_validation_media(backend, media, step) else {}
 
 
 def log_validation_audio(
     generations_logger: Any,
     loggers: Sequence[str],
-    samples: dict[str, ValidationAudio],
-    scores: dict[str, float],
+    samples: Sequence[tuple[str, str, float, ValidationAudio | None]],
     step: int,
-    output_dir: str | None = None,
-) -> dict[str, str]:
-    """Publish validation clips and return successful WAV paths relative to the JSONL directory."""
+) -> None:
+    """Log decoded validation rows, substituting clip references only on audio-capable backends."""
     if not samples:
-        return {}
-    paths = {}
-    local = {}
-    if output_dir:
-        paths = _export_validation_audio(samples, Path(output_dir), step)
-        local = {key: os.path.join(output_dir, path) for key, path in paths.items()}
+        return
+    clips = {i: clip for i, (_, _, _, clip) in enumerate(samples) if clip is not None}
     if isinstance(loggers, str):
         loggers = [loggers]
     for backend in loggers:
-        references = local if backend in ("console", "tensorboard") else _log_audio_clips(backend, samples, step)
-        rows = [
-            (sample.prompt, references.get(key, "[audio unavailable]"), scores[key]) for key, sample in samples.items()
-        ]
+        rows = [(prompt, output, score) for prompt, output, score, _ in samples]
+        if backend in ("wandb", "swanlab"):
+            references = _log_audio_clips(backend, clips, step)
+            for i in clips:
+                prompt, _, score = rows[i]
+                rows[i] = (prompt, references.get(i, "[audio unavailable]"), score)
         _log_validation_table(generations_logger, [backend], rows, step)
-    return paths
 
 
 def log_ar_generations_to_wandb(logger_cls, samples, step):

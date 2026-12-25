@@ -27,6 +27,7 @@ import transfer_queue as tq
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tracking import ValidationGenerationsLogger
 
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
 
@@ -54,7 +55,7 @@ def validation(monkeypatch, tmp_path):
     )
     trainer.global_steps = 7
     trainer.validation_generations_logger = Mock()
-    trainer.tokenizer = Mock(pad_token_id=0, decode=Mock(return_value="token text"))
+    trainer.tokenizer = Mock(pad_token_id=0, decode=lambda ids, **kwargs: f"token {ids.max()}")
     trainer.agent_loop_manager = Mock()
     trainer.reward_loop_manager = Mock()
     trainer._val_metrics_update = Mock(return_value={})
@@ -69,13 +70,13 @@ def validation(monkeypatch, tmp_path):
     for i, key in enumerate(batches[0] + batches[1]):
         rows[key] = {
             "uid": key.split("_")[0],
-            "prompts": torch.arange(i + 1),
+            "prompts": torch.arange(i + 1) + 10,
             "responses": torch.arange(i + 1),
             "num_turns": 1,
             "rm_scores": torch.tensor([i / 4]),
             "raw_prompt": [{"role": "user", "content": f"prompt {i}"}],
             "extra_fields": {
-                "audio": torch.tensor([0.25, -0.5]),
+                "audio": torch.tensor([i / 8, -0.5]),
                 "audio_sample_rate": 16000 + i,
                 "reward_extra_info": {"audio_path": f"scorer/{i}.wav"},
             },
@@ -122,21 +123,29 @@ def test_string_flag_cannot_enable_audio_logging(validation):
         trainer._validate()
 
 
-def test_final_audio_follows_scores_across_batches_and_sorted_dump(validation, tmp_path):
+def test_final_audio_follows_scores_across_batches_and_sorted_dump(validation, tmp_path, monkeypatch):
     trainer, rows, reads = validation
+    trainer.config.trainer.logger = ["mlflow", "swanlab"]
+    trainer.validation_generations_logger = ValidationGenerationsLogger()
+    artifact = []
+    mlflow = Mock(log_artifact=lambda path: artifact.extend(json.loads(path.read_text())))
+    swanlab = Mock()
+    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
+    monkeypatch.setitem(sys.modules, "swanlab", swanlab)
     records = _validate_and_read(trainer, tmp_path)
     assert reads == [["c_0_0", "b_0_1"], ["a_0_0"]]
     assert [r["uid"] for r in records] == sorted(rows)
     retained = {r["uid"]: r for r in records if r["validation_audio_path"] is not None}
     expected = ["c_0_0", "b_0_1", "a_0_0"]
     assert retained.keys() == set(expected)
-    logged = trainer.validation_generations_logger.log.call_args.args[1]
+    assert len(artifact) == len(expected)
+    assert swanlab.Audio.call_count == len(expected)
     for i, key in enumerate(expected, 1):
         row = retained[key]
         assert row["audio_path"] == f"scorer/{i}.wav"
-        assert (row["input"], row["output"], row["score"]) == (f"prompt {i}", "token text", i / 4)
+        assert (row["input"], row["output"], row["score"]) == (f"prompt {i}", f"token {i}", i / 4)
+        assert artifact[i - 1] == {k: row[k] for k in ("input", "output", "score")}
         path = str(tmp_path / row["validation_audio_path"])
-        assert logged[i - 1] == (row["input"], path, row["score"])
         with wave.open(path, "rb") as wav:
             assert wav.getframerate() == 16000 + i
 
@@ -157,19 +166,22 @@ def test_failed_retry_keeps_previous_manifest_and_wav(validation, tmp_path):
     assert path.read_bytes() == previous
 
 
-def test_tracker_only_uses_replay_order(validation, monkeypatch):
-    trainer, _, reads = validation
+def test_tracker_only_keeps_text_and_audio_aligned(validation, monkeypatch):
+    trainer, rows, reads = validation
     trainer.config.trainer.validation_data_dir = None
-    trainer.config.trainer.log_val_generations = 2
-    trainer.config.trainer.logger = "swanlab"
-    sdk = Mock()
-    monkeypatch.setitem(sys.modules, "swanlab", sdk)
+    trainer.config.trainer.logger = "wandb"
+    rows["c_0_0"]["extra_fields"] = {}
+    wandb = Mock(Audio=lambda audio, sample_rate: (audio[0, 0], sample_rate))
+    monkeypatch.setitem(sys.modules, "wandb", wandb)
     trainer._validate()
-    assert reads == [["c_0_0", "b_0_1"]]
-    sdk.log.assert_called_once()
-    trainer.validation_generations_logger.log.assert_called_once_with(
-        ["swanlab"], [("prompt 1", "val/audios/sample_1", 0.25), ("prompt 2", "val/audios/sample_2", 0.5)], 7
-    )
+    assert reads == [["c_0_0", "b_0_1"], ["a_0_0"]]
+    logged = [
+        ("token 11", "token 1", 0.25),
+        ("prompt 2", "val/audios/sample_2", 0.5),
+        ("prompt 3", "val/audios/sample_3", 0.75),
+    ]
+    trainer.validation_generations_logger.log.assert_called_once_with(["wandb"], logged, 7)
+    assert wandb.log.call_args.args[0] == {"val/audios/sample_2": (0.25, 16002), "val/audios/sample_3": (0.375, 16003)}
 
 
 @pytest.mark.parametrize(
@@ -186,4 +198,6 @@ def test_invalid_audio_metadata_fails_before_export(validation, tmp_path, fields
     rows["b_0_1"]["extra_fields"].update(fields)
     with pytest.raises(ValueError, match=error):
         trainer._validate()
+    assert tq.kv_clear.call_count == trainer.replay_buffer.sample.call_count
+    tq.kv_clear.assert_any_call(keys=["b_0_0", "c_0_0", "b_0_1"], partition_id="val")
     assert not list(tmp_path.iterdir())
