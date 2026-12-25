@@ -22,7 +22,7 @@ import tempfile
 import uuid
 import wave
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -565,13 +565,19 @@ def log_validation_audio(
     if isinstance(loggers, str):
         loggers = [loggers]
     for backend in loggers:
+        table_logger = generations_logger
         rows = [(prompt, output, score) for prompt, output, score, _ in samples]
         if backend in ("wandb", "swanlab"):
             references = _log_audio_clips(backend, clips, step)
             for i in clips:
                 prompt, _, score = rows[i]
                 rows[i] = (prompt, references.get(i, "[audio unavailable]"), score)
-        _log_validation_table(generations_logger, [backend], rows, step)
+        elif backend == "vemlp_wandb" and "wandb" in loggers:
+            # verl keeps both histories in validation_table. Copy the logger settings without its accumulated rows.
+            if not hasattr(generations_logger, "vemlp_validation_logger"):
+                generations_logger.vemlp_validation_logger = replace(generations_logger)
+            table_logger = generations_logger.vemlp_validation_logger
+        _log_validation_table(table_logger, [backend], rows, step)
 
 
 def log_ar_generations_to_wandb(logger_cls, samples, step):

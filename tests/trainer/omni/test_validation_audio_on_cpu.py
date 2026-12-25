@@ -184,6 +184,26 @@ def test_tracker_only_keeps_text_and_audio_aligned(validation, monkeypatch):
     assert wandb.log.call_args.args[0] == {"val/audios/sample_2": (0.25, 16002), "val/audios/sample_3": (0.375, 16003)}
 
 
+def test_wandb_and_vemlp_keep_separate_histories(validation, monkeypatch):
+    from wandb import Table
+
+    trainer, _, _ = validation
+    trainer.config.trainer.logger = ["wandb", "vemlp_wandb"]
+    trainer.config.trainer.log_val_generations = 1
+    trainer.config.trainer.validation_data_dir = None
+    trainer.validation_generations_logger = ValidationGenerationsLogger()
+    wandb, vemlp = Mock(Table=Table), Mock(Table=Table)
+    monkeypatch.setitem(sys.modules, "wandb", wandb)
+    monkeypatch.setitem(sys.modules, "volcengine_ml_platform", SimpleNamespace(wandb=vemlp))
+
+    for step in (1, 2):
+        trainer.global_steps = step
+        trainer._validate()
+        for sdk, output in ((wandb, "val/audios/sample_1"), (vemlp, "token 1")):
+            table = sdk.log.call_args.args[0]["val/generations"]
+            assert table.data == [[i, "prompt 1", output, 0.25] for i in range(1, step + 1)]
+
+
 @pytest.mark.parametrize(
     "fields, error",
     [
