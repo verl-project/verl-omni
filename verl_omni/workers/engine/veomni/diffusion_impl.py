@@ -23,7 +23,7 @@ from typing import Callable, Optional
 
 import torch
 import torch.distributed
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 from tensordict import TensorDict
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
@@ -72,7 +72,7 @@ def _veomni_supports_veomni_eager() -> bool:
         return False
     try:
         return Version(version) >= Version("0.1.15")
-    except InvalidVersion:
+    except ValueError:
         return False
 
 
