@@ -30,6 +30,8 @@ from hydra import compose, initialize_config_dir
 from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
+from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
+
 
 @pytest.fixture
 def api(monkeypatch):
@@ -98,6 +100,36 @@ def case(tmp_path):
 def run_cli(monkeypatch, arguments):
     monkeypatch.setattr(sys, "argv", ["model_merger", *arguments])
     runpy.run_module("verl_omni.model_merger", run_name="__main__")
+
+
+def test_lora_task_type_requires_an_actor_config_marker():
+    with pytest.raises(ValueError, match="Cannot determine LoRA task_type"):
+        _lora_task_type_from_actor_config({"hidden_size": 16})
+
+
+def test_lora_task_type_ignores_veomni_native_diffusion_config():
+    actor_config = {
+        "model_type": "MiniMaxH3DiTModel",
+        "architectures": ["MiniMaxH3DiTModel"],
+        "attention_head_dim": 32,
+        "hidden_size": 16,
+    }
+    assert _lora_task_type_from_actor_config(actor_config) is None
+
+
+def test_lora_task_type_defaults_to_causal_for_transformers_configs():
+    assert _lora_task_type_from_actor_config({"model_type": "custom_arch"}) == "CAUSAL_LM"
+    assert (
+        _lora_task_type_from_actor_config(
+            {"model_type": "custom_arch", "architectures": ["CustomForSequenceClassification"]}
+        )
+        == "CAUSAL_LM"
+    )
+
+
+def test_lora_task_type_detects_causal_lm_architecture_fallback():
+    actor_config = {"model_type": "custom_omni", "architectures": ["CustomOmniForConditionalGeneration"]}
+    assert _lora_task_type_from_actor_config(actor_config) == "CAUSAL_LM"
 
 
 @pytest.mark.parametrize("adapter_name", ["default", "old"])

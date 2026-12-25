@@ -513,6 +513,60 @@ def test_component_export_from_pipeline_does_not_copy_other_assets(tmp_path):
     assert not (result.output_dir / "model_index.json").exists()
 
 
+def test_transformer_merge_accepts_veomni_metadata_and_dit_prefix(tmp_path):
+    config, model = _case(tmp_path, "FluxPipeline")
+    source_config_path = Path(config.hf_model_config_path) / "config.json"
+    source_config = read_json(source_config_path)
+    source_config.update(
+        model_type=source_config["_class_name"],
+        transformers_version="4.57.1",
+        ops_implementation={"attn_implementation": "eager"},
+        encoder_data_balance=False,
+        tie_word_embeddings=True,
+    )
+    write_json(source_config_path, source_config)
+    rank_path = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    torch.save({f"dit.{key}": value for key, value in torch.load(rank_path, weights_only=True).items()}, rank_path)
+
+    result = merge_model(config)
+
+    loaded = type(model).from_pretrained(result.output_dir, local_files_only=True)
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_transformer_merge_rejects_mismatched_veomni_metadata(tmp_path):
+    config, _ = _case(tmp_path, "FluxPipeline")
+    source_config_path = Path(config.hf_model_config_path) / "config.json"
+    source_config = read_json(source_config_path)
+    source_config["model_type"] = "WrongTransformer"
+    source_config["ops_implementation"] = {"attn_implementation": "eager"}
+    write_json(source_config_path, source_config)
+    with pytest.raises(ValueError, match="Unrecognized transformer config fields"):
+        merge_model(config)
+
+
+def test_minimax_h3_native_pipeline_accepts_veomni_native_actor(tmp_path):
+    from safetensors.torch import load_file
+
+    config, model = _h3_pipeline_case(tmp_path)
+    source_config = read_json(Path(config.base_model) / "transformer/config.json")
+    source_config["model_type"] = source_config.pop("_class_name")
+    write_json(Path(config.hf_model_config_path) / "config.json", source_config)
+    expected = _h3_native_state(model)
+    rank_path = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    source_state = {f"dit.{key}": expected[key] for key in expected if key != "rope.inv_freq"}
+    torch.save(source_state, rank_path)
+
+    result = merge_model(config)
+
+    actual = {}
+    for path in set(weight_files(result.output_dir / "transformer", "model.safetensors").values()):
+        actual.update(load_file(path))
+    assert set(actual) == set(expected)
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
 def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture):
     from safetensors.torch import load_file
