@@ -25,9 +25,9 @@ from typing import Any
 import torch
 
 if __package__:
-    from .check_diffusion_consistency import _digest, _json, _number, _relative, _require
+    from .check_diffusion_consistency import _digest, _json, _number, _relative, _require, _resolve_existing
 else:
-    from check_diffusion_consistency import _digest, _json, _number, _relative, _require
+    from check_diffusion_consistency import _digest, _json, _number, _relative, _require, _resolve_existing
 
 
 def _object(value, label, keys=None):
@@ -161,7 +161,7 @@ class _Run:
 
 
 def _read_run(root: Path, fixture: dict, inputs: dict) -> _Run:
-    root = root.resolve(strict=True)
+    root = _resolve_existing(root)
     meta = _object(
         _json(_relative(root, "run.json").read_bytes(), "run.json"),
         "run.json",
@@ -305,7 +305,7 @@ def _invalid_tensor(value, spec):
     if spec is None:
         return None if value is None else "expected an absent gradient (None)"
     if (
-        type(value) is not torch.Tensor
+        type(value) not in (torch.Tensor, torch.nn.Parameter)
         or value.device.type != "cpu"
         or value.layout != torch.strided
         or value.is_nested

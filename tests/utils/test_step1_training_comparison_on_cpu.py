@@ -322,6 +322,22 @@ def test_noncontiguous_logical_values(pair):
     assert pair(change)["status"] == "exact"
 
 
+@pytest.mark.parametrize("delta", [0, 1])
+def test_saved_parameter_compared_to_plain_tensor(pair, delta):
+    def change(side, payload):
+        if side == "b":
+            params = payload["updates"][0]["parameters"]
+            params["weight"] = torch.nn.Parameter(params["weight"] + delta)
+
+    report = pair(change)
+    if delta == 0:
+        assert report["status"] == "exact"
+    else:
+        assert report["status"] == "mismatch"
+        (diff,) = report["differences"]
+        assert (diff["kind"], diff["owner"], diff["field"]) == ("parameters", 0, "weight")
+
+
 @pytest.mark.parametrize(
     "damage,expected", [("dtype", "expected"), ("skipped", "did not step"), ("unknown", "unknown prompt UID")]
 )
@@ -373,7 +389,8 @@ def test_invalid_run_envelope(fixture, tmp_path, pair, damage, compare_step1):
     assert compare_step1(fixture, tmp_path / "a", tmp_path / "b")["status"] == "incomplete"
 
 
-def test_cli_writes_machine_readable_result_and_propagates_exit_codes(fixture, tmp_path, pair):
+@pytest.fixture
+def invoke_cli(fixture, tmp_path):
     def invoke():
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--fixture", str(fixture), "a", "b"],
@@ -381,7 +398,28 @@ def test_cli_writes_machine_readable_result_and_propagates_exit_codes(fixture, t
             capture_output=True,
             text=True,
         )
-        return result.returncode, json.loads(result.stdout)["status"]
+        return result.returncode, json.loads(result.stdout)
+
+    return invoke
+
+
+@pytest.mark.parametrize("relative_path", ["b", "b/run.json", "b/tensors-b.pt"])
+def test_cli_reports_symlink_loop_on_affected_side(tmp_path, pair, invoke_cli, relative_path):
+    pair()
+    path = tmp_path / relative_path
+    path.rename(path.with_name("original"))
+    path.symlink_to(path.name)
+    code, report = invoke_cli()
+    assert (code, report["status"]) == (3, "incomplete")
+    (issue,) = report["issues"]
+    assert issue["side"] == "right"
+    assert path.name in issue["error"]
+
+
+def test_cli_writes_machine_readable_result_and_propagates_exit_codes(fixture, pair, invoke_cli):
+    def invoke():
+        code, report = invoke_cli()
+        return code, report["status"]
 
     pair()
     assert invoke() == (0, "exact")
@@ -446,6 +484,7 @@ def test_combined_residual_and_missing_evidence(fixture, pair):
         "no_reason",
         "bad_dtype",
         "wrong_grad_shape",
+        "empty_dimension",
         "duplicate_row",
         "missing_slot",
         "duplicate_slot",
@@ -467,6 +506,8 @@ def test_fixture_rejects_ambiguous_contract(fixture, tmp_path, damage, compare_s
         fields["gradients"]["weight"]["dtype"] = "complex128"
     elif damage == "wrong_grad_shape":
         fields["gradients"]["weight"]["shape"] = [1, 4]
+    elif damage == "empty_dimension":
+        fields["reductions"]["reward/mean"]["shape"] = [0]
     elif damage == "duplicate_row":
         batch["rows"].append(batch["rows"][0])
     elif damage == "missing_slot":

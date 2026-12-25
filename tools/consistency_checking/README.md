@@ -100,7 +100,9 @@ writes a complete example with four rows and two optimizer updates.
   switches between absent and present requires a different fixture format.
 - Supported dtypes are float16, bfloat16, float32, float64, bool, uint8 and
   signed integers of widths 8 through 64. The checker accepts finite, dense
-  tensors, including scalars and noncontiguous views.
+  tensors, including noncontiguous views and `nn.Parameter` values.
+  Use `[]` for a scalar. Every dimension must be positive, so shapes such as
+  `[0]` are invalid.
 
 **Run format.** Each run directory contains a `run.json` and one PyTorch payload.
 For example, a manifest for the CPU fixture can use the following fields
@@ -119,8 +121,10 @@ For example, a manifest for the CPU fixture can use the following fields
 }
 ```
 
-The checker verifies the observed dataset row ID or input fingerprint at each
-fixture position, maps each local prompt UID to that position, and resolves
+The checker compares each manifest's declared `input_id` with the fixture at
+the same position. The producer is responsible for recording the dataset row
+ID or fingerprint of the input it consumed. The checker maps each local prompt
+UID to its fixture position and resolves
 `<uid>_<session>_<output>` keys using that map. Payload paths may be relative
 or absolute under the recorded source root. They resolve within the supplied
 run directory after relocation. Only the verified tensor contents participate
@@ -162,9 +166,10 @@ before post-step parameters in each update. Fields observed at the same boundary
 are listed alphabetically. A null result means all observed optimizer tensors
 matched. Incomplete evidence or a schedule mismatch leaves this field absent.
 
-The remaining differences (rewards, trajectories and reductions) follow in
-stable identity order. Their records carry no capture timestamps relative to
-the optimizer. List position therefore supplies no evidence of a cause or a
+The remaining differences are sorted by category (reductions, rewards,
+trajectories), then by row identity, then by field name. Step-level reductions
+precede row-level reductions. These observations carry no capture timestamps
+relative to the optimizer. List position therefore supplies no evidence of a cause or a
 first difference across the entire training step.
 
 | Status | CLI exit | Meaning |
