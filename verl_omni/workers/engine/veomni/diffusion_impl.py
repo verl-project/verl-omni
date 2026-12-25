@@ -68,6 +68,8 @@ def _veomni_supports_veomni_eager() -> bool:
         version = importlib.metadata.version("veomni")
     except importlib.metadata.PackageNotFoundError:
         return False
+    if not isinstance(version, str) or not version:
+        return False
     try:
         return Version(version) >= Version("0.1.15")
     except InvalidVersion:
