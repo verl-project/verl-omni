@@ -75,10 +75,10 @@ class TestGetRayTrainerCls:
         config = _make_config(algorithm={"trainer_type": "policy_gradient"})
         assert get_ray_trainer_cls(config) is PolicyGradientRayTrainer
 
-    def test_train_ar_returns_composite_policy_gradient_trainer(self):
+    def test_composite_policy_gradient_trainer_type_returns_composite_trainer(self):
         config = _make_config(
-            algorithm={"trainer_type": "policy_gradient"},
-            trainer={"train_ar": True},
+            algorithm={"trainer_type": "composite_policy_gradient"},
+            actor_rollout_ref={"model": {"train_ar": True}},
         )
         assert get_ray_trainer_cls(config) is CompositePolicyGradientRayTrainer
 

@@ -216,6 +216,7 @@ class TestDiffusionAlgoConfig:
     @pytest.mark.parametrize(
         "kwargs, match",
         [
+            ({"trainer_type": "bogus"}, "Invalid trainer_type"),
             ({"adv_mode": "bogus"}, "Invalid adv_mode"),
             ({"old_policy_decay_schedule": "bogus"}, "Invalid old_policy_decay_schedule"),
             ({"old_policy_decay": 1.1}, "old_policy_decay.*\\[0, 1\\]"),

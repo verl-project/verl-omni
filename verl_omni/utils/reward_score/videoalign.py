@@ -25,19 +25,8 @@ from .hpsv3_reward import Qwen2VLRewardModelBT, smart_resize
 from .reward_utils import load_torch_state_dict, video_reward_tensor
 
 _SPECIAL_TOKENS = ("<|VQ_reward|>", "<|MQ_reward|>", "<|TA_reward|>")
-_TARGET_FPS = 24.0
-_FRAME_FACTOR = 2
-_MIN_FRAMES = 4
-_MAX_FRAMES = 768
 _IMAGE_FACTOR = 28
-_MIN_FRAME_PIXELS = 128 * 28 * 28
 _MAX_FRAME_PIXELS = 200_704
-# VideoReward checkpoint calibration constants:
-# https://huggingface.co/KlingTeam/VideoReward/blob/main/model_config.json
-_VQ_MEAN = 3.6757
-_VQ_STD = 2.2476
-_TA_MEAN = 2.8105
-_TA_STD = 2.5121
 
 _PROMPT_TEMPLATE = (
     "\n"
@@ -187,9 +176,13 @@ def _sample_video(video: torch.Tensor, source_fps: float) -> tuple[torch.Tensor,
     the nominal four-frame minimum is reduced for shorter clips. Validate the
     selected floating pixels as finite [0, 1] before uint8 conversion.
     """
-    requested_frames = round(video.shape[0] * _TARGET_FPS / source_fps / _FRAME_FACTOR) * _FRAME_FACTOR
-    max_frames = min(_MAX_FRAMES, video.shape[0]) // _FRAME_FACTOR * _FRAME_FACTOR
-    frame_count = min(max(requested_frames, _MIN_FRAMES), max_frames)
+    target_fps = 24.0
+    frame_factor = 2
+    min_frames = 4
+    max_frames_limit = 768
+    requested_frames = round(video.shape[0] * target_fps / source_fps / frame_factor) * frame_factor
+    max_frames = min(max_frames_limit, video.shape[0]) // frame_factor * frame_factor
+    frame_count = min(max(requested_frames, min_frames), max_frames)
     frame_count = min(frame_count, video.shape[0])
     indices = torch.linspace(0, video.shape[0] - 1, frame_count).round().to(torch.long).tolist()
     sampled = video[indices].detach().cpu()
@@ -210,7 +203,7 @@ def _resize_video(video: torch.Tensor) -> torch.Tensor:
         height,
         width,
         factor=_IMAGE_FACTOR,
-        min_pixels=_MIN_FRAME_PIXELS,
+        min_pixels=128 * 28 * 28,
         max_pixels=_MAX_FRAME_PIXELS,
     )
     resized = F.interpolate(
@@ -277,9 +270,11 @@ async def compute_score(
     if not isinstance(logits, torch.Tensor) or logits.shape != (1, 3):
         raise ValueError("VideoAlign model logits must have shape (1, 3).")
     values = logits.float().cpu()
+    # VideoReward checkpoint calibration constants:
+    # https://huggingface.co/KlingTeam/VideoReward/blob/main/model_config.json
     weights = values.new_tensor(score_weights if score_weights is not None else [0.5, 0.0, 0.5])
-    means = values.new_tensor(score_means if score_means is not None else [_VQ_MEAN, 0.0, _TA_MEAN])
-    stds = values.new_tensor(score_stds if score_stds is not None else [_VQ_STD, 1.0, _TA_STD])
+    means = values.new_tensor(score_means if score_means is not None else [3.6757, 0.0, 2.8105])
+    stds = values.new_tensor(score_stds if score_stds is not None else [2.2476, 1.0, 2.5121])
     if weights.shape != (3,) or means.shape != (3,) or stds.shape != (3,) or (stds <= 0).any():
         raise ValueError("VideoAlign calibration requires three weights/means and three positive standard deviations.")
     score = (((values - means) / stds) * weights).sum()

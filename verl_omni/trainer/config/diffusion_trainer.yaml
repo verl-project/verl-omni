@@ -66,7 +66,8 @@ algorithm:
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl_omni.trainer.config.DiffusionAlgoConfig
 
-  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
+  # Trainer loop: policy_gradient (FlowGRPO, MixGRPO, …), composite_policy_gradient (DualGRPO, AR-only),
+  # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
 
   # Distillation method used when trainer_type is distillation; only tdm is implemented
@@ -164,6 +165,18 @@ algorithm:
 
 # config for the trainer
 trainer:
+
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
 
   # Number of epochs in training
   total_epochs: 30
@@ -264,9 +277,8 @@ trainer:
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
 
-  # Jointly train an AR text encoder with the diffusion DiT. When true,
-  # main_diffusion selects CompositePolicyGradientRayTrainer; keep false for
-  # diffusion-only runs.
+  # Deprecated alias. true maps to algorithm.trainer_type=composite_policy_gradient
+  # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
   # Take the old log-probs of each step's first mini-batch from its own training forward instead of a separate one.

@@ -136,6 +136,7 @@ class _ActorWorkerGroup:
         )
         actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
         worker.loss_fn = partial(diffusion_loss, config=actor_config)
+        worker.prepare_batch_fn = None
         worker.profiler = DistProfiler(rank=0)
         worker.engine = engine
         self.worker = worker

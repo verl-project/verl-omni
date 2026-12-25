@@ -1,21 +1,15 @@
 name: Lint
 
 on:
-  pull_request:
-    types: [opened, labeled, synchronize, reopened, edited]
   workflow_call:
-    inputs:
-      bypass_label_gate:
-        description: "Skip the auto-lint label check when invoked by a caller workflow"
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   comment-cleanup:
+    # Merged or closed pull requests have no merge ref for base..head checks.
+    if: github.event.pull_request.state == 'open'
     name: code-quality commit check
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -31,17 +25,7 @@ jobs:
         run: python3 tests/special_sanity/check_comment_cleanup.py "$BASE_SHA" "$HEAD_SHA"
 
   lint:
-    if: >-
-      inputs.bypass_label_gate == true ||
-      github.event.action == 'edited' ||
-      (github.event.action == 'labeled' &&
-       (github.event.label.name == 'auto-lint' ||
-        github.event.label.name == 'ready-for-ci')) ||
-      (github.event.action != 'labeled' &&
-       contains(github.event.pull_request.labels.*.name, 'auto-lint'))
-    concurrency:
-      group: pr-lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+    if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -81,3 +65,4 @@ jobs:
           tests/special_sanity/test_example_recipes.py tests/special_sanity/test_comment_cleanup.py
           tests/special_sanity/test_check_pr_description.py tests/special_sanity/test_check_docs_time_info.py
           tests/special_sanity/test_type_coverage_check.py tests/special_sanity/test_workflow_label_gates.py
+          tests/special_sanity/test_drop_ci_labels.py tests/special_sanity/test_pr_ci_plan.py

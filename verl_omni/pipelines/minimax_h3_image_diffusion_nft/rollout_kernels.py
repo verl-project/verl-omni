@@ -25,17 +25,42 @@ Linear projections, SwiGLU and SDPA attention are already bit-identical between 
 from __future__ import annotations
 
 import types
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import torch
 from torch import nn
 
-__all__ = ["install_rollout_kernels", "rollout_kernels_enabled"]
+__all__ = [
+    "install_rollout_kernels",
+    "rollout_attention_segments",
+    "rollout_kernel_calls",
+    "rollout_kernels_enabled",
+]
 
 _FLAG = "_minimax_h3_rollout_kernels"
 SWITCHES = {"adaln": True, "qk_norm_rope": True, "rms_norm": True, "lora_addmm": True, "attention": "TORCH_SDPA"}
-CALLS = {"kernel": 0, "stock": 0}
-ATTENTION_SEGMENTS: dict[int, list[tuple[int, int]]] = {}
+_ATTENTION_SEGMENTS: ContextVar[Mapping[int, list[tuple[int, int]]] | None] = ContextVar(
+    "_minimax_h3_attention_segments", default=None
+)
+
+
+@contextmanager
+def rollout_attention_segments(segments: Mapping[int, list[tuple[int, int]]]) -> Iterator[None]:
+    """Bind per-document attention segment ranges for the current packed forward."""
+    token = _ATTENTION_SEGMENTS.set(segments)
+    try:
+        yield
+    finally:
+        _ATTENTION_SEGMENTS.reset(token)
+
+
+def rollout_kernel_calls(module: nn.Module) -> dict[str, int]:
+    """Return a snapshot of fused-kernel vs stock block calls recorded on ``module``."""
+    calls = getattr(module, "_rollout_kernel_calls", None)
+    return dict(calls) if calls is not None else {"kernel": 0, "stock": 0}
 
 
 def _rollout_attention_kernel(sequence_length: int, padded: bool):
@@ -98,8 +123,10 @@ def _modulate_reference(normalized: torch.Tensor, shift, scale, indices) -> torc
 
 
 def _block_forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mask=None):
+    calls = getattr(self, "_rollout_kernel_calls", None)
     if not (SWITCHES["adaln"] and _kernel_ready(hidden_states) and hidden_states.shape[0] == 1):
-        CALLS["stock"] += 1
+        if calls is not None:
+            calls["stock"] += 1
         return self._stock_forward(hidden_states, temb, adaln_indices, rotary_emb, attention_mask)
     from vllm_omni.diffusion.layers.indexed_modulation import (
         indexed_gate,
@@ -107,7 +134,8 @@ def _block_forward(self, hidden_states, temb, adaln_indices, rotary_emb, attenti
         rms_norm_indexed_scale_shift,
     )
 
-    CALLS["kernel"] += 1
+    if calls is not None:
+        calls["kernel"] += 1
 
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
         table.contiguous() for table in self.adaln_proj(temb)
@@ -228,7 +256,8 @@ class MiniMaxH3RolloutKernelAttnProcessor:
 
         from contextlib import nullcontext
 
-        segments = ATTENTION_SEGMENTS.get(int(query.shape[1])) or [(0, int(query.shape[1]))]
+        active_segments = _ATTENTION_SEGMENTS.get()
+        segments = (active_segments.get(int(query.shape[1])) if active_segments else None) or [(0, int(query.shape[1]))]
         attended = []
         for start, end in segments:
             kernel = _rollout_attention_kernel(end - start, padded=rotary_emb is not None) if fused else nullcontext()
@@ -300,7 +329,10 @@ def install_rollout_kernels(module: Any) -> None:
     """Rebind the Actor's normalization sites to the rollout kernels (idempotent)."""
     if rollout_kernels_enabled(module):
         return
+    calls = {"kernel": 0, "stock": 0}
+    module._rollout_kernel_calls = calls
     for block in module.transformer_blocks:
+        block._rollout_kernel_calls = calls
         _rebind(block, _block_forward)
         _swap_processor(block.attn)
     for block in module.token_refiner.refiner_blocks:

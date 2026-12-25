@@ -17,9 +17,6 @@ import torch
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 
-# veomni.lora implements Kaiming-uniform A / zero B only; other PEFT spellings are ignored.
-_VEOMNI_SUPPORTED_LORA_INIT = ("true", "kaiming")
-
 
 def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
     """Reject LoRA settings that ``veomni.lora`` would silently ignore."""
@@ -56,8 +53,9 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
         )
 
     init_weights = model_config.lora_init_weights
+    # veomni.lora implements Kaiming-uniform A / zero B only; other PEFT spellings are ignored.
     # A loaded adapter overwrites the initial weights, so the init scheme is irrelevant.
-    if model_config.lora_adapter_path is None and str(init_weights).strip().lower() not in _VEOMNI_SUPPORTED_LORA_INIT:
+    if model_config.lora_adapter_path is None and str(init_weights).strip().lower() not in ("true", "kaiming"):
         raise NotImplementedError(
             "VeOmni diffusion backend initializes LoRA with Kaiming-uniform A and zero B; "
             f"model.lora_init_weights={init_weights!r} cannot be honored and would be "
@@ -65,6 +63,25 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
             "acknowledge Kaiming initialization, or use "
             f"actor_rollout_ref.actor.strategy=fsdp2 for PEFT's {init_weights!r}."
         )
+
+    if model_config.lora_adapter_path is not None:
+        from veomni.lora import VeOmniLoraConfig
+
+        config = VeOmniLoraConfig.from_pretrained(model_config.lora_adapter_path)
+        exportable = {
+            "bias": "none",
+            "use_rslora": False,
+            "rank_pattern": {},
+            "alpha_pattern": {},
+            "lora_alpha": int(config.lora_alpha),
+        }
+        lost = {name: getattr(config, name) for name, value in exportable.items() if getattr(config, name) != value}
+        if lost:
+            raise NotImplementedError(
+                f"VeOmni diffusion backend cannot export an adapter with {lost} (set in "
+                f"{model_config.lora_adapter_path}/adapter_config.json): the export keeps only the "
+                "LoRA A/B weights, r and an integer lora_alpha. Start from an adapter without these settings."
+            )
 
 
 def _reject_veomni_moe_expert_lora(model: torch.nn.Module) -> None:

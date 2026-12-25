@@ -15,6 +15,7 @@
 
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from hydra import compose, initialize_config_dir
@@ -22,7 +23,7 @@ from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
-from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
 from verl_omni.utils.config import validate_config
@@ -216,3 +217,70 @@ def test_capture_hook_addition_rejects_an_existing_callback():
                 "verl_omni.tools.consistency_capture.install_trainer_capture",
             ]
         )
+
+
+def test_v1_resolver_rejects_composite_policy_gradient():
+    config = compose_diffusion_config(
+        [
+            "algorithm.trainer_type=composite_policy_gradient",
+            "actor_rollout_ref.model.model_type=diffusion_composite_model",
+            "actor_rollout_ref.model.train_ar=true",
+        ]
+    )
+    validate_config(config)
+    with pytest.raises(NotImplementedError, match="main_diffusion"):
+        resolve_diffusion_trainer_cls(config)
+
+
+def test_custom_manager_teardown_closes_workers_that_define_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    closed = []
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    worker = SimpleNamespace(close=SimpleNamespace(remote=lambda: "close-ref"))
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[worker],
+        agent_loop_workers_class=SimpleNamespace(close=lambda self: None),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda refs, timeout=None: closed.append((refs, timeout)),
+    )
+
+    runner._close_agent_loops()
+
+    assert closed == [(["close-ref"], 30)]
+
+
+def test_custom_manager_teardown_skips_workers_without_close(monkeypatch):
+    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+
+    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
+    runner.config = OmegaConf.create(
+        {
+            "reward": {},
+            "actor_rollout_ref": {
+                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
+            },
+        }
+    )
+    runner.agent_loop_manager = SimpleNamespace(
+        agent_loop_workers=[SimpleNamespace()],
+        agent_loop_workers_class=SimpleNamespace(),
+    )
+    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        "verl_omni.trainer.main_diffusion_v1.ray.get",
+        lambda *_args, **_kwargs: pytest.fail("workers without close must not be closed"),
+    )
+
+    runner._close_agent_loops()
