@@ -147,6 +147,7 @@ perf/offline_microbatch_tuner.md
 perf/diffusion_mfu.md
 perf/profiler.md
 perf/diffusion_consistency.md
+perf/wan_replay_precision.md
 ```
 
 ```{toctree}
