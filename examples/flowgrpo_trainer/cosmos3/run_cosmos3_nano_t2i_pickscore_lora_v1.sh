@@ -1,19 +1,6 @@
 #!/usr/bin/env bash
 # Cosmos3-Nano (16B) T2I LoRA FlowGRPO with PickScore reward (V1 synchronous trainer).
-#
-# Prerequisites:
-#   1. Download nvidia/Cosmos3-Nano to a local directory containing text_tokenizer/
-#      (default: $WORKSPACE/models/Cosmos3-Nano).
-#      Cosmos3 checkpoints are governed by NVIDIA's model license terms.
-#   2. Prepare Pick-a-Pic v1 prompts:
-#        python3 examples/flowgrpo_trainer/data_process/cosmos3_t2i.py \
-#            --output-dir "$WORKSPACE/data/pickapic_v1/cosmos3_t2i"
-#
-# Usage (4x GPU default matching the verified 80-step 4x B200 1024x1024 convergence run
-# at ~79.1 GiB peak VRAM and ~101.5 s/step; on 4x 80 GB GPUs set FSDP_SIZE=4
-# RESHARD_AFTER_FORWARD=True ENABLE_GRADIENT_CHECKPOINTING=True for ~47.7 GiB steady VRAM):
-#   MODEL_PATH=/path/to/Cosmos3-Nano \
-#       bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_t2i_pickscore_lora_v1.sh
+# See examples/flowgrpo_trainer/cosmos3/README.md for setup, data preparation, and overrides.
 set -xeuo pipefail
 
 WORKSPACE=${WORKSPACE:-$HOME}

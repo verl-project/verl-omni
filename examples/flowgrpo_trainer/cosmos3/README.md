@@ -131,8 +131,9 @@ VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
 ```
 
 Override `HEIGHT=720 WIDTH=1280` for 720p (snapped to `736x1280`; parity verified
-at `58.01 GiB` under `FSDP_SIZE=4`). Keep `sde_window_range="[2,9]"` with
-`video_flow_shift=10.0` so late-step small `std_dev_t` does not create a KL floor.
+at `58.01 GiB` under `FSDP_SIZE=4`), or pass `FSDP_SIZE=4 RESHARD_AFTER_FORWARD=True
+PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True` on 80 GB GPUs. Keep `sde_window_range="[2,9]"`
+with `video_flow_shift=10.0` so late-step small `std_dev_t` does not create a KL floor.
 
 ## Cosmos3-Edge (4B) Convergence & Qualitative Results
 
@@ -168,62 +169,44 @@ Single-GPU `1× H100 80 GB` rollout-vs-actor parity (`native`/`TORCH_SDPA` and
 (`logprob_abs_diff = 1.86e-5`, `0` nonfinite grads) were also verified prior to
 the 4× B200 convergence runs.
 
-## Cosmos3-Nano (16B) Convergence & Qualification Summary
+## Cosmos3-Nano (16B) Convergence & Qualitative Results
 
-### Structural Hygiene, Parity, Sync & Resume Gates (4x NVIDIA B200 180 GB)
+### T2I PickScore Convergence (`1024x1024`, 4× NVIDIA B200 180 GB, 80 steps / 10,240 images)
 
-Verified on `nvidia/Cosmos3-Nano@2cb71cf6eccc` (`qwen3_vl_text`, 36 layers,
-`hidden_size=4096`, `action_gen=True`, `sound_gen=True`):
+Verified with `run_cosmos3_nano_t2i_pickscore_lora_v1.sh` defaults on the
+identical `CarperAI/pickapic_v1_no_images_training_sfw` split (`4,096` train /
+`32` held-out val prompts, 20-step deterministic ODE): held-out Val PickScore
+climbed from **`0.79043 → 0.80148`** (`+0.01105`, `21/32` wins; surpasses
+35-step Native UniPC Karras `0.79604` vs. `0.79110` on identical JPEG re-scoring)
+with mean `rollout_corr/logprob_abs_diff_mean = 3.53e-4`, `0/80` nonfinite grad
+steps, `101.51 s/step` (`1.49×` faster than `FSDP_SIZE=4`), and `79.06 GiB` peak
+VRAM/GPU.
 
-- **Unused-head & LoRA hygiene:** `0` missing/unexpected weights across Diffusers
-  and vLLM-Omni; exact `36 x 4 = 144` targeted linear modules (`61.34M` FP32 LoRA
-  params, `0` leakage to `lm_head`, `action_proj_*`, or `audio_proj_*`); Qwen3-VL
-  152k chat-template framing matches bit-for-bit across `prepare_cosmos3_prompt`
-  and direct rollout tokenization.
-- **Zero-update rollout vs. actor parity (`native` / `TORCH_SDPA`):**
-  - T2I `1024x1024` (`shift=3.0`, `sde`, `CFG=5.0`): `|Δlp| = 0.000062–0.000187`,
-    `ppl_ratio <= 1.000187`, `0` nonfinite (`41.79 GiB` @ `FSDP=4`; `~63 GiB` @ `FSDP=1`).
-  - I2V `720x1280` (`736x1280` snapped, 25f @ 24 fps, `shift=10.0`, `cps`, `CFG=6.0`):
-    `|Δlp| = 0.000028–0.000243`, `ppl_ratio <= 1.000243`, Frame-0 PSNR `21.52 dB`,
-    `58.01 GiB` @ `FSDP=4`.
-- **LoRA weight sync & checkpoint save/restore:** Overwrite and zero-restore
-  diffs `0.00000000` (`0/24` frozen params changed); fresh resume from saved LoRA +
-  optimizer checkpoint reproduces Step-3 deterministic ODE pixels and scores to `0.0000`.
+![Cosmos3-Nano 16B T2I 1024x1024 PickScore convergence metrics on 4x B200](https://github.com/user-attachments/assets/1686895a-6ced-4638-8c23-7536e30099a4)
 
-### T2I PickScore Convergence (`1024x1024`, 4x NVIDIA B200 180 GB, 80 steps / 10,240 images)
+![Cosmos3-Nano 16B T2I 1024x1024 held-out Before vs After visual grid](https://github.com/user-attachments/assets/41e62c2c-dd3f-4b46-83e4-e3f803c81dcb)
 
-Verified with `run_cosmos3_nano_t2i_pickscore_lora_v1.sh` defaults on the identical
-`CarperAI/pickapic_v1_no_images_training_sfw` split (`4,096` train / `32` held-out
-val prompts, `seed=42`, `yuvalkirstain/PickScore_v1`):
+### First-Frame I2V VideoAlign Convergence (`480x832`, 25f, 4× NVIDIA B200 180 GB, 60 steps / 5,760 clips)
 
-| Metric | Step 0 / Early | Step 80 | Aggregate / Notes |
-| --- | ---: | ---: | --- |
-| Held-out Val PickScore Mean (32 prompts, 20-step ODE) | `0.79043` | **`0.80148`** | **`+0.01105`** (`21 / 32` wins vs. step 0; L1 `16.95/255`) |
-| Re-Scored JPEG Mean vs. 35-Step Native UniPC Karras | `0.78547` (ODE) / `0.79110` (35-step UniPC) | **`0.79604`** | Surpasses 35-step Native UniPC Karras by **`+0.00494`** in 20 steps |
-| `rollout_corr/logprob_abs_diff_mean` & `ppl_ratio` | `0.000185` / `1.000185` | `0.001600` / `1.001604` | Mean **`0.000353`** (max `0.001600`), **`0 / 80`** nonfinite |
-| `actor/grad_norm` & `actor/kl_loss` | `0.00103` / `0.0` | `0.00616` / `0.000183` | Mean `grad_norm 0.00141`, mean `kl_loss 0.000055` |
-| Final LoRA Spectral Norm (`s_max`, 144 modules) | `0.0000` | Median `0.5191` (max `1.5915`) | Bounded across all 36 layers (`s_max/frob = 0.50–0.55`) |
-| Throughput & Peak VRAM | — | — | **`101.51 s/step`** (`1.49x` faster than `FSDP=4`), **`79.06 GiB / 179.06 GiB`** per GPU |
+Verified with `run_cosmos3_nano_i2v_videoalign_lora_v1.sh` defaults on the
+identical image-disjoint VBench-I2V split (`436` train / `24` unseen val pairs,
+20-step deterministic ODE): held-out Val VideoAlign climbed from
+**`+0.97495 → +1.00327`** peak at step 40 (`+0.02832`, `14/24` wins) and
+**`+0.98643`** at step 60 (`+0.01148`) with `+17.0%` richer Farneback optical
+flow, `+0.033` offline H.264 `MQ_z`, unchanged `19.93 dB` Frame-0 PSNR, mean
+`rollout_corr/logprob_abs_diff_mean = 1.46e-4`, `0/60` nonfinite grad steps,
+`211.45 s/step`, and `75.11 GiB` peak VRAM/GPU.
 
-*(Pretrained OCR probe on 16 unseen `yifan123/flow_grpo/dataset/ocr` prompts with
-`Qwen/Qwen3-VL-8B-Instruct`: 20-step vLLM-Omni ODE scored `0.1424` vs. `0.1230`
-for 20-step and `0.1762` for 35-step Native UniPC Karras — `0/16 >= 0.5` — confirming
-zero adapter gap while pretrained Nano lacks legible English typography for OCR RL.)*
+![Cosmos3-Nano 16B First-Frame I2V VideoAlign convergence metrics on 4x B200](https://github.com/user-attachments/assets/2c1ac075-a0e9-4a1e-891f-158aa6aabc60)
 
-### First-Frame I2V VideoAlign Convergence (`480x832`, 25f, 4x NVIDIA B200 180 GB, 60 steps / 5,760 clips)
+![Cosmos3-Nano 16B First-Frame I2V held-out Before vs After keyframe filmstrip](https://github.com/user-attachments/assets/c0bf00b1-a5cf-45f3-8648-1c2ef66ba7ec)
 
-Verified with `run_cosmos3_nano_i2v_videoalign_lora_v1.sh` defaults on the identical
-image-disjoint VBench-I2V split (`436` train / `24` unseen val pairs, `seed=42`,
-calibrated `KlingTeam/VideoReward`):
-
-| Metric | Step 0 / Early | Step 40 (Peak) / Step 60 (Final) | Aggregate / Notes |
-| --- | ---: | ---: | --- |
-| Held-out Val VideoAlign Mean (24 unseen prompts, 20-step ODE) | `+0.97495` | **`+1.00327`** (s40) / **`+0.98643`** (s60) | **`+0.02832`** peak / **`+0.01148`** final (`14/24` wins at s40, med `+0.047`) |
-| Offline H.264 Decomposed `MQ_z` (Motion Quality) | `+1.1237` | `+1.1048` (s40) / **`+1.1568`** (s60) | **`+0.033`** motion quality gain even after H.264 re-encoding |
-| Motion Anti-Hacking (Farneback Flow / Frame-0 PSNR) | `1.909` / `19.93 dB` | `2.069` (`+8.3%`) / **`2.235` (`+17.0%`)**; **`19.93 dB`** | Consecutive-frame L1 `+9.5%`, `0.00 dB` first-frame drift |
-| `rollout_corr/logprob_abs_diff_mean` & `ppl_ratio` | `0.000154` / `1.000154` | `0.000150` / `1.000149` (s60) | Mean **`0.000146`** (max `0.000265`), **`0 / 60`** nonfinite |
-| Final LoRA Spectral Norm (`s_max`, 144 modules) | `0.0000` | Median `0.1231` (max `0.3949`) | Cleanly bounded across all 36 layers |
-| Throughput & Peak VRAM | — | — | **`211.45 s/step`**, **`75.11 GiB / 179.06 GiB`** per GPU |
+Pre-training qualification gates on `nvidia/Cosmos3-Nano@2cb71cf6eccc` also
+verified `0` missing/unexpected keys, exact `144` generation-only LoRA modules
+(`0` leakage to unused `lm_head` / `action_proj_*` / `audio_proj_*`), zero-update
+parity on `1024x1024` T2I and `720x1280` I2V (`logprob_abs_diff <= 2.43e-4`,
+`58.01 GiB` @ `FSDP_SIZE=4`), and bit-exact LoRA weight sync and checkpoint
+save/restore.
 
 ## Key Architecture Notes
 
