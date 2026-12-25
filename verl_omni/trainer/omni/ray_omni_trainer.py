@@ -407,6 +407,9 @@ class OmniDirectPreferenceRayTrainer:
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
+            if self.global_steps > 0 and self.global_steps % len(self.train_dataloader) == 0:
+                # The final batch can be checkpointed before TorchData observes StopIteration.
+                dataloader_state_dict["_iterator_finished"] = True
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
@@ -631,6 +634,11 @@ class OmniDirectPreferenceRayTrainer:
                 self._shutdown_dataloaders()
                 return
 
+        if self.global_steps < self.total_training_steps:
+            self._train_loop(tracking, current_epoch)
+        self._shutdown_dataloaders()
+
+    def _train_loop(self, tracking: Tracking, current_epoch: int) -> None:
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
         self.global_steps += 1
         last_val_metrics = None
@@ -646,6 +654,10 @@ class OmniDirectPreferenceRayTrainer:
         meta_info = self._omni_dpo_meta_info()
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
+            sampler = self.train_dataloader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+
             for batch_dict in self.train_dataloader:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
@@ -746,9 +758,7 @@ class OmniDirectPreferenceRayTrainer:
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
-                    self._shutdown_dataloaders()
                     return
 
                 if hasattr(self.train_dataset, "on_batch_end"):
                     self.train_dataset.on_batch_end(batch=batch)
-        self._shutdown_dataloaders()
