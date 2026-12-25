@@ -96,7 +96,8 @@ jobs:
               revoked_paths="$(jq -c '
                 map(ascii_downcase) as $labels | [
                   (if ($labels | any(. == "ready-for-ci" or . == "ci-core" or . == "ci-e2e-omni" or . == "ci-e2e-diffusion" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")) then empty else ".github/workflows/pr-ci.yml" end),
-                  (if ($labels | any(. == ("L3-nightly-ci" | ascii_downcase))) then empty else ".github/workflows/l3_nightly.yml" end)
+                  (if ($labels | any(. == ("L3-nightly-ci" | ascii_downcase))) then empty else ".github/workflows/l3_nightly.yml" end),
+                  (if ($labels | any(. == ("L4-npu-ci" | ascii_downcase))) then empty else ".github/workflows/l4_convergence.yml" end)
                 ]
               ' <<< "${labels_json}")"
             fi

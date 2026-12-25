@@ -1,6 +1,6 @@
 # CI/CD Layers
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or convergence validation can evolve independently.
 
@@ -10,9 +10,11 @@ VeRL-Omni uses layered CI/CD checks so fast CPU feedback and expensive GPU or co
 | L2 GPU smoke tests | Validate tiny-random GPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-core`, `ci-e2e-omni`, or `ci-e2e-diffusion` via `pr-ci.yml` (after `pr_lint` and `cpu_unit_tests`), and pushes to `main` and `v0.*`, when the change matches `gpu_smoke.yml`'s `paths:` filter | GPU | Required before merge for GPU-touching changes | Smoke logs and summaries |
 | NPU smoke tests | Validate tiny-random NPU end-to-end training paths | Pull requests labeled `ready-for-ci`, `ci-npu`, `ci-npu-core`, or `ci-npu-e2e` via `pr-ci.yml` (after `pr_lint` and `cpu_unit_tests`), and pushes to `main` and `v0.*`, when the change matches `npu_smoke.yml`'s `paths:` filter | NPU | Required before merge for NPU-supported paths | Smoke logs and summaries |
 | L3 nightly regression | Detect numerical drift and performance regressions | Scheduled, manual, or the `L3-nightly-ci` label on a pull request | Fixed GPU runners | Nightly regression signal | Metrics, baseline comparisons, and the dashboard |
-| L4 convergence tests | Validate real recipe convergence | Weekly, release candidate, or manual | Production GPU cluster | Release readiness gate | Reward/loss curves and convergence reports |
+| L4 convergence tests | Real-recipe precision: train-infer gap, finite grad, 100-step val reward floor | `workflow_dispatch` (8-GPU) or PR label `L4-npu-ci` (8-NPU) | Dynamic `L20x8` (GPU), static `linux-aarch64-a2b4-8` (NPU) | Release-readiness signal, not a PR merge gate | `report.json` (gates + recorded perf), `metrics.jsonl`, console logs |
 
-L3 has one runnable scheduled workflow. It runs different algorithm cases on the v1 sync trainer. L4 remains a planned layer.
+L3 has one runnable scheduled workflow. It runs different algorithm cases on the v1 sync trainer.
+L4 provides local/cluster scripts and a GitHub Actions workflow
+(`.github/workflows/l4_convergence.yml`) for the SD3.5 OCR LoRA v1 recipe.
 
 ## Test CI Starts Only After a Maintainer Opts In
 
@@ -139,9 +141,98 @@ Leave `history.json` and `publish.yml` unchanged for a new case. The next dashbo
 
 ## L4 Convergence Tests
 
-L4 validates production-like recipes with real weights and real datasets. These checks are release-focused and should compare convergence curves against reviewed baselines.
+L4 validates production-like recipes with real weights and real datasets. It
+is release-focused and is **not** a replacement for L1 or L2.
 
-L4 is not a replacement for L1 or L2. A recipe can converge while an API regression still exists, and a unit test can pass while a long-running recipe no longer converges.
+L4 does **not** compare against a stored baseline and does **not** fail on
+throughput or step time. Those numbers are recorded for humans to inspect.
+
+### Current runnable cases
+
+#### SD3.5 OCR LoRA v1
+
+`tests/convergence/sd35_medium_ocr_lora_v1/` wraps
+`examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` for a Route-A
+sync LoRA OCR job on 6 of the 8 GPUs (4 actor+rollout, 2 reward): TP-sharded
+rollout/reward, FSDP offload, `train_batch_size=16`, `rollout.n=16`, and the
+same train-infer and grad gates. Validation runs every 20 steps and on the
+last step.
+
+```bash
+bash tests/convergence/run_l4_convergence.sh sd35_medium_ocr_lora_v1
+```
+
+Defaults (the launcher exports `MODEL_PATH`, `REWARD_MODEL_PATH`, and
+`OCR_RAW_DIR`; running the case script directly falls back to the values below):
+
+- Policy: `stabilityai/stable-diffusion-3.5-medium` (`MODEL_PATH`)
+- Reward: `Qwen/Qwen2.5-VL-3B-Instruct` (`REWARD_MODEL_PATH`)
+- Data: `${OCR_DATA_DIR}/{train,test}.parquet` with `OCR_DATA_DIR=${OCR_RAW_DIR}/sd3`
+- `OCR_RAW_DIR` defaults to `$WORKSPACE/data/ocr` (`WORKSPACE` defaults to
+  `$HOME`); missing parquet is regenerated from `${OCR_RAW_DIR}/{train,test}.txt`
+- Reward contract: `reward.reward_model.enable=False`,
+  `MultiVisualRewardManager`, named engine `reward.models.ocr` (2 devices,
+  TP=2 by default, `offload=False`), and required
+  `reward.scorers.ocr` (`compute_score_ocr`, weight 1.0,
+  `use_rollout_sampling_params=True`). The named rollout explicitly uses
+  response length 256, temperature 0.0, top-p 1.0, and seed 42 with
+  `full_determinism=True` (overridable by the OCR judge env variables).
+- `VAL_REWARD_MIN` defaults to `0.8`.
+
+Gate logic lives in `collect_report.py`.
+
+### What is gated
+
+| Gate | Metric | Fail when |
+| --- | --- | --- |
+| Training progress | logged actor steps | fewer than `MIN_TRAIN_STEPS`, or no post-warmup actor records |
+| Train-infer consistency | `training/rollout_probs_diff_mean` if present, else `rollout_corr/logprob_abs_diff_mean` | missing, non-finite, or any post-warmup step **> 1e-4** |
+| Grad | `actor/grad_norm` | missing from every post-warmup record, or NaN / Inf |
+| Val reward at `MIN_TRAIN_STEPS` (default 100) | `val-core/*/reward/mean@*` | missing, recorded at another step, non-finite, or any source **< `VAL_REWARD_MIN`** (default **0.8**) |
+
+`perf/time_per_step` and related `timing_s/*` keys are copied into
+`report.json` under `"perf"` with no pass/fail.
+
+`metrics.jsonl` is the raw per-step trainer dump. `collect_report.py` parses
+it (falling back to the console log when it is empty) and writes `report.json`
+with the gate results, the thresholds above, and the `"perf"` numbers.
+
+### Run in CI
+
+The workflow is `.github/workflows/l4_convergence.yml`. Trigger it in either
+way:
+
+- **Manual (GPU):** GitHub Actions → `l4_convergence` → **Run workflow** →
+  choose `all` or `sd35_medium_ocr_lora_v1`; enable **run_npu** to also run on
+  Ascend NPU.
+- **Pull request (NPU):** apply the `L4-npu-ci` label. The workflow runs every
+  case registered in `tests/convergence/run_l4_convergence.sh` on the static
+  8-NPU runner (`linux-aarch64-a2b4-8`, image
+  `swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v010-vllm030-omni030`).
+  The live PR head and label are checked before allocating NPUs;
+  removing the label cancels its PR-triggered run. After checkout, CI
+  installs verl from `.github/verl_pin.txt`, installs `TransferQueue==0.1.12`,
+  and runs `tests/npu_smoke/sync_npu_stack.sh` to align the previous-generation
+  image with current pins.
+
+The launcher requires **8 visible accelerators**; the SD3.5 case uses 6. The GPU job runs on a dynamic `L20x8`
+runner; the NPU job runs with `DEVICE=npu` and sources CANN from
+`${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}`. When multiple
+cases are selected, they run sequentially on the same machine.
+
+After every run (pass or fail), the workflow uploads the available JSON/JSONL
+and console logs under a fresh run/attempt-specific output directory in
+`tests/convergence/outputs/l4_convergence/`:
+`l4-convergence-outputs-<run_id>-<run_attempt>` includes JSON/JSONL and logs for GPU;
+NPU uploads `l4-convergence-npu-outputs-<run_id>-<run_attempt>` and
+`l4-convergence-npu-logs-<run_id>-<run_attempt>` separately.
+A separate GitHub-hosted CPU job downloads the exact attempt's output artifact
+and verifies the selected cases' 100-step reports and gates, even if the accelerator
+runner returned success without a report. Missing or failed reports fail CI; diagnostic
+uploads remain unconditional.
+
+Keep L4 off the default pull-request merge path unless a maintainer explicitly
+requests `L4-npu-ci`.
 
 ## Contributor Expectations
 
