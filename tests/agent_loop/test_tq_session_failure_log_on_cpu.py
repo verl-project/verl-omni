@@ -20,9 +20,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import transfer_queue as tq
+from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopWorkerTQ
 
+from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 
 _CHECKER = Path(__file__).resolve().parents[1] / "gpu_smoke" / "check_gpu_smoke_log.py"
@@ -57,6 +58,11 @@ def _failing_before_task(error: BaseException) -> Callable:
 
 def _diffusion_worker(run_agent_loop: Callable):
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.background_tasks = set()
+    worker._closing = False
+    worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
+    worker.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": "colocate_async", "sampler": {}}}})
     worker.rollout_config = SimpleNamespace(n=1, val_kwargs=SimpleNamespace(n=1))
     worker.async_reward_client = None
     worker._run_agent_loop = run_agent_loop
@@ -76,12 +82,8 @@ def _omni_worker(run_agent_loop: Callable):
 @pytest.mark.parametrize("failure", ["session", "outer"])
 @pytest.mark.parametrize("loop", ["diffusion", "omni"])
 async def test_absorbed_session_error_is_logged_with_a_guard_signature(monkeypatch, caplog, loop, failure):
-    terminal_tags = {}
-
-    async def record_put(key, partition_id, tag):
-        terminal_tags[key] = tag
-
-    monkeypatch.setattr(tq, "async_kv_put", record_put)
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("u1")
     error = TimeoutError("rollout request timed out")
     run_agent_loop = _failing_session(error) if failure == "session" else _failing_before_task(error)
     prompt = {"uid": "u1", "agent_name": "agent"}
@@ -91,5 +93,5 @@ async def test_absorbed_session_error_is_logged_with_a_guard_signature(monkeypat
     else:
         await _omni_worker(run_agent_loop)._run_prompt(prompt, {}, trajectory, trace=False)
 
-    assert terminal_tags["u1"] == {"status": "failure"}
+    assert fake_tq.tags()["u1"]["status"] == "failure"
     assert _load_checker().find_swallowed_errors(caplog.text.splitlines())

@@ -22,6 +22,7 @@ import torch
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.protocol import DataProto
 
+from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop import composite_agent_loop, diffusion_agent_loop, diffusion_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker
 from verl_omni.agent_loop.diffusion_agent_loop import DiffusionAgentLoopWorker
@@ -50,6 +51,17 @@ def test_maybe_validation_seeds_handles_none_and_validates_length():
 
     with pytest.raises(ValueError, match="Expected 3 validation repeat indices, got 2"):
         maybe_validation_seeds(42, 3, [0, 1])
+
+
+def _session_output() -> SimpleNamespace:
+    return SimpleNamespace(
+        prompt_ids=torch.tensor([[1, 2]]),
+        response_diffusion_output=torch.zeros(1, 3, 2, 2),
+        response_logprobs=None,
+        reward_score=None,
+        num_turns=1,
+        extra_fields={},
+    )
 
 
 @pytest.mark.asyncio
@@ -89,26 +101,19 @@ async def test_tq_worker_derives_distinct_validation_seeds_per_repeat(monkeypatc
         val_kwargs=SimpleNamespace(n=val_n, seed=val_seed, pipeline={}, algo={}),
     )
 
-    statuses: dict[str, str] = {}
-
-    async def fake_kv_put(*, key, partition_id, tag):
-        del partition_id
-        statuses[key] = tag["status"]
+    fake_tq = FakeTQClient().install(monkeypatch)
+    for uid in "ab":
+        fake_tq.seed_prompt(uid, partition_id="val")
 
     captured_seeds: dict[tuple[str, int], int | None] = {}
 
     async def fake_run_agent_loop(self, sampling_params, *, session_id, uid, **kwargs):
         del self, kwargs
         captured_seeds[(uid, session_id)] = sampling_params.get("seed")
-        return SimpleNamespace()
-
-    async def fake_write_trajectories(self, outputs, **kwargs):
-        return kwargs["global_steps"]
+        return _session_output()
 
     monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
-    worker._write_trajectories_to_tq = MethodType(fake_write_trajectories, worker)
 
     chunk = TensorDict(
         {
@@ -124,7 +129,7 @@ async def test_tq_worker_derives_distinct_validation_seeds_per_repeat(monkeypatc
     await asyncio.gather(*worker.background_tasks)
 
     assert captured_seeds == expected
-    assert statuses == {"a": "finished", "b": "finished"}
+    assert {uid: fake_tq.tags("val")[uid]["status"] for uid in "ab"} == {"a": "finished", "b": "finished"}
 
 
 @pytest.mark.asyncio
@@ -143,26 +148,19 @@ async def test_tq_worker_unseeded_multi_repeat_validation_uses_entropy_seeds(mon
         val_kwargs=SimpleNamespace(n=3, seed=None, pipeline={}, algo={}),
     )
 
-    statuses: dict[str, str] = {}
-
-    async def fake_kv_put(*, key, partition_id, tag):
-        del partition_id
-        statuses[key] = tag["status"]
+    fake_tq = FakeTQClient().install(monkeypatch)
+    for uid in "ab":
+        fake_tq.seed_prompt(uid, partition_id="val")
 
     captured_seeds: dict[tuple[str, int], int | None] = {}
 
     async def fake_run_agent_loop(self, sampling_params, *, session_id, uid, **kwargs):
         del self, kwargs
         captured_seeds[(uid, session_id)] = sampling_params.get("seed")
-        return SimpleNamespace()
-
-    async def fake_write_trajectories(self, outputs, **kwargs):
-        return kwargs["global_steps"]
+        return _session_output()
 
     monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
-    worker._write_trajectories_to_tq = MethodType(fake_write_trajectories, worker)
 
     chunk = TensorDict(
         {
@@ -181,7 +179,7 @@ async def test_tq_worker_unseeded_multi_repeat_validation_uses_entropy_seeds(mon
     assert set(captured_seeds) == {(uid, session) for uid in "ab" for session in range(3)}
     assert all(isinstance(seed, int) and 0 <= seed < (1 << 63) for seed in seeds)
     assert len(set(seeds)) == 6
-    assert statuses == {"a": "finished", "b": "finished"}
+    assert {uid: fake_tq.tags("val")[uid]["status"] for uid in "ab"} == {"a": "finished", "b": "finished"}
 
 
 @pytest.mark.asyncio

@@ -189,6 +189,8 @@ def diffusion_tq_batch_to_dataproto(
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
         whose ``non_tensor_batch`` carries row metadata and ``extra_fields``.
     """
+    if not batch_meta.keys:
+        return DataProto(batch=TensorDict({}, batch_size=0), non_tensor_batch={})
     sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
     keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id

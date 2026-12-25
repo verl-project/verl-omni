@@ -22,6 +22,7 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 
+from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
@@ -29,6 +30,7 @@ from verl_omni.trainer.diffusion.v1 import trainer_colocate_async as colocate_mo
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+from verl_omni.utils.tq_publication import SealedReplayBuffer, SealedReplayBufferAsync
 
 
 class _FakeTransferQueue:
@@ -120,7 +122,15 @@ def _make_trainer(
         ),
         trainer_mode=trainer_mode,
         global_steps=1,
-        replay_buffer=_make_upstream_buffer(trainer_mode),
+        replay_buffer=(SealedReplayBuffer if trainer_mode == "sync" else SealedReplayBufferAsync)(
+            trainer_mode=trainer_mode,
+            trainer_config={},
+            max_off_policy_threshold=8,
+            max_off_policy_strategy="drop",
+            sampler_kwargs={},
+            poll_interval=0,
+            require_complete_groups=trainer_mode != "sync" or drop_incomplete_groups,
+        ),
         _add_prompts_to_generate=refill_fn,
         _trajectory_uid=PolicyGradientDiffusionTrainerV1._trajectory_uid,
     )
@@ -391,15 +401,17 @@ def test_colocate_failed_group_refills_are_bounded_without_replacing_the_buffer(
 
 
 @pytest.mark.parametrize(
-    ("trainer_mode", "drop_incomplete_groups", "expected_type"),
+    ("trainer_mode", "drop_incomplete_groups", "expected_type", "upstream_base"),
     [
-        ("sync", False, ReplayBuffer),
-        ("separate_async", False, ReplayBufferAsync),
-        ("colocate_async", False, ReplayBufferAsync),
-        ("sync", True, ReplayBuffer),
+        ("sync", False, SealedReplayBuffer, ReplayBuffer),
+        ("separate_async", False, SealedReplayBufferAsync, ReplayBufferAsync),
+        ("colocate_async", False, SealedReplayBufferAsync, ReplayBufferAsync),
+        ("sync", True, SealedReplayBuffer, ReplayBuffer),
     ],
 )
-def test_trainer_factory_uses_upstream_replay_buffer(trainer_mode, drop_incomplete_groups, expected_type):
+def test_trainer_factory_selects_sealed_replay_buffer(
+    trainer_mode, drop_incomplete_groups, expected_type, upstream_base
+):
     config = _make_config(
         drop_incomplete_groups=drop_incomplete_groups,
         trainer_mode=trainer_mode,
@@ -409,6 +421,8 @@ def test_trainer_factory_uses_upstream_replay_buffer(trainer_mode, drop_incomple
     replay_buffer = PolicyGradientDiffusionTrainerV1._build_replay_buffer(trainer)
 
     assert type(replay_buffer) is expected_type
+    assert isinstance(replay_buffer, upstream_base)
+    assert replay_buffer.require_complete_groups is (trainer_mode != "sync" or drop_incomplete_groups)
 
 
 @pytest.mark.parametrize(
@@ -522,18 +536,21 @@ def test_streaming_contract_failure_prevents_incomplete_group_refill(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize("media_failure", [False, True])
 async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, media_failure):
-    queue = _FakeTransferQueue({})
-    queue.add_group("broken", status="pending", trajectories=0)
-    _patch_transfer_queue(monkeypatch, queue)
-
-    async def put(*, key, partition_id, tag):
-        queue.items[partition_id][key].update(tag)
-
-    monkeypatch.setattr(tq, "async_kv_put", put)
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("broken", step=1)
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.background_tasks = set()
+    worker._closing = False
     worker._fatal_reward_error = None
-    worker.config = SimpleNamespace(algorithm={})
+    worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
     worker.rollout_config = SimpleNamespace(n=2)
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {},
+            "trainer": {"v1": {"trainer_mode": "sync", "sampler": {"drop_incomplete_groups": True}}},
+        }
+    )
     worker.async_reward_client = SimpleNamespace(
         requires_drain=True, compute_score=AsyncMock(side_effect=RuntimeError("Required sub-reward 'ocr' failed"))
     )
@@ -549,7 +566,7 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
     worker._run_agent_loop = run
     worker._write_trajectories_to_tq = AsyncMock()
     await worker._run_prompt({"uid": "broken"}, {}, {"validate": False}, 0)
-    assert queue.items["train"]["broken"]["status"] == "failure"
+    assert fake_tq.tags()["broken"]["status"] == "failure"
 
     trainer = _make_trainer(refill_fn=lambda n: pytest.fail("unexpected replacement"), train_batch_size=1)
     trainer.config.trainer.use_v1 = True
@@ -560,7 +577,7 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
     with pytest.raises(error, match=message):
         _sample(trainer, 1)
     worker._write_trajectories_to_tq.assert_not_awaited()
-    assert "broken" in queue.items["train"]
+    assert list(fake_tq.tags()) == ["broken"]
 
 
 @pytest.mark.parametrize("failure", [None, "init", "fit", "close", "models", "fit_and_close"])

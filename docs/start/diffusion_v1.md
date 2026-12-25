@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/09/2026
+Last updated: 12/21/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -609,6 +609,15 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
 - `trainer.v1.sampler.max_incomplete_group_refill_rounds` bounds consecutive
   replacement rounds within one training sample call. Exact refill uses a
   generation batch size of one while the policy is enabled.
+- With the default `drop_incomplete_groups=false`, `sync` training also
+  samples the surviving rows of a group whose other sessions failed.
+  Policy-gradient losses pad the batch and center each group on its own mean,
+  so a lone survivor gets zero advantage. Direct-preference losses skip the
+  padding: Online DPO keeps one pair from each group with at least two rows
+  and raises if no pair is left, while DiffusionNFT, OmniNFT and AWM keep
+  every surviving row. Their update fails when the actor data-parallel size
+  does not divide the row count. DGPO, CRD and DiffusionART require
+  `drop_incomplete_groups=true`.
 - `transfer_queue.backend.SimpleStorage.total_storage_size` controls the
   maximum number of experience samples held by the default backend.
 - `transfer_queue.backend.SimpleStorage.num_data_storage_units` controls the

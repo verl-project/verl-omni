@@ -45,7 +45,10 @@ class GatedAgent(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class):
         )
         self.async_reward_client = create_async_reward_client({}, StreamingRewardConfig())
         self.background_tasks = set()
+        self._closing = False
         self._fatal_reward_error = None
+        self._unresolved_publications = {}
+        self._orphaned_rows = set()
         self.gate, self.prompt_gate = asyncio.Event(), asyncio.Event()
         self.blocked = self.drained = self.failed = False
         self.cancelled = 0
