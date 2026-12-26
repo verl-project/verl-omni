@@ -79,6 +79,7 @@ algo/diffusion_dpo.md
 algo/diffusionnft.md
 algo/dgpo.md
 algo/diffusionart.md
+algo/flowrdm.md
 algo/crd.md
 algo/grpo_guard.md
 algo/mixgrpo.md
@@ -116,6 +117,7 @@ examples/crd_trainer.md
 examples/awm_trainer.md
 examples/dualgrpo_trainer.md
 examples/diffusionart_trainer.md
+examples/flowrdm_trainer.md
 examples/diffusionopd_trainer.md
 examples/danceopd_trainer.md
 examples/agenticllmgrpo_trainer.md
