@@ -157,7 +157,7 @@ bash tests/npu_smoke/prepare_tts_smoke.sh
 Use `--check-only` to check SoX, imports, installed audio versions, and project
 bounds without downloading the source. The workflow checks the SDK source
 against the pinned archive separately.
-The launcher runs two full-parameter updates with the existing duration reward.
+The launcher runs two full-parameter updates with the same dummy audio reward as the GPU smoke test.
 
 ## Add a New NPU Smoke Test
 

@@ -80,4 +80,7 @@ steps = [int(step) for step in re.findall(r"training/global_step:(\d+)(?!\d)", P
 if not steps or max(steps) != 2:
     raise SystemExit(f"Expected training/global_step to reach exactly 2, observed {steps!r}")
 PY
+"${PYTHON_BIN}" tests/special_e2e/check_diffusion_numerical_health.py \
+    --log "${OUTPUT_DIR}/train.log" --steps 1 2 \
+    --loss-keys actor/loss critic/rewards/mean --require-positive-grad-norm
 echo "Qwen3-TTS GRPO e2e smoke passed; artifacts: ${WORK_DIR}"

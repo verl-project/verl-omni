@@ -17,7 +17,11 @@ import numpy as np
 
 
 def compute_score(solution_audio, **kwargs):
-    del kwargs
+    """Distinguish equal-length rollouts by their waveform power."""
     waveform, sample_rate = solution_audio
-    duration_s = np.asarray(waveform).size / sample_rate
-    return {"score": float(duration_s), "duration_s": float(duration_s)}
+    waveform = np.asarray(waveform, dtype=np.float32)
+    duration_s = waveform.size / sample_rate
+    # The tiny decoder's raw RMS is too small to change a float32 duration.
+    power = np.mean(np.square(waveform))
+    level_db = 10 * np.log10(max(power, np.finfo(np.float32).tiny))
+    return {"score": float(duration_s + level_db), "duration_s": duration_s}
