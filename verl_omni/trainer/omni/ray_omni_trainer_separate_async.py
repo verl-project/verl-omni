@@ -13,8 +13,11 @@
 # limitations under the License.
 """Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
 
+from __future__ import annotations
+
 import logging
 from copy import deepcopy
+from typing import Any
 
 import numpy as np
 import ray
@@ -22,7 +25,6 @@ import transfer_queue as tq
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.core_algos import agg_loss
-from verl.trainer.ppo.rollout_corr_helper import compute_rollout_corr_metrics_from_logprobs
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -37,6 +39,7 @@ from verl.workers.utils.padding import response_from_nested, response_to_nested
 
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
+from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
@@ -140,7 +143,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         batch.extra_info["reuse_proximal_anchor"] = True
         return batch
 
-    def _update_actor(self, batch, metrics):
+    def _update_actor(self, batch: Any, metrics: dict[str, Any]) -> Any:
         if not batch.extra_info.get("reuse_proximal_anchor", False):
             return super()._update_actor(batch, metrics)
 
@@ -181,14 +184,9 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         ).item()
         if ar.rollout.calculate_log_probs:
             metrics.update(calculate_debug_metrics(data))
-            if self.config.algorithm.get("rollout_correction") is not None:
-                metrics.update(
-                    compute_rollout_corr_metrics_from_logprobs(
-                        log_prob=data.batch["old_log_probs"],
-                        rollout_log_prob=data.batch["rollout_log_probs"],
-                        response_mask=data.batch["response_mask"],
-                    )
-                )
+            rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+            bypass_mode = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
+            metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=bypass_mode))
         return batch
 
     def _init_tokenizer(self):

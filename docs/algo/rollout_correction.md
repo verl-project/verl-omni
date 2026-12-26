@@ -90,19 +90,21 @@ rollout backend is drifting too far — tighten the RS band or fall back to
 
 ## Consistency monitoring
 
-Whenever the rollout returns log-probs (`actor_rollout_ref.rollout.calculate_log_probs=true`)
-and bypass mode is off, both the legacy and v1 trainers log rollout-train consistency diagnostics
-once per global batch — no `rollout_correction` config needed:
+Diffusion (legacy and V1) and Omni V1 (`omni_sync`, `omni_colocate_async`, and
+`omni_separate_async`, including proximal-anchor reuse) share
+`verl_omni.trainer.rollout_consistency`. With `actor_rollout_ref.rollout.calculate_log_probs=true`
+and `bypass_mode=false`, they log `rollout_corr/*` by default, even without an
+`algorithm.rollout_correction` config.
 
-- `rollout_corr/logprob_abs_diff_mean` / `_max` — |`old_log_probs` − `rollout_log_probs`|.
-- `rollout_corr/logprob_abs_diff/ts_{t}` — the same grouped by denoising timestep value
-  (the SDE window is per-sample random, so aggregates hide the strong timestep dependence).
-- The off-policy metrics above (`kl`, `k3_kl`, PPL family).
+The metrics include `kl`, `k3_kl`, the PPL family, `chi2_*`, `logprob_abs_diff_mean`,
+and `logprob_abs_diff_max`. Omni V1 uses `response_mask` to exclude padding.
+Diffusion also groups the mean absolute difference by denoising timestep in
+`rollout_corr/logprob_abs_diff/ts_{t}`.
 
-With matched attention backends the gap is bf16 noise, mean |Δlogp| in the 1e-5 range;
-guidance scale and later denoising steps amplify it. Values orders of magnitude above that
-indicate a schedule or backend mismatch — enable `calculate_log_probs=true` and check these
-metrics first when debugging convergence.
+For diffusion, matched attention backends typically show bf16 noise with mean |Δlogp| in the 1e-5 range;
+guidance scale and later denoising steps amplify it. Values orders of magnitude above that indicate a
+schedule or backend mismatch — enable `calculate_log_probs=true` and check these metrics first when
+debugging convergence.
 
 ## Hyperparameter notes
 

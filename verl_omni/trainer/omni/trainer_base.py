@@ -36,6 +36,7 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
+from verl.protocol import DataProto
 from verl.single_controller.ray import (
     RayClassWithInitArgs,
     RayWorkerGroup,
@@ -43,16 +44,19 @@ from verl.single_controller.ray import (
     create_colocated_worker_cls,
 )
 from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
+from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
+from verl.workers.utils.padding import response_from_nested
 
 from verl_omni.trainer.distillation.self_distillation import (
     MEDIA_BLOCK_SPECS,
@@ -70,6 +74,7 @@ from verl_omni.trainer.perf_profiler_trigger import (
     ProfileWindowMixin,
     build_perf_profiler_controller,
 )
+from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
@@ -301,6 +306,48 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             self._on_profiling_train_end()
         finally:
             self._cleanup_active_profiling()
+
+    def _compute_old_log_prob(self, batch: Any, metrics: dict[str, Any]) -> Any:
+        """Compute old log probabilities and rollout diagnostics from one queue read."""
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        bypass_mode = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
+        if bypass_mode or not bool(self.config.actor_rollout_ref.rollout.get("calculate_log_probs", False)):
+            return super()._compute_old_log_prob(batch, metrics)
+
+        batch.extra_info.update(
+            {
+                "calculate_entropy": True,
+                "compute_loss": False,
+                "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            }
+        )
+        output = self.actor_rollout_wg.compute_log_prob(batch)
+        assert len(output) == len(batch)
+
+        data = tq.kv_batch_get(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=["entropy", "log_probs", "response_mask", "responses", "rollout_log_probs"],
+        )
+        data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
+        data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
+        batch = tq.kv_batch_put(
+            keys=batch.keys, partition_id=batch.partition_id, fields=data.select("old_log_probs", "entropy")
+        )
+
+        data = DataProto(batch=data.to_padded_tensor())
+        actor_config = self.config.actor_rollout_ref.actor
+        entropy_agg = agg_loss(
+            loss_mat=data.batch["entropy"],
+            loss_mask=data.batch["response_mask"],
+            loss_agg_mode=actor_config.loss_agg_mode,
+            loss_scale_factor=actor_config.loss_scale_factor,
+        )
+        metrics["actor/entropy"] = entropy_agg.detach().item()
+        metrics.update(calculate_debug_metrics(data))
+        # DIFF vs upstream: emit shared rollout_corr/* metrics from the same batch.
+        metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
+        return batch
 
     def _compute_metrics(
         self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
