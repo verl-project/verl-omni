@@ -96,6 +96,9 @@ trainer:
   # V1 trainer settings.
   v1:
 
+    # Retain generated validation audio for up to trainer.log_val_generations sessions.
+    log_val_audio: false
+
     # Use the omni trainer mode for omni models.
     trainer_mode: omni_sync
 
