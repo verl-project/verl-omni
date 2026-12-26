@@ -169,7 +169,7 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
     ar_writes = []
 
     async def fake_kv_put(*, key, partition_id, tag):
-        status_tags.append((key, partition_id, tag["status"]))
+        status_tags.append((key, partition_id, tag))
 
     async def fake_write_ar_rows(self, results, *, uid, validate, global_steps, prompt):
         ar_writes.append(
@@ -191,6 +191,7 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
                 "kwargs": kwargs,
             }
         )
+        return 4
 
     async def fake_run_agent_loop(self, sampling_params, *, agent_name, validate, diffusion_n, **kwargs):
         del self, sampling_params, agent_name, validate, kwargs
@@ -213,7 +214,10 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
         global_steps=4,
     )
 
-    assert status_tags == [("p0", "train", "running"), ("p0", "train", "finished")]
+    assert status_tags == [
+        ("p0", "train", {"status": "running"}),
+        ("p0", "train", {"status": "finished", "global_steps": 5}),
+    ]
     assert ar_writes == [{"uid": "p0", "validate": False, "trace_ids": [0, 1], "prompt": prompt}]
     assert diffusion_writes[0]["session_ids"] == [0, 1, 2, 3]
     assert diffusion_writes[0]["kwargs"]["data_source"] == "dummy"
@@ -328,13 +332,13 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
         del self, sampling_params, agent_name, validate, kwargs
         return _ar_output(score=1.0, trace_idx=0), [_diffusion_output(i) for i in range(diffusion_n)]
 
-    def fake_kv_clear(*, keys, partition_id):
+    async def fake_kv_clear(*, keys, partition_id):
         cleared.append((keys, partition_id))
 
     worker._write_ar_rows = MethodType(fake_write_ar_rows, worker)
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
-    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_clear", fake_kv_clear)
     monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
 
     await worker._run_prompt(
@@ -343,13 +347,13 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
         validate=False,
         prompt_index=0,
         trace_count=2,
-        images_per_trace=1,
+        images_per_trace=2,
         rollout_base_seed=None,
         global_steps=None,
     )
 
     assert status_tags == ["running", "failure"]
-    assert cleared == [(["p0_0", "p0_1"], "ar")]
+    assert cleared == [(["p0_0", "p0_1"], "ar"), (["p0_0_0", "p0_1_0", "p0_2_0", "p0_3_0"], "train")]
 
 
 @pytest.mark.asyncio
@@ -371,14 +375,14 @@ async def test_run_prompt_raises_when_ar_clear_fails(monkeypatch):
         del self, sampling_params, agent_name, validate, kwargs
         return _ar_output(score=1.0, trace_idx=0), [_diffusion_output(i) for i in range(diffusion_n)]
 
-    def fake_kv_clear(*, keys, partition_id):
+    async def fake_kv_clear(*, keys, partition_id):
         del keys, partition_id
         raise RuntimeError("clear failed")
 
     worker._write_ar_rows = MethodType(fake_write_ar_rows, worker)
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
-    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_clear", fake_kv_clear)
     monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
 
     with pytest.raises(RuntimeError, match="clear failed"):
@@ -393,7 +397,7 @@ async def test_run_prompt_raises_when_ar_clear_fails(monkeypatch):
             global_steps=None,
         )
 
-    assert status_tags == ["running"]
+    assert status_tags == ["running", "failure"]
 
 
 @pytest.mark.asyncio
@@ -473,3 +477,111 @@ async def test_run_trace_uses_trace_major_rollout_indices(monkeypatch):
     assert captured["kwargs"]["per_rollout_seeds"] is not None
     assert len(captured["kwargs"]["per_rollout_seeds"]) == 2
     assert captured["sampling_params"]["seed"] is not None
+
+
+def _fake_queue(monkeypatch, worker, *, fail, hold):
+    """Record queue calls by name, raising for those in ``fail`` and pausing the one in ``hold``."""
+    queue = SimpleNamespace(calls=[], held=asyncio.Event(), release=asyncio.Event())
+
+    async def call(name):
+        if name == hold:
+            queue.held.set()
+            await queue.release.wait()
+        if name in fail:
+            queue.calls.append(f"{name} failed")
+            raise RuntimeError(f"{name} failed")
+        queue.calls.append(name)
+
+    async def fake_run_agent_loop(self, sampling_params, *, diffusion_n, **kwargs):
+        del self, sampling_params, kwargs
+        return _ar_output(score=1.0, trace_idx=0), [_diffusion_output(i) for i in range(diffusion_n)]
+
+    async def fake_write_diffusion(*args, **kwargs):
+        del args, kwargs
+        await call("write diffusion")
+        return 4
+
+    worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
+    worker._write_ar_rows = lambda *args, **kwargs: call("write ar")
+    monkeypatch.setattr(composite_agent_loop_tq, "write_diffusion_trajectories_to_tq", fake_write_diffusion)
+    monkeypatch.setattr(
+        composite_agent_loop_tq.tq, "async_kv_put", lambda *, tag, **kwargs: call(f"tag {tag['status']}")
+    )
+    monkeypatch.setattr(
+        composite_agent_loop_tq.tq, "async_kv_clear", lambda *, partition_id, **kwargs: call(f"clear {partition_id}")
+    )
+    return queue
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail", "cancel_during", "error", "calls"),
+    [
+        pytest.param(
+            {"write diffusion", "clear val"},
+            None,
+            RuntimeError,
+            ["write ar", "write diffusion failed", "clear val_ar", "clear val failed", "tag failure"],
+            id="failed-diffusion-clear-still-clears-ar",
+        ),
+        pytest.param(
+            {"write diffusion"},
+            "clear val",
+            asyncio.CancelledError,
+            ["write ar", "write diffusion failed", "clear val_ar", "clear val", "tag failure"],
+            id="cancel-does-not-interrupt-clear",
+        ),
+        pytest.param(
+            {"tag finished"},
+            "tag finished",
+            asyncio.CancelledError,
+            ["write ar", "write diffusion", "tag finished failed", "clear val_ar", "clear val", "tag failure"],
+            id="cancel-during-failed-finished-tag",
+        ),
+        pytest.param(
+            {"tag finished"},
+            None,
+            None,
+            ["write ar", "write diffusion", "tag finished failed", "clear val_ar", "clear val", "tag failure"],
+            id="failed-finished-tag",
+        ),
+        pytest.param(
+            (),
+            "write ar",
+            asyncio.CancelledError,
+            ["write ar", "write diffusion", "tag finished"],
+            id="cancel-during-write-completes-it",
+        ),
+        pytest.param(
+            {"write diffusion", "clear val_ar"},
+            "write diffusion",
+            RuntimeError,
+            ["write ar", "write diffusion failed", "clear val_ar failed", "clear val", "tag failure"],
+            id="failed-clear-surfaces-despite-cancel",
+        ),
+    ],
+)
+async def test_run_prompt_keeps_all_rows_or_none(monkeypatch, fail, cancel_during, error, calls):
+    worker = _make_worker(monkeypatch)
+    queue = _fake_queue(monkeypatch, worker, fail=fail, hold=cancel_during)
+    task = asyncio.create_task(
+        worker._run_prompt(
+            {"uid": "p0", "agent_name": "composite_single_turn_agent"},
+            {},
+            validate=True,
+            prompt_index=0,
+            trace_count=2,
+            images_per_trace=1,
+            rollout_base_seed=None,
+            global_steps=4,
+        )
+    )
+    if cancel_during is not None:
+        await asyncio.wait_for(queue.held.wait(), timeout=30)
+        task.cancel()
+        await asyncio.sleep(0)
+        queue.release.set()
+    (outcome,) = await asyncio.gather(task, return_exceptions=True)
+
+    assert (outcome is None) if error is None else isinstance(outcome, error)
+    assert queue.calls == ["tag running", *calls]
