@@ -12,11 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import os
+import tempfile
+from contextlib import nullcontext
+
 import torch
+from filelock import FileLock
 from verl.utils.fs import copy_to_local
 
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
+
+
+def _shm_adapter_lock(source: str) -> FileLock:
+    root = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    key = os.path.abspath(source) if os.path.exists(source) else source
+    digest = hashlib.sha256(os.fsencode(key)).hexdigest()
+    return FileLock(os.path.join(root, f"verl_omni_lora_{digest}.lock"))
 
 
 def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> str | None:
@@ -70,8 +83,11 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> str | N
     if adapter_path is not None:
         from veomni.lora import VeOmniLoraConfig
 
-        adapter_path = copy_to_local(adapter_path.rstrip("/"), use_shm=model_config.use_shm)
-        config = VeOmniLoraConfig.from_pretrained(adapter_path)
+        source = adapter_path.rstrip("/")
+        # copy_to_shm rewrites files in place on a cache miss.
+        with _shm_adapter_lock(source) if model_config.use_shm else nullcontext():
+            adapter_path = copy_to_local(source, use_shm=model_config.use_shm)
+            config = VeOmniLoraConfig.from_pretrained(adapter_path)
         # The worker-local copy may differ from the metadata visible at launch.
         model_config.validate_loaded_lora_config(config.r, config.target_modules)
         exportable = {

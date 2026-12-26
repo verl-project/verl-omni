@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
+from filelock import Timeout
 
 from verl_omni.utils.config import LoRASettings
 
@@ -425,6 +426,36 @@ def test_path_only_adapter_validation_and_build_share_the_local_copy(tmp_path, m
     assert engine._build_veomni_lora_config()["lora_adapter"] == str(tmp_path)
     local_copy.assert_called_once_with(remote_path, use_shm=True)
     assert engine.model_config.lora_adapter_path == remote_path + "/"
+
+
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monkeypatch, use_shm):
+    source = str(tmp_path / "adapter")
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(source)
+    config = _model_config(lora_adapter_path=source + "/", use_shm=use_shm)
+    load_config = veomni_lora.VeOmniLoraConfig.from_pretrained
+    observed = []
+
+    def locked():
+        try:
+            with veomni_lora_utils._shm_adapter_lock(source).acquire(timeout=0):
+                return False
+        except Timeout:
+            return True
+
+    def copy_adapter(path, *, use_shm):
+        observed.append(("copy", locked()))
+        return path
+
+    def read_config(path):
+        observed.append(("read", locked()))
+        return load_config(path)
+
+    monkeypatch.setattr(veomni_lora_utils, "copy_to_local", copy_adapter)
+    monkeypatch.setattr(veomni_lora.VeOmniLoraConfig, "from_pretrained", read_config)
+    veomni_lora_utils._validate_veomni_lora_support(config)
+    assert observed == [("copy", use_shm), ("read", use_shm)]
+    assert not locked()
 
 
 @pytest.mark.parametrize("initially_visible", [False, True], ids=["hub", "changed-in-shm"])
