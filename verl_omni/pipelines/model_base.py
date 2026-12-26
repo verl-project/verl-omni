@@ -232,7 +232,8 @@ class DiffusionModelBase(ABC):
         By default, select the types VeOmni excludes from mixed precision. Each
         path covers only tensors owned directly by that module. Override this
         hook when rollout needs a different selection, or return an empty set
-        to use the configured export dtype for all floating-point tensors.
+        to disable module-level FP32 exceptions. Full-model and LoRA base
+        exports always preserve persistent FP32 buffers.
         """
         get_ignored = getattr(transformer, "get_ignore_modules_in_mixed_precision", None)
         ignored_types = get_ignored() if get_ignored is not None else None
@@ -332,10 +333,12 @@ class DiffusionModelBase(ABC):
                 of shape (B, T, ...) or a selected/noised latent of shape (B, ...).
             timesteps (torch.Tensor): timestep tensor from the micro-batch; either a full
                 trajectory of shape (B, T) or a selected timestep of shape (B,).
-            prompt_embeds (torch.Tensor): dense positive prompt embeddings, shape (B, L, D).
-            prompt_embeds_mask (torch.Tensor): attention mask for prompt_embeds, shape (B, L).
-            negative_prompt_embeds (torch.Tensor): dense negative prompt embeddings, shape (B, L, D).
-            negative_prompt_embeds_mask (torch.Tensor): attention mask for negative_prompt_embeds.
+            prompt_embeds: positive prompt embeddings as a dense tensor of shape (B, L, D),
+                a list of per-sample tensors, or None.
+            prompt_embeds_mask: attention mask of shape (B, L), a list of per-sample masks, or None.
+            negative_prompt_embeds: negative prompt embeddings in the same formats as prompt_embeds,
+                or None if absent.
+            negative_prompt_embeds_mask: optional mask in the same formats as prompt_embeds_mask.
             micro_batch (TensorDict): the full micro-batch, available for architecture-specific
                 metadata (e.g. height, width, vae_scale_factor).
             step (int): the current denoising step index.

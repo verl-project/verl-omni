@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/22/2026.
+Last updated: 12/26/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -361,11 +361,15 @@ class MyModel(DiffusionModelBase):
 
 ### 3.1 (Optional) `configure_trainable_params`
 
-Override this hook to selectively set ``requires_grad`` for non-LoRA
-full-weight training.  The engine calls it after module build, before
-FSDP wrapping, when ``lora_rank=0``.  When LoRA is enabled this hook
-is **not** called — ``requires_grad`` is managed by the LoRA adapter
-instead.  The default is a no-op (all params trainable).
+For full fine-tuning, Diffusers and VeOmni call
+`configure_trainable_params` after building the model and before sharding it.
+The default hook leaves the model unchanged. Override it to freeze layers
+with `requires_grad_(False)`. With LoRA, the adapter controls which parameters
+are trainable and the engines skip this hook.
+
+A frozen layer can still apply dropout during training. To keep a submodule
+in evaluation mode, call its `eval()` method in `configure_train_mode`. Both
+engines call this hook after `module.train()`.
 
 ### 3.2 `build_scheduler` and `set_timesteps`
 
@@ -390,8 +394,9 @@ inputs. The typical steps are:
 1. Slice `latents[:, step]` and `timesteps[:, step]` for the current
    denoising step.
 2. Apply per-model timestep rescaling.
-3. Convert padded prompt embeddings + mask to whatever format your
-   transformer expects.
+3. Prepare the prompt embeddings and masks for your transformer. Both engines
+   pad variable-length tensor inputs and pass per-sample lists through unchanged.
+   Handle missing prompts and masks as `None` when your model supports them.
 4. Build the **positive** input dict and, if CFG is enabled, the
    **negative** input dict (same latent + timestep, negative text
    features).

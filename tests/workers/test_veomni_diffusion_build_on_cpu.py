@@ -17,6 +17,7 @@ import json
 import os
 import socket
 from contextlib import nullcontext
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -288,6 +289,55 @@ def test_non_meta_init_device_fails_before_the_model_is_built(monkeypatch, tmp_p
     with pytest.raises(ValueError, match="init_device: meta"):
         _build(monkeypatch, tmp_path, engine_overrides={"init_device": "cuda"}, recorder=recorder)
     assert recorder.calls == []
+
+
+@pytest.mark.parametrize("lora_rank", [0, 4])
+def test_trainable_params_hook_precedes_sharding_only_for_full_finetuning(monkeypatch, tmp_path, lora_rank):
+    recorder = _Recorder(_ToyTransformer())
+
+    def freeze_projection(module, config):
+        assert module is recorder.model
+        assert config.lora_rank == 0
+        assert recorder.calls == ["build_foundation_model"]
+        module.proj_out.requires_grad_(False)
+
+    monkeypatch.setattr(veomni_impl.DiffusionModelBase, "configure_trainable_params", freeze_projection)
+    engine, _ = _build(monkeypatch, tmp_path, lora_rank=lora_rank, target_modules=["to_q"], recorder=recorder)
+    optimized = {id(param) for group in engine.optimizer.param_groups for param in group["params"]}
+    assert id(recorder.model.proj_out.weight) not in optimized
+    assert optimized == {id(param) for param in engine.module.parameters() if param.requires_grad}
+
+
+def test_train_mode_applies_adapter_after_train_and_clears_failed_gradients(monkeypatch):
+    module = _ToyTransformer().eval()
+    engine = make_veomni_engine(module)
+    engine.optimizer = torch.optim.SGD(module.parameters(), lr=0.1)
+    monkeypatch.setattr(engine._adapter, "configure_train_mode", lambda model: model.proj_out.eval())
+    weight = module.proj_out.weight
+
+    with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+        assert module.training and not module.proj_out.training
+        weight.grad = torch.ones_like(weight)
+    torch.testing.assert_close(weight.grad, torch.ones_like(weight))
+
+    with pytest.raises(RuntimeError, match="failed step"):
+        with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+            raise RuntimeError("failed step")
+    assert weight.grad is None
+    assert engine.mode is None
+
+    with engine.train_mode(disable_auto_offload=True):
+        weight.grad = torch.ones_like(weight)
+    assert weight.grad is None
+
+    engine._is_offload_param = True
+    engine._is_offload_optimizer = False
+    engine.to = MagicMock()
+    engine.optimizer_zero_grad = MagicMock(side_effect=RuntimeError("zero failed"))
+    with pytest.raises(RuntimeError, match="zero failed"), engine.train_mode():
+        pass
+    assert engine.mode is None
+    engine.to.assert_called_with(device="cpu", model=True, optimizer=False, grad=True)
 
 
 def test_full_finetune_parallelizes_the_plain_model_with_engine_settings(monkeypatch, tmp_path):
