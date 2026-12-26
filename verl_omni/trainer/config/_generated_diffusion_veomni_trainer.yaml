@@ -128,6 +128,13 @@ actor_rollout_ref:
       audio_weight: 1.0
       video_ref_kl_coef: 0.0
       audio_ref_kl_coef: 0.0
+      flowrdm_kernel: gaussian
+      flowrdm_bandwidth_multiplier: 0.5
+      flowrdm_step_size: 1.0
+      flowrdm_representation_mode: dit_text_latent
+      flowrdm_feature_chunk: 8
+      flowrdm_pull_back_chunk: 4
+      flowrdm_fixed_bandwidths: null
     rollout_correction:
       _target_: verl.trainer.config.algorithm.RolloutCorrectionConfig
       bypass_mode: ${oc.select:algorithm.rollout_correction.bypass_mode,false}

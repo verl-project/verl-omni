@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -72,6 +73,13 @@ class DiffusionLossConfig(BaseConfig):
     audio_weight: float = 1.0
     video_ref_kl_coef: float = 0.0
     audio_ref_kl_coef: float = 0.0
+    flowrdm_kernel: str = "gaussian"
+    flowrdm_bandwidth_multiplier: float = 0.5
+    flowrdm_step_size: float = 1.0
+    flowrdm_representation_mode: str = "dit_text_latent"
+    flowrdm_feature_chunk: int = 8
+    flowrdm_pull_back_chunk: int = 4
+    flowrdm_fixed_bandwidths: Optional[dict[str, float]] = None
 
     def __post_init__(self):
         """Validate diffusion loss configuration."""
@@ -120,6 +128,7 @@ class DiffusionLossConfig(BaseConfig):
         if self.loss_mode == "pdmd":
             self._validate_pdmd()
         self._validate_art()
+        self._validate_flowrdm_fields()
 
     def _validate_pdmd(self) -> None:
         if type(self.pdmd_critic_steps) is not int or self.pdmd_critic_steps < 1:
@@ -143,6 +152,42 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"art_mask_threshold must be positive, got {self.art_mask_threshold}.")
         if self.art_reference_noise_level <= 0:
             raise ValueError(f"art_reference_noise_level must be positive, got {self.art_reference_noise_level}.")
+
+    def _validate_flowrdm_fields(self) -> None:
+        valid_kernels = {"gaussian", "linear"}
+        if not isinstance(self.flowrdm_kernel, str) or self.flowrdm_kernel not in valid_kernels:
+            raise ValueError(f"Invalid flowrdm_kernel: {self.flowrdm_kernel}. Must be one of {sorted(valid_kernels)}")
+        valid_representation_modes = {"dit_text_latent", "latent"}
+        if (
+            not isinstance(self.flowrdm_representation_mode, str)
+            or self.flowrdm_representation_mode not in valid_representation_modes
+        ):
+            raise ValueError(
+                f"Invalid flowrdm_representation_mode: {self.flowrdm_representation_mode}. "
+                f"Must be one of {sorted(valid_representation_modes)}"
+            )
+        for name in ("flowrdm_bandwidth_multiplier", "flowrdm_step_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite positive float, got {value!r}.")
+        for name in ("flowrdm_feature_chunk", "flowrdm_pull_back_chunk"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be an integer >= 1, got {value!r}.")
+        if self.flowrdm_fixed_bandwidths is not None:
+            self._validate_flowrdm_fixed_bandwidths()
+
+    def _validate_flowrdm_fixed_bandwidths(self) -> None:
+        bandwidths = self.flowrdm_fixed_bandwidths
+        if not isinstance(bandwidths, Mapping) or not bandwidths:
+            raise ValueError("flowrdm_fixed_bandwidths must be a non-empty mapping when set.")
+        for key, value in bandwidths.items():
+            if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"flowrdm_fixed_bandwidths must map string keys to finite positive floats, got {key!r}: {value!r}."
+                )
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"flowrdm_fixed_bandwidths[{key!r}] must be finite and positive, got {value!r}.")
 
 
 @dataclass
