@@ -14,14 +14,18 @@
 
 """Contract tests for native H3 LoRA and packed velocity replay."""
 
+import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
 from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import map_fused_lora, predict_row_velocities
+from verl_omni.workers.config.diffusion import DiffusionModelConfig
+from verl_omni.workers.config.diffusion import model as diffusion_model
 
 
 def _arch(hidden=4, ffn=3, dim=2):
@@ -36,6 +40,47 @@ def _arch(hidden=4, ffn=3, dim=2):
 @pytest.mark.parametrize("targets", [["to_q", "attn.to_k"], ["qkv_proj", "fc1"], ["out_proj"]])
 def test_lora_targets_accept_either_layout(targets):
     MiniMaxH3FlowGRPO.validate_lora_config(SimpleNamespace(lora_rank=4, target_modules=targets))
+
+
+@pytest.mark.parametrize("rank", [0, 4])
+@pytest.mark.parametrize("targets", [["qkv_proj", "fc1"], ["to_q", "attn.to_k"]], ids=["veomni", "diffusers"])
+def test_loaded_lora_validates_saved_targets_instead_of_launch_defaults(tmp_path, rank, targets):
+    metadata = tmp_path / "adapter_config.json"
+    metadata.write_text(json.dumps({"r": 4, "target_modules": targets}))
+    options = dict(
+        path=str(tmp_path),
+        architecture="MiniMaxH3Pipeline",
+        algorithm="flow_grpo",
+        attn_backend="native",
+        load_tokenizer=False,
+        lora_rank=rank,
+        lora_adapter_path=str(tmp_path),
+    )
+    config = DiffusionModelConfig(**options)
+    assert config.lora_rank == rank
+    assert config.target_modules == "all-linear"
+
+    metadata.write_text(json.dumps({"target_modules": ["qkv_proj", "to_q"]}))
+    with pytest.raises(ValueError, match="without mixing"):
+        DiffusionModelConfig(**options, target_modules=["qkv_proj"])
+
+
+@pytest.mark.parametrize("rank", [0, -1, True, None, "8"])
+def test_remote_lora_validates_only_metadata_and_rejects_bad_saved_rank(tmp_path, monkeypatch, rank):
+    metadata = tmp_path / "adapter_config.json"
+    metadata.write_text(json.dumps({"r": rank, "target_modules": ["qkv_proj"]}))
+    remote = "hdfs://cluster/checkpoints/adapter/"
+    copy_metadata = MagicMock(return_value=str(metadata))
+    monkeypatch.setattr(diffusion_model, "exists", lambda path: path == remote + "adapter_config.json")
+    monkeypatch.setattr(diffusion_model, "copy_to_local", copy_metadata)
+    config = object.__new__(DiffusionModelConfig)
+    object.__setattr__(config, "architecture", "MiniMaxH3Pipeline")
+    object.__setattr__(config, "algorithm", "flow_grpo")
+    object.__setattr__(config, "lora_adapter_path", remote)
+    object.__setattr__(config, "use_shm", True)
+    with pytest.raises(ValueError, match="positive LoRA rank"):
+        config._validate_lora_config()
+    copy_metadata.assert_called_once_with(remote + "adapter_config.json")
 
 
 @pytest.mark.parametrize("targets", [[], ["to_q", "qkv_proj"], ["unknown"], "all-linear"])

@@ -15,11 +15,13 @@
 
 import asyncio
 import builtins
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
+from filelock import Timeout
 
 from verl_omni.utils.config import LoRASettings
 
@@ -407,6 +409,114 @@ def test_validation_ignores_init_when_loading_an_adapter(tmp_path):
     veomni_lora_utils._validate_veomni_lora_support(
         _model_config(lora_init_weights="gaussian", lora_adapter_path=str(tmp_path))
     )
+
+
+def test_path_only_adapter_validation_and_build_share_the_local_copy(tmp_path, monkeypatch):
+    remote_path = "hdfs://cluster/checkpoints/adapter"
+    local_copy = MagicMock(return_value=str(tmp_path))
+    monkeypatch.setattr(veomni_lora_utils, "copy_to_local", local_copy)
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(str(tmp_path))
+    config = _model_config(lora_adapter_path=remote_path + "/", use_shm=True, lora_init_weights="gaussian")
+    monkeypatch.setattr(veomni_impl.DiffusionModelBase, "get_class", lambda _: MagicMock())
+    monkeypatch.setattr(veomni_impl.VeOmniDiffusionEngine, "_init_device_mesh", lambda self: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+
+    engine = veomni_impl.VeOmniDiffusionEngine(config, veomni_impl.VeOmniDiffusionEngineConfig(), None, None)
+
+    assert engine._build_veomni_lora_config()["lora_adapter"] == str(tmp_path)
+    local_copy.assert_called_once_with(remote_path, use_shm=True)
+    assert engine.model_config.lora_adapter_path == remote_path + "/"
+
+
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monkeypatch, use_shm):
+    source = str(tmp_path / "adapter")
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(source)
+    config = _model_config(lora_adapter_path=source + "/", use_shm=use_shm)
+    load_config = veomni_lora.VeOmniLoraConfig.from_pretrained
+    observed = []
+
+    def locked():
+        try:
+            with veomni_lora_utils._shm_adapter_lock(source).acquire(timeout=0):
+                return False
+        except Timeout:
+            return True
+
+    def copy_adapter(path, *, use_shm):
+        observed.append(("copy", locked()))
+        return path
+
+    def read_config(path):
+        observed.append(("read", locked()))
+        return load_config(path)
+
+    monkeypatch.setattr(veomni_lora_utils, "copy_to_local", copy_adapter)
+    monkeypatch.setattr(veomni_lora.VeOmniLoraConfig, "from_pretrained", read_config)
+    veomni_lora_utils._validate_veomni_lora_support(config)
+    assert observed == [("copy", use_shm), ("read", use_shm)]
+    assert not locked()
+
+
+@pytest.mark.parametrize("initially_visible", [False, True], ids=["hub", "changed-in-shm"])
+@pytest.mark.parametrize("valid", [False, True], ids=["unsupported", "supported"])
+def test_worker_revalidates_h3_targets_from_the_final_directory(tmp_path, monkeypatch, initially_visible, valid):
+    from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
+
+    source = tmp_path / "source"
+    source.mkdir()
+    local = tmp_path / "local"
+    local.mkdir()
+    (source / "adapter_config.json").write_text(json.dumps({"r": 2, "target_modules": ["fc1"]}))
+    targets = ["qkv_proj"] if valid else ["qkv_proj", "condition_proj"]
+    metadata = {"target_modules": targets}
+    if initially_visible:
+        metadata["r"] = 4
+    (local / "adapter_config.json").write_text(json.dumps(metadata))
+    path = str(source) if initially_visible else "dummy-org/saved-adapter"
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo: str(source))
+    monkeypatch.setattr("verl.utils.fs.copy_to_shm", lambda src: str(local) if src == str(source) else src)
+    validate = MagicMock(wraps=MiniMaxH3FlowGRPO.validate_lora_config)
+    monkeypatch.setattr(MiniMaxH3FlowGRPO, "validate_lora_config", validate)
+    config = DiffusionModelConfig(
+        path=str(tmp_path),
+        architecture="MiniMaxH3Pipeline",
+        algorithm="flow_grpo",
+        attn_backend="native",
+        load_tokenizer=False,
+        lora_adapter_path=path,
+        use_shm=True,
+    )
+    if initially_visible:
+        initial = validate.call_args.args[0]
+        assert (initial.lora_rank, initial.target_modules) == (2, ["fc1"])
+    validate.reset_mock()
+
+    if valid:
+        assert veomni_lora_utils._validate_veomni_lora_support(config) == str(local)
+    else:
+        with pytest.raises(ValueError, match="condition_proj"):
+            veomni_lora_utils._validate_veomni_lora_support(config)
+
+    validate.assert_called_once()
+    effective = validate.call_args.args[0]
+    assert (effective.lora_rank, effective.target_modules) == (4 if initially_visible else 8, targets)
+    assert (config.lora_rank, config.target_modules, config.lora_adapter_path) == (0, "all-linear", path)
+
+
+@pytest.mark.parametrize(
+    "targets, error, message",
+    [
+        ({"target_modules": ["to_q", 1]}, TypeError, "must be strings"),
+        ({"target_modules": ["to_q"], "r": True}, ValueError, "positive LoRA rank"),
+    ],
+)
+def test_validation_rejects_unsupported_saved_targets(tmp_path, targets, error, message):
+    veomni_lora.VeOmniLoraConfig(**targets).save_pretrained(str(tmp_path))
+    with pytest.raises(error, match=message):
+        veomni_lora_utils._validate_veomni_lora_support(
+            _model_config(lora_adapter_path=str(tmp_path), target_modules=["to_q"])
+        )
 
 
 @pytest.mark.parametrize(

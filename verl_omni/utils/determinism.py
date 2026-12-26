@@ -61,7 +61,7 @@ def _engine_nodes(config: Any) -> list[tuple[str, str, Any, bool]]:
                 "trainer.determinism.enable=true does not support the Megatron engine; "
                 "use an FSDP or VeOmni engine configuration."
             )
-        for engine in ("fsdp_config", "veomni_config"):
+        for engine in ("fsdp_config", "veomni_config", "veomni"):
             node = OmegaConf.select(config, f"actor_rollout_ref.{role}.{engine}", default=None)
             if node is not None:
                 engines.append((role, engine, node, diffusion))

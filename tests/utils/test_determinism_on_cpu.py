@@ -201,22 +201,29 @@ def test_enabled_switch_rejects_megatron_engine_config():
         prepare_determinism(config)
 
 
-def test_enabled_switch_supports_veomni_engine_config():
+@pytest.mark.parametrize("engine", ["veomni_config", "veomni"])
+def test_enabled_switch_supports_veomni_engine_config(engine):
     config = _config(seed=7)
-    actor = config.actor_rollout_ref.actor
-    actor.pop("fsdp_config")
-    actor["veomni_config"] = {"full_determinism": False, "seed": 42}
-    ref = config.actor_rollout_ref.ref
-    ref.pop("fsdp_config")
-    ref["veomni_config"] = {"full_determinism": False, "seed": 42}
+    for role in ("actor", "ref"):
+        node = config.actor_rollout_ref[role]
+        node[engine] = node.pop("fsdp_config")
 
     prepare_determinism(config)
 
-    assert actor.veomni_config.full_determinism is True
-    assert actor.veomni_config.seed == 7
-    assert "batch_invariant" not in actor.veomni_config
-    assert ref.veomni_config.full_determinism is True
-    assert ref.veomni_config.seed == 7
+    for role in ("actor", "ref"):
+        node = config.actor_rollout_ref[role][engine]
+        assert node.full_determinism is True
+        assert node.seed == 7
+        assert "batch_invariant" not in node
+
+
+def test_omni_veomni_ref_seed_conflict_precedes_policy_changes():
+    config = _config(seed=7)
+    config.actor_rollout_ref.ref = {"veomni": {"seed": 11}}
+
+    with pytest.raises(ValueError, match=r"actor_rollout_ref\.ref\.veomni\.seed"):
+        prepare_determinism(config)
+    assert config.actor_rollout_ref.actor.fsdp_config.seed == 42
 
 
 def test_prepare_is_idempotent():

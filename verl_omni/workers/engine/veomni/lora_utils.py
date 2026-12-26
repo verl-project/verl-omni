@@ -12,15 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import os
+import tempfile
+from contextlib import nullcontext
+
 import torch
+from filelock import FileLock
+from verl.utils.fs import copy_to_local
 
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 
 
-def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
-    """Reject LoRA settings that ``veomni.lora`` would silently ignore."""
-    if resolve_lora_config(model_config).merge:
+def _shm_adapter_lock(source: str) -> FileLock:
+    root = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    key = os.path.abspath(source) if os.path.exists(source) else source
+    digest = hashlib.sha256(os.fsencode(key)).hexdigest()
+    return FileLock(os.path.join(root, f"verl_omni_lora_{digest}.lock"))
+
+
+def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> str | None:
+    """Reject unsupported LoRA settings and return the validated worker-local adapter directory."""
+    lora = resolve_lora_config(model_config)
+    if lora.merge:
         raise NotImplementedError(
             "VeOmni diffusion backend does not support model.lora.merge=True yet; "
             "use adapter-only sync (model.lora.merge=False)."
@@ -55,7 +70,8 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
     init_weights = model_config.lora_init_weights
     # veomni.lora implements Kaiming-uniform A / zero B only; other PEFT spellings are ignored.
     # A loaded adapter overwrites the initial weights, so the init scheme is irrelevant.
-    if model_config.lora_adapter_path is None and str(init_weights).strip().lower() not in ("true", "kaiming"):
+    adapter_path = lora.adapter_path
+    if adapter_path is None and str(init_weights).strip().lower() not in ("true", "kaiming"):
         raise NotImplementedError(
             "VeOmni diffusion backend initializes LoRA with Kaiming-uniform A and zero B; "
             f"model.lora_init_weights={init_weights!r} cannot be honored and would be "
@@ -64,10 +80,16 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
             f"actor_rollout_ref.actor.strategy=fsdp2 for PEFT's {init_weights!r}."
         )
 
-    if model_config.lora_adapter_path is not None:
+    if adapter_path is not None:
         from veomni.lora import VeOmniLoraConfig
 
-        config = VeOmniLoraConfig.from_pretrained(model_config.lora_adapter_path)
+        source = adapter_path.rstrip("/")
+        # copy_to_shm rewrites files in place on a cache miss.
+        with _shm_adapter_lock(source) if model_config.use_shm else nullcontext():
+            adapter_path = copy_to_local(source, use_shm=model_config.use_shm)
+            config = VeOmniLoraConfig.from_pretrained(adapter_path)
+        # The worker-local copy may differ from the metadata visible at launch.
+        model_config.validate_loaded_lora_config(config.r, config.target_modules)
         exportable = {
             "bias": "none",
             "use_rslora": False,
@@ -82,6 +104,7 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> None:
                 f"{model_config.lora_adapter_path}/adapter_config.json): the export keeps only the "
                 "LoRA A/B weights, r and an integer lora_alpha. Start from an adapter without these settings."
             )
+    return adapter_path
 
 
 def _reject_veomni_moe_expert_lora(model: torch.nn.Module) -> None:

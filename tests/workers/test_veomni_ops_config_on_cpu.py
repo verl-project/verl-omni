@@ -176,6 +176,18 @@ def diffusion_engine_cls(diffusion_engine_module, monkeypatch):
     return engine_cls
 
 
+def test_diffusion_rejects_ulysses_before_mesh_setup(diffusion_actor_module, diffusion_engine_cls, monkeypatch):
+    message = "VeOmni diffusion backend does not support Ulysses SP"
+    with pytest.raises(NotImplementedError, match=message):
+        diffusion_actor_module.VeOmniDiffusionEngineConfig(ulysses_parallel_size=2)
+
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(AcceleratorConfig=object, FSDPConfig=object))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(ulysses_parallel_size=2)
+    with pytest.raises(NotImplementedError, match=message):
+        engine._init_device_mesh()
+
+
 def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_engine_module):
     impl = diffusion_engine_module
     adapter = MagicMock()
