@@ -145,7 +145,7 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
-    <td><a href="examples/flowgrpo_trainer/cosmos3/README.md">Cosmos3-Edge</a></td>
+    <td><a href="examples/flowgrpo_trainer/cosmos3/README.md">Cosmos3 (Edge 4B / Nano 16B)</a></td>
     <td>World model / Diffusion</td>
     <td>Text → Image, Text + Image → Video</td>
     <td>FlowGRPO (LoRA)</td>

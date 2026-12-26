@@ -254,3 +254,40 @@ def test_cosmos3_i2v_rejects_conflicting_images_placeholders_and_out_of_root_pat
     )
     with pytest.raises(ValueError, match="not a valid image file"):
         mod.convert_split(input_dir, "non_image")
+
+
+def test_cosmos3_t2i_ocr_mode_extracts_quoted_ground_truth():
+    mod = _load_script("cosmos3_t2i")
+
+    prompts = [
+        'A neon street sign glowing at night that reads "Open Late"',
+        'A wooden trail marker with the text "Summit 4200ft" carved into it',
+    ]
+    assert mod.extract_ocr_solution(prompts[0]) == "Open Late"
+    ds = mod.build_split(prompts, "train", source="flow_grpo/ocr", data_source="flow_grpo/ocr", ocr=True)
+    assert len(ds) == 2
+    assert ds[0]["ability"] == "ocr"
+    assert ds[0]["data_source"] == "flow_grpo/ocr"
+    assert ds[0]["reward_model"] == {"style": "model", "ground_truth": "Open Late"}
+    assert ds[0]["extra_info"]["raw_prompt"] == prompts[0]
+
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution("A street sign without quotes")
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A blank sign saying "   "')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A neon sign reading "Open Late')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A sign reading "Open" and "Closed"')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution('A 12" sign reading "Open"')
+    with pytest.raises(ValueError, match="double-quoted target text"):
+        mod.extract_ocr_solution(None)
+
+    assert mod.resolve_data_source(None, ocr=False) == "pickapic_v1"
+    assert mod.resolve_data_source(None, ocr=True) == "flow_grpo/ocr"
+    assert mod.resolve_data_source("  custom/ocr  ", ocr=True) == "custom/ocr"
+    with pytest.raises(ValueError, match="--data-source must be a non-empty string"):
+        mod.resolve_data_source("", ocr=False)
+    with pytest.raises(ValueError, match="--data-source must be a non-empty string"):
+        mod.resolve_data_source("   ", ocr=True)
