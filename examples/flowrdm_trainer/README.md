@@ -114,7 +114,7 @@ bash examples/flowrdm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh \
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_representation_mode` | `dit_text_latent` | Representation $\phi(x_0)$: `dit_text_latent` (frozen base SD3 DiT CLIP text hidden states at blocks 6/8/12 + clean latent) or `latent` (identity on $x_0$). |
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_feature_chunk` | `8` | Samples per no-grad forward chunk when extracting frozen base DiT features. |
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_pull_back_chunk` | `4` | Samples per forward + vector-Jacobian product chunk when pulling feature directions back to latent space. |
-| `actor_rollout_ref.actor.diffusion_loss.flowrdm_fixed_bandwidths` | `null` | Optional mapping of representation entry names (e.g. `latent`, `text6@65n_clip`) to fixed positive Gaussian bandwidths. |
+| `actor_rollout_ref.actor.diffusion_loss.flowrdm_fixed_bandwidths` | `null` | Optional mapping of active representation entry keys (`"latent"`, `"text_b6_s65"`, `"text_b8_s50"`, `"text_b12_s80"` for SD3 `dit_text_latent`; `"latent"` for `latent`) to fixed positive Gaussian bandwidths; when set, all active representation keys must be supplied. |
 | `actor_rollout_ref.actor.diffusion_loss.art_mask_threshold` | `1e-5` | Reference-SDE outward-drift threshold $\delta$ for the trust-region velocity mask. |
 | `actor_rollout_ref.actor.diffusion_loss.art_reference_noise_level` | `0.8` | Reference-SDE noise level $\nu$ used in the drift proxy. |
 

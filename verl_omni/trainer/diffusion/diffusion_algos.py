@@ -3660,6 +3660,30 @@ class FlowRDMLoss(DiffusionLossFn):
         cls._stamp_flowrdm_meta_info(batch, config)
         return batch
 
+    @staticmethod
+    def _is_unit_int(value: Any) -> bool:
+        return not isinstance(value, bool) and isinstance(value, int) and value == 1
+
+    @classmethod
+    def _validate_flowrdm_timestep_config(cls, config: Any) -> list[str]:
+        problems: list[str] = []
+        timestep_fraction = cls._cfg_get(config, "algorithm.timestep_fraction", default=1.0)
+        if (
+            timestep_fraction is None
+            or isinstance(timestep_fraction, bool)
+            or not isinstance(timestep_fraction, (int, float))
+            or not math.isfinite(float(timestep_fraction))
+            or float(timestep_fraction) != 1.0
+        ):
+            problems.append(
+                "algorithm.timestep_fraction must be 1.0 (FlowRDM trains every rollout step), "
+                f"got {timestep_fraction!r}"
+            )
+        for key in ("train_timestep_range", "train_timestep_count"):
+            if cls._cfg_get(config, f"algorithm.{key}", default=None) is not None:
+                problems.append(f"algorithm.{key} must be null (FlowRDM trains every rollout step)")
+        return problems
+
     @classmethod
     def _validate_flowrdm_trainer_and_policy(cls, config: Any) -> list[str]:
         problems: list[str] = []
@@ -3668,10 +3692,14 @@ class FlowRDMLoss(DiffusionLossFn):
             problems.append(
                 "trainer.use_v1 must be True (FlowRDM runs on the V1 trainer, verl_omni.trainer.main_diffusion_v1)"
             )
-        v1_mode = cls._cfg_get(config, "trainer.v1.trainer_mode", default=None)
+        v1_mode = cls._cfg_get(config, "trainer.v1.trainer_mode", default="sync")
         top_mode = cls._cfg_get(config, "trainer.trainer_mode", default=None)
-        if v1_mode == "separate_async" or top_mode == "separate_async":
-            problems.append("trainer.v1.trainer_mode must not be separate_async")
+        if v1_mode != "sync" or top_mode not in (None, "sync"):
+            bad_mode = v1_mode if v1_mode != "sync" else top_mode
+            problems.append(
+                f"trainer.v1.trainer_mode must be 'sync' (got {bad_mode!r}; "
+                "'colocate_async' and 'separate_async' are not supported)"
+            )
         v1_drop = cls._cfg_get(config, "trainer.v1.sampler.drop_incomplete_groups", default=None)
         drop_incomplete = (
             bool(v1_drop)
@@ -3682,16 +3710,17 @@ class FlowRDMLoss(DiffusionLossFn):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         if bool(cls._cfg_get(config, "actor_rollout_ref.actor.shuffle", default=False)):
             problems.append("actor_rollout_ref.actor.shuffle must be False to preserve whole-group window ordering")
-        if int(cls._cfg_get(config, "actor_rollout_ref.actor.ppo_epochs", default=1)) != 1:
+        if not cls._is_unit_int(cls._cfg_get(config, "actor_rollout_ref.actor.ppo_epochs", default=1)):
             problems.append("actor_rollout_ref.actor.ppo_epochs must be 1")
         if cls._cfg_get(config, "algorithm.old_policy_decay_schedule", default="copy") != "copy":
             problems.append("algorithm.old_policy_decay_schedule must be copy")
         if cls._cfg_get(config, "algorithm.old_policy_decay", default=None) not in (None, 0, 0.0):
             problems.append("algorithm.old_policy_decay must be null or 0.0")
-        if int(cls._cfg_get(config, "algorithm.old_policy_update_interval", default=1)) != 1:
+        if not cls._is_unit_int(cls._cfg_get(config, "algorithm.old_policy_update_interval", default=1)):
             problems.append("algorithm.old_policy_update_interval must be 1")
         if bool(cls._cfg_get(config, "algorithm.paired_preference", default=False)):
             problems.append("algorithm.paired_preference must be False")
+        problems += cls._validate_flowrdm_timestep_config(config)
         return problems
 
     @classmethod

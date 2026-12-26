@@ -70,16 +70,16 @@ g_i = J_\phi\!\left(x_0^{(i)}\right)^{\!\top} d_i.
 $$
 
 On SD3.5-Medium (`flowrdm_representation_mode=dit_text_latent`), $\phi$ mirrors
-the reference SD3.5 recipe: three RMS-normalized CLIP text-stream hidden states
-(first 77 prompt tokens) of the frozen base MMDiT (LoRA adapters disabled) at
-transformer blocks `6`, `8`, and `12` evaluated on $x_0$ re-noised with shared
-within-group Gaussian noise to flow noise levels `0.65`, `0.50`, and `0.80`
-(`text6@65n_clip`, `text8@50n_clip`, `text12@80n_clip`), plus the flattened
-clean latent (`latent`). The three DiT entries are pulled back jointly in
-chunked VJP passes (`flowrdm_pull_back_chunk`), scaled to unit group RMS with
-combined weight $3$, added to the unit-group-RMS latent direction with weight
-$1$ (giving the latent $1/10$ of the direction energy), and rescaled per active
-group to unit root mean square across its $K$ samples.
+the reference SD3.5 recipe: three LayerNorm-normalized CLIP text-stream hidden
+states (first 77 prompt tokens) of the frozen base MMDiT (LoRA adapters
+disabled) at transformer blocks `6`, `8`, and `12` evaluated on $x_0$ re-noised
+with batch-shared deterministic Gaussian noise to flow noise levels `0.65`,
+`0.50`, and `0.80` (`text_b6_s65`, `text_b8_s50`, `text_b12_s80`), plus the
+flattened clean latent (`latent`). The three DiT entries are pulled back
+jointly in chunked VJP passes (`flowrdm_pull_back_chunk`), scaled to unit group
+RMS with combined weight $3$, added to the unit-group-RMS latent direction with
+weight $1$ (giving the latent $1/10$ of the direction energy), and rescaled per
+active group to unit root mean square across its $K$ samples.
 
 **5. Two-update trust-region velocity regression** (Sec. 3.5, Eq. 7). At each
 visited trajectory state $s_t$ of sample $i$, the actor regresses its current
@@ -125,19 +125,20 @@ then runs the standard `NFTDiffusersFSDPEngine` micro-batch/timestep loop.
 update to stay faithful at startup:
 
 - `trainer.use_v1=True` (`verl_omni.trainer.main_diffusion_v1`),
-  `trainer.v1.sampler.drop_incomplete_groups=True`, and
-  `trainer.v1.trainer_mode != separate_async`.
+  `trainer.v1.trainer_mode=sync`, and
+  `trainer.v1.sampler.drop_incomplete_groups=True`.
 - `actor_rollout_ref.model.algorithm=flow_rdm`,
   `actor_rollout_ref.model.model_type=diffusion_nft_model`,
   `actor_rollout_ref.model.lora_rank > 0`,
   `policy_state_adapters` containing `"old"`, and
   `actor_rollout_ref.rollout.rollout_adapter=old`.
-- `algorithm.old_policy_decay_schedule=copy`, `old_policy_update_interval=1`,
+- `algorithm.timestep_fraction=1.0`,
+  `algorithm.old_policy_decay_schedule=copy`, `old_policy_update_interval=1`,
   `actor_rollout_ref.actor.ppo_epochs=1`, `actor.shuffle=False`,
   `actor.use_kl_loss=False`, and `algorithm.paired_preference=False`.
-- `actor_rollout_ref.rollout.n >= 2` (divisible by the number of update windows
-  when `data.train_batch_size > ppo_mini_batch_size`),
-  `rollout.calculate_log_probs=False`, and
+- `actor_rollout_ref.rollout.n >= 2`, `data.train_batch_size` divisible by
+  `actor_rollout_ref.actor.ppo_mini_batch_size` (each update window keeps
+  whole prompt groups), `rollout.calculate_log_probs=False`, and
   `rollout.algo.sde_window_size=null` / `sde_window_range=null`.
 - Matching `model.pipeline` and `rollout.pipeline` guidance scales so
   $v_{\text{old}}$ recomputed on the actor matches the rollout policy.
@@ -182,7 +183,7 @@ trainer.v1.sampler.drop_incomplete_groups=True
 | `flowrdm_representation_mode` | `str` | `"dit_text_latent"` | Feature representation $\phi(x_0)$: `"dit_text_latent"` (frozen base DiT CLIP text hidden states + clean latent) or `"latent"` (clean latent only). |
 | `flowrdm_feature_chunk` | `int` | `8` | Micro-chunk size ($\ge 1$) for no-grad frozen DiT feature extraction forwards. |
 | `flowrdm_pull_back_chunk` | `int` | `4` | Micro-chunk size ($\ge 1$) for frozen DiT forward + vector-Jacobian pull-back passes. |
-| `flowrdm_fixed_bandwidths` | `dict[str, float] \| None` | `None` | Optional non-empty mapping from representation entry keys (e.g. `"latent"`, `"text6@65n_clip"`, `"text8@50n_clip"`, `"text12@80n_clip"`) to fixed positive Gaussian bandwidths, bypassing first-round median estimation for supplied keys. |
+| `flowrdm_fixed_bandwidths` | `dict[str, float] \| None` | `None` | Optional non-empty mapping from active representation entry keys (`"latent"` for `latent` mode; `"latent"`, `"text_b6_s65"`, `"text_b8_s50"`, `"text_b12_s80"` for SD3 `dit_text_latent` mode) to fixed positive Gaussian bandwidths. When set, all active representation keys must be supplied, bypassing first-round median estimation. |
 | `art_mask_threshold` | `float` | `1e-5` | Drift threshold $\delta$ above which outward velocity updates are masked. |
 | `art_reference_noise_level` | `float` | `0.8` | Noise level $\nu$ of the reference SDE used by the outward-drift proxy. |
 
@@ -193,11 +194,13 @@ trainer.v1.sampler.drop_incomplete_groups=True
   FlowRDM to additional backbones (such as FLUX.1-dev with per-entry VJP
   normalization, Qwen-Image, Wan2.2, or Cosmos3) requires registering
   backbone-specific representation extractors in dedicated pipeline packages.
-- **LoRA and V1 synchronous/colocated execution**: Frozen base DiT feature
-  extraction and $v_{\text{old}}$ recomputation rely on toggling LoRA adapters
-  on `NFTDiffusersFSDPEngine`, so full-parameter non-LoRA training and
-  `trainer.v1.trainer_mode=separate_async` (where buffered trajectories can lag
-  behind the actor's `old` adapter) are rejected at startup.
+- **LoRA and V1 synchronous execution**: Frozen base DiT feature extraction and
+  $v_{\text{old}}$ recomputation rely on toggling LoRA adapters on
+  `NFTDiffusersFSDPEngine` over complete on-policy groups, so full-parameter
+  non-LoRA training and asynchronous V1 trainer modes (`colocate_async` and
+  `separate_async`, which do not support `drop_incomplete_groups=True` and can
+  buffer trajectories from stale `old` policy weights) are rejected at startup;
+  `trainer.v1.trainer_mode` must be `sync`.
 - **Extended design-space options**: Cross-round unequal-reward group selection,
   regularized witness weights $(K / K_g + \lambda I)^{-1}\alpha$ for video
   groups, drifting-field targets, and FLUX mean-token KL regularization from the

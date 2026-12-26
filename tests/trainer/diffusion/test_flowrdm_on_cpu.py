@@ -726,6 +726,8 @@ def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
     [
         (["trainer.use_v1=false"], "use_v1"),
         (["trainer.v1.trainer_mode=separate_async"], "separate_async"),
+        (["trainer.v1.trainer_mode=colocate_async"], "colocate_async"),
+        (["+trainer.trainer_mode=colocate_async"], "colocate_async"),
         (["trainer.v1.sampler.drop_incomplete_groups=false"], "drop_incomplete_groups"),
         (["actor_rollout_ref.model.model_type=diffusion_model"], "diffusion_nft_model"),
         (["actor_rollout_ref.model.algorithm=diffusion_art"], "model.algorithm must be flow_rdm"),
@@ -736,6 +738,8 @@ def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
         (["actor_rollout_ref.actor.enable_timestep_staging=true"], "enable_timestep_staging"),
         (["actor_rollout_ref.actor.shuffle=true"], "shuffle"),
         (["actor_rollout_ref.actor.ppo_epochs=2"], "ppo_epochs"),
+        (["actor_rollout_ref.actor.ppo_epochs=null"], "ppo_epochs"),
+        (["actor_rollout_ref.actor.ppo_epochs=true"], "ppo_epochs"),
         (["actor_rollout_ref.rollout.n=1"], "rollout.n"),
         (["data.train_batch_size=10"], "train_batch_size"),
         (
@@ -757,9 +761,14 @@ def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
         (["algorithm.old_policy_decay_schedule=linear_to_0_5"], "old_policy_decay_schedule"),
         (["algorithm.old_policy_decay=0.5"], "old_policy_decay"),
         (["algorithm.old_policy_update_interval=2"], "old_policy_update_interval"),
+        (["algorithm.old_policy_update_interval=null"], "old_policy_update_interval"),
+        (["algorithm.old_policy_update_interval=true"], "old_policy_update_interval"),
         (["actor_rollout_ref.model.pipeline.guidance_scale=4.5"], "guidance_scale"),
         (["actor_rollout_ref.model.pipeline.true_cfg_scale=2.0"], "true_cfg_scale"),
         (["algorithm.paired_preference=true"], "paired_preference"),
+        (["algorithm.timestep_fraction=0.5"], "timestep_fraction"),
+        (["algorithm.timestep_fraction=null"], "timestep_fraction"),
+        (["algorithm.train_timestep_range=[0,2]"], "train_timestep_range"),
         (["algorithm.train_timestep_count=3"], "train_timestep_count"),
     ],
 )
