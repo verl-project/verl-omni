@@ -16,13 +16,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import ray
 import torch
 from verl.protocol import DataProto
 
-from verl_omni.reward_loop.replica_dispatch import dispatch_reward_groups
+from verl_omni.reward_loop.replica_dispatch import _ray_payload, dispatch_reward_groups
 
 
 def _data(size: int) -> DataProto:
@@ -44,6 +47,42 @@ def _recording_worker(calls: list[list[int]]):
         return sample_ids
 
     return _worker(compute)
+
+
+@pytest.mark.parametrize(("extra_kib", "shared"), [(0, False), (36, True)])
+def test_ray_payload_counts_streaming_tensors(monkeypatch, extra_kib, shared):
+    put = Mock()
+    monkeypatch.setattr(ray, "put", put)
+    fields = {"prompt_embeds": torch.zeros(extra_kib, 256, dtype=torch.float32), "media_kind": "image"}
+    chunk = DataProto.from_dict(
+        tensors={"responses": torch.zeros(1, 64 * 1024, dtype=torch.uint8)}, non_tensors={"tool_extra_fields": [fields]}
+    )
+    payload = _ray_payload(chunk, 0, {})
+    assert payload is (put.return_value if shared else chunk)
+
+
+@pytest.mark.asyncio
+async def test_static_groups_share_each_padded_ray_slice_once(monkeypatch):
+    put = Mock(side_effect=lambda chunk: tuple(_sample_ids(chunk)))
+    monkeypatch.setattr(ray, "put", put)
+    received = Counter()
+
+    async def compute(payload):
+        if isinstance(payload, DataProto):
+            return _sample_ids(payload)
+        received[payload] += 1
+        return payload
+
+    worker = Mock(spec=ray.actor.ActorHandle)
+    worker.compute_score_batch = SimpleNamespace(remote=compute)
+    data = _data(3)
+    data.batch["responses"] = torch.zeros(3, 64 * 1024, dtype=torch.uint8)
+    groups = {"a": [worker, worker], "b": [worker, worker], "other": [worker], "dynamic": [worker]}
+    result = await dispatch_reward_groups(data, groups, {"dynamic": 3})
+
+    assert result == dict.fromkeys(groups, [0, 1, 2])
+    assert put.call_count == 2
+    assert received == {(0, 1): 2, (2, 0): 2}
 
 
 @pytest.mark.asyncio
