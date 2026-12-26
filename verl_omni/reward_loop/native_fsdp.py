@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-import math
 import os
 import threading
 import time
@@ -43,6 +42,7 @@ from verl.utils.distributed import initialize_global_process_group_ray
 from verl.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
 
 from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.config import validate_timeout
 from verl_omni.utils.reward_score.image_preference_utils import clip_feature_tensor
 from verl_omni.workers.config.reward import NativeRewardModelConfig
 
@@ -83,12 +83,6 @@ def _load_processor(processor_path):
 
         processor_path = _PROCESSOR_PATH
     return CLIPProcessor.from_pretrained(processor_path)
-
-
-def validate_timeout(value, name="timeout"):
-    """Reject non-finite or non-positive deadlines before allocating workers."""
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite positive number")
 
 
 def terminate_ranks(workers, timeout, status_method="__ray_ready__"):
