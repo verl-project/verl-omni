@@ -1,0 +1,37 @@
+# @package _global_
+defaults:
+  - qwen3_omni_avqa
+  - _self_
+
+actor_rollout_ref:
+  actor:
+    optim:
+      use_precision_aware_optimizer: true
+      override_optimizer_config:
+        optimizer_cpu_offload: true
+        optimizer_offload_fraction: 1.0
+        overlap_cpu_optimizer_d2h_h2d: false
+    megatron:
+      tensor_model_parallel_size: 2
+      expert_model_parallel_size: 2
+      expert_tensor_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      param_offload: true
+      optimizer_offload: true
+      use_remove_padding: false
+      override_transformer_config:
+        recompute_granularity: selective
+        recompute_modules: [core_attn]
+        recompute_method: null
+        recompute_num_layers: null
+        attention_dropout: 0.0
+        hidden_dropout: 0.0
+        moe_router_load_balancing_type: none
+        moe_aux_loss_coeff: 0.0
+        gradient_accumulation_fusion: false
+        freeze_language_model: false
+        freeze_vision_model: true
+        freeze_audio_model: true
+  rollout:
+    log_prob_micro_batch_size_per_gpu: 2
