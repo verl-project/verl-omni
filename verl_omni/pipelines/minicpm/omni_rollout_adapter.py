@@ -38,6 +38,31 @@ from verl_omni.pipelines.minicpm.prompt_parity import resolve_media_tokens
 from verl_omni.pipelines.minicpm.talker_training_adapter import MINICPM_TALKER_REPLAY_KEY
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 
+
+def _engine_video_frame_counts(videos: Any) -> list[int]:
+    """Frames per video in the engine's ``multi_modal_data["video"]`` list.
+
+    The loader ships ``(frames, metadata)`` pairs; a bare THWC array or a
+    pre-decoded frame list passes through too. The counts drive the collapse
+    of each video's expanded frame spans back into one engine video slot.
+    """
+    counts: list[int] = []
+    for item in videos or []:
+        # The loader ships (frames, metadata) pairs; a plain two-element tuple
+        # is a two-frame video, so only unwrap when the second element is the
+        # metadata dict (the same contract _minicpm_video_frames applies).
+        frames = item[0] if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict) else item
+        if hasattr(frames, "shape") and getattr(frames, "ndim", 0) == 4:
+            counts.append(int(frames.shape[0]))
+        elif isinstance(frames, list | tuple):
+            counts.append(len(frames))
+        else:
+            raise ValueError(
+                f"MiniCPM-O engine video must be a THWC array, tensor, or frame list, got {type(frames).__name__}."
+            )
+    return counts
+
+
 MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5_thinker_only",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
@@ -331,7 +356,7 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         Args:
             prompt_ids: Processor-expanded ids, optionally followed by response ids.
             model_config: The server's ``OmniModelConfig`` carrying the processor.
-            multi_modal_data: Engine media keyed by ``image`` / ``audio``.
+            multi_modal_data: Engine media keyed by ``image`` / ``video`` / ``audio``.
             mm_processor_kwargs: Processor options forwarded to the engine.
 
         Returns:
@@ -339,11 +364,14 @@ class MiniCPMORolloutAdapter(OmniRolloutPipelineBase):
         """
         if not multi_modal_data:
             return None
+        video_frame_counts = _engine_video_frame_counts(multi_modal_data.get("video"))
         prompt = {
             "prompt_token_ids": resolve_media_tokens(model_config.processor).collapse_ids_to_slots(
                 prompt_ids,
                 num_images=len(multi_modal_data.get("image") or []),
                 num_audios=len(multi_modal_data.get("audio") or []),
+                num_videos=len(video_frame_counts),
+                video_frame_counts=video_frame_counts or None,
             )
         }
         if mm_processor_kwargs:
