@@ -47,6 +47,7 @@ from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.workers.config.diffusion.rollout import DiffusionRolloutConfig
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
 
@@ -406,6 +407,66 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
     assert field["condition_image_latents"].shape == (4096, 64)
     assert field["audio"].shape == (1, 16)
     assert captured["tags"][0]["response_shape"] == (3, 2, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_seed", [42, None])
+async def test_grouped_seeds(monkeypatch, base_seed):
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.async_reward_client = None
+    worker.rollout_config = DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=6)
+    requests = []
+
+    async def record_request(self, sampling_params, **kwargs):
+        requests.append(sampling_params)
+        return SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=None,
+            reward_score=0.5,
+            num_turns=1,
+            extra_fields={},
+        )
+
+    writer = AsyncMock()
+    monkeypatch.setattr(DiffusionAgentLoopWorker, "_run_agent_loop", record_request)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", AsyncMock())
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", writer)
+    for prompt_index in range(2):
+        await worker._run_prompt(
+            {
+                "uid": f"p{prompt_index}",
+                "agent_name": "diffusion_single_turn_agent",
+                "index": prompt_index,
+                "gen_batch_seq": 0,
+            },
+            {"global_steps": 1},
+            {"validate": False, "step": 1},
+            prompt_index,
+            rollout_base_seed=base_seed,
+        )
+        written = writer.await_args.kwargs
+        monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda fields=written["fields"], **kwargs: fields)
+        batch = tq_utils.diffusion_tq_batch_to_dataproto(SimpleNamespace(**written))
+        assert batch.non_tensor_batch["initial_seed"].tolist() == [row["initial_seed"] for row in requests[-24:]]
+    seeds = [row["initial_seed"] for row in requests]
+    assert len(set(seeds)) == 8
+    assert seeds == np.repeat(seeds[::6], 6).tolist()
+    actions = {row["seed"] for row in requests}
+    assert len(actions) == 48 and actions.isdisjoint(seeds)
+    await worker._run_prompt(
+        {"uid": "validation", "agent_name": "diffusion_single_turn_agent"},
+        {"seed": 7},
+        {"validate": True, "step": 1},
+        0,
+    )
+    assert requests[-1] == {"seed": 7}
+
+
+@pytest.mark.parametrize("size", [0, 1, 2.0, 5, 25])
+def test_invalid_group_size(size):
+    with pytest.raises(ValueError, match="seed_group_size"):
+        DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=size)
 
 
 @pytest.mark.asyncio

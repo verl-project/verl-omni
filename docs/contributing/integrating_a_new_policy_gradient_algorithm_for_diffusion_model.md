@@ -1,6 +1,6 @@
 # How to Integrate a New Policy-Gradient Algorithm for Diffusion Model
 
-Last updated: 12/20/2026.
+Last updated: 12/24/2026.
 
 This guide explains how to add a new PPO-like policy-gradient algorithm to
 VeRL-Omni's diffusion trainer. Policy-gradient diffusion algorithms operate on
@@ -139,24 +139,20 @@ def compute_flow_grpo_outcome_advantage(
     return advantages, returns
 ```
 
-The estimator receives `sample_level_rewards` (shape `(B,)`) and the
+The estimator receives `sample_level_rewards` (shape `(B, T)` for `T` credited steps) and the
 group `index` (the prompt UID). Return the `(advantages, returns)` pair
 as full-batch tensors.
 
 If your new algorithm reuses an existing estimator verbatim, just set
 `algorithm.adv_estimator=<existing_name>` in your launch script.
 
-If your estimator needs additional settings, carry them on the algorithm's
-`DiffusionAlgoConfig`, which
-[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py)
-already forwards as `config`. Its `adv_kwargs` mapping (`sample_level_rewards`,
-`index`, `reward_baselines`, `config`) is passed to every registered estimator,
-and `compute_flow_grpo_outcome_advantage` accepts no `**kwargs`, so a key added
-there unconditionally breaks existing FlowGRPO and DanceGRPO runs with a
-`TypeError`; a new kwarg needs an estimator-specific branch like the one that
-passes `norm_adv_by_std_in_grpo` and `global_std` to
-`compute_flow_grpo_outcome_advantage`. Dispatch is by registry lookup
-(`get_diffusion_adv_estimator_fn`).
+Put estimator settings on `DiffusionAlgoConfig`, passed as `config`. For extra
+per-row inputs, declare `trajectory_fields=("initial_seed", "all_timesteps")`
+on each `@register_diffusion_adv_est(...)` that needs them, including aliases.
+V1 reads these fields even with worker-side trajectories, excludes padding,
+and passes the tensor or metadata values as keyword arguments. Request the mask
+together with any prompt embeddings.
+Requesting `initial_seed` requires [seed groups](integrating_a_diffusion_model.md#43-request-level-batching-optional).
 
 ---
 
@@ -358,14 +354,12 @@ step) against a `tiny-random/<ModelName>` checkpoint.
       estimator function is registered with
       `@register_diffusion_adv_est(...)`.
 - [ ] Loss function registered with `@register_diffusion_loss("<name>")`
-      and added to `DiffusionLossConfig.valid_modes`.
+      and added to `valid_modes` in `DiffusionLossConfig.__post_init__`.
 - [ ] One `(architecture, algorithm)` adapter pair per supported model,
       both decorated with `@register(architecture, algorithm="<name>")`.
 - [ ] `verl_omni/pipelines/__init__.py` star-imports the new package.
-- [ ] Any new `DiffusionAlgoConfig` field is mirrored in both
-      [`diffusion_rollout.yaml`](../../verl_omni/trainer/config/diffusion/rollout/diffusion_rollout.yaml)
-      and
-      [`diffusion_model.yaml`](../../verl_omni/trainer/config/diffusion/model/diffusion_model.yaml).
+- [ ] Driver settings go in `diffusion_trainer.yaml`; mirror shared rollout
+      and replay settings as described in Step 5.
 - [ ] Example launch script under `examples/<algo>_trainer/`.
 - [ ] If a reviewer asked for a smoke test, the script under
       `tests/special_e2e/run_<algo>_<model>.sh` is wired into

@@ -388,7 +388,11 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
             tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
             partition_id="train",
         )
-        trainer = SimpleNamespace(worker_side_trajectory=True, tokenizer=SimpleNamespace(pad_token_id=0))
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator=key[1])),
+            worker_side_trajectory=True,
+            tokenizer=SimpleNamespace(pad_token_id=0),
+        )
 
         projected = trainer_base.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, meta)
         assert "custom_extra_latents" not in projected.batch.keys()

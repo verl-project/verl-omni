@@ -345,19 +345,17 @@ class DiffusionStrategy(OmniStrategyBase):
         import_external_libs(self.server.config.external_lib)
 
         self._pipeline_registry = registry = self._select_pipeline_registry()
-        pipeline_path = registry.get_pipeline_path(
-            architecture=self.server.model_config.architecture,
-            algorithm=self.server.model_config.algorithm,
-        )
+        model = self.server.model_config
+        pipeline_path = registry.get_pipeline_path(architecture=model.architecture, algorithm=model.algorithm)
         self._validate_diffusers_backend(registry, pipeline_path)
+        pipeline_cls = (
+            registry.get_class(architecture=model.architecture, algorithm=model.algorithm) if pipeline_path else None
+        )
+        self._validate_seed_groups(pipeline_cls)
         # TODO (mike): read custom_pipeline from engine_args.
         if pipeline_path is not None:
             engine_args["custom_pipeline_args"] = {"pipeline_class": pipeline_path}
 
-            pipeline_cls = registry.get_class(
-                architecture=self.server.model_config.architecture,
-                algorithm=self.server.model_config.algorithm,
-            )
             step_execution = getattr(self.server.config, "step_execution", False)
             if (
                 pipeline_cls is not None
@@ -388,6 +386,14 @@ class DiffusionStrategy(OmniStrategyBase):
         omni_kwargs = self.server.config.engine_kwargs.get("vllm_omni", {}) or {}
         load_format = {key.replace("-", "_"): value for key, value in omni_kwargs.items()}.get("diffusion_load_format")
         return VllmOmniDiffusersPipelineBase if load_format == "diffusers" else VllmOmniPipelineBase
+
+    def _validate_seed_groups(self, pipeline_cls: type | None) -> None:
+        """Refuse seed groups on a pipeline that ignores them, and a pipeline that needs them without any."""
+        required = getattr(pipeline_cls, "uses_seed_groups", False)
+        if required != (getattr(self.server.config, "seed_group_size", None) is not None):
+            model = self.server.model_config
+            verb = "requires" if required else "does not support"
+            raise ValueError(f"{model.architecture} with {model.algorithm} {verb} rollout.seed_group_size.")
 
     def _validate_diffusers_backend(self, registry: type[VllmOmniPipelineBase], pipeline_path: Optional[str]) -> None:
         """Refuse a diffusers-backend rollout that would serve no trajectories or drop LoRA syncs.

@@ -82,7 +82,11 @@ def storage(monkeypatch):
 
 
 def read_training_batch(projected=True):
-    trainer = SimpleNamespace(worker_side_trajectory=projected, tokenizer=SimpleNamespace(pad_token_id=0))
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="flow_grpo")),
+        worker_side_trajectory=projected,
+        tokenizer=SimpleNamespace(pad_token_id=0),
+    )
     meta = KVBatchMeta(
         keys=["b_0_0", "a_0_0"],
         tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],

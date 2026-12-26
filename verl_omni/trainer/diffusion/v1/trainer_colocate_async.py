@@ -38,6 +38,8 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
     Actor PPO mini-batches run within one trainer step and one weight sync.
     """
 
+    supports_seed_groups = False
+
     def get_llm_client(self):
         """Retry whole samples while the hybrid pool is temporarily unavailable."""
         return self.llm_server_manager.get_client(

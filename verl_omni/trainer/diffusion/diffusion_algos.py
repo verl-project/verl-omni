@@ -90,6 +90,8 @@ class DiffusionLossFn(ABC):
     # Whether the loss reduces over whole rollout groups inside a micro batch, so the
     # trainer must not shuffle samples across micro batches.
     requires_whole_groups: bool = False
+    # Whether the loss needs rollouts that share an initial seed; other losses refuse ``rollout.seed_group_size``.
+    uses_seed_groups: bool = False
 
     def validate_inputs(
         self,
@@ -197,14 +199,18 @@ class DiffusionAdvantageEstimator(str, Enum):
 
 
 DIFFUSION_ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
+ESTIMATOR_FIELDS_REGISTRY: dict[str, tuple[str, ...]] = {}
 
 
-def register_diffusion_adv_est(name_or_enum: str | DiffusionAdvantageEstimator) -> Any:
+def register_diffusion_adv_est(
+    name_or_enum: str | DiffusionAdvantageEstimator, *, trajectory_fields: tuple[str, ...] = ()
+) -> Any:
     """Register a diffusion advantage estimator function with the given name.
 
     Args:
         name_or_enum: `(str)` or `(DiffusionAdvantageEstimator)`
             The name or enum of the advantage estimator.
+        trajectory_fields: Additional row fields to pass as keyword arguments, including on padded V1 batches.
 
     """
 
@@ -215,6 +221,7 @@ def register_diffusion_adv_est(name_or_enum: str | DiffusionAdvantageEstimator) 
                 f"Diffusion adv estimator {name} has already been registered: "
                 f"{DIFFUSION_ADV_ESTIMATOR_REGISTRY[name]} vs {fn}"
             )
+        ESTIMATOR_FIELDS_REGISTRY[name] = trajectory_fields
         DIFFUSION_ADV_ESTIMATOR_REGISTRY[name] = fn
         return fn
 
