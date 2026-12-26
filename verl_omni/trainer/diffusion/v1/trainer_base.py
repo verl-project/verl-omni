@@ -293,10 +293,15 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
     @staticmethod
     def _validate_tdm_batch_geometry(config) -> None:
-        mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        actor = config.actor_rollout_ref.actor
+        mini_batch = int(actor.ppo_mini_batch_size)
         mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
         world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
-        ulysses = int(config.actor_rollout_ref.actor.fsdp_config.get("ulysses_sequence_parallel_size", 1) or 1)
+        if actor.strategy == "veomni":
+            sp_size = actor.veomni_config.get("ulysses_parallel_size", 1)
+        else:
+            sp_size = actor.fsdp_config.get("ulysses_sequence_parallel_size", 1)
+        ulysses = int(sp_size or 1)
         if ulysses <= 0 or world_size % ulysses != 0:
             raise ValueError(f"Cannot derive the data-parallel size from {world_size} GPUs and ulysses={ulysses}.")
         dp_size = world_size // ulysses

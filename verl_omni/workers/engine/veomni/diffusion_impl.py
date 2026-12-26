@@ -48,6 +48,7 @@ from verl.workers.engine.utils import enable_full_determinism, prepare_micro_bat
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
+from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.config import (
     DiffusionModelConfig,
     VeOmniDiffusionEngineConfig,
@@ -105,11 +106,10 @@ class VeOmniDiffusionEngine(BaseEngine):
     ):
         super().__init__()
 
-        is_lora = model_config.lora_rank > 0 or model_config.lora_adapter_path is not None
-        if is_lora:
-            _validate_veomni_lora_support(model_config)
-
         self._adapter = DiffusionModelBase.get_class(model_config)
+        is_lora = resolve_lora_config(model_config).enabled
+        self._local_lora_adapter_path = _validate_veomni_lora_support(model_config) if is_lora else None
+
         self._fp32_modules: set[str] = set()
         self._adapter.validate_engine_config(engine_config)
         self.model_config = model_config
@@ -141,7 +141,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         from veomni.distributed import parallel_state
 
         if self.engine_config.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
+            raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
 
         world_size = torch.distributed.get_world_size()
         dp_size = world_size // self.engine_config.ulysses_parallel_size
@@ -221,29 +221,24 @@ class VeOmniDiffusionEngine(BaseEngine):
                 raise
             raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
 
+        if self._local_lora_adapter_path is not None:
+            return {"lora_adapter": self._local_lora_adapter_path}
+
         target_modules = self.model_config.target_modules
         # VeOmni has no "all-linear" shorthand and otherwise injects zero adapters.
-        # A loaded adapter rebuilds its targets from adapter_config.json instead.
-        if (
-            self.model_config.lora_adapter_path is None
-            and isinstance(target_modules, str)
-            and target_modules == "all-linear"
-        ):
+        if target_modules == "all-linear":
             raise ValueError(
                 "VeOmni diffusion backend does not support target_modules='all-linear'; "
                 "list the modules explicitly, e.g. "
                 "actor_rollout_ref.model.target_modules=[to_q,to_k,to_v,to_out.0]."
             )
 
-        lora_config = {
+        return {
             "rank": self.model_config.lora_rank,
             "alpha": self.model_config.lora_alpha,
             "lora_modules": target_modules,
             "exclude_modules": self.model_config.exclude_modules,
         }
-        if self.model_config.lora_adapter_path is not None:
-            lora_config["lora_adapter"] = self.model_config.lora_adapter_path
-        return lora_config
 
     @_in_engine_parallel_state
     def _build_model_optimizer(self):

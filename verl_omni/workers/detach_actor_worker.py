@@ -13,7 +13,7 @@
 # limitations under the License.
 """Diffusion-aware actor worker with local CPU parameter snapshots."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -26,6 +26,7 @@ from verl.single_controller.base.decorator import Dispatch, register
 from verl.utils.device import get_device_name
 from verl.workers.config.distillation import DistillationConfig
 
+from verl_omni.utils.config import resolve_lora_config
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
 
@@ -157,13 +158,24 @@ class DiffusionDetachActorWorker(ActorRolloutRefWorker, DetachActorWorker):
         engine = self.actor.engine
         model_config = getattr(engine, "model_config", None)
         engine_config = getattr(engine, "engine_config", None)
+        strategy = self.config.actor.strategy
+        if strategy == "fsdp2":
+            lora_enabled = getattr(model_config, "lora_rank", 0) > 0
+            sp_size = getattr(engine_config, "ulysses_sequence_parallel_size", None)
+            adapters = getattr(module, "peft_config", None)
+        elif strategy == "veomni":
+            lora_enabled = resolve_lora_config(model_config).enabled
+            sp_size = getattr(engine_config, "ulysses_parallel_size", None)
+            adapters = getattr(module, "veomni_lora_config", None)
+        else:
+            return False
         return (
-            self.config.actor.strategy == "fsdp2"
-            and getattr(model_config, "lora_rank", 0) > 0
-            and tuple(getattr(model_config, "policy_state_adapters", ())) == ("default",)
-            and getattr(engine_config, "ulysses_sequence_parallel_size", None) == 1
+            sp_size == 1
             and not getattr(engine, "_uses_fsdp2_cpu_offload_policy", False)
-            and tuple(getattr(module, "peft_config", ())) == ("default",)
+            and isinstance(adapters, Mapping)
+            and tuple(adapters) == ("default",)
+            and tuple(getattr(model_config, "policy_state_adapters", None) or ()) == ("default",)
+            and lora_enabled
         )
 
     def _restore_trainable_snapshot(self, module: torch.nn.Module, snapshot: _TrainableSnapshot) -> None:

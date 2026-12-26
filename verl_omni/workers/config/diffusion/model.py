@@ -15,16 +15,18 @@
 import json
 import logging
 import os
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
+from verl.utils.fs import copy_to_local, exists
 from verl.utils.import_utils import import_external_libs
 from verl.workers.config.model import MtpConfig
 
+from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.fs import resolve_model_local_dir
 
 from .rollout import DiffusionPipelineConfig, DiffusionRolloutAlgoConfig
@@ -329,12 +331,33 @@ class DiffusionModelConfig(BaseConfig):
                     )
 
     def _validate_lora_config(self) -> None:
-        if self.lora_rank <= 0:
+        lora = resolve_lora_config(self)
+        if not lora.enabled:
             return
 
-        # Validate LoRA targets via the model adapter's hook so this generic config
-        # stays architecture-agnostic (non-fatal lookup; unregistered architectures
-        # fall back to the default no-op).
+        metadata_path = f"{lora.adapter_path.rstrip('/')}/adapter_config.json" if lora.adapter_path else None
+        if not metadata_path or not exists(metadata_path):
+            self._validate_model_lora_config()
+            return
+
+        with open(copy_to_local(metadata_path), encoding="utf-8") as adapter_file:
+            metadata = json.load(adapter_file)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"Expected a JSON object in {metadata_path}.")
+        # PEFT and VeOmni default to rank 8 when the saved config omits it.
+        self.validate_loaded_lora_config(metadata.get("r", 8), metadata.get("target_modules"))
+
+    def validate_loaded_lora_config(self, rank: int, target_modules: str | list[str] | None) -> None:
+        """Validate the saved layout without changing the launch config or rerunning model I/O."""
+        if type(rank) is not int or rank <= 0:
+            raise ValueError(f"Expected a positive LoRA rank 'r' in adapter_config.json for {self.lora_adapter_path}.")
+        config = copy(self)
+        object.__setattr__(config, "lora_rank", rank)
+        object.__setattr__(config, "target_modules", target_modules)
+        config._validate_target_modules()
+        config._validate_model_lora_config()
+
+    def _validate_model_lora_config(self) -> None:
         from verl_omni.pipelines.model_base import DiffusionModelBase
 
         adapter = DiffusionModelBase.peek_class(self.architecture, self.algorithm)

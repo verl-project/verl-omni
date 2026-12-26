@@ -148,6 +148,28 @@ class TestValidateDistillationConfig:
     def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
         validate_config(compose_cfg(TDM))
 
+    @pytest.mark.parametrize(
+        "overrides, degree",
+        [
+            ([], "fsdp_config.ulysses_sequence_parallel_size"),
+            (["diffusion/model_engine=veomni_diffusion"], "veomni_config.ulysses_parallel_size"),
+        ],
+    )
+    def test_tdm_batch_geometry_reads_the_active_engine(self, overrides, degree):
+        from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+        options = TDM + overrides + ["trainer.n_gpus_per_node=4", "trainer.nnodes=1"]
+        for override in ([], [f"actor_rollout_ref.actor.{degree}=0"]):
+            cfg = compose_cfg(options + override)
+            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+            cfg.actor_rollout_ref.actor.ppo_mini_batch_size = 3
+            with pytest.raises(ValueError, match=r"data-parallel size \(4\)"):
+                PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+
+        cfg = compose_cfg(options + [f"actor_rollout_ref.actor.{degree}=3"])
+        with pytest.raises(ValueError, match="ulysses=3"):
+            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+
     def test_tdm_rejects_the_legacy_teacher_runtime(self):
         with pytest.raises(ValueError, match="distillation.enabled=false"):
             validate_config(compose_cfg(TDM + ENABLE))
