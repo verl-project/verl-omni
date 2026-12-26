@@ -131,6 +131,7 @@ examples/boogu_image/flowgrpo_trainer_boogu_image.md
 examples/boogu_image/diffusionnft_trainer_boogu_image.md
 examples/cosmos3/flowgrpo_trainer_cosmos3.md
 examples/bagel/flowgrpo_trainer_bagel.md
+examples/bagel/agenticllmgrpo_trainer_bagel.md
 examples/gspo_trainer.md
 examples/qwen3_omni/gspo_trainer_qwen3_omni.md
 examples/dapo_trainer.md
