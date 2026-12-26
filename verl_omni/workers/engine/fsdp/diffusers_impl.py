@@ -1583,6 +1583,11 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
+            self, data, loss_function, forward_only
+        )
+        if custom_output is not None:
+            return custom_output
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="train_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
