@@ -15,6 +15,8 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
+from verl_omni.utils.determinism import determinism_env_vars
+
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
     """Read a dotted path from an OmegaConf node or a plain config object.
@@ -821,13 +823,15 @@ def determinism_requested(config: Any) -> bool:
 def export_full_determinism_env(config: Any) -> bool:
     """Set job-wide determinism routing switch env vars before ``ray.init()`` when requested.
 
-    Exports ``VERL_FULL_DETERMINISM=1`` (for deterministic router tie-breaking) and
-    ``PYTHONHASHSEED`` only. ``VLLM_BATCH_INVARIANT`` is intentionally left to each
-    opted-in rollout server (``vLLMOmniHttpServer._post_init`` /
-    ``vLLMHttpServer.__init__``) before its engine starts, so enabling
-    ``full_determinism`` on one component (for example, a diffusion actor) does not
-    force batch-invariant kernels or disable TF32 on a co-running non-deterministic
-    vLLM server (for example, an OCR reward worker with ``full_determinism=false``).
+    Exports ``VERL_FULL_DETERMINISM=1`` (for deterministic router tie-breaking),
+    ``PYTHONHASHSEED``, and, under ``trainer.determinism.enable=true``,
+    ``FLASH_ATTENTION_DETERMINISTIC=1`` and ``VEOMNI_DETERMINISM_STRICT=1``.
+    ``VLLM_BATCH_INVARIANT`` is intentionally left to each opted-in rollout
+    server (``vLLMOmniHttpServer._post_init`` / ``vLLMHttpServer.__init__``)
+    before its engine starts, so enabling ``full_determinism`` on one component
+    (for example, a diffusion actor) does not force batch-invariant kernels or
+    disable TF32 on a co-running non-deterministic vLLM server (for example, an
+    OCR reward worker with ``full_determinism=false``).
 
     Returns ``True`` if determinism env vars were exported, ``False`` otherwise.
     """
@@ -840,6 +844,5 @@ def export_full_determinism_env(config: Any) -> bool:
         if configured_seed is not None:
             seed = int(configured_seed)
             break
-    os.environ["VERL_FULL_DETERMINISM"] = "1"
-    os.environ["PYTHONHASHSEED"] = str(seed)
+    os.environ.update(determinism_env_vars(config, seed))
     return True
