@@ -13,4 +13,7 @@
 # limitations under the License.
 """Stable Diffusion 3 pipeline package for FlowRDM."""
 
-__all__: list[str] = []
+from .diffusers_training_adapter import StableDiffusion3FlowRDM
+from .vllm_omni_rollout_adapter import StableDiffusion3FlowRDMPipeline
+
+__all__ = ["StableDiffusion3FlowRDM", "StableDiffusion3FlowRDMPipeline"]

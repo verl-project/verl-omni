@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -695,3 +696,458 @@ def test_ulysses_sequence_parallelism_fails_closed() -> None:
     with pytest.raises(NotImplementedError, match="ulysses_sequence_parallel_size"):
         compute_flowrdm_guidance(sp_engine, batch)
     assert sp_base.forward_call_count == 0
+
+
+class _DualAdapterPeftWrapper(nn.Module):
+    def __init__(self, base: TinySD3Transformer, *, seed: int = 211) -> None:
+        super().__init__()
+        self._base = base
+        for name, param in self._base.named_parameters():
+            param.requires_grad_("lora_proj" in name)
+        gen = torch.Generator().manual_seed(seed)
+        self.default_head_lora = nn.Conv2d(base.in_channels, base.in_channels, kernel_size=1, bias=False)
+        self.old_head_lora = nn.Conv2d(base.in_channels, base.in_channels, kernel_size=1, bias=False)
+        with torch.no_grad():
+            self.default_head_lora.weight.copy_(torch.randn(self.default_head_lora.weight.shape, generator=gen) * 0.2)
+            self.old_head_lora.weight.copy_(torch.randn(self.old_head_lora.weight.shape, generator=gen) * 0.2)
+        self.old_head_lora.requires_grad_(False)
+        self.active_adapter = "default"
+        self._disabled = False
+
+    def get_base_model(self) -> TinySD3Transformer:
+        return self._base
+
+    def disable_adapters(self) -> None:
+        self._disabled = True
+        self._base.disable_adapters()
+
+    def enable_adapters(self) -> None:
+        self._disabled = False
+        self._base.enable_adapters()
+
+    def set_adapter(self, adapter_name: str) -> None:
+        self.active_adapter = adapter_name
+        if not self._disabled:
+            if adapter_name == "default":
+                self._base.enable_adapters()
+            else:
+                self._base.disable_adapters()
+
+    def forward(self, **kwargs: Any) -> tuple[torch.Tensor]:
+        if self._disabled:
+            return self._base(**kwargs)
+        if self.active_adapter == "old":
+            prev_enabled = self._base.adapters_enabled
+            self._base.disable_adapters()
+            try:
+                (base_out,) = self._base(**kwargs)
+            finally:
+                if prev_enabled:
+                    self._base.enable_adapters()
+            return (base_out + 0.25 * self.old_head_lora(kwargs["hidden_states"]),)
+        (base_out,) = self._base(**kwargs)
+        return (base_out + 0.25 * self.default_head_lora(kwargs["hidden_states"]),)
+
+
+def test_sd3_flow_rdm_registry_and_stateless_contract() -> None:
+    import inspect
+    from types import SimpleNamespace
+
+    pytest.importorskip("vllm_omni")
+    import verl_omni.pipelines as pipelines_pkg
+    from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
+    from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO
+    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDM, StableDiffusion3FlowRDMPipeline
+
+    model_cfg = SimpleNamespace(architecture="StableDiffusion3Pipeline", algorithm="flow_rdm", external_lib=None)
+    assert DiffusionModelBase.get_class(model_cfg) is StableDiffusion3FlowRDM
+    assert DiffusionModelBase.get_class_by_name("StableDiffusion3Pipeline", "flow_rdm") is StableDiffusion3FlowRDM
+    assert issubclass(StableDiffusion3FlowRDM, StableDiffusion3FlowGRPO)
+    assert StableDiffusion3FlowRDM.uses_reference_prediction is False
+    assert StableDiffusion3FlowRDM.old_policy_adapter == "old"
+
+    assert "__init__" not in StableDiffusion3FlowRDM.__dict__
+    for attr_name, raw_attr in StableDiffusion3FlowRDM.__dict__.items():
+        if attr_name.startswith("__") and attr_name.endswith("__"):
+            continue
+        if isinstance(raw_attr, classmethod | staticmethod | property):
+            continue
+        if inspect.isfunction(raw_attr):
+            pytest.fail(f"StableDiffusion3FlowRDM must be stateless; found instance method {attr_name!r}")
+
+    assert VllmOmniPipelineBase.get_class("StableDiffusion3Pipeline", "flow_rdm") is StableDiffusion3FlowRDMPipeline
+    assert issubclass(StableDiffusion3FlowRDMPipeline, StableDiffusion3PipelineWithLogProb)
+    assert StableDiffusion3FlowRDMPipeline.supports_request_batch is True
+    assert "StableDiffusion3FlowRDM" in pipelines_pkg.__all__
+    assert "StableDiffusion3FlowRDMPipeline" in pipelines_pkg.__all__
+
+
+def test_sd3_flow_rdm_prepare_inputs_and_forward_backward_batch_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from functools import partial
+    from types import SimpleNamespace
+
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDM
+    from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
+    from verl_omni.workers.engine.fsdp import diffusers_impl
+    from verl_omni.workers.utils.losses import diffusion_loss
+
+    torch.manual_seed(307)
+    base = TinySD3Transformer()
+    peft_wrapper = _DualAdapterPeftWrapper(base, seed=311)
+    fsdp_wrapper = _FakeFSDP2Wrapper(peft_wrapper)
+
+    guidance_scale = 3.5
+    model_config = SimpleNamespace(
+        architecture="StableDiffusion3Pipeline",
+        algorithm="flow_rdm",
+        external_lib=None,
+        pipeline=SimpleNamespace(guidance_scale=guidance_scale),
+    )
+    scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
+
+    engine = object.__new__(diffusers_impl.NFTDiffusersFSDPEngine)
+    engine.module = fsdp_wrapper
+    engine.model_config = model_config
+    engine.scheduler = scheduler
+    engine.use_ulysses_sp = False
+    engine.ulysses_sequence_parallel_size = 1
+    engine.get_data_parallel_group = lambda: None
+    disable_calls = 0
+
+    @contextmanager
+    def _disable_adapter():
+        nonlocal disable_calls
+        disable_calls += 1
+        peft_wrapper.disable_adapters()
+        try:
+            yield
+        finally:
+            peft_wrapper.enable_adapters()
+
+    @contextmanager
+    def _use_adapter(name: str):
+        prev = peft_wrapper.active_adapter
+        peft_wrapper.set_adapter(name)
+        try:
+            yield
+        finally:
+            peft_wrapper.set_adapter(prev)
+
+    engine.disable_adapter = _disable_adapter
+    engine.use_adapter = _use_adapter
+    engine._set_adapter = peft_wrapper.set_adapter
+    monkeypatch.setattr(diffusers_impl, "get_device_id", lambda: "cpu")
+
+    batch_size, num_steps, seq_len = 4, 2, 82
+    batch = _make_sd3_batch(
+        batch_size=batch_size,
+        seq_len=seq_len,
+        seed=313,
+        group_ids=[0, 0, 1, 1],
+        rewards=[-0.7, 1.3, 0.4, 0.4],
+    )
+    gen = torch.Generator().manual_seed(317)
+    batch["train_latents"] = torch.randn(batch_size, num_steps, 2, 4, 4, generator=gen)
+    batch["train_timesteps"] = torch.tensor([[900.0, 500.0]] * batch_size)
+    batch["train_timesteps_next"] = torch.tensor([[500.0, 0.0]] * batch_size)
+    batch["negative_prompt_embeds"] = torch.randn(batch_size, seq_len, 8, generator=gen)
+    batch["negative_prompt_embeds_mask"] = torch.ones(batch_size, seq_len, dtype=torch.bool)
+    batch["negative_pooled_prompt_embeds"] = torch.randn(batch_size, 6, generator=gen)
+    tu.assign_non_tensor(
+        batch,
+        micro_batch_size_per_gpu=batch_size,
+        return_model_output=True,
+        flowrdm_feature_chunk=2,
+        flowrdm_pull_back_chunk=2,
+    )
+
+    observed_prepare_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    orig_prepare_model_inputs = StableDiffusion3FlowRDM.prepare_model_inputs
+
+    def spy_prepare_model_inputs(
+        module: Any,
+        cfg: Any,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        observed_prepare_shapes.append((tuple(latents.shape), tuple(timesteps.shape)))
+        return orig_prepare_model_inputs(module, cfg, latents, timesteps, *args, **kwargs)
+
+    monkeypatch.setattr(StableDiffusion3FlowRDM, "prepare_model_inputs", staticmethod(spy_prepare_model_inputs))
+
+    observed_loss_calls: list[dict[str, torch.Tensor | None]] = []
+    orig_compute_loss = FlowRDMLoss.compute_loss
+
+    def spy_compute_loss(**kwargs: Any) -> Any:
+        observed_loss_calls.append(
+            {
+                "forward_prediction": kwargs["forward_prediction"].detach().clone(),
+                "old_prediction": kwargs["old_prediction"].detach().clone(),
+                "t_expanded": kwargs["t_expanded"].detach().clone(),
+                "flowrdm_guidance": kwargs["flowrdm_guidance"].detach().clone(),
+                "sigma_next": kwargs["sigma_next"].detach().clone(),
+                "flowrdm_anchor": (
+                    None if kwargs.get("flowrdm_anchor") is None else kwargs["flowrdm_anchor"].detach().clone()
+                ),
+            }
+        )
+        return orig_compute_loss(**kwargs)
+
+    monkeypatch.setattr(FlowRDMLoss, "compute_loss", staticmethod(spy_compute_loss))
+
+    expected_guidance, expected_anchor, _ = compute_flowrdm_guidance(engine, batch.clone())
+    disable_calls_before_train = disable_calls
+
+    expected_old_preds: list[torch.Tensor] = []
+    expected_fwd_preds: list[torch.Tensor] = []
+    with torch.no_grad():
+        for step_idx in range(num_steps):
+            xt_step = batch["train_latents"][:, step_idx]
+            t_step = batch["train_timesteps"][:, step_idx]
+            pos_kwargs = StableDiffusion3FlowRDM.build_transformer_inputs(
+                latents=xt_step,
+                timesteps=t_step,
+                prompt_embeds=batch["prompt_embeds"],
+                pooled_prompt_embeds=batch["pooled_prompt_embeds"],
+            )
+            neg_kwargs = StableDiffusion3FlowRDM.build_transformer_inputs(
+                latents=xt_step,
+                timesteps=t_step,
+                prompt_embeds=batch["negative_prompt_embeds"],
+                pooled_prompt_embeds=batch["negative_pooled_prompt_embeds"],
+            )
+            with engine.use_adapter("old"):
+                pos_old = fsdp_wrapper(**pos_kwargs)[0]
+                neg_old = fsdp_wrapper(**neg_kwargs)[0]
+                expected_old_preds.append(neg_old + guidance_scale * (pos_old - neg_old))
+            peft_wrapper.set_adapter("default")
+            pos_cur = fsdp_wrapper(**pos_kwargs)[0]
+            neg_cur = fsdp_wrapper(**neg_kwargs)[0]
+            expected_fwd_preds.append(neg_cur + guidance_scale * (pos_cur - neg_cur))
+
+    actor_cfg = DiffusionActorConfig(
+        strategy="fsdp2",
+        rollout_n=2,
+        diffusion_loss=DiffusionLossConfig(loss_mode="flow_rdm", flowrdm_step_size=1.25),
+    )
+    output = engine.forward_backward_batch(
+        batch,
+        loss_function=partial(diffusion_loss, config=actor_cfg),
+        forward_only=False,
+    )
+
+    assert disable_calls - disable_calls_before_train == 2
+    assert observed_prepare_shapes == [((batch_size, 2, 4, 4), (batch_size,))] * num_steps
+    assert len(observed_loss_calls) == num_steps
+
+    for step_idx, call in enumerate(observed_loss_calls):
+        torch.testing.assert_close(call["old_prediction"], expected_old_preds[step_idx], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(call["forward_prediction"], expected_fwd_preds[step_idx], atol=1e-6, rtol=1e-6)
+        assert not torch.allclose(call["old_prediction"], call["forward_prediction"])
+        torch.testing.assert_close(call["flowrdm_guidance"], expected_guidance, atol=1e-6, rtol=1e-6)
+        assert call["flowrdm_anchor"] is not None
+        assert torch.equal(call["flowrdm_anchor"], expected_anchor)
+        expected_sigma_next = batch["train_timesteps_next"][:, step_idx].float() / 1000.0
+        torch.testing.assert_close(call["sigma_next"], expected_sigma_next, atol=1e-6, rtol=1e-6)
+        expected_t = (batch["train_timesteps"][:, step_idx].float() / 1000.0).view(batch_size, 1, 1, 1)
+        torch.testing.assert_close(call["t_expanded"], expected_t, atol=1e-6, rtol=1e-6)
+
+    metrics = output["metrics"]
+    assert "flowrdm/loss" in metrics
+    assert "flowrdm/active_groups" in metrics
+    assert "flowrdm/directed_samples" in metrics
+    assert "flowrdm/guidance_rms" in metrics
+    assert len(metrics["flowrdm/loss"].values) == num_steps
+    assert all(math.isfinite(float(v)) for v in metrics["flowrdm/loss"].values)
+    assert metrics["flowrdm/active_groups"] == [1.0]
+
+    assert peft_wrapper.default_head_lora.weight.grad is not None
+    assert torch.isfinite(peft_wrapper.default_head_lora.weight.grad).all()
+    assert float(peft_wrapper.default_head_lora.weight.grad.abs().sum().item()) > 0.0
+    lora_grad_norms = [
+        float(block.lora_proj.weight.grad.abs().sum().item())
+        for block in base.transformer_blocks
+        if block.lora_proj.weight.grad is not None
+    ]
+    assert len(lora_grad_norms) == len(base.transformer_blocks)
+    assert all(math.isfinite(norm) and norm > 0.0 for norm in lora_grad_norms)
+    assert peft_wrapper.old_head_lora.weight.grad is None
+    for name, param in base.named_parameters():
+        if "lora_proj" not in name:
+            assert param.grad is None, f"Frozen base parameter {name} unexpectedly received a gradient"
+
+    with pytest.raises(KeyError, match="pooled_prompt_embeds"):
+        orig_prepare_model_inputs(
+            fsdp_wrapper,
+            model_config,
+            batch["train_latents"][:, 0],
+            batch["train_timesteps"][:, 0],
+            batch["prompt_embeds"],
+            batch["prompt_embeds_mask"],
+            batch["negative_prompt_embeds"],
+            batch["negative_prompt_embeds_mask"],
+            TensorDict({}, batch_size=[batch_size]),
+            0,
+        )
+    with pytest.raises(ValueError, match="negative prompt embeds"):
+        orig_prepare_model_inputs(
+            fsdp_wrapper,
+            model_config,
+            batch["train_latents"][:, 0],
+            batch["train_timesteps"][:, 0],
+            batch["prompt_embeds"],
+            batch["prompt_embeds_mask"],
+            None,
+            None,
+            batch,
+            0,
+        )
+    pos_only_inputs, _ = orig_prepare_model_inputs(
+        fsdp_wrapper,
+        SimpleNamespace(pipeline=SimpleNamespace(guidance_scale=1.0)),
+        batch["train_latents"][:, 0],
+        batch["train_timesteps"][:, 0],
+        batch["prompt_embeds"],
+        batch["prompt_embeds_mask"],
+        None,
+        None,
+        batch,
+        0,
+    )
+    with pytest.raises(ValueError, match="negative model inputs"):
+        StableDiffusion3FlowRDM.forward(fsdp_wrapper, model_config, pos_only_inputs, None)
+    with pytest.raises(ValueError, match="num_train_timesteps"):
+        StableDiffusion3FlowRDM.prepare_loss_inputs(TensorDict({}, batch_size=[batch_size]), 0)
+
+    disable_calls_before_cached = disable_calls
+    cached_output = engine.forward_backward_batch(
+        batch,
+        loss_function=partial(diffusion_loss, config=actor_cfg),
+        forward_only=True,
+    )
+    assert disable_calls == disable_calls_before_cached
+    assert "flowrdm/active_groups" not in cached_output["metrics"]
+
+
+def test_rollout_adapter_captures_full_trajectory_for_ode_and_sde(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("vllm_omni")
+    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDMPipeline
+
+    for inherited_attr in ("forward", "diffusion_io_spec"):
+        assert inherited_attr not in StableDiffusion3FlowRDMPipeline.__dict__
+    assert StableDiffusion3FlowRDMPipeline.supports_request_batch is True
+
+    captured_calls: list[tuple[Any, ...]] = []
+
+    def fake_parent_diffuse(self: Any, *args: Any) -> tuple[torch.Tensor, torch.Tensor, None, torch.Tensor]:
+        captured_calls.append(args)
+        latents_arg = args[4]
+        timesteps_arg = args[5]
+        window_arg = args[9]
+        assert window_arg == (0, len(timesteps_arg))
+        num_steps = len(timesteps_arg)
+        traj = torch.zeros(latents_arg.shape[0], num_steps + 1, *latents_arg.shape[1:])
+        ts = timesteps_arg.unsqueeze(0).expand(latents_arg.shape[0], -1)
+        return latents_arg, traj, None, ts
+
+    monkeypatch.setattr(StableDiffusion3PipelineWithLogProb, "diffuse", fake_parent_diffuse)
+    pipe = object.__new__(StableDiffusion3FlowRDMPipeline)
+
+    batch_size = 2
+    prompt_embeds = torch.randn(batch_size, 80, 8)
+    pooled_embeds = torch.randn(batch_size, 6)
+    neg_embeds = torch.randn(batch_size, 80, 8)
+    neg_pooled = torch.randn(batch_size, 6)
+    latents = torch.randn(batch_size, 2, 4, 4)
+    timesteps = torch.tensor([1000.0, 750.0, 500.0, 250.0])
+    generator = torch.Generator().manual_seed(17)
+
+    _, sde_traj, sde_lp, sde_ts = pipe.diffuse(
+        prompt_embeds,
+        pooled_embeds,
+        neg_embeds,
+        neg_pooled,
+        latents,
+        timesteps,
+        True,
+        4.5,
+        0.7,
+        (1, 3),
+        "sde",
+        generator,
+        False,
+    )
+    assert sde_traj.shape == (batch_size, len(timesteps) + 1, 2, 4, 4)
+    assert sde_lp is None
+    assert sde_ts.shape == (batch_size, len(timesteps))
+    sde_args = captured_calls[-1]
+    assert sde_args[8] == 0.7
+    assert sde_args[9] == (0, len(timesteps))
+    assert sde_args[10] == "sde"
+    assert sde_args[11] is generator
+    assert sde_args[12] is False
+
+    _, ode_traj, ode_lp, ode_ts = pipe.diffuse(
+        prompt_embeds,
+        pooled_embeds,
+        None,
+        None,
+        latents,
+        timesteps,
+        False,
+        1.0,
+        0.0,
+        [(0, 2), (1, 3)],
+        "cps",
+        generator,
+        False,
+    )
+    assert ode_traj.shape == (batch_size, len(timesteps) + 1, 2, 4, 4)
+    assert ode_lp is None
+    assert ode_ts.shape == (batch_size, len(timesteps))
+    ode_args = captured_calls[-1]
+    assert ode_args[8] == 0.0
+    assert ode_args[9] == (0, len(timesteps))
+    assert ode_args[10] == "cps"
+    assert ode_args[12] is False
+
+    for bad_noise in (0.0, 0.7):
+        with pytest.raises(ValueError, match="log-prob"):
+            pipe.diffuse(
+                prompt_embeds,
+                pooled_embeds,
+                None,
+                None,
+                latents,
+                timesteps,
+                False,
+                1.0,
+                bad_noise,
+                (0, len(timesteps)),
+                "sde",
+                generator,
+                True,
+            )
+
+    with pytest.raises(ValueError, match="noise_level"):
+        pipe.diffuse(
+            prompt_embeds,
+            pooled_embeds,
+            None,
+            None,
+            latents,
+            timesteps,
+            False,
+            1.0,
+            -0.1,
+            (0, len(timesteps)),
+            "sde",
+            generator,
+            False,
+        )
