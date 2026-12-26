@@ -113,6 +113,7 @@ examples/crd_trainer.md
 examples/awm_trainer.md
 examples/dualgrpo_trainer.md
 examples/diffusionart_trainer.md
+examples/prompt_enhancer/grpo_trainer_prompt_enhancer.md
 examples/diffusionopd_trainer.md
 examples/agenticllmgrpo_trainer.md
 examples/tdm_trainer.md
