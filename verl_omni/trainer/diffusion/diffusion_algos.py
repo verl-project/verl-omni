@@ -34,7 +34,7 @@ from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid, old_policy_decay
 from verl_omni.trainer.diffusion.distillation.pdmd import pdmd_loss
 from verl_omni.trainer.diffusion.distillation.tdm import (
     effective_huber_c,
@@ -3481,6 +3481,307 @@ class FlowRDMLoss(DiffusionLossFn):
             **optional,
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
+
+    @staticmethod
+    def _cfg_get(cfg: Any, path: str, default: Any = None) -> Any:
+        if OmegaConf.is_config(cfg):
+            return OmegaConf.select(cfg, path, default=default)
+        current = cfg
+        for key in path.split("."):
+            if current is None:
+                return default
+            if isinstance(current, Mapping):
+                if key not in current:
+                    return default
+                current = current[key]
+            elif hasattr(current, key):
+                current = getattr(current, key)
+            else:
+                return default
+        return current
+
+    @classmethod
+    def _actor_dp_size(cls, config: Any) -> int:
+        n_gpus = int(cls._cfg_get(config, "trainer.n_gpus_per_node", default=1) or 1)
+        nnodes = int(cls._cfg_get(config, "trainer.nnodes", default=1) or 1)
+        sp_size = int(
+            cls._cfg_get(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", default=1) or 1
+        )
+        return max((n_gpus * nnodes) // max(sp_size, 1), 1)
+
+    @staticmethod
+    def whole_group_window_order(
+        group_index: torch.Tensor,
+        num_updates: int,
+        dp_size: int,
+    ) -> torch.Tensor:
+        """Return a ``(B,)`` int64 permutation assigning complete prompt groups to each DP-wide update window.
+
+        ``verl-omni`` splits an actor batch into ``dp_size`` contiguous rank chunks and iterates each rank
+        through ``num_updates`` contiguous mini-batches. Laying out rows in rank-then-window order ensures
+        that, at mini-batch ``w``, concatenating across all ``dp_size`` ranks yields ``P // num_updates``
+        complete prompt groups of size ``K`` while preserving within-prompt trajectory order.
+
+        Args:
+            group_index: ``(B,)`` integer prompt index per trajectory.
+            num_updates: Number of optimizer mini-batch updates per rollout batch.
+            dp_size: Number of actor data-parallel ranks.
+
+        Returns:
+            ``(B,)`` CPU ``int64`` index permutation tensor.
+        """
+        if isinstance(num_updates, bool) or not isinstance(num_updates, int) or num_updates < 1:
+            raise ValueError(f"num_updates must be an integer >= 1, got {num_updates!r}.")
+        if isinstance(dp_size, bool) or not isinstance(dp_size, int) or dp_size < 1:
+            raise ValueError(f"dp_size must be an integer >= 1, got {dp_size!r}.")
+        if group_index.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"group_index must have integer dtype (int32 or int64), got {group_index.dtype}.")
+
+        groups = group_index.detach().reshape(-1).to(device="cpu", dtype=torch.long)
+        if groups.numel() == 0 or bool((groups < 0).any()):
+            raise ValueError("Every prompt group must have the same size in a non-empty non-negative group_index.")
+
+        _, inverse, counts = torch.unique(groups, sorted=True, return_inverse=True, return_counts=True)
+        num_groups = int(counts.numel())
+        group_size = int(counts[0].item())
+        if not bool((counts == group_size).all()):
+            raise ValueError(f"Every prompt group must have the same size, got sizes {counts.tolist()}.")
+        if num_groups % num_updates != 0:
+            raise ValueError(f"Prompt group count ({num_groups}) must be divisible by num_updates ({num_updates}).")
+
+        groups_per_window = num_groups // num_updates
+        window_rows = groups_per_window * group_size
+        if window_rows % dp_size != 0:
+            raise ValueError(
+                f"Update window size ({groups_per_window} groups x {group_size} trajectories = {window_rows}) "
+                f"must be divisible by dp_size ({dp_size})."
+            )
+
+        members = torch.argsort(inverse, stable=True).view(num_groups, group_size)
+        windows = [members[w * groups_per_window : (w + 1) * groups_per_window].reshape(-1) for w in range(num_updates)]
+        rows_per_rank_window = window_rows // dp_size
+        return torch.cat(
+            [
+                window[rank * rows_per_rank_window : (rank + 1) * rows_per_rank_window]
+                for rank in range(dp_size)
+                for window in windows
+            ]
+        )
+
+    @staticmethod
+    def _extract_flowrdm_trajectory(
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if "uid" not in batch.non_tensor_batch:
+            raise ValueError("FlowRDM actor batch requires `uid` in non_tensor_batch.")
+        for key in ("all_latents", "all_timesteps"):
+            if key not in batch.batch.keys():
+                raise ValueError(f"FlowRDM actor batch requires `{key}` from the flow_rdm rollout adapter.")
+
+        all_latents = batch.batch["all_latents"]
+        all_timesteps = batch.batch["all_timesteps"]
+        if all_timesteps.ndim != 2:
+            raise ValueError(f"FlowRDM `all_timesteps` must have shape (B, T), got {tuple(all_timesteps.shape)}.")
+        batch_size, num_steps = all_timesteps.shape
+        if all_latents.ndim < 3 or all_latents.shape[:2] != (batch_size, num_steps + 1):
+            raise ValueError(
+                "FlowRDM needs the full trajectory: `all_latents` must have shape (B, T + 1, ...) for "
+                f"`all_timesteps` of shape (B, T); got {tuple(all_latents.shape)} and {tuple(all_timesteps.shape)}."
+            )
+
+        rewards = (
+            reward_tensor.squeeze(-1) if reward_tensor.ndim == 2 and reward_tensor.shape[1] == 1 else reward_tensor
+        )
+        if rewards.ndim != 1 or rewards.shape[0] != batch_size:
+            raise ValueError(f"FlowRDM expects a ({batch_size},) reward tensor, got {tuple(reward_tensor.shape)}.")
+        rewards_fp32 = rewards.detach().to(device=all_latents.device, dtype=torch.float32)
+        if not torch.isfinite(rewards_fp32).all():
+            raise ValueError("FlowRDM reward_tensor must be finite.")
+
+        next_timesteps = torch.cat([all_timesteps[:, 1:], torch.zeros_like(all_timesteps[:, :1])], dim=1)
+        return all_latents[:, :-1], all_timesteps, next_timesteps, all_latents[:, -1], rewards_fp32
+
+    @classmethod
+    def _stamp_flowrdm_meta_info(cls, batch: DataProto, config: Any) -> None:
+        prefix = "actor_rollout_ref.actor.diffusion_loss"
+        raw_fixed = cls._cfg_get(config, f"{prefix}.flowrdm_fixed_bandwidths", default=None)
+        fixed_bandwidths = {str(k): float(v) for k, v in raw_fixed.items()} if raw_fixed is not None else None
+        schedule = cls._cfg_get(config, "algorithm.old_policy_decay_schedule", default="copy") or "copy"
+        batch.meta_info.update(
+            {
+                "flowrdm_kernel": str(cls._cfg_get(config, f"{prefix}.flowrdm_kernel", default="gaussian")),
+                "flowrdm_bandwidth_multiplier": float(
+                    cls._cfg_get(config, f"{prefix}.flowrdm_bandwidth_multiplier", default=0.5)
+                ),
+                "flowrdm_step_size": float(cls._cfg_get(config, f"{prefix}.flowrdm_step_size", default=1.0)),
+                "flowrdm_representation_mode": str(
+                    cls._cfg_get(config, f"{prefix}.flowrdm_representation_mode", default="dit_text_latent")
+                ),
+                "flowrdm_feature_chunk": int(cls._cfg_get(config, f"{prefix}.flowrdm_feature_chunk", default=8)),
+                "flowrdm_pull_back_chunk": int(cls._cfg_get(config, f"{prefix}.flowrdm_pull_back_chunk", default=4)),
+                "flowrdm_fixed_bandwidths": fixed_bandwidths,
+                "old_policy_decay": float(old_policy_decay(0, str(schedule))),
+            }
+        )
+
+    @classmethod
+    def prepare_actor_batch(
+        cls,
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        config: Any,
+    ) -> DataProto:
+        """Prepare rollout trajectories, group/reward tensors, DP-aligned ordering, and FlowRDM worker metadata."""
+        train_latents, train_timesteps, next_timesteps, latents_clean, rewards = cls._extract_flowrdm_trajectory(
+            batch, reward_tensor
+        )
+        group_index, num_groups = group_index_from_uid(batch.non_tensor_batch["uid"])
+        mini_cfg = cls._cfg_get(config, "actor_rollout_ref.actor.ppo_mini_batch_size", default=None)
+        mini_prompts = num_groups if mini_cfg is None else int(mini_cfg)
+        if mini_prompts <= 0 or num_groups % mini_prompts != 0:
+            raise ValueError(
+                f"Prompt group count ({num_groups}) must be divisible by actor.ppo_mini_batch_size ({mini_prompts})."
+            )
+        num_updates = num_groups // mini_prompts
+        order = cls.whole_group_window_order(group_index, num_updates, cls._actor_dp_size(config))
+
+        batch.batch["train_latents"] = train_latents
+        batch.batch["train_timesteps"] = train_timesteps
+        batch.batch["train_timesteps_next"] = next_timesteps
+        batch.batch["latents_clean"] = latents_clean
+        batch.batch["flowrdm_group_id"] = group_index.to(device=train_latents.device, dtype=torch.long)
+        batch.batch["flowrdm_rewards"] = rewards
+        for key in ("all_latents", "all_log_probs"):
+            if key in batch.batch.keys():
+                del batch.batch[key]
+
+        batch.reorder(order)
+        cls._stamp_flowrdm_meta_info(batch, config)
+        return batch
+
+    @classmethod
+    def _validate_flowrdm_trainer_and_policy(cls, config: Any) -> list[str]:
+        problems: list[str] = []
+        use_v1 = bool(cls._cfg_get(config, "trainer.use_v1", default=False))
+        if not use_v1:
+            problems.append(
+                "trainer.use_v1 must be True (FlowRDM runs on the V1 trainer, verl_omni.trainer.main_diffusion_v1)"
+            )
+        v1_mode = cls._cfg_get(config, "trainer.v1.trainer_mode", default=None)
+        top_mode = cls._cfg_get(config, "trainer.trainer_mode", default=None)
+        if v1_mode == "separate_async" or top_mode == "separate_async":
+            problems.append("trainer.v1.trainer_mode must not be separate_async")
+        v1_drop = cls._cfg_get(config, "trainer.v1.sampler.drop_incomplete_groups", default=None)
+        drop_incomplete = (
+            bool(v1_drop)
+            if v1_drop is not None
+            else bool(cls._cfg_get(config, "trainer.drop_incomplete_groups", default=False))
+        )
+        if use_v1 and not drop_incomplete:
+            problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
+        if bool(cls._cfg_get(config, "actor_rollout_ref.actor.shuffle", default=False)):
+            problems.append("actor_rollout_ref.actor.shuffle must be False to preserve whole-group window ordering")
+        if int(cls._cfg_get(config, "actor_rollout_ref.actor.ppo_epochs", default=1)) != 1:
+            problems.append("actor_rollout_ref.actor.ppo_epochs must be 1")
+        if cls._cfg_get(config, "algorithm.old_policy_decay_schedule", default="copy") != "copy":
+            problems.append("algorithm.old_policy_decay_schedule must be copy")
+        if cls._cfg_get(config, "algorithm.old_policy_decay", default=None) not in (None, 0, 0.0):
+            problems.append("algorithm.old_policy_decay must be null or 0.0")
+        if int(cls._cfg_get(config, "algorithm.old_policy_update_interval", default=1)) != 1:
+            problems.append("algorithm.old_policy_update_interval must be 1")
+        if bool(cls._cfg_get(config, "algorithm.paired_preference", default=False)):
+            problems.append("algorithm.paired_preference must be False")
+        return problems
+
+    @classmethod
+    def _validate_flowrdm_batch_layout(cls, config: Any) -> list[str]:
+        problems: list[str] = []
+        train_bsz = int(cls._cfg_get(config, "data.train_batch_size", default=0) or 0)
+        mini_bsz = int(cls._cfg_get(config, "actor_rollout_ref.actor.ppo_mini_batch_size", default=0) or 0)
+        rollout_n = int(cls._cfg_get(config, "actor_rollout_ref.rollout.n", default=1) or 0)
+        micro_bsz = cls._cfg_get(config, "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu", default=None)
+        if train_bsz <= 0 or mini_bsz <= 0 or train_bsz % mini_bsz != 0:
+            problems.append(
+                f"data.train_batch_size={train_bsz} must be a positive multiple of actor.ppo_mini_batch_size={mini_bsz}"
+            )
+
+        n_gpus = int(cls._cfg_get(config, "trainer.n_gpus_per_node", default=1) or 0)
+        nnodes = int(cls._cfg_get(config, "trainer.nnodes", default=1) or 0)
+        sp_size = int(
+            cls._cfg_get(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", default=1) or 0
+        )
+        world_size = n_gpus * nnodes
+        if world_size <= 0 or sp_size <= 0 or world_size % sp_size != 0:
+            problems.append(
+                f"world_size ({world_size}) must be positive and divisible by "
+                f"ulysses_sequence_parallel_size ({sp_size})"
+            )
+            return problems
+
+        dp_size = world_size // sp_size
+        mini_samples = mini_bsz * max(rollout_n, 1)
+        if mini_bsz <= 0 or rollout_n <= 0 or mini_samples % dp_size != 0:
+            problems.append(f"ppo_mini_batch_size * rollout.n = {mini_samples} must be divisible by dp size {dp_size}")
+        elif (
+            micro_bsz is None
+            or isinstance(micro_bsz, bool)
+            or int(micro_bsz) <= 0
+            or (mini_samples // dp_size) % int(micro_bsz) != 0
+        ):
+            per_gpu = mini_samples // dp_size
+            problems.append(
+                f"per-rank mini-batch size ({per_gpu}) must be divisible by a positive "
+                f"actor.ppo_micro_batch_size_per_gpu, got {micro_bsz}"
+            )
+        if bool(cls._cfg_get(config, "actor_rollout_ref.actor.use_dynamic_bsz", default=False)):
+            problems.append("actor_rollout_ref.actor.use_dynamic_bsz must be False")
+        return problems
+
+    @classmethod
+    def _validate_flowrdm_rollout_config(cls, config: Any) -> list[str]:
+        problems: list[str] = []
+        rollout_cfg = cls._cfg_get(config, "actor_rollout_ref.rollout", default=None)
+        rollout_n = int(cls._cfg_get(rollout_cfg, "n", default=1) or 0)
+        if rollout_n < 2:
+            problems.append("actor_rollout_ref.rollout.n must be >= 2")
+        if bool(cls._cfg_get(rollout_cfg, "calculate_log_probs", default=False)):
+            problems.append("actor_rollout_ref.rollout.calculate_log_probs must be False")
+        has_algo = cls._cfg_get(rollout_cfg, "algo", default=None) is not None
+        for key in ("sde_window_size", "sde_window_range"):
+            path = f"algo.{key}" if has_algo else key
+            if cls._cfg_get(rollout_cfg, path, default=None) is not None:
+                problems.append(
+                    f"actor_rollout_ref.rollout.algo.{key} must be null (FlowRDM records every rollout step)"
+                )
+        noise_path = "algo.noise_level" if has_algo else "noise_level"
+        noise_level = cls._cfg_get(rollout_cfg, noise_path, default=None)
+        if (
+            noise_level is None
+            or isinstance(noise_level, bool)
+            or not math.isfinite(float(noise_level))
+            or float(noise_level) < 0.0
+        ):
+            problems.append(f"actor_rollout_ref.rollout.algo.noise_level must be >= 0.0, got {noise_level!r}")
+        return problems
+
+    @classmethod
+    def validate_trainer_config(cls, config: Any) -> None:
+        """Fail fast at trainer startup if any FlowRDM runtime, batch-layout, or rollout invariant is violated."""
+        DiffusionLossFn.validate_trainer_config(config)
+        problems = _old_adapter_config_problems(config, "flow_rdm", "FlowRDM", "FlowRDM has no KL term")
+        model_type = cls._cfg_get(config, "actor_rollout_ref.model.model_type", default=None)
+        if model_type != "diffusion_nft_model":
+            problems.append(
+                "actor_rollout_ref.model.model_type must be diffusion_nft_model "
+                f"(the engine that recomputes v_old with the old adapter), got {model_type}"
+            )
+        problems += cls._validate_flowrdm_trainer_and_policy(config)
+        problems += cls._validate_flowrdm_batch_layout(config)
+        problems += cls._validate_flowrdm_rollout_config(config)
+        problems += DiffusionARTLoss._guidance_scale_problems(config)
+        if problems:
+            raise ValueError("FlowRDM config is not supported: " + "; ".join(problems) + ".")
 
 
 def _kl_transition_inputs(

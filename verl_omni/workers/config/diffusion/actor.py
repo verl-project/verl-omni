@@ -93,6 +93,7 @@ class DiffusionLossConfig(BaseConfig):
             "crd",
             "awm",
             "diffusion_art",
+            "flow_rdm",
             "dpo",
             "dmd2",
             "tdm",

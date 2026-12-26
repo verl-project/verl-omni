@@ -11,14 +11,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for FlowRDM configuration validation, RDM witness math, and velocity loss."""
+"""CPU tests for FlowRDM configuration validation, RDM witness math, batch prep, and velocity loss."""
 
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 from tensordict import TensorDict
+from verl import DataProto
+from verl.utils import tensordict_utils as tu
 
+import verl_omni
 from verl_omni.trainer.diffusion.diffusion_algos import DiffusionARTLoss, FlowRDMLoss, get_diffusion_loss_fn
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+    _to_diffusion_worker_tensordict,
+    group_index_from_uid,
+)
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 
 
@@ -447,3 +459,311 @@ def test_flowrdm_compute_loss_matches_art_loss_terms_and_respects_step_size():
     )
     (anchored_grad,) = torch.autograd.grad(result.loss, anchored_pred)
     assert torch.count_nonzero(anchored_grad[3]) > 0
+
+
+def test_flowrdm_loss_config_accepts_flow_rdm_loss_mode():
+    cfg = DiffusionLossConfig(loss_mode="flow_rdm")
+    assert cfg.loss_mode == "flow_rdm"
+
+
+@pytest.mark.parametrize(
+    "num_prompts,group_size,num_updates,dp_size",
+    [
+        (4, 6, 2, 4),
+        (2, 8, 2, 4),
+        (8, 16, 2, 8),
+        (3, 4, 1, 3),
+    ],
+)
+def test_whole_group_window_order_keeps_complete_groups_across_dp_ranks(num_prompts, group_size, num_updates, dp_size):
+    batch_size = num_prompts * group_size
+    uid = [f"prompt_{i % num_prompts}" for i in range(batch_size)]
+    group_id, group_count = group_index_from_uid(np.array(uid, dtype=object))
+    assert group_count == num_prompts
+
+    order = FlowRDMLoss.whole_group_window_order(group_id, num_updates, dp_size)
+    assert order.dtype == torch.int64
+    assert order.shape == (batch_size,)
+    assert sorted(order.tolist()) == list(range(batch_size))
+
+    batch = DataProto.from_dict(
+        tensors={
+            "group_id": group_id,
+            "row_id": torch.arange(batch_size, dtype=torch.long),
+        },
+        non_tensors={"uid": np.array(uid, dtype=object)},
+    )
+    batch.reorder(order)
+
+    prompts_per_window = num_prompts // num_updates
+    mini_rows_per_rank = (prompts_per_window * group_size) // dp_size
+    rank_windows: list[list[TensorDict]] = []
+    for rank, rank_chunk in enumerate(batch.chunk(chunks=dp_size)):
+        iterator = tu.make_iterator(
+            _to_diffusion_worker_tensordict(rank_chunk),
+            mini_batch_size=mini_rows_per_rank,
+            epochs=1,
+            seed=42 + rank,
+            dataloader_kwargs={"shuffle": False},
+        )
+        rank_mini_batches = list(iterator)
+        assert len(rank_mini_batches) == num_updates
+        rank_windows.append(rank_mini_batches)
+
+    seen_groups: set[int] = set()
+    for window_idx in range(num_updates):
+        gathered_groups = torch.cat([rank_windows[rank][window_idx]["group_id"] for rank in range(dp_size)])
+        gathered_rows = torch.cat([rank_windows[rank][window_idx]["row_id"] for rank in range(dp_size)])
+        unique_groups, counts = torch.unique(gathered_groups, sorted=True, return_counts=True)
+        assert unique_groups.numel() == prompts_per_window
+        assert counts.tolist() == [group_size] * prompts_per_window
+        window_set = set(unique_groups.tolist())
+        assert seen_groups.isdisjoint(window_set)
+        seen_groups |= window_set
+        for grp in unique_groups.tolist():
+            grp_rows = gathered_rows[gathered_groups == grp].tolist()
+            assert grp_rows == sorted(grp_rows)
+
+    assert seen_groups == set(range(num_prompts))
+
+
+@pytest.mark.parametrize(
+    "group_index,num_updates,dp_size,match",
+    [
+        (torch.tensor([0, 0, 0, 1, 1], dtype=torch.long), 1, 1, "same size"),
+        (torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long), 2, 1, "divisible by num_updates"),
+        (torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long), 2, 2, "divisible by dp_size"),
+        (torch.tensor([], dtype=torch.long), 1, 1, "same size|non-empty"),
+        (torch.tensor([0.0, 0.0, 1.0, 1.0]), 1, 1, "integer"),
+        (torch.tensor([0, 0, 1, 1], dtype=torch.long), 0, 1, "num_updates"),
+        (torch.tensor([0, 0, 1, 1], dtype=torch.long), 1, 0, "dp_size"),
+    ],
+)
+def test_whole_group_window_order_rejects_invalid_layouts(group_index, num_updates, dp_size, match):
+    with pytest.raises(ValueError, match=match):
+        FlowRDMLoss.whole_group_window_order(group_index, num_updates, dp_size)
+
+
+def _make_flowrdm_rollout_batch(uid: list[str], num_steps: int = 5, seed: int = 17) -> DataProto:
+    generator = torch.Generator().manual_seed(seed)
+    batch_size = len(uid)
+    schedule = torch.linspace(1000.0, 100.0, num_steps)
+    return DataProto.from_dict(
+        tensors={
+            "all_latents": torch.randn(batch_size, num_steps + 1, 4, 3, 3, generator=generator),
+            "all_timesteps": schedule.expand(batch_size, -1).clone(),
+            "all_log_probs": torch.zeros(batch_size, num_steps),
+            "prompt_embeds": torch.randn(batch_size, 5, 8, generator=generator),
+        },
+        non_tensors={"uid": np.array(uid, dtype=object)},
+    )
+
+
+def _make_flowrdm_prep_config(mini_prompts: int, n_resp: int, gpus: int, **loss_overrides):
+    loss_dict = {
+        "loss_mode": "flow_rdm",
+        "flowrdm_kernel": "gaussian",
+        "flowrdm_bandwidth_multiplier": 0.5,
+        "flowrdm_step_size": 1.0,
+        "flowrdm_representation_mode": "dit_text_latent",
+        "flowrdm_feature_chunk": 8,
+        "flowrdm_pull_back_chunk": 4,
+        "flowrdm_fixed_bandwidths": None,
+        **loss_overrides,
+    }
+    return OmegaConf.create(
+        {
+            "algorithm": {
+                "old_policy_decay_schedule": "copy",
+                "old_policy_update_interval": 1,
+            },
+            "actor_rollout_ref": {
+                "actor": {
+                    "ppo_mini_batch_size": mini_prompts,
+                    "shuffle": False,
+                    "fsdp_config": {"ulysses_sequence_parallel_size": 1},
+                    "diffusion_loss": loss_dict,
+                },
+                "rollout": {"n": n_resp},
+            },
+            "trainer": {"n_gpus_per_node": gpus, "nnodes": 1},
+        }
+    )
+
+
+def test_prepare_actor_batch_produces_flowrdm_tensors_and_meta_info():
+    uid_single = ["p0", "p0", "p0", "p0", "p1", "p1", "p1", "p1"]
+    batch_single = _make_flowrdm_rollout_batch(uid_single, num_steps=5)
+    orig_latents = batch_single.batch["all_latents"].clone()
+    orig_timesteps = batch_single.batch["all_timesteps"].clone()
+    rewards_single = torch.linspace(-1.0, 2.0, len(uid_single), dtype=torch.float64)
+
+    cfg_single = _make_flowrdm_prep_config(
+        mini_prompts=2,
+        n_resp=4,
+        gpus=2,
+        flowrdm_kernel="linear",
+        flowrdm_bandwidth_multiplier=0.75,
+        flowrdm_step_size=1.25,
+        flowrdm_representation_mode="latent",
+        flowrdm_feature_chunk=12,
+        flowrdm_pull_back_chunk=3,
+        flowrdm_fixed_bandwidths={"latent": 2.5},
+    )
+    prepared = FlowRDMLoss.prepare_actor_batch(batch_single, rewards_single, cfg_single)
+
+    torch.testing.assert_close(prepared.batch["train_latents"], orig_latents[:, :-1])
+    torch.testing.assert_close(prepared.batch["train_timesteps"], orig_timesteps)
+    torch.testing.assert_close(prepared.batch["train_timesteps_next"][:, :-1], orig_timesteps[:, 1:])
+    assert bool((prepared.batch["train_timesteps_next"][:, -1] == 0).all())
+    torch.testing.assert_close(prepared.batch["latents_clean"], orig_latents[:, -1])
+    assert prepared.batch["flowrdm_group_id"].dtype == torch.int64
+    assert prepared.batch["flowrdm_group_id"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert prepared.batch["flowrdm_rewards"].dtype == torch.float32
+    torch.testing.assert_close(prepared.batch["flowrdm_rewards"], rewards_single.float())
+    assert "all_latents" not in prepared.batch.keys()
+    assert "all_log_probs" not in prepared.batch.keys()
+
+    assert prepared.meta_info["flowrdm_kernel"] == "linear"
+    assert prepared.meta_info["flowrdm_bandwidth_multiplier"] == pytest.approx(0.75)
+    assert prepared.meta_info["flowrdm_step_size"] == pytest.approx(1.25)
+    assert prepared.meta_info["flowrdm_representation_mode"] == "latent"
+    assert prepared.meta_info["flowrdm_feature_chunk"] == 12
+    assert prepared.meta_info["flowrdm_pull_back_chunk"] == 3
+    assert prepared.meta_info["flowrdm_fixed_bandwidths"] == {"latent": 2.5}
+    assert isinstance(prepared.meta_info["flowrdm_fixed_bandwidths"], dict)
+    assert prepared.meta_info["old_policy_decay"] == 0.0
+
+    worker_td = _to_diffusion_worker_tensordict(prepared)
+    assert tu.get_non_tensor_data(worker_td, "flowrdm_kernel", default=None) == "linear"
+    assert tu.get_non_tensor_data(worker_td, "flowrdm_fixed_bandwidths", default=None) == {"latent": 2.5}
+
+    uid_multi = [f"g{i % 4}" for i in range(16)]
+    batch_multi = _make_flowrdm_rollout_batch(uid_multi, num_steps=4, seed=29)
+    multi_latents = batch_multi.batch["all_latents"].clone()
+    rewards_multi = torch.arange(16, dtype=torch.float32)
+    raw_group_id, _ = group_index_from_uid(np.array(uid_multi, dtype=object))
+    expected_order = FlowRDMLoss.whole_group_window_order(raw_group_id, num_updates=2, dp_size=4)
+
+    prepared_multi = FlowRDMLoss.prepare_actor_batch(
+        batch_multi,
+        rewards_multi,
+        _make_flowrdm_prep_config(mini_prompts=2, n_resp=4, gpus=4),
+    )
+    torch.testing.assert_close(prepared_multi.batch["latents_clean"], multi_latents[expected_order, -1])
+    torch.testing.assert_close(prepared_multi.batch["flowrdm_rewards"], rewards_multi[expected_order])
+    assert prepared_multi.batch["flowrdm_group_id"].tolist() == raw_group_id[expected_order].tolist()
+
+    with pytest.raises(ValueError, match="uid"):
+        FlowRDMLoss.prepare_actor_batch(
+            DataProto.from_dict(tensors={"all_latents": orig_latents, "all_timesteps": orig_timesteps}),
+            rewards_single.float(),
+            cfg_single,
+        )
+    truncated = _make_flowrdm_rollout_batch(uid_single, num_steps=5)
+    truncated.batch["all_latents"] = truncated.batch["all_latents"][:, 1:]
+    with pytest.raises(ValueError, match="all_latents"):
+        FlowRDMLoss.prepare_actor_batch(truncated, rewards_single.float(), cfg_single)
+
+
+def _compose_diffusion_trainer_config(overrides: list[str]):
+    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        return compose(config_name="diffusion_trainer", overrides=overrides)
+
+
+FLOWRDM_RECIPE_OVERRIDES = [
+    "data.train_batch_size=8",
+    "algorithm.trainer_type=direct_preference",
+    "algorithm.sample_source=online",
+    "algorithm.timestep_fraction=1.0",
+    "algorithm.old_policy_decay_schedule=copy",
+    "algorithm.old_policy_update_interval=1",
+    "actor_rollout_ref.model.algorithm=flow_rdm",
+    "actor_rollout_ref.model.model_type=diffusion_nft_model",
+    "actor_rollout_ref.model.lora_rank=32",
+    'actor_rollout_ref.model.policy_state_adapters=["default","old"]',
+    "actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_rdm",
+    "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4",
+    "actor_rollout_ref.actor.ppo_epochs=1",
+    "actor_rollout_ref.actor.shuffle=false",
+    "actor_rollout_ref.actor.use_kl_loss=false",
+    "actor_rollout_ref.actor.strategy=fsdp2",
+    "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1",
+    "actor_rollout_ref.rollout.n=16",
+    "actor_rollout_ref.rollout.calculate_log_probs=false",
+    "actor_rollout_ref.rollout.rollout_adapter=old",
+    "actor_rollout_ref.rollout.pipeline.guidance_scale=1.0",
+    "actor_rollout_ref.rollout.algo.noise_level=0.7",
+    "actor_rollout_ref.rollout.algo.sde_window_size=null",
+    "actor_rollout_ref.rollout.algo.sde_window_range=null",
+    "trainer.n_gpus_per_node=8",
+    "trainer.nnodes=1",
+    "trainer.use_v1=true",
+    "trainer.v1.trainer_mode=sync",
+    "trainer.v1.sampler.drop_incomplete_groups=true",
+]
+
+
+@pytest.mark.parametrize(
+    "extra_overrides",
+    [
+        [],
+        ["trainer.n_gpus_per_node=2"],
+        ["actor_rollout_ref.rollout.algo.noise_level=0.0"],
+        ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"],
+    ],
+)
+def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
+    cfg = _compose_diffusion_trainer_config(FLOWRDM_RECIPE_OVERRIDES + extra_overrides)
+    assert cfg.actor_rollout_ref.actor.diffusion_loss.loss_mode == "flow_rdm"
+    FlowRDMLoss.validate_trainer_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_overrides,match",
+    [
+        (["trainer.use_v1=false"], "use_v1"),
+        (["trainer.v1.trainer_mode=separate_async"], "separate_async"),
+        (["trainer.v1.sampler.drop_incomplete_groups=false"], "drop_incomplete_groups"),
+        (["actor_rollout_ref.model.model_type=diffusion_model"], "diffusion_nft_model"),
+        (["actor_rollout_ref.model.algorithm=diffusion_art"], "model.algorithm must be flow_rdm"),
+        (["actor_rollout_ref.model.lora_rank=0"], "lora_rank"),
+        (['actor_rollout_ref.model.policy_state_adapters=["default"]'], "policy_state_adapters"),
+        (["actor_rollout_ref.rollout.rollout_adapter=default"], "rollout_adapter"),
+        (["actor_rollout_ref.actor.use_kl_loss=true"], "use_kl_loss"),
+        (["actor_rollout_ref.actor.enable_timestep_staging=true"], "enable_timestep_staging"),
+        (["actor_rollout_ref.actor.shuffle=true"], "shuffle"),
+        (["actor_rollout_ref.actor.ppo_epochs=2"], "ppo_epochs"),
+        (["actor_rollout_ref.rollout.n=1"], "rollout.n"),
+        (["data.train_batch_size=10"], "train_batch_size"),
+        (
+            [
+                "data.train_batch_size=6",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=3",
+                "actor_rollout_ref.rollout.n=6",
+            ],
+            "divisible by.*dp",
+        ),
+        (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=3"], "ppo_micro_batch_size_per_gpu"),
+        (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null"], "ppo_micro_batch_size_per_gpu"),
+        (["actor_rollout_ref.rollout.calculate_log_probs=true"], "calculate_log_probs"),
+        (["actor_rollout_ref.rollout.algo.sde_window_size=2"], "sde_window_size"),
+        (["actor_rollout_ref.rollout.algo.sde_window_range=[0,4]"], "sde_window_range"),
+        (["actor_rollout_ref.rollout.algo.noise_level=-0.1"], "noise_level"),
+        (["actor_rollout_ref.rollout.algo.noise_level=null"], "noise_level"),
+        (["algorithm.old_policy_decay_schedule=ema"], "old_policy_decay_schedule"),
+        (["algorithm.old_policy_decay_schedule=linear_to_0_5"], "old_policy_decay_schedule"),
+        (["algorithm.old_policy_decay=0.5"], "old_policy_decay"),
+        (["algorithm.old_policy_update_interval=2"], "old_policy_update_interval"),
+        (["actor_rollout_ref.model.pipeline.guidance_scale=4.5"], "guidance_scale"),
+        (["actor_rollout_ref.model.pipeline.true_cfg_scale=2.0"], "true_cfg_scale"),
+        (["algorithm.paired_preference=true"], "paired_preference"),
+        (["algorithm.train_timestep_count=3"], "train_timestep_count"),
+    ],
+)
+def test_validate_trainer_config_accepts_valid_and_rejects_misconfigurations(bad_overrides, match):
+    cfg = _compose_diffusion_trainer_config(FLOWRDM_RECIPE_OVERRIDES + bad_overrides)
+    with pytest.raises(ValueError, match=match):
+        FlowRDMLoss.validate_trainer_config(cfg)
