@@ -247,12 +247,6 @@ class DiffusionModelConfig(BaseConfig):
         if self.attn_backend not in valid_backends:
             raise ValueError(f"Invalid attn_backend: {self.attn_backend}. Must be one of {sorted(valid_backends)}")
 
-        if self.attn_backend in ["flash_varlen_hub", "_flash_3_varlen_hub"]:
-            try:
-                import kernels  # noqa: F401
-            except ImportError as e:
-                raise ImportError(f"attn_backend '{self.attn_backend}' requires `kernels` package. ") from e
-
         self._resolve_local_model()
         self._load_tokenizers()
         self._validate_target_modules()
