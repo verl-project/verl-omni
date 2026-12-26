@@ -18,6 +18,7 @@ import os
 import pytest
 import torch
 
+from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 from verl_omni.trainer.diffusion.diffusion_algos import (
     DIFFUSION_LOSS_REGISTRY,
     DiffusionLossResult,
@@ -206,31 +207,66 @@ class TestDistillFlowMatchingMSELoss:
         assert loss.shape == ()
         assert loss.item() == pytest.approx(expected.item(), rel=1e-5)
 
-    def test_call_returns_result_with_metrics(self):
-        pred = torch.randn(4, 16, 3)
-        teacher_pred = torch.randn(4, 16, 3)
-
-        result = self.loss_fn(
-            config=None,
-            model_output={"noise_pred": pred},
-            data={"teacher_noise_pred": teacher_pred},
+    @staticmethod
+    def _transition(latents, velocity, sde_type):
+        scheduler = FlowMatchSDEDiscreteScheduler(num_train_timesteps=1000, shift=3.0)
+        scheduler.set_timesteps(10)
+        _, _, mean, std_dev_t, sqrt_dt = scheduler.sample_previous_step(
+            latents,
+            velocity,
+            timestep=scheduler.timesteps[[0, 5, 8, 9]],
+            noise_level=0.0,
+            sde_type=sde_type,
+            return_logprobs=False,
+            return_sqrt_dt=True,
         )
+        return {"prev_sample_mean": mean, "std_dev_t": std_dev_t, "sqrt_dt": sqrt_dt}
 
+    @pytest.mark.parametrize("sde_type", ["sde", "cps", "dance_sde"])
+    def test_velocity_error(self, sde_type):
+        """Every step weighs the same, a padded row adds nothing, and the teacher gets no gradient."""
+        latents, teacher_velocity = torch.randn(2, 4, 16, 8, 8)
+        velocity = torch.randn(4, 16, 8, 8, requires_grad=True)
+        valid = torch.tensor([True, True, False, True])
+        teacher_mean = self._transition(latents, teacher_velocity, sde_type)["prev_sample_mean"].requires_grad_()
+
+        model_output = self._transition(latents, velocity, sde_type)
+        data = {"teacher_prev_sample_mean": teacher_mean, "valid_trajectory": valid}
+
+        self.loss_fn.validate_inputs(loss_name="distill_fm_mse", model_output=model_output, data=data)
+        result = self.loss_fn(config=None, model_output=model_output, data=data)
+        result.loss.backward()
+
+        error = (velocity.detach() - teacher_velocity) * valid.view(-1, 1, 1, 1)
         assert isinstance(result, DiffusionLossResult)
-        assert "actor/distill_fm_mse_loss" in result.metrics
+        assert result.loss.item() == pytest.approx(error.square().mean().item(), rel=1e-4)
         assert result.metrics["actor/distill_fm_mse_loss"] == pytest.approx(result.loss.item())
+        torch.testing.assert_close(velocity.grad, 2 * error / error.numel(), rtol=1e-3, atol=1e-7)
+        assert teacher_mean.grad is None
+
+    def test_unpadded_batch(self):
+        latents, velocity, teacher_velocity = torch.randn(3, 4, 16, 3)
+        model_output = self._transition(latents, velocity, "sde")
+        data = {"teacher_prev_sample_mean": self._transition(latents, teacher_velocity, "sde")["prev_sample_mean"]}
+
+        self.loss_fn.validate_inputs(loss_name="distill_fm_mse", model_output=model_output, data=data)
+        result = self.loss_fn(config=None, model_output=model_output, data=data)
+
+        expected = torch.nn.functional.mse_loss(velocity, teacher_velocity)
+        assert result.loss.item() == pytest.approx(expected.item(), rel=1e-4)
 
     def test_validate_inputs_reports_missing_teacher_key(self):
         with pytest.raises(KeyError) as exc_info:
             self.loss_fn.validate_inputs(
                 loss_name="distill_fm_mse",
-                model_output={"noise_pred": torch.randn(4, 16, 3)},
+                model_output={"prev_sample_mean": torch.randn(4, 16, 3), "std_dev_t": torch.ones(4, 1, 1)},
                 data={},
             )
 
         message = str(exc_info.value)
         assert "distill_fm_mse" in message
-        assert "teacher_noise_pred" in message
+        assert "sqrt_dt" in message
+        assert "teacher_prev_sample_mean" in message
 
 
 # ---------------------------------------------------------------------------

@@ -71,7 +71,7 @@ class TestValidateDistillationConfig:
         with pytest.raises(ValueError, match="teacher"):
             validate_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
-    def test_distill_fm_mse_rejected(self):
+    def test_auxiliary_velocity_rejected(self):
         with pytest.raises(NotImplementedError, match="distill_fm_mse"):
             validate_config(
                 compose_cfg(
@@ -82,6 +82,21 @@ class TestValidateDistillationConfig:
                     ]
                 )
             )
+
+    @pytest.mark.parametrize(
+        "conflict", ["rollout.algo.noise_level=0.7", "model.algo.noise_level=0.7", "actor.use_kl_loss=true"]
+    )
+    def test_velocity_conflict(self, conflict):
+        """A start with noisy steps or the reference KL is refused; the settings that the message names fix it."""
+        overrides = ENABLE + [
+            "actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_fm_mse",
+            "actor_rollout_ref.rollout.algo.noise_level=0.0",
+            f"actor_rollout_ref.{conflict}",
+        ]
+        with pytest.raises(ValueError, match="noise-free"):
+            validate_config(compose_cfg(overrides))
+        fixes = ["actor_rollout_ref.model.algo.noise_level=0.0", "actor_rollout_ref.actor.use_kl_loss=false"]
+        validate_config(compose_cfg(overrides + fixes))
 
     def test_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="guidance_scale"):

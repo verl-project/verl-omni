@@ -150,7 +150,7 @@ kl_loss_coef: 0.001
 # Whether to add a teacher-anchored distillation loss (online policy distillation)
 use_distill_loss: false
 
-# Distillation loss mode: distill_kl or distill_fm_mse
+# Distillation loss mode: distill_kl (distill_fm_mse works only as diffusion_loss.loss_mode)
 distill_loss_mode: distill_kl
 
 # Distillation loss coefficient

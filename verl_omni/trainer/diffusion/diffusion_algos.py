@@ -3271,10 +3271,10 @@ class DistillKLLoss(DiffusionLossFn):
 
 @register_diffusion_loss("distill_fm_mse")
 class DistillFlowMatchingMSELoss(DiffusionLossFn):
-    """MSE between student and teacher flow/noise predictions (online policy distillation)."""
+    """MSE between student and teacher flow/noise predictions, recovered from the means of noise-free steps."""
 
-    required_model_output_keys = ("noise_pred",)
-    required_data_keys = ("teacher_noise_pred",)
+    required_model_output_keys = ("prev_sample_mean", "std_dev_t", "sqrt_dt")
+    required_data_keys = ("teacher_prev_sample_mean",)
 
     @classmethod
     def compute_loss(
@@ -3300,10 +3300,11 @@ class DistillFlowMatchingMSELoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
-        distill_loss, metrics = self.compute_loss(
-            noise_pred=model_output["noise_pred"],
-            teacher_noise_pred=data["teacher_noise_pred"],
-        )
+        teacher_mean = data["teacher_prev_sample_mean"].detach()
+        mean, _ = _kl_transition_inputs(model_output, data, teacher_mean)
+        # A noise-free step has mean ``sample - dt * velocity``, so the gap of the means over dt is the velocity gap.
+        dt = model_output["sqrt_dt"].view(-1, *([1] * (mean.ndim - 1))) ** 2
+        distill_loss, metrics = self.compute_loss(noise_pred=mean / dt, teacher_noise_pred=teacher_mean / dt)
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 
 
