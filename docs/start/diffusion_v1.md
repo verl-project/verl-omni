@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/25/2026
+Last updated: 12/26/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -410,19 +410,22 @@ and optimizer before relying on the speedup.
 
 ### Model-agnostic LoRA policy snapshots
 
-With FSDP2, a single `default` LoRA adapter, and sequence parallel size 1,
-separate-async CPU snapshots retain only the trainable parameters regardless of
-model architecture. This includes any trainable parameters outside the LoRA
-layers. The cycle-start `π_old` and current-actor restoration semantics are
-unchanged; no new configuration is required.
+In `separate_async` mode, FSDP2 and VeOmni can save CPU snapshots containing
+only trainable parameters, including those outside the LoRA layers. The
+snapshot tests use Qwen-Image, but the same rules apply across model
+architectures. No new configuration is required.
 
-This reduces the snapshot payload, not the cost of materializing the actor
-when manual parameter offload is enabled. FSDP1 and other backends, multiple
-policy adapters, native FSDP2 CPU offload policy, and full-parameter training
-retain full snapshots. Changing the trainable parameter set or shard layout
-within a snapshot's lifetime is unsupported and fails before restore. Qwen-Image
-is the validation fixture, not an eligibility restriction. FSDP snapshot copy
-and restore failures are reported across actor ranks before the RPC returns.
+Both the model and `policy_state_adapters` must list `default` as the only
+LoRA adapter. The sequence parallel size must be 1, and the native FSDP2
+CPU offload policy must be disabled. Each actor rank needs at least one
+frozen parameter and one trainable `DTensor`. If any rank is ineligible
+at save time, all ranks save a full snapshot. FSDP1 always saves full snapshots.
+
+With manual parameter offload, the worker still materializes the actor.
+Restoring the cycle-start `π_old` or the current actor works as before.
+If the trainable parameter set or shard layout changes, the worker rejects
+the restore before copying any parameters. Snapshot copy and restore
+failures are reported across actor ranks before the RPC returns.
 A failed save preserves the previous snapshot. A restore can fail after some
 local shards were copied: the training step fails rather than continuing with
 mixed weights; this does not provide transactional rollback or recovery from
