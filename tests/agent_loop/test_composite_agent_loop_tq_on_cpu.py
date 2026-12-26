@@ -164,6 +164,7 @@ async def test_write_ar_rows_uses_val_side_partition(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions(monkeypatch):
     worker = _make_worker(monkeypatch)
+    worker._deduplicate_tq_audio = True
     status_tags = []
     diffusion_writes = []
     ar_writes = []
@@ -217,6 +218,7 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
     assert ar_writes == [{"uid": "p0", "validate": False, "trace_ids": [0, 1], "prompt": prompt}]
     assert diffusion_writes[0]["session_ids"] == [0, 1, 2, 3]
     assert diffusion_writes[0]["kwargs"]["data_source"] == "dummy"
+    assert diffusion_writes[0]["kwargs"]["deduplicate_tq_audio"] is True
     assert "uid" not in diffusion_writes[0]["kwargs"]
 
 

@@ -1,6 +1,6 @@
 # Named diffusion media artifacts
 
-Last updated: 10/12/2026.
+Last updated: 12/25/2026.
 
 All registered in-tree diffusion adapters emit named media. The strategy,
 agent loops, rewards and V0/V1 exporters consume declarations rather than
@@ -153,6 +153,19 @@ TransferQueue preserve these fields, including an explicitly absent preview.
 Both reward managers reconstruct artifacts and validate that `responses` really
 matches the declared primary, including decoded floating audio. They do not
 infer its representation from a global training configuration.
+
+### Audio aliases in V1 TransferQueue
+
+Set `trainer.v1.deduplicate_tq_audio=true` to store shared waveforms once
+in diffusion rows from both diffusion and composite workers. When `audio`
+and `media_artifact__audio` have the same storage, offset, shape, strides
+and dtype, the writer keeps the named tensor and marks the row. Driver
+reads restore `audio` for rewards and exports, including batches with older
+rows. Distinct tensors remain separate.
+
+The default is off. Leave it off for custom consumers that read the raw
+`audio` column directly. Worker-side trajectory reads that request `audio`
+as a required or optional field cannot use this optimization.
 
 ## Consumers and failure policy
 

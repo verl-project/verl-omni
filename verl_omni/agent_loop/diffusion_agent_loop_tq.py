@@ -35,7 +35,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     _InternalDiffusionAgentLoopOutput,
 )
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
-from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
+from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import named_streaming_enabled
@@ -44,12 +44,23 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+def _pack_audio_alias(field: dict[str, Any], tag: dict[str, Any], enabled: bool) -> None:
+    if not enabled or "audio" not in field:
+        return
+    audio = field["audio"]
+    named = field.get(ARTIFACT_PREFIX + "audio")
+    if named is not None and audio.dtype == named.dtype and audio.is_set_to(named):
+        del field["audio"]
+        tag["audio_alias"] = True
+
+
 async def write_diffusion_trajectories_to_tq(
     outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
     *,
     uid: str,
     trajectory: dict | None,
     validate: bool,
+    deduplicate_tq_audio: bool = False,
     global_steps: int | None = None,
     **kwargs,
 ) -> int:
@@ -113,6 +124,7 @@ async def write_diffusion_trajectories_to_tq(
             "min_global_steps": min_step,
             "max_global_steps": max_step,
         }
+        _pack_audio_alias(field, tag, deduplicate_tq_audio)
         for name in ("rollout_retries", "rollout_retry_wait_s"):
             if name in extra:
                 tag[name] = extra[name]
@@ -415,6 +427,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             uid=uid,
             trajectory=trajectory,
             validate=validate,
+            deduplicate_tq_audio=self._deduplicate_tq_audio,
             global_steps=global_steps,
             **kwargs,
         )

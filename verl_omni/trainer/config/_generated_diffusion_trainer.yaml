@@ -761,6 +761,7 @@ trainer:
   reuse_proximal_anchor: false
   v1:
     worker_side_trajectory: false
+    deduplicate_tq_audio: false
     watchdog:
       enabled: false
       window_size: 3

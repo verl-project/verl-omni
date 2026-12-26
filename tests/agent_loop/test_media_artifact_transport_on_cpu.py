@@ -52,8 +52,10 @@ def _internal():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["ordinary", "tq"])
-@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize(
+    ("transport", "batch_size"),
+    [("ordinary", 1), ("ordinary", 2), ("tq", 1), ("tq", 2), ("tq_alias", 2), ("tq_copy", 1)],
+)
 async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch, transport, batch_size):
     internals = [_internal() for _ in range(batch_size)]
     if transport == "ordinary":
@@ -61,6 +63,11 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
         data = worker._postprocess(internals)
     else:
         worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+        worker._deduplicate_tq_audio = transport != "tq"
+        for item in internals:
+            named = item.extra_fields["media_artifact__audio"]
+            item.extra_fields["audio"] = named.clone() if transport == "tq_copy" else named.view_as(named)
+            item.extra_fields["audio_sample_rate"] = 24000
         stored = {}
 
         async def put(*, keys, fields, tags, partition_id):
@@ -75,10 +82,13 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
             index=0,
             gen_batch_seq=0,
         )
+        assert ("audio" in stored["fields"].keys()) == (transport != "tq_alias")
         monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda **kwargs: stored["fields"])
-        data = tq_utils.diffusion_tq_batch_to_dataproto(
-            KVBatchMeta(keys=stored["keys"], tags=stored["tags"], partition_id=stored["partition_id"])
-        )
+        meta = KVBatchMeta(keys=stored["keys"], tags=stored["tags"], partition_id=stored["partition_id"])
+        data = tq_utils.diffusion_tq_batch_to_dataproto(meta)
+        if transport == "tq_alias":
+            assert data.batch["audio"].is_set_to(data.batch["media_artifact__audio"])
+            assert all("audio" in item.extra_fields for item in internals)
 
     assert data.batch["media_artifact__video_latent"].dtype == torch.float16
     assert data.batch["media_artifact__video_latent"].shape == (batch_size, 16, 2, 2, 2)

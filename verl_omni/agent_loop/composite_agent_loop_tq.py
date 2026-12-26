@@ -256,6 +256,7 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 uid=uid,
                 trajectory={"validate": validate, "step": global_steps},
                 validate=validate,
+                deduplicate_tq_audio=self._deduplicate_tq_audio,
                 global_steps=global_steps,
                 **{key: value for key, value in prompt.items() if key not in {"uid", "global_steps"}},
             )
