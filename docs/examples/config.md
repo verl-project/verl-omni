@@ -303,7 +303,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.actor.loss_scale_factor`: Optional global scale on the diffusion loss; `null` disables.
 - `actor_rollout_ref.actor.use_kl_loss` / `kl_loss_coef`: Enable KL against the reference policy (FlowGRPO).
 - `actor_rollout_ref.actor.use_distill_loss`: Enable teacher-anchored online policy distillation.
-- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl` or `distill_fm_mse`.
+- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl`. `distill_fm_mse` works only as `diffusion_loss.loss_mode` — see [DanceOPD](../algo/danceopd.md).
 - `actor_rollout_ref.actor.distill_loss_coef`: Distillation loss coefficient.
 - `distillation.enabled` / `distillation.teacher_models.<name>.{key,model_path,world_size}` / `distillation.teacher_key` / `distillation.{n_gpus_per_node,nnodes}`: Frozen teachers (routed per sample, colocated or on their own pool) that produce the `teacher_*` batch keys the distillation losses consume — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 - `actor_rollout_ref.actor.rollout_correction.*`: Per-actor mirror of `algorithm.rollout_correction` (used when `bypass_mode=True` for per-step RS inside `diffusion_loss`).
