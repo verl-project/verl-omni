@@ -30,6 +30,8 @@ import aiohttp
 import torch
 from PIL import Image
 
+from verl_omni.utils.reward_score.http_transport import RetryableHTTPError, is_transient_status, retry_request
+
 
 def _tensor_to_pil(image: torch.Tensor) -> Image.Image:
     """Convert a CHW uint8 tensor to an RGB PIL image."""
@@ -113,27 +115,24 @@ async def compute_score(
         compute_score._session = aiohttp.ClientSession(timeout=timeout)
 
     session = compute_score._session
-    attempts = max_retries + 1
-    last_error = None
-    for attempt in range(attempts):
-        try:
-            async with session.post(server_url, data=payload) as resp:
-                response_bytes = await resp.read()
-                if resp.status != 200:
-                    error = RuntimeError(f"Scorer server returned HTTP {resp.status}: {_error_detail(response_bytes)}")
-                    retryable = resp.status in {408, 429} or 500 <= resp.status < 600
-                    if not retryable:
-                        raise error
-                    last_error = error
-                else:
-                    response_data = pickle.loads(response_bytes)
-                    break
-        except (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
-            last_error = exc
-        if attempt < max_retries:
-            await asyncio.sleep(retry_backoff * (2**attempt))
-    else:
-        raise RuntimeError(f"HTTP scoring failed after {attempts} attempts: {last_error}") from last_error
+
+    async def request() -> dict:
+        async with session.post(server_url, data=payload) as resp:
+            body = await resp.read()
+            if resp.status == 200:
+                return pickle.loads(body)
+            message = f"Scorer server returned HTTP {resp.status}: {_error_detail(body)}"
+            if is_transient_status(resp.status):
+                raise RetryableHTTPError(message)
+            raise RuntimeError(message)
+
+    response_data = await retry_request(
+        request,
+        scorer="HTTP",
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        retry_on=(TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, RetryableHTTPError),
+    )
 
     if "error" in response_data:
         raise RuntimeError(f"Scorer server error: {response_data['error']}")

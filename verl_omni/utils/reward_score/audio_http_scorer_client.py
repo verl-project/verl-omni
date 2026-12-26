@@ -21,9 +21,14 @@ from typing import Any
 import aiohttp
 import numpy as np
 
+from verl_omni.utils.reward_score.http_transport import (
+    RetryableHTTPError,
+    SessionManager,
+    is_transient_status,
+    retry_request,
+)
 
-class _RetryableHTTPError(RuntimeError):
-    pass
+_session_manager = SessionManager(loop_change_error="Audio HTTP scorer session cannot be shared across event loops.")
 
 
 def _scalar_metadata(extra_info: dict | None) -> dict[str, str | int | float | bool | None]:
@@ -103,23 +108,8 @@ def _validate_response(payload: Any) -> dict:
     return {"score": score, **diagnostics}
 
 
-async def _session() -> aiohttp.ClientSession:
-    loop = asyncio.get_running_loop()
-    session = getattr(compute_score, "_session", None)
-    session_loop = getattr(compute_score, "_session_loop", None)
-    if session is not None and not session.closed:
-        if session_loop is not loop:
-            raise RuntimeError("Audio HTTP scorer session cannot be shared across event loops.")
-        return session
-    if session is None or session.closed:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-        compute_score._session = session
-        compute_score._session_loop = loop
-    return session
-
-
 async def _request_score(server_url: str, payload: dict, timeout: float) -> dict:
-    session = await _session()
+    session = await _session_manager.get_session()
     try:
         async with session.post(
             server_url,
@@ -129,15 +119,15 @@ async def _request_score(server_url: str, payload: dict, timeout: float) -> dict
             if response.status != 200:
                 detail = await response.text(errors="replace")
                 error = f"Audio scorer returned HTTP {response.status}: {detail}"
-                if response.status in {408, 429} or 500 <= response.status < 600:
-                    raise _RetryableHTTPError(error)
+                if is_transient_status(response.status):
+                    raise RetryableHTTPError(error)
                 raise RuntimeError(error)
             try:
                 result = await response.json(content_type=None)
             except (aiohttp.ContentTypeError, ValueError) as exc:
                 raise RuntimeError("Audio scorer returned malformed JSON.") from exc
     except TimeoutError as exc:
-        raise _RetryableHTTPError(f"Audio scorer timed out after {timeout} seconds.") from exc
+        raise RetryableHTTPError(f"Audio scorer timed out after {timeout} seconds.") from exc
     return _validate_response(result)
 
 
@@ -172,12 +162,10 @@ async def compute_score(
         raise ValueError("retry_backoff must be non-negative.")
     payload = await asyncio.to_thread(_serialize_request, solution_audio, ground_truth, extra_info)
 
-    last_error = None
-    for attempt in range(max_retries + 1):
-        try:
-            return await _request_score(server_url, payload, timeout)
-        except (_RetryableHTTPError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
-            last_error = exc
-        if attempt < max_retries:
-            await asyncio.sleep(retry_backoff * (2**attempt))
-    raise RuntimeError(f"Audio scoring failed after {max_retries + 1} attempts: {last_error}") from last_error
+    return await retry_request(
+        lambda: _request_score(server_url, payload, timeout),
+        scorer="Audio",
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        retry_on=(RetryableHTTPError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError),
+    )
