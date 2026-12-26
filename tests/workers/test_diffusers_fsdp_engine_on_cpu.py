@@ -123,6 +123,20 @@ def test_engine_get_engine_cls_resolves_to_diffusers_fsdp_engine(model_type, exp
             )
 
 
+def test_dpo_restores_ragged_prompts_before_sp_padding():
+    engine = object.__new__(diffusers_impl.DPODiffusersFSDPEngine)
+    engine.use_ulysses_sp = True
+    engine.ulysses_sequence_parallel_size = 4
+    prompts = torch.nested.as_nested_tensor([torch.ones(1, 1), torch.full((3, 1), 2.0)], layout=torch.jagged)
+
+    embeds, mask, negative, negative_mask = engine._prepare_prompt_embeds(prompts, None, None, None)
+
+    expected = torch.tensor([[1.0, 0.0, 0.0, 0.0], [2.0, 2.0, 2.0, 0.0]])
+    torch.testing.assert_close(embeds.squeeze(-1), expected)
+    torch.testing.assert_close(mask, expected.bool())
+    assert negative is None and negative_mask is None
+
+
 class _DummyScheduler:
     def __init__(self):
         self.steps = 0
@@ -153,6 +167,31 @@ def _aux_engine():
     engine._uses_fsdp2_cpu_offload_policy = True
     engine.raise_on_non_finite_optimizer_step = False
     return engine
+
+
+def test_train_mode_preserves_accumulated_gradients_only_on_success(monkeypatch):
+    engine = _aux_engine()
+    engine.model_config = object()
+    monkeypatch.setattr(diffusers_impl.DiffusionModelBase, "get_class", lambda _: diffusers_impl.DiffusionModelBase)
+    weight = engine.module.weight
+    with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+        weight.grad = torch.ones_like(weight)
+    torch.testing.assert_close(weight.grad, torch.ones_like(weight))
+
+    with pytest.raises(RuntimeError, match="failed step"):
+        with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+            raise RuntimeError("failed step")
+    assert weight.grad is None
+    assert engine.mode is None
+
+    with engine.train_mode(disable_auto_offload=True):
+        weight.grad = torch.ones_like(weight)
+    assert weight.grad is None
+
+    with patch.object(engine, "optimizer_zero_grad", side_effect=RuntimeError("zero failed")):
+        with pytest.raises(RuntimeError, match="zero failed"), engine.train_mode(disable_auto_offload=True):
+            pass
+    assert engine.mode is None
 
 
 def test_optimizer_zero_grad_clears_aux_optimizer():

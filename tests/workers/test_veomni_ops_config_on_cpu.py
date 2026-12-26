@@ -18,11 +18,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from tensordict import NonTensorStack, TensorDict, get_defaults_to_none, set_get_defaults_to_none
 from verl.utils.config import omega_conf_to_dataclass
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -206,6 +207,63 @@ def test_engine_checkpoint_manager_without_lora(diffusion_engine_module):
     assert engine.checkpoint_manager._get_lora_train_meta(engine.module) is None
 
 
+@pytest.mark.parametrize(
+    "operation,has_optimizer,optimizer_offload",
+    [
+        ("save_checkpoint", True, True),
+        ("load_checkpoint", True, True),
+        ("load_checkpoint", False, True),
+        ("load_checkpoint", True, False),
+    ],
+)
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+@pytest.mark.parametrize("param_offload", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_checkpoint_restores_offload_state(
+    monkeypatch, diffusion_engine_module, operation, has_optimizer, optimizer_offload, device, param_offload, failed
+):
+    impl = diffusion_engine_module
+    events = MagicMock()
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(impl, "load_model_to_gpu", events.load_model)
+    monkeypatch.setattr(impl, "offload_model_to_cpu", events.offload_model)
+    monkeypatch.setattr(impl, "offload_optimizer", events.offload_optimizer)
+    monkeypatch.setattr(impl, "aggressive_empty_cache", MagicMock())
+    monkeypatch.setattr(torch.distributed, "barrier", events.barrier)
+    engine = object.__new__(impl.VeOmniDiffusionEngine)
+    engine.module = torch.nn.Linear(2, 2, device=device)
+    engine.optimizer = object() if has_optimizer else None
+    engine._is_offload_param = param_offload
+    engine._is_offload_optimizer = optimizer_offload
+    engine.checkpoint_manager = events.manager
+
+    if failed:
+        error = RuntimeError("checkpoint failed")
+        getattr(events.manager, operation).side_effect = error
+        with pytest.raises(RuntimeError) as raised:
+            getattr(engine, operation)("checkpoint")
+        assert raised.value is error
+    else:
+        getattr(engine, operation)("checkpoint")
+
+    expected = [call.load_model(engine.module, "cpu")] if device == "cpu" else []
+    if operation == "save_checkpoint":
+        expected.append(
+            call.manager.save_checkpoint(local_path="checkpoint", hdfs_path=None, global_step=0, max_ckpt_to_keep=None)
+        )
+    else:
+        expected.append(
+            call.manager.load_checkpoint(local_path="checkpoint", hdfs_path=None, del_local_after_load=True)
+        )
+    if not failed:
+        expected.append(call.barrier())
+    if device == "cpu" or param_offload:
+        expected.append(call.offload_model(engine.module))
+    if operation == "load_checkpoint" and has_optimizer and optimizer_offload:
+        expected.append(call.offload_optimizer(engine.optimizer))
+    assert events.mock_calls == expected
+
+
 @pytest.mark.parametrize("ignored_types", [None, ()])
 def test_empty_mixed_precision_exclusions_use_default_dtype(diffusion_engine_module, ignored_types):
     module = torch.nn.Linear(2, 2)
@@ -271,6 +329,11 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     model.dit.proj.child = torch.nn.Linear(2, 2, bias=False)
     model.dit.wrapped = torch.nn.ModuleDict({"base_layer": torch.nn.Linear(2, 2)})
     model.dit.register_buffer("ids", torch.arange(2))
+    model.dit.other.register_buffer("scale", torch.tensor([1.0001]))
+    model.dit.alias = torch.nn.ModuleDict({"base_layer": torch.nn.Module()})
+    model.dit.alias.base_layer.register_buffer("shared_scale", model.dit.other.scale)
+    model.dit.other.register_buffer("cache", torch.ones(2), persistent=False)
+    model.dit.other.register_buffer("offset", torch.ones(2, dtype=torch.float16))
     peft = MagicMock()
     peft.get_base_model.return_value = model
     config = MagicMock()
@@ -305,7 +368,10 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
         "transformer.other.bias": torch.bfloat16,
         "transformer.wrapped.weight": torch.float32,
         "transformer.wrapped.bias": torch.float32,
+        "transformer.alias.shared_scale": torch.float32,
         "transformer.ids": torch.int64,
+        "transformer.other.scale": torch.float32,
+        "transformer.other.offset": torch.bfloat16,
     }
     impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
     if param_offload:
@@ -315,7 +381,9 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     impl.load_model_to_gpu.reset_mock()
     impl.offload_model_to_cpu.reset_mock()
 
+    peft.get_base_model.reset_mock()
     update, _ = engine.get_per_tensor_param(base_sync_done=True)
+    peft.get_base_model.assert_not_called()
     assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
     if param_offload:
         impl.load_model_to_gpu.assert_not_called()
@@ -346,12 +414,19 @@ def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatc
     engine._adapter = impl.DiffusionModelBase
     engine._is_lora = False
     engine._is_offload_param = True
-    engine.module = SimpleNamespace(
-        _checkpoint_conversion_mapping={"^": "wrapped_"}, state_dict=lambda: {"wrapped_proj.weight": Shard()}
-    )
+    engine.module = torch.nn.Module()
+    engine.module._checkpoint_conversion_mapping = {"^": "wrapped_"}
+    scale = torch.tensor([1.0001])
+    engine.module.register_buffer("wrapped_cache", scale, persistent=False)
+    engine.module.register_buffer("wrapped_scale", scale)
+    state = engine.module.state_dict()
+    engine.module.state_dict = lambda: {**state, "wrapped_proj.weight": Shard()}
     engine._fp32_modules = engine._adapter.veomni_export_fp32_module_names(engine.module)
     params, _ = engine.get_per_tensor_param()
-    assert {k: v.dtype for k, v in params} == {"transformer.proj.weight": torch.bfloat16}
+    weights = dict(params)
+    assert set(weights) == {"transformer.scale", "transformer.proj.weight"}
+    torch.testing.assert_close(weights["transformer.scale"], engine.module.wrapped_scale, rtol=0, atol=0)
+    assert weights["transformer.proj.weight"].dtype == torch.bfloat16
     assert events == ["offload", ("to", "cpu"), "gather"]
 
 
@@ -505,15 +580,17 @@ def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
     registry.register.assert_called_once_with(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
 
 
-@pytest.mark.parametrize("negative", ["absent", "both", "embeds", "mask"])
-def test_optional_negative_embeddings_reach_adapter(diffusion_engine_cls, negative):
-    import torch
-    from tensordict import TensorDict, get_defaults_to_none, set_get_defaults_to_none
-
+@pytest.fixture
+def input_engine(diffusion_engine_cls):
     engine = object.__new__(diffusion_engine_cls)
     engine.module = object()
     engine.model_config = object()
     engine.use_ulysses_sp = False
+    return engine
+
+
+@pytest.mark.parametrize("negative", ["absent", "both", "embeds", "mask"])
+def test_optional_negative_embeddings_reach_adapter(input_engine, negative):
     batch = TensorDict(
         {
             "all_latents": torch.zeros(1, 2, 4),
@@ -530,9 +607,77 @@ def test_optional_negative_embeddings_reach_adapter(diffusion_engine_cls, negati
     previous = get_defaults_to_none()
     try:
         set_get_defaults_to_none(False)
-        engine.prepare_model_inputs(batch, step=0)
+        input_engine.prepare_model_inputs(batch, step=0)
     finally:
         set_get_defaults_to_none(previous)
     args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
     assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
     assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)
+
+
+def test_packed_lists_reach_adapter_without_stacking(input_engine):
+    batch = TensorDict({"all_latents": torch.zeros(2, 2, 4), "all_timesteps": torch.ones(2, 1)}, batch_size=[2])
+    prompts = [torch.ones(2, 3), torch.zeros(1, 3)]
+    videos = [torch.ones(1, 3, 4), torch.zeros(1, 2, 4)]
+    batch["prompt_embeds"] = NonTensorStack(*prompts)
+    batch["condition_video_rows"] = NonTensorStack(*videos)
+    micro_batch = batch[1:]
+    micro_batch.set_non_tensor("negative_prompt_embeds", prompts[:1])
+
+    input_engine.prepare_model_inputs(micro_batch, step=0)
+
+    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    assert len(args["prompt_embeds"]) == 1
+    assert args["prompt_embeds"][0] is prompts[1]
+    assert args["negative_prompt_embeds"][0] is prompts[0]
+    assert args["prompt_embeds_mask"] is None
+    assert args["micro_batch"]["condition_video_rows"][0] is videos[1]
+
+
+@pytest.mark.parametrize("modality", ["video", "audio", "image"])
+def test_condition_rows_reach_adapter_without_prompts(input_engine, modality):
+    key = f"condition_{modality}_rows"
+    rows = [torch.ones(2, 3), torch.full((1, 3), 2.0)]
+    masks = [torch.ones(len(row), dtype=torch.bool) for row in rows]
+    batch = TensorDict(
+        {
+            "all_latents": torch.zeros(2, 2, 4),
+            "all_timesteps": torch.ones(2, 1),
+            key: torch.nested.nested_tensor(rows, layout=torch.jagged),
+            f"{key}_mask": torch.nested.nested_tensor(masks, layout=torch.jagged),
+            f"condition_{modality}_row_count": torch.tensor([[2], [1]]),
+        },
+        batch_size=[2],
+    )
+
+    input_engine.prepare_model_inputs(batch, step=0)
+
+    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    assert args["prompt_embeds"] is args["prompt_embeds_mask"] is None
+    restored = args["micro_batch"]
+    torch.testing.assert_close(restored[key], torch.nn.utils.rnn.pad_sequence(rows, batch_first=True))
+    torch.testing.assert_close(restored[f"{key}_mask"], torch.tensor([[True, True], [True, False]]))
+
+
+def test_invalid_condition_rows_fail_before_adapter_dispatch(input_engine):
+    batch = TensorDict(
+        {
+            "all_latents": torch.zeros(1, 2, 4),
+            "all_timesteps": torch.ones(1, 1),
+            "condition_audio_rows": torch.nested.nested_tensor([torch.ones(2, 3)], layout=torch.jagged),
+        },
+        batch_size=[1],
+    )
+    with pytest.raises(ValueError, match="requires a nested condition_audio_rows_mask"):
+        input_engine.prepare_model_inputs(batch, step=0)
+
+    batch["condition_audio_rows"] = torch.ones(1, 2, 3)
+    batch["condition_audio_rows_mask"] = torch.nested.nested_tensor([torch.ones(2)], layout=torch.jagged)
+    with pytest.raises(ValueError, match="requires a dense condition_audio_rows_mask"):
+        input_engine.prepare_model_inputs(batch, step=0)
+
+    batch["condition_audio_rows_mask"] = torch.tensor([[True, False]])
+    batch["condition_audio_row_count"] = torch.tensor([2])
+    with pytest.raises(ValueError, match="do not match condition_audio_row_count"):
+        input_engine.prepare_model_inputs(batch, step=0)
+    sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.assert_not_called()

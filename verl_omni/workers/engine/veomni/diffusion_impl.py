@@ -53,7 +53,9 @@ from verl_omni.workers.config import (
     VeOmniDiffusionEngineConfig,
     VeOmniDiffusionOptimizerConfig,
 )
+from verl_omni.workers.engine.diffusion_inputs import get_prompt_embeds, unpad_condition_rows
 from verl_omni.workers.engine.diffusion_loss_inputs import prepare_ppo_loss_data
+from verl_omni.workers.engine.diffusion_train_mode import finish_train_mode
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
 
 logger = logging.getLogger(__file__)
@@ -297,6 +299,8 @@ class VeOmniDiffusionEngine(BaseEngine):
             print_device_mem_info("VRAM usage after building model")
             _reject_veomni_moe_expert_lora(module)
             parallelize_kwargs = {"adapter_path": adapter_path, "is_peft_model": True}
+        else:
+            self._adapter.configure_trainable_params(module, self.model_config)
 
         base = module.get_base_model() if lora_config else module
         self._fp32_modules = self._adapter.veomni_export_fp32_module_names(base)
@@ -418,50 +422,15 @@ class VeOmniDiffusionEngine(BaseEngine):
         ps = self._parallel_state
         return ps.sp_rank == 0 if ps.sp_enabled else True
 
-    @staticmethod
-    def _unpad_nested_embeds(embeds: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        batch_size = embeds.size(0)
-        max_seq_len = max(embeds.offsets().diff())
-        embed_dim = embeds.size(-1)
-        embeds = torch.nested.to_padded_tensor(embeds, padding=0, output_size=(batch_size, max_seq_len, embed_dim))
-        mask = torch.nested.to_padded_tensor(mask, padding=0, output_size=(batch_size, max_seq_len))
-        return embeds, mask
-
-    @staticmethod
-    def _pad_embeds_for_sp(embeds: torch.Tensor, mask: torch.Tensor, sp_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-        seq_len = embeds.size(1)
-        aligned_seq_len = (seq_len + sp_size - 1) // sp_size * sp_size
-        if aligned_seq_len > seq_len:
-            pad_len = aligned_seq_len - seq_len
-            embeds = torch.nn.functional.pad(embeds, (0, 0, 0, pad_len))
-            mask = torch.nn.functional.pad(mask, (0, pad_len))
-        return embeds, mask
-
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
         latents = micro_batch["all_latents"]
         timesteps = micro_batch["all_timesteps"]
-        prompt_embeds = micro_batch["prompt_embeds"]
-        prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
-        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
-        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
         sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
-
-        if prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        prompt_embeds, prompt_embeds_mask = get_prompt_embeds(micro_batch, "prompt_embeds", sp_size)
+        negative_prompt_embeds, negative_prompt_embeds_mask = get_prompt_embeds(
+            micro_batch, "negative_prompt_embeds", sp_size
+        )
+        unpad_condition_rows(micro_batch)
         return prepare_model_inputs(
             module=self.module,
             model_config=self.model_config,
@@ -635,6 +604,18 @@ class VeOmniDiffusionEngine(BaseEngine):
             if optimizer and self.optimizer is not None:
                 offload_optimizer(self.optimizer)
 
+    @contextmanager
+    def _checkpoint_device(self):
+        on_cpu = next(self.module.parameters()).device.type == "cpu"
+        try:
+            if on_cpu:
+                load_model_to_gpu(self.module, get_device_id())
+            yield
+            torch.distributed.barrier()
+        finally:
+            if on_cpu or self._is_offload_param:
+                offload_model_to_cpu(self.module)
+
     def save_checkpoint(
         self,
         local_path: str,
@@ -643,35 +624,24 @@ class VeOmniDiffusionEngine(BaseEngine):
         max_ckpt_to_keep: Optional[int] = None,
         **kwargs,
     ) -> None:
-        origin_module_device = next(self.module.parameters()).device.type
-        if self._is_offload_param or origin_module_device == "cpu":
-            load_model_to_gpu(self.module, get_device_id())
-
-        self.checkpoint_manager.save_checkpoint(
-            local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
-        )
-
-        torch.distributed.barrier()
-        if self._is_offload_param:
-            offload_model_to_cpu(self.module)
+        with self._checkpoint_device():
+            self.checkpoint_manager.save_checkpoint(
+                local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
+            )
         gc.collect()
         aggressive_empty_cache(force_sync=True)
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
-        if self._is_offload_param:
-            load_model_to_gpu(self.module, get_device_id())
-
-        self.checkpoint_manager.load_checkpoint(
-            local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
-        )
-
-        torch.distributed.barrier()
-        if self._is_offload_param:
-            offload_model_to_cpu(self.module)
-        if self._is_offload_optimizer:
-            offload_optimizer(self.optimizer)
+        try:
+            with self._checkpoint_device():
+                self.checkpoint_manager.load_checkpoint(
+                    local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+                )
+        finally:
+            if self._is_offload_optimizer and self.optimizer is not None:
+                offload_optimizer(self.optimizer)
 
     def _get_lora_model_and_config(self, adapter_name: str | None):
         from veomni.lora import is_veomni_lora_model
@@ -706,6 +676,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         from veomni.lora.state_dict import get_lora_state_dict
 
         peft_model, lora_config = self._get_lora_model_and_config(adapter_name)
+        base_model = None
         if base_sync_done:
             params = get_lora_state_dict(peft_model, adapter_name=adapter_name or "default", config=lora_config)
             # vLLM only strips base_model.model at the start of a key; keeping it binds no layers.
@@ -716,11 +687,10 @@ class VeOmniDiffusionEngine(BaseEngine):
                     f"adapter={adapter_name or 'default'!r}; the rollout would keep the previous policy."
                 )
         else:
-            params = {
-                name: param for name, param in peft_model.get_base_model().state_dict().items() if "lora_" not in name
-            }
+            base_model = peft_model.get_base_model()
+            params = {name: param for name, param in base_model.state_dict().items() if "lora_" not in name}
 
-        return params, lora_config.to_peft_dict()
+        return params, lora_config.to_peft_dict(), base_model
 
     def get_per_tensor_param(self, **kwargs):
         """Export rollout weights, leaving offloaded base shards on CPU for adapter-only syncs."""
@@ -731,12 +701,13 @@ class VeOmniDiffusionEngine(BaseEngine):
 
         peft_config_dict = None
         if self._is_lora:
-            params, peft_config_dict = self._lora_per_tensor_param(
+            params, peft_config_dict, base_model = self._lora_per_tensor_param(
                 base_sync_done=base_sync_done,
                 adapter_name=kwargs.get("adapter_name"),
             )
         else:
-            params = self.module.state_dict()
+            base_model = self.module
+            params = base_model.state_dict()
 
         module = getattr(self.module, "_fsdp_wrapped_module", self.module)
 
@@ -745,11 +716,15 @@ class VeOmniDiffusionEngine(BaseEngine):
                 weights = {name.replace(".base_layer.", "."): param for name, param in weights.items()}
             return self._adapter.veomni_export_weight_keys(weights, module)
 
-        fp32_keys = set()
+        fp32_weights = {}
         if self._fp32_modules:
-            projections = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
-            if projections:
-                fp32_keys.update(export_keys(projections))
+            fp32_weights = {k: v for k, v in params.items() if k.rpartition(".")[0] in self._fp32_modules}
+        if base_model is not None:
+            # Only state_dict entries are persistent. Map them in the same namespace as the base weights.
+            for name, buffer in base_model.named_buffers(remove_duplicate=False):
+                if buffer.dtype == torch.float32 and name in params:
+                    fp32_weights[name] = buffer
+        fp32_keys = set(export_keys(fp32_weights)) if fp32_weights else set()
         params = export_keys(params)
 
         if self._is_offload_param:
@@ -819,10 +794,20 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
     def __enter__(self):
         assert isinstance(self.engine, VeOmniDiffusionEngine)
-        super().__enter__()
-        self.engine.module.train()
+        try:
+            super().__enter__()
+            self.engine.module.train()
+            self.engine._adapter.configure_train_mode(self.engine.module)
+        except BaseException as error:
+            # Python skips __exit__ if __enter__ raises. Undo the parent's load.
+            finish_train_mode(self.engine, super().__exit__, (type(error), error, error.__traceback__))
+            raise
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, VeOmniDiffusionEngine)
-        self.engine.optimizer_zero_grad()
-        super().__exit__(exc_type, exc_value, traceback)
+        finish_train_mode(
+            self.engine,
+            super().__exit__,
+            (exc_type, exc_value, traceback),
+            zero_grad=self.zero_grad_on_exit or exc_type is not None,
+        )
