@@ -165,7 +165,7 @@ args=(
 printf '%q ' "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" > "${RUN_DIR}/command.txt"
 printf '\n' >> "${RUN_DIR}/command.txt"
 git rev-parse HEAD > "${RUN_DIR}/commit.txt"
-VLLM_LOGGING_STREAM=ext://sys.stderr "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" \
+VLLM_LOGGING_STREAM=ext://sys.stderr VEOMNI_VERBOSITY=ERROR "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" \
   --cfg job --resolve > "${RUN_DIR}/config.yaml" 2> >(tee "${RUN_DIR}/config.log" >&2)
 # Let CPU regression tests exercise the launcher's exact Hydra composition.
 if [[ ${AVQA_VIDEO_CONFIG_ONLY:-0} == 1 ]]; then

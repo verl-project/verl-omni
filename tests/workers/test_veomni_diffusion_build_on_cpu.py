@@ -21,7 +21,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 
-# The engine imports veomni, which the CPU CI does not install.
+# Optional dependency: skip locally when veomni is not installed.
 pytest.importorskip("veomni")
 import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
 from tests.workers.veomni_lora_helpers import make_veomni_engine
