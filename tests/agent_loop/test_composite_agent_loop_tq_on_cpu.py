@@ -226,11 +226,15 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
     status_tags = []
     started = []
     sibling_finished = []
+    cleared = []
 
     async def fake_kv_put(*, key, partition_id, tag):
         if tag["status"] == "failure":
             assert sibling_finished == ["done"]
         status_tags.append(tag["status"])
+
+    def fake_kv_clear(*, keys, partition_id):
+        cleared.append((list(keys), partition_id))
 
     async def fake_run_agent_loop(self, sampling_params, **kwargs):
         del self, sampling_params, kwargs
@@ -244,6 +248,7 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
 
     await worker._run_prompt(
         {"uid": "p0", "agent_name": "composite_single_turn_agent"},
@@ -258,6 +263,7 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
 
     assert status_tags == ["running", "failure"]
     assert sibling_finished == ["done"]
+    assert cleared == [(["p0_0_0", "p0_1_0"], "train")]
     worker.raise_if_reward_failed()
 
 
@@ -290,6 +296,7 @@ async def test_named_streaming_records_fatal_reward_failure(monkeypatch):
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", lambda **kwargs: None)
 
     await worker._run_prompt(
         {"uid": "p0", "agent_name": "composite_single_turn_agent"},
@@ -349,11 +356,14 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
     )
 
     assert status_tags == ["running", "failure"]
-    assert cleared == [(["p0_0", "p0_1"], "ar")]
+    assert cleared == [
+        (["p0_0_0", "p0_1_0"], "train"),
+        (["p0_0", "p0_1"], "ar"),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_raises_when_ar_clear_fails(monkeypatch):
+async def test_run_prompt_raises_when_failure_clear_fails(monkeypatch):
     worker = _make_worker(monkeypatch)
     status_tags = []
 

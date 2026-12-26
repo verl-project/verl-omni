@@ -94,6 +94,7 @@ def _trainer(*, direct_preference=False, dp_size=1):
     trainer._nonfinite_grad_streak = 0
     trainer._training_watchdog = None
     trainer._is_direct_preference = direct_preference
+    trainer._is_composite = False
     trainer._loss_fn = None
     trainer._has_old_adapter = False
     trainer._teacher_one_step_off = False
