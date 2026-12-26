@@ -39,6 +39,7 @@ SHARED_AGENT_LOOP_MODULES = {
     "diffusion_agent_loop_tq",
     "diffusion_prompt",
     "omni_agent_loop",
+    "prompt_enhancer_agent_loop",
     "single_turn_agent_loop",
     "tool_agent_loop",
     "utils",
@@ -67,6 +68,7 @@ TRAINER_CLASSES = {
     "PolicyGradientDiffusionTrainerV1SeparateAsync",
     "PolicyGradientDiffusionTrainerV1Sync",
     "PolicyGradientRayTrainer",
+    "PromptEnhancerTrainerSync",
 }
 # Only the own-name check skips these entry-point task runners; a new subclass of one still fails VO022.
 TRAINER_NAME_EXEMPT_CLASSES = {
