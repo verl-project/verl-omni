@@ -87,16 +87,21 @@ def _step(value: Any) -> int:
     return int(value)
 
 
+def _resolve_existing(path: Path) -> Path:
+    """Resolve an input path, including on Python versions that raise RuntimeError for symlink loops."""
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve {path}: {exc}") from exc
+
+
 def _relative(root: Path, name: Any) -> Path:
     """Resolve a regular artifact file without symlinks or root escape."""
     _require(type(name) is str and bool(name), "artifact path must be a nonempty relative string")
     raw = Path(name)
     _require(not raw.is_absolute() and ".." not in raw.parts and raw.as_posix() == name, "invalid relative path")
     path = root / raw
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError as exc:
-        raise ValueError(f"artifact path missing: {name}") from exc
+    resolved = _resolve_existing(path)
     _require(path == resolved and resolved.is_relative_to(root), f"artifact path escapes root or uses symlink: {name}")
     _require(stat.S_ISREG(path.stat().st_mode), f"artifact is not a regular file: {name}")
     return path
