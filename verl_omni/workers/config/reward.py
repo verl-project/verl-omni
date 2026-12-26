@@ -222,14 +222,18 @@ class StreamingRewardConfig(BaseConfig):
     timeout: float | None = None
     # Optional generated fields sent to named groups; media fields are always retained. Null keeps all fields.
     extra_fields: list[str] | None = None
+    # Per-term overrides for named streaming. Undeclared scorers inherit extra_fields.
+    extra_fields_by_scorer: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.extra_fields is not None and (
-            not isinstance(self.extra_fields, list)
-            or any(not isinstance(key, str) or not key for key in self.extra_fields)
-            or len(set(self.extra_fields)) != len(self.extra_fields)
-        ):
-            raise ValueError("reward.streaming.extra_fields must be a list of distinct non-empty strings or null")
+        if not isinstance(self.extra_fields_by_scorer, dict):
+            raise ValueError("reward.streaming.extra_fields_by_scorer must map scorer names to field lists")
+        if self.extra_fields is not None:
+            _validate_extra_fields(self.extra_fields, "reward.streaming.extra_fields")
+        for name, keys in self.extra_fields_by_scorer.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("reward.streaming.extra_fields_by_scorer requires non-empty scorer names")
+            _validate_extra_fields(keys, f"reward.streaming.extra_fields_by_scorer.{name}")
         if self.enabled is not None and not isinstance(self.enabled, bool):
             raise ValueError("reward.streaming.enabled must be a boolean or null")
         _validate_positive_int(self.max_inflight, "reward.streaming.max_inflight")
@@ -240,6 +244,15 @@ class StreamingRewardConfig(BaseConfig):
             or self.timeout <= 0
         ):
             raise ValueError("reward.streaming.timeout must be a finite positive number or null")
+
+
+def _validate_extra_fields(keys: list[str], path: str) -> None:
+    if (
+        not isinstance(keys, list)
+        or any(not isinstance(key, str) or not key for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        raise ValueError(f"{path} must be a list of distinct non-empty strings")
 
 
 def get_streaming_reward_config(config) -> StreamingRewardConfig:
@@ -745,7 +758,14 @@ def _streaming_blocker(config, models) -> str | None:
 
 def named_streaming_enabled(config) -> bool:
     """Resolve auto mode conservatively and reject incompatible explicit requests."""
-    enabled = get_streaming_reward_config(config).enabled
+    streaming = get_streaming_reward_config(config)
+    if streaming.extra_fields_by_scorer:
+        reward = config["reward"]
+        terms = reward.get("reward_functions") or reward.get("scorers") or {}
+        unknown = streaming.extra_fields_by_scorer.keys() - terms.keys()
+        if unknown:
+            raise ValueError(f"reward.streaming.extra_fields_by_scorer references unknown scorers: {sorted(unknown)}")
+    enabled = streaming.enabled
     if enabled is False:
         return False
     models = get_reward_model_entries(config)
