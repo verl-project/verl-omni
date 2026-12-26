@@ -51,6 +51,7 @@ jobs:
       run: ${{ steps.resolve-groups.outputs.run }}
       groups: ${{ steps.resolve-groups.outputs.groups }}
       jobs: ${{ steps.resolve-groups.outputs.jobs }}
+      runner: ${{ steps.resolve-groups.outputs.runner }}
     steps:
       - name: Recheck live PR state and NPU labels
         id: check-live-pr
@@ -103,8 +104,16 @@ jobs:
           if not groups:
               raise SystemExit("No NPU smoke groups selected.")
 
+          runner = "linux-aarch64-a2b4-8"
+          if (
+              os.environ["EVENT_NAME"] == "pull_request"
+              and os.environ.get("GITHUB_HEAD_REF") == "codex/npu-a2b1-a2b3-smoke"
+          ):
+              runner = "linux-aarch64-a2-8"
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write("run=true\n")
+              output.write(f"runner={runner}\n")
               output.write(f"groups={json.dumps(groups)}\n")
               jobs = ["shard-0", "shard-1"] if len(groups) == 2 else groups
               output.write(f"jobs={json.dumps(jobs)}\n")
@@ -120,7 +129,7 @@ jobs:
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: linux-aarch64-a2b4-8
+    runs-on: ${{ needs.resolve_groups.outputs.runner }}
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -154,6 +163,28 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
+      - name: Record the mixed A2 allocation
+        if: needs.resolve_groups.outputs.runner == 'linux-aarch64-a2-8'
+        shell: bash
+        env:
+          NPU_SMOKE_JOB: ${{ matrix.group }}
+        run: |
+          mkdir -p logs/npu_smoke
+          python3 - <<'PY' | tee "$GITHUB_STEP_SUMMARY" logs/npu_smoke/allocation.txt
+          import os
+          import re
+
+          import torch_npu
+
+          count = torch_npu.npu.device_count()
+          model = torch_npu.npu.get_device_name(0) if count else "none"
+          print(
+              f"{os.environ['NPU_SMOKE_JOB']} · attempt {os.environ['GITHUB_RUN_ATTEMPT']} · "
+              f"{count} visible NPUs · device 0: {model}"
+          )
+          if count != 8 or not re.search(r"910B[1-4](?!\d)", model.upper()):
+              raise SystemExit("Expected eight visible NPUs and an A2 device model")
+          PY
       - name: Prepare NPU image-edit dependency
         if: matrix.group != 'core'
         shell: bash

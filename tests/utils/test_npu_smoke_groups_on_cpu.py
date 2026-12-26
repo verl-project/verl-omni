@@ -347,18 +347,25 @@ def test_empty_shard_is_not_reported_as_a_pass(shell_runtime):
         ("pull_request", ["unrelated"], [], []),
     ],
 )
-def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, labels, groups, jobs):
+@pytest.mark.parametrize(
+    "head_ref,pr_runner",
+    [("codex/npu-a2b1-a2b3-smoke", "linux-aarch64-a2-8"), ("other", "linux-aarch64-a2b4-8")],
+)
+def test_workflow_label_resolution_retains_single_group_runs(
+    tmp_path, event, labels, groups, jobs, head_ref, pr_runner
+):
     """Execute the workflow's actual resolver, including label unions and rejected inputs."""
     import yaml
 
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/npu_smoke.yml").read_text())
     # Companion model-preparation steps use the stable matrix.group interface.
-    assert workflow["jobs"]["npu_smoke"]["strategy"]["matrix"] == {
-        "group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}"
-    }
+    smoke = workflow["jobs"]["npu_smoke"]
+    assert smoke["strategy"]["matrix"] == {"group": "${{ fromJSON(needs.resolve_groups.outputs.jobs) }}"}
+    assert smoke["runs-on"] == "${{ needs.resolve_groups.outputs.runner }}"
     step = next(s for s in workflow["jobs"]["resolve_groups"]["steps"] if s.get("id") == "resolve-groups")
     output = tmp_path / "github-output"
     env = dict(os.environ, EVENT_NAME=event, PR_LABELS=json.dumps(labels), GITHUB_OUTPUT=str(output))
+    env["GITHUB_HEAD_REF"] = head_ref
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=10
     )
@@ -368,6 +375,7 @@ def test_workflow_label_resolution_retains_single_group_runs(tmp_path, event, la
         assert values["run"] == "true"
         assert json.loads(values["groups"]) == groups
         assert json.loads(values["jobs"]) == jobs
+        assert values["runner"] == (pr_runner if event == "pull_request" else "linux-aarch64-a2b4-8")
 
 
 def test_parallel_runner_dumps_failed_logs_and_ignores_stale_summaries(shell_runtime):
