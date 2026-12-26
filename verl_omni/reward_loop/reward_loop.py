@@ -157,6 +157,20 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         self.native_reward_executors = {name: NativeFSDPExecutor(self._replica, specs[name].executor_config["model"])}
         self.reward_manager.set_reward_executors({}, self.native_reward_executors)
 
+    async def compute_score_batch(self, data: DataProto) -> list[dict]:
+        from verl_omni.utils.reward_score.image_preference_utils import SingleImageRequiredError
+
+        from .native_fsdp import NativeFSDPRequestError
+
+        try:
+            return await super().compute_score_batch(data)
+        except RuntimeError as error:
+            if not self._replica._closed and isinstance(
+                error.__cause__, NativeFSDPRequestError | SingleImageRequiredError
+            ):
+                raise NativeFSDPRequestError(str(error)) from error
+            raise
+
     def ready(self):
         """Acknowledge successful facade construction."""
         return self._replica.worker_group.world_size
@@ -416,22 +430,42 @@ class OmniRewardLoopManager(RewardLoopManager):
         validate_executor_config(model.executor)
         processor_path = resolve_processor_path(model)
         owner = self.multi_reward_model_manager.models[model.name]
+        facade = ray.remote(OmniFSDPRewardLoopWorker)
+        placement = model.placement
+        if placement.is_cpu:
+            context = ray.get_runtime_context()
+            node_id = context.get_node_id()
+            node = next(node for node in ray.nodes() if node["Alive"] and node["NodeID"] == node_id)
+            controller_cpus = context.get_assigned_resources().get("CPU", 0) if context.get_actor_id() else 0
+            capacity = node["Resources"].get("CPU", 0) - controller_cpus
+            facade_cpus = 1
+            required = sum(len(group) * placement.cpus_per_worker + facade_cpus for group in placement.replica_groups)
+            if required > capacity:
+                raise ValueError(
+                    f"FSDP reward model {model.name!r} requires {required} CPUs on the controller node "
+                    f"for ranks and scoring workers, but only {capacity:g} remain after reserving "
+                    f"{controller_cpus:g} for the controller"
+                )
+            strategy = ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
+            facade = facade.options(num_cpus=facade_cpus, scheduling_strategy=strategy)
         workers = []
         try:
-            for indices in model.placement.replica_groups:
-                replica = build_replica(
-                    self.multi_reward_model_manager.resource_pool,
-                    model.model_path,
-                    processor_path,
-                    timeout=model.fsdp.timeout,
-                    collective_timeout=model.fsdp.collective_timeout,
-                    bundle_indices=indices,
-                    executor_model=model.executor.model,
-                )
-                owner.bind_rank_workers(replica.worker_group.workers)
-                worker = ray.remote(OmniFSDPRewardLoopWorker).remote(
-                    config, {model.name: spec}, replica.worker_group.workers, processor_path, model.fsdp.timeout
-                )
+            for indices in placement.replica_groups:
+                if placement.is_cpu:
+                    ranks = owner.build_cpu_ranks(model, strategy)
+                else:
+                    replica = build_replica(
+                        self.multi_reward_model_manager.resource_pool,
+                        model.model_path,
+                        processor_path,
+                        timeout=model.fsdp.timeout,
+                        collective_timeout=model.fsdp.collective_timeout,
+                        bundle_indices=indices,
+                        executor_model=model.executor.model,
+                    )
+                    ranks = replica.worker_group.workers
+                    owner.bind_rank_workers(ranks)
+                worker = facade.remote(config, {model.name: spec}, ranks, processor_path, model.fsdp.timeout)
                 workers.append(worker)
                 owner.bind_workers(workers)
                 ray.get(worker.ready.remote(), timeout=model.fsdp.timeout)

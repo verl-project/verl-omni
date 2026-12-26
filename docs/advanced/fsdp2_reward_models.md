@@ -1,16 +1,16 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 12/21/2026.
+Last updated: 12/24/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
-It explains how a frozen reward model spans two GPUs within the existing named native reward interface.
+It explains how a frozen reward model spans two ranks within the existing named native reward interface.
 For scorer configuration and the inference/scoring contract, see [Named Reward Models](../algo/named_reward_models.md).
 
 ## Supported deployment
 
-The adapters support frozen PickScore and CLIPScore with float32 inference, one node and one dedicated GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
+Frozen PickScore and CLIPScore use float32 inference with synchronous V1 diffusion training,
+one scoring facade per replica and required reward terms. GPU ranks require a dedicated single-node reward pool.
 Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
@@ -60,6 +60,13 @@ For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` 
 The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
 `scale_factor * max(cosine, 0)`, with a default scale of 2.5.
 
+For CPU reward inference, set `placement.resource: cpu`, keep `replica_groups` and omit `num_replicas`.
+Each pair starts two Gloo ranks on the controller node. The integers label ranks and do not pin CPU cores.
+Each CPU replica reserves `cpus_per_worker` logical CPUs per rank (default 1) and one CPU for preprocessing and
+scoring on the controller node. Two replicas with `cpus_per_worker: 2` need ten Ray CPUs for rewards.
+The V1 controller reserves one more CPU on the same node. Allow at least eleven CPUs before accounting for
+other workloads. No reward GPU pool is needed.
+
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or
 legacy trainer and before allocating actors.
@@ -104,8 +111,18 @@ Trainer finalization closes reward resources and the transfer queue on both succ
 ## Validation
 
 The CPU regressions in `tests/reward_loop/test_native_fsdp_integration_on_cpu.py` cover configuration,
-construction rollback, cancellation and shutdown without starting Ray or loading model weights.
-GPU parity, fault-injection and end-to-end training evidence are recorded in
+construction rollback, cancellation and shutdown. Run the Ray startup test separately without model weights.
+
+```bash
+python -m pytest -q tests/reward_loop/test_native_fsdp.py -k cpu_rank_startup
+```
+
+The opt-in `tests/reward_loop/test_native_fsdp.py` compares raw features and scores against an unsharded model,
+checks reload and verifies cleanup after rank loss. Set `FSDP_CLIPSCORE_MODEL` to a local CLIP checkpoint,
+or set both `FSDP_PICKSCORE_MODEL` and `FSDP_PICKSCORE_PROCESSOR`. Expose two or four GPUs and run
+`python -m pytest tests/reward_loop/test_native_fsdp.py -k accelerator`. Hide GPUs and use `-k cpu` for two Gloo pairs.
+
+The original PickScore training and fault-injection results are recorded in
 [PR #855](https://github.com/verl-project/verl-omni/pull/855).
 
 Run the CPU regressions from the repository root:
