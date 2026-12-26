@@ -83,6 +83,7 @@ GROUP_PATTERNS = {
         "verl_omni/workers/omni_engine_workers.py",
         "verl_omni/pipelines/qwen3_omni/**",
         "verl_omni/models/transformers/qwen3_omni.py",
+        "verl_omni/models/vllm_omni/**",
         "verl_omni/pipelines/minicpm/**",
         "verl_omni/pipelines/model_base.py",
         "tests/pipelines/test_qwen3_omni_veomni*",

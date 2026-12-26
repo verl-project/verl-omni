@@ -1207,7 +1207,7 @@ def test_ar_strategy_merges_true_on_policy_extras_only_when_enabled(monkeypatch,
     deploy = yaml.safe_load(Path(engine_kwargs["deploy-config"]).read_text(encoding="utf-8"))
     expected = {"model_arch": "Qwen3OmniMoeThinkerForConditionalGeneration"}
     if true_on_policy:
-        expected["additional_config"] = {"hf_numerics": True}
+        expected = {"model_arch": "TrueOnPolicyQwen3OmniMoeThinker", "additional_config": {"hf_numerics": True}}
     assert deploy["stages"][0]["engine_extras"] == expected
     server._temp_deploy_ctx.cleanup()
 
