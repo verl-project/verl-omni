@@ -51,6 +51,11 @@ missing = masks["ASCEND_RT_VISIBLE_DEVICES"] - masks["ASCEND_VISIBLE_DEVICES"]
 if missing:
     raise SystemExit(f"ASCEND_VISIBLE_DEVICES does not cover runtime NPU IDs: {sorted(missing)}")
 
+if os.environ.get("NPU_E2E_SKIP_DEVICE_COUNT_CHECK") == "1":
+    # The RayJob head pod runs this driver with no NPUs; preflight_npu_multinode.py checks every worker node.
+    print(f"NPU e2e: device-count check skipped; expecting {expected} NPUs per node")
+    raise SystemExit(0)
+
 import torch
 import torch_npu  # noqa: F401
 
