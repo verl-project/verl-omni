@@ -24,6 +24,8 @@ import asyncio
 import logging
 import sys
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
@@ -307,6 +309,10 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         finally:
             self._cleanup_active_profiling()
 
+    @contextmanager
+    def _old_log_prob_weight_context(self) -> Iterator[None]:
+        yield
+
     def _compute_old_log_prob(self, batch: Any, metrics: dict[str, Any]) -> Any:
         """Compute old log probabilities and rollout diagnostics from one queue read."""
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
@@ -321,8 +327,9 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
-        output = self.actor_rollout_wg.compute_log_prob(batch)
-        assert len(output) == len(batch)
+        with self._old_log_prob_weight_context():
+            output = self.actor_rollout_wg.compute_log_prob(batch)
+            assert len(output) == len(batch)
 
         data = tq.kv_batch_get(
             keys=batch.keys,

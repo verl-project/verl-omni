@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any
 
@@ -94,6 +96,30 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             and not engine.dynamic_context_parallel
             and engine.router_replay.mode != "R2"  # The old-policy RPC records the routes for R2.
         )
+
+    @contextmanager
+    def _old_log_prob_weight_context(self) -> Iterator[None]:
+        snapshot_id = self.local_trigger_step
+        if snapshot_id == 0:
+            if self.parameter_sync_step <= 1:
+                yield
+                return
+
+            self.actor_rollout_wg.save_model_to_cpu(0)
+            try:
+                yield
+            except BaseException:
+                self.actor_rollout_wg.clear_cpu_model(0)
+                raise
+            return
+
+        self.actor_rollout_wg.save_model_to_cpu(snapshot_id)
+        try:
+            self.actor_rollout_wg.restore_model_from_cpu(0)
+            yield
+        finally:
+            self.actor_rollout_wg.restore_model_from_cpu(snapshot_id)
+            self.actor_rollout_wg.clear_cpu_model(snapshot_id)
 
     def _compute_old_log_prob(self, batch, metrics):
         if self.config.trainer.get("reuse_proximal_anchor", False):
