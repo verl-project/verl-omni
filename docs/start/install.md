@@ -1,6 +1,6 @@
 # Installation
 
-Last updated: 12/16/2026
+Last updated: 12/27/2026
 
 For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -98,6 +98,17 @@ On older GPUs, prefer FA2 over the FA3 default — both use the same `kernels` H
 actor_rollout_ref.model.attn_backend=flash_varlen_hub
 actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_HUB
 ```
+
+### cuDNN attention
+
+`native` / `TORCH_SDPA` leaves the kernel choice to PyTorch. With the pinned vLLM that choice excludes cuDNN: importing vLLM turns cuDNN attention off for the whole process ([vllm#74787](https://github.com/vllm-project/vllm/issues/74787)), and the training workers import vLLM too. To use cuDNN, select it on both sides:
+
+```bash
+actor_rollout_ref.model.attn_backend=_native_cudnn
+actor_rollout_ref.rollout.rollout_attn_backend=CUDNN_ATTN
+```
+
+Both backends enable cuDNN only around their own attention calls, so vLLM's setting stays unchanged. There is no fallback: a shape that cuDNN cannot run, such as a key/value length of 1, raises an error.
 
 ### Flash Attention 2 (omni trainer)
 

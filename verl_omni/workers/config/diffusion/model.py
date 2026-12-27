@@ -243,7 +243,7 @@ class DiffusionModelConfig(BaseConfig):
 
         import_external_libs(self.external_lib)
 
-        valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
+        valid_backends = {"native", "_native_cudnn", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
         if self.attn_backend not in valid_backends:
             raise ValueError(f"Invalid attn_backend: {self.attn_backend}. Must be one of {sorted(valid_backends)}")
 
