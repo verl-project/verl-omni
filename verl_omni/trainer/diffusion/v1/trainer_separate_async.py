@@ -175,6 +175,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self._step_wait_samples = 0
         self._sample_start = time.perf_counter()
         self._step_threshold = 0
+        self._skip_next_shortfall_count = False
         self._wait_seconds = 0.0
         self._wait_samples = 0
         self._to_rollout_costs: deque[float] = deque(maxlen=config.switch_cost_window_size)
@@ -373,6 +374,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self._step_sample_wait_seconds = 0.0
         self._step_wait_samples = 0
         self._step_threshold = 0
+        self._skip_next_shortfall_count = False
         if self.hybrid_rollout_config.enable_switch:
             self.timing_raw["switch_wait"] = 0.0
         if self.current_mode != HybridEngineMode.ROLLOUT:
@@ -385,6 +387,8 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
         if sampleable_count >= self._step_threshold:
             self._timed_switch_to_trainer()
+            # The threshold covers at least one mini-batch. Sampling still polls for the actual keys.
+            self._skip_next_shortfall_count = True
 
     def _timed_switch_to_trainer(self) -> None:
         """Switch Hybrid back to training and record the full remove/abort/sleep cost."""
@@ -395,10 +399,11 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             self._to_trainer_costs.append(time.perf_counter() - switch_start)
 
     def on_sample_begin(self):
-        if self.hybrid_rollout_config.enable_switch:
+        if self.hybrid_rollout_config.enable_switch and not self._skip_next_shortfall_count:
             sampleable = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
             mini_batch_size = self.config.data.train_batch_size // self.parameter_sync_step
             self._step_wait_samples += max(0, mini_batch_size - sampleable)
+        self._skip_next_shortfall_count = False
         self._sample_start = time.perf_counter()
 
     def on_sample_end(self):
@@ -421,6 +426,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
                 self.global_steps, "train", self._step_threshold
             )
         self._timed_switch_to_trainer()
+        self._skip_next_shortfall_count = True
         return eviction_metrics
 
     def _switch_threshold(self) -> int:

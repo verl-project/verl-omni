@@ -513,6 +513,50 @@ def test_step_begin_reclaims_hybrid_before_submission_when_inventory_is_ready():
     assert trainer._wait_for_sampleable_and_switch() == {}
 
 
+@pytest.mark.parametrize("initial_count", [0, 16])
+def test_reclaim_covers_only_the_first_sample(initial_count):
+    trainer = _trainer(sampleable_count=initial_count)
+    replay = trainer.replay_buffer
+    trainer._add_batch_to_generate = lambda: None
+
+    trainer.on_step_begin()
+    replay.sampleable_count = 16
+    trainer.prepare_step()
+    assert replay.wait_calls == ([16] if initial_count == 0 else [])
+
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    assert replay.count_calls == 1
+    assert trainer._step_wait_samples == 0
+
+    # Teacher warm-up can sample twice within the same local trigger.
+    replay.sampleable_count = 3
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    assert replay.count_calls == 2
+    assert trainer._step_wait_samples == 13
+
+
+def test_switch_without_a_sampleability_check_still_counts_the_shortfall():
+    trainer = _trainer(sampleable_count=5)
+    trainer._timed_switch_to_trainer()
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    assert trainer._step_wait_samples == 11
+
+
+def test_step_without_reclaim_counts_first_sample_even_after_an_interrupted_step():
+    trainer = _trainer(sampleable_count=16)
+    trainer.on_step_begin()
+    assert trainer.current_mode == HybridEngineMode.TRAINER
+
+    trainer.replay_buffer.sampleable_count = 5
+    trainer.on_step_begin()
+    trainer.on_sample_begin()
+    trainer.on_sample_end()
+    assert trainer._step_wait_samples == 11
+
+
 def test_wait_for_sampleable_is_a_noop_once_the_engine_is_training():
     trainer = _trainer()
     trainer.current_mode = HybridEngineMode.TRAINER
