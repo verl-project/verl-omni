@@ -57,8 +57,8 @@ vLLM-Omni Async Server
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 The async server adapters wire the
-:class:`verl.workers.rollout.vllm_rollout.vllm_async_server.vLLMHttpServer` and
-:class:`verl.workers.rollout.vllm_rollout.vllm_async_server.vLLMReplica`
+:class:`verl.workers.rollout.vllm.vllm_async_server.vLLMHttpServer` and
+:class:`verl.workers.rollout.vllm.vllm_async_server.vLLMReplica`
 classes to vLLM-Omni's diffusion-aware backend:
 
 * ``verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server.vLLMOmniHttpServer``:

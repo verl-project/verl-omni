@@ -37,8 +37,8 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from PIL import Image
-from verl.tools.function_tool import function_tool
-from verl.tools.schemas import ToolResponse
+from verl.experimental.agent_loop.tools.function_tool import function_tool
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
 
 from verl_omni.tools.trajectory import (
     count_live_generate_artifacts_for_active_rollout,

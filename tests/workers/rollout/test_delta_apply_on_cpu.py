@@ -33,7 +33,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from verl.checkpoint_engine.delta_sync.encode import DeltaParam, checksum
-from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
 import verl_omni.workers.rollout.base  # noqa: F401  -- rollout class registration side effect
 from verl_omni.workers.config.diffusion import DiffusionModelConfig
@@ -484,7 +484,7 @@ def test_registry_keeps_verl_server_adapter():
     """The delta wire rides verl's stock named_tensors bucketed channel; the omni
     subclass inherits the weight sender and server-handle setup."""
     from verl.workers.rollout.base import get_rollout_class
-    from verl.workers.rollout.vllm_rollout.vllm_rollout import ServerAdapter
+    from verl.workers.rollout.vllm.vllm_rollout import ServerAdapter
 
     adapter_class = get_rollout_class("vllm_omni", "async")
     assert issubclass(adapter_class, ServerAdapter)

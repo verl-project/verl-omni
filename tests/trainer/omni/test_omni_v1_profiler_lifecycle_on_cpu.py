@@ -105,7 +105,6 @@ def test_separate_async_leaves_rollout_to_step_end() -> None:
     trainer = _trainer(OmniPPOTrainerSeparateAsync)
     trainer.trainer_mode = "omni_separate_async"
     trainer.hybrid_rollout_config = SimpleNamespace(enable_switch=False)
-    trainer.standalone_server_manager = Mock()
     trainer.standalone_checkpoint_manager = Mock()
     trainer.standalone_checkpoint_manager.update_weights.return_value = {}
     trainer.timing_raw = {}
@@ -115,13 +114,12 @@ def test_separate_async_leaves_rollout_to_step_end() -> None:
     for group in groups:
         group.start_profile.assert_called_once()
         group.stop_profile.assert_not_called()
-    for manager in (trainer.llm_server_manager, trainer.standalone_server_manager):
-        assert manager.mock_calls == [call.start_profile(), call.stop_profile()]
+    # One rollout-manager actor owns the standalone pool as well.
+    assert trainer.llm_server_manager.mock_calls == [call.start_profile(), call.stop_profile()]
     trainer._stop_profiling()
     for group in groups:
         group.stop_profile.assert_called_once_with(run_command=False)
-    for manager in (trainer.llm_server_manager, trainer.standalone_server_manager):
-        manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failure", ["start", "step", "stop"])

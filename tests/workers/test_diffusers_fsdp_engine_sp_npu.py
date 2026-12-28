@@ -38,7 +38,7 @@ def test_diffusers_fsdp_engine_sp_npu(strategy, monkeypatch):
     import ray
     import torch
     import torch_npu  # noqa: F401
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from tests.workers.test_diffusers_fsdp_engine import (
         _create_sp_compatible_model,

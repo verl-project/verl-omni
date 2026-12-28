@@ -17,11 +17,13 @@ import copy
 import os
 import sys
 import types
+from types import SimpleNamespace
 
 import pytest
 import verl.trainer.ppo.utils as upstream_ppo_utils
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from verl.checkpoint_engine import RolloutPoolHandle
 from verl.trainer.ppo.utils import Role
 
 from verl_omni.trainer import main_diffusion
@@ -204,17 +206,18 @@ def test_task_runner_maps_separate_actor_ref_and_reward_to_global_pool(monkeypat
 
 
 @pytest.mark.parametrize(
-    ("separate", "expected_worker_group", "expected_pool", "expected_sleep_count"),
+    ("separate", "expected_pool", "expected_sleep_count"),
     [
-        (False, "actor_wg", "actor_pool", 1),
-        (True, None, None, 0),
+        (False, "hybrid", 1),
+        (True, "standalone", 0),
     ],
 )
 def test_rollout_stack_selects_manager_arguments_and_sleep(
-    monkeypatch, separate_config, separate, expected_worker_group, expected_pool, expected_sleep_count
+    monkeypatch, separate_config, separate, expected_pool, expected_sleep_count
 ):
     events = []
-    replicas = [object()]
+    pool_calls = []
+    clients = []
 
     class FakeRewardLoopManager:
         def __init__(self, **kwargs):
@@ -222,16 +225,26 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
             self.reward_loop_workers = []
 
     class FakeLLMServerManager:
+        HYBRID_POOL = "hybrid"
+        STANDALONE_POOL = "standalone"
+
         @classmethod
         def create(cls, **kwargs):
             events.append(("llm", kwargs))
             return cls()
 
-        def get_client(self):
+        @classmethod
+        def build_client(cls, manager, config):
+            clients.append((manager, config))
             return "client"
 
-        def get_replicas(self):
-            return replicas
+        def __init__(self):
+            self.init_hybrid_pool = SimpleNamespace(
+                remote=lambda **kwargs: pool_calls.append(("init_hybrid_pool", kwargs))
+            )
+            self.init_standalone_pool = SimpleNamespace(
+                remote=lambda **kwargs: pool_calls.append(("init_standalone_pool", kwargs))
+            )
 
     class FakeAgentLoopManager:
         @classmethod
@@ -254,6 +267,7 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
     monkeypatch.setattr(ray_diffusion_trainer, "CheckpointEngineManager", FakeCheckpointManager)
     monkeypatch.setattr(ray_diffusion_trainer, "load_class_from_fqn", lambda *_args: FakeAgentLoopManager)
     monkeypatch.setattr(ray_diffusion_trainer, "omega_conf_to_dataclass", lambda value: value)
+    monkeypatch.setattr(ray_diffusion_trainer.ray, "get", lambda value, **kwargs: value)
 
     config = copy.deepcopy(separate_config) if separate else _compose_config()
     OmegaConf.update(
@@ -266,12 +280,23 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
     trainer.config = config
     trainer.separate = separate
     trainer.use_rm = False
-    trainer.actor_rollout_wg = "actor_wg"
+    trainer.actor_rollout_wg = SimpleNamespace(workers=["w0", "w1"])
 
     trainer._init_online_rollout_stack("actor_pool")
 
     assert [event[0] for event in events[:4]] == ["reward", "llm", "agent", "checkpoint"]
-    assert events[1][1]["worker_group"] == expected_worker_group
-    assert events[1][1]["rollout_resource_pool"] == expected_pool
+    assert events[1][1] == {"config": config}
+    assert clients == [(trainer.llm_server_manager, config)]
+    assert events[2][1]["llm_client"] == "client"
+    # create() launches no replica: the pool is requested explicitly on the manager actor.
+    expected_pool_calls = (
+        [("init_standalone_pool", {"config": config})]
+        if separate
+        else [("init_hybrid_pool", {"worker_handles": ["w0", "w1"], "rollout_resource_pool": "actor_pool"})]
+    )
+    assert pool_calls == expected_pool_calls
+    rollout = events[3][1]["rollout"]
+    assert isinstance(rollout, RolloutPoolHandle)
+    assert rollout.name == expected_pool
+    assert rollout._manager is trainer.llm_server_manager
     assert trainer.checkpoint_manager.sleep_count == expected_sleep_count
-    assert events[3][1]["replicas"] is replicas

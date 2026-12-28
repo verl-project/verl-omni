@@ -29,7 +29,7 @@ export RAY_DEDUP_LOGS=0
 
 python3 - <<'PY'
 import torch
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 device = get_device_name()
 print(f"PyTorch {torch.__version__}, CUDA build {torch.version.cuda}, device {device}", flush=True)
