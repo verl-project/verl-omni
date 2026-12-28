@@ -42,6 +42,7 @@ from . import (
     sd3_dpo,
     sd3_flow_grpo,
     sd3_tdm,
+    vidu_s3_diffusion_nft,
     wan22_dance_grpo,
 )
 from .bagel_flow_grpo import *  # noqa: F401, F403
@@ -105,3 +106,4 @@ __all__ += list(cosmos3_flow_grpo.__all__)
 __all__ += list(flux_dance_grpo.__all__)
 __all__ += list(diffusers_generic.__all__)
 __all__ += list(sd3_tdm.__all__)
+__all__ += ["vidu_s3_diffusion_nft"]
