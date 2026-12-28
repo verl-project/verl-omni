@@ -31,21 +31,7 @@ def builder():
     return module
 
 
-_OFFLINE_RUNTIME_FILES = (
-    "tokenizer/tokenizer_config.json",
-    "tokenizer/chat_template.jinja",
-    "processor/config.json",
-    "processor/processor_config.json",
-    "processor/tokenizer_config.json",
-    "processor/chat_template.jinja",
-    "video_vae/tiny_h3_video_vae.py",
-    "video_vae/tiny_video_vae.pt",
-    "audio_vae/tiny_h3_audio_vae.py",
-    "audio_vae/tiny_audio_vae.pt",
-)
-
-
-def _write_checkpoint(output: Path, format_version: int, *, offline: bool = False) -> None:
+def _write_checkpoint(output: Path, format_version: int) -> None:
     for variant in ("", "FL2VA", "Ref2VA"):
         base = output / variant if variant else output
         for rel in ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors"):
@@ -64,10 +50,6 @@ def _write_checkpoint(output: Path, format_version: int, *, offline: bool = Fals
             for part in ("video_vae/config.json", "audio_vae/config.json"):
                 (base / part).parent.mkdir(parents=True, exist_ok=True)
                 (base / part).write_text("{}")
-            if offline:
-                for part in _OFFLINE_RUNTIME_FILES:
-                    (base / part).parent.mkdir(parents=True, exist_ok=True)
-                    (base / part).write_text("{}")
     (output / "tiny_checkpoint.json").write_text(json.dumps({"format_version": format_version}))
 
 
