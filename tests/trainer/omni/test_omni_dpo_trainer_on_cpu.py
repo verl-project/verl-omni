@@ -158,6 +158,18 @@ def test_dpo_resume_preserves_batch_order(tmp_path: Path, step: int, group_by_mo
     assert resumed == uninterrupted[step:]
 
 
+def test_dpo_resume_rejects_missing_iterator_flag_at_epoch_boundary(tmp_path: Path) -> None:
+    _run_dpo_batches(tmp_path, total_training_steps=5)
+    checkpoint = tmp_path / "global_step_5"
+    state_path = checkpoint / "data.pt"
+    state = torch.load(state_path, weights_only=False)
+    del state["_iterator_finished"]
+    torch.save(state, state_path)
+
+    with pytest.raises(KeyError, match="_iterator_finished"):
+        _run_dpo_batches(tmp_path, resume_from=checkpoint)
+
+
 @pytest.mark.parametrize(
     "step,limit",
     [(3, 3), (5, 5), (5, 4)],

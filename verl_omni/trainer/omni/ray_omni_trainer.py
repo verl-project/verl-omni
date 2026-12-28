@@ -408,6 +408,8 @@ class OmniDirectPreferenceRayTrainer:
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             if self.global_steps > 0 and self.global_steps % len(self.train_dataloader) == 0:
+                if "_iterator_finished" not in dataloader_state_dict:
+                    raise KeyError("Missing _iterator_finished in DataLoader state")
                 # The final batch can be checkpointed before TorchData observes StopIteration.
                 dataloader_state_dict["_iterator_finished"] = True
             self.train_dataloader.load_state_dict(dataloader_state_dict)
