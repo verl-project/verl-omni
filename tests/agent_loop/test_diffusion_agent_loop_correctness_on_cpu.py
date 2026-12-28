@@ -463,12 +463,6 @@ async def test_grouped_seeds(monkeypatch, base_seed):
     assert requests[-1] == {"seed": 7}
 
 
-@pytest.mark.parametrize("size", [0, 1, 2.0, 5, 25])
-def test_invalid_group_size(size):
-    with pytest.raises(ValueError, match="seed_group_size"):
-        DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=size)
-
-
 @pytest.mark.asyncio
 async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""

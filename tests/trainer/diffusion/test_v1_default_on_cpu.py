@@ -49,8 +49,8 @@ def test_seed_group_mode(monkeypatch, mode):
     rollout = "actor_rollout_ref.rollout"
     config = compose_diffusion_config(
         [
-            f"{rollout}.n=6",
-            f"{rollout}.seed_group_size=3",
+            f"{rollout}.n=2",
+            f"{rollout}.seed_group_size=2",
             f"{rollout}.algo.sde_window_seed=7",
             f"+{rollout}.pipeline.output_type=image",
         ]
@@ -77,20 +77,29 @@ def test_seed_group_mode(monkeypatch, mode):
         validate_config(config)
 
 
+@pytest.mark.parametrize("size", [0, 1, 2, 3.0, 10])
+def test_invalid_group_size(monkeypatch, size):
+    config = compose_diffusion_config(["actor_rollout_ref.rollout.n=9"])
+    config.actor_rollout_ref.rollout.seed_group_size = size
+    monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+    with pytest.raises(ValueError, match="seed_group_size must be"):
+        validate_config(config)
+
+
 @pytest.mark.parametrize(
-    ("prefix", "field", "value"),
+    ("override", "field"),
     [
-        ("", "algo.noise_level", "=0.4"),
-        ("", "algo.sde_window_range", "=[0,6]"),
-        ("", "pipeline.height", "=256"),
-        ("", "pipeline.guidance_scale", "=3.0"),
-        ("~", "algo.noise_level", ""),
+        ("actor_rollout_ref.model.algo.noise_level=0.4", "algo.noise_level"),
+        ("actor_rollout_ref.model.algo.sde_window_range=[0,6]", "algo.sde_window_range"),
+        ("actor_rollout_ref.model.pipeline.height=256", "pipeline.height"),
+        ("actor_rollout_ref.model.pipeline.guidance_scale=3.0", "pipeline.guidance_scale"),
+        ("~actor_rollout_ref.model.algo.noise_level", "algo.noise_level"),
+        ("actor_rollout_ref.model.algo=null", "algo"),
+        ("actor_rollout_ref.rollout.algo=null", "algo"),
     ],
 )
-def test_group_replay(monkeypatch, prefix, field, value):
-    config = compose_diffusion_config(
-        ["actor_rollout_ref.rollout.n=6", f"{prefix}actor_rollout_ref.model.{field}{value}"]
-    )
+def test_group_replay(monkeypatch, override, field):
+    config = compose_diffusion_config(["actor_rollout_ref.rollout.n=9", override])
     validate_config(config)
     config.actor_rollout_ref.rollout.seed_group_size = 3
     monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)

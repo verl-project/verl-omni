@@ -328,7 +328,8 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
 
     Trainers other than V1 sync pass ``supported=False``, whatever mode the configuration names.
     """
-    grouped = _select(config, "actor_rollout_ref.rollout.seed_group_size") is not None
+    size = _select(config, "actor_rollout_ref.rollout.seed_group_size")
+    grouped = size is not None
     sync = _select(config, "trainer.use_v1", True) and _select(config, "trainer.v1.trainer_mode") == "sync"
     if grouped and not (supported and sync):
         raise ValueError("rollout.seed_group_size requires V1 sync so all branches use the same policy.")
@@ -336,6 +337,7 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
     if loss_mode is None and not grouped:
         return
     from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
+    from verl_omni.workers.config.diffusion import DiffusionRolloutConfig
 
     if getattr(DIFFUSION_LOSS_REGISTRY.get(loss_mode), "uses_seed_groups", False) != grouped:
         verb = "does not support" if grouped else "requires"
@@ -345,10 +347,12 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
         if "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
             raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
         return
+    # Runs the dataclass's check of the group size before Ray starts.
+    DiffusionRolloutConfig(n=_select(config, "actor_rollout_ref.rollout.n"), seed_group_size=size)
     rollout_only = {"sample_strategy", "iters_per_group", "sde_window_seed", "aspect_ratio", "output_type"}
     for section in ("algo", "pipeline"):
-        model = _select(config, f"actor_rollout_ref.model.{section}")
-        rollout = _select(config, f"actor_rollout_ref.rollout.{section}")
+        model = _select(config, f"actor_rollout_ref.model.{section}", {})
+        rollout = _select(config, f"actor_rollout_ref.rollout.{section}", {})
         for key in sorted({*model, *rollout} - rollout_only):
             if model.get(key) != rollout.get(key):
                 raise ValueError(
