@@ -291,3 +291,12 @@ def test_cosmos3_t2i_ocr_mode_extracts_quoted_ground_truth():
         mod.resolve_data_source("", ocr=False)
     with pytest.raises(ValueError, match="--data-source must be a non-empty string"):
         mod.resolve_data_source("   ", ocr=True)
+
+    assert mod.resolve_output_dir(None, ocr=False) == Path(mod.DEFAULT_OUTPUT_DIR).expanduser()
+    assert mod.resolve_output_dir(None, ocr=True) == Path(mod.DEFAULT_OCR_OUTPUT_DIR).expanduser()
+    assert mod.resolve_output_dir(None, ocr=False) != mod.resolve_output_dir(None, ocr=True)
+    assert mod.resolve_output_dir("  ~/custom_ocr_out  ", ocr=True) == Path("~/custom_ocr_out").expanduser()
+    with pytest.raises(ValueError, match="--output-dir must be a non-empty string"):
+        mod.resolve_output_dir("", ocr=False)
+    with pytest.raises(ValueError, match="--output-dir must be a non-empty string"):
+        mod.resolve_output_dir("   ", ocr=True)

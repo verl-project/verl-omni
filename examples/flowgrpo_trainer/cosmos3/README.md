@@ -38,7 +38,8 @@ python3 examples/flowgrpo_trainer/data_process/cosmos3_t2i.py \
 To use local `train.txt` and `test.txt` prompt files instead of the Hugging Face
 Pick-a-Pic dataset, pass `--input-dir /path/to/prompts`. Pass `--ocr` to extract
 double-quoted target text into `reward_model.ground_truth` (`ability="ocr"`,
-default `data_source="flow_grpo/ocr"`) for `genrm_ocr` evaluation.
+default `data_source="flow_grpo/ocr"`, default `--output-dir`
+`~/data/ocr/cosmos3_t2i`) for `genrm_ocr` evaluation.
 
 ### First-Frame I2V (JSONL with condition images)
 

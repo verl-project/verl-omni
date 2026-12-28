@@ -30,6 +30,8 @@ import datasets
 
 DEFAULT_DATASET = "CarperAI/pickapic_v1_no_images_training_sfw"
 DEFAULT_DATA_SOURCE = "pickapic_v1"
+DEFAULT_OUTPUT_DIR = "~/data/pickapic_v1/cosmos3_t2i"
+DEFAULT_OCR_OUTPUT_DIR = "~/data/ocr/cosmos3_t2i"
 
 
 def read_prompt_file(path: Path) -> list[str]:
@@ -59,6 +61,15 @@ def resolve_data_source(data_source: str | None, *, ocr: bool) -> str:
             raise ValueError("--data-source must be a non-empty string when set.")
         return data_source.strip()
     return "flow_grpo/ocr" if ocr else DEFAULT_DATA_SOURCE
+
+
+def resolve_output_dir(output_dir: str | None, *, ocr: bool) -> Path:
+    """Resolve and validate the output directory, keeping OCR and preference defaults separate."""
+    if output_dir is not None:
+        if not isinstance(output_dir, str) or not output_dir.strip():
+            raise ValueError("--output-dir must be a non-empty string when set.")
+        return Path(output_dir.strip()).expanduser()
+    return Path(DEFAULT_OCR_OUTPUT_DIR if ocr else DEFAULT_OUTPUT_DIR).expanduser()
 
 
 def split_captions(
@@ -136,7 +147,14 @@ def main() -> None:
     )
     parser.add_argument("--source-split", default="train")
     parser.add_argument("--caption-column", default="caption")
-    parser.add_argument("--output-dir", default="~/data/pickapic_v1/cosmos3_t2i")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help=(
+            f"Directory for train/test parquet files "
+            f"(defaults to {DEFAULT_OCR_OUTPUT_DIR} with --ocr, otherwise {DEFAULT_OUTPUT_DIR})."
+        ),
+    )
     parser.add_argument("--hdfs-dir", default=None)
     parser.add_argument("--data-source", default=None)
     parser.add_argument(
@@ -162,6 +180,7 @@ def main() -> None:
         parser.error(f"--num-proc must be positive, got {args.num_proc}")
     try:
         data_source = resolve_data_source(args.data_source, ocr=args.ocr)
+        output_dir = resolve_output_dir(args.output_dir, ocr=args.ocr)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -208,7 +227,6 @@ def main() -> None:
         ocr=args.ocr,
     )
 
-    output_dir = Path(args.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
     train_dataset.to_parquet(output_dir / "train.parquet")
     validation_dataset.to_parquet(output_dir / "test.parquet")
@@ -219,6 +237,7 @@ def main() -> None:
         "train_samples": len(train_dataset),
         "validation_samples": len(validation_dataset),
         "data_source": data_source,
+        "ocr": args.ocr,
     }
     (output_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(train_dataset)} train / {len(validation_dataset)} validation prompts to {output_dir}")
