@@ -297,6 +297,7 @@ class ARStrategy(OmniStrategyBase):
         tp_size = self.server.config.tensor_model_parallel_size
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
+        deploy_dict.update(adapter_cls.deploy_config_overrides(pipeline_mode))
         # Default to serial execution: the orchestrator's async-chunk prewarm
         # submits unconditioned placeholder requests that crash downstream
         # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).

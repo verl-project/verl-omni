@@ -526,6 +526,75 @@ def test_deploy_config_single_stage_declares_no_edge(monkeypatch):
     assert all("input_connectors" not in stage for stage in deploy["stages"])
 
 
+class _OneStageAdapter(OmniRolloutPipelineBase):
+    """A one-stage AR pipeline that declares nothing beyond its topology."""
+
+    @classmethod
+    def build_stage_configs(cls, pipeline_mode="thinker_only"):
+        return [
+            types.SimpleNamespace(
+                stage_id=0,
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+                sampling_constraints={},
+            )
+        ]
+
+    @classmethod
+    def get_pipeline_id(cls, pipeline_mode="thinker_only"):
+        return "fixture_ar"
+
+
+class _OverridingAdapter(_OneStageAdapter):
+    @classmethod
+    def get_pipeline_id(cls, pipeline_mode="thinker_only"):
+        return "fixture_duplex"
+
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode="thinker_only"):
+        return {"session_mode": "duplex", "model_runner": "v2"}
+
+
+class _AsyncChunkAdapter(_OneStageAdapter):
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode="thinker_only"):
+        return {"async_chunk": True}
+
+
+def _run_adapter_write_deploy_config(monkeypatch, adapter_cls) -> dict:
+    """Generate the deploy config ``adapter_cls`` declares, through the AR strategy's writer."""
+    fake_self = types.SimpleNamespace(
+        config=types.SimpleNamespace(tensor_model_parallel_size=2),
+        model_config=types.SimpleNamespace(lora={}, lora_rank=0, true_on_policy=False),
+    )
+    monkeypatch.setenv(get_visible_devices_keyword(), "0,1")
+    engine_kwargs: dict = {}
+    pipeline_name = adapter_cls.get_pipeline_id()
+    ARStrategy(fake_self)._write_deploy_config(engine_kwargs, pipeline_name, adapter_cls, "thinker_only")
+    with open(engine_kwargs["deploy_config"]) as f:
+        return yaml.safe_load(f)
+
+
+def test_deploy_config_merges_the_adapter_s_overrides(monkeypatch):
+    deploy = _run_adapter_write_deploy_config(monkeypatch, _OverridingAdapter)
+    assert deploy["session_mode"] == "duplex" and deploy["model_runner"] == "v2"
+    assert deploy["pipeline"] == "fixture_duplex"
+    assert deploy["async_chunk"] is False
+
+
+def test_deploy_config_without_overrides_carries_only_the_driver_s_fields(monkeypatch):
+    deploy = _run_adapter_write_deploy_config(monkeypatch, _OneStageAdapter)
+    assert set(deploy) == {"pipeline", "async_chunk", "stages"}
+    assert deploy["pipeline"] == "fixture_ar" and deploy["async_chunk"] is False
+    assert set(deploy["stages"][0]) == {"stage_id", "devices", "tensor_parallel_size", "engine_extras"}
+
+
+def test_deploy_config_adapter_cannot_override_the_driver_s_async_chunk_default(monkeypatch):
+    # The merge precedes the driver's async-chunk default, so the default wins.
+    assert _run_adapter_write_deploy_config(monkeypatch, _AsyncChunkAdapter)["async_chunk"] is False
+
+
 @pytest.mark.parametrize("full_determinism", [False, True])
 async def test_manager_preserves_configured_routing_behavior(monkeypatch, full_determinism):
     from verl.workers.rollout import router as router_module

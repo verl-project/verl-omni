@@ -15,14 +15,18 @@
 import functools
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 from diffusers import ModelMixin, SchedulerMixin
 from tensordict import TensorDict
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.config import DiffusionModelConfig, OmniModelConfig
+
+if TYPE_CHECKING:
+    from verl_omni.utils.duplex.replay_payload import DuplexReplay
+    from verl_omni.utils.duplex.trajectory import DuplexTrajectory
 
 logger = logging.getLogger(__name__)
 
@@ -1008,6 +1012,38 @@ class OmniModelBase(ABC):
         """
         return model_inputs
 
+    @classmethod
+    def adapt_model_outputs(
+        cls,
+        model_output: dict[str, Any],
+        output: Any,
+        output_args: dict[str, Any],
+        micro_batch: TensorDict,
+        model_config: OmniModelConfig,
+    ) -> dict[str, Any]:
+        """Replace per-position log-probabilities after verl's own output preparation.
+
+        The FSDP engine calls this on every actor forward — ``old_log_probs``,
+        the update ``log_probs`` and ``ref_log_prob`` — with the output verl's
+        ``prepare_model_outputs`` produced, the model's raw output, and the
+        arguments verl prepared. An adapter overrides it when the policy's
+        training measure differs from verl's per-token log-softmax over the
+        sampled ids; the override reads the raw ``output`` and returns a
+        mapping of the same keys.
+
+        Args:
+            model_output: The mapping verl's output preparation returned.
+            output: The model's raw forward output.
+            output_args: The per-forward arguments verl prepared (the
+                ``prepare_model_inputs`` second element).
+            micro_batch: The actor micro-batch.
+            model_config: The ``OmniModelConfig``.
+
+        Returns:
+            The ``model_output`` to train on; the base returns it unchanged.
+        """
+        return model_output
+
 
 class OmniRolloutPipelineBase:
     """Registry for omni model vLLM-Omni pipeline topologies.
@@ -1064,6 +1100,80 @@ class OmniRolloutPipelineBase:
         The default preserves the standard text-token output unchanged.
         """
         return output
+
+    duplex_rollout_supported: bool = False
+    duplex_sample_rate_hz: int | None = None
+    duplex_unit_samples: int | None = None
+    duplex_audio_embeddings_per_second: float | None = None
+
+    @classmethod
+    def duplex_audio_tokens_for_samples(cls, sample_count: int) -> int:
+        """Return the audio embeddings of a clip of ``sample_count`` PCM samples.
+
+        A duplex adapter declares its audio geometry on the class —
+        ``duplex_sample_rate_hz``, ``duplex_unit_samples`` (the PCM samples of
+        one engine unit) and ``duplex_audio_embeddings_per_second`` — and
+        implements this mapping; the duplex agent loop refuses an adapter that
+        leaves any of them undeclared.
+
+        Args:
+            sample_count: The clip's PCM sample count.
+
+        Returns:
+            The clip's audio-embedding count.
+        """
+        raise NotImplementedError(f"{cls.__name__} does not declare a duplex audio geometry.")
+
+    @classmethod
+    def build_duplex_replay(
+        cls,
+        trajectory: "DuplexTrajectory",
+        *,
+        processor: Any,
+        instructions: str,
+        model_path: str | None,
+        pg_tokens: str,
+    ) -> "DuplexReplay":
+        """Build the training replay of one assembled duplex episode.
+
+        The replay is the exact token sequence the engine ran, with explicit
+        audio bounds, per-unit layouts carrying their audio-clock intervals,
+        the effective ``instructions`` and the framing (``sample_rate_hz``,
+        ``unit_samples``); the actor's forward and the rule rewards read it
+        through ``extra_fields``. An adapter whose ``duplex_rollout_supported`` is
+        ``True`` implements it.
+
+        Args:
+            trajectory: The assembled ``DuplexTrajectory``.
+            processor: The model's processor.
+            instructions: The session's system text; the adapter owns any
+                default it substitutes for a falsy value.
+            model_path: The actor model path (reference assets resolve from it).
+            pg_tokens: The policy-gradient token mode (``"control"`` or
+                ``"all"``).
+
+        Returns:
+            The replay.
+        """
+        raise NotImplementedError(f"{cls.__name__} does not support duplex rollout.")
+
+    @classmethod
+    def duplex_session_config(cls, model_path: str) -> dict[str, Any]:
+        """Return the ``open_session`` fields the adapter owns.
+
+        Merged into the duplex agent loop's session config: the driver's own
+        keys (``modalities``, ``action_capture``, ``seed``, ``temperature`` and
+        ``extra_body.auto_response``) win, a nested ``extra_body`` merges
+        key-wise. Return the fields a duplex session of this model needs beyond
+        the driver's own.
+
+        Args:
+            model_path: The actor model path.
+
+        Returns:
+            The adapter's session-config fields; none by default.
+        """
+        return {}
 
     @classmethod
     @abstractmethod
@@ -1173,6 +1283,23 @@ class OmniRolloutPipelineBase:
         ``model_type``.
         """
         return
+
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode: str = "thinker_only") -> dict:
+        """Return top-level deploy-config fields this mode requires.
+
+        Merged into the deploy-config YAML the AR strategy writes for the
+        pipeline — e.g. a duplex rollout declares ``session_mode: duplex``.
+        The driver's ``async_chunk`` default is written after the merge.
+        Default: none.
+
+        Args:
+            pipeline_mode: The mode used to build the stages.
+
+        Returns:
+            dict: Deploy-config key-value overrides.
+        """
+        return {}
 
     @classmethod
     def get_engine_hf_overrides(cls, pipeline_mode: str = "thinker_only") -> dict:
