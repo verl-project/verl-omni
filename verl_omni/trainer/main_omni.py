@@ -410,9 +410,13 @@ def run_omni(config: DictConfig, task_runner_class: Any = None) -> None:
     if uses_v1_trainer(config):
         config.trainer.use_v1 = True
         if task_runner_class is None:
-            task_runner_class = (
-                OmniTaskRunnerV1 if is_self_distillation_enabled(config.get("distillation")) else TaskRunnerV1
-            )
+            runner = config.trainer.get("task_runner_class")
+            if runner:
+                task_runner_class = load_class_from_fqn(runner, "TaskRunner")
+            elif is_self_distillation_enabled(config.get("distillation")):
+                task_runner_class = OmniTaskRunnerV1
+            else:
+                task_runner_class = TaskRunnerV1
         launch_ray_task_runner(
             config,
             task_runner_class,

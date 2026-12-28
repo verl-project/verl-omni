@@ -18,6 +18,7 @@ import logging
 import os
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict
 from functools import lru_cache
 from types import MappingProxyType
@@ -26,6 +27,7 @@ from typing import Any, Optional
 import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
+from fastapi import FastAPI
 from omegaconf import DictConfig, OmegaConf
 from verl.utils.profiler import build_rollout_dist_profiler
 from verl.utils.tracking import RLInsightLogger
@@ -60,6 +62,22 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+
+
+def _build_server_app(args: argparse.Namespace, *, serve_native_images: bool) -> FastAPI:
+    app = build_app(args)
+    if not serve_native_images:
+        return app
+
+    from fastapi import APIRouter
+    from vllm_omni.entrypoints.openai.api_server import router
+
+    # Keep Omni's request validation and cancellation without replacing the existing chat and health routes.
+    paths = [r for r in router.routes if r.path == "/v1/images/generations" and "POST" in r.methods]
+    if len(paths) != 1:
+        raise RuntimeError("Expected one vLLM-Omni image generation route")
+    app.include_router(APIRouter(routes=paths))
+    return app
 
 
 def _abort_ack_timeout_s() -> float:
@@ -453,14 +471,22 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 attn_backend,
             )
 
+        serve_images = isinstance(self._generate_strategy, DiffusionStrategy) and self.config.serve_native_images
+        if serve_images and (
+            engine_args.get("diffusion_load_format") not in (None, "default") or engine_args.get("custom_pipeline_args")
+        ):
+            raise ValueError("serve_native_images requires the default diffusion load format and no custom pipeline")
         engine_client = _RolloutAsyncOmni(**engine_args)
+        if serve_images:
+            # PE may need to shut down the engine if HTTP initialization fails.
+            self.engine = engine_client
         engine_step_mode = _engine_step_execution_mode(engine_client)
         self._step_execution_enabled = (
             engine_step_mode
             if engine_step_mode is not None
             else any(engine_args.get(key) for key in _DIFFUSION_STEP_EXECUTION_KEYS)
         )
-        app = build_app(args)
+        app = _build_server_app(args, serve_native_images=serve_images)
         await omni_init_app_state(engine_client, app.state, args)
 
         # Deploy config YAML is consumed by AsyncOmni above; clean up the temp dir.
@@ -468,11 +494,25 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             self._temp_deploy_ctx.cleanup()
             self._temp_deploy_ctx = None
 
-        self.engine = engine_client
+        if not serve_images:
+            self.engine = engine_client
         if isinstance(self._generate_strategy, ARStrategy):
             # attach engine-level monkey patches
             await self.collective_rpc(method="monkey_patch_model")
         self._server_port, self._server_task = await run_uvicorn(app, args, self._server_address)
+
+    async def close_inference(self) -> None:
+        """Stop the standalone HTTP listener and release the engine after sampling has drained."""
+        task = getattr(self, "_server_task", None)
+        try:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            engine = getattr(self, "engine", None)
+            if engine is not None:
+                engine.shutdown()
 
     async def run_headless(self, args: argparse.Namespace):
         """Run headless server in a separate thread."""

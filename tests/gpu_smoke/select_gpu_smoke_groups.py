@@ -59,12 +59,14 @@ GROUP_PATTERNS = {
     "ci-core": (
         "tests/agent_loop/**",
         "tests/reward_loop/**",
+        "tests/trainer/omni/test_prompt_enhancer_placement.py",
         "tests/workers/**",
         "tests/gpu_smoke/run_gpu_smoke_core.sh",
         "tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/agent_loop/**",
         "verl_omni/reward_loop/**",
+        "verl_omni/trainer/omni/ray_prompt_enhancer_trainer.py",
         "verl_omni/workers/**",
     ),
     "ci-e2e-omni": (
