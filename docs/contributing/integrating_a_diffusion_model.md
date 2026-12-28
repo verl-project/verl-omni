@@ -178,7 +178,7 @@ t5:   {path: tokenizer_3, max_length: 256}   # feeds T5; align max_length with p
 
 **Rollout transport**
 
-[`vLLMOmniHttpServer`](../../verl_omni/workers/rollout/vllm_rollout/vllm_omni_async_server.py)
+[`vLLMOmniHttpServer`](../../verl_omni/workers/rollout/vllm/vllm_omni_async_server.py)
 places `extra_prompt_ids` / `negative_extra_prompt_ids` inside the diffusion
 prompt's `extra_args`, alongside the top-level canonical `prompt_ids`. Media and
 `mm_processor_kwargs` stay at the top level: the pinned MiniMax/Bagel runtime reads

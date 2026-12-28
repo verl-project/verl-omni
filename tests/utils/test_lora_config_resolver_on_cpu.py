@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for the LoRA config resolver (verl_omni.utils.config)."""
+"""CPU tests for the LoRA config resolver (verl_omni.utils.misc.config)."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +20,12 @@ import pytest
 from omegaconf import OmegaConf
 
 import verl_omni
-from verl_omni.utils.config import MEGATRON_PINNED_LORA_KEYS, NESTED_LORA_READ_KEYS, LoRASettings, resolve_lora_config
+from verl_omni.utils.misc.config import (
+    MEGATRON_PINNED_LORA_KEYS,
+    NESTED_LORA_READ_KEYS,
+    LoRASettings,
+    resolve_lora_config,
+)
 
 _CONFIG_DIR = Path(verl_omni.__file__).parent / "trainer" / "config"
 

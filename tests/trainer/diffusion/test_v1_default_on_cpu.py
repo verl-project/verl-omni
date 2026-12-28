@@ -32,7 +32,7 @@ from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 
 
 def compose_diffusion_config(overrides=None):

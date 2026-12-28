@@ -83,9 +83,9 @@ from verl_omni.trainer.perf_profiler_trigger import (
 from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
 from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.tracking import ValidationAudio, export_validation_audio, log_validation_audio
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import ValidationAudio, export_validation_audio, log_validation_audio
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 

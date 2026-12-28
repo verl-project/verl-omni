@@ -24,7 +24,7 @@ import pytest
 import torch
 from filelock import Timeout
 
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 
 # The engine imports veomni, which the CPU CI does not install.
 pytest.importorskip("veomni")

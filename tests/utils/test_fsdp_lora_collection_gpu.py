@@ -24,7 +24,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
 
-from verl_omni.utils.fsdp_utils import collect_lora_params
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import collect_lora_params
 
 _BOOGU_LAYER_PREFIXES = (
     "double_stream_layers.",

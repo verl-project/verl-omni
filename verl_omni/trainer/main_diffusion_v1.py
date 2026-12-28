@@ -32,13 +32,13 @@ from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.misc.import_utils import load_class_from_fqn
 
 from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
-from verl_omni.utils.config import export_full_determinism_env, validate_config
-from verl_omni.utils.determinism import (
+from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.utils.distributed.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,
 )
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.utils.logger.rl_insight import enable_rl_insight
+from verl_omni.utils.misc.config import export_full_determinism_env, validate_config
 from verl_omni.workers.config.reward import (
     get_reward_model_entries,
     has_fsdp_reward_models,

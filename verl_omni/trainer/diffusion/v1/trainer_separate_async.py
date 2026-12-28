@@ -65,7 +65,7 @@ from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
-from verl_omni.utils.config import is_diffusion_step_execution_enabled
+from verl_omni.utils.misc.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.workers.config.reward import reward_role_required
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker

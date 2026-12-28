@@ -108,11 +108,11 @@ from verl_omni.trainer.perf_profiler_trigger import (
     build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.determinism import determinism_generator
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
-from verl_omni.utils.tracking import batch_items, validate_audio_batch
+from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import batch_items, validate_audio_batch
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
@@ -1048,7 +1048,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
         from verl.utils import hf_processor, hf_tokenizer
 
-        from verl_omni.utils.fs import resolve_model_local_dir
+        from verl_omni.utils.misc.fs import resolve_model_local_dir
 
         local_path = resolve_model_local_dir(
             self.config.actor_rollout_ref.model.path,

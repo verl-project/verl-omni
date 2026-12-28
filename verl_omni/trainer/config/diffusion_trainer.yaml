@@ -644,7 +644,7 @@ skip:
 omni_skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
-  _target_: verl_omni.utils.skip.OmniSkipConfig
+  _target_: verl_omni.trainer.utils.skip.OmniSkipConfig
 
   # Colocated reward-model scoring.
   reward:

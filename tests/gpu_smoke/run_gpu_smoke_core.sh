@@ -14,7 +14,7 @@ run_test 0 "diffusion agent loop" \
 
 run_test 1 "vllm-omni rollout" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
-    python3 -m pytest -s tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py
+    python3 -m pytest -s tests/workers/rollout/vllm/test_vllm_omni_generate.py
 
 run_test 2 "diffusers FSDP engine" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \

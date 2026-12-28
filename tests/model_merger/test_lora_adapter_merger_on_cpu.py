@@ -44,12 +44,15 @@ def api(monkeypatch):
             package = ModuleType(name)
             package.__path__ = [str(root.joinpath(*name.split(".")))]
             monkeypatch.setitem(sys.modules, name, package)
-    if "verl.workers.engine.fsdp.utils.fsdp_utils" not in sys.modules:
-        upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
-        for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
-            setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
-        monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
-    yield importlib.import_module("verl_omni.utils.fsdp_utils")
+    # Import the real upstream module first so verl's sibling modules keep their real bindings;
+    # the mock intercepts verl_omni's own imports and falls through to the real module otherwise.
+    real_upstream = importlib.import_module("verl.workers.engine.fsdp.utils.fsdp_utils")
+    upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
+    for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
+        setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
+    upstream.__getattr__ = lambda attr: getattr(real_upstream, attr)
+    monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
+    yield importlib.import_module("verl_omni.workers.engine.fsdp.utils.fsdp_utils")
     for name in set(sys.modules) - before:
         if name.startswith("verl_omni."):
             sys.modules.pop(name, None)

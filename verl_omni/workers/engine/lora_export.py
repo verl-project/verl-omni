@@ -45,8 +45,8 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     replace_lora_wrapper,
 )
 
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.fsdp_utils import collect_lora_params
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import collect_lora_params
 
 
 def _cast_for_sync(tensor: torch.Tensor, full_weight_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:

@@ -36,7 +36,7 @@ from veomni.models.diffusers.qwen_image.qwen_image_transformer.modeling_qwen_ima
 
 from tests.workers.veomni_lora_helpers import make_veomni_engine  # noqa: E402
 from verl_omni.model_merger import ModelMergerConfig, merge_model  # noqa: E402
-from verl_omni.utils.fsdp_utils import export_fsdp_lora_adapter  # noqa: E402
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
