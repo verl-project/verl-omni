@@ -26,7 +26,7 @@ from collections.abc import Mapping
 
 import torch
 import torch.nn.functional as F
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 _AUDIO_SAMPLE_RATE = 16_000
 _AUDIO_CLIP_SAMPLES = 2 * _AUDIO_SAMPLE_RATE

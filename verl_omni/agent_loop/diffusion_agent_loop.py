@@ -27,8 +27,8 @@ from verl.base_config import BaseConfig
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, DictConfigWrap, _agent_loop_registry
 from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.protocol import DataProto
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import get_dataset_class
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.llm_server import LLMServerClient
 
@@ -139,7 +139,7 @@ class DiffusionAgentLoopWorker:
     Args:
         config (DictConfig): whole config for main entrypoint.
         llm_client (LLMServerClient): Client for the LLM server replicas, produced by
-            ``LLMServerManager.get_client()`` in the trainer.
+            ``LLMServerManager.build_client()`` in the trainer.
         teacher_client (dict[str, LLMServerClient]): Not used by diffusion training; accepted to
             keep the constructor signature compatible with verl's ``AgentLoopManager.create()``,
             which positionally forwards a teacher client argument to each worker.

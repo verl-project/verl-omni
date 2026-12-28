@@ -22,23 +22,23 @@ from accelerate import init_empty_weights
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from transformers import AutoModelForMultimodalLM
-from verl.utils.activation_offload import enable_activation_offloading
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.device import get_device_id
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.workers.engine.base import EngineRegistry
+from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     CPUOffloadPolicy,
     MixedPrecisionPolicy,
     fsdp2_load_full_state_dict,
     fsdp_version,
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
+    get_sharding_strategy,
     init_fn,
     load_fsdp_model_to_gpu,
     offload_fsdp_model_to_cpu,
 )
-from verl.workers.engine.base import EngineRegistry
-from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
-from verl.workers.engine.fsdp.utils import get_sharding_strategy
 
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.fsdp_utils import apply_fsdp2
@@ -74,7 +74,7 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
         return model_inputs, output_args
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision = self.engine_config.mixed_precision or {}
         full_weight_dtype = PrecisionType.to_dtype(mixed_precision.get("param_dtype", "bf16"))
@@ -127,7 +127,7 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
             raise NotImplementedError(
                 "omni_delta_sharded shard export supports full-weight training only (no LoRA adapters)."
             )
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision = self.engine_config.mixed_precision or {}
         full_weight_dtype = PrecisionType.to_dtype(mixed_precision.get("param_dtype", "bf16"))
@@ -150,7 +150,7 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
                 "Set them to false before starting the worker."
             )
 
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         from verl_omni.pipelines.model_base import OmniModelBase
 
@@ -236,7 +236,7 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
 
         lora_dtype = getattr(self.model_config, "lora_dtype", None)
         if lora_dtype is not None:
-            from verl.utils.torch_dtypes import PrecisionType
+            from verl.utils.tensor.torch_dtypes import PrecisionType
 
             apply_lora_dtype(module, PrecisionType.to_dtype(lora_dtype))
 
@@ -246,7 +246,7 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
         # TODO(ziheng): need to improve
         # Faithful copy of verl's FSDPEngine._build_fsdp_module; deltas are DIFF-marked.
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         # DIFF vs upstream: adapters declare frozen subtrees to leave unsharded (fsdp2 only)
         ignored_names = list(self.model_adapter_cls.get_fsdp_ignored_module_names(self.model_config))

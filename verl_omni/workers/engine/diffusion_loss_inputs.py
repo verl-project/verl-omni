@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 PPO_LOSS_STEP_FIELDS = (
     "reuse_proximal_anchor",

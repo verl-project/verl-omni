@@ -14,7 +14,7 @@
 
 from typing import Optional
 
-from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 
 
 class PoolingRewardModelWorkerExtension(vLLMColocateWorkerExtension):

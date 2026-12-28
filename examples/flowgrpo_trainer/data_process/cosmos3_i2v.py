@@ -209,7 +209,7 @@ def main() -> None:
     print(f"Wrote {len(train_df)} train / {len(val_df)} validation I2V samples to {output_dir}")
 
     if args.hdfs_dir:
-        from verl.utils.hdfs_io import copy, makedirs
+        from verl.utils.misc.hdfs_io import copy, makedirs
 
         makedirs(args.hdfs_dir)
         copy(src=str(output_dir), dst=args.hdfs_dir)
