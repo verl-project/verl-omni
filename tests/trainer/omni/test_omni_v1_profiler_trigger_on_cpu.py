@@ -279,6 +279,9 @@ def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
     trainer.resource_pool_manager.get_resource_pool.return_value = "pool"
     monkeypatch.setattr(trainer_base, "RayClassWithInitArgs", Mock())
     monkeypatch.setattr(trainer_base, "create_colocated_worker_cls", Mock())
+    # The rollout manager is a Ray actor; creating it for real would initialize Ray in this process.
+    monkeypatch.setattr(trainer_base, "LLMServerManager", Mock(HYBRID_POOL="hybrid"))
+    monkeypatch.setattr(trainer, "_start_pools_before_trainer_init", Mock(return_value=[]))
     with patch.object(trainer_base, "RayWorkerGroup", side_effect=RuntimeError("worker launch")) as launch:
         with pytest.raises(RuntimeError, match="worker launch"):
             trainer._setup()
