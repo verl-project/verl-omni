@@ -22,11 +22,12 @@ from diffusers import ModelMixin, SchedulerMixin
 from tensordict import TensorDict
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.workers.config import DiffusionModelConfig, OmniModelConfig
+from verl_omni.workers.config import DiffusionModelConfig
 
 if TYPE_CHECKING:
     from verl_omni.utils.duplex.replay_payload import DuplexReplay
     from verl_omni.utils.duplex.trajectory import DuplexTrajectory
+    from verl_omni.workers.config import OmniModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -1019,7 +1020,7 @@ class OmniModelBase(ABC):
         output: Any,
         output_args: dict[str, Any],
         micro_batch: TensorDict,
-        model_config: OmniModelConfig,
+        model_config: "OmniModelConfig",
     ) -> dict[str, Any]:
         """Replace per-position log-probabilities after verl's own output preparation.
 
