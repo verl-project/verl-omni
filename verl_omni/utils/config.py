@@ -114,6 +114,12 @@ def _validate_delta_sharded(config: Any) -> None:
             f"rank={settings.rank}, adapter_path={settings.adapter_path!r}, merge={settings.merge}."
         )
 
+    if _select(config, "actor_rollout_ref.rollout.rollout_adapter", "default") != "default":
+        raise ValueError(
+            "checkpoint_engine.backend='omni_delta_sharded' exports only the current policy. "
+            "Use the naive backend with synchronous training for rollout_adapter='old'."
+        )
+
     for qat_path in ("actor_rollout_ref.actor.fsdp_config.qat.enable", "actor_rollout_ref.actor.megatron.qat.enable"):
         if _select(config, qat_path, False):
             raise ValueError(
