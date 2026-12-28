@@ -331,14 +331,11 @@ a step costs.
 The first 30 of the recipe's 150 steps (2026-12-22 to 2026-12-24) raise the
 combined validation reward on the 16 validation prompts from 9.26 to 12.90:
 
-| Reward | Step 0 | Step 10 | Step 20 | Step 30 |
-|---|---|---|---|---|
-| Combined | 9.26 | 11.27 | 12.18 | 12.90 |
-| VideoAlign | 1.68 | 1.81 | 1.91 | 2.00 |
-| HPSv3 | 5.80 | 7.66 | 8.43 | 9.01 |
-| AudioBox | 0.28 | 0.30 | 0.30 | 0.33 |
-| CLAP | 0.71 | 0.69 | 0.69 | 0.69 |
-| DeSync | 0.80 | 0.82 | 0.84 | 0.86 |
+![Validation rewards of the LTX-2.3 DiffusionART recipe over its first 30 steps](../assets/diffusionart_ltx2_val30.png)
+
+Each panel starts at zero on its own scale; the points are the validations at
+steps 0, 5, 10, 18, 20 and 30. HPSv3 goes from 5.80 to 9.01 and VideoAlign from
+1.68 to 2.00; AudioBox, CLAP and DeSync stay within 0.06 of the base model.
 
 On 96 prompts drawn at random from the training-file rows that the recipe does
 not read in its 150 steps, the step-30 checkpoint scores 13.55 against 10.33
