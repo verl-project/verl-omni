@@ -20,6 +20,7 @@ from pathlib import Path
 
 import torch
 from build_qwen_image_edit_plus_tiny_random import _build_tiny_chatml_tokenizer
+from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler, QwenImage21Transformer2DModel
 from transformers import (
     Qwen2VLImageProcessor,
@@ -29,15 +30,32 @@ from transformers import (
     Qwen3VLVideoProcessor,
 )
 
+_SMOKE_MARKER = "qwen_image_21_smoke.json"
+
+
+def _checkpoint_is_current(output_dir: Path) -> bool:
+    if not is_json_object_file(output_dir / "model_index.json"):
+        return False
+    try:
+        metadata = json.loads((output_dir / _SMOKE_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return metadata == {"version": 1}
+
 
 def build_checkpoint(output_dir: Path) -> None:
-    """Write small real components with the production component names and 16x VAE geometry."""
-    marker = output_dir / "qwen_image_21_smoke.json"
-    if marker.exists() and json.loads(marker.read_text()) == {"version": 1}:
-        return
+    """Publish a complete smoke checkpoint without overwriting an unrelated model."""
+    output_dir = output_dir.expanduser()
     if output_dir.exists() and any(output_dir.iterdir()):
+        if _checkpoint_is_current(output_dir):
+            return
         raise ValueError(f"Refusing to overwrite an existing checkpoint: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
+    publish_checkpoint_atomically(
+        output_dir, _populate_checkpoint, is_complete=_checkpoint_is_current, allow_in_place_update=False
+    )
+
+
+def _populate_checkpoint(output_dir: Path) -> None:
     torch.manual_seed(42)
     tokenizer = _build_tiny_chatml_tokenizer()
     processor = Qwen3VLProcessor(
@@ -101,7 +119,7 @@ def build_checkpoint(output_dir: Path) -> None:
         "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
     }
     (output_dir / "model_index.json").write_text(json.dumps(index, indent=2) + "\n")
-    marker.write_text(json.dumps({"version": 1}) + "\n")
+    (output_dir / _SMOKE_MARKER).write_text(json.dumps({"version": 1}) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
