@@ -16,6 +16,7 @@
 import asyncio
 import builtins
 import json
+import shutil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -428,10 +429,39 @@ def test_path_only_adapter_validation_and_build_share_the_local_copy(tmp_path, m
     assert engine.model_config.lora_adapter_path == remote_path + "/"
 
 
+def test_local_adapter_reload_ignores_same_size_shm_copy(tmp_path, monkeypatch):
+    from veomni.lora.weight_loading import load_lora_weights
+
+    source = tmp_path / "adapter"
+    cached = tmp_path / "cached"
+    adapter = _lora_module()
+    weight = adapter.get_base_model().transformer_blocks[0].to_q.lora_A["default"].weight
+    with torch.no_grad():
+        weight.fill_(1.0)
+        adapter.save_pretrained(str(source))
+        shutil.copytree(source, cached)
+        weight.fill_(2.0)
+        adapter.save_pretrained(str(source))
+    filename = "adapter_model.safetensors"
+    assert (source / filename).stat().st_size == (cached / filename).stat().st_size
+    copy_to_shm = MagicMock(return_value=str(cached))
+    monkeypatch.setattr("verl.utils.fs.copy_to_shm", copy_to_shm)
+    config = _model_config(lora_adapter_path=str(source), use_shm=True)
+
+    path = veomni_lora_utils._validate_veomni_lora_support(config)
+    loaded = _lora_module()
+    load_lora_weights(loaded, path, init_device="cpu")
+    torch.testing.assert_close(loaded.get_base_model().transformer_blocks[0].to_q.lora_A["default"].weight, weight)
+    copy_to_shm.assert_not_called()
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "hdfs"])
 @pytest.mark.parametrize("use_shm", [False, True])
-def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monkeypatch, use_shm):
-    source = str(tmp_path / "adapter")
-    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(source)
+def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monkeypatch, use_shm, remote):
+    local = str(tmp_path / "adapter")
+    veomni_lora.VeOmniLoraConfig(target_modules=["to_q"]).save_pretrained(local)
+    source = "hdfs://cluster/checkpoints/adapter" if remote else local
+    expected_shm = remote and use_shm
     config = _model_config(lora_adapter_path=source + "/", use_shm=use_shm)
     load_config = veomni_lora.VeOmniLoraConfig.from_pretrained
     observed = []
@@ -444,8 +474,9 @@ def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monk
             return True
 
     def copy_adapter(path, *, use_shm):
+        assert (path, use_shm) == (source, expected_shm)
         observed.append(("copy", locked()))
-        return path
+        return local
 
     def read_config(path):
         observed.append(("read", locked()))
@@ -454,11 +485,11 @@ def test_adapter_copy_and_config_read_are_serialized_only_for_shm(tmp_path, monk
     monkeypatch.setattr(veomni_lora_utils, "copy_to_local", copy_adapter)
     monkeypatch.setattr(veomni_lora.VeOmniLoraConfig, "from_pretrained", read_config)
     veomni_lora_utils._validate_veomni_lora_support(config)
-    assert observed == [("copy", use_shm), ("read", use_shm)]
+    assert observed == [("copy", expected_shm), ("read", expected_shm)]
     assert not locked()
 
 
-@pytest.mark.parametrize("initially_visible", [False, True], ids=["hub", "changed-in-shm"])
+@pytest.mark.parametrize("initially_visible", [False, True], ids=["hub", "updated-local"])
 @pytest.mark.parametrize("valid", [False, True], ids=["unsupported", "supported"])
 def test_worker_revalidates_h3_targets_from_the_final_directory(tmp_path, monkeypatch, initially_visible, valid):
     from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import MiniMaxH3FlowGRPO
@@ -472,7 +503,6 @@ def test_worker_revalidates_h3_targets_from_the_final_directory(tmp_path, monkey
     metadata = {"target_modules": targets}
     if initially_visible:
         metadata["r"] = 4
-    (local / "adapter_config.json").write_text(json.dumps(metadata))
     path = str(source) if initially_visible else "dummy-org/saved-adapter"
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo: str(source))
     monkeypatch.setattr("verl.utils.fs.copy_to_shm", lambda src: str(local) if src == str(source) else src)
@@ -491,9 +521,11 @@ def test_worker_revalidates_h3_targets_from_the_final_directory(tmp_path, monkey
         initial = validate.call_args.args[0]
         assert (initial.lora_rank, initial.target_modules) == (2, ["fc1"])
     validate.reset_mock()
+    final_dir = source if initially_visible else local
+    (final_dir / "adapter_config.json").write_text(json.dumps(metadata))
 
     if valid:
-        assert veomni_lora_utils._validate_veomni_lora_support(config) == str(local)
+        assert veomni_lora_utils._validate_veomni_lora_support(config) == str(final_dir)
     else:
         with pytest.raises(ValueError, match="condition_proj"):
             veomni_lora_utils._validate_veomni_lora_support(config)

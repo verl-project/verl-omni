@@ -84,9 +84,11 @@ def _validate_veomni_lora_support(model_config: DiffusionModelConfig) -> str | N
         from veomni.lora import VeOmniLoraConfig
 
         source = adapter_path.rstrip("/")
+        # The SHM cache misses same-size updates to local adapter weights.
+        use_shm = model_config.use_shm and not os.path.isdir(source)
         # copy_to_shm rewrites files in place on a cache miss.
-        with _shm_adapter_lock(source) if model_config.use_shm else nullcontext():
-            adapter_path = copy_to_local(source, use_shm=model_config.use_shm)
+        with _shm_adapter_lock(source) if use_shm else nullcontext():
+            adapter_path = copy_to_local(source, use_shm=use_shm)
             config = VeOmniLoraConfig.from_pretrained(adapter_path)
         # The worker-local copy may differ from the metadata visible at launch.
         model_config.validate_loaded_lora_config(config.r, config.target_modules)
