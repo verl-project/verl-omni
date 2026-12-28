@@ -36,6 +36,7 @@ from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
 PPO_OPTIONAL = (
+    "reuse_proximal_anchor",
     "ref_log_prob",
     "ref_prev_sample_mean",
     "teacher_prev_sample_mean",

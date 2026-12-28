@@ -145,6 +145,21 @@ def test_reference_image_short_edge_override_matches_vllm_omni_call_contract():
         # A cap above the requested short edge leaves the override unchanged.
         assert override(image, max_area=10_000_000) == override(image)
 
+        # "max" still shrinks a reference larger than the short edge, like the default.
+        assert override(image, reference_resize_mode="max") == override(image)
+        multiple = h3_preprocessing.MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE
+        with ref2va_reference_image_short_edge(512):
+            override = h3_preprocessing.resolve_minimax_h3_reference_image_shape
+            # "max" never upscales: a reference shorter than the short edge keeps its size ...
+            assert override(image, reference_resize_mode="max") == (
+                h3_preprocessing._align_multiple(640, multiple),
+                h3_preprocessing._align_multiple(400, multiple),
+            )
+            # ... while "diffusers" scales it up to the short edge, like the override's default.
+            assert override(image, reference_resize_mode="diffusers") == override(image)
+        with pytest.raises(h3_preprocessing.OmniClientError, match="must be 'max' or 'diffusers'"):
+            override(image, reference_resize_mode="bogus")
+
 
 def test_request_short_edge_overrides_environment_temporarily(monkeypatch):
     import vllm_omni.model_executor.models.minimax_h3.preprocessing as h3_preprocessing
