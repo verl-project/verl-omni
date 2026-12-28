@@ -15,6 +15,7 @@
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -136,3 +137,15 @@ def test_offline_publish_rechecks_ownership_at_publication_time(monkeypatch, tmp
     (output / "tiny_checkpoint.json").write_text("replaced by someone else while staging")
 
     assert calls[0]["allow_in_place_update"]() is False
+
+
+def test_incomplete_shared_cache_is_never_rebuilt_as_the_run_local_output(monkeypatch, tmp_path, builder):
+    cache = tmp_path / "shared" / "h3"
+    cache.mkdir(parents=True)
+    (cache / "tiny_checkpoint.json").write_text(json.dumps({"format_version": builder._CHECKPOINT_FORMAT_VERSION - 1}))
+    monkeypatch.setattr(sys, "argv", ["build", "--offline-cache", str(cache), "--output-dir", str(cache)])
+
+    with pytest.raises(SystemExit, match="distinct run-local output"):
+        builder.main()
+
+    assert sorted(p.name for p in cache.iterdir()) == ["tiny_checkpoint.json"]

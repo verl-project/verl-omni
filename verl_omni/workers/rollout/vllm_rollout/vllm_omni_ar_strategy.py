@@ -210,10 +210,7 @@ class ARStrategy(OmniStrategyBase):
                 hf_overrides.update(adapter_overrides)
                 engine_kwargs["hf_overrides"] = hf_overrides
 
-        stage_init_timeout = engine_kwargs.get("stage_init_timeout") or engine_kwargs.get("stage-init-timeout")
-        init_timeout = engine_kwargs.get("init_timeout") or engine_kwargs.get("init-timeout")
-        if stage_init_timeout is not None and init_timeout is None:
-            engine_kwargs["init_timeout"] = max(int(stage_init_timeout), 600)
+        self._derive_init_timeout(engine_kwargs)
 
         for underscore_key in (
             "stage_configs_path",

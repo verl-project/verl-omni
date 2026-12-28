@@ -257,12 +257,35 @@ def test_ar_strategy_preserves_engine_kwarg_normalization(monkeypatch):
             {"stage_init_timeout": 45, "init-timeout": 90},
             {"stage-init-timeout": 45, "init-timeout": 90},
         ),
+        # The config default must not shadow a hyphenated override added on the command line.
+        (
+            {"stage_init_timeout": 1800, "stage-init-timeout": 3600},
+            {"stage-init-timeout": 3600, "init-timeout": 3600},
+        ),
     ],
 )
 def test_ar_strategy_preserves_hyphenated_timeout_kwargs(monkeypatch, timeout_kwargs, expected):
     monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: None)
     strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
     engine_kwargs = {"pipeline_name": "missing", **timeout_kwargs}
+
+    strategy.preprocess_engine_kwargs(engine_kwargs)
+
+    assert engine_kwargs == expected
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "expected"),
+    [
+        ({"output_mode": "diffusion", "stage_init_timeout": 1800}, {"stage_init_timeout": 1800, "init_timeout": 1800}),
+        ({"stage_init_timeout": 1800, "init-timeout": 3600}, {"stage_init_timeout": 1800, "init-timeout": 3600}),
+        ({"stage_init_timeout": 1800, "init_timeout": 3600}, {"stage_init_timeout": 1800, "init_timeout": 3600}),
+    ],
+)
+def test_diffusion_strategy_seeds_the_overall_start_up_deadline(engine_kwargs, expected):
+    strategy = diffusion_strategy_module.DiffusionStrategy(
+        SimpleNamespace(config=SimpleNamespace(), model_config=SimpleNamespace())
+    )
 
     strategy.preprocess_engine_kwargs(engine_kwargs)
 

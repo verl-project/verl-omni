@@ -871,6 +871,11 @@ def main() -> None:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.symlink_to(Path(built).resolve(), target_is_directory=True)
             return
+        if output.resolve() == cache.resolve():
+            raise SystemExit(
+                f"--offline-cache {cache} is incomplete and --output-dir resolves to it; "
+                "use a distinct run-local output."
+            )
     ensure_tiny_minimax_h3_checkpoint(
         str(output),
         hf_cache_dir=args.hf_cache_dir,
