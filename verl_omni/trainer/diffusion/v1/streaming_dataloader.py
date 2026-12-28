@@ -422,13 +422,16 @@ class DiffusionStreamingDataloaderAsync(_DiffusionDataloaderMixin, StreamingData
             filter_groups_metric=filter_groups_metric,
         )
 
+    def _init_replay_state(self, **kwargs) -> None:
+        super()._init_replay_state(**kwargs)
+        self._refresh_after_eviction = False
+
     def _init_refill_policy(self) -> None:
         super()._init_refill_policy()
         self._validate_drop_incomplete_groups()
-        self._refresh_after_eviction = False
 
     async def sample_after_reclaim(
-        self, global_steps: int, batch_size: int, prompts=None
+        self, global_steps: int, batch_size: int, prompts: tu.TensorDict | None = None
     ) -> tuple[tq.KVBatchMeta, dict, int]:
         """Sample the first training batch after a verified hybrid switch."""
         self._refresh_after_eviction = True

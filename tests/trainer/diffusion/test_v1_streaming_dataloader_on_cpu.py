@@ -291,20 +291,23 @@ def test_validation_preserves_upstream_failure_sampling(monkeypatch):
 @pytest.mark.parametrize("late_failure", [False, True])
 def test_reclaim_samples_the_post_eviction_inventory(monkeypatch, late_failure):
     queue = _FakeTransferQueue({})
-    queue.add_group("ready", status="finished", trajectories=2)
+    queue.add_group("ready", status="finished", trajectories=2, global_steps=2)
     if late_failure:
         queue.add_group("failed", status="failure", trajectories=1)
+        queue.add_group("older", status="running", trajectories=2, global_steps=1)
     _patch_transfer_queue(monkeypatch, queue)
     snapshots = []
 
     def list_groups():
+        if late_failure and len(snapshots) == 1:
+            queue.items["train"]["older"]["status"] = "finished"
         snapshots.append(set(queue.items["train"]))
         return queue.kv_list()
 
     monkeypatch.setattr(tq, "kv_list", list_groups)
     actor = _make_actor(trainer_mode="separate_async", drop_incomplete_groups=False)
-    batch, metrics, _ = asyncio.run(actor.sample_after_reclaim(1, 1))
-    assert _uids(batch) == {"ready"}
+    batch, metrics, _ = asyncio.run(actor.sample_after_reclaim(2, 1))
+    assert _uids(batch) == {"older" if late_failure else "ready"}
     assert len(snapshots) == (2 if late_failure else 1)
     assert "failed" not in snapshots[-1]
     assert metrics.get("training/rollout_failure/evicted_samples", 0) == int(late_failure)
