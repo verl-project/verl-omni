@@ -13,12 +13,24 @@
 # limitations under the License.
 """Read deferred diffusion training fields on actor and reference workers."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Literal
+
 import torch
 import transfer_queue as tq
 from tensordict import TensorDict
+from verl.utils import tensordict_utils as tu
 
-from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS, DiffusionTrajectoryFieldsConfig
+from verl_omni.workers.config.diffusion.model import (
+    DIFFUSION_TQ_CACHE_SCOPE,
+    DIFFUSION_TQ_KEYS,
+    DiffusionTrajectoryFieldsConfig,
+)
 from verl_omni.workers.utils.padding import diffusion_sequence_fields, embeds_padding_2_no_padding
+
+TrajectoryCacheAction = Literal["infer", "ref", "update"]
 
 
 def _dense_trajectory_fields(fetched: TensorDict) -> TensorDict:
@@ -52,12 +64,7 @@ def _dense_trajectory_fields(fetched: TensorDict) -> TensorDict:
     return TensorDict(dense_fields, batch_size=fetched.batch_size)
 
 
-def materialize_diffusion_trajectory(data: TensorDict, fields: DiffusionTrajectoryFieldsConfig) -> TensorDict:
-    """Read deferred diffusion fields if present, preserving driver-owned values."""
-    if DIFFUSION_TQ_KEYS not in data.keys():
-        return data
-
-    keys = data.get(DIFFUSION_TQ_KEYS).tolist()
+def _read_trajectory(data: TensorDict, fields: DiffusionTrajectoryFieldsConfig, keys: tuple[str, ...]) -> TensorDict:
     unique_keys = list(dict.fromkeys(keys))
     fetched = tq.kv_batch_get(keys=unique_keys, partition_id="train", select_fields=fields.required + fields.optional)
     if missing := set(fields.required).difference(fetched.keys()):
@@ -70,4 +77,86 @@ def materialize_diffusion_trajectory(data: TensorDict, fields: DiffusionTrajecto
     if len(keys) != len(unique_keys):
         positions = {key: index for index, key in enumerate(unique_keys)}
         trajectory = trajectory[[positions[key] for key in keys]]
-    return embeds_padding_2_no_padding(data.exclude(DIFFUSION_TQ_KEYS).update(trajectory))
+    return trajectory
+
+
+def _merge_trajectory(data: TensorDict, trajectory: TensorDict) -> TensorDict:
+    return embeds_padding_2_no_padding(data.exclude(DIFFUSION_TQ_KEYS, DIFFUSION_TQ_CACHE_SCOPE).update(trajectory))
+
+
+def materialize_diffusion_trajectory(data: TensorDict, fields: DiffusionTrajectoryFieldsConfig) -> TensorDict:
+    """Read deferred diffusion fields if present, preserving driver-owned values."""
+    if DIFFUSION_TQ_KEYS not in data.keys():
+        return data
+    keys = tuple(data.get(DIFFUSION_TQ_KEYS).tolist())
+    return _merge_trajectory(data, _read_trajectory(data, fields, keys))
+
+
+@dataclass
+class _TrajectoryCacheEntry:
+    scope: tuple[str, int]
+    keys: tuple[str, ...]
+    shadowed_fields: frozenset[str]
+    trajectory: TensorDict
+    versions: tuple[int, ...]
+
+
+def _cache_versions(trajectory: TensorDict, max_bytes: int) -> tuple[int, ...] | None:
+    storages = {}
+    versions = []
+    for value in trajectory.values():
+        if value.device.type != "cpu" or value.layout != torch.strided or value.is_inference():
+            return None
+        storage = value.untyped_storage()
+        storages[storage.data_ptr()] = storage.nbytes()
+        versions.append(value._version)
+    return tuple(versions) if sum(storages.values()) <= max_bytes else None
+
+
+class DiffusionTrajectoryMaterializer:
+    """Reuse one worker-local CPU trajectory within a sampled training batch."""
+
+    def __init__(self, fields: DiffusionTrajectoryFieldsConfig):
+        self.fields = fields
+        self._entry: _TrajectoryCacheEntry | None = None
+
+    @contextmanager
+    def materialize(self, data: TensorDict, *, action: TrajectoryCacheAction) -> Iterator[TensorDict]:
+        """Retain successful actor reads until update, and let matching ref reads borrow them."""
+        scope = tu.get_non_tensor_data(data, DIFFUSION_TQ_CACHE_SCOPE, default=None)
+        if scope is None or DIFFUSION_TQ_KEYS not in data.keys():
+            self._entry = None
+            yield materialize_diffusion_trajectory(data, self.fields)
+            return
+
+        keys = tuple(data.get(DIFFUSION_TQ_KEYS).tolist())
+        shadowed_fields = frozenset(self.fields.required + self.fields.optional).intersection(data.keys())
+        entry = self._entry
+        if action != "ref" or (entry is not None and entry.scope != scope):
+            self._entry = None
+        if (
+            entry is not None
+            and entry.scope == scope
+            and entry.keys == keys
+            and entry.shadowed_fields == shadowed_fields
+            and all(
+                value._version == version
+                for value, version in zip(entry.trajectory.values(), entry.versions, strict=True)
+            )
+        ):
+            trajectory = entry.trajectory
+        else:
+            entry = None
+            trajectory = _read_trajectory(data, self.fields, keys)
+        if action == "infer" and entry is None:
+            versions = _cache_versions(trajectory, scope[1])
+            if versions is not None:
+                entry = _TrajectoryCacheEntry(scope, keys, shadowed_fields, trajectory, versions)
+
+        try:
+            yield _merge_trajectory(data, trajectory)
+        except BaseException:
+            self._entry = None
+            raise
+        if action == "infer":
+            self._entry = entry

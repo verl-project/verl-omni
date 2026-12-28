@@ -39,6 +39,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DIFFUSION_TQ_KEYS = "_diffusion_tq_keys"
+DIFFUSION_TQ_CACHE_SCOPE = "_diffusion_tq_cache_scope"
 DIFFUSION_TQ_DRIVER_REQUIRED = frozenset({"prompts", "uid", "rm_scores", "all_timesteps"})
 DIFFUSION_TQ_DRIVER_FIELDS = tuple(sorted(DIFFUSION_TQ_DRIVER_REQUIRED | {"rollout_log_probs", "extra_fields"}))
 
@@ -106,7 +107,9 @@ class DiffusionTrajectoryFieldsConfig(BaseConfig):
         fields = self.required + self.optional
         if any(not name.strip() for name in fields) or len(set(fields)) != len(fields):
             raise ValueError("Trajectory fields must be distinct non-empty names across required and optional")
-        if overlap := set(fields).intersection((*DIFFUSION_TQ_DRIVER_FIELDS, DIFFUSION_TQ_KEYS)):
+        if overlap := set(fields).intersection(
+            (*DIFFUSION_TQ_DRIVER_FIELDS, DIFFUSION_TQ_KEYS, DIFFUSION_TQ_CACHE_SCOPE)
+        ):
             raise ValueError(f"Trajectory fields cannot include driver-owned fields: {sorted(overlap)}")
 
 
