@@ -15,6 +15,7 @@
 
 import json
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -67,10 +68,10 @@ class TalkerBatch:
     text_embedding_mask: torch.Tensor
     codec_embedding_mask: torch.Tensor
     codec_mask: torch.Tensor
-    attention_mask: torch.Tensor
     codec_lens: list[int]
     logit_start: list[int]
     speaker_slots: list[int]
+    seq_lens: list[int]
 
 
 def build_talker_batch(
@@ -100,7 +101,6 @@ def build_talker_batch(
     text_mask = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
     codec_embedding_mask = torch.zeros_like(text_mask)
     codec_mask = torch.zeros_like(text_mask)
-    attention_mask = torch.zeros((batch_size, seq_len), dtype=torch.long, device=device)
 
     for index, (sample_text, sample_codes) in enumerate(zip(text_ids, audio_codes, strict=True)):
         ids = sample_text.reshape(-1).to(device=device, dtype=torch.long)
@@ -131,7 +131,6 @@ def build_talker_batch(
         codec_embedding_mask[index, 3 : text_start + text_len + codec_len] = True
         codec_embedding_mask[index, speaker_slot] = False
         codec_mask[index, start : start + codec_len] = True
-        attention_mask[index, : text_start + text_len + codec_len] = True
 
     return TalkerBatch(
         input_ids,
@@ -139,10 +138,10 @@ def build_talker_batch(
         text_mask.unsqueeze(-1),
         codec_embedding_mask.unsqueeze(-1),
         codec_mask,
-        attention_mask,
         codec_lens,
         [text_start + text_len - 2 for text_len in text_lens],
         [speaker_slot] * batch_size,
+        [text_start + text_len + codec_len for text_len, codec_len in zip(text_lens, codec_lens, strict=True)],
     )
 
 
@@ -173,10 +172,22 @@ def codec0_input_embeddings(talker, batch: TalkerBatch, speaker_embedding: torch
 
 
 def codec0_logits(talker, batch: TalkerBatch, speaker_embedding: torch.Tensor) -> torch.Tensor:
+    """Run the talker over the batch packed into one decoder sequence.
+
+    Sample ``i`` contributes its first ``seq_lens[i] - 1`` positions (the last embedding has no
+    target), so packed row ``sum(seq_lens[:i]) - i + k`` is its position ``k`` and predicts position
+    ``k + 1``. Position ids restart at every sample while the attention mask stays ``None``, from
+    which the decoder derives a block-diagonal causal mask.
+    """
     embeddings = codec0_input_embeddings(talker, batch, speaker_embedding)
+    decoder_inputs = embeddings[:, :-1]
+    decoder_lens = torch.tensor([length - 1 for length in batch.seq_lens], device=decoder_inputs.device)
+    positions = torch.arange(decoder_inputs.shape[1], device=decoder_inputs.device).expand(decoder_inputs.shape[0], -1)
+    keep = positions < decoder_lens.unsqueeze(1)
     output = talker(
-        inputs_embeds=embeddings[:, :-1],
-        attention_mask=batch.attention_mask[:, :-1],
+        inputs_embeds=decoder_inputs[keep].unsqueeze(0),
+        attention_mask=None,
+        position_ids=positions[keep].unsqueeze(0),
         use_cache=False,
         output_hidden_states=False,
     )
@@ -197,38 +208,51 @@ def mask_codec0_logits(logits: torch.Tensor, codebook_vocab: int, codec_eos_toke
 
 def tts_actor_logits(
     model,
-    input_ids,
-    attention_mask,
-    tts_text_ids,
-    tts_audio_codes,
-    response_len,
-    text_len,
-    speaker_embedding,
+    input_ids: torch.Tensor,
+    tts_text_ids: list[torch.Tensor],
+    tts_audio_codes: list[torch.Tensor],
+    sample_offsets: torch.Tensor,
+    prompt_lens: torch.Tensor,
+    response_lens: torch.Tensor,
+    speaker_embedding: torch.Tensor,
 ) -> torch.Tensor:
-    batch_size, output_len = input_ids.shape
-    texts, codes, response_starts = [], [], []
-    for index in range(batch_size):
-        response_size, text_size = int(response_len[index]), int(text_len[index])
-        response_start = int(attention_mask[index].sum()) - response_size
-        if response_start < 1 or response_start + response_size > output_len:
-            raise ValueError("Invalid Qwen3-TTS response alignment.")
-        policy_ids = input_ids[index, response_start : response_start + response_size].long()
-        codec0_ids = tts_audio_codes[index, :response_size, 0].long()
+    """Codec-0 logits of a packed actor micro-batch, aligned to the engine's log-prob rows.
+
+    Args:
+        model: The configured Qwen3-TTS module (``.talker`` and ``.config``).
+        input_ids: ``(1, N)`` packed policy tokens; sample ``i`` spans ``sample_offsets[i]:sample_offsets[i + 1]``.
+        tts_text_ids: Per-sample 1-D text token tensors.
+        tts_audio_codes: Per-sample ``(response_lens[i], NUM_CODEBOOKS)`` codec frames.
+        sample_offsets: ``(B + 1,)`` sample offsets in ``input_ids``.
+        prompt_lens: ``(B,)`` prompt token counts ``P_i``, all at least one.
+        response_lens: ``(B,)`` response token counts ``R_i``; ``sample_offsets.diff() == prompt_lens + response_lens``.
+        speaker_embedding: ``(1, hidden)`` fixed speaker vector.
+
+    Returns:
+        ``(1, N, V)`` logits: row ``sample_offsets[i] + P_i - 1 + j`` carries the codec-0 distribution for
+        response token ``j`` of sample ``i``; every other row is zeros.
+
+    Raises:
+        RuntimeError: If a sample's policy tokens differ from its codec-0 replay frames.
+        ValueError: If a packed token falls outside the codec-0 vocabulary.
+    """
+    offsets, prompts, responses = sample_offsets.tolist(), prompt_lens.tolist(), response_lens.tolist()
+    response_starts = [offset + prompt_len for offset, prompt_len in zip(offsets[:-1], prompts, strict=True)]
+    for index, (response_start, response_len) in enumerate(zip(response_starts, responses, strict=True)):
+        policy_ids = input_ids[0, response_start : response_start + response_len].long()
+        codec0_ids = tts_audio_codes[index][:, 0].to(device=input_ids.device).long()
         if not torch.equal(policy_ids, codec0_ids):
             mismatch = int(torch.nonzero(policy_ids != codec0_ids, as_tuple=False)[0])
             raise RuntimeError(
                 f"Qwen3-TTS codec trajectory is not aligned with actor labels: sample={index}, frame={mismatch}."
             )
-        texts.append(tts_text_ids[index, :text_size].long())
-        codes.append(tts_audio_codes[index, :response_size].long())
-        response_starts.append(response_start)
 
     talker = model.talker
     sub_vocab = int(talker.code_predictor.get_input_embeddings()[0].num_embeddings)
     tokens = TalkerTokens.from_config(model.config)
     batch = build_talker_batch(
-        texts,
-        codes,
+        tts_text_ids,
+        tts_audio_codes,
         tokens,
         device=input_ids.device,
         sub_codebook_vocab=sub_vocab,
@@ -240,11 +264,10 @@ def tts_actor_logits(
     )
     if int(input_ids.min()) < 0 or int(input_ids.max()) >= logits.shape[-1]:
         raise ValueError("Qwen3-TTS actor token IDs are outside the codec-0 logit vocabulary.")
-    output_vocab = logits.shape[-1]
-    aligned = logits.new_zeros((batch_size, output_len, output_vocab))
-    for index, response_start in enumerate(response_starts):
-        codec_len = batch.codec_lens[index]
-        target = slice(response_start - 1, response_start - 1 + codec_len)
-        source = batch.logit_start[index]
-        aligned[index, target] = logits[index, source : source + codec_len]
+    aligned = logits.new_zeros((1, input_ids.shape[1], logits.shape[-1]))
+    packed_rows = list(accumulate((length - 1 for length in batch.seq_lens), initial=0))
+    for index, (response_start, response_len) in enumerate(zip(response_starts, responses, strict=True)):
+        target = response_start - 1
+        source = packed_rows[index] + batch.logit_start[index]
+        aligned[0, target : target + response_len] = logits[0, source : source + response_len]
     return aligned

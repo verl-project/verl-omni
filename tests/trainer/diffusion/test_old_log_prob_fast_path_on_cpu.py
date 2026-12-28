@@ -21,8 +21,8 @@ from hydra import compose, initialize_config_dir
 from transfer_queue import KVBatchMeta
 from verl import DataProto
 from verl.single_controller.base.worker import DispatchInfo
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob

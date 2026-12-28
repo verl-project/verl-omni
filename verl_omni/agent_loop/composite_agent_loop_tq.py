@@ -28,7 +28,7 @@ import ray
 import torch
 import transfer_queue as tq
 from tensordict import NonTensorData, TensorDict
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _config_to_sampling_dict
 from verl_omni.agent_loop.diffusion_agent_loop_tq import (

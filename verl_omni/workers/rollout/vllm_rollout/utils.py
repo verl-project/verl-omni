@@ -17,9 +17,14 @@ import time
 import traceback
 
 import torch
-from verl.utils.device import get_visible_devices_keyword
-from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
-from verl.workers.rollout.vllm_rollout.utils import VLLM_LORA_INT_ID, VLLM_LORA_NAME, VLLM_LORA_PATH, set_death_signal
+from verl.utils.distributed.device import get_visible_devices_keyword
+from verl.workers.rollout.vllm.patch.model_patch import patch_vllm_moe_model_weight_loader
+from verl.workers.rollout.vllm.utils.vllm_utils import (
+    VLLM_LORA_INT_ID,
+    VLLM_LORA_NAME,
+    VLLM_LORA_PATH,
+    set_death_signal,
+)
 from vllm_omni.diffusion.worker.diffusion_worker import CustomPipelineWorkerExtension
 
 from verl_omni.utils.vllm_omni import OmniTensorLoRARequest, VLLMOmniHijack
@@ -127,7 +132,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
             verl_seed = os.environ.get("VERL_SEED")
             if verl_seed is not None:
-                from verl.workers.engine.utils import enable_full_determinism
+                from verl.utils.distributed.determinism import enable_full_determinism
 
                 enable_full_determinism(seed=int(verl_seed))
 
@@ -202,7 +207,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         (:mod:`verl_omni.workers.rollout.vllm_rollout.delta_apply`).
         """
 
-        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+        from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 
         if peft_config is None and self._pending_lora_peft_config is not None:
             peft_config = self._pending_lora_peft_config
@@ -338,7 +343,7 @@ def _apply_lora_from_ipc(self, receiver, peft_config: dict) -> None:
     # go through vllm-omni's DiffusionLoRAManager, which expects the
     # OmniLoRARequest-derived ``OmniTensorLoRARequest``. Pick by worker type.
     if self._get_standard_weight_model_and_config() is not None:
-        from verl.utils.vllm.utils import TensorLoRARequest
+        from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest
 
         lora_request = TensorLoRARequest(
             lora_name=VLLM_LORA_NAME,

@@ -178,18 +178,15 @@ def runtime_manager(monkeypatch, request):
         pipeline.transformer = transformer
         manager = DiffusionLoRAManager(pipeline, device=torch.device("cpu"), dtype=torch.float32)
         params, config = _export_qwen_actor(monkeypatch, backend, architecture)
-        yield manager, params, config
+        yield manager, params, config, architecture
 
 
 @pytest.mark.parametrize("case", ["unmapped", "full", "zero_init", "output_only"])
 def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
 
-    manager, params, config = runtime_manager
-    if case == "unmapped":
-        params = {name.replace("transformer.base_model.model.", "transformer.", 1): t for name, t in params.items()}
-        monkeypatch.setattr(manager.pipeline, "map_lora_update_to_engine", lambda tensors, config: (tensors, config))
-    elif case == "zero_init":
+    manager, params, config, architecture = runtime_manager
+    if case == "zero_init":
         params = {name: torch.zeros_like(tensor) if ".lora_B." in name else tensor for name, tensor in params.items()}
     elif case == "output_only":
         params = {name: tensor for name, tensor in params.items() if ".to_out.0." in name}
@@ -198,10 +195,15 @@ def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
     mapped, _ = manager.pipeline.map_lora_update_to_engine(
         {name: tensor.clone() for name, tensor in params.items()}, config
     )
+    if case == "unmapped":
+        params = {name.replace("transformer.base_model.model.", "transformer.", 1): t for name, t in params.items()}
+        monkeypatch.setattr(manager.pipeline, "map_lora_update_to_engine", lambda tensors, config: (tensors, config))
     request = OmniTensorLoRARequest(
         lora_name="actor", lora_int_id=1, lora_path="in-memory", lora_tensors=params, peft_config=config
     )
-    if case == "unmapped":
+    # The engine aliases ``to_out.0`` for the Qwen-Image pipeline itself; Qwen-Image-2.1 must still
+    # arrive pre-mapped.
+    if case == "unmapped" and architecture == "qwen21":
         with pytest.raises(ValueError, match=r"binding is incomplete.*to_out\.0"):
             manager.set_active_adapter(request)
         return
@@ -236,7 +238,7 @@ def _assert_bound_weights(manager, mapped):
 def test_export_replace_and_remove_adapter_clears_previous_weights(runtime_manager):
     from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
 
-    manager, params, config = runtime_manager
+    manager, params, config, _ = runtime_manager
     for factor in (1.0, -0.5):
         tensors = {name: tensor * factor for name, tensor in params.items()}
         mapped, _ = manager.pipeline.map_lora_update_to_engine(

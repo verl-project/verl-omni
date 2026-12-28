@@ -30,7 +30,7 @@ import logging
 import os
 
 from verl import DataProto
-from verl.utils.debug import marked_timer
+from verl.utils.profiler import marked_timer
 
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,

@@ -23,8 +23,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import tempfile
 import uuid
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -33,7 +35,8 @@ import torch
 import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
-from verl.checkpoint_engine import CheckpointEngineManager
+from transfer_queue import KVBatchMeta
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.single_controller.ray import (
@@ -45,13 +48,13 @@ from verl.single_controller.ray import (
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
+from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
-from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 from verl_omni.trainer.distillation.self_distillation import (
@@ -71,9 +74,12 @@ from verl_omni.trainer.perf_profiler_trigger import (
     build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
+from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.tracking import ValidationAudio, export_validation_audio, log_validation_audio
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 __all__ = ["OmniPPOTrainer"]
 
@@ -149,6 +155,17 @@ def _raw_prompt_has_media_blocks(raw_prompt: Any) -> bool:
     return False
 
 
+def _final_validation_keys(keys: list[str], limit: int) -> list[str]:
+    """Match PPOTrainer._validate's final-output order for the keyless table callback."""
+    final = {}
+    for position, key in enumerate(keys):
+        parts = key.rsplit("_", 2)
+        session, index = (f"{parts[0]}_{parts[1]}", int(parts[2])) if len(parts) == 3 else (key, 0)
+        if session not in final or index > final[session][0]:
+            final[session] = (index, position)
+    return [keys[i] for i in sorted(pos for _, pos in final.values())[:limit]]
+
+
 class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     """``PPOTrainer`` whose worker groups get rendezvous port sub-ranges.
 
@@ -158,6 +175,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     _training_watchdog: TrainingWatchdog | None = None
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
     _profile_window_active: bool = False
+    _validation_audio: dict[str, ValidationAudio | None] | None = None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -208,10 +226,10 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     def _profile_worker_roles(self) -> set[str]:
         return {role for role, _, _ in self._profile_worker_groups()}
 
-    def fit(self, agent_loop_manager: Any) -> Any:
+    def fit(self, streaming_dataloader: Any) -> Any:
         """Close continuous windows if training exits between steps."""
         try:
-            return super().fit(agent_loop_manager)
+            return super().fit(streaming_dataloader)
         finally:
             self._cleanup_active_profiling()
 
@@ -303,9 +321,15 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             self._cleanup_active_profiling()
 
     def _compute_metrics(
-        self, batch: Any, metrics: dict[str, Any], timing_raw: dict[str, Any], global_steps: int, epoch: int
+        self,
+        batch: Any,
+        metric_data: dict[str, Any],
+        metrics: dict[str, Any],
+        timing_raw: dict[str, Any],
+        global_steps: int,
+        epoch: int,
     ) -> None:
-        super()._compute_metrics(batch, metrics, timing_raw, global_steps, epoch)
+        super()._compute_metrics(batch, metric_data, metrics, timing_raw, global_steps, epoch)
         report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
         controller = self._perf_profiler_controller
         if controller is not None and controller.on_step_metrics(
@@ -320,6 +344,120 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             has_rollout_managers=bool(self._rollout_server_managers()),
         ):
             self.curr_step_profile = True
+
+    def _validate(self) -> dict[str, float]:
+        trainer = self.config.trainer
+        enabled = trainer.v1.get("log_val_audio", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("trainer.v1.log_val_audio must be a boolean.")
+        if not enabled or trainer.log_val_generations <= 0:
+            return super()._validate()
+        loggers = [trainer.logger] if isinstance(trainer.logger, str) else trainer.logger
+        if not trainer.get("validation_data_dir") and {"wandb", "swanlab"}.isdisjoint(loggers):
+            return super()._validate()
+
+        self._validation_audio = {}
+        try:
+            return super()._validate()
+        finally:
+            self._validation_audio = None
+
+    def _sample_replay(
+        self,
+        *,
+        global_steps: int,
+        partition_id: str,
+        batch_size: int,
+        prompts: TensorDict | None = None,
+    ) -> tuple[KVBatchMeta, dict, int]:
+        # verl clears each validation batch before the table and JSONL hooks run.
+        batch, metrics, exhausted = super()._sample_replay(
+            global_steps=global_steps, partition_id=partition_id, batch_size=batch_size, prompts=prompts
+        )
+        if partition_id == "val" and self._validation_audio is not None:
+            try:
+                self._collect_validation_audio(batch.keys)
+            except BaseException:
+                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                raise
+        return batch, metrics, exhausted
+
+    def _collect_validation_audio(self, batch_keys: list[str]) -> None:
+        samples = self._validation_audio
+        limit = self.config.trainer.log_val_generations
+        if samples is None or len(samples) >= limit:
+            return
+        keys = _final_validation_keys(batch_keys, limit - len(samples))
+        if not keys:
+            return
+        data = tq.kv_batch_get(keys=keys, partition_id="val", select_fields=["raw_prompt", "extra_fields"])
+        prompts = _extract_non_tensor_list(data, "raw_prompt", len(keys)) or [None] * len(keys)
+        extras = _extract_non_tensor_list(data, "extra_fields", len(keys)) or [None] * len(keys)
+        for key, prompt, extra in zip(keys, prompts, extras, strict=True):
+            if not isinstance(extra, dict) or extra.get("audio") is None:
+                # Text-only sessions still occupy a row in the validator's score list.
+                samples[key] = None
+                continue
+            if prompt is None or extra.get("audio_sample_rate") is None:
+                raise ValueError(f"Validation audio requires raw_prompt and audio_sample_rate for {key}.")
+            text = prompt if isinstance(prompt, str) else last_user_prompt(prompt)
+            samples[key] = ValidationAudio(text, extra["audio"], extra["audio_sample_rate"])
+
+    def _maybe_log_val_generations(self, inputs: list[str], outputs: list[str], scores: list[float]) -> None:
+        samples = self._validation_audio
+        if samples is None:
+            return super()._maybe_log_val_generations(inputs, outputs, scores)
+        rows = [
+            (clip.prompt if clip else inputs[i], outputs[i], scores[i], clip) for i, clip in enumerate(samples.values())
+        ]
+        log_validation_audio(self.validation_generations_logger, self.config.trainer.logger, rows, self.global_steps)
+
+    def _dump_generations(
+        self,
+        inputs: list[str],
+        outputs: list[str],
+        gts: list[Any],
+        scores: list[float],
+        reward_extra_infos_dict: dict[str, list],
+        dump_path: str,
+    ) -> None:
+        samples = self._validation_audio
+        if samples is not None:
+            if "validation_audio_path" in reward_extra_infos_dict:
+                raise ValueError("Reward diagnostics conflict with the reserved validation_audio_path field.")
+            keys = reward_extra_infos_dict["uid"]
+            paths = export_validation_audio(samples, Path(dump_path), self.global_steps)
+            inputs = [
+                clip.prompt if (clip := samples.get(key)) else text for key, text in zip(keys, inputs, strict=True)
+            ]
+            reward_extra_infos_dict = {
+                **reward_extra_infos_dict,
+                "validation_audio_path": [paths.get(key) for key in keys],
+            }
+        super()._dump_generations(inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path)
+
+    @staticmethod
+    def _write_generations(
+        inputs: list[str],
+        outputs: list[str],
+        gts: list[Any],
+        scores: list[float],
+        reward_extra_infos_dict: dict[str, list],
+        dump_path: str,
+        global_steps: int,
+    ) -> None:
+        """Publish a complete audio manifest even when validation repeats a checkpoint step."""
+        args = inputs, outputs, gts, scores, reward_extra_infos_dict
+        if "validation_audio_path" not in reward_extra_infos_dict:
+            return PPOTrainer._write_generations(*args, dump_path, global_steps)
+
+        root = Path(dump_path)
+        root.mkdir(parents=True, exist_ok=True)
+        filename = f"{global_steps}.jsonl"
+        with tempfile.TemporaryDirectory(dir=root, prefix=".validation-") as staging:
+            PPOTrainer._write_generations(*args, staging, global_steps)
+            published = (Path(staging) / filename).replace(root / filename)
+        logger.info("Published validation audio manifest to %s", published)
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
@@ -398,9 +536,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
                 "Use omni_sync."
             )
         self_cfg = self.distillation_config.self_teacher
-        is_separate_async = (
-            trainer_mode == "omni_separate_async" or getattr(self, "standalone_server_manager", None) is not None
-        )
+        is_separate_async = self._is_separate_async()
         if self_cfg.teacher_source == "ema":
             if is_separate_async:
                 raise NotImplementedError(
@@ -554,6 +690,11 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
+        # 4. Create the rollout manager: one actor that owns every rollout pool and routes
+        # requests to them, created before the trainer so a pool can start while it initializes.
+        self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
+        pending_pools = list(self._start_pools_before_trainer_init())
+
         # DIFF vs upstream: one disjoint sub-range of ray_master_port_range per group.
         pools = [(pool, class_dict) for pool, class_dict in self.resource_pool_to_cls.items() if class_dict]
         master_port_range = OmegaConf.select(self.config.trainer, "ray_master_port_range")
@@ -608,39 +749,52 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         # 8. initialize teacher loop manager
         self._init_teacher_loop_manager()
 
-        # 9. initialize agent loop manager
-        # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with actor_rollout_ref.hybrid_engine=False)
-        # set ``self._enable_hybrid_replicas = False`` before super()._setup();
-        # they get an empty manager here and serve rollout from their
-        # standalone replicas only.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            self.llm_server_manager: LLMServerManager = LLMServerManager.create(
-                config=self.config,
-                worker_group=self.actor_rollout_wg,
-                rollout_resource_pool=actor_rollout_resource_pool,
-            )
-        else:
-            self.llm_server_manager = LLMServerManager.create_empty(config=self.config)
+        # 9. start the pools that need neither the hybrid pool nor the checkpoint, then the
+        # hybrid pool and the checkpoint manager over it
+        self._init_hybrid_pool_and_checkpoint_manager(actor_rollout_resource_pool, pending_pools)
 
-        # 10. initialize checkpoint engine manager
-        checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        checkpoint_engine_config.backend = "naive"
-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-            config=checkpoint_engine_config,
-            actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
-        )
-        logger.info("checkpoint engine manager initialized")
-
-        # sleep all replicas to load checkpoint
-        self.checkpoint_manager.sleep_replicas()
+        # Put the hybrid engines to sleep to free their memory for the checkpoint.
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
         # DIFF vs upstream: seed the EMA self-teacher adapter from default before checkpoint resume.
         if self._uses_ema_self_teacher():
             self.actor_rollout_wg.copy_adapter(source="default", target="ema")
         self._load_checkpoint()
+        ray.get(pending_pools)
 
         logger.info("all initialize finished, ready to fit")
+
+    def _init_hybrid_pool_and_checkpoint_manager(self, actor_rollout_resource_pool, pending_pools: list) -> None:
+        """Start the remaining rollout pools and the checkpoint manager over the hybrid pool."""
+        pending_pools += self._start_pools_before_checkpoint()
+        checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+        checkpoint_engine_config.backend = "naive"
+        # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
+        # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
+        if getattr(self, "_enable_hybrid_replicas", True):
+            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
+            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+            waiting = [hybrid_pool, *pending_pools]
+            while hybrid_pool in waiting:
+                ready, waiting = ray.wait(waiting, num_returns=1)
+                ray.get(ready)
+            # A pool that failed by now is reported before the checkpoint loads; the others
+            # are waited for once it is loaded.
+            if pending_pools:
+                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                config=checkpoint_engine_config,
+                actor_wg=self.actor_rollout_wg,
+                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+            )
+            logger.info("checkpoint engine manager initialized")
+        else:
+            # Nothing on the training side receives weights.
+            self.checkpoint_manager = None
+            logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
     def _ensure_teacher_unembeds(self) -> None:
         """Load teacher lm_head unembedding matrices onto actor workers once for nitrobrew."""
@@ -770,16 +924,18 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             )
         return raw_prompts[index]
 
+    def _is_separate_async(self) -> bool:
+        """Separate-async trainers serve rollout from a standalone pool that never sleeps."""
+        return isinstance(self, PPOTrainerSeparateAsync)
+
     def _get_self_teacher_llm_client(self):
         """Return an ``LLMServerClient`` that forwards ``prompt_ids`` and ``prompt_logprobs``.
 
-        In ``omni_separate_async``, ``get_llm_client()`` returns
-        ``FullyAsyncLLMServerClient``, whose ``generate()`` drops prompt-logprob
-        ``extra_fields``; request the base client from ``standalone_server_manager``.
+        ``PPOTrainerSeparateAsync.get_llm_client()`` returns ``FullyAsyncLLMServerClient``, whose
+        ``generate()`` drops prompt-logprob ``extra_fields``; request the base client instead.
         """
-        standalone_mgr = getattr(self, "standalone_server_manager", None)
-        if standalone_mgr is not None:
-            return standalone_mgr.get_client()
+        if self._is_separate_async():
+            return LLMServerManager.build_client(self.llm_server_manager, self.config)
         return self.get_llm_client()
 
     def _wake_colocated_rollout_replicas(self) -> None:
@@ -797,7 +953,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         replicas_asleep: bool = False,
     ) -> tuple[list, bool]:
         """Run self-teacher scoring and return ``(results, replicas_awake_after)``."""
-        is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        is_separate_async = self._is_separate_async()
         if not has_any_teacher_query:
             return asyncio.run(score_all_coro()), not replicas_asleep
 
@@ -1014,7 +1170,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if not is_self_distillation_enabled(getattr(self, "distillation_config", None)):
             return super()._step_once(metrics, timing_raw, sample_batch_size)
 
-        is_separate_async = getattr(self, "standalone_server_manager", None) is not None
+        is_separate_async = self._is_separate_async()
         colocated_rm = self.reward_loop_manager.reward_loop_worker_handles is None
 
         # 1. sample batch from replay buffer
@@ -1022,10 +1178,8 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         # the async reward loop already populated rm_scores and rollout replicas are awake.
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
-            batch, off_policy_metrics = self.replay_buffer.sample(
-                global_steps=self.global_steps,
-                partition_id="train",
-                batch_size=sample_batch_size,
+            batch, off_policy_metrics, _ = ray.get(
+                self.streaming_dataloader.sample.remote(self.global_steps, sample_batch_size, "train")
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature

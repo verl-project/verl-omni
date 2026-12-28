@@ -37,8 +37,8 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig
 
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1

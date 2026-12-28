@@ -21,7 +21,7 @@ import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from verl.protocol import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
 

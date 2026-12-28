@@ -142,7 +142,7 @@ def test_embeds_padding_2_no_padding_without_mask():
 
 def test_embeds_padding_2_no_padding_nested_tensor_ragged_idx():
     """test nested tensors from embeds_padding_2_no_padding with _ragged_idx=1"""
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     batch_size = 4
     dim = 16

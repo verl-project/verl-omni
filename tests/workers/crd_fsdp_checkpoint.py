@@ -23,7 +23,7 @@ import torch
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from verl.trainer.config import CheckpointConfig
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig
 
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig, DiffusionModelConfig
@@ -163,7 +163,7 @@ def make_batch(model_config, device, rank=0):
         },
         [2],
     )
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     tu.assign_non_tensor(batch, micro_batch_size_per_gpu=2, use_dynamic_bsz=False)
     return batch
@@ -198,7 +198,7 @@ def make_reference_engine(engine, device):
 
 def assert_distributed_update(engine, actor, device):
     """Compare rank-distinct FSDP2 gradients and an optimizer update with one global-batch forward."""
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     rank = torch.distributed.get_rank()
     world_size = torch.distributed.get_world_size()

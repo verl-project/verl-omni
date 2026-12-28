@@ -31,7 +31,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -366,13 +366,13 @@ def test_uses_verl_omni_collect_lora_params():
 
 
 def test_collect_lora_params_import_not_from_verl():
-    """AST has no ``collect_lora_params`` from ``verl.utils.fsdp_utils``."""
+    """AST has no ``collect_lora_params`` from ``verl.workers.engine.fsdp.utils.fsdp_utils``."""
     tree = _parse_omni_impl_ast()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "verl.utils.fsdp_utils":
+        if isinstance(node, ast.ImportFrom) and node.module == "verl.workers.engine.fsdp.utils.fsdp_utils":
             for alias in node.names:
                 assert alias.name != "collect_lora_params", (
-                    "omni_impl imports collect_lora_params from verl.utils.fsdp_utils "
+                    "omni_impl imports collect_lora_params from verl.workers.engine.fsdp.utils.fsdp_utils "
                     "(should be verl_omni.utils.fsdp_utils)"
                 )
 
@@ -430,7 +430,7 @@ def test_build_module_calls_adapter_configure_model(architecture, model_stage):
         patch.object(model_base_mod.OmniModelBase, "get_class_by_name", return_value=fake_adapter_cls) as mock_get_cls,
         patch.object(omni_impl, "get_init_weight_context_manager", return_value=MagicMock()),
         patch.object(omni_impl.warnings, "catch_warnings", return_value=MagicMock()),
-        patch("verl.utils.torch_dtypes.PrecisionType") as precision_type,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as precision_type,
     ):
         precision_type.to_dtype.side_effect = lambda value: value
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -481,7 +481,7 @@ def test_build_module_calls_adapter_selected_auto_model_loader():
         patch.object(model_base_mod.OmniModelBase, "get_class_by_name", return_value=adapter_cls),
         patch.object(omni_impl, "get_init_weight_context_manager", return_value=MagicMock()),
         patch.object(omni_impl.warnings, "catch_warnings", return_value=MagicMock()),
-        patch("verl.utils.torch_dtypes.PrecisionType") as precision_type,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as precision_type,
     ):
         precision_type.to_dtype.side_effect = lambda value: value
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -518,7 +518,7 @@ def _build_on_meta_rank(auto_model_cls):
     with (
         patch.object(model_base_mod.OmniModelBase, "get_class_by_name", return_value=adapter_cls),
         patch.object(omni_impl, "get_init_weight_context_manager", return_value=omni_impl.init_empty_weights),
-        patch("verl.utils.torch_dtypes.PrecisionType") as precision_type,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as precision_type,
     ):
         precision_type.to_dtype.side_effect = lambda value: value
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -569,7 +569,7 @@ def test_build_module_rejects_mixed_frozen_parameters_without_fsdp1_orig_params(
         patch.object(omni_impl.AutoModelForMultimodalLM, "from_pretrained", return_value=loaded_module),
         patch.object(omni_impl, "get_init_weight_context_manager", return_value=MagicMock()),
         patch.object(omni_impl.warnings, "catch_warnings", return_value=MagicMock()),
-        patch("verl.utils.torch_dtypes.PrecisionType") as precision_type,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as precision_type,
     ):
         precision_type.to_dtype.side_effect = lambda value: value
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -623,7 +623,7 @@ def test_build_lora_module_casts_to_target_dtype():
 
     with (
         patch.object(omni_impl.FSDPEngineWithLMHead, "_build_lora_module", return_value=fake_module),
-        patch("verl.utils.torch_dtypes.PrecisionType") as mock_prec,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as mock_prec,
     ):
         mock_prec.to_dtype.return_value = torch.float32
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -655,7 +655,7 @@ def test_build_lora_module_bfloat16_cast():
 
     with (
         patch.object(omni_impl.FSDPEngineWithLMHead, "_build_lora_module", return_value=fake_module),
-        patch("verl.utils.torch_dtypes.PrecisionType") as mock_prec,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as mock_prec,
     ):
         mock_prec.to_dtype.return_value = torch.bfloat16
         engine = object.__new__(omni_impl.OmniFSDPEngine)
@@ -823,7 +823,7 @@ def test_direct_preference_prepare_model_outputs_for_inference():
 
 def test_postprocess_batch_func_converts_preference_outputs_to_nested_tensor():
     """DPO inference postprocess reuses the base jagged NestedTensor path."""
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
     from verl.workers.engine.fsdp.transformer_impl import postprocess_batch_func
 
     data = TensorDict({}, batch_size=[3])
@@ -999,8 +999,8 @@ def test_build_fsdp_module_injects_ignored_params_on_root_only(monkeypatch):
         calls.append((target, kwargs.get("ignored_params")))
         return target
 
-    import verl.utils.fsdp_utils as verl_fsdp_utils
-    import verl.utils.torch_dtypes as torch_dtypes
+    import verl.utils.tensor.torch_dtypes as torch_dtypes
+    import verl.workers.engine.fsdp.utils.fsdp_utils as verl_fsdp_utils
 
     monkeypatch.setattr(torch.distributed.fsdp, "fully_shard", fake_fully_shard)
     monkeypatch.setattr(verl_fsdp_utils, "_select_fsdp2_wrap_targets", lambda model, names: [wrap_target])
@@ -1062,8 +1062,8 @@ def test_build_fsdp_module_rejects_trainable_ignored_params(monkeypatch):
     module = _FrozenTowerModule()
     module.tower.requires_grad_(True)  # e.g. a LoRA target/exclude drift
 
-    import verl.utils.fsdp_utils as verl_fsdp_utils
-    import verl.utils.torch_dtypes as torch_dtypes
+    import verl.utils.tensor.torch_dtypes as torch_dtypes
+    import verl.workers.engine.fsdp.utils.fsdp_utils as verl_fsdp_utils
 
     monkeypatch.setattr(torch.distributed.fsdp, "fully_shard", lambda target, **kwargs: target)
     monkeypatch.setattr(verl_fsdp_utils, "_select_fsdp2_wrap_targets", lambda model, names: [])
@@ -1104,8 +1104,8 @@ def test_build_fsdp_module_skips_wrap_targets_under_ignored_subtrees(monkeypatch
         calls.append((target, kwargs.get("ignored_params")))
         return target
 
-    import verl.utils.fsdp_utils as verl_fsdp_utils
-    import verl.utils.torch_dtypes as torch_dtypes
+    import verl.utils.tensor.torch_dtypes as torch_dtypes
+    import verl.workers.engine.fsdp.utils.fsdp_utils as verl_fsdp_utils
 
     # verl's selector blanket-wraps every nn.Embedding, including tower.embed_positions.
     monkeypatch.setattr(
