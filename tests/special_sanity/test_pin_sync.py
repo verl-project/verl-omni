@@ -52,7 +52,6 @@ RESTATED_PINS: dict[str, tuple[str | tuple[str, ...], tuple[str, ...]]] = {
             rf"`VLLM_VERSION`\s*\|\s*`v{VERSION_PATTERN}",
         ),
         (
-            "AGENTS.md",
             "docker/Dockerfile.npu",
             "docker/Dockerfile.rocm",
             "docker/Dockerfile.rocm-prebuilt",

@@ -85,7 +85,7 @@ def publish_checkpoint_atomically(
     *,
     is_complete: Callable[[Path], bool] | None = None,
     force: bool = False,
-    allow_in_place_update: bool = True,
+    allow_in_place_update: bool | Callable[[], bool] = True,
     publish_last: Iterable[str] = (),
 ) -> Path:
     """Stage a checkpoint on the target's filesystem and publish without clobbering readers.
@@ -100,7 +100,9 @@ def publish_checkpoint_atomically(
             directory even if ``is_complete`` already reports it complete.
         allow_in_place_update: When False, refuse to overwrite an existing
             non-empty directory that does not satisfy ``is_complete`` and
-            re-raise the rename ``OSError``.
+            re-raise the rename ``OSError``. A callable is consulted after
+        ``populate`` has run, so it can decide on the destination's state
+        at publication time.
         publish_last: Relative POSIX paths (such as ``model_index.json`` or
             metadata markers) replaced last during in-place updates, in order.
 
@@ -134,7 +136,8 @@ def publish_checkpoint_atomically(
                 raise
             if not force and is_complete is not None and is_complete(resolved_target):
                 return target
-            if not allow_in_place_update:
+            allowed = allow_in_place_update() if callable(allow_in_place_update) else allow_in_place_update
+            if not allowed:
                 raise
             publish_staged_files(staged_dir, resolved_target, publish_last=publish_last)
             return target

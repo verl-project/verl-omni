@@ -27,6 +27,7 @@ from verl_omni.pipelines.minicpm.prompt_parity import (
     MINICPM_ENGINE_AUDIO_SLOT,
     MINICPM_ENGINE_IMAGE_SLOT,
     MINICPM_IMAGE_SLOT,
+    MINICPM_VIDEO_SLOT,
     MiniCPMMediaTokens,
     bind_minicpm_processor,
     flatten_block_content_to_slots,
@@ -403,12 +404,17 @@ def test_flatten_block_content_does_not_mutate_input():
 
 
 def test_flatten_block_content_rejects_unsupported_blocks():
-    with pytest.raises(ValueError, match="cannot render content block type 'video'"):
-        flatten_block_content_to_slots([{"role": "user", "content": [{"type": "video", "video": "/tmp/x.mp4"}]}])
+    with pytest.raises(ValueError, match="cannot render content block type 'foo'"):
+        flatten_block_content_to_slots([{"role": "user", "content": [{"type": "foo", "foo": "bar"}]}])
     with pytest.raises(ValueError, match="content blocks must be dicts"):
         flatten_block_content_to_slots([{"role": "user", "content": ["raw string"]}])
     # string content passes through untouched
     assert flatten_block_content_to_slots([{"role": "user", "content": "plain"}])[0]["content"] == "plain"
+    # video blocks render to their slot like the other media
+    flattened = flatten_block_content_to_slots(
+        [{"role": "user", "content": [{"type": "video", "video": "/tmp/x.mp4"}]}]
+    )
+    assert flattened[0]["content"] == MINICPM_VIDEO_SLOT
 
 
 def test_wrapper_apply_chat_template_flattens_and_delegates():

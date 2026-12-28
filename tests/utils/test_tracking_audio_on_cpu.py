@@ -19,6 +19,7 @@ import sys
 import types
 import wave
 from pathlib import Path
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 import torch
@@ -273,3 +274,31 @@ def test_validate_audio_batch_preserves_absent_audio_and_rates(monkeypatch):
         [None, None],
         [None, None],
     )
+
+
+def test_audio_failures_preserve_scores_and_use_only_available_clips(monkeypatch, tmp_path):
+    tracking = _load_tracking_module(monkeypatch)
+    wandb, swanlab, table = Mock(), Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "wandb", wandb)
+    monkeypatch.setitem(sys.modules, "swanlab", swanlab)
+    wandb.Audio.side_effect = ["encoded", RuntimeError("bad clip")]
+    swanlab.log.side_effect = RuntimeError("offline")
+    writer = Mock(wraps=tracking._write_wav, side_effect=[OSError("no space"), DEFAULT])
+    monkeypatch.setattr(tracking, "_write_wav", writer)
+
+    samples = {key: tracking.ValidationAudio(key, torch.ones(8), 16000) for key in ("one", "two")}
+    paths = tracking.export_validation_audio(samples, tmp_path, 7)
+    rows = [("one", "first", 0.25, samples["one"]), ("two", "second", 0.5, samples["two"])]
+    tracking.log_validation_audio(table, ["wandb", "swanlab", "tensorboard"], rows, 7)
+
+    assert set(paths) == {"two"}
+    assert (tmp_path / paths["two"]).is_file()
+    wandb.log.assert_called_once_with({"val/audios/sample_1": "encoded"}, step=7, commit=False)
+    swanlab.log.assert_called_once()
+    unavailable = "[audio unavailable]"
+    for backend, first, second in [
+        ("wandb", "val/audios/sample_1", unavailable),
+        ("swanlab", unavailable, unavailable),
+        ("tensorboard", "first", "second"),
+    ]:
+        table.log.assert_any_call([backend], [("one", first, 0.25), ("two", second, 0.5)], 7)
