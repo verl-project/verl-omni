@@ -2730,7 +2730,8 @@ class DiffusionARTLoss(DiffusionLossFn):
         """``routing_weights`` of the reward functions in sorted-name order, ``(K, 2)`` with video/audio columns.
 
         Raises:
-            ValueError: if a reward function lacks a weight or a modality receives no reward at all.
+            ValueError: if a reward function lacks a weight, a weight is not finite or a modality receives no
+                reward at all.
         """
         matrix = OmniNFTLoss._build_reward_routing_matrix(
             reward_names=sorted(reward_functions),
@@ -2738,6 +2739,8 @@ class DiffusionARTLoss(DiffusionLossFn):
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
+        if not bool(torch.isfinite(matrix).all()):
+            raise ValueError("reward.reward_functions.*.routing_weights must be finite.")
         for column, modality in enumerate(("video", "audio")):
             if not bool(matrix[:, column].any()):
                 raise ValueError(

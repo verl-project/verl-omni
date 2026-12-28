@@ -877,9 +877,11 @@ def test_validate_trainer_config_accepts_routing_that_reaches_both_modalities():
         ({"look": (1.5, 0.0), "sound": None}, "Reward 'sound' must define routing_weights"),
         ({"look": (1.5, 0.0), "clip": (1.0, 0.0)}, "No reward is routed to the audio latents"),
         ({"look": (0.0, 0.0), "sound": (1.0, 1.0)}, "Reward 'look' must route to at least one modality"),
+        ({"look": (1.5, 0.0), "sound": ("nan", 0.5)}, "routing_weights must be finite"),
+        ({"look": ("inf", 0.0), "sound": (0.0, 0.5)}, "routing_weights must be finite"),
     ],
 )
-def test_validate_trainer_config_rejects_incomplete_reward_routing(weights, match):
+def test_validate_trainer_config_rejects_unusable_reward_routing(weights, match):
     config = compose_trainer_config(ART_OVERRIDES + routing_overrides(**weights))
     with pytest.raises(ValueError, match=match):
         DiffusionARTLoss.validate_trainer_config(config)
