@@ -472,6 +472,9 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if self._perf_profiler_controller is not None:
             self._perf_profiler_controller.configure_nsight_options(wg_kwargs)
 
+    def _init_actor_model(self) -> None:
+        self.actor_rollout_wg.init_model()
+
     def _setup(self):
         # Faithful copy of verl's PPOTrainer._setup; deltas are DIFF-marked.
         self._init_tokenizer()
@@ -581,7 +584,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
 
         # 6. initialize actor and ref model engine
         self.actor_rollout_wg = all_wg[str(actor_role)]
-        self.actor_rollout_wg.init_model()
+        self._init_actor_model()
         logger.info("actor and ref model engine initialized")
 
         if self.use_reference_policy and not self.ref_in_actor:

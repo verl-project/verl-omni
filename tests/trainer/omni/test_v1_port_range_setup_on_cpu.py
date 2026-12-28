@@ -13,7 +13,10 @@
 # limitations under the License.
 """CPU tests for the omni v1 trainers' rendezvous port-range wiring (OmniPPOTrainer)."""
 
-from unittest.mock import MagicMock
+import asyncio
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from omegaconf import OmegaConf
@@ -257,6 +260,74 @@ def test_separate_async_setup_without_hybrid_replicas_stays_in_trainer_mode(stub
     # standalone pool only, so the trainer never lends an engine it does not have.
     assert harness.current_mode is HybridEngineMode.TRAINER
     assert harness.balancer_adds == 0
+
+
+@pytest.mark.parametrize("failure", [None, "actor", "rollout", "after_rollout"])
+def test_parallel_startup_waits_for_both_pools(stubbed_setup, monkeypatch, failure):
+    _stub_separate_async(monkeypatch)
+    config = _config(standalone_gpu_memory_utilization=0.85)
+    config.trainer.v1 = {"separate_async": {"parallel_init_standalone": True}}
+    trainer = _SeparateAsyncHarness(config, enable_hybrid_replicas=False)
+    started, finished, cancelled = Event(), Event(), Event()
+    manager = MagicMock()
+    manager.global_load_balancer = None
+    manager.rollout_replicas = [
+        SimpleNamespace(servers=["server"], workers=["worker"], resource_pool=SimpleNamespace(pgs=["group"]))
+    ]
+
+    async def init_rollout():
+        assert stubbed_setup.created
+        started.set()
+        if failure == "rollout":
+            raise RuntimeError("rollout startup failed")
+        if failure == "actor":
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    async def init_balancer():
+        manager.global_load_balancer = "router"
+        finished.set()
+
+    def init_actor(self):
+        assert started.wait(timeout=3)
+        if failure == "actor":
+            raise RuntimeError("actor startup failed")
+        if failure == "after_rollout":
+            assert finished.wait(timeout=3)
+            raise RuntimeError("after_rollout startup failed")
+
+    manager._initialize_llm_servers = init_rollout
+    manager._init_global_load_balancer = init_balancer
+    monkeypatch.setattr(_RoleWorkerGroup, "init_model", init_actor)
+    module = ray_omni_trainer_separate_async
+    with (
+        patch.object(module, "LLMServerManager", return_value=manager) as constructor,
+        patch.object(module.ray, "kill") as kill,
+        patch.object(module.ray.util, "remove_placement_group") as remove,
+    ):
+        if failure:
+            with pytest.raises(RuntimeError, match=f"{failure} startup failed"):
+                trainer._setup()
+            assert cancelled.is_set() == (failure == "actor")
+            expected = {"worker", "server"}
+            if failure == "after_rollout":
+                expected.add("router")
+            assert {call.args[0] for call in kill.call_args_list} == expected
+            remove.assert_called_once_with("group")
+            module.OmniCheckpointEngineManager.assert_not_called()
+        else:
+            trainer._setup()
+            assert finished.is_set()
+            assert trainer.standalone_server_manager is manager
+            module.OmniCheckpointEngineManager.assert_called_once()
+            kill.assert_not_called()
+            remove.assert_not_called()
+        assert constructor.call_args.kwargs["start_rank"] == 0
+        assert constructor.call_args.kwargs["config"].actor_rollout_ref.rollout.gpu_memory_utilization == 0.85
+        assert config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.4
 
 
 def test_setup_registers_and_inits_separate_ref_policy_group(stubbed_setup):

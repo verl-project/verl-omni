@@ -18,6 +18,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from hydra import compose, initialize_config_dir
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, get_trainer_cls
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
@@ -97,6 +98,19 @@ def test_init_tokenizer_wires_omni_model_config():
     assert trainer.tokenizer == "fake_tok"
     assert trainer.processor == "fake_proc"
     assert trainer._model_architecture == "fake_arch"
+
+
+def test_parallel_startup_rejects_hybrid_replicas():
+    config = _compose_config(
+        [
+            "+trainer.v1.separate_async.parallel_init_standalone=true",
+            "trainer.v1.separate_async.hybrid_rollout.enable_switch=true",
+        ]
+    )
+    trainer = OmniPPOTrainerSeparateAsync(config)
+    with patch.object(OmniPPOTrainer, "_setup") as setup, pytest.raises(ValueError, match="hybrid replicas"):
+        trainer._setup()
+    setup.assert_not_called()
 
 
 class TestLoraAwareWiring:

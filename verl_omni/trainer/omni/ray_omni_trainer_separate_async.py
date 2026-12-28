@@ -13,12 +13,16 @@
 # limitations under the License.
 """Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
 
+import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 
 import numpy as np
 import ray
 import transfer_queue as tq
+from omegaconf import OmegaConf
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.core_algos import agg_loss
@@ -42,6 +46,19 @@ from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
 
 logger = logging.getLogger(__name__)
+
+
+def _shutdown_standalone(manager: LLMServerManager) -> None:
+    # The pinned manager has no shutdown API. Servers run outside the workers' placement groups.
+    with ExitStack() as cleanup:
+        for replica in getattr(manager, "rollout_replicas", []):
+            if replica.resource_pool is not None:
+                for group in replica.resource_pool.pgs or ():
+                    cleanup.callback(ray.util.remove_placement_group, group)
+            for actor in (*replica.workers, *replica.servers):
+                cleanup.callback(ray.kill, actor, no_restart=True)
+        if getattr(manager, "global_load_balancer", None) is not None:
+            cleanup.callback(ray.kill, manager.global_load_balancer, no_restart=True)
 
 
 @register_trainer("omni_separate_async")
@@ -214,14 +231,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         elif Role.ActorRollout in self.role_worker_mapping:
             self.role_worker_mapping[Role.ActorRollout] = ray.remote(OmniDetachActorWorker)
 
-    def _setup(self):
-        # Faithful copy of verl's PPOTrainerSeparateAsync._setup; super() lands on
-        # OmniPPOTrainer._setup (rendezvous port ranges) instead of PPOTrainer._setup.
-        super()._setup()
-
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
+    def _standalone_config(self):
         # Standalone replicas have dedicated GPUs; keep their memory budget
         # separate from the hybrid replicas that share GPUs with training.
         standalone_config = deepcopy(self.config)
@@ -229,9 +239,63 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
         if standalone_memory is not None:
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
-        )
+        return standalone_config
+
+    def _init_actor_model(self) -> None:
+        # Actor placement must claim its GPUs before standalone replicas request theirs.
+        if self._start_standalone is not None:
+            self._start_standalone()
+        super()._init_actor_model()
+
+    def _setup_parallel(self) -> LLMServerManager:
+        # Keep the partially initialized manager reachable if either pool fails.
+        manager = LLMServerManager(config=self._standalone_config(), start_rank=0)
+
+        async def initialize() -> None:
+            await manager._initialize_llm_servers()
+            await manager._init_global_load_balancer()
+
+        try:
+            with (
+                asyncio.Runner(loop_factory=asyncio.new_event_loop) as runner,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                loop = runner.get_loop()
+                task = loop.create_task(initialize())
+                startup = None
+
+                def start_rollout() -> None:
+                    nonlocal startup
+                    startup = pool.submit(loop.run_until_complete, task)
+
+                try:
+                    self._start_standalone = start_rollout
+                    super()._setup()
+                    startup.result()
+                except BaseException:
+                    loop.call_soon_threadsafe(task.cancel)
+                    raise
+                finally:
+                    self._start_standalone = None
+        except BaseException:
+            try:
+                _shutdown_standalone(manager)
+            except Exception:
+                logger.exception("Failed to release standalone rollout resources")
+            raise
+        return manager
+
+    def _setup(self):
+        if OmegaConf.select(self.config, "trainer.v1.separate_async.parallel_init_standalone", default=False):
+            if self._enable_hybrid_replicas:
+                raise ValueError("parallel_init_standalone requires dedicated rollout without hybrid replicas")
+            self.standalone_server_manager = self._setup_parallel()
+        else:
+            self._start_standalone = None
+            super()._setup()
+            self.standalone_server_manager = LLMServerManager.create(
+                config=self._standalone_config(), start_rank=len(self.llm_server_manager.rollout_replicas)
+            )
         rollout_config = self.config.actor_rollout_ref.rollout
         if rollout_config.prometheus.enable:
             server_addresses = (
