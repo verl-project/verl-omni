@@ -58,6 +58,7 @@ NoGPU = type("NoGPU", (), {
     "nvmlInit": staticmethod(lambda: None),
     "nvmlDeviceGetCount": staticmethod(lambda: 0),
     "nvmlShutdown": staticmethod(lambda: None),
+    "NVML_GPU_FABRIC_UUID_LEN": 16,
 })
 import_utils.import_pynvml = lambda: NoGPU
 

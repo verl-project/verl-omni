@@ -159,7 +159,10 @@ multi_turn:
 engine_kwargs:
 
   # vllm-omni engine config
-  vllm_omni: {}
+  vllm_omni:
+
+    # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
+    stage_init_timeout: 1800
 
 # Reuse text-encoder outputs for repeated diffusion prompts.
 enable_prompt_embed_cache: false

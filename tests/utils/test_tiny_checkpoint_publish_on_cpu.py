@@ -256,3 +256,27 @@ def test_multimodal_qwen3_omni_validator_handles_truncated_config_json(tmp_path)
     ckpt.mkdir()
     (ckpt / "config.json").write_text('{"thinker_config": {}\nextra', encoding="utf-8")
     assert _checkpoint_has_required_mm_token_ids(ckpt) is False
+
+
+def test_publish_checkpoint_atomically_consults_in_place_permission_after_populate(tmp_path):
+    target = tmp_path / "ckpt"
+    target.mkdir()
+    (target / "stale.bin").write_text("stale")
+    seen = []
+
+    def populate(staging: Path) -> None:
+        (staging / "fresh.bin").write_text("fresh")
+        seen.append("populate")
+        (target / "foreign.bin").write_text("foreign")  # the destination changes while staging runs
+
+    def allow() -> bool:
+        seen.append("check")
+        return not (target / "foreign.bin").exists()
+
+    with pytest.raises(OSError):
+        publish_checkpoint_atomically(target, populate, is_complete=lambda _path: False, allow_in_place_update=allow)
+
+    assert seen == ["populate", "check"]
+    assert (target / "stale.bin").read_text() == "stale"
+    assert (target / "foreign.bin").read_text() == "foreign"
+    assert not (target / "fresh.bin").exists()

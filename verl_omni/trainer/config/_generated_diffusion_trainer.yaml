@@ -285,7 +285,8 @@ actor_rollout_ref:
       _target_: verl.workers.config.MultiTurnConfig
       enable: false
     engine_kwargs:
-      vllm_omni: {}
+      vllm_omni:
+        stage_init_timeout: 1800
     enable_prompt_embed_cache: false
     prompt_embed_cache_size: 32
     enable_prompt_embed_cache_routing_affinity: false

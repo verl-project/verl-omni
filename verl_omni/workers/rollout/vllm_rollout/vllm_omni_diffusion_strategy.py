@@ -260,6 +260,10 @@ class DiffusionStrategy(OmniStrategyBase):
             "or stage_overrides)."
         )
 
+    def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
+        super().preprocess_engine_kwargs(engine_kwargs)
+        self._derive_init_timeout(engine_kwargs)
+
     def prepare_engine_args(self, engine_args: dict[str, Any], args: Namespace) -> None:
         config = self.server.config
         parallel_config = engine_args.get("parallel_config")
