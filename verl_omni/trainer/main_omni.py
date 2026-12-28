@@ -355,9 +355,9 @@ def launch_ray_task_runner(
             # struct DictConfig where inserting a new env_vars key raises ConfigKeyError.
             default_runtime_env.setdefault("env_vars", {})["TRANSFER_QUEUE_ENABLE"] = "1"
 
+        runtime_env_kwargs = merge_determinism_runtime_env(config, runtime_env_kwargs)
         platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
         runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
-        runtime_env = merge_determinism_runtime_env(config, runtime_env)
         validate_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")

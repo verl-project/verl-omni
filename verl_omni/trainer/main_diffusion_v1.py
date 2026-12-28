@@ -113,14 +113,15 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         export_batch_invariant_env()
 
     ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+    runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+    runtime_env_kwargs = merge_determinism_runtime_env(config, runtime_env_kwargs)
     # Merge into a fresh config: user-provided env_vars may be in struct mode.
     runtime_env = OmegaConf.merge(
         get_ppo_ray_runtime_env(),
-        ray_init_kwargs.get("runtime_env", {}),
+        runtime_env_kwargs,
     )
     if config.transfer_queue.enable:
         runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
-    runtime_env = merge_determinism_runtime_env(config, runtime_env)
     validate_determinism_runtime_env(config, runtime_env)
     if not ray.is_initialized():
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
