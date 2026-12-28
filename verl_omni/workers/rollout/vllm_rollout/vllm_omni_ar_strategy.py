@@ -18,6 +18,7 @@ import math
 import os
 import tempfile
 from argparse import Namespace
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import yaml
@@ -88,6 +89,42 @@ def _drop_none_mapping_values(value: Any) -> Any:
     return value
 
 
+def _duplex_session_capacity(engine_kwargs: dict[str, Any], config: Any) -> int | None:
+    """The session cap of a duplex deploy, or ``None`` when the knob is unset.
+
+    ``engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker`` times
+    ``rollout.agent.num_workers``. Unset, the adapter's own
+    ``duplex_session.max_sessions`` stands.
+
+    Args:
+        engine_kwargs: The ``engine_kwargs.vllm_omni`` mapping.
+        config: The rollout config.
+
+    Returns:
+        The number of sessions one rollout wave may admit.
+
+    Raises:
+        ValueError: When either factor is not a positive integer, or
+            ``duplex_session`` is not a mapping.
+    """
+    duplex_session = engine_kwargs.get("duplex_session")
+    if duplex_session is not None and not isinstance(duplex_session, Mapping):
+        raise ValueError(
+            f"engine_kwargs.vllm_omni.duplex_session must be a mapping, got {type(duplex_session).__name__}"
+        )
+    per_worker = (duplex_session or {}).get("max_sessions_per_worker")
+    if per_worker is None:
+        return None
+    num_workers = config.agent.num_workers
+    for name, value in (
+        ("duplex_session.max_sessions_per_worker", per_worker),
+        ("rollout.agent.num_workers", num_workers),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"duplex session capacity: {name} must be a positive integer, got {value!r}")
+    return per_worker * num_workers
+
+
 _TIMEOUT_KEYS = frozenset({"stage_init_timeout", "stage-init-timeout", "init_timeout", "init-timeout"})
 
 
@@ -101,6 +138,9 @@ class ARStrategy(OmniStrategyBase):
 
     rollout_config_cls = RolloutConfig
     model_config_cls = OmniModelConfig
+    #: The server monkey-patches the model runner for this mode
+    #: (``collective_rpc("monkey_patch_model")`` after engine start).
+    patches_model_runner = True
 
     def __init__(self, server: Any) -> None:
         super().__init__(server)
@@ -307,6 +347,16 @@ class ARStrategy(OmniStrategyBase):
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
         deploy_dict.update(adapter_cls.deploy_config_overrides(pipeline_mode))
+        if deploy_dict.get("session_mode") == "duplex":
+            capacity = _duplex_session_capacity(engine_kwargs, self.server.config)
+            if capacity is not None:
+                # A parked session holds its runner slot until the next step frees it, so the
+                # policy stage's table must hold a whole wave (the global cap would bind every stage).
+                session = dict(deploy_dict.get("duplex_session") or {})
+                session["max_sessions"] = capacity
+                deploy_dict["duplex_session"] = session
+                stage_extras[policy_stage_id].setdefault("max_num_seqs", capacity)
+                engine_kwargs["max_num_seqs"] = None
         # Default to serial execution: the orchestrator's async-chunk prewarm
         # submits unconditioned placeholder requests that crash downstream
         # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).
