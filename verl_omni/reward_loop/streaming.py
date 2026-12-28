@@ -37,15 +37,19 @@ __all__ = ["AsyncRewardClient", "create_async_reward_client", "merge_reward_outp
 @dataclass
 class _RewardReplica:
     worker: ActorHandle
-    is_local: bool = False
+    is_local: bool | None = None
     pending: int = 0
 
-    async def discover_locality(self, source_node: str) -> None:
+    async def discover_locality(self, source_node: str) -> bool:
+        """Return whether the probe timed out."""
         try:
             async with asyncio.timeout(1.0):
                 self.is_local = await self.worker.get_score_node_id.remote() == source_node
-        except (RayActorError, TimeoutError):
-            self.is_local = False
+        except TimeoutError:
+            return True
+        except RayActorError:
+            pass
+        return False
 
     def priority(self) -> tuple[int, bool]:
         return self.pending, not self.is_local
@@ -56,17 +60,32 @@ class _LocalRewardRouter:
 
     def __init__(self, handles: dict[str, tuple[ActorHandle, ...]]):
         self._groups = {name: [_RewardReplica(worker) for worker in workers] for name, workers in handles.items()}
+        self._discovery: asyncio.Task[None] | None = None
+        self._retry: asyncio.Future | None = None
 
-    async def discover(self) -> None:
+    async def wait_for_discovery(self) -> None:
+        if self._discovery is None:
+            self._discovery = asyncio.create_task(self._discover())
+        # A cancelled sample must leave discovery available to its peers.
+        await asyncio.shield(self._discovery)
+
+    async def _discover(self) -> None:
         source_node = ray.get_runtime_context().get_node_id()
-        await asyncio.gather(
-            *(
-                replica.discover_locality(source_node)
-                for replicas in self._groups.values()
-                if len(replicas) > 1
-                for replica in replicas
-            )
-        )
+        replicas = [replica for group in self._groups.values() if len(group) > 1 for replica in group]
+        timed_out = await asyncio.gather(*(replica.discover_locality(source_node) for replica in replicas))
+        retries = [
+            replica.discover_locality(source_node)
+            for replica, expired in zip(replicas, timed_out, strict=True)
+            if expired
+        ]
+        if retries:
+            self._retry = asyncio.gather(*retries, return_exceptions=True)
+
+    def cancel_discovery(self) -> list[asyncio.Future]:
+        pending = [task for task in (self._discovery, self._retry) if task is not None]
+        for task in pending:
+            task.cancel()
+        return pending
 
     @contextmanager
     def reserve(self):
@@ -133,7 +152,7 @@ def create_async_reward_client(
             outputs = await dispatch_reward_groups(data, selected, {})
         return merge_reward_outputs([values[0] for values in outputs.values()])
 
-    return AsyncRewardClient(score, config, discover_locality=router.discover if router else None)
+    return AsyncRewardClient(score, config, locality_router=router)
 
 
 class AsyncRewardClient:
@@ -144,11 +163,10 @@ class AsyncRewardClient:
         score: Callable[[DataProto], Awaitable[dict]],
         config: StreamingRewardConfig | None = None,
         *,
-        discover_locality: Callable[[], Awaitable[None]] | None = None,
+        locality_router: _LocalRewardRouter | None = None,
     ):
         self._score = score
-        self._discover_locality = discover_locality
-        self._discovery: asyncio.Future[None] | None = None
+        self._locality_router = locality_router
         self._timeout = config.timeout if config is not None else None
         self._slots = asyncio.Semaphore(config.max_inflight) if config is not None else None
         self._pending = set()
@@ -176,11 +194,8 @@ class AsyncRewardClient:
             return await self._score(data)
         if self._closed:
             raise RuntimeError("Streaming reward admission is closed")
-        if self._discover_locality is not None:
-            if self._discovery is None:
-                self._discovery = asyncio.ensure_future(self._discover_locality())
-            # A cancelled sample must leave discovery available to its peers.
-            await asyncio.shield(self._discovery)
+        if self._locality_router is not None:
+            await self._locality_router.wait_for_discovery()
             if self._closed:
                 raise RuntimeError("Streaming reward admission is closed")
         async with asyncio.timeout(self._timeout):
@@ -195,7 +210,6 @@ class AsyncRewardClient:
         """Stop accepting samples and wait for pending scores."""
         self._closed = True
         pending = list(self._pending)
-        if self._discovery is not None:
-            self._discovery.cancel()
-            pending.append(self._discovery)
+        if self._locality_router is not None:
+            pending.extend(self._locality_router.cancel_discovery())
         await await_owned(asyncio.gather(*pending, return_exceptions=True))

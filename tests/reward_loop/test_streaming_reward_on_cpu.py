@@ -582,9 +582,59 @@ async def test_slow_replica_probe_does_not_consume_scoring_timeout(monkeypatch):
         assert result["reward_score"] == 1
         local.compute_score_batch.remote.assert_awaited_once()
         remote.compute_score_batch.remote.assert_not_called()
-        remote.get_score_node_id.remote.assert_awaited_once()
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_outcome", ["recovered", "timeout", "close"])
+async def test_timed_out_local_probe_retries_without_blocking_scoring(monkeypatch, retry_outcome):
+    from verl_omni.reward_loop import streaming
+
+    monkeypatch.setattr(streaming.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "here"))
+    monkeypatch.setattr(streaming, "random", SimpleNamespace(choice=lambda candidates: candidates[0]))
+    first_probe_started = asyncio.Event()
+    retry_started, retry_release, retry_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def probe_local():
+        if not first_probe_started.is_set():
+            first_probe_started.set()
+            await asyncio.Future()
+        retry_started.set()
+        try:
+            await retry_release.wait()
+            return "here"
+        finally:
+            retry_finished.set()
+
+    local, remote = Mock(), Mock()
+    local.get_score_node_id.remote = AsyncMock(side_effect=probe_local)
+    remote.get_score_node_id.remote = AsyncMock(return_value="elsewhere")
+    local.compute_score_batch.remote = AsyncMock(return_value=[{"reward_score": 1}])
+    remote.compute_score_batch.remote = AsyncMock(return_value=[{"reward_score": 2}])
+    config = StreamingRewardConfig(prefer_local_workers=True, timeout=0.25)
+    client = create_async_reward_client({"model": (remote, local)}, config)
+    try:
+        async with asyncio.timeout(5):
+            assert (await _score(client, _sample(1)))["reward_score"] == 2
+            await retry_started.wait()
+            assert not retry_finished.is_set()
+            assert (await _score(client, _sample(2)))["reward_score"] == 2
+            if retry_outcome == "close":
+                async with asyncio.timeout(0.5):
+                    await client.close()
+                assert retry_finished.is_set()
+            else:
+                if retry_outcome == "recovered":
+                    retry_release.set()
+                await retry_finished.wait()
+                expected_score = 1 if retry_outcome == "recovered" else 2
+                assert (await _score(client, _sample(3)))["reward_score"] == expected_score
+    finally:
+        await client.close()
+
+    assert local.get_score_node_id.remote.await_count == 2
+    remote.get_score_node_id.remote.assert_awaited_once()
 
 
 @pytest.mark.asyncio

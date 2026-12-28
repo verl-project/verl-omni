@@ -896,11 +896,15 @@ from that agent and prefers its own node among ties. When the local replicas hav
 more outstanding requests, a remote replica can score the sample.
 
 On the first sample, the agent probes replica locations in parallel and caches
-the results. Each probe has its own one-second timeout. A replica with an unknown
-location remains eligible without a local preference. The scoring timeout starts
-after discovery. Cancelling a sample during discovery prevents its scoring
-requests from being submitted. Other samples can continue waiting for the same
-probes.
+the results. Each probe has its own one-second timeout. If an initial probe times
+out, the replica's location stays unknown and the agent retries once in the
+background with the same timeout. Scoring uses the locations already known, and
+replicas with unknown locations remain eligible without a local preference. A
+successful retry updates the location for subsequent requests. The scoring
+timeout starts after the initial probes. Cancelling a sample during initial
+discovery prevents its scoring requests from being submitted. Other samples can
+continue waiting for the same probes. Closing the client cancels unfinished
+probes and retries.
 
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`
