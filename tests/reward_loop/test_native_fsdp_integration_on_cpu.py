@@ -28,12 +28,14 @@ from verl_omni.reward_loop import reward_loop as reward_loop_module
 from verl_omni.reward_loop.native_fsdp import (
     FSDPRewardReplica,
     NativeFSDPExecutor,
+    NativeFSDPRequestError,
     terminate_ranks,
 )
-from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager
+from verl_omni.reward_loop.reward_loop import OmniFSDPRewardLoopWorker, OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model import MultiRewardModelManager
 from verl_omni.trainer import main_diffusion_v1 as main_module
 from verl_omni.trainer.main_diffusion_v1 import finish_training_resources
+from verl_omni.utils.reward_score.image_preference_utils import SingleImageRequiredError
 from verl_omni.workers.config.reward import (
     NativeRewardFSDPConfig,
     NativeRewardModelConfig,
@@ -301,6 +303,30 @@ async def test_lifecycle_reaches_both_replica_facades(monkeypatch):
         facade.wake_up_reward_model.remote.assert_awaited_once_with("pickscore")
         facade.sleep_reward_model.remote.assert_awaited_once_with("pickscore")
         facade.close_reward_model.remote.assert_awaited_once_with("pickscore")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", [SingleImageRequiredError, NativeFSDPRequestError])
+async def test_invalid_scoring_request_keeps_deployment_open(monkeypatch, cause):
+    owner = MultiRewardModelManager(config(), SimpleNamespace(world_size=2)).models["pickscore"]
+    facade = object.__new__(OmniFSDPRewardLoopWorker)
+    facade._replica = SimpleNamespace(_closed=False)
+    invalid, valid = object(), object()
+    scores = [{"score": 1.0}]
+
+    async def compute_score_batch(self, data):
+        if data is invalid:
+            raise RuntimeError("required reward failed") from cause("invalid input")
+        assert data is valid
+        return scores
+
+    monkeypatch.setattr(OmniRewardLoopWorker, "compute_score_batch", compute_score_batch)
+    owner.bind_workers([SimpleNamespace(compute_score_batch=SimpleNamespace(remote=facade.compute_score_batch))])
+    with pytest.raises(NativeFSDPRequestError, match="required reward failed"):
+        await owner.run_rpc("compute_score_batch", invalid)
+
+    assert not owner._closed
+    assert await owner.run_rpc("compute_score_batch", valid) == scores
 
 
 @pytest.mark.asyncio

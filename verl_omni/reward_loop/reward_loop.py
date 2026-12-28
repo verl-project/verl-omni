@@ -20,6 +20,7 @@ import numpy as np
 import ray
 import torch
 from omegaconf import open_dict
+from ray._private.state import available_resources_per_node
 from tensordict import TensorDict
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
@@ -433,18 +434,14 @@ class OmniRewardLoopManager(RewardLoopManager):
         facade = ray.remote(OmniFSDPRewardLoopWorker)
         placement = model.placement
         if placement.is_cpu:
-            context = ray.get_runtime_context()
-            node_id = context.get_node_id()
-            node = next(node for node in ray.nodes() if node["Alive"] and node["NodeID"] == node_id)
-            controller_cpus = context.get_assigned_resources().get("CPU", 0) if context.get_actor_id() else 0
-            capacity = node["Resources"].get("CPU", 0) - controller_cpus
+            node_id = ray.get_runtime_context().get_node_id()
+            capacity = available_resources_per_node().get(node_id, {}).get("CPU", 0)
             facade_cpus = 1
             required = sum(len(group) * placement.cpus_per_worker + facade_cpus for group in placement.replica_groups)
             if required > capacity:
                 raise ValueError(
                     f"FSDP reward model {model.name!r} requires {required} CPUs on the controller node "
-                    f"for ranks and scoring workers, but only {capacity:g} remain after reserving "
-                    f"{controller_cpus:g} for the controller"
+                    f"for ranks and scoring workers, but only {capacity:g} CPUs are currently available"
                 )
             strategy = ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
             facade = facade.options(num_cpus=facade_cpus, scheduling_strategy=strategy)
