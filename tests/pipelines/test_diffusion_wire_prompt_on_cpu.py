@@ -109,6 +109,24 @@ def test_minimax_canonical_ids_and_references_survive(algorithm):
     assert media == {"image": ["image"], "audio": ["audio"]}
 
 
+@pytest.mark.parametrize("algorithm", ["flow_grpo", "diffusion_nft"])
+def test_minimax_prompt_text_identifies_the_token_ids(algorithm):
+    from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MINIMAX_H3_TOKEN_ID_NATIVE_KEY
+
+    pipeline = object.__new__(VllmOmniPipelineBase.get_class("MiniMaxH3Pipeline", algorithm))
+
+    def prompt_text(token_ids):
+        request = SimpleNamespace(
+            prompts=[{"prompt_token_ids": token_ids}],
+            sampling_params=SimpleNamespace(extra_args={MINIMAX_H3_TOKEN_ID_NATIVE_KEY: True}),
+        )
+        pipeline._ensure_prompt_text(request)
+        return pipeline._extract_prompt(request.prompts[0])[0]
+
+    assert prompt_text([1, 2]) == prompt_text([1, 2])
+    assert len({prompt_text(ids) for ids in ([1, 2], [1, 3], [12], [1, 2, 3])}) == 4
+
+
 def test_bagel_keeps_top_level_media_without_copy_up():
     cls = VllmOmniPipelineBase.get_class("OmniBagelForConditionalGeneration", "flow_grpo")
     pipeline = object.__new__(cls)

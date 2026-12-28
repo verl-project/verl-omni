@@ -186,7 +186,7 @@ def test_rollout_output_reaches_actor_and_replays_joint_transition(monkeypatch) 
         rollout_output = pipeline.forward(request_batch)
 
     pipeline.tokenizer.decode.assert_not_called()
-    assert request.prompt["prompt"] == "[pretokenized]"
+    assert request.prompt["prompt"] == "[pretokenized:[1, 2]]"
     assert pipeline._h3_prompt_ids is None
     torch.testing.assert_close(rollout_output.trajectory_latents, trajectory["all_latents"])
     metadata = rollout_output.output["metadata"]
