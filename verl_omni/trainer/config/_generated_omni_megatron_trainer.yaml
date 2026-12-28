@@ -344,6 +344,7 @@ actor_rollout_ref:
       trtllm: {}
       vllm_omni:
         output_mode: ar
+        stage_init_timeout: 1800
     val_kwargs:
       _target_: verl.workers.config.SamplingConfig
       top_k: -1
@@ -1140,6 +1141,7 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+    log_val_audio: false
     watchdog:
       enabled: false
       window_size: 3

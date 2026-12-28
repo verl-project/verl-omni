@@ -951,6 +951,7 @@ def test_engine_registration_finding_points_at_the_class() -> None:
         ("verl_omni/agent_loop/dpo_agent_loop/__init__.py", ["VO021"]),
         ("verl_omni/agent_loop/utils/legacy.py", ["VO021"]),
         ("verl_omni/agent_loop/diffusion_agent_loop.py", []),
+        ("verl_omni/agent_loop/omni_duplex_agent_loop.py", []),
         ("verl_omni/agent_loop/utils.py", []),
         ("verl_omni/agent_loop/__init__.py", []),
         ("verl_omni/agent_loop/README.md", []),
