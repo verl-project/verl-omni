@@ -25,6 +25,7 @@ from omegaconf import OmegaConf
 from verl.utils.device import get_visible_devices_keyword
 from verl.workers.rollout import utils as verl_rollout_utils
 from vllm_omni.config.stage_config import StageExecutionType
+from vllm_omni.distributed.omni_connectors import load_omni_transfer_config
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.workers.config import DiffusionRolloutConfig
@@ -392,8 +393,8 @@ def test_diffusion_trainers_select_local_manager(module_name):
     assert trainer.LLMServerManager is DiffusionLLMServerManager
 
 
-def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
-    """Generate a deploy config for a two-stage AR pipeline (Thinker-like)."""
+def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids, stage_ids=(0, 1)):
+    """Generate a deploy config for a multi-stage AR pipeline (Thinker-like)."""
     fake_self = types.SimpleNamespace(
         config=types.SimpleNamespace(tensor_model_parallel_size=2),
         model_config=types.SimpleNamespace(lora={}, lora_rank=0, true_on_policy=False),
@@ -404,19 +405,13 @@ def _run_ar_write_deploy_config(monkeypatch, *, expert_parallel_stage_ids):
         def build_stage_configs(cls, pipeline_mode="thinker_only"):
             return [
                 types.SimpleNamespace(
-                    stage_id=0,
+                    stage_id=stage_id,
                     execution_type=StageExecutionType.LLM_AR,
-                    final_output=True,
-                    final_output_type="text",
+                    final_output=stage_id == 0,
+                    final_output_type="text" if stage_id == 0 else None,
                     sampling_constraints={},
-                ),
-                types.SimpleNamespace(
-                    stage_id=1,
-                    execution_type=StageExecutionType.LLM_AR,
-                    final_output=False,
-                    final_output_type=None,
-                    sampling_constraints={},
-                ),
+                )
+                for stage_id in stage_ids
             ]
 
         @classmethod
@@ -443,6 +438,29 @@ def test_deploy_config_marks_only_opted_in_stages_with_expert_parallel(monkeypat
 def test_deploy_config_omits_expert_parallel_by_default(monkeypatch):
     deploy = _run_ar_write_deploy_config(monkeypatch, expert_parallel_stage_ids=frozenset())
     assert all("enable_expert_parallel" not in stage for stage in deploy["stages"])
+
+
+@pytest.mark.parametrize("stage_ids", [(0, 1), (0, 1, 2)])
+def test_deploy_config_wires_each_hop_through_one_shared_memory_connector(monkeypatch, stage_ids):
+    deploy = _run_ar_write_deploy_config(monkeypatch, expert_parallel_stage_ids=frozenset(), stage_ids=stage_ids)
+    assert deploy["connectors"] == {"stage_handoff": {"name": "SharedMemoryConnector"}}
+    stages = deploy["stages"]
+    assert "input_connectors" not in stages[0]
+    for previous, stage in zip(stages, stages[1:], strict=False):
+        assert stage["input_connectors"] == {f"from_stage_{previous['stage_id']}": "stage_handoff"}
+    transfer = load_omni_transfer_config(config_dict=deploy)
+    assert {(source, target) for source, target in transfer.connectors} == set(
+        zip((str(i) for i in stage_ids), (str(i) for i in stage_ids[1:]), strict=False)
+    )
+    specs = list(transfer.connectors.values())
+    assert {spec.name for spec in specs} == {"SharedMemoryConnector"}
+    assert len({spec.extra["wakeup_scope"] for spec in specs}) == 1
+
+
+def test_deploy_config_single_stage_declares_no_edge(monkeypatch):
+    deploy = _run_write_deploy_config(monkeypatch, tensor_parallel_size=2)
+    assert "connectors" not in deploy
+    assert all("input_connectors" not in stage for stage in deploy["stages"])
 
 
 @pytest.mark.parametrize("full_determinism", [False, True])

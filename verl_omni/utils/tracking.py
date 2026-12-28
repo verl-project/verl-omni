@@ -19,8 +19,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 import wave
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -349,6 +351,11 @@ def _swanlab_gif(output: Any, swanlab: Any, *, fps: int) -> Any:
         return swanlab.Video(gif_path)
 
 
+def _swanlab_audio(audio: Any, sample_rate: Any, swanlab: Any) -> Any:
+    pcm, rate = _audio_to_pcm16(audio, sample_rate)
+    return swanlab.Audio(pcm.T, sample_rate=rate)
+
+
 def wrap_val_samples_for_swanlab(
     samples: Iterable[Sequence[Any]], fps: int = 24, media_kinds: Any = None
 ) -> tuple[list[tuple[Any, str, Any]], dict[str, Any]]:
@@ -387,8 +394,7 @@ def wrap_val_samples_for_swanlab(
         if is_video and audio is not None:
             try:
                 validate_audio(audio, audio_sample_rate, context="SwanLab")
-                pcm, rate = _audio_to_pcm16(audio, audio_sample_rate)
-                media_to_log[f"val/audios/sample_{sample_number}"] = swanlab.Audio(pcm.T, sample_rate=rate)
+                media_to_log[f"val/audios/sample_{sample_number}"] = _swanlab_audio(audio, audio_sample_rate, swanlab)
             except Exception as error:
                 logger.warning("Could not log validation sample %d audio to SwanLab: %s", len(rows), error)
         rows.append((inp, cell, score))
@@ -403,6 +409,25 @@ def log_swanlab_media(media: dict[str, Any], step: int) -> None:
     import swanlab
 
     swanlab.log(media, step=step)
+
+
+def _log_validation_media(backend: str, media: dict[str, Any], step: int) -> bool:
+    if not media:
+        return False
+    publish = {"wandb": log_wandb_media, "swanlab": log_swanlab_media}[backend]
+    try:
+        publish(media, step)
+    except Exception as error:
+        logger.warning("Skipping %s validation media at step %s: %s", backend, step, error)
+        return False
+    return True
+
+
+def _log_validation_table(generations_logger: Any, loggers: Sequence[str], rows: list, step: int) -> None:
+    try:
+        generations_logger.log(loggers, rows, step)
+    except Exception as error:
+        logger.warning("Skipping validation table for %s at step %s: %s", loggers, step, error)
 
 
 def log_val_samples(
@@ -453,26 +478,106 @@ def log_val_samples(
         ]
 
     try:
-        try:
-            log_wandb_media(wandb_media, step)
-        except Exception as error:
-            logger.warning("Skipping validation media log at step %s: %s", step, error)
-        try:
-            log_swanlab_media(swanlab_media, step)
-        except Exception as error:
-            logger.warning("Skipping SwanLab validation media log at step %s: %s", step, error)
-        try:
-            generations_logger.log(table_loggers, rows, step)
-        except Exception as error:
-            logger.warning("Skipping validation table log at step %s: %s", step, error)
+        _log_validation_media("wandb", wandb_media, step)
+        _log_validation_media("swanlab", swanlab_media, step)
+        _log_validation_table(generations_logger, table_loggers, rows, step)
         if swanlab_rows is not None:
-            try:
-                generations_logger.log(["swanlab"], swanlab_rows, step)
-            except Exception as error:
-                logger.warning("Skipping SwanLab validation table log at step %s: %s", step, error)
+            _log_validation_table(generations_logger, ["swanlab"], swanlab_rows, step)
     finally:
         if video_tmp_dir is not None:
             shutil.rmtree(video_tmp_dir, ignore_errors=True)
+
+
+@dataclass
+class ValidationAudio:
+    """A prompt and its decoded CPU waveform in channel-first (C, T) layout."""
+
+    prompt: str
+    waveform: torch.Tensor
+    sample_rate: int
+
+    def __post_init__(self) -> None:
+        waveform = torch.as_tensor(self.waveform).detach().cpu()
+        self.waveform = waveform.unsqueeze(0) if waveform.ndim == 1 else waveform
+        validate_audio(self.waveform, self.sample_rate, context="validation audio")
+        if not torch.isfinite(self.waveform).all():
+            raise ValueError("Non-finite validation audio.")
+        self.sample_rate = int(self.sample_rate)
+
+
+def export_validation_audio(samples: dict[str, ValidationAudio | None], root: Path, step: int) -> dict[str, str]:
+    """Return relative WAV paths by final session key, preserving the selected row numbers."""
+    if not any(samples.values()):
+        return {}
+    # A resumed step can select different prompts while its previous JSONL is still in use.
+    directory = Path("audio") / str(step) / uuid.uuid4().hex
+    try:
+        (root / directory).mkdir(parents=True)
+    except OSError as error:
+        logger.warning("Could not create validation audio directory: %s", error)
+        return {}
+    paths = {}
+    for number, (key, sample) in enumerate(samples.items(), 1):
+        if sample is None:
+            continue
+        relative = directory / f"sample_{number}.wav"
+        try:
+            _write_wav(sample.waveform, sample.sample_rate, root / relative)
+        except OSError as error:
+            logger.warning("Could not write validation audio %s: %s", relative, error)
+            continue
+        paths[key] = str(relative)
+    return paths
+
+
+def _log_audio_clips(backend: str, clips: dict[int, ValidationAudio], step: int) -> dict[int, str]:
+    """Return media references only for clips successfully published to this backend."""
+    references = {}
+    media = {}
+    for index, sample in clips.items():
+        name = f"val/audios/sample_{index + 1}"
+        try:
+            if backend == "wandb":
+                import wandb
+
+                media[name] = wandb.Audio(sample.waveform.float().T.numpy(), sample_rate=sample.sample_rate)
+            else:
+                import swanlab
+
+                media[name] = _swanlab_audio(sample.waveform, sample.sample_rate, swanlab)
+        except Exception as error:
+            logger.warning("Could not encode %s for %s: %s", name, backend, error)
+            continue
+        references[index] = name
+    return references if _log_validation_media(backend, media, step) else {}
+
+
+def log_validation_audio(
+    generations_logger: Any,
+    loggers: Sequence[str],
+    samples: Sequence[tuple[str, str, float, ValidationAudio | None]],
+    step: int,
+) -> None:
+    """Log decoded validation rows, substituting clip references only on audio-capable backends."""
+    if not samples:
+        return
+    clips = {i: clip for i, (_, _, _, clip) in enumerate(samples) if clip is not None}
+    if isinstance(loggers, str):
+        loggers = [loggers]
+    for backend in loggers:
+        table_logger = generations_logger
+        rows = [(prompt, output, score) for prompt, output, score, _ in samples]
+        if backend in ("wandb", "swanlab"):
+            references = _log_audio_clips(backend, clips, step)
+            for i in clips:
+                prompt, _, score = rows[i]
+                rows[i] = (prompt, references.get(i, "[audio unavailable]"), score)
+        elif backend == "vemlp_wandb" and "wandb" in loggers:
+            # verl keeps both histories in validation_table. Copy the logger settings without its accumulated rows.
+            if not hasattr(generations_logger, "vemlp_validation_logger"):
+                generations_logger.vemlp_validation_logger = replace(generations_logger)
+            table_logger = generations_logger.vemlp_validation_logger
+        _log_validation_table(table_logger, [backend], rows, step)
 
 
 def log_ar_generations_to_wandb(logger_cls, samples, step):
