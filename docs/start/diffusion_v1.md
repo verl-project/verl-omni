@@ -610,7 +610,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
   update also refuses any active dropout in the actor, such as the
   `lora_dropout` of a LoRA loaded from `model.lora_adapter_path`.
-  A step runs the ordinary stage for all rows when its batch was padded or the
+  A step runs the ordinary stage for all rows when its batch was padded, the
+  advantage estimator reads `old_log_probs` or `old_prev_sample_mean`, or the
   rows left per rank do not fill whole micro-batches of
   `rollout.log_prob_micro_batch_size_per_gpu`
   (`actor.ppo_micro_batch_size_per_gpu` when that is null).

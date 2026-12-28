@@ -1420,6 +1420,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         """
         if not self.reuse_proximal_anchor or "_balance_is_pad" in data.non_tensor_batch:
             return None
+        # The advantage estimator runs before the training forward.
+        fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
+        if "old_log_probs" in fields or "old_prev_sample_mean" in fields:
+            return None
         actor = self.config.actor_rollout_ref.actor
         rollout = self.config.actor_rollout_ref.rollout
         rows_per_rank = len(data) // self._actor_dp_size

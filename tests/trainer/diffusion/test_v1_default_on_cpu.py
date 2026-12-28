@@ -16,6 +16,7 @@
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -23,7 +24,12 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 import verl_omni
-from verl_omni.trainer.diffusion.diffusion_algos import FlowGRPOLoss
+from verl_omni.trainer.diffusion.diffusion_algos import (
+    DIFFUSION_ADV_ESTIMATOR_REGISTRY,
+    ESTIMATOR_FIELDS_REGISTRY,
+    FlowGRPOLoss,
+    register_diffusion_adv_est,
+)
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
@@ -34,7 +40,7 @@ from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.config import validate_config, validate_seed_groups
 
 
 def compose_diffusion_config(overrides=None):
@@ -59,6 +65,7 @@ def test_seed_group_mode(monkeypatch, mode):
             f"{rollout}.seed_group_size=2",
             f"{rollout}.algo.sde_window_seed=7",
             f"+{rollout}.pipeline.output_type=image",
+            "trainer.v1.sampler.drop_incomplete_groups=true",
         ]
     )
     if mode == "sync":
@@ -85,7 +92,9 @@ def test_seed_group_mode(monkeypatch, mode):
 
 @pytest.mark.parametrize("size", [0, 1, 2, 3.0, 10])
 def test_invalid_group_size(monkeypatch, size):
-    config = compose_diffusion_config(["actor_rollout_ref.rollout.n=9"])
+    config = compose_diffusion_config(
+        ["actor_rollout_ref.rollout.n=9", "trainer.v1.sampler.drop_incomplete_groups=true"]
+    )
     config.actor_rollout_ref.rollout.seed_group_size = size
     monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
     with pytest.raises(ValueError, match="seed_group_size must be"):
@@ -102,16 +111,45 @@ def test_invalid_group_size(monkeypatch, size):
         ("~actor_rollout_ref.model.algo.noise_level", "algo.noise_level"),
         ("actor_rollout_ref.model.algo=null", "algo"),
         ("actor_rollout_ref.rollout.algo=null", "algo"),
+        ("trainer.v1.sampler.drop_incomplete_groups=false", "drop_incomplete_groups"),
+        ("actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent", "agent_loop"),
+        ("+actor_rollout_ref.rollout.agent.agent_loop_manager_class=custom.Manager", "agent_loop"),
     ],
 )
-def test_group_replay(monkeypatch, override, field):
-    config = compose_diffusion_config(["actor_rollout_ref.rollout.n=9", override])
+def test_group_settings(monkeypatch, override, field):
+    config = compose_diffusion_config(
+        ["actor_rollout_ref.rollout.n=9", "trainer.v1.sampler.drop_incomplete_groups=true", override]
+    )
     validate_config(config)
     config.actor_rollout_ref.rollout.seed_group_size = 3
     monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
     for launch in (validate_config, get_diffusion_trainer_cls("sync")):
         with pytest.raises(ValueError, match=field):
             launch(config)
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_external_estimator(monkeypatch):
+    def register_estimator(library):
+        field = {"groups": "initial_seed", "timesteps": "all_timesteps"}[library]
+        register_diffusion_adv_est(f"{library}.estimator", trajectory_fields=("old_log_probs", field))(print)
+
+    config = compose_diffusion_config(["actor_rollout_ref.model.external_lib=groups"])
+    validate_config(config)
+    config.algorithm.adv_estimator = "groups.estimator"
+    for trainer_type in ("direct_preference", "distillation"):
+        config.algorithm.trainer_type = trainer_type
+        validate_seed_groups(config)
+    monkeypatch.setattr("verl.utils.misc.import_utils.import_external_libs", register_estimator)
+    checks = {"policy_gradient": validate_config, "composite_policy_gradient": validate_seed_groups}
+    for trainer_type, validate in checks.items():
+        config.algorithm.trainer_type = trainer_type
+        with pytest.raises(ValueError, match="groups.estimator requires rollout.seed_group_size"):
+            validate(config)
+    config.actor_rollout_ref.model.external_lib = "timesteps"
+    config.algorithm.adv_estimator = "timesteps.estimator"
+    validate_seed_groups(config)
 
 
 def test_diffusion_rollout_standalone_budget_overrides_without_struct_error():

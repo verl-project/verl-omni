@@ -324,7 +324,7 @@ def _validate_omni_colocate_async(config: Any) -> None:
 
 
 def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
-    """Check that rollouts are grouped exactly when the loss needs it and that replay uses the rollout settings.
+    """Check that rollouts are grouped exactly when the loss needs it, in whole groups that replay can reproduce.
 
     Trainers other than V1 sync pass ``supported=False``, whatever mode the configuration names.
     """
@@ -336,6 +336,8 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
     loss_mode = _select(config, "actor_rollout_ref.actor.diffusion_loss.loss_mode")
     if loss_mode is None and not grouped:
         return
+    from verl.utils.misc.import_utils import import_external_libs
+
     from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
     from verl_omni.workers.config.diffusion import DiffusionRolloutConfig
 
@@ -343,12 +345,23 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
         verb = "does not support" if grouped else "requires"
         raise ValueError(f"diffusion_loss.loss_mode={loss_mode} {verb} rollout.seed_group_size.")
     if not grouped:
+        if _select(config, "algorithm.trainer_type") in ("direct_preference", "distillation"):
+            return
         estimator = _select(config, "algorithm.adv_estimator")
+        if estimator not in ESTIMATOR_FIELDS_REGISTRY:
+            import_external_libs(_select(config, "actor_rollout_ref.model.external_lib"))
         if "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
             raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
         return
     # Runs the dataclass's check of the group size before Ray starts.
     DiffusionRolloutConfig(n=_select(config, "actor_rollout_ref.rollout.n"), seed_group_size=size)
+    if not _select(config, "trainer.v1.sampler.drop_incomplete_groups"):
+        raise ValueError("rollout.seed_group_size requires trainer.v1.sampler.drop_incomplete_groups=true.")
+    agent = _select(config, "actor_rollout_ref.rollout.agent", {})
+    if agent.get("agent_loop_manager_class") or agent.get("default_agent_loop") == "composite_single_turn_agent":
+        raise ValueError(
+            "rollout.seed_group_size supports neither agent_loop_manager_class nor composite_single_turn_agent."
+        )
     rollout_only = {"sample_strategy", "iters_per_group", "sde_window_seed", "aspect_ratio", "output_type"}
     for section in ("algo", "pipeline"):
         model = _select(config, f"actor_rollout_ref.model.{section}", {})

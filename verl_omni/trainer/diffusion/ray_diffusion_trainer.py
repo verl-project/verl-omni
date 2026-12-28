@@ -125,6 +125,7 @@ def compute_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: Optional[DiffusionAlgoConfig] = None,
+    has_trajectory: bool = True,
 ) -> DataProto:
     """Compute advantage estimates for diffusion policy optimization.
 
@@ -141,6 +142,8 @@ def compute_advantage(
             Defaults to True.
         config (DiffusionAlgoConfig, optional): Configuration object for algorithm settings.
             Defaults to None.
+        has_trajectory (bool, optional): Whether the rows carry a DiT trajectory. AR rows do not, so their
+            estimator call gets no ``trajectory_fields``. Defaults to True.
 
     Returns:
         DataProto: The updated data with computed ``advantages`` and ``returns`` in its batch.
@@ -162,7 +165,7 @@ def compute_advantage(
     if adv_estimator_fn is compute_flow_grpo_outcome_advantage:
         adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         adv_kwargs["global_std"] = global_std
-    for key in ESTIMATOR_FIELDS_REGISTRY.get(adv_estimator, ()):
+    for key in ESTIMATOR_FIELDS_REGISTRY.get(adv_estimator, ()) if has_trajectory else ():
         if key not in data.batch and key not in data.non_tensor_batch:
             raise ValueError(f"Advantage estimator {adv_estimator} requires trajectory field {key!r}.")
         if key in adv_kwargs:
@@ -2604,6 +2607,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                 global_std=self.config.algorithm.global_std,
                 config=self.config.algorithm,
+                has_trajectory=False,
             )
             response_length = ar_batch.batch["old_log_probs"].shape[1]
             ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()

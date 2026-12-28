@@ -150,9 +150,11 @@ Put estimator settings on `DiffusionAlgoConfig`, passed as `config`. For extra
 per-row inputs, declare `trajectory_fields=("initial_seed", "all_timesteps")`
 on each `@register_diffusion_adv_est(...)` that needs them, including aliases.
 V1 reads these fields even with worker-side trajectories, excludes padding,
-and passes the tensor or metadata values as keyword arguments. Request the mask
-together with any prompt embeddings.
-Requesting `initial_seed` requires [seed groups](integrating_a_diffusion_model.md#43-request-level-batching-optional).
+and passes the tensor or metadata values as keyword arguments. The composite
+trainer refuses `initial_seed` and passes other fields only to the DiT call, so
+give those arguments defaults for its AR call.
+Requesting `initial_seed` requires `uses_seed_groups = True` on the loss and
+[seed groups](integrating_a_diffusion_model.md#43-request-level-batching-optional).
 
 ---
 

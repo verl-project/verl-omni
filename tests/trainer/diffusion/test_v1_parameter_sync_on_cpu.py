@@ -32,7 +32,7 @@ from verl_omni.trainer.diffusion.diffusion_algos import (
     compute_flow_grpo_outcome_advantage,
     register_diffusion_adv_est,
 )
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import compute_advantage
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import CompositePolicyGradientRayTrainer, compute_advantage
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloaderAsync,
@@ -440,6 +440,30 @@ def test_reserved_field(field):
     )
     with pytest.raises(ValueError, match=f"'{field}' would replace"):
         compute_advantage(batch, "reserved")
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_ar_advantages():
+    @register_diffusion_adv_est("scaled", trajectory_fields=("all_timesteps", "old_log_probs"))
+    def scaled_rewards(sample_level_rewards, index, config, all_timesteps=1, old_log_probs=2):
+        return sample_level_rewards * all_timesteps * old_log_probs, sample_level_rewards
+
+    trainer = object.__new__(CompositePolicyGradientRayTrainer)
+    trainer.config = OmegaConf.create(
+        {"algorithm": {"adv_estimator": "scaled", "global_std": False, "rollout_correction": {"bypass_mode": True}}}
+    )
+    trainer.freeze_diffusion = trainer.skip_old_log_prob = False
+    trainer._update_actor = trainer._update_ar_actor = lambda batch: batch
+    uid = np.array(["a", "b"])
+    ar_batch = DataProto.from_single_dict({"rollout_ar_log_probs": torch.zeros(2, 1), "uid": uid})
+    batch = DataProto.from_single_dict(
+        {"rollout_log_probs": torch.ones(2, 1), "all_timesteps": torch.tensor([[3], [4]]), "uid": uid}
+    )
+    rewards = torch.ones(2, 1)
+    ar_batch, batch, *_ = trainer._composite_step_policy_update(ar_batch, batch, {}, {}, rewards, {}, rewards, {})
+    assert ar_batch.batch["advantages"].tolist() == [[2], [2]]
+    assert batch.batch["advantages"].tolist() == [[3], [4]]
 
 
 def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
