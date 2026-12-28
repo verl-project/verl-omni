@@ -1,6 +1,6 @@
 # Named diffusion media artifacts
 
-Last updated: 12/25/2026.
+Last updated: 12/28/2026.
 
 All registered in-tree diffusion adapters emit named media. The strategy,
 agent loops, rewards and V0/V1 exporters consume declarations rather than
@@ -166,6 +166,10 @@ rows. Distinct tensors remain separate.
 The default is off. Leave it off for custom consumers that read the raw
 `audio` column directly. Worker-side trajectory reads that request `audio`
 as a required or optional field cannot use this optimization.
+
+Disabling deduplication on resume only affects new writes. To downgrade to
+a version without alias support, use a TransferQueue checkpoint that contains
+no audio aliases.
 
 ## Consumers and failure policy
 
