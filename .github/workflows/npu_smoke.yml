@@ -189,6 +189,10 @@ jobs:
         env:
           NPU_SMOKE_JOB: ${{ matrix.group }}
         run: |
+          # Datasets needs writable storage for Parquet locks and Arrow files even with local inputs.
+          HF_DATASETS_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hf-datasets.XXXXXXXX")"
+          export HF_DATASETS_CACHE
+          trap 'rm -rf -- "$HF_DATASETS_CACHE"' EXIT
           mkdir -p logs/npu_smoke/parallel
           case "${NPU_SMOKE_JOB}" in
             core|e2e)
