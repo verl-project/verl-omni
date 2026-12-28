@@ -411,3 +411,15 @@ def test_parallel_runner_dumps_failed_logs_and_ignores_stale_summaries(shell_run
     assert "passing-only-marker" not in result.stdout
     assert "fresh-e2e-crash-marker" in result.stdout
     assert "stale_case" not in result.stdout
+
+
+def test_writable_home_precedes_every_cache_writer():
+    import yaml
+
+    steps = yaml.safe_load((REPO_ROOT / ".github/workflows/npu_smoke.yml").read_text())["jobs"]["npu_smoke"]["steps"]
+    names = [step.get("name") for step in steps]
+    home = names.index("Give the job a writable home cache")
+    assert 'echo "HOME=${JOB_HOME}" >> "${GITHUB_ENV}"' in steps[home]["run"]
+    # The checkpoint build is the first writer; the Hub download and the smoke step come after it.
+    assert home < names.index("Prepare tiny Qwen-Image checkpoint")
+    assert home < names.index("Run NPU smoke ${{ matrix.group }} tests")
