@@ -512,6 +512,32 @@ def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, 
     assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
 
 
+@pytest.mark.parametrize(("supported", "expected_order"), [(True, ["verl", "veomni"]), (False, ["verl"])])
+def test_apply_veomni_determinism_uses_veomni_helper_only_on_015(
+    monkeypatch, diffusion_engine_module, supported, expected_order
+):
+    impl = diffusion_engine_module
+    calls = []
+    verl_determinism = MagicMock(side_effect=lambda seed: calls.append(("verl", seed)))
+    veomni_determinism = MagicMock(side_effect=lambda seed: calls.append(("veomni", seed)))
+    monkeypatch.setitem(sys.modules, "veomni.utils", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "veomni.utils.helper", SimpleNamespace(enable_full_determinism=veomni_determinism))
+    monkeypatch.setattr(impl, "enable_full_determinism", verl_determinism)
+    seen_versions = []
+
+    def _version_gate(min_version):
+        seen_versions.append(min_version)
+        return supported
+
+    monkeypatch.setattr(impl, "_veomni_version_at_least", _version_gate)
+
+    impl._apply_veomni_determinism(314)
+
+    assert [name for name, _ in calls] == expected_order
+    assert all(seed == 314 for _, seed in calls)
+    assert seen_versions == ["0.1.15"]
+
+
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
     """Check the smoke script's configuration even in CPU jobs without VeOmni."""
     init = MagicMock()

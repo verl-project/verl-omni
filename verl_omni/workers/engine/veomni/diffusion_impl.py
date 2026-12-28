@@ -63,7 +63,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
-def _veomni_supports_veomni_eager() -> bool:
+def _veomni_version_at_least(min_version: str) -> bool:
     try:
         version = importlib.metadata.version("veomni")
     except importlib.metadata.PackageNotFoundError:
@@ -71,9 +71,27 @@ def _veomni_supports_veomni_eager() -> bool:
     if not isinstance(version, str) or not version:
         return False
     try:
-        return Version(version) >= Version("0.1.15")
+        return Version(version) >= Version(min_version)
     except ValueError:
         return False
+
+
+def _veomni_supports_veomni_eager() -> bool:
+    return _veomni_version_at_least("0.1.15")
+
+
+def _apply_veomni_determinism(seed: int) -> None:
+    """Apply verl's determinism settings, then VeOmni's helper when it reads the strict env.
+
+    VeOmni 0.1.15 reads ``VEOMNI_DETERMINISM_STRICT`` in its own helper; older
+    versions keep verl's helper and its ``warn_only=True`` only.
+    """
+    enable_full_determinism(seed=seed)
+    if not _veomni_version_at_least("0.1.15"):
+        return
+    from veomni.utils.helper import enable_full_determinism as veomni_enable_full_determinism
+
+    veomni_enable_full_determinism(seed=seed)
 
 
 def _in_engine_parallel_state(method):
@@ -137,7 +155,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         self._init_device_mesh()
 
         if self.engine_config.full_determinism:
-            enable_full_determinism(seed=self.engine_config.seed)
+            _apply_veomni_determinism(self.engine_config.seed)
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload

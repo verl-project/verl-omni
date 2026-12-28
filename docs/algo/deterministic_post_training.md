@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/25/2026.
+Last updated: 12/28/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -58,7 +58,7 @@ The same block is available to `main_diffusion` and `main_omni`. Megatron engine
 - enables the legacy reward rollout and each named engine reward rollout, deriving their seeds;
 - seeds `data.seed` and `actor.data_loader_seed`, and passes seeded generators to the diffusion train/validation loaders.
 
-The entrypoints then run the existing component-level export chain: `export_full_determinism_env` publishes `VERL_FULL_DETERMINISM=1` and `PYTHONHASHSEED=<seed>`, and `export_batch_invariant_env` publishes the upstream `BATCH_INVARIANT_ENV` settings when a configured FSDP engine requests `batch_invariant`.
+The entrypoints then run the existing component-level export chain: `export_full_determinism_env` publishes `VERL_FULL_DETERMINISM=1` and `PYTHONHASHSEED=<seed>`, and adds `FLASH_ATTENTION_DETERMINISTIC=1` and `VEOMNI_DETERMINISM_STRICT=1` when the unified policy is enabled; `export_batch_invariant_env` publishes the upstream `BATCH_INVARIANT_ENV` settings when a configured FSDP engine requests `batch_invariant`.
 
 `trainer.determinism.seed` is required when the policy is enabled and must be in `[0, 2**32)` because the downstream determinism hook also seeds NumPy. A component seed may equal the master seed or retain its documented default (`42`, or `null` for data/window/validation seeds); a different non-default value is rejected as a conflict. The unified policy takes precedence over component `full_determinism` booleans. When it is disabled, component-level settings and environment behavior are unchanged.
 
@@ -135,7 +135,7 @@ These are forwarded to every Ray actor via verl's `get_ppo_ray_runtime_env` (the
 
 `VLLM_BATCH_INVARIANT=1` is **not** exported job-wide by `export_full_determinism_env`. Instead, each opted-in rollout server (`vLLMOmniHttpServer._post_init` and verl's `vLLMHttpServer.__init__`) sets `VLLM_BATCH_INVARIANT=1` per server before starting its engine, while `get_ppo_ray_runtime_env` defaults it to `"0"` for non-opted-in actors. Keeping the job-wide routing switch separate ensures that enabling `full_determinism=true` on one component (for example, a diffusion actor) does not force batch-invariant kernels or disable TF32 on a co-running non-deterministic vLLM server (for example, an OCR reward worker with `full_determinism=false`). (`actor_rollout_ref.actor.fsdp_config.batch_invariant=true` for true on-policy training remains separate and exports `BATCH_INVARIANT_ENV` job-wide via `export_batch_invariant_env()`.)
 
-Under the unified policy `export_full_determinism_env` also exports `FLASH_ATTENTION_DETERMINISTIC=1` and `VEOMNI_DETERMINISM_STRICT=1` (job-wide, so they also reach non-opted-in actors; `FLASH_ATTENTION_DETERMINISTIC` affects attention backward), and the entrypoints merge any missing policy keys into the Ray `runtime_env`. `VEOMNI_DETERMINISM_STRICT=1` is read by VeOmni's own `enable_full_determinism` helper (selecting `warn_only=False`); the current diffusion engine path calls verl's `enable_full_determinism` helper, which keeps `warn_only=True`. The remaining floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are set inside each opted-in actor's `enable_full_determinism()`, so they do not pollute non-deterministic workers. With VeOmni v0.1.15, multi-rank Expert Parallel FSDP2 reduce-scatter uses `ReduceOp.SUM` plus local post-divide (`set_force_sum_reduction_for_comms(True)`) to avoid BF16 gradient zeroing, and EP MoE token permute/unpermute use ordered FP32 gathers instead of atomics.
+Under the unified policy `export_full_determinism_env` also exports `FLASH_ATTENTION_DETERMINISTIC=1` and `VEOMNI_DETERMINISM_STRICT=1` (job-wide, so they also reach non-opted-in actors; `FLASH_ATTENTION_DETERMINISTIC` affects attention backward), and the entrypoints merge any missing policy keys into the Ray `runtime_env`. `VEOMNI_DETERMINISM_STRICT=1` is read by VeOmni's own `enable_full_determinism` helper (selecting `warn_only=False`); `VeOmniDiffusionEngine` applies verl's `enable_full_determinism` helper and then VeOmni's helper on VeOmni 0.1.15+, so the strict setting reaches that engine path, while an older VeOmni keeps verl's `warn_only=True`. The remaining floating-point vars (`CUBLAS_WORKSPACE_CONFIG`, `NCCL_DETERMINISTIC`, `NCCL_ALGO`, `NCCL_PROTO`, `VERL_DISABLE_FLASH_ATTN_CE`) are set inside each opted-in actor's `enable_full_determinism()`, so they do not pollute non-deterministic workers. With VeOmni v0.1.15, multi-rank Expert Parallel FSDP2 reduce-scatter uses `ReduceOp.SUM` plus local post-divide (`set_force_sum_reduction_for_comms(True)`) to avoid BF16 gradient zeroing, and EP MoE token permute/unpermute use ordered FP32 gathers instead of atomics.
 
 ### 1. Batch invariance
 
@@ -152,7 +152,6 @@ Each deterministic server (`vLLMOmniHttpServer`, reached via `rollout.name=vllm_
 | `PYTHONHASHSEED` | freezes Python `hash()` / dict ordering |
 | `CUBLAS_WORKSPACE_CONFIG=:16:8` | deterministic cuBLAS |
 | `FLASH_ATTENTION_DETERMINISTIC=1` | deterministic flash-attn |
-| `VEOMNI_DETERMINISM_STRICT=1` | VeOmni helper strict determinism (`warn_only=False`) |
 | `NCCL_DETERMINISTIC=1` / `NCCL_ALGO=Ring` / `NCCL_PROTO=Simple` | deterministic NCCL |
 | `HCCL_DETERMINISTIC=true` / `CLOSE_MATMUL_K_SHIFT=1` | deterministic Ascend NPU collectives and matmul reduction |
 | `VERL_DISABLE_FLASH_ATTN_CE=1` | bypass the non-deterministic flash-attn Triton cross-entropy kernel in `logprobs_from_logits` (pure-PyTorch `log_softmax+gather`); not covered by `FLASH_ATTENTION_DETERMINISTIC` (attention backward only) or `torch.use_deterministic_algorithms` (Triton custom ops skip `warn_only`) |

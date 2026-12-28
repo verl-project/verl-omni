@@ -19,8 +19,8 @@ It keeps vLLM-Omni for rollout and uses explicit LoRA target modules because VeO
 `all-linear` shorthand. It runs the legacy (v0) trainer; VeOmni LoRA has not been validated with the V1 trainer.
 With VeOmni, actor and reference attention come from `veomni_config.attn_implementation`, not
 `model.attn_backend`. The VeOmni engine accepts `eager`, `flash_attention_2_hub`, and
-`flash_attention_3_hub` for every model (the recipe uses `flash_attention_3_hub`, matching the rollout's
-`FLASH_ATTN_3_HUB`).
+`flash_attention_3_hub` for every model, and `veomni_eager` on VeOmni 0.1.15+ (the recipe uses
+`flash_attention_3_hub`, matching the rollout's `FLASH_ATTN_3_HUB`).
 
 The tiny LoRA smoke runs in `ci-e2e-diffusion` and can also be run locally.
 Set `MODEL_PATH` to reuse a tiny checkpoint. Otherwise, the script builds one offline.
