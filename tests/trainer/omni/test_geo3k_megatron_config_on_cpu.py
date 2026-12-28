@@ -61,7 +61,7 @@ def test_geo3k_full_model_recipe(tmp_path):
     assert actor.megatron.override_transformer_config.freeze_vision_model
     assert actor.megatron.override_transformer_config.freeze_audio_model
     assert not actor.megatron.override_transformer_config.freeze_language_model
-    assert not model.use_remove_padding and not actor.megatron.use_remove_padding
+    assert model.use_remove_padding and actor.megatron.use_remove_padding
     assert not actor.use_dynamic_bsz and not rollout.log_prob_use_dynamic_bsz
     assert actor.policy_loss.loss_mode == "gspo" and actor.loss_agg_mode == "seq-mean-token-mean"
     assert config.algorithm.adv_estimator == "grpo" and not actor.use_kl_loss

@@ -145,7 +145,7 @@ Worker Configs
 
 The configs below are dataclass mirrors of the YAML / Hydra options consumed
 by the engine workers. They are typically built from
-:class:`omegaconf.DictConfig` via :func:`verl.utils.config.omega_conf_to_dataclass`.
+:class:`omegaconf.DictConfig` via :func:`verl.utils.misc.config.omega_conf_to_dataclass`.
 
 .. autoclass:: verl_omni.workers.config.DiffusionModelConfig
    :members:

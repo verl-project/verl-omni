@@ -18,12 +18,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 import verl_omni
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
+    DiffusionStreamingDataloaderAsync,
+    DiffusionStreamingDataloaderAsyncActor,
+    create_diffusion_streaming_dataloader_actor_cls,
+)
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
 from verl_omni.utils.config import validate_config
@@ -104,9 +110,13 @@ def test_registered_trainer_uses_async_groups_and_exact_refill():
         )
     )
     assert isinstance(trainer, PolicyGradientDiffusionTrainerV1ColocateAsync)
-    assert isinstance(trainer.replay_buffer, ReplayBufferAsync)
+    assert trainer.streaming_dataloader is None
+    assert create_diffusion_streaming_dataloader_actor_cls(trainer.config) is DiffusionStreamingDataloaderAsyncActor
     assert trainer.parameter_sync_step == 1
-    assert trainer._generation_batch_size() == 1
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.config = trainer.config
+    actor.trainer_mode = trainer.trainer_mode
+    assert actor._generation_batch_size() == 1
 
 
 def test_resident_step_batch_rejected_only_by_colocate_mode():
@@ -219,6 +229,47 @@ def test_capture_hook_addition_rejects_an_existing_callback():
         )
 
 
+def test_wandb_validation_logging_rejects_non_uint8_images():
+    calls = []
+    trainer = SimpleNamespace(
+        config=OmegaConf.create(
+            {
+                "trainer": {
+                    "log_val_generations": 1,
+                    "logger": ["wandb"],
+                    "video_fps": 24,
+                    "validation_data_dir": None,
+                    "default_local_dir": None,
+                }
+            }
+        ),
+        global_steps=1,
+        validation_generations_logger=SimpleNamespace(log=lambda *args: calls.append(args)),
+    )
+
+    with pytest.raises(ValueError, match="uint8"):
+        PolicyGradientDiffusionTrainerV1._maybe_log_val_generations(
+            trainer,
+            inputs=["prompt"],
+            outputs=torch.zeros(1, 3, 8, 8),
+            scores=[0.0],
+            media_kinds=["image"],
+        )
+    assert calls == []
+
+
+def test_shutdown_dataloaders_tolerates_a_trainer_without_a_validation_loader():
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1ColocateAsync)
+
+    trainer._shutdown_dataloaders()
+
+    shutdowns = []
+    trainer.val_dataloader = SimpleNamespace(_iterator=SimpleNamespace(_shutdown_workers=lambda: shutdowns.append(1)))
+    trainer._shutdown_dataloaders()
+    assert shutdowns == [1]
+    assert trainer.val_dataloader._iterator is None
+
+
 def test_v1_resolver_rejects_composite_policy_gradient():
     config = compose_diffusion_config(
         [
@@ -230,57 +281,3 @@ def test_v1_resolver_rejects_composite_policy_gradient():
     validate_config(config)
     with pytest.raises(NotImplementedError, match="main_diffusion"):
         resolve_diffusion_trainer_cls(config)
-
-
-def test_custom_manager_teardown_closes_workers_that_define_close(monkeypatch):
-    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
-
-    closed = []
-    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
-    runner.config = OmegaConf.create(
-        {
-            "reward": {},
-            "actor_rollout_ref": {
-                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
-            },
-        }
-    )
-    worker = SimpleNamespace(close=SimpleNamespace(remote=lambda: "close-ref"))
-    runner.agent_loop_manager = SimpleNamespace(
-        agent_loop_workers=[worker],
-        agent_loop_workers_class=SimpleNamespace(close=lambda self: None),
-    )
-    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
-    monkeypatch.setattr(
-        "verl_omni.trainer.main_diffusion_v1.ray.get",
-        lambda refs, timeout=None: closed.append((refs, timeout)),
-    )
-
-    runner._close_agent_loops()
-
-    assert closed == [(["close-ref"], 30)]
-
-
-def test_custom_manager_teardown_skips_workers_without_close(monkeypatch):
-    from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
-
-    runner = DiffusionTaskRunnerV1.__ray_metadata__.modified_class()
-    runner.config = OmegaConf.create(
-        {
-            "reward": {},
-            "actor_rollout_ref": {
-                "rollout": {"agent": {"agent_loop_manager_class": "custom.Manager"}},
-            },
-        }
-    )
-    runner.agent_loop_manager = SimpleNamespace(
-        agent_loop_workers=[SimpleNamespace()],
-        agent_loop_workers_class=SimpleNamespace(),
-    )
-    monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.named_streaming_enabled", lambda _cfg: False)
-    monkeypatch.setattr(
-        "verl_omni.trainer.main_diffusion_v1.ray.get",
-        lambda *_args, **_kwargs: pytest.fail("workers without close must not be closed"),
-    )
-
-    runner._close_agent_loops()

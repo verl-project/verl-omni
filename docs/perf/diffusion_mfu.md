@@ -31,7 +31,7 @@ not surfaced at the trainer level, matching upstream verl.
 `MFU = 1.0` means every GPU in the data-parallel group is sustaining the
 device's advertised peak FLOPS for the duration of the timed call. The
 peak comes from `get_device_peak_tflops()` in `verl_omni.utils.mfu`,
-which wraps upstream `verl.utils.flops_counter.get_device_flops()` and
+which wraps upstream `verl.utils.profiler.flops_counter.get_device_flops()` and
 honors the `VERL_OMNI_DEVICE_FLOPS_TFLOPS` env override — no
 diffusion-specific device table is introduced.
 
@@ -415,7 +415,7 @@ What you did **not** have to write:
 - **Forward-only divisor.** `_postprocess_output` applies the `/3` after
   `estimate_flops` returns.
 - **Device peak lookup.** The counter reuses
-  `verl.utils.flops_counter.get_device_flops()`.
+  `verl.utils.profiler.flops_counter.get_device_flops()`.
 
 #### Sidebar — overriding `get_latent_seqlens` for Img2Img / Edit / ControlNet
 
@@ -525,7 +525,7 @@ If `perf/mfu/actor` is `0` or missing, check:
 
 If `perf/mfu/actor > 1.0`, the two common causes are:
 
-1. **Mis-identified device peak.** `verl.utils.flops_counter.get_device_flops`
+1. **Mis-identified device peak.** `verl.utils.profiler.flops_counter.get_device_flops`
    matches `torch.cuda.get_device_name()` by substring against a built-in
    table. On clusters with relabeled SKUs (e.g. H200 cards reporting as
    `"NVIDIA L20X"` via VBIOS), the substring match falls through to the
@@ -610,6 +610,6 @@ For diffusion RL workloads (like FlowGRPO), achieving high MFU requires balancin
 
 ## Further reading
 
-- [Upstream `verl.utils.flops_counter`](https://github.com/verl-project/verl/blob/main/verl/utils/flops_counter.py) — the LLM-side counter and the `get_device_flops` table.
+- [Upstream `verl.utils.profiler.flops_counter`](https://github.com/verl-project/verl/blob/main/verl/utils/profiler/flops_counter.py) — the LLM-side counter and the `get_device_flops` table.
 - {ref}`metrics` — FlowGRPO-specific metrics (`zero_std_ratio`, `ratio_mean`, `pg_clipfrac_*`).
 - [`docs/perf/profiler.md`](profiler.md) — `nsys` / `torch.profiler` recipes when MFU alone is not enough to localise a regression.

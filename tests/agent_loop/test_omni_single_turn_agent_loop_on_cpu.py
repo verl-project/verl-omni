@@ -19,7 +19,7 @@ import pytest
 import torch
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.single_turn_agent_loop import OmniSingleTurnAgentLoop
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase

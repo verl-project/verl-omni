@@ -15,7 +15,7 @@
 """L1 CPU contracts for the SDE window fields in rollout config conversion."""
 
 import pytest
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.workers.config.diffusion.rollout import DiffusionRolloutConfig
 

@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 import numpy as np
 import torch
-from verl.utils.import_utils import import_external_libs
+from verl.utils.misc.import_utils import import_external_libs
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
@@ -259,6 +259,10 @@ class DiffusionStrategy(OmniStrategyBase):
             "any enable_expert_parallel entry from engine_kwargs.vllm_omni (flat key, parallel_config, "
             "or stage_overrides)."
         )
+
+    def preprocess_engine_kwargs(self, engine_kwargs: dict[str, Any]) -> None:
+        super().preprocess_engine_kwargs(engine_kwargs)
+        self._derive_init_timeout(engine_kwargs)
 
     def prepare_engine_args(self, engine_args: dict[str, Any], args: Namespace) -> None:
         config = self.server.config

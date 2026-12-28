@@ -71,7 +71,9 @@ def _entrypoint_stubs():
         "verl.trainer.ppo.utils": _module(
             "verl.trainer.ppo.utils", need_critic=lambda config: False, need_reference_policy=lambda config: False
         ),
-        "verl.utils.import_utils": _module("verl.utils.import_utils", load_class_from_fqn=lambda value: value),
+        "verl.utils.misc.import_utils": _module(
+            "verl.utils.misc.import_utils", load_class_from_fqn=lambda value: value
+        ),
         "verl_omni.trainer.omni": _module("verl_omni.trainer.omni"),
         "verl_omni.trainer.diffusion.ray_diffusion_trainer": _module(
             "verl_omni.trainer.diffusion.ray_diffusion_trainer",
