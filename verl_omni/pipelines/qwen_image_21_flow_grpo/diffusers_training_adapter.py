@@ -14,11 +14,16 @@
 
 """Qwen-Image-2.1 FlowGRPO replay through the native VeOmni transformer."""
 
+from typing import Any
+
 import torch
+from tensordict import TensorDict
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.qwen_image_flow_grpo.diffusers_training_adapter import QwenImage
+from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+from verl_omni.workers.config import DiffusionModelConfig
 
 from .common import configure_scheduler, image_shape, target_image_mask, validate_base_pipeline
 
@@ -30,7 +35,9 @@ class QwenImage21FlowGRPO(QwenImage):
     """Reuse FlowGRPO likelihoods with 2.1's unpatched latent and joint-token layout."""
 
     @classmethod
-    def set_timesteps(cls, scheduler, model_config, device):
+    def set_timesteps(
+        cls, scheduler: FlowMatchSDEDiscreteScheduler, model_config: DiffusionModelConfig, device: torch.device | str
+    ) -> None:
         """Configure the same latent-length-dependent schedule as rollout."""
         validate_base_pipeline(model_config.pipeline.true_cfg_scale)
         configure_scheduler(
@@ -42,28 +49,32 @@ class QwenImage21FlowGRPO(QwenImage):
         )
 
     @classmethod
-    def validate_lora_config(cls, model_config):
+    def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Reject adapter-only updates until their rollout synchronization is validated."""
-        raise ValueError("Qwen-Image-2.1 FlowGRPO currently supports full-weight training; set model.lora_rank=0.")
+        if model_config.lora_rank <= 0 and model_config.lora_adapter_path is None:
+            return
+        raise ValueError(
+            "Qwen-Image-2.1 FlowGRPO requires full-weight training. "
+            "Set model.lora_rank=0 and clear model.lora_adapter_path."
+        )
 
     @classmethod
     def prepare_model_inputs(
         cls,
-        module,
-        model_config,
-        latents,
-        timesteps,
-        prompt_embeds,
-        prompt_embeds_mask,
-        negative_prompt_embeds,
-        negative_prompt_embeds_mask,
-        micro_batch,
-        step,
-    ):
+        module: torch.nn.Module,
+        model_config: DiffusionModelConfig,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        prompt_embeds_mask: torch.Tensor | None,
+        negative_prompt_embeds: torch.Tensor | None,
+        negative_prompt_embeds_mask: torch.Tensor | None,
+        micro_batch: TensorDict,
+        step: int,
+    ) -> tuple[dict[str, Any], None]:
         """Select a replay step from fp32 (B, T+1, N, C) trajectories."""
         validate_base_pipeline(model_config.pipeline.true_cfg_scale)
-        if model_config.lora_rank or model_config.lora_adapter_path is not None:
-            cls.validate_lora_config(model_config)
+        cls.validate_lora_config(model_config)
         height = tu.get_non_tensor_data(micro_batch, "height", default=model_config.pipeline.height)
         width = tu.get_non_tensor_data(micro_batch, "width", default=model_config.pipeline.width)
         shape = image_shape(height, width)
@@ -81,7 +92,13 @@ class QwenImage21FlowGRPO(QwenImage):
         }, None
 
     @classmethod
-    def forward(cls, module, model_config, model_inputs, negative_model_inputs=None):
+    def forward(
+        cls,
+        module: torch.nn.Module,
+        model_config: DiffusionModelConfig,
+        model_inputs: dict[str, Any],
+        negative_model_inputs: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Unpad each prompt before joint RoPE so replay matches single-request rollout."""
         predictions = []
         for row in range(model_inputs["hidden_states"].shape[0]):
@@ -89,7 +106,7 @@ class QwenImage21FlowGRPO(QwenImage):
             embeds = model_inputs["encoder_hidden_states"][row : row + 1, valid]
             if embeds.shape[1] == 0:
                 raise ValueError("Qwen-Image-2.1 replay received an empty prompt embedding sequence.")
-            latents = model_inputs["hidden_states"][row : row + 1]
+            latents = model_inputs["hidden_states"][row : row + 1].to(embeds.dtype)
             predictions.append(
                 module(
                     hidden_states=latents,

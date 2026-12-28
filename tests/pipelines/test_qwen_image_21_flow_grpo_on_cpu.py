@@ -54,6 +54,7 @@ class _Transformer(torch.nn.Module):
 
     def forward(self, hidden_states, encoder_hidden_states, timestep, img_shapes, img_mask, **kwargs):
         self.calls.append((encoder_hidden_states.shape[1], img_mask.clone(), kwargs))
+        assert hidden_states.dtype == encoder_hidden_states.dtype == self.img_in.weight.dtype
         assert img_shapes == [[(1, 4, 4)]]
         assert not img_mask[:, : encoder_hidden_states.shape[1]].any()
         assert img_mask[:, encoder_hidden_states.shape[1] :].all()
@@ -76,6 +77,14 @@ def test_registry_pair():
     config = _config()
     assert DiffusionModelBase.get_class(config) is QwenImage21FlowGRPO
     assert VllmOmniPipelineBase.get_class("QwenImage21Pipeline", "flow_grpo") is QwenImage21PipelineWithLogProb
+
+
+def test_lora_validation_accepts_only_full_weight_training():
+    QwenImage21FlowGRPO.validate_lora_config(_config())
+    for rank, adapter_path in [(4, None), (0, "adapter")]:
+        config = SimpleNamespace(lora_rank=rank, lora_adapter_path=adapter_path)
+        with pytest.raises(ValueError, match="full-weight"):
+            QwenImage21FlowGRPO.validate_lora_config(config)
 
 
 def test_load_weights_detaches_offset_npu_views_from_the_ipc_bucket(monkeypatch):
@@ -105,13 +114,15 @@ def test_load_weights_detaches_offset_npu_views_from_the_ipc_bucket(monkeypatch)
 
 
 @pytest.mark.parametrize("sde_type", ["sde", "cps"])
-def test_rollout_replay_likelihood_and_gradient_with_ragged_prompts(sde_type):
+@pytest.mark.parametrize("dit_dtype", [torch.float32, torch.bfloat16])
+def test_rollout_replay_likelihood_and_gradient_with_ragged_prompts(sde_type, dit_dtype):
     torch.manual_seed(5)
     pipeline = _pipeline()
+    pipeline.transformer.to(dit_dtype)
     config = _config()
     config.algo.sde_type = sde_type
     rollout_results = []
-    embeds = [torch.randn(1, length, 8) for length in (3, 7)]
+    embeds = [torch.randn(1, length, 8, dtype=dit_dtype) for length in (3, 7)]
     for row, embedding in enumerate(embeds):
         with torch.no_grad():
             rollout_results.append(
@@ -160,6 +171,7 @@ def test_rollout_replay_likelihood_and_gradient_with_ragged_prompts(sde_type):
         )
         replay_log_probs.append(log_prob)
     replay = torch.stack(replay_log_probs, dim=1)
+    assert replay.dtype == batch["all_latents"].dtype == torch.float32
     torch.testing.assert_close(replay, old_log_probs, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(torch.exp(replay - old_log_probs), torch.ones_like(replay))
     (-replay.mean()).backward()
@@ -237,8 +249,11 @@ def test_step_execution_fails_instead_of_returning_inference_only_outputs():
         _pipeline().prepare_encode(None)
 
 
-@pytest.mark.parametrize("output_type", ["pil", "latent"])
-def test_request_forward_returns_native_trajectory_and_named_media(output_type):
+@pytest.mark.parametrize(
+    ("output_type", "window_seed", "step", "expected_seed"),
+    [("pil", None, 1, 5), ("latent", 0, 1, 0), ("latent", 1, 2, 2)],
+)
+def test_request_forward_returns_native_trajectory_and_named_media(output_type, window_seed, step, expected_seed):
     pipeline = _pipeline()
     pipeline.latent_channels = 4
     pipeline.encode_prompt = MagicMock(return_value=(torch.randn(1, 3, 8), torch.ones(1, 3)))
@@ -257,8 +272,12 @@ def test_request_forward_returns_native_trajectory_and_named_media(output_type):
         output_type=output_type,
         extra_args=dict(sde_window_size=2, sde_window_range=[0, 3], noise_level=0.7, sde_type="sde", logprobs=True),
     )
+    if window_seed is not None:
+        sampling.extra_args.update(sde_window_seed=window_seed, global_steps=step)
     request = SimpleNamespace(request_id="test", prompt={"prompt_ids": [10, 11, 12]}, sampling_params=sampling)
     result = pipeline.forward(request)
+    start = torch.randint(2, (1,), generator=torch.Generator().manual_seed(expected_seed)).item()
+    torch.testing.assert_close(result.trajectory_timesteps[0], pipeline.scheduler.timesteps[start : start + 2])
     assert result.trajectory_latents.shape == (1, 3, 16, 4)
     assert result.trajectory_log_probs.shape == (1, 2)
     assert result.trajectory_timesteps.shape == (1, 2)
@@ -308,7 +327,7 @@ def test_native_veomni_matches_diffusers_predictions_and_backpropagates(dtype):
     model = native.QwenImage21Transformer2DModel(config).to(dtype)
     model.load_state_dict(reference.state_dict(), strict=True)
     inputs = dict(
-        hidden_states=torch.randn(2, 16, 4, dtype=dtype),
+        hidden_states=torch.randn(2, 16, 4, dtype=torch.float32),
         timestep=torch.tensor([0.8, 0.4]),
         encoder_hidden_states=torch.randn(2, 7, 8, dtype=dtype),
         encoder_hidden_states_mask=torch.tensor([[1, 1, 1, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1]]),

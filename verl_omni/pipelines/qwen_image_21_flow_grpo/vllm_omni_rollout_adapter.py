@@ -18,9 +18,10 @@ https://github.com/vllm-project/vllm-omni/tree/main/vllm_omni/diffusion/models/q
 """
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, NoReturn
 
 import torch
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -32,13 +33,16 @@ from verl_omni.pipelines.diffusion_rollout_output import (
     with_visual_artifacts,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows
+from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows, sde_window_generator_for_step
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import condition_images_from_payload, prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 from verl_omni.pipelines.utils import seeded_or_entropy_generator
 
 from .common import configure_scheduler, image_shape, target_image_mask, validate_base_pipeline
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.worker.utils import StepRequestState
 
 __all__ = ["QwenImage21PipelineWithLogProb"]
 
@@ -58,7 +62,7 @@ class QwenImage21PipelineWithLogProb(QwenImage21Pipeline):
         }
     )
 
-    def __init__(self, *, od_config, prefix=""):
+    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         if (od_config.extras or {}).get("sample_sigmas") is not None:
             raise ValueError("Qwen-Image-2.1 FlowGRPO requires the base checkpoint, without Turbo sample_sigmas.")
         if od_config.parallel_config is not None and od_config.parallel_config.sequence_parallel_size != 1:
@@ -80,11 +84,17 @@ class QwenImage21PipelineWithLogProb(QwenImage21Pipeline):
 
         return super().load_weights(iter_weights())
 
-    def prepare_encode(self, state, **kwargs):
+    def prepare_encode(self, state: "StepRequestState", **kwargs: object) -> NoReturn:
         """Reject the inherited inference-only step path, which does not record RL data."""
         raise NotImplementedError("Qwen-Image-2.1 FlowGRPO requires rollout.step_execution=false.")
 
-    def encode_prompt(self, prompt_ids, attention_mask=None, *, max_sequence_length):
+    def encode_prompt(
+        self,
+        prompt_ids: torch.Tensor | list[int] | list[list[int]],
+        attention_mask: torch.Tensor | list[int] | list[list[int]] | None = None,
+        *,
+        max_sequence_length: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode agent-loop token IDs, using Qwen3-VL's pre-final-norm hidden states."""
         ids = torch.as_tensor(prompt_ids, device=self.device, dtype=torch.long)
         if ids.ndim not in (1, 2) or (ids.ndim == 2 and ids.shape[0] != 1):
@@ -122,8 +132,18 @@ class QwenImage21PipelineWithLogProb(QwenImage21Pipeline):
         return embeds, torch.ones(embeds.shape[:2], device=embeds.device, dtype=torch.long)
 
     def diffuse(
-        self, latents, prompt_embeds, timesteps, *, shape, noise_level, sde_window, sde_type, generator, logprobs
-    ):
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        timesteps: torch.Tensor,
+        *,
+        shape: tuple[int, int, int],
+        noise_level: float,
+        sde_window: tuple[int, int],
+        sde_type: str,
+        generator: torch.Generator | list[torch.Generator],
+        logprobs: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Sample one trajectory; retain W+1 latents and W likelihoods for replay."""
         all_latents, all_log_probs, all_timesteps = [], [], []
         img_mask = target_image_mask(prompt_embeds, latents.shape[1])
@@ -219,13 +239,16 @@ class QwenImage21PipelineWithLogProb(QwenImage21Pipeline):
             raise ValueError("Training log probabilities require a positive noise_level.")
         if extra["sde_type"] not in ("sde", "cps"):
             raise ValueError("Qwen-Image-2.1 FlowGRPO supports sde_type='sde' or 'cps'.")
+        window_generator, window_device = sde_window_generator_for_step(
+            extra, fallback=generator, fallback_device=self.device
+        )
         windows = sample_per_sample_sde_windows(
             sde_window_size=window_size,
             sde_window_range=window_range,
             num_timesteps=len(self.scheduler.timesteps),
             batch_size=1,
-            generator=generator,
-            device=self.device,
+            generator=window_generator,
+            device=window_device,
         )
         latents, trajectory, log_probs, timesteps = self.diffuse(
             latents,

@@ -25,10 +25,14 @@ if [[ ! "$NUM_GPUS" =~ ^[1-9][0-9]*$ ]]; then
     echo "NUM_GPUS/NUM_NPUS must be a positive integer." >&2
     exit 1
 fi
-export MODEL_PATH=${MODEL_PATH:-${HOME}/models/tiny-random/qwen-image-21}
-DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_qwen_image_21}
-export TRAIN_FILES=${TRAIN_FILES:-${DATA_DIR}/train.parquet}
-export VAL_FILES=${VAL_FILES:-${DATA_DIR}/test.parquet}
+fixture_root=${DATA_DIR:-${TMPDIR:-/tmp}}
+mkdir -p -- "$fixture_root"
+smoke_dir=$(mktemp -d -- "$fixture_root/qwen-image-21-smoke.XXXXXX")
+trap 'rm -rf -- "$smoke_dir"' EXIT
+export MODEL_PATH=${MODEL_PATH:-${smoke_dir}/model}
+export OUTPUT_DIR=${OUTPUT_DIR:-${smoke_dir}/outputs}
+export TRAIN_FILES=${TRAIN_FILES:-${smoke_dir}/data/train.parquet}
+export VAL_FILES=${VAL_FILES:-${smoke_dir}/data/test.parquet}
 export TRAIN_BATCH_SIZE=$NUM_GPUS
 export PPO_MINI_BATCH_SIZE=$NUM_GPUS
 export ROLLOUT_N=2
@@ -38,9 +42,9 @@ export TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-2}
 
 python3 tests/special_e2e/build_qwen_image_21_tiny_random.py --output-dir "$MODEL_PATH"
 python3 tests/special_e2e/create_dummy_diffusion_data.py \
-    --local_save_dir "$DATA_DIR" --train_size "$((NUM_GPUS * 2))" --val_size "$NUM_GPUS"
+    --local_save_dir "$smoke_dir/data" --train_size "$((NUM_GPUS * 2))" --val_size "$NUM_GPUS"
 bash "examples/flowgrpo_trainer/qwen_image_21/$recipe" \
     'actor_rollout_ref.rollout.algo.sde_window_range=[0,3]' \
     actor_rollout_ref.actor.use_kl_loss=true \
     actor_rollout_ref.actor.kl_loss_coef=0.01 \
-    trainer.save_freq=-1 trainer.test_freq=-1 "$@"
+    trainer.resume_mode=disable trainer.save_freq=-1 trainer.test_freq=-1 "$@"

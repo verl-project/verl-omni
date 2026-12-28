@@ -18,6 +18,8 @@ import numpy as np
 import torch
 from diffusers.pipelines.qwenimage.pipeline_qwenimage import calculate_shift
 
+from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+
 
 def image_shape(height: int, width: int) -> tuple[int, int, int]:
     """Return the unpatched latent grid; the VAE compresses each spatial axis 16x."""
@@ -36,7 +38,14 @@ def target_image_mask(prompt_embeds: torch.Tensor, num_latents: int) -> torch.Te
     return mask
 
 
-def configure_scheduler(scheduler, *, height: int, width: int, num_inference_steps: int, device) -> None:
+def configure_scheduler(
+    scheduler: FlowMatchSDEDiscreteScheduler,
+    *,
+    height: int,
+    width: int,
+    num_inference_steps: int,
+    device: torch.device | str,
+) -> None:
     """Use the base checkpoint's flow schedule on both sides of the RL boundary."""
     _, latent_height, latent_width = image_shape(height, width)
     if num_inference_steps < 2:
