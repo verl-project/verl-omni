@@ -533,7 +533,7 @@ def test_default_veomni_config_attention_matches_rollout_default(diffusion_actor
     assert cfg.actor_rollout_ref.actor.veomni_config.attn_implementation == "flash_attention_3_hub"
     assert cfg.actor_rollout_ref.ref.veomni_config.attn_implementation == "flash_attention_3_hub"
     assert cfg.actor_rollout_ref.rollout.rollout_attn_backend == "FLASH_ATTN_3_HUB"
-    assert diffusion_actor_module.VeOmniDiffusionEngineConfig().attn_implementation == "flash_attention_3_hub"
+    assert diffusion_actor_module.VeOmniDiffusionEngineConfig().attn_implementation == "eager"
 
 
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])

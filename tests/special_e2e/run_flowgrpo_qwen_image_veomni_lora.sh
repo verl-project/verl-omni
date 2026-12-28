@@ -39,7 +39,9 @@ if [[ "${BACKEND}" == "veomni" ]]; then
         actor_rollout_ref.actor.veomni_config.strategy=veomni
         actor_rollout_ref.actor.veomni_config.param_offload=True
         actor_rollout_ref.actor.veomni_config.optimizer_offload=True
+        actor_rollout_ref.actor.veomni_config.attn_implementation=eager
         actor_rollout_ref.ref.veomni_config.strategy=veomni
+        actor_rollout_ref.ref.veomni_config.attn_implementation=eager
         actor_rollout_ref.model.lora_init_weights=true
     )
 elif [[ "${BACKEND}" == "fsdp2" ]]; then
