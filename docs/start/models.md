@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/24/2026.
+Last updated: 12/28/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -261,15 +261,16 @@ The HPSv3 reward is the only validated configuration. Other reward functions
 
 | Property | Detail |
 |----------|--------|
-| **Hugging Face ID** | FlowGRPO: `dg845/LTX-2.3-Diffusers`; OmniNFT: `diffusers/LTX-2.3-Diffusers` |
+| **Hugging Face ID** | FlowGRPO: `dg845/LTX-2.3-Diffusers`; OmniNFT, DiffusionART: `diffusers/LTX-2.3-Diffusers` |
 | **Architecture** | LTX-2 DiT; checkpoint `_class_name` is `LTX2Pipeline` (rollout uses vLLM-Omni `LTX23Pipeline`) |
 | **Modality** | Text → Video + Audio; Text + first-frame image → Video + Audio |
 | **Pipeline** | Flow-matching with joint audio-video rollouts |
-| **Algorithms** | FlowGRPO with CPS transitions; online OmniNFT forward-process training |
+| **Algorithms** | FlowGRPO with CPS transitions; online OmniNFT forward-process training; online DiffusionART on ODE rollouts with per-modality guidance |
 
 For dataset layout and launch overrides, see
-[Examples - LTX-2.3 FlowGRPO](../examples/ltx2/flowgrpo_trainer_ltx2.md) and
-[Examples - LTX-2.3 OmniNFT](../examples/ltx2/omninft_trainer_ltx2.md).
+[Examples - LTX-2.3 FlowGRPO](../examples/ltx2/flowgrpo_trainer_ltx2.md),
+[Examples - LTX-2.3 OmniNFT](../examples/ltx2/omninft_trainer_ltx2.md) and
+[Examples - DiffusionART](../examples/diffusionart_trainer.md#ltx-23-text-to-audio-video).
 
 **Supported trainers:**
 
@@ -287,7 +288,10 @@ For dataset layout and launch overrides, see
 ImageBind (local `.pth`, CC-BY-NC-SA 4.0) for audio-video alignment. OmniNFT
 keeps separate VideoAlign, HPSv3, AudioBox Aesthetics, CLAP-unfused, and
 Synchformer DeSync components and routes their normalized advantages to the
-video and audio loss branches. The DiffusionOPD recipe monitors CLAP and
+video and audio loss branches. DiffusionART uses the same five OmniNFT
+rewards and routing weights; it turns the routed scores into per-prompt
+guidance for the video and the audio latents instead of loss branches. The
+DiffusionOPD recipe monitors CLAP and
 ImageBind but does not put their scores in the loss — see
 [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 
@@ -477,11 +481,11 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | Qwen2.5-VL-3B-Instruct | `Qwen/Qwen2.5-VL-3B-Instruct` | Vision-Language | SD3.5 (Flow-GRPO, DGPO, DiffusionOPD) | vLLM, TP=1, dedicated pool |
 | PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3-Edge (T2I Flow-GRPO), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
 | HPSv3 | Local `.safetensors` | Vision (aesthetic) | Wan2.2 (DanceGRPO) | Local safetensors load |
-| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT), Cosmos3-Edge (I2V Flow-GRPO) | Native named-model workers |
-| HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| Synchformer DeSync | OmniNFT Synchformer checkpoint | Audio + Video | LTX-2.3 (OmniNFT) | Native named-model workers |
+| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART), Cosmos3-Edge (I2V Flow-GRPO) | Native named-model workers |
+| HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| Synchformer DeSync | OmniNFT Synchformer checkpoint | Audio + Video | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
 | CLAP | `laion/larger_clap_general` | Audio | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local transformers load |
 | ImageBind | Local `.pth` | Audio + Video | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local ImageBind package (CC-BY-NC-SA 4.0) |
 | DiNa-LRM | HTTP latent scorer | Diffusion latents | SD3.5 (Flow-GRPO DRM) | Separate `diffusion-rm` process, safetensors HTTP |

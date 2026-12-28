@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/22/2026.
+Last updated: 12/28/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -323,13 +323,38 @@ repository's GPU smoke CI on 2026-12-16 on the current vLLM-Omni pin.
 
 The LTX-2.3 adapters, the per-modality loss and the recipe are covered by CPU
 tests (`tests/pipelines/test_ltx2_diffusion_art_*_on_cpu.py`, including a
-test that composes and validates the launcher's exact arguments) and by two
-short runs on one 8×H200 node on 2026-12-18: two training steps at 8 prompts ×
-8 samples, and validation before training plus one training step of the recipe
-as shipped (32 prompts × 8 samples: 2048 s for the step, about 40 GB per GPU
-during the actor update, 62 GB peak during the rollout). These runs show that
-the path works and what a step costs; they are too short to show that rewards
-improve. There is no GPU smoke entry for LTX-2.3 because the
+test that composes and validates the launcher's exact arguments) and by runs
+on one 8×H200 node. Two short runs on 2026-12-18 (two training steps at 8
+prompts × 8 samples, and validation before training plus one training step of
+the recipe as shipped: 2048 s for the step, about 40 GB per GPU during the
+actor update, 62 GB peak during the rollout) show that the path works and what
+a step costs.
+
+The first 30 of the recipe's 150 steps (2026-12-22 to 2026-12-24) raise the
+combined validation reward on the 16 validation prompts from 9.26 to 12.90:
+
+| Reward | Step 0 | Step 10 | Step 20 | Step 30 |
+|---|---|---|---|---|
+| Combined | 9.26 | 11.27 | 12.18 | 12.90 |
+| VideoAlign | 1.68 | 1.81 | 1.91 | 2.00 |
+| HPSv3 | 5.80 | 7.66 | 8.43 | 9.01 |
+| AudioBox | 0.28 | 0.30 | 0.30 | 0.33 |
+| CLAP | 0.71 | 0.69 | 0.69 | 0.69 |
+| DeSync | 0.80 | 0.82 | 0.84 | 0.86 |
+
+On 96 prompts drawn at random from the training-file rows that the recipe does
+not read in its 150 steps, the step-30 checkpoint scores 13.55 against 10.33
+for the base model: a mean per-prompt change of +3.22 (95% bootstrap interval
++2.81 to +3.63), and 93 of the 96 prompts improve.
+
+Limits of this evidence: one run, one sample per prompt, 16 validation prompts,
+and 30 steps (about 5% of one pass over the training file). The gain is almost
+entirely on the video rewards; the audio rewards stay close to the base model
+(on the 96 prompts AudioBox +0.01, CLAP +0.03, DeSync unchanged). The 96
+prompts are unseen rows of the same caption file, not a different
+distribution.
+
+There is no GPU smoke entry for LTX-2.3 because the
 repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
 runs made in October 2026 used an earlier implementation and predate the
 per-prompt update split, the zero-signal restoration, the neutral STG default
