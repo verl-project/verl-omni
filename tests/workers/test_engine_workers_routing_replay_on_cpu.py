@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers import engine_workers
 

@@ -27,9 +27,9 @@ import peft
 import torch
 from peft.utils.save_and_load import get_peft_model_state_dict
 from safetensors.torch import save_file
-from verl.utils.fsdp_utils import collect_lora_params as _upstream_collect_lora_params
-from verl.utils.fsdp_utils import fsdp_version
-from verl.utils.fsdp_utils import layered_summon_lora_params as _upstream_layered_summon_lora_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import collect_lora_params as _upstream_collect_lora_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.fsdp_utils import layered_summon_lora_params as _upstream_layered_summon_lora_params
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,8 @@ def apply_fsdp2(model, fsdp_kwargs, config, ignored_names: Sequence[str] = ()):
     Adapted from verl's ``apply_fsdp2``; deltas are DIFF-marked.
     """
     from torch.distributed.fsdp import FSDPModule, fully_shard
-    from verl.utils.device import get_device_name
-    from verl.utils.fsdp_utils import (
+    from verl.utils.distributed.device import get_device_name
+    from verl.workers.engine.fsdp.utils.fsdp_utils import (
         CPUOffloadPolicy,
         _select_fsdp2_wrap_targets,
         maybe_patch_fsdp_module,
@@ -387,7 +387,7 @@ def _peft_lora_params_to_cpu(peft_model, adapter_name: str) -> OrderedDict:
 
 
 def _collect_base_weights_to_cpu(peft_model) -> OrderedDict:
-    from verl.utils.device import get_device_name
+    from verl.utils.distributed.device import get_device_name
 
     model = peft_model.base_model.model
     orig_dev = "cpu" if "cpu" in str(next(model.parameters()).device) else get_device_name()
@@ -415,7 +415,7 @@ def _collect_base_weights_from_state_dict(state_dict) -> OrderedDict:
 def _collect_lora_params_non_layered(module, peft_model, adapter_name: str, base_sync_done: bool) -> OrderedDict:
     """Collect LoRA/base params without layered summon for FSDP1/FSDP2/non-FSDP modules."""
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-    from verl.utils.device import get_torch_device
+    from verl.utils.distributed.device import get_torch_device
 
     version = fsdp_version(module)
     if version == 0:
@@ -462,7 +462,7 @@ def _layered_summon_lora_params_diffusers(
             ``["transformer_blocks."]``.
     """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-    from verl.utils.device import get_torch_device
+    from verl.utils.distributed.device import get_torch_device
 
     def _prefix_submodules(module, prefix):
         for name, submodule in module.named_modules():
@@ -576,7 +576,7 @@ def collect_lora_params(
         adapter_name: LoRA adapter name (usually ``"default"``).
         layer_prefixes: FSDP layer name prefixes (``["transformer_blocks."]``
     """
-    # DIFF vs upstream (verl.utils.fsdp_utils.collect_lora_params): this wrapper
+    # DIFF vs upstream (verl.workers.engine.fsdp.utils.fsdp_utils.collect_lora_params): this wrapper
     # adds an explicit ``adapter_name`` (named policy adapters), the diffusers
     # layered walker with ``layer_prefixes``, and FSDP wrapper-token name
     # cleaning. The upstream fast path survives only for the default adapter on
@@ -638,7 +638,7 @@ def collect_lora_params(
         peft_model = getattr(module, "_fsdp_wrapped_module", module)
         if fsdp_version(module) == 1:
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-            from verl.utils.device import get_torch_device
+            from verl.utils.distributed.device import get_torch_device
 
             with FSDP.summon_full_params(module, writeback=False, offload_to_cpu=True):
                 lora_params = _peft_or_named_lora(peft_model, adapter_name)

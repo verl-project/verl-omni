@@ -35,17 +35,14 @@ def test_rollout_managers_ignore_missing_or_none_manager(present):
 
 
 @pytest.mark.parametrize("switch", [False, True])
-@pytest.mark.parametrize("standalone_present", [False, True])
-def test_async_rollout_manager_selection(switch, standalone_present):
+def test_async_rollout_manager_selection(switch):
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     trainer.hybrid_rollout_config = SimpleNamespace(enable_switch=switch)
-    hybrid = object()
-    standalone = object()
-    trainer.llm_server_manager = hybrid
-    if standalone_present:
-        trainer.standalone_server_manager = standalone
-    expected = ([hybrid] if switch else []) + ([standalone] if standalone_present else [])
-    assert trainer._rollout_server_managers() == expected
+    manager = object()
+    trainer.llm_server_manager = manager
+    # One manager actor owns both pools and its profiling RPC covers every pool, asleep or not.
+    assert trainer._rollout_server_managers() == [manager]
+    assert not hasattr(trainer, "standalone_server_manager")
 
 
 @pytest.mark.parametrize(

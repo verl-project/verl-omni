@@ -37,7 +37,7 @@ import os
 import datasets
 import numpy as np
 from transformers import AutoTokenizer
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 
 def extract_ocr_solution(text: str) -> str:

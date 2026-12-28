@@ -445,7 +445,7 @@ def test_local_adapter_reload_ignores_same_size_shm_copy(tmp_path, monkeypatch):
     filename = "adapter_model.safetensors"
     assert (source / filename).stat().st_size == (cached / filename).stat().st_size
     copy_to_shm = MagicMock(return_value=str(cached))
-    monkeypatch.setattr("verl.utils.fs.copy_to_shm", copy_to_shm)
+    monkeypatch.setattr("verl.utils.misc.fs.copy_to_shm", copy_to_shm)
     config = _model_config(lora_adapter_path=str(source), use_shm=True)
 
     path = veomni_lora_utils._validate_veomni_lora_support(config)
@@ -505,7 +505,7 @@ def test_worker_revalidates_h3_targets_from_the_final_directory(tmp_path, monkey
         metadata["r"] = 4
     path = str(source) if initially_visible else "dummy-org/saved-adapter"
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo: str(source))
-    monkeypatch.setattr("verl.utils.fs.copy_to_shm", lambda src: str(local) if src == str(source) else src)
+    monkeypatch.setattr("verl.utils.misc.fs.copy_to_shm", lambda src: str(local) if src == str(source) else src)
     validate = MagicMock(wraps=MiniMaxH3FlowGRPO.validate_lora_config)
     monkeypatch.setattr(MiniMaxH3FlowGRPO, "validate_lora_config", validate)
     config = DiffusionModelConfig(

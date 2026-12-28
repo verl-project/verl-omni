@@ -43,12 +43,12 @@ def test_image_conditioning_and_language_model_backward(tmp_path):
 
 
 def test_megatron_image_boundary_matches_real_thinker_logits_and_gradients(tmp_path, monkeypatch):
-    """Exercise the adapter's BSHD call with a real vision tower, not a mock tensor sink."""
+    """Exercise the adapter's packed THD call with a real vision tower, not a mock tensor sink."""
     from types import SimpleNamespace
 
     import pytest
 
-    util = pytest.importorskip("verl.models.mcore.util")
+    util = pytest.importorskip("verl.workers.engine.megatron.models.util")
     from verl_omni.pipelines.qwen3_omni.megatron_inputs import qwen3_omni_forward_model_engine
 
     monkeypatch.setattr(util.mpu, "get_context_parallel_world_size", lambda: 1)
@@ -81,18 +81,16 @@ def test_megatron_image_boundary_matches_real_thinker_logits_and_gradients(tmp_p
 
         def forward(self, **kwargs):
             # HF expects integer padding masks; the Megatron boundary uses bool.
+            self.packed_seq_params = kwargs.pop("packed_seq_params")
             kwargs["attention_mask"] = kwargs["attention_mask"].long()
             return self.thinker(**kwargs).logits
 
     ids = torch.nested.nested_tensor(list(inputs["input_ids"]), layout=torch.jagged)
     mm = {key: inputs[key] for key in ("pixel_values", "image_grid_thw")}
-    actual = qwen3_omni_forward_model_engine(
-        ThinkerBoundary(thinker),
-        ids,
-        mm,
-        vision_model=True,
-        pad_token_id=processor.tokenizer.pad_token_id,
-    ).values()
+    boundary = ThinkerBoundary(thinker)
+    actual = qwen3_omni_forward_model_engine(boundary, ids, mm, pad_token_id=processor.tokenizer.pad_token_id).values()
+    assert boundary.packed_seq_params.qkv_format == "thd"
+    assert boundary.packed_seq_params.cu_seqlens_q_padded.tolist() == [0, inputs["input_ids"].shape[1]]
     expected = thinker(**inputs).logits.squeeze(0)
     torch.testing.assert_close(actual, expected)
     actual[-1].square().mean().backward()

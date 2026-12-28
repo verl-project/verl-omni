@@ -119,7 +119,7 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
     Args:
         config (DictConfig): whole config for main entrypoint.
         llm_client (LLMServerClient): Client for the LLM server replicas, produced by
-            ``LLMServerManager.get_client()`` in the trainer.
+            ``LLMServerManager.build_client()`` in the trainer.
         teacher_client (dict[str, LLMServerClient]): Not used by diffusion training; accepted to
             keep the constructor signature compatible with verl's ``AgentLoopManager.create()``,
             which positionally forwards a teacher client argument to each worker.

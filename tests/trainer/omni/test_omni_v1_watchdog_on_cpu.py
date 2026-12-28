@@ -48,11 +48,11 @@ def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name)
     cfg = config.trainer.v1.watchdog
     assert cfg.enabled is False and cfg.enable_nonfinite_grad is True and cfg.max_staleness is None
     assert "enable_reward_zero_grad" not in cfg and "enable_ratio_out_of_bounds" not in cfg
-    metrics = {"actor/grad_norm": 1.0}
+    metric_data, metrics = {}, {"actor/grad_norm": 1.0}
     trainer = OmniPPOTrainerSync(config)
     parent.__init__.assert_called_once_with(config)
-    trainer._compute_metrics(None, metrics, {}, 7, 1)
-    parent._compute_metrics.assert_called_once_with(None, metrics, {}, 7, 1)
+    trainer._compute_metrics(None, metric_data, metrics, {}, 7, 1)
+    parent._compute_metrics.assert_called_once_with(None, metric_data, metrics, {}, 7, 1)
     assert trainer._training_watchdog is None and metrics == {"actor/grad_norm": 1.0}
     with pytest.raises(ValueError, match="trainer.v1.watchdog.enabled must be a boolean"):
         OmniPPOTrainerSync(_config('enabled="yes"', config_name=config_name))
@@ -60,19 +60,19 @@ def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name)
 
 
 def test_nonfinite_grad_fires_after_super_compute_metrics(parent, caplog, config_name):
-    def reduce_metrics(batch, metrics, timing, step, epoch):
+    def reduce_metrics(batch, metric_data, metrics, timing, step, epoch):
         assert metrics == {}
         metrics.update({"actor/grad_norm": float("nan"), "actor/ratio_mean": 10.0})
         rewards = {"zero_std_ratio": 1.0, "std_mean": 0.0, "group_size": 2.0}
         metrics.update({f"critic/rewards/{key}": value for key, value in rewards.items()})
 
     parent._compute_metrics.side_effect = reduce_metrics
-    metrics = {}
+    metric_data, metrics = {}, {}
     trainer = OmniPPOTrainerSync(_config("enabled=true", config_name=config_name))
     watchdog = trainer._training_watchdog
     assert watchdog.enable_reward_zero_grad is False and watchdog.enable_ratio_out_of_bounds is False
-    trainer._compute_metrics(None, metrics, {}, 42, 1)
-    parent._compute_metrics.assert_called_once_with(None, metrics, {}, 42, 1)
+    trainer._compute_metrics(None, metric_data, metrics, {}, 42, 1)
+    parent._compute_metrics.assert_called_once_with(None, metric_data, metrics, {}, 42, 1)
     warning = "Training watchdog rule=nonfinite_grad step=42"
     assert any(record.levelname == "WARNING" and warning in record.getMessage() for record in caplog.records)
     assert metrics["watchdog/alerts"] == metrics["watchdog/coverage/nonfinite_grad"] == 1.0
@@ -96,7 +96,7 @@ def test_staleness_and_fit_reset(parent, caplog, monkeypatch, trainer_cls, base)
         trainer.on_train_begin()
         for step in (start, start + 1):
             data = {"training/off_policy/trajectory_staleness_worst/max": 3.0}
-            trainer._compute_metrics(None, data, {}, step, 1)
+            trainer._compute_metrics(None, {}, data, {}, step, 1)
             assert data["watchdog/warmup_remaining"] == 0.0 and data["watchdog/coverage/trajectory_staleness"] == 1.0
             assert data["watchdog/alerts"] == float(step > start)
     assert base.on_train_begin.call_count == 2 and caplog.text.count("rule=trajectory_staleness") == 2

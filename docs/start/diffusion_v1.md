@@ -205,7 +205,7 @@ activation memory for less computation; measure peak memory at the chosen
 image resolution and actor micro-batch size. The default remains enabled.
 
 `trainer.v1.colocate_async.num_warmup_batches` controls the queued backlog
-(default 1, use 0 for no warmup). Training samples only complete prompt groups.
+(default 1; verl's async data actor requires at least 1). Training samples only complete prompt groups.
 Before actor computation, the trainer closes routing and aborts unfinished
 requests. It sleeps rollout weights when `free_cache_engine=true`. After training, it installs the new
 weights and resumes generation before reopening routing. Aborted diffusion
@@ -359,8 +359,9 @@ bash examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_separate_async.s
 ```
 
 `sync_compatible=true` pauses standalone generation during actor updates. It
-requires `num_warmup_batches=0`; set it to `false` to retain rollout/training
-overlap.
+requires `num_warmup_batches=0`, which verl's async data actor rejects when the
+watermark defaults to it (the in-flight watermark must be positive); set it to
+`false` to retain rollout/training overlap.
 
 ### Weight-sync backends
 

@@ -18,7 +18,7 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 from peft import LoraConfig
-from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.misc.py_functional import convert_to_regular_types
 
 from verl_omni.utils.config import resolve_lora_config
 
@@ -89,7 +89,7 @@ class LoRAAdapterMixin:
         extra_adapters = tuple(adapter for adapter in policy_state_adapters if adapter not in ("default", "reference"))
         primary_adapter = policy_state_adapters[0]
         if lora_adapter_path is not None:
-            from verl.utils.fs import copy_to_local
+            from verl.utils.misc.fs import copy_to_local
 
             print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
             local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.model_config.use_shm)
@@ -122,7 +122,7 @@ class LoRAAdapterMixin:
 
         lora_dtype = getattr(self.model_config, "lora_dtype", None)
         if lora_dtype is not None:
-            from verl.utils.torch_dtypes import PrecisionType
+            from verl.utils.tensor.torch_dtypes import PrecisionType
 
             apply_lora_dtype(module, PrecisionType.to_dtype(lora_dtype))
 
@@ -131,8 +131,12 @@ class LoRAAdapterMixin:
     @contextmanager
     def _adapter_state_context(self):
         """Open writable adapter parameter access (FSDP summon when applicable)."""
-        from verl.utils.fsdp_utils import fsdp_version, load_fsdp_model_to_gpu, offload_fsdp_model_to_cpu
-        from verl.utils.memory_utils import aggressive_empty_cache
+        from verl.utils.profiler.memory_utils import aggressive_empty_cache
+        from verl.workers.engine.fsdp.utils.fsdp_utils import (
+            fsdp_version,
+            load_fsdp_model_to_gpu,
+            offload_fsdp_model_to_cpu,
+        )
 
         from verl_omni.utils.fsdp_utils import fsdp_summon_full_params
 
