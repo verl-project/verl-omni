@@ -548,35 +548,42 @@ def _client_with_slow_probe(monkeypatch, timeout=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["timeout", "cancel"])
-async def test_interrupted_discovery_never_submits_score(monkeypatch, exit_kind):
-    client, local, remote, started, release = _client_with_slow_probe(
-        monkeypatch, 0.05 if exit_kind == "timeout" else None
-    )
+async def test_cancelled_discovery_wait_never_submits_score(monkeypatch):
+    client, local, remote, started, release = _client_with_slow_probe(monkeypatch)
     first = asyncio.create_task(_score(client, _sample(1)))
     tasks = [first]
-    peer = None
     try:
         async with asyncio.timeout(5):
             await started.wait()
-            if exit_kind == "cancel":
-                peer = asyncio.create_task(_score(client, _sample(2)))
-                tasks.append(peer)
-                await asyncio.sleep(0)
-                first.cancel()
-            await asyncio.wait({first})
-            with pytest.raises(TimeoutError if exit_kind == "timeout" else asyncio.CancelledError):
+            peer = asyncio.create_task(_score(client, _sample(2)))
+            tasks.append(peer)
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
                 await first
             local.compute_score_batch.remote.assert_not_called()
             release.set()
-            result = await peer if peer is not None else await _score(client, _sample(2))
-            assert result["reward_score"] == 1
+            assert (await peer)["reward_score"] == 1
             local.compute_score_batch.remote.assert_called_once()
             remote.compute_score_batch.remote.assert_not_called()
             remote.get_score_node_id.remote.assert_awaited_once()
     finally:
         release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_replica_probe_does_not_consume_scoring_timeout(monkeypatch):
+    client, local, remote, _, _ = _client_with_slow_probe(monkeypatch, timeout=0.25)
+    try:
+        async with asyncio.timeout(5):
+            result = await _score(client, _sample(1))
+        assert result["reward_score"] == 1
+        local.compute_score_batch.remote.assert_awaited_once()
+        remote.compute_score_batch.remote.assert_not_called()
+        remote.get_score_node_id.remote.assert_awaited_once()
+    finally:
         await client.close()
 
 

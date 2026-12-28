@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/25/2026
+Last updated: 12/28/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -896,11 +896,11 @@ from that agent and prefers its own node among ties. When the local replicas hav
 more outstanding requests, a remote replica can score the sample.
 
 On the first sample, the agent probes replica locations in parallel and caches
-the results. Each probe waits up to one second. A replica with an unknown
-location remains eligible without a local preference. Discovery counts toward
-the sample's scoring timeout. If the sample times out or is cancelled during
-discovery, the agent submits no scoring requests for that sample. Other samples
-can continue waiting for the same probes.
+the results. Each probe has its own one-second timeout. A replica with an unknown
+location remains eligible without a local preference. The scoring timeout starts
+after discovery. Cancelling a sample during discovery prevents its scoring
+requests from being submitted. Other samples can continue waiting for the same
+probes.
 
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`

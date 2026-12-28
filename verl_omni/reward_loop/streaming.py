@@ -176,14 +176,14 @@ class AsyncRewardClient:
             return await self._score(data)
         if self._closed:
             raise RuntimeError("Streaming reward admission is closed")
+        if self._discover_locality is not None:
+            if self._discovery is None:
+                self._discovery = asyncio.ensure_future(self._discover_locality())
+            # A cancelled sample must leave discovery available to its peers.
+            await asyncio.shield(self._discovery)
+            if self._closed:
+                raise RuntimeError("Streaming reward admission is closed")
         async with asyncio.timeout(self._timeout):
-            if self._discover_locality is not None:
-                if self._discovery is None:
-                    self._discovery = asyncio.ensure_future(self._discover_locality())
-                # A cancelled sample must leave discovery available to its peers.
-                await asyncio.shield(self._discovery)
-                if self._closed:
-                    raise RuntimeError("Streaming reward admission is closed")
             task = asyncio.create_task(self._score(data))
             self._pending.add(task)
             try:
