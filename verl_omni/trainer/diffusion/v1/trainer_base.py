@@ -52,6 +52,7 @@ from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
@@ -185,6 +186,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     supports_seed_groups: bool = False
 
     def __init__(self, config: DictConfig) -> None:
+        import_external_libs(config.actor_rollout_ref.model.get("external_lib"))
         validate_seed_groups(config, supported=self.supports_seed_groups)
         self.config = config
         self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
@@ -1419,10 +1421,6 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         every actor DP rank a contiguous chunk, and an unshuffled epoch walks that chunk in order.
         """
         if not self.reuse_proximal_anchor or "_balance_is_pad" in data.non_tensor_batch:
-            return None
-        # The advantage estimator runs before the training forward.
-        fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
-        if "old_log_probs" in fields or "old_prev_sample_mean" in fields:
             return None
         actor = self.config.actor_rollout_ref.actor
         rollout = self.config.actor_rollout_ref.rollout

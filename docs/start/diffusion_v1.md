@@ -605,13 +605,13 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   `parameter_sync_step` local updates. Startup refuses the flag unless the run
   uses the V1 trainer with `algorithm.trainer_type=policy_gradient`,
   `actor_rollout_ref.model.model_type=diffusion_model`, an FSDP actor,
-  `ppo_epochs=1`, `shuffle=false` and a loss that reads the old log-probs, with
+  `ppo_epochs=1`, `shuffle=false`, a loss that reads the old log-probs and an
+  estimator that reads neither `old_log_probs` nor `old_prev_sample_mean`, with
   rollout correction (bypass, IS or RS) off in both `algorithm` and
   `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
   update also refuses any active dropout in the actor, such as the
   `lora_dropout` of a LoRA loaded from `model.lora_adapter_path`.
-  A step runs the ordinary stage for all rows when its batch was padded, the
-  advantage estimator reads `old_log_probs` or `old_prev_sample_mean`, or the
+  A step runs the ordinary stage for all rows when its batch was padded or the
   rows left per rank do not fill whole micro-batches of
   `rollout.log_prob_micro_batch_size_per_gpu`
   (`actor.ppo_micro_batch_size_per_gpu` when that is null).

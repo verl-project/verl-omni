@@ -32,7 +32,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer import main_diffusion
-from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import reuse_proximal_anchor
 from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.diffusion.v1 import trainer_base
@@ -211,24 +211,6 @@ def test_reuse_gives_the_same_update_as_the_separate_forward(patched_engine, los
         assert metrics[key] == pytest.approx(ordinary_metrics[key], abs=0)
 
 
-@pytest.mark.parametrize(
-    ("field", "reused"), [("all_timesteps", 0.5), ("old_log_probs", 0.0), ("old_prev_sample_mean", 0.0)]
-)
-def test_estimator_fields(monkeypatch, patched_engine, field, reused):
-    received = []
-
-    def record_field(sample_level_rewards, **kwargs):
-        received.append(kwargs[field])
-        return sample_level_rewards, sample_level_rewards
-
-    monkeypatch.setitem(DIFFUSION_ADV_ESTIMATOR_REGISTRY, "reader", record_field)
-    monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", ("all_latents", field))
-    _run_step(8, "algorithm.adv_estimator=reader")
-    _, metrics, _ = _run_step(8, "algorithm.adv_estimator=reader", REUSE)
-    torch.testing.assert_close(*received, rtol=0, atol=0)
-    assert metrics["actor/proximal_anchor_reused"] == reused
-
-
 def test_single_update_keeps_the_rollout_diagnostics(patched_engine):
     _, ordinary, _ = _run_step(4)
     _, reused, _ = _run_step(4, REUSE)
@@ -288,6 +270,18 @@ def test_startup_names_the_unmet_requirement(overrides, missing):
     assert reuse_proximal_anchor(_config(*overrides)) is False
     with pytest.raises(ValueError, match=f"reuse_proximal_anchor=true requires .*{missing}"):
         reuse_proximal_anchor(_config(REUSE, *overrides))
+
+
+@pytest.mark.parametrize("field", ["old_log_probs", "old_prev_sample_mean"])
+def test_estimator_fields(monkeypatch, field):
+    config = _config(REUSE, "algorithm.adv_estimator=reader")
+    monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", ("all_latents",))
+    assert reuse_proximal_anchor(config) is True
+    monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", ("all_latents", field))
+    for loss_mode in ("flow_grpo", "distill_kl"):
+        config.actor_rollout_ref.actor.diffusion_loss.loss_mode = loss_mode
+        with pytest.raises(ValueError, match="requires an algorithm.adv_estimator that reads neither"):
+            reuse_proximal_anchor(config)
 
 
 def test_legacy_trainer_refuses_reuse_before_ray(monkeypatch):

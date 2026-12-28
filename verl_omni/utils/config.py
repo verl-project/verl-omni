@@ -341,16 +341,15 @@ def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
     from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
     from verl_omni.workers.config.diffusion import DiffusionRolloutConfig
 
+    estimator = _select(config, "algorithm.adv_estimator")
+    uses_estimator = _select(config, "algorithm.trainer_type") not in ("direct_preference", "distillation")
+    if grouped or (uses_estimator and estimator not in ESTIMATOR_FIELDS_REGISTRY):
+        import_external_libs(_select(config, "actor_rollout_ref.model.external_lib"))
     if getattr(DIFFUSION_LOSS_REGISTRY.get(loss_mode), "uses_seed_groups", False) != grouped:
         verb = "does not support" if grouped else "requires"
         raise ValueError(f"diffusion_loss.loss_mode={loss_mode} {verb} rollout.seed_group_size.")
     if not grouped:
-        if _select(config, "algorithm.trainer_type") in ("direct_preference", "distillation"):
-            return
-        estimator = _select(config, "algorithm.adv_estimator")
-        if estimator not in ESTIMATOR_FIELDS_REGISTRY:
-            import_external_libs(_select(config, "actor_rollout_ref.model.external_lib"))
-        if "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
+        if uses_estimator and "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
             raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
         return
     # Runs the dataclass's check of the group size before Ray starts.

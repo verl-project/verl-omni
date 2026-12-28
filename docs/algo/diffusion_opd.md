@@ -198,8 +198,8 @@ With `loss_mode=distill_kl` the actor update reads no log-probs, so the
 trainer skips the `old_log_prob` recompute stage and the batch carries no
 `old_log_probs` at all; `timing_s/old_log_prob` disappears from the step
 metrics, and a loss that does read log-probs fails input validation naming the
-missing key instead of training on stale values. The stage stays on whenever the loss reads log-probs or
-rollout correction is enabled.
+missing key instead of training on stale values. The stage stays on whenever the loss reads log-probs,
+the advantage estimator reads `old_log_probs` or `old_prev_sample_mean`, or rollout correction is enabled.
 
 Enabling the teacher without an active distillation loss (or vice versa) is
 rejected at startup. The teacher runtime produces `teacher_prev_sample_mean`,

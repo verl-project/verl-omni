@@ -26,9 +26,11 @@ from omegaconf import OmegaConf
 import verl_omni
 from verl_omni.trainer.diffusion.diffusion_algos import (
     DIFFUSION_ADV_ESTIMATOR_REGISTRY,
+    DIFFUSION_LOSS_REGISTRY,
     ESTIMATOR_FIELDS_REGISTRY,
     FlowGRPOLoss,
     register_diffusion_adv_est,
+    register_diffusion_loss,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
@@ -128,6 +130,31 @@ def test_group_settings(monkeypatch, override, field):
             launch(config)
 
 
+def test_external_loss(monkeypatch):
+    class GroupLoss(FlowGRPOLoss):
+        uses_seed_groups = True
+
+    def register_loss(library):
+        register_diffusion_loss(library)(GroupLoss)
+
+    config = compose_diffusion_config(
+        [
+            "actor_rollout_ref.rollout.n=2",
+            "trainer.v1.sampler.drop_incomplete_groups=true",
+            "actor_rollout_ref.model.external_lib=flow_grpo",
+        ]
+    )
+    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.trainer_base.import_external_libs", register_loss)
+    with patch.dict(DIFFUSION_LOSS_REGISTRY), pytest.raises(ValueError, match="requires rollout.seed_group_size"):
+        get_diffusion_trainer_cls("sync")(config)
+    monkeypatch.setattr("verl.utils.misc.import_utils.import_external_libs", register_loss)
+    config.actor_rollout_ref.rollout.seed_group_size = 2
+    for trainer_type in ("policy_gradient", "direct_preference"):
+        config.algorithm.trainer_type = trainer_type
+        with patch.dict(DIFFUSION_LOSS_REGISTRY):
+            validate_seed_groups(config)
+
+
 @patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
 @patch.dict(ESTIMATOR_FIELDS_REGISTRY)
 def test_external_estimator(monkeypatch):
@@ -149,6 +176,12 @@ def test_external_estimator(monkeypatch):
             validate(config)
     config.actor_rollout_ref.model.external_lib = "timesteps"
     config.algorithm.adv_estimator = "timesteps.estimator"
+    config.algorithm.trainer_type = "policy_gradient"
+    config.trainer.reuse_proximal_anchor = True
+    with pytest.raises(ValueError, match="requires an algorithm.adv_estimator that reads neither"):
+        validate_config(config)
+    config.algorithm.adv_estimator = "groups.estimator"
+    config.algorithm.trainer_type = "distillation"
     validate_seed_groups(config)
 
 
