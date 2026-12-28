@@ -24,6 +24,8 @@ from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.engine import EngineConfig, FSDPEngineConfig
 from verl.workers.config.optimizer import OptimizerConfig
 
+from verl_omni.utils.diffusion_attention import VEOMNI_ATTENTION_BACKENDS
+
 from .model import DiffusionModelConfig
 
 __all__ = [
@@ -191,6 +193,18 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
         super().__post_init__()
         if self.strategy != "veomni":
             raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
+        if self.attn_implementation not in VEOMNI_ATTENTION_BACKENDS:
+            raise ValueError(
+                f"Invalid attn_implementation: {self.attn_implementation}. "
+                f"Must be one of {sorted(VEOMNI_ATTENTION_BACKENDS)}"
+            )
+        if self.attn_implementation in ("flash_attention_2_hub", "flash_attention_3_hub"):
+            try:
+                import kernels  # noqa: F401
+            except ImportError as e:
+                raise ImportError(
+                    f"attn_implementation '{self.attn_implementation}' requires `kernels` package. "
+                ) from e
         if self.ulysses_parallel_size != 1:
             raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
 

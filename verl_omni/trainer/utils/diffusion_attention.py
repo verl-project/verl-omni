@@ -40,21 +40,6 @@ VEOMNI_ATTENTION_BACKENDS = {
 }
 
 
-def _get(node: Any, key: str, default: Any = None) -> Any:
-    if node is not None:
-        value = node.get(key, default) if hasattr(node, "get") else getattr(node, key, default)
-        if value is not None:
-            return value
-    return default
-
-
-def _require_kernels(attn_backend: str) -> None:
-    try:
-        importlib.import_module("kernels")
-    except ImportError as e:
-        raise ImportError(f"attn_backend '{attn_backend}' requires `kernels` package.") from e
-
-
 def actor_fa_available() -> bool:
     return importlib.util.find_spec("kernels") is not None
 
@@ -86,79 +71,61 @@ def fa_available() -> bool:
     return actor_fa_available() and rollout_fa_available()
 
 
-def _actor_attention_backend(config: Any) -> str:
-    """Resolve the actor attention family; VeOmni ignores ``model.attn_backend``."""
-    actor_cfg = config.actor_rollout_ref.actor
-    strategy = _get(actor_cfg, "strategy")
-    if strategy == "veomni":
-        engine_cfg = _get(actor_cfg, "veomni_config")
-        key = "attn_implementation"
-        if engine_cfg is None:
-            implementation = "eager"
-        else:
-            has_key = (key in engine_cfg) if hasattr(engine_cfg, "__contains__") else hasattr(engine_cfg, key)
-            raw_value = engine_cfg.get(key) if hasattr(engine_cfg, "get") else getattr(engine_cfg, key, None)
-            if has_key and raw_value is None:
+def validate_attention_consistency(config: Any) -> None:
+    """Validate that rollout attention matches actor and separate-reference attention."""
+    actor_rollout_ref = config.actor_rollout_ref
+    actor = actor_rollout_ref.actor
+    rollout = actor_rollout_ref.rollout
+    model = actor_rollout_ref.model
+    rollout_backend = getattr(rollout, "rollout_attn_backend", None)
+
+    def role_backend(role: Any, label: str) -> Any:
+        if getattr(role, "strategy", None) == "veomni" or getattr(role, "veomni_config", None) is not None:
+            engine_cfg = getattr(role, "veomni_config", None)
+            implementation = getattr(engine_cfg, "attn_implementation", "eager") if engine_cfg is not None else "eager"
+            if implementation is None:
                 raise ValueError(
-                    "veomni_config.attn_implementation must not be null; set eager, veomni_eager, "
+                    f"{label}veomni_config.attn_implementation must not be null; set eager, veomni_eager, "
                     "or a supported flash attention backend."
                 )
-            implementation = raw_value if has_key else "eager"
-        if implementation not in VEOMNI_ATTENTION_BACKENDS:
+            if implementation not in VEOMNI_ATTENTION_BACKENDS:
+                raise ValueError(
+                    f"Unknown {label}veomni_config.attn_implementation={implementation!r}. "
+                    f"Available options: {list(VEOMNI_ATTENTION_BACKENDS)}."
+                )
+            return VEOMNI_ATTENTION_BACKENDS[implementation]
+        return getattr(model, "attn_backend", ACTOR_FA3_BACKEND)
+
+    def validate_pair(attn_backend: Any) -> None:
+        if attn_backend not in ACTOR_BACKENDS:
+            raise ValueError(f"Unknown attn_backend={attn_backend!r}. Available options: {list(ACTOR_BACKENDS)}.")
+        if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
+            if rollout_backend in FA_ROLLOUT_BACKENDS:
+                return
+            expected = ", ".join(FA_ROLLOUT_BACKENDS)
+        elif attn_backend in (ACTOR_NATIVE_BACKEND, "_native_npu"):
+            expected = ROLLOUT_SDPA_BACKEND
+        elif attn_backend == ACTOR_CUDNN_BACKEND:
+            expected = ROLLOUT_CUDNN_BACKEND
+        else:
+            expected = None
+        if expected is not None and rollout_backend != expected:
             raise ValueError(
-                f"Unknown veomni_config.attn_implementation={implementation!r}. "
-                f"Available options: {list(VEOMNI_ATTENTION_BACKENDS)}."
+                f"Attention backend mismatch: attn_backend={attn_backend!r} requires "
+                f"rollout_attn_backend={expected!r}, but got {rollout_backend!r}. "
+                "Both must use the same attention implementation. "
+                "Set rollout_attn_backend via --diffusion-attention-backend flag "
+                "or in the rollout config."
             )
-        if implementation in ("flash_attention_2_hub", "flash_attention_3_hub"):
-            _require_kernels(implementation)
-        return VEOMNI_ATTENTION_BACKENDS[implementation]
 
-    attn_backend = _get(config.actor_rollout_ref.model, "attn_backend", ACTOR_FA3_BACKEND)
-    if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
-        _require_kernels(attn_backend)
-    return attn_backend
-
-
-def validate_attention_consistency(config: Any) -> None:
-    """Validate that rollout and training attention backends match.
-
-    Rules:
-        - VeOmni actors map ``veomni_config.attn_implementation`` to the
-          matching FSDP attention family; eager and local flash do not require
-          ``kernels``, while VeOmni ``_hub`` variants do.
-        - ``attn_backend`` in ``flash_varlen_hub`` or ``_flash_3_varlen_hub``
-          requires ``kernels``; rollout must be one of ``FA_ROLLOUT_BACKENDS``.
-        - ``attn_backend`` in ``native`` or ``_native_npu`` requires
-          ``TORCH_SDPA``.
-        - If ``attn_backend`` is ``_native_cudnn``, rollout must be ``CUDNN_ATTN``.
-
-    Raises:
-        ValueError: If the rollout attention backend does not match the training
-            attention backend.
-    """
-    attn_backend = _actor_attention_backend(config)
-    rollout_backend = _get(config.actor_rollout_ref.rollout, "rollout_attn_backend")
-
-    if attn_backend not in ACTOR_BACKENDS:
-        raise ValueError(f"Unknown attn_backend={attn_backend!r}. Available options: {list(ACTOR_BACKENDS)}.")
     if rollout_backend not in ROLLOUT_BACKENDS:
         raise ValueError(
             f"Unknown rollout_attn_backend={rollout_backend!r}. Available options: {list(ROLLOUT_BACKENDS)}."
         )
+    validate_pair(role_backend(actor, ""))
 
-    if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
-        if rollout_backend in FA_ROLLOUT_BACKENDS:
-            return
-        expected = ", ".join(FA_ROLLOUT_BACKENDS)
-    elif attn_backend in (ACTOR_NATIVE_BACKEND, "_native_npu"):
-        expected = ROLLOUT_SDPA_BACKEND
-    elif attn_backend == ACTOR_CUDNN_BACKEND:
-        expected = ROLLOUT_CUDNN_BACKEND
-    if rollout_backend != expected:
-        raise ValueError(
-            f"Attention backend mismatch: attn_backend={attn_backend!r} requires "
-            f"rollout_attn_backend={expected!r}, but got {rollout_backend!r}. "
-            "Both must use the same attention implementation. "
-            "Set rollout_attn_backend via --diffusion-attention-backend flag "
-            "or in the rollout config."
-        )
+    lora_rank = getattr(model, "lora_rank", 0) or getattr(actor, "lora_rank", 0)
+    if getattr(actor, "use_kl_loss", False) and not lora_rank:
+        ref = getattr(actor_rollout_ref, "ref", None)
+        if ref is not None:
+            validate_pair(role_backend(ref, "ref "))

@@ -16,7 +16,9 @@
 import json
 import os
 import socket
+import sys
 from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -247,6 +249,7 @@ def test_model_is_built_from_the_transformer_subfolder(monkeypatch, tmp_path, mi
 @pytest.mark.parametrize("requested", ["flash_attention_2_hub", "flash_attention_3_hub"])
 def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatch, tmp_path, requested):
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    monkeypatch.setitem(sys.modules, "kernels", ModuleType("kernels"))
     _, recorder = _build(
         monkeypatch,
         tmp_path,
@@ -260,7 +263,7 @@ def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatc
 @pytest.mark.parametrize("requested", ["sdpa", "flex_attention"])
 def test_names_outside_the_diffusion_attention_allowlist_are_rejected(requested):
     engine = make_veomni_engine()
-    engine.engine_config = VeOmniDiffusionEngineConfig(attn_implementation=requested)
+    engine.engine_config = SimpleNamespace(attn_implementation=requested)
     with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
         engine._build_ops_config()
 

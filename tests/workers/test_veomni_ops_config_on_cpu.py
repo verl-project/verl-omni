@@ -537,7 +537,8 @@ def test_default_veomni_config_attention_matches_rollout_default(diffusion_actor
 
 
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
-def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
+def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(monkeypatch, diffusion_actor_module, role, other_role):
+    monkeypatch.setitem(sys.modules, "kernels", ModuleType("kernels"))
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
         cfg = compose(
             config_name="diffusion_trainer",

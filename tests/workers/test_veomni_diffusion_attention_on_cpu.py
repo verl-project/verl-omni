@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU checks for VeOmni diffusion attention selection and Qwen-Image mask routing."""
 
+import sys
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
@@ -41,6 +43,7 @@ def test_qwen_image_routes_only_unmasked_inputs_to_hub(monkeypatch):
     from verl_omni.workers.config import VeOmniDiffusionEngineConfig
 
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    monkeypatch.setitem(sys.modules, "kernels", ModuleType("kernels"))
     engine = make_veomni_engine()
     engine.engine_config = VeOmniDiffusionEngineConfig(attn_implementation="flash_attention_2_hub")
     sdpa = qwen_image.VeomniOp("attention", "standard", "veomni_sdpa")

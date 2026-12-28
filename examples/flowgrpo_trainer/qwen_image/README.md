@@ -1,6 +1,6 @@
 # Qwen-Image FlowGRPO
 
-Last updated: 12/01/2026
+Last updated: 12/28/2026
 
 See the [FlowGRPO trainer guide](../../../docs/examples/flowgrpo_trainer.md) for installation, OCR data and
 reward-model setup.
@@ -18,9 +18,9 @@ The recipe mirrors `run_qwen_image_ocr_lora.sh` and replaces the actor and refer
 It keeps vLLM-Omni for rollout and uses explicit LoRA target modules because VeOmni does not support the
 `all-linear` shorthand. It runs the legacy (v0) trainer; VeOmni LoRA has not been validated with the V1 trainer.
 With VeOmni, actor and reference attention come from `veomni_config.attn_implementation`, not
-`model.attn_backend`. The VeOmni engine accepts `eager`, `flash_attention_2_hub`, and
-`flash_attention_3_hub` for every model (the recipe uses `flash_attention_3_hub`, matching the rollout's
-`FLASH_ATTN_3_HUB`).
+`model.attn_backend`. The VeOmni engine accepts `eager`, `flash_attention_2`, `flash_attention_3`,
+`flash_attention_2_hub`, `flash_attention_3_hub`, and `veomni_eager` (VeOmni 0.1.15+); the recipe uses
+`flash_attention_3_hub`, matching the rollout's `FLASH_ATTN_3_HUB`.
 
 The tiny LoRA smoke runs in `ci-e2e-diffusion` and can also be run locally.
 Set `MODEL_PATH` to reuse a tiny checkpoint. Otherwise, the script builds one offline.
