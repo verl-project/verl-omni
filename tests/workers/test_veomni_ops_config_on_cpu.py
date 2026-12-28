@@ -524,6 +524,18 @@ def test_veomni_adamw_options_reach_optimizer(
     assert (options["betas"], options["eps"], options["fused"]) == expected
 
 
+def test_default_veomni_config_attention_matches_rollout_default(diffusion_actor_module):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=["diffusion/model_engine=veomni_diffusion"],
+        )
+    assert cfg.actor_rollout_ref.actor.veomni_config.attn_implementation == "flash_attention_3_hub"
+    assert cfg.actor_rollout_ref.ref.veomni_config.attn_implementation == "flash_attention_3_hub"
+    assert cfg.actor_rollout_ref.rollout.rollout_attn_backend == "FLASH_ATTN_3_HUB"
+    assert diffusion_actor_module.VeOmniDiffusionEngineConfig().attn_implementation == "flash_attention_3_hub"
+
+
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
 def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):

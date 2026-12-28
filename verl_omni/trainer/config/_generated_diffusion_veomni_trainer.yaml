@@ -43,7 +43,7 @@ actor_rollout_ref:
       enable_activation_offload: false
       activation_gpu_limit: 0.0
       strategy: veomni
-      attn_implementation: eager
+      attn_implementation: flash_attention_3_hub
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
@@ -183,7 +183,7 @@ actor_rollout_ref:
       enable_activation_offload: false
       activation_gpu_limit: 0.0
       strategy: veomni
-      attn_implementation: eager
+      attn_implementation: flash_attention_3_hub
       moe_implementation: eager
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager

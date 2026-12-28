@@ -175,7 +175,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     enable_reentrant: bool = False
     enable_activation_offload: bool = False
     activation_gpu_limit: float = 0.0
-    attn_implementation: str = "eager"
+    attn_implementation: str = "flash_attention_3_hub"
     moe_implementation: str = "eager"
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
