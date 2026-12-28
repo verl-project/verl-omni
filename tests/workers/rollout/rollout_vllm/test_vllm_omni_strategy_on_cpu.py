@@ -459,6 +459,22 @@ def test_ar_strategy_rejects_unknown_adapter_stages(monkeypatch, policy_stage_id
         strategy.preprocess_engine_kwargs({"pipeline_name": "adapter"})
 
 
+def test_ar_strategy_raw_config_merge_keeps_the_parsed_timeouts():
+    # The config default (1800) must not overwrite the hyphenated override resolved during preprocessing.
+    config = SimpleNamespace(
+        logprobs_mode="raw_logprobs",
+        engine_kwargs={"vllm_omni": {"stage_init_timeout": 1800, "stage-init-timeout": 3600}},
+    )
+    engine_args = {}
+
+    ARStrategy(SimpleNamespace(config=config)).prepare_engine_args(
+        engine_args, Namespace(stage_init_timeout=3600, init_timeout=3600)
+    )
+
+    assert engine_args["stage_init_timeout"] == 3600
+    assert engine_args["init_timeout"] == 3600
+
+
 def test_ar_strategy_preserves_engine_argument_normalization():
     server = SimpleNamespace(config=SimpleNamespace(logprobs_mode="raw_logprobs"))
     strategy = ARStrategy(server)

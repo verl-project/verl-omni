@@ -79,6 +79,9 @@ def _drop_none_mapping_values(value: Any) -> Any:
     return value
 
 
+_TIMEOUT_KEYS = frozenset({"stage_init_timeout", "stage-init-timeout", "init_timeout", "init-timeout"})
+
+
 class ARStrategy(OmniStrategyBase):
     """Concrete AR/thinker strategy.
 
@@ -375,8 +378,9 @@ class ARStrategy(OmniStrategyBase):
                 engine_args[timeout_key] = int(timeout_value)
         engine_args["logprobs_mode"] = getattr(self.server.config, "logprobs_mode", "processed_logprobs")
         omni_kwargs = getattr(self.server.config, "engine_kwargs", {}).get("vllm_omni", {})
+        # The parsed timeouts already reflect the config; a raw re-merge would undo a hyphenated override.
         for key, value in omni_kwargs.items():
-            if key in engine_args and value is not None:
+            if key in engine_args and key not in _TIMEOUT_KEYS and value is not None:
                 engine_args[key] = value
 
         if isinstance(engine_args.get("compilation_config"), dict):
