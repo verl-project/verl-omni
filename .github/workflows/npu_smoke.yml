@@ -154,12 +154,12 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
-      # The shared A2 pool mounts the home cache read-only. Give the job a writable home instead:
-      # the image's home is linked in, and the tiny checkpoints are rebuilt under the new cache.
+      # The shared A2 pool mounts the home cache read-only: link the image's home into a writable one
+      # under /tmp (the runner copies RUNNER_TEMP out of the job pod after each step and cannot carry links).
       - name: Give the job a writable home cache
         shell: bash
         run: |
-          JOB_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/home.XXXXXXXX")"
+          JOB_HOME="$(mktemp -d /tmp/verl-omni-home.XXXXXXXX)"
           for entry in "${HOME}"/* "${HOME}"/.[!.]*; do
             if [ -e "${entry}" ] && [ "$(basename "${entry}")" != .cache ]; then
               ln -s "${entry}" "${JOB_HOME}/$(basename "${entry}")"
