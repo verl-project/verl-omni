@@ -305,8 +305,6 @@ LoRA settings as the DiffusionNFT Qwen-Image recipe. See the
 [example README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/README.md).
 
 [`examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh)
-with
-[`ltx2_diffusionart.yaml`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/ltx2_diffusionart.yaml)
 post-trains LTX-2.3 text-to-audio-video with LoRA on the OmniNFT LTX-2.3
 recipe's data, five rewards, routing weights, LoRA and sampler settings,
 changing only what the algorithm requires.

@@ -14,9 +14,9 @@
 
 """The LTX-2.3 DiffusionART launcher must pass the start-up validation and sample what training can reproduce.
 
-The recipe is a launcher plus a YAML file, and nothing else exercises the two together without a GPU node.
-This test runs the launcher with a stand-in ``python3`` and composes exactly the arguments it would hand to
-the trainer.
+The recipe is one launcher whose arguments are its whole config, and nothing else exercises them without a GPU
+node. This test runs the launcher with a stand-in ``python3`` and composes exactly the arguments it would hand
+to the trainer.
 """
 
 import os
@@ -24,7 +24,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from hydra import compose, initialize_config_dir
+from hydra import compose, initialize_config_module
 from verl.utils.config import omega_conf_to_dataclass
 
 from verl_omni.agent_loop.diffusion_agent_loop import _config_to_sampling_dict
@@ -56,14 +56,13 @@ def test_recipe_launcher_composes_validates_and_keeps_training_rollouts_cfg_only
     )
     module, *arguments = args_path.read_text().splitlines()[1:]
     assert module == "verl_omni.trainer.main_diffusion_v1"
-    assert arguments[:2] == [f"--config-dir={recipe_dir}", "--config-name=ltx2_diffusionart"]
+    assert not any(argument.startswith("--") for argument in arguments)
     model_overrides = [
         "+actor_rollout_ref.model.architecture=LTX2Pipeline",
         "++actor_rollout_ref.model.load_tokenizer=False",
     ]
-    overrides = arguments[2:] + model_overrides
-    with initialize_config_dir(config_dir=str(recipe_dir), version_base=None):
-        config = compose(config_name="ltx2_diffusionart", overrides=overrides)
+    with initialize_config_module("verl_omni.trainer.config", version_base=None):
+        config = compose(config_name="diffusion_trainer", overrides=arguments + model_overrides)
 
     DiffusionARTLoss.validate_trainer_config(config)
     assert config.trainer.use_v1 and config.actor_rollout_ref.model.model_type == "diffusion_nft_model"

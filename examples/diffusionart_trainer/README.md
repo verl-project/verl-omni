@@ -100,8 +100,6 @@ possible.
 ## LTX-2.3 text-to-audio-video
 
 [`ltx2/run_ltx2_3_t2av_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh)
-with
-[`ltx2/ltx2_diffusionart.yaml`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/ltx2_diffusionart.yaml)
 is the [LTX-2.3 OmniNFT recipe](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/README.md) with the
 algorithm changed: same VGGSound prompts, five rewards and routing weights
 (VideoAlign and HPSv3 to video, AudioBox and CLAP to audio, DeSync to both),
