@@ -323,6 +323,8 @@ actor_rollout_ref:
       vllm: {}
       sglang: {}
       trtllm: {}
+      vllm_omni:
+        stage_init_timeout: 1800
     val_kwargs:
       _target_: verl.workers.config.SamplingConfig
       top_k: -1

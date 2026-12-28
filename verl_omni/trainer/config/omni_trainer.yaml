@@ -23,6 +23,14 @@ actor_rollout_ref:
     # Use vLLM-Omni as the rollout backend for omni models.
     name: vllm_omni
 
+    # vLLM-Omni engine arguments.
+    engine_kwargs:
+
+      vllm_omni:
+
+        # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
+        stage_init_timeout: 1800
+
   # Actor config.
   actor:
 

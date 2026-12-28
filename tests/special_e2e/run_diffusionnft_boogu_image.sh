@@ -35,9 +35,8 @@ device = get_device_name()
 print(f"PyTorch {torch.__version__}, CUDA build {torch.version.cuda}, device {device}", flush=True)
 if device == "cuda" and torch.version.cuda is None:
     raise RuntimeError(
-        "The BOOGU smoke test requires CUDA PyTorch. When building the image "
-        "without a GPU, select an explicit uv --torch-backend matching your "
-        "CUDA stack instead of auto."
+        "The BOOGU smoke test requires CUDA PyTorch: install torch from PyPI "
+        "(its wheels are the CUDA builds), not a CPU wheel index."
     )
 if not get_torch_device().is_available():
     raise RuntimeError(f"PyTorch is installed, but no usable {device} device is visible.")
