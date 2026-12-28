@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 12/18/2026
+Last updated: 12/28/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -408,9 +408,9 @@ scripts. Beyond the teacher block shared with the OPD recipe, the script sets:
   — the agent loop that asks the teacher for hidden states and lifts them onto
   the batch as a first-class tensor field.
 - `+...rollout.engine_kwargs.vllm_omni.block_size=128`, and the teacher's
-  `enable_chunked_prefill=false`: hidden states are only emitted for the tokens
-  scheduled in the step that finishes prefill, so a chunked prefill would
-  return partial tensors.
+  `enable_chunked_prefill=false` and `enable_prefix_caching=false`: hidden
+  states are only emitted for the tokens scheduled in the step that finishes
+  prefill, and the engine raises on a chunked prefill or a prefix-cache hit.
 
 See [`docs/algo/omni_opd.md`](../../docs/algo/omni_opd.md#full-vocabulary-opd-nitrobrew)
 for the mechanism and the additional config keys.

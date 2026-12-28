@@ -57,10 +57,6 @@ def _stub_worker_extension_hooks(monkeypatch):
     monkeypatch.setattr(worker_utils, "set_death_signal", lambda: None)
     monkeypatch.setattr(worker_utils.VLLMOmniHijack, "hijack", lambda: None)
     monkeypatch.setattr(
-        "verl_omni.workers.rollout.vllm_rollout.process_hidden_states.apply_hidden_states_patches",
-        lambda: None,
-    )
-    monkeypatch.setattr(
         "verl.workers.engine.utils.enable_full_determinism",
         lambda *, seed: calls.append(seed),
     )
