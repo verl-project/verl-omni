@@ -17,8 +17,8 @@ from collections.abc import Awaitable
 from typing import Any
 
 import ray
-from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
-from verl.utils.ray_utils import auto_await
+from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry, RolloutPoolHandle
+from verl.utils.distributed.ray_utils import auto_await
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,16 @@ async def _gather_shielded(*awaitables: Awaitable[Any]) -> list[Any]:
     return pending.result()
 
 
+class OmniRolloutPoolHandle(RolloutPoolHandle):
+    """Pool handle that can also pause a pool without aborting its in-flight requests.
+
+    The manager actor must host ``pause_generation_pool`` (``DiffusionLLMServerManager``).
+    """
+
+    async def pause_generation(self, mode: str = "keep"):
+        await self._manager.pause_generation_pool.remote(self.name, mode=mode)
+
+
 class OmniCheckpointEngineManager(CheckpointEngineManager):
     """Coordinate rollout pausing and LoRA metadata for weight sync."""
 
@@ -106,6 +116,21 @@ class OmniCheckpointEngineManager(CheckpointEngineManager):
     async def abort_replicas(self, reject_request: bool = False) -> None:
         """Preserve in-flight requests in keep mode unless new requests must be rejected."""
         if getattr(self, "_pause_mode", "abort") == "keep" and not reject_request:
+            if self._rollout_pool is not None:
+                # The replicas stay in the manager actor; a pause that fails partway resumes the pool.
+                try:
+                    await self._rollout_pool.pause_generation(mode="keep")
+                except BaseException:
+                    # The rollback settles under a repeated cancellation; the pause failure is what propagates.
+                    (resume_result,) = await _gather_shielded(self._rollout_pool.resume_generation())
+                    if isinstance(resume_result, BaseException):
+                        logger.warning(
+                            "Failed to resume rollout pool %s after keep-pause failure: %r",
+                            self._rollout_pool.name,
+                            resume_result,
+                        )
+                    raise
+                return
             replicas = tuple(self.replicas)
             if not replicas:
                 return
@@ -151,16 +176,19 @@ class OmniCheckpointEngineManager(CheckpointEngineManager):
 
     async def _push_lora_peft_config_to_replicas(self, peft_config: dict | None) -> None:
         """Fetch ``peft_config`` from the actor (collective-free) and stash it
-        on every standalone rollout replica's worker extension.
+        on every rollout replica's worker extension.
 
         """
+        if self._rollout_pool is not None:
+            server_handles = (await self._pool_targets()).server_handles
+        else:
+            server_handles = [replica.server_handle for replica in self.replicas if replica.server_handle is not None]
         futures = [
-            replica.server_handle.collective_rpc.remote(
+            handle.collective_rpc.remote(
                 "set_pending_lora_peft_config",
                 kwargs={"peft_config": peft_config},
             )
-            for replica in self.replicas
-            if replica.server_handle is not None
+            for handle in server_handles
         ]
         if futures:
             ray.get(futures)

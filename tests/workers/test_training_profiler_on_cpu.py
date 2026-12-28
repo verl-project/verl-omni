@@ -26,9 +26,9 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
 from verl.utils.profiler import DistProfiler, ProfilerConfig
 from verl.utils.profiler.config import TorchProfilerScheduleConfig, TorchProfilerToolConfig
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers import engine_workers
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker

@@ -17,7 +17,7 @@ import pytest
 import torch
 from PIL import Image
 from test_artifact_preview_dump_on_cpu import _dump_image_previews
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
 

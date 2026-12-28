@@ -16,7 +16,7 @@
 import pytest
 import torch
 from test_minimax_h3_rollout_contract_on_cpu import _make_h3_rollout_output
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 
 @pytest.mark.parametrize("algorithm", ["diffusion_nft", "flow_grpo"])

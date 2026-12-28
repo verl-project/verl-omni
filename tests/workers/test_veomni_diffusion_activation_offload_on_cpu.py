@@ -22,7 +22,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from torch.utils.checkpoint import checkpoint
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 pytest.importorskip("veomni")
 from veomni.distributed.offloading import (  # noqa: E402

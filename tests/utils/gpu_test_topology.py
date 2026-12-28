@@ -13,7 +13,7 @@
 # limitations under the License.
 import os
 
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 # GPU types the GPU smoke tests are validated on; on any other device they skip as before.
 ENABLED_GPU_DEVICES = ("cuda", "xpu")

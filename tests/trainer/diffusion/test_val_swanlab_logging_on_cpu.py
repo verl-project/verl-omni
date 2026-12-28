@@ -25,7 +25,7 @@ from PIL import Image
 pytest.importorskip("diffusers")
 wandb = pytest.importorskip("wandb")
 from omegaconf import OmegaConf  # noqa: E402  (after importorskip guards)
-from verl.utils.tracking import Tracking, ValidationGenerationsLogger  # noqa: E402
+from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger  # noqa: E402
 
 from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec  # noqa: E402
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer  # noqa: E402
