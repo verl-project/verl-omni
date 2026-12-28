@@ -20,8 +20,8 @@ import pytest
 import vllm.envs as vllm_envs
 from omegaconf import OmegaConf
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
-from verl.workers.rollout.vllm_rollout import vllm_async_server
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+from verl.workers.rollout.vllm import vllm_async_server
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
 from verl_omni.trainer import main_omni
 from verl_omni.utils.config import export_full_determinism_env
@@ -61,7 +61,7 @@ def _stub_worker_extension_hooks(monkeypatch):
         lambda: None,
     )
     monkeypatch.setattr(
-        "verl.workers.engine.utils.enable_full_determinism",
+        "verl.utils.distributed.determinism.enable_full_determinism",
         lambda *, seed: calls.append(seed),
     )
     return calls
@@ -115,7 +115,7 @@ def test_server_post_init_exports_determinism_env_for_workers(monkeypatch, confi
     calls: list[int] = []
     _clear_server_env(monkeypatch)
     monkeypatch.setattr(
-        "verl.workers.engine.utils.enable_full_determinism",
+        "verl.utils.distributed.determinism.enable_full_determinism",
         lambda *, seed: calls.append(seed),
     )
     monkeypatch.setattr(vLLMHttpServer, "_post_init", lambda self, _devices: None)
@@ -141,7 +141,7 @@ def test_server_post_init_leaves_determinism_env_untouched_when_disabled(monkeyp
     calls: list[int] = []
     _clear_server_env(monkeypatch)
     monkeypatch.setattr(
-        "verl.workers.engine.utils.enable_full_determinism",
+        "verl.utils.distributed.determinism.enable_full_determinism",
         lambda *, seed: calls.append(seed),
     )
     monkeypatch.setattr(vLLMHttpServer, "_post_init", lambda self, _devices: None)

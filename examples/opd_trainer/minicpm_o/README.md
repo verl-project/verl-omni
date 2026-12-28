@@ -4,7 +4,7 @@ Last updated: 11/06/2026.
 
 This recipe implements the first, thinker-stage part of [RFC #565](https://github.com/verl-project/verl-omni/issues/565), under [#345](https://github.com/verl-project/verl-omni/issues/345). The student generates a complete text response; a frozen teacher scores the same tokens and verl's on-policy distillation loss updates the student.
 
-It is the [MiniCPM-o GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#training-with-minicpm-o-45-avqa) plus a `distillation.*` group, the same composition as the [Qwen3-Omni OPD recipe](../../../docs/algo/omni_opd.md). Data loading, prompt parity, and rollout are unchanged from GSPO; the wrapper additionally sets `use_remove_padding=false` — the packed layout has not been validated with OPD — and adds the teacher.
+It is the [MiniCPM-o GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#training-with-minicpm-o-45-avqa) plus a `distillation.*` group, the same composition as the [Qwen3-Omni OPD recipe](../../../docs/algo/omni_opd.md). Data loading, prompt parity, and rollout are unchanged from GSPO; the wrapper additionally sets `use_remove_padding=true` — verl's FSDP engine accepts packed inputs only; the packed layout has not been validated with OPD — and adds the teacher.
 
 ## Supported scope
 
@@ -74,7 +74,7 @@ bash examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh
 
 The student uses the GSPO recipe's four GPUs and settings; the teacher adds `TEACHER_GPUS` (default 4) GPUs with `TEACHER_TP` (default 2) per replica on the same node. `DATASET` (`avqa` by default, `mmk12`, or `gsm8k`) selects the data and reward; `TRAIN_FILE` / `VAL_FILE` select other data, and extra CLI arguments override the defaults.
 
-`DATASET=gsm8k` additionally overrides the base recipe's length windows and chunk budgets (512-token prompts, 1024-token responses, 640-token rollout prompts, matching teacher windows, 4096-token log-prob/update chunks). The OPD path runs unpacked (`use_remove_padding=false`), so those passes materialize dense `bsz x response_len x vocab` logits and softmaxes — with the AVQA-sized windows and 20480-token chunks a GSM8K batch builds 30+ GiB single tensors and OOMs. Sized for GSM8K's short chains of thought, every transient stays under ~7 GiB. Short-task datasets beyond GSM8K need the same sizing.
+`DATASET=gsm8k` additionally overrides the base recipe's length windows and chunk budgets (512-token prompts, 1024-token responses, 640-token rollout prompts, matching teacher windows, 4096-token log-prob/update chunks). The OPD path runs packed (`use_remove_padding=true`), so those passes materialize `chunk_tokens x vocab` logits and softmaxes — with the 20480-token chunks a GSM8K batch builds 30+ GiB single tensors and OOMs. Sized for GSM8K's short chains of thought, every transient stays under ~7 GiB. Short-task datasets beyond GSM8K need the same sizing.
 
 The default objective is task reward plus OPD, with `loss_mode=kl` and `use_policy_gradient=true`. For teacher-only OPD, add `distillation.distillation_loss.use_task_rewards=false`. Rewards decode through the GSPO recipe's `minicpm_naive` manager, which keeps MiniCPM's `<answer>` tags.
 

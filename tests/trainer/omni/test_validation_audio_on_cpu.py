@@ -26,8 +26,9 @@ import torch
 import transfer_queue as tq
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.logger.tracking import ValidationGenerationsLogger
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
 
@@ -63,9 +64,14 @@ def validation(monkeypatch, tmp_path):
     # Final outputs arrive in a different order from the UID-sorted JSONL.
     batches = [["b_0_0", "c_0_0", "b_0_1"], ["a_0_0", "a_1_0"]]
     trainer.val_dataloader = [{"raw_prompt": ["b", "c"]}, {"raw_prompt": ["a"], "__rollout_n__": [2]}]
-    replies = cycle((SimpleNamespace(keys=keys, partition_id="val"), {}) for keys in batches)
-    sampler = Mock(sample=Mock(side_effect=replies))
-    trainer.replay_buffer = sampler
+    replies = cycle((SimpleNamespace(keys=keys, partition_id="val"), {}, 0) for keys in batches)
+    trainer.sample_calls = []
+
+    def sample(self, **kwargs):
+        trainer.sample_calls.append(kwargs)
+        return next(replies)
+
+    monkeypatch.setattr(PPOTrainer, "_sample_replay", sample)
     rows = {}
     for i, key in enumerate(batches[0] + batches[1]):
         rows[key] = {
@@ -96,7 +102,7 @@ def validation(monkeypatch, tmp_path):
         trainer._dump_executor = executor
         trainer._dump_futures = []
         yield trainer, rows, reads
-    assert trainer.replay_buffer is sampler and trainer._validation_audio is None
+    assert trainer._validation_audio is None
 
 
 def _validate_and_read(trainer, tmp_path):
@@ -218,6 +224,6 @@ def test_invalid_audio_metadata_fails_before_export(validation, tmp_path, fields
     rows["b_0_1"]["extra_fields"].update(fields)
     with pytest.raises(ValueError, match=error):
         trainer._validate()
-    assert tq.kv_clear.call_count == trainer.replay_buffer.sample.call_count
+    assert tq.kv_clear.call_count == len(trainer.sample_calls)
     tq.kv_clear.assert_any_call(keys=["b_0_0", "c_0_0", "b_0_1"], partition_id="val")
     assert not list(tmp_path.iterdir())
