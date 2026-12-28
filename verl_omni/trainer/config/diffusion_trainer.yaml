@@ -281,6 +281,10 @@ trainer:
   # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
+  # Take the old log-probs of each step's first mini-batch from its own training forward instead of a separate one.
+  # V1 policy-gradient trainers with an FSDP actor only; see docs/start/diffusion_v1.md.
+  reuse_proximal_anchor: false
+
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
   v1:
 
@@ -658,7 +662,7 @@ omni_skip:
     action: cache
 
   # Recomputed old log-probs (policy gradient only); conflicts with
-  # algorithm.rollout_correction.bypass_mode.
+  # algorithm.rollout_correction.bypass_mode and trainer.reuse_proximal_anchor.
   old_log_prob:
 
     # Whether to enable this role.

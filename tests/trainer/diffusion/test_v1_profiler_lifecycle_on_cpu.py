@@ -194,10 +194,15 @@ def test_fit_resumes_selected_step(monkeypatch, mode):
     assert [e[2]["profile_step"] for e in events if e[:2] == ("actor", "start")] == [2, 4]
 
 
-def test_validation_only_does_not_start_profiler(monkeypatch):
+@pytest.mark.parametrize("val_before_train", [True, False])
+def test_validation_only_does_not_start_profiler(monkeypatch, val_before_train):
     trainer, events = make_trainer(monkeypatch, val_only=True)
+    trainer.config.trainer.val_before_train = val_before_train
+    trainer._validate = Mock(return_value={"validation": 1})
     trainer.fit(trainer.streaming_dataloader)
+    trainer._validate.assert_called_once_with()
     assert events == []
+    assert trainer.lifecycle == [("shutdown_dump", 0), ("shutdown_dataloaders", 0)]
 
 
 def test_async_profiles_the_one_rollout_manager(monkeypatch):

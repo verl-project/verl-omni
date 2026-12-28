@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TP GPU contracts for H3 routing, RoPE, repeated full updates and combined LoRA.
+"""Tensor-parallel checks for H3 routing, RoPE, repeated full updates and combined LoRA.
 
 Run with torchrun --standalone --nproc_per_node=2. These are tiny real Diffusers
 and native DiTs with real loaders/kernels, not complete multimodal pipelines.
@@ -22,6 +22,7 @@ and native DiTs with real loaders/kernels, not complete multimodal pipelines.
 import argparse
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from diffusers import MiniMaxH3Transformer3DModel
@@ -54,8 +55,10 @@ class _NativePipeline(torch.nn.Module):
         self.transformer = MiniMaxH3DiTModel(config).to(device)
         self.transformers_ref = MiniMaxH3DiTModel(config).to(device)
         self.video_vae = self.audio_vae = None
-        # Newer vLLM-Omni's load_weights reads these; None means no FastH3 adapter or checkpoint.
+        # The native loader reads these attributes even when we bypass pipeline construction.
         self._fasth3 = self._fasth3_checkpoint = None
+        self._vdn = None
+        self._regenerate = None
         with torch.no_grad():
             for parameter in self.parameters():
                 parameter.fill_(-1)
@@ -74,12 +77,48 @@ class _FlowPipeline(MiniMaxH3WeightSyncMixin, _NativePipeline):
     pass
 
 
-def _check_combined_lora(pipeline, selected, device, rank, tp):
+def _veomni_adapter_payload():
+    from veomni.arguments import OpsImplementationConfig
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+    from veomni.lora.state_dict import get_lora_state_dict
+    from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.configuration_minimax_h3_transformer import (
+        MiniMaxH3DiTModelConfig,
+    )
+    from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.modeling_minimax_h3_transformer import (
+        MiniMaxH3DiTModel as VeOmniH3,
+    )
+
+    from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import FUSED_TARGETS
+
+    torch.manual_seed(1234)
+    model = VeOmniH3(
+        MiniMaxH3DiTModelConfig(
+            **_TINY_H3,
+            token_refiner_num_layers=_TINY_H3["num_refiner_layers"],
+            ffn_hidden_size=_TINY_H3["ffn_dim"],
+            timestep_input_dim=_TINY_H3["freq_dim"],
+            adaln_out_features=18 * _TINY_H3["hidden_size"],
+            final_adaln_out_features=2 * _TINY_H3["hidden_size"],
+            rope_inv_freq_len=_TINY_H3["rope_freq_dim"],
+            ops_implementation=OpsImplementationConfig(attn_implementation="eager"),
+        )
+    )
+    config = VeOmniLoraConfig(r=64, lora_alpha=128, target_modules=list(FUSED_TARGETS))
+    actor = VeOmniLoraModel(model, config)
+    tensors = get_lora_state_dict(actor, adapter_name="default", config=config)
+    payload = {
+        "transformer." + key.removeprefix("base_model.model.").removeprefix("dit."): torch.randn_like(value)
+        for key, value in tensors.items()
+    }
+    return payload, config.to_peft_dict()
+
+
+def _check_combined_lora(pipeline, selected, device, rank, tp, *, veomni=False):
     if hasattr(pipeline, "_install_lora_layout"):
         pipeline._install_lora_layout()
     else:
         pipeline.install_h3_lora_layout()
-    payload, config = _old_adapter_payload()
+    payload, config = _veomni_adapter_payload() if veomni else _old_adapter_payload()
     manager = DiffusionLoRAManager(pipeline, device=device, dtype=torch.bfloat16)
     request = OmniTensorLoRARequest(
         lora_name="h3-combined-regression",
@@ -107,6 +146,7 @@ def _check_combined_lora(pipeline, selected, device, rank, tp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--veomni", action="store_true", help="Exercise native fused FlowGRPO adapters under TP.")
     parser.add_argument(
         "--skip-lora", action="store_true", help="Compare legacy full weights without the known FC1 binding bug."
     )
@@ -114,7 +154,8 @@ def main():
     rank, local_rank, tp = (int(os.environ[key]) for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     get_torch_device().set_device(local_rank)
     device = torch.device(get_device_name(), local_rank)
-    with set_current_vllm_config(VllmConfig()):
+    # Offline vLLM resolves model IDs against the hub cache. Use an existing local directory.
+    with TemporaryDirectory(prefix="tiny-h3-") as model_dir, set_current_vllm_config(VllmConfig()):
         init_distributed_environment(local_rank=local_rank, backend=get_nccl_backend())
         initialize_model_parallel(tensor_model_parallel_size=tp)
         try:
@@ -123,7 +164,7 @@ def main():
             actor = MiniMaxH3Transformer3DModel(**_TINY_H3)
             original = {name: value.detach().clone() for name, value in actor.named_parameters()}
             config = OmniDiffusionConfig(
-                model="tiny-h3-shared-sync",
+                model=model_dir,
                 tf_model_config=_vllm_transformer_config(),
                 dtype=torch.bfloat16,
                 parallel_config=DiffusionParallelConfig(tensor_parallel_size=tp),
@@ -183,7 +224,9 @@ def main():
                                     )
                                 captures[prefix + f"/{block_name}/{expected.shape[0]}/output"] = output.cpu()
                     if partition == "combined" and not args.skip_lora:
-                        _check_combined_lora(pipeline, selected, device, rank, tp)
+                        _check_combined_lora(
+                            pipeline, selected, device, rank, tp, veomni=args.veomni and algorithm == "flow"
+                        )
                     del pipeline
                     print(
                         f"rank={rank} {algorithm}/{partition}: "

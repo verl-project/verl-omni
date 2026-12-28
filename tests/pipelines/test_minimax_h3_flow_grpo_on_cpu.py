@@ -241,11 +241,14 @@ def test_rollout_output_reaches_actor_and_replays_joint_transition(monkeypatch) 
     assert model_inputs["hidden_states"].shape == (1, 2, H3_VIDEO_WIDTH)
     assert model_inputs["audio_hidden_states"].shape == (1, 3, H3_AUDIO_WIDTH)
 
+    from diffusers import MiniMaxH3Transformer3DModel
+
     module = MagicMock(
+        spec=MiniMaxH3Transformer3DModel,
         return_value=(
             torch.zeros_like(model_inputs["hidden_states"]),
             torch.zeros_like(model_inputs["audio_hidden_states"]),
-        )
+        ),
     )
     log_probs = iter((0.2, 0.6))
 
