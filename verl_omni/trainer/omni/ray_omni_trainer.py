@@ -621,12 +621,13 @@ class OmniDirectPreferenceRayTrainer:
         self.checkpoint_manager.update_weights(self.global_steps)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             tracking.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dataloaders()
                 return
 

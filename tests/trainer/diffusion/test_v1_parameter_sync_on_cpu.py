@@ -240,6 +240,7 @@ def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
     torch.testing.assert_close(advantages[:6], expected)
     assert torch.all(advantages[6:] == 0.0)
     assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
+    torch.testing.assert_close(advantage_batch.batch["valid_trajectory"], torch.arange(8) < 6)
 
 
 def _rollout_corr_logprob_batch():

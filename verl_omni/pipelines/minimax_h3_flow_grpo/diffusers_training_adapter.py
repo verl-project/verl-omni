@@ -12,14 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Diffusers Actor adapter for MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO."""
+"""MiniMax H3 FlowGRPO replay for T2VA, FL2VA, and Ref2VA."""
 
 from __future__ import annotations
 
 from typing import Optional
 
 import torch
-from diffusers import ModelMixin
 from tensordict import TensorDict
 from verl.utils import tensordict_utils as tu
 from verl.utils.device import get_device_name
@@ -29,8 +28,8 @@ from vllm_omni.diffusion.models.minimax_h3.denoise_loop import (
 )
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
+    H3_LORA_TARGETS,
     build_ref2va_layout_from_meta,
-    h3_ulysses_forward,
     prepare_h3_processor_files,
 )
 from verl_omni.pipelines.model_base import DiffusionModelBase
@@ -45,7 +44,7 @@ from .common import (
     sample_h3_transition,
     split_joint_latents,
 )
-from .weight_sync import H3_LORA_TARGETS
+from .veomni import FUSED_TARGETS, MiniMaxH3VeOmniMixin
 
 __all__ = ["MiniMaxH3FlowGRPO"]
 
@@ -70,7 +69,7 @@ def _shared_layout(value: torch.Tensor, length: int, name: str) -> torch.Tensor:
 
 
 @DiffusionModelBase.register("MiniMaxH3Pipeline", algorithm="flow_grpo")
-class MiniMaxH3FlowGRPO(DiffusionModelBase):
+class MiniMaxH3FlowGRPO(MiniMaxH3VeOmniMixin, DiffusionModelBase):
     """Replay flattened joint video/audio transitions with the H3 DiT."""
 
     @classmethod
@@ -86,17 +85,20 @@ class MiniMaxH3FlowGRPO(DiffusionModelBase):
 
         target_modules = model_config.target_modules
         requested = {target_modules} if isinstance(target_modules, str) else set(target_modules or [])
-        unsupported = {
-            target
-            for target in requested
-            if not any(target == supported or target.endswith("." + supported) for supported in H3_LORA_TARGETS)
-        }
-        if not requested or unsupported:
-            raise ValueError(
-                "MiniMax H3 LoRA supports only transformer/refiner attention and MLP projections "
-                f"{sorted(H3_LORA_TARGETS)}, got unsupported targets {sorted(unsupported or requested)}. "
-                "Other targets cannot be synchronized to the rollout model."
-            )
+        if requested and requested <= FUSED_TARGETS.keys():
+            if isinstance(target_modules, str):
+                raise ValueError(
+                    f"VeOmni treats a string as a full-path regex. Use target_modules=[{target_modules}] instead."
+                )
+            return
+        if requested and all(
+            any(target == name or target.endswith("." + name) for name in H3_LORA_TARGETS) for target in requested
+        ):
+            return
+        raise ValueError(
+            f"MiniMax H3 LoRA supports only Diffusers targets {sorted(H3_LORA_TARGETS)} "
+            f"or VeOmni targets {sorted(FUSED_TARGETS)}, without mixing them. Got {sorted(requested)}."
+        )
 
     @classmethod
     def build_scheduler(cls, model_config: DiffusionModelConfig) -> H3SchedulerPair:
@@ -121,7 +123,7 @@ class MiniMaxH3FlowGRPO(DiffusionModelBase):
     @classmethod
     def prepare_model_inputs(
         cls,
-        module: ModelMixin,
+        module: torch.nn.Module,
         model_config: DiffusionModelConfig,
         latents: torch.Tensor,
         timesteps: torch.Tensor,
@@ -259,7 +261,7 @@ class MiniMaxH3FlowGRPO(DiffusionModelBase):
     @classmethod
     def forward_and_sample_previous_step(
         cls,
-        module: ModelMixin,
+        module: torch.nn.Module,
         scheduler: H3SchedulerPair,
         model_config: DiffusionModelConfig,
         model_inputs: dict[str, torch.Tensor],
@@ -267,6 +269,7 @@ class MiniMaxH3FlowGRPO(DiffusionModelBase):
         scheduler_inputs: Optional[TensorDict | dict[str, torch.Tensor]],
         step: int,
     ):
+        """Replay one joint video/audio transition and compute its log probability."""
         del negative_model_inputs
         if scheduler_inputs is None:
             raise ValueError("MiniMax H3 replay requires rollout scheduler inputs.")
@@ -276,7 +279,12 @@ class MiniMaxH3FlowGRPO(DiffusionModelBase):
         audio_update_mask = model_inputs.pop("_h3_audio_update_mask")
         target_only_trajectory = bool(model_inputs.pop("_h3_target_only_trajectory"))
         sp_size = model_inputs.pop("_h3_sp_size", 1)
-        video_velocity, audio_velocity = h3_ulysses_forward(module, model_inputs, sp_size)
+        video_velocity, audio_velocity = cls._predict_velocities(
+            module,
+            model_inputs,
+            sp_size=sp_size,
+            target_only_trajectory=target_only_trajectory,
+        )
         video = model_inputs["hidden_states"].float()
         audio = model_inputs["audio_hidden_states"].float()
         if target_only_trajectory:

@@ -8,6 +8,9 @@ reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alt
 
 ## Installing VeOmni alongside vLLM
 
+For MiniMax H3 T2VA on Ascend, see the [A5 setup and V1 launch example](install_npu.md#minimax-h3-veomni-on-a5).
+The installation commands below target NVIDIA GPUs.
+
 `vllm==0.33.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.14` requires
 `torch==2.11.0+cu130`. A single `uv pip install` command cannot satisfy both
 requirements. If a matching wheel is available, installing `veomni[gpu]`

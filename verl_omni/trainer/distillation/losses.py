@@ -73,7 +73,7 @@ def _compute_nitrobrew_in_logits_processor(
     student_logits: torch.Tensor,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Chunked nitrobrew KL over the full student_logits tensor."""
+    """Compute packed Nitrobrew losses for the rows consumed by the aggregate."""
 
     loss_mode = distillation_config.distillation_loss.loss_mode
     reverse = loss_mode == "nitrobrew_reverse_kl"
@@ -96,7 +96,30 @@ def _compute_nitrobrew_in_logits_processor(
         teacher_unembeds=unembeds,
         config=distillation_config,
         data_format=data_format,
+        response_rows=_response_prediction_mask(data, key_ids),
     )
+
+
+def _response_prediction_mask(data, key_ids: torch.Tensor) -> torch.Tensor | None:
+    """Select the left-shifted response spans used by no_padding_2_padding."""
+    prompts, responses = data.get("prompts"), data.get("responses")
+    if prompts is None or responses is None:
+        return None
+    if prompts.is_nested:
+        prompt_lens = prompts.offsets().diff()
+        response_lens = responses.offsets().diff()
+    else:
+        attention_mask = data.get("attention_mask")
+        if attention_mask is None or attention_mask.is_nested:
+            return None
+        prompt_lens = attention_mask[:, : prompts.shape[1]].sum(dim=1)
+        response_lens = attention_mask[:, prompts.shape[1] :].sum(dim=1)
+
+    ends = (prompt_lens + response_lens).cumsum(0)
+    positions = torch.arange(key_ids.numel(), device=ends.device)
+    seq = torch.searchsorted(ends[:-1], positions, right=True)
+    stop = ends[seq] - 1
+    return ((positions >= stop - response_lens[seq]) & (positions < stop)).to(key_ids.device)
 
 
 def _per_seq_teacher_keys(data) -> list[str] | None:
@@ -275,6 +298,6 @@ def omni_distillation_ppo_loss(
         data,
         dp_group,
         student_logits,
-        data_format,
+        data_format=data_format,
         **kwargs,
     )

@@ -77,6 +77,11 @@ def diffusion_actor_module(monkeypatch):
     return module
 
 
+class _FSDPCheckpointManager:
+    def __init__(self, model, **kwargs):
+        self.model = model
+
+
 @pytest.fixture
 def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     _install_package_stubs(
@@ -94,7 +99,7 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     monkeypatch.setitem(
         sys.modules,
         "verl.utils.checkpoint.fsdp_checkpoint_manager",
-        SimpleNamespace(FSDPCheckpointManager=MagicMock()),
+        SimpleNamespace(FSDPCheckpointManager=_FSDPCheckpointManager),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -181,6 +186,24 @@ def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_eng
     with pytest.raises(ValueError, match="incompatible precision"):
         impl.VeOmniDiffusionEngine(config, engine_config, None, None)
     adapter.validate_engine_config.assert_called_once_with(engine_config)
+
+
+def test_engine_checkpoint_manager_reads_veomni_lora_settings(diffusion_engine_module):
+    lora_config = SimpleNamespace(r=4, lora_alpha=16.0, task_type=None)
+    module = SimpleNamespace(veomni_lora_config={"default": lora_config}, get_lora_config=lambda: lora_config)
+    engine = MagicMock(module=module)
+    diffusion_engine_module.VeOmniDiffusionEngine.initialize(engine)
+    meta = engine.checkpoint_manager._get_lora_train_meta(module)
+    assert meta == {"r": 4, "lora_alpha": 16, "task_type": None}
+    assert isinstance(meta["lora_alpha"], int)
+    assert engine.checkpoint_manager._has_lora()
+
+
+def test_engine_checkpoint_manager_without_lora(diffusion_engine_module):
+    engine = MagicMock(module=SimpleNamespace())
+    diffusion_engine_module.VeOmniDiffusionEngine.initialize(engine)
+    assert not engine.checkpoint_manager._has_lora()
+    assert engine.checkpoint_manager._get_lora_train_meta(engine.module) is None
 
 
 @pytest.mark.parametrize("ignored_types", [None, ()])

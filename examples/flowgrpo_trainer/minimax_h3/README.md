@@ -1,12 +1,13 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 12/18/2026
+Last updated: 12/21/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
 reference-to-audio-video (Ref2VA) generation. The launchers configure a
 Diffusers H3 Actor and vLLM-Omni rollout for joint video and audio generation,
-with CLAP and ImageBind as the default rewards.
+with CLAP and ImageBind as the default rewards. The synchronous Ascend T2VA V1
+launcher also supports a native VeOmni actor.
 
 | Platform | T2VA | FL2VA | Ref2VA |
 | --- | --- | --- | --- |
@@ -37,7 +38,7 @@ The recipe uses two representations from that download:
 ```text
 MiniMax-H3/
 |-- FL2VA/             # vLLM-Omni T2VA rollout pipeline
-|   `-- transformer/
+|   `-- transformer/   # Native VeOmni T2VA Actor weights and config
 |-- Ref2VA/            # vLLM-Omni Ref2VA rollout pipeline
 |   `-- transformer/
 |-- transformer/       # Diffusers T2VA Actor weights and config
@@ -51,8 +52,16 @@ export MODEL_PATH="$MODEL_ROOT/FL2VA"
 export ACTOR_CONFIG_PATH="$MODEL_ROOT/transformer"
 ```
 
-The scripts derive `ACTOR_CONFIG_PATH` as `$(dirname "$MODEL_PATH")/transformer`
-when it is not set explicitly. The Ref2VA launcher takes the repository root
+The Diffusers T2VA scripts derive `ACTOR_CONFIG_PATH` as `$(dirname "$MODEL_PATH")/transformer`
+when it is not set explicitly. The VeOmni T2VA actor loads weights and config
+from `$MODEL_PATH/transformer` and ignores `ACTOR_CONFIG_PATH`. To override
+only the config directory, append `actor_rollout_ref.model.config_path=/path/to/config`
+to the launch command. Use native safetensors with bare fused keys such as
+`blocks.0.attn.qkv_proj.weight`. Diffusers weights and `dit.`-prefixed training
+weights use a different layout. VeOmni may initialize missing parameters
+without reporting a loading error.
+
+The Ref2VA launcher takes the repository root
 as `MODEL_PATH` and resolves `Ref2VA/` and `transformer_ref/` separately. Do not
 replace either official rollout transformer with a symlink to a Diffusers
 transformer; rollout and Actor loading use different checkpoint layouts.
@@ -129,18 +138,21 @@ trajectories remain fixed-size and never repeat reference rows across SDE steps.
 
 ## Install reward dependencies
 
-The provided launchers enable both CLAP and ImageBind rewards. Install their
-dependencies before training. CLAP uses `transformers` and `torchaudio`, which
+The provided launchers enable both CLAP and ImageBind rewards.
+CLAP uses `transformers` and `torchaudio`, which
 are included in the standard training environment. Its default checkpoint is
 downloaded from `laion/larger_clap_general` unless `CLAP_MODEL_PATH` points to
 a local copy.
 
-ImageBind is distributed separately under the CC-BY-NC-SA 4.0 non-commercial
-license. Install it and its video dependency separately:
+ImageBind is distributed separately under the
+[CC BY-NC-SA 4.0 license](https://github.com/facebookresearch/ImageBind/blob/53680b02d7e37b19b124fa37bae4b6c98c38f5be/LICENSE).
+From the repository root, install the H3 reward dependencies, including
+the matching PyTorchVideo revision. ImageBind imports `pkg_resources`, so use `setuptools<82`.
 
 ```bash
-uv pip install 'git+https://github.com/facebookresearch/ImageBind.git'
-uv pip install 'git+https://github.com/facebookresearch/pytorchvideo.git'
+uv pip install 'setuptools<82' \
+  'git+https://github.com/facebookresearch/ImageBind.git@53680b02d7e37b19b124fa37bae4b6c98c38f5be' \
+  'git+https://github.com/facebookresearch/pytorchvideo.git@6cdc929315aab1b5674b6dcf73b16ec99147735f'
 ```
 
 Download `imagebind_huge.pth` and set its location:
@@ -308,10 +320,28 @@ IMAGEBIND_MODEL_PATH=/path/to/imagebind_huge.pth \
 bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh
 ```
 
-The NPU launcher uses Actor `_native_npu`, rollout `TORCH_SDPA`, and Actor
+The default FSDP2 recipe uses Actor `_native_npu`, rollout `TORCH_SDPA`, and Actor
 parameter and optimizer offload. It sources the Ascend toolkit and ATB
 environments from `ASCEND_HOME_PATH`, which defaults to
 `/usr/local/Ascend/ascend-toolkit`.
+
+To use VeOmni for T2VA, set `TRAIN_ENGINE=veomni` when running
+`run_minimax_h3_t2va_lora_v1_npu.sh`. This synchronous V1 launcher defaults
+to 16 NPUs and FSDP2. With VeOmni, it uses `eager` attention and `ACTOR_SP=1`
+and targets `qkv_proj`, `out_proj`, `fc1` and `fc2` for LoRA. A pretrained
+adapter must also list these names or a subset in `adapter_config.json`.
+For a trusted checkpoint whose VAE loads Python code, explicitly pass
+`+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True`
+as in the A5 example below.
+
+The VeOmni actor sets `betas=[0.9, 0.999]` and `fused=false` for AdamW.
+The actor and reference engines both set
+`veomni_config.mixed_precision_cast_forward_inputs=false` to keep
+timesteps and positions in FP32.
+
+Follow the [six-device A5 example](../../../docs/start/install_npu.md#minimax-h3-veomni-on-a5)
+to install VeOmni and run two V1 steps. The example overrides the
+batch sizes for six NPUs and releases rollout memory between phases.
 
 For two eight-device FSDP groups on a 16-NPU node, explicitly enable the
 FSDP2 CPU-offload policy:
@@ -415,8 +445,10 @@ Common environment overrides are:
 | Variable | Purpose |
 | --- | --- |
 | `WORKSPACE` | Base directory for default model and data paths |
+| `TRAIN_ENGINE` | Ascend T2VA synchronous V1 actor backend, `fsdp2` (default) or `veomni` |
+| `ACTOR_SP` | Actor sequence parallelism in the Ascend T2VA V1 launcher. VeOmni requires `1` |
 | `MODEL_PATH` | Official `MiniMax-H3/FL2VA` rollout pipeline |
-| `ACTOR_CONFIG_PATH` | Root Diffusers Actor weights and config directory |
+| `ACTOR_CONFIG_PATH` | Diffusers Actor weights and config directory. Ignored by VeOmni. |
 | `DATA_DIR` | Directory containing `train.parquet` and `test.parquet` |
 | `OUTPUT_DIR` | Checkpoint and log root |
 | `NUM_GPUS` | Devices per node |
