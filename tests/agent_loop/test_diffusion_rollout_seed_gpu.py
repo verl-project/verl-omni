@@ -22,12 +22,12 @@ import numpy as np
 import pytest
 import ray
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from verl_omni.agent_loop import DiffusionAgentLoopWorker
+from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 
 from ..utils.gpu_test_topology import enabled_gpu_count, resolve_diffusion_agent_loop_gpu_topology
 
@@ -141,6 +141,7 @@ def _build_seed_rollout_config(tmp_dir: str, *, default_num_gpus: int, num_worke
     attn_backend, rollout_attn_backend = resolve_smoke_attention_backends()
     config.actor_rollout_ref.model.attn_backend = attn_backend
     config.actor_rollout_ref.rollout.rollout_attn_backend = rollout_attn_backend
+    OmegaConf.resolve(config)
     return config
 
 
@@ -161,9 +162,10 @@ def run_rollout_without_seed(multi_worker_seed_rollout_config):
     """Check unseeded multi-worker latent diversity on the selected accelerator."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=multi_worker_seed_rollout_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=multi_worker_seed_rollout_config))
     agent_loop_manager = AgentLoopManager.create(
         config=multi_worker_seed_rollout_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, multi_worker_seed_rollout_config),
     )
 
     n = multi_worker_seed_rollout_config.actor_rollout_ref.rollout.n
@@ -213,9 +215,10 @@ def run_rollout_seed_reproducibility(multi_worker_seed_rollout_config):
     """Check seeded multi-worker reproducibility and per-rollout latent diversity."""
     AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
     llm_server_manager = LLMServerManager.create(config=multi_worker_seed_rollout_config)
+    ray.get(llm_server_manager.init_standalone_pool.remote(config=multi_worker_seed_rollout_config))
     agent_loop_manager = AgentLoopManager.create(
         config=multi_worker_seed_rollout_config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, multi_worker_seed_rollout_config),
     )
 
     n = multi_worker_seed_rollout_config.actor_rollout_ref.rollout.n
@@ -284,9 +287,10 @@ def _run_full_determinism_rollout_once(config: DictConfig) -> tuple[torch.Tensor
     try:
         AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
         llm_server_manager = LLMServerManager.create(config=config)
+        ray.get(llm_server_manager.init_standalone_pool.remote(config=config))
         agent_loop_manager = AgentLoopManager.create(
             config=config,
-            llm_client=llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(llm_server_manager, config),
         )
 
         n = config.actor_rollout_ref.rollout.n

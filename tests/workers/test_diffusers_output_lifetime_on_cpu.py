@@ -19,8 +19,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.engine.fsdp import diffusers_impl
 

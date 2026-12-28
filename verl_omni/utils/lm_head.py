@@ -35,7 +35,7 @@ import os
 from typing import Iterator
 
 import torch
-from verl.utils.fs import copy_to_local
+from verl.utils.misc.fs import copy_to_local
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

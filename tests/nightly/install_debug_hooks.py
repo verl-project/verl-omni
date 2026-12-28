@@ -272,7 +272,7 @@ def _dump_event(kind: str, identity: Mapping[str, Any], payload: Mapping[str, An
 
 def _install_tracking_hook() -> None:
     try:
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
     except Exception:
         return
 
