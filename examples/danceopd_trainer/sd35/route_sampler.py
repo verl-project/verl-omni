@@ -39,9 +39,12 @@ class RouteSampler(Sampler[int]):
         rows: dict[str, list[int]] = {}
         for index, route in enumerate(routes):
             rows.setdefault(route, []).append(index)
-        weights = weights or dict.fromkeys(rows, 1.0)
+        if weights is None:
+            weights = dict.fromkeys(rows, 1.0)
         self.route_rows = [torch.tensor(rows[route]) for route in weights]
         self.weights = torch.tensor(list(weights.values()), dtype=torch.float)
+        if not (self.weights >= 0).all() or not 0 < self.weights.sum() < torch.inf:
+            raise ValueError(f"Route weights must be finite, non-negative and not all zero, got {weights}.")
         self.batch_size = data_config.train_batch_size
         self.seed = data_config.seed or 0
         self.num_rows = len(routes)
@@ -50,7 +53,7 @@ class RouteSampler(Sampler[int]):
         generator = torch.Generator().manual_seed(self.seed)
         streams = [self._shuffled_rows(rows, generator) for rows in self.route_rows]
         while True:
-            route = torch.multinomial(self.weights, 1, generator=generator)
+            route = torch.multinomial(self.weights, 1, generator=generator).item()
             yield from islice(streams[route], self.batch_size)
 
     @staticmethod

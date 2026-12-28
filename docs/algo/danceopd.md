@@ -1,6 +1,6 @@
 # DanceOPD
 
-Last updated: 12/25/2026.
+Last updated: 12/28/2026.
 
 DanceOPD ([paper](https://arxiv.org/abs/2606.27377),
 [code](https://github.com/worldbench/DanceOPD)) distills several single-task
@@ -28,8 +28,8 @@ teachers into one flow-matching student. It runs on the teacher runtime of
 - `actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_fm_mse` and
   `actor_rollout_ref.rollout.algo.noise_level=0.0`.
 - `actor_rollout_ref.rollout.algo.{sde_window_size=1, sde_window_range="[5,9]"}`:
-  each image draws one of steps 5 to 8 of a 10-step rollout. Use `[N/2,N-1]` for
-  `N` steps. Images share one draw if `sde_window_seed` is set, which
+  each image draws one of steps 5 to 8 of a 10-step rollout. Use `[N//2,N-1]` for
+  `N>=3` steps. Images share one draw if `sde_window_seed` is set, which
   `trainer.determinism.enable=true` does.
 - `"+data.sampler.sampler_kwargs.weights={flow_grpo/ocr: 2, flow_grpo/pickscore: 1}"`:
   how often each route (a `data_source` value) is drawn. A route left out is

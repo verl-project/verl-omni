@@ -211,7 +211,7 @@ class TestDistillFlowMatchingMSELoss:
     def _transition(latents, velocity, sde_type):
         scheduler = FlowMatchSDEDiscreteScheduler(num_train_timesteps=1000, shift=3.0)
         scheduler.set_timesteps(10)
-        _, _, mean, std_dev_t, sqrt_dt = scheduler.sample_previous_step(
+        _, _, mean, _, sqrt_dt = scheduler.sample_previous_step(
             latents,
             velocity,
             timestep=scheduler.timesteps[[0, 5, 8, 9]],
@@ -220,7 +220,7 @@ class TestDistillFlowMatchingMSELoss:
             return_logprobs=False,
             return_sqrt_dt=True,
         )
-        return {"prev_sample_mean": mean, "std_dev_t": std_dev_t, "sqrt_dt": sqrt_dt}
+        return {"prev_sample_mean": mean, "sqrt_dt": sqrt_dt}
 
     @pytest.mark.parametrize("sde_type", ["sde", "cps", "dance_sde"])
     def test_velocity_error(self, sde_type):
@@ -259,7 +259,7 @@ class TestDistillFlowMatchingMSELoss:
         with pytest.raises(KeyError) as exc_info:
             self.loss_fn.validate_inputs(
                 loss_name="distill_fm_mse",
-                model_output={"prev_sample_mean": torch.randn(4, 16, 3), "std_dev_t": torch.ones(4, 1, 1)},
+                model_output={"prev_sample_mean": torch.randn(4, 16, 3)},
                 data={},
             )
 

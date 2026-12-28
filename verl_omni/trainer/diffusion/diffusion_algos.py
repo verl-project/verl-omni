@@ -3273,7 +3273,7 @@ class DistillKLLoss(DiffusionLossFn):
 class DistillFlowMatchingMSELoss(DiffusionLossFn):
     """MSE between student and teacher flow/noise predictions, recovered from the means of noise-free steps."""
 
-    required_model_output_keys = ("prev_sample_mean", "std_dev_t", "sqrt_dt")
+    required_model_output_keys = ("prev_sample_mean", "sqrt_dt")
     required_data_keys = ("teacher_prev_sample_mean",)
 
     @classmethod
@@ -3300,10 +3300,13 @@ class DistillFlowMatchingMSELoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
-        teacher_mean = data["teacher_prev_sample_mean"].detach()
-        mean, _ = _kl_transition_inputs(model_output, data, teacher_mean)
+        mean, teacher_mean = model_output["prev_sample_mean"], data["teacher_prev_sample_mean"].detach()
+        row_shape = (-1, *([1] * (mean.ndim - 1)))
+        valid = data.get("valid_trajectory", None)
+        if valid is not None:
+            mean = torch.where(valid.view(row_shape), mean, teacher_mean)
         # A noise-free step has mean ``sample - dt * velocity``, so the gap of the means over dt is the velocity gap.
-        dt = model_output["sqrt_dt"].view(-1, *([1] * (mean.ndim - 1))) ** 2
+        dt = model_output["sqrt_dt"].view(row_shape) ** 2
         distill_loss, metrics = self.compute_loss(noise_pred=mean / dt, teacher_noise_pred=teacher_mean / dt)
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 

@@ -34,8 +34,9 @@ ROOT = Path(__file__).parents[3]
 
 
 @pytest.fixture
-def recipe(tmp_path):
+def recipe(tmp_path, monkeypatch):
     """The settings that the script hands to the trainer."""
+    monkeypatch.chdir(ROOT)
     stub = tmp_path / "python3"
     stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${@:3}"\n')
     stub.chmod(0o755)
@@ -104,7 +105,7 @@ def test_single_route():
 
 
 def test_route_weights():
-    routes, sampler = _sampler({"a": 10, "b": 30, "c": 10}, batch_size=1, weights={"a": 3, "b": 1})
+    routes, sampler = _sampler({"a": 10, "b": 30, "c": 10}, batch_size=1, weights={"a": 3, "b": 1, "c": 0})
     drawn = Counter(routes[row] for row in islice(sampler, 5000))
 
     assert set(drawn) == {"a", "b"}
@@ -119,6 +120,12 @@ def test_order_seed():
 def test_unknown_route():
     with pytest.raises(KeyError, match="orc"):
         _sampler({"ocr": 10}, batch_size=5, weights={"orc": 1})
+
+
+@pytest.mark.parametrize("weights", [{}, {"a": 0}, {"a": 2, "b": -1}, {"a": float("inf")}])
+def test_bad_weights(weights):
+    with pytest.raises(ValueError, match="Route weights"):
+        _sampler({"a": 10, "b": 10}, batch_size=5, weights=weights)
 
 
 def test_row_reuse():
