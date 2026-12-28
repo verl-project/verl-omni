@@ -1066,7 +1066,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        tu.assign_non_tensor(data, enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False))
+        tu.assign_non_tensor(
+            data,
+            enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False),
+            timestep_staging_chunk_size=self.config.actor.get("timestep_staging_chunk_size", 1),
+        )
         tu.assign_non_tensor(
             data,
             use_no_sync_for_gradient_accumulation=self.config.actor.get("use_no_sync_for_gradient_accumulation", False),

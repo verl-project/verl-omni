@@ -14,7 +14,6 @@
 """CPU checks for decoupled rollout_is_weights forwarding in VeOmniDiffusionEngine."""
 
 from contextlib import nullcontext
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -47,7 +46,9 @@ def _make_fsdp_engine(module: torch.nn.Module) -> fsdp_impl.PPODiffusersFSDPEngi
     engine = object.__new__(fsdp_impl.PPODiffusersFSDPEngine)
     engine.module = module
     engine.scheduler = None
-    engine.model_config = object.__new__(DiffusionModelConfig)
+    engine.model_config = SimpleNamespace(
+        architecture="StableDiffusion3Pipeline", algorithm="flow_grpo", external_lib=None
+    )
     engine.ulysses_sequence_parallel_size = 1
     engine.get_data_parallel_group = lambda: None
     engine.prepare_model_inputs = lambda micro_batch, step: (
@@ -120,7 +121,11 @@ def test_forward_step_matches_fsdp_loss_and_gradients_with_rollout_is_weights(
     monkeypatch.setattr(fsdp_impl, "forward_and_sample_previous_step", _fake_forward_and_sample)
 
     actor_config = DiffusionActorConfig(strategy="veomni", rollout_n=4)
-    loss_function = partial(diffusion_loss, config=actor_config)
+    valid_trajectory = torch.tensor([True, False, True, False])
+
+    def loss_function(*, model_output, data, dp_group):
+        torch.testing.assert_close(data["valid_trajectory"], valid_trajectory)
+        return diffusion_loss(config=actor_config, model_output=model_output, data=data, dp_group=dp_group)
 
     results = {}
     for backend in ("fsdp", "veomni", "veomni_unweighted"):
@@ -135,6 +140,7 @@ def test_forward_step_matches_fsdp_loss_and_gradients_with_rollout_is_weights(
             advantages=advantages.clone(),
             rollout_is_weights=weights,
         )
+        micro_batch["valid_trajectory"] = valid_trajectory.clone()
         loss, _output = engine.forward_step(micro_batch, loss_function=loss_function, forward_only=False, step=step)
         loss.backward()
         results[backend] = (loss.detach().clone(), linear.weight.grad.detach().clone())
@@ -183,7 +189,11 @@ def test_forward_backward_batch_matches_fsdp_across_micro_batches_and_steps(
         old_log_probs = torch.einsum("btd,od->bt", step_features, base_weight) + log_prob_offsets
 
     actor_config = DiffusionActorConfig(strategy="veomni", rollout_n=4)
-    loss_function = partial(diffusion_loss, config=actor_config)
+    valid_trajectory = torch.tensor([True, True, False, True])
+
+    def loss_function(*, model_output, data, dp_group):
+        masks.append(data["valid_trajectory"].clone())
+        return diffusion_loss(config=actor_config, model_output=model_output, data=data, dp_group=dp_group)
 
     results = {}
     for backend in ("fsdp", "veomni", "veomni_bypass"):
@@ -199,7 +209,11 @@ def test_forward_backward_batch_matches_fsdp_across_micro_batches_and_steps(
             rollout_is_weights=weights,
             micro_batch_size=2,
         )
+        batch["valid_trajectory"] = valid_trajectory.clone()
+        masks = []
         output = engine.forward_backward_batch(batch, loss_function=loss_function, forward_only=False)
+        expected = valid_trajectory.view(2, 2).repeat_interleave(step_features.size(1), dim=0)
+        torch.testing.assert_close(torch.stack(masks), expected)
         results[backend] = (output["loss"], linear.weight.grad.detach().clone())
 
     fsdp_losses, fsdp_grad = results["fsdp"]

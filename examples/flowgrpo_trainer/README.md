@@ -1,6 +1,6 @@
 # FlowGRPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/19/2026
 
 This example shows how to post-train `Qwen-Image` with FlowGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
@@ -169,6 +169,7 @@ All example scripts in this directory:
 Sibling directories with their own READMEs:
 
 - [`boogu_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/boogu_image/README.md) — Boogu-Image text-to-image and editing
+- [`cosmos3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/cosmos3/README.md) — Cosmos3-Edge (4B) text-to-image and first-frame image-to-video
 - [`minimax_h3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/README.md) — MiniMax-H3 T2VA, FL2VA and Ref2VA audio-video on GPU, NPU and MLU
 - [`minimax_h3_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3_image/README.md) — MiniMax-H3-Image text-to-image
 - [`qwen_image_edit/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/README.md) — Qwen-Image-Edit-2511 instruction editing

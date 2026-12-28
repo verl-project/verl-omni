@@ -49,6 +49,7 @@ from collections import deque
 from copy import deepcopy
 from enum import Enum
 
+import numpy as np
 import ray
 import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
@@ -183,6 +184,16 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         hybrid_gpus = trainer_cfg.nnodes * trainer_cfg.n_gpus_per_node
         standalone_gpus = rollout_cfg.nnodes * rollout_cfg.n_gpus_per_node
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
+
+    def _proximal_anchor_rows(self, data: DataProto) -> np.ndarray | None:
+        """Only the first local update starts from the cycle-start weights the anchor is defined on."""
+        return super()._proximal_anchor_rows(data) if self.local_trigger_step == 0 else None
+
+    def _update_actor(self, data: DataProto) -> DataProto:
+        if self.parameter_sync_step > 1 and "reuse_proximal_anchor" in data.batch:
+            # ``_compute_old_log_prob`` did not run to save the weights the later local updates anchor on.
+            self.actor_rollout_wg.save_model_to_cpu(0)
+        return super()._update_actor(data)
 
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Compute every local update's proximal log-probs with cycle-start weights.

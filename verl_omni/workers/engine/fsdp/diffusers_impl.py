@@ -14,12 +14,14 @@
 """FSDP engines for diffusion models."""
 
 import gc
+import itertools
 import json
 import logging
 import os
 import shutil
 import warnings
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
 
@@ -52,6 +54,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.utils.memory_utils import aggressive_empty_cache
+from verl.utils.metric import AggregationType, Metric
 from verl.utils.model import convert_weight_keys
 from verl.utils.py_functional import append_to_dict
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -73,6 +76,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -651,7 +655,29 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    @staticmethod
+    def _materialize_step_scalars(output_lst):
+        """Batch the transfer of detached losses and mean metrics before DP aggregation."""
+        pending = defaultdict(list)
+        for output in output_lst:
+            losses = output.get("loss", [])
+            for index, value in enumerate(losses):
+                if isinstance(value, torch.Tensor):
+                    pending[value.device, value.dtype].append((losses, index, value))
+            for metrics in output.get("metrics", []):
+                for key, value in metrics.items():
+                    if isinstance(value, torch.Tensor):
+                        pending[value.device, value.dtype].append((metrics, key, value))
+
+        for entries in pending.values():
+            values = torch.stack([value.reshape(()) for _, _, value in entries]).tolist()
+            for (container, key, _), value in zip(entries, values, strict=True):
+                if isinstance(key, str):
+                    value = Metric(aggregation=AggregationType.MEAN, value=value)
+                container[key] = value
+
     def postprocess_batch_func(self, output_lst, indices, data: TensorDict):
+        self._materialize_step_scalars(output_lst)
         model_output = {}
         losses = []
         aggregated_metrics = {}
@@ -1024,23 +1050,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             "sp_size",
         ]
         if timesteps_key == "all_timesteps":
+            shared_keys.append("valid_trajectory")
             latents = data.get("all_latents", None)
             if not isinstance(latents, torch.Tensor) or latents.ndim != 4 or latents.shape[1] != num_steps + 1:
                 raise ValueError("Staged PPO all_latents must have shape (batch, timesteps + 1, tokens, channels).")
             required = ("all_timesteps", "all_latents", "advantages", "prompt_embeds")
-            step_fields = dict.fromkeys(
-                (
-                    "all_timesteps",
-                    "old_log_probs",
-                    "advantages",
-                    "ref_log_prob",
-                    "ref_prev_sample_mean",
-                    "teacher_prev_sample_mean",
-                    "old_prev_sample_mean",
-                    "rollout_is_weights",
-                ),
-                1,
-            )
+            step_fields = dict.fromkeys(("all_timesteps", *PPO_LOSS_STEP_FIELDS), 1)
             step_fields["all_latents"] = 2
         else:
             latents = data.get("latents_clean", None)
@@ -1071,6 +1086,38 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             if isinstance(value, torch.Tensor) and (value.device.type != "cpu" or value.requires_grad):
                 raise ValueError(f"Timestep staging requires CPU inputs without gradients, got {key!r}.")
         return step_fields, shared_keys
+
+    def _iter_staged_steps(
+        self,
+        micro_batch: TensorDict,
+        step_fields: dict[str, int],
+        shared_keys: list[str],
+        num_steps: int,
+        chunk_size: int,
+    ) -> Iterator[TensorDict]:
+        """Yield timestep views whose shared storage must be treated as read-only."""
+        device = get_device_id()
+        shared = micro_batch.select(*shared_keys, strict=False).to(device)
+        trailing_endpoints = {}
+        for start in range(0, num_steps, chunk_size):
+            end = min(start + chunk_size, num_steps)
+            staged = {}
+            for key, width in step_fields.items():
+                previous = trailing_endpoints.pop(key, None)
+                first = start if previous is None else start + 1
+                staged[key] = micro_batch[key][:, first : end + width - 1].to(device)
+                if chunk_size > 1 and width == 2 and end < num_steps:
+                    trailing_endpoints[key] = staged[key][:, -1:].clone()
+                if previous is not None:
+                    staged[key] = torch.cat((previous, staged[key]), dim=1)
+                    del previous
+            for offset in range(end - start):
+                step_batch = shared.clone(recurse=False)
+                for key, width in step_fields.items():
+                    step_batch[key] = staged[key] if chunk_size == 1 else staged[key][:, offset : offset + width]
+                yield step_batch
+                del step_batch
+            del staged
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* shard
@@ -1158,6 +1205,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         stage_inputs = tu.get_non_tensor_data(data, "enable_timestep_staging", default=False) and not forward_only
         if stage_inputs:
             step_fields, shared_keys = self._prepare_timestep_staging(data, timesteps_key)
+            chunk_size = tu.get_non_tensor_data(data, "timestep_staging_chunk_size", default=1)
+            if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+                raise ValueError("timestep_staging_chunk_size must be a positive integer.")
         num_timesteps = int(data[timesteps_key].shape[1])
         return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -1178,21 +1228,17 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         for micro_idx, micro_batch in enumerate(micro_batches):
             tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
             if stage_inputs:
-                shared_batch = micro_batch.select(*shared_keys, strict=False).to(get_device_id())
+                timestep_batches = self._iter_staged_steps(
+                    micro_batch, step_fields, shared_keys, num_timesteps, chunk_size
+                )
             else:
-                micro_batch = micro_batch.to(get_device_id())
+                timestep_batches = itertools.repeat(micro_batch.to(get_device_id()), num_timesteps)
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             # Forward and backward for each timestep
             with ctx:
-                for step in range(num_timesteps):
+                for step, step_batch in enumerate(timestep_batches):
                     is_last = micro_idx == n_micro - 1 and step == num_timesteps - 1
                     sync_ctx = self._gradient_sync_context(is_last_micro_batch=is_last) if defer_sync else nullcontext()
-                    if stage_inputs:
-                        step_batch = shared_batch.clone(recurse=False)
-                        for key, width in step_fields.items():
-                            step_batch[key] = micro_batch[key][:, step : step + width].to(get_device_id())
-                    else:
-                        step_batch = micro_batch
                     with sync_ctx:
                         loss, meta_info = self.forward_step(
                             step_batch,
@@ -1209,8 +1255,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                         meta_info_lst[key].append(val)
                     del step_batch
             output_lst.append(meta_info_lst)
-            if stage_inputs:
-                del shared_batch
+            del timestep_batches
 
         # postprocess and return
         return self.postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
@@ -1220,9 +1265,20 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine with PPO forward/backward and I/O preparation."""
 
+    supports_training_model_output = True
+
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        if (
+            not forward_only
+            and "reuse_proximal_anchor" in data
+            and any(isinstance(module, torch.nn.Dropout) and module.p > 0 for module in self.module.modules())
+        ):
+            raise ValueError(
+                "trainer.reuse_proximal_anchor=true requires a training forward without dropout, but the actor has "
+                "active dropout modules, e.g. from the lora_dropout of an adapter loaded from model.lora_adapter_path."
+            )
         custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
             self, data, loss_function, forward_only
         )
@@ -1299,37 +1355,8 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-
-            # TODO (mike): refactor the data preparation logic here
-            if micro_batch.get("ref_log_prob", None) is not None:
-                data["ref_log_prob"] = micro_batch["ref_log_prob"][:, step]
-
-            if micro_batch.get("ref_prev_sample_mean", None) is not None:
-                data["ref_prev_sample_mean"] = micro_batch["ref_prev_sample_mean"][:, step]
-
-            if micro_batch.get("teacher_prev_sample_mean", None) is not None:
-                data["teacher_prev_sample_mean"] = micro_batch["teacher_prev_sample_mean"][:, step]
-
-            if micro_batch.get("old_prev_sample_mean", None) is not None:
-                data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
-
-            if micro_batch.get("rollout_is_weights", None) is not None:
-                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
-
+            data = prepare_ppo_loss_data(micro_batch, step)
+            tu.assign_non_tensor(data, defer_diffusion_metrics=True)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -1337,8 +1364,9 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             metrics = {}
 
         output = {
-            "model_output": model_output,
-            "loss": loss.detach().item(),
+            # Training callers can ask for the log-probs; the other outputs are latent-sized.
+            "model_output": model_output if forward_only else {"log_probs": model_output["log_probs"].detach()},
+            "loss": loss.detach(),
             "metrics": metrics,
         }
 

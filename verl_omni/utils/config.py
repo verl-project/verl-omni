@@ -537,10 +537,17 @@ def validate_config(config: Any) -> None:
 
         streaming_reward_enabled(config)
 
+    chunk_size = _select(config, "actor_rollout_ref.actor.timestep_staging_chunk_size", 1)
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("actor.timestep_staging_chunk_size must be a positive integer.")
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
         sp_size = _select(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", 1)
         if sp_size != 1:
             raise ValueError("Timestep staging requires ulysses_sequence_parallel_size=1.")
+        if chunk_size > 1 and _select(config, "actor_rollout_ref.model.model_type") == "diffusion_dpo_model":
+            raise ValueError("Diffusion DPO requires timestep_staging_chunk_size=1.")
+    elif chunk_size != 1:
+        raise ValueError("actor.timestep_staging_chunk_size requires enable_timestep_staging=true.")
 
     _validate_expert_parallel(config)
 
@@ -583,12 +590,16 @@ def validate_config(config: Any) -> None:
     _instantiate_algorithm_config(config)
     _validate_composite_policy_gradient_config(config)
     _validate_separate_config(config)
-    # Omni actors have no ``diffusion_loss``; distillation gates are diffusion-only.
+    # Omni actors have no ``diffusion_loss``; these gates are diffusion-only.
     actor = _select(config, "actor_rollout_ref.actor", None)
     if actor is not None and _select(actor, "diffusion_loss", None) is not None:
-        from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
+        from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+            reuse_proximal_anchor,
+            validate_distillation_config,
+        )
 
         validate_distillation_config(config)
+        reuse_proximal_anchor(config)
 
 
 def _validate_dynamic_resource_scheduling(config: Any) -> None:

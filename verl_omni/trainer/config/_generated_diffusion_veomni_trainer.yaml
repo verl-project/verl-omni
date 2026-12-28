@@ -762,6 +762,10 @@ algorithm:
     rollout_rs: null
     rollout_rs_threshold: null
 trainer:
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples
@@ -794,6 +798,7 @@ trainer:
   device: cuda
   use_v1: true
   train_ar: false
+  reuse_proximal_anchor: false
   v1:
     worker_side_trajectory: false
     watchdog:

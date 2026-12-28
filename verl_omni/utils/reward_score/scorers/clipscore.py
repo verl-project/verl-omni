@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -55,7 +56,26 @@ class CLIPScoreScorer(RewardScorer):
         self._inferencer = clipscore_reward.CLIPScoreInferencer(self.device, self.dtype, self.model_path)
         self.model = self._inferencer.model
 
+    def _forward(self, prompts, images):
+        if self._inferencer is None:
+            raise RuntimeError("CLIPScoreScorer has no weights; load(device) must run first")
+        device_name = get_device_name()
+        context = (
+            get_torch_device().device(self.device)
+            if self.device.type == device_name and device_name != "cpu"
+            else nullcontext()
+        )
+        with context:
+            return self._inferencer.infer(prompts, images)
+
     def score_batch(self, batch: list[dict[str, Any]]) -> list[dict[str, Any] | Exception]:
+        return self.score_with_encoder(batch, self._forward)
+
+    @staticmethod
+    def score_with_encoder(
+        batch: list[dict[str, Any]], infer: Callable[[list[str], list], dict[str, torch.Tensor]]
+    ) -> list[dict[str, Any] | Exception]:
+        """Apply the same media checks and scaling to local and sharded CLIP features."""
         results: list[dict[str, Any] | Exception] = [None] * len(batch)
         prompts, images, scales, indices = [], [], [], []
         for index, request in enumerate(batch):
@@ -79,16 +99,7 @@ class CLIPScoreScorer(RewardScorer):
         if not indices:
             return results
 
-        if self._inferencer is None:
-            raise RuntimeError("CLIPScoreScorer has no weights; load(device) must run first")
-        device_name = get_device_name()
-        context = (
-            get_torch_device().device(self.device)
-            if self.device.type == device_name and device_name != "cpu"
-            else nullcontext()
-        )
-        with context:
-            output = self._inferencer.infer(prompts, images)
+        output = infer(prompts, images)
         scores = clipscore_reward.pairwise_clipscore(
             output["text_embeddings"], output["image_embeddings"], scale_factor=1.0
         )
