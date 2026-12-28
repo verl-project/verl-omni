@@ -18,6 +18,7 @@ import os
 import socket
 import sys
 from contextlib import nullcontext
+from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -249,7 +250,9 @@ def test_model_is_built_from_the_transformer_subfolder(monkeypatch, tmp_path, mi
 @pytest.mark.parametrize("requested", ["flash_attention_2_hub", "flash_attention_3_hub"])
 def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatch, tmp_path, requested):
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
-    monkeypatch.setitem(sys.modules, "kernels", ModuleType("kernels"))
+    kernels_stub = ModuleType("kernels")
+    kernels_stub.__spec__ = ModuleSpec("kernels", loader=None)
+    monkeypatch.setitem(sys.modules, "kernels", kernels_stub)
     _, recorder = _build(
         monkeypatch,
         tmp_path,

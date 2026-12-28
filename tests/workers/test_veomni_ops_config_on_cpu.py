@@ -16,6 +16,7 @@
 import importlib.util
 import sys
 from dataclasses import dataclass
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -538,7 +539,9 @@ def test_default_veomni_config_attention_matches_rollout_default(diffusion_actor
 
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
 def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(monkeypatch, diffusion_actor_module, role, other_role):
-    monkeypatch.setitem(sys.modules, "kernels", ModuleType("kernels"))
+    kernels_stub = ModuleType("kernels")
+    kernels_stub.__spec__ = ModuleSpec("kernels", loader=None)
+    monkeypatch.setitem(sys.modules, "kernels", kernels_stub)
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
         cfg = compose(
             config_name="diffusion_trainer",
