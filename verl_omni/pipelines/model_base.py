@@ -333,12 +333,11 @@ class DiffusionModelBase(ABC):
                 of shape (B, T, ...) or a selected/noised latent of shape (B, ...).
             timesteps (torch.Tensor): timestep tensor from the micro-batch; either a full
                 trajectory of shape (B, T) or a selected timestep of shape (B,).
-            prompt_embeds: positive prompt embeddings as a dense tensor of shape (B, L, D),
-                a list of per-sample tensors, or None.
-            prompt_embeds_mask: attention mask of shape (B, L), a list of per-sample masks, or None.
-            negative_prompt_embeds: negative prompt embeddings in the same formats as prompt_embeds,
-                or None if absent.
-            negative_prompt_embeds_mask: optional mask in the same formats as prompt_embeds_mask.
+            prompt_embeds: dense prompt embeddings of shape (B, L, D), or None for models
+                that use other conditioning inputs.
+            prompt_embeds_mask: attention mask of shape (B, L), or None if absent.
+            negative_prompt_embeds: dense negative prompt embeddings of shape (B, L, D), or None.
+            negative_prompt_embeds_mask: attention mask for negative embeddings, or None.
             micro_batch (TensorDict): the full micro-batch, available for architecture-specific
                 metadata (e.g. height, width, vae_scale_factor).
             step (int): the current denoising step index.

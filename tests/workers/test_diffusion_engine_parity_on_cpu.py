@@ -11,9 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared input and train-mode contracts of both diffusion backends."""
-
-from unittest.mock import MagicMock, call
+"""Prompt and conditioning inputs for both diffusion backends."""
 
 import pytest
 import torch
@@ -38,8 +36,6 @@ def engine(request, monkeypatch):
     engine.module = torch.nn.Linear(2, 2)
     engine.model_config = object()
     engine.use_ulysses_sp = False
-    engine._adapter = MagicMock()
-    monkeypatch.setattr(impl.DiffusionModelBase, "get_class", lambda _: engine._adapter)
     monkeypatch.setattr(impl, "prepare_model_inputs", lambda **kwargs: kwargs)
     return engine
 
@@ -50,7 +46,7 @@ def _batch():
 
 @pytest.mark.parametrize("key", ["prompt_embeds", "negative_prompt_embeds"])
 @pytest.mark.parametrize("lengths,sp_size", [([3, 3], 1), ([1, 3], 1), ([3, 3], 4), ([1, 3], 4)])
-def test_prompt_without_mask_after_preprocessing(engine, key, lengths, sp_size):
+def test_prompt_with_optional_mask_after_preprocessing(engine, key, lengths, sp_size):
     engine.use_ulysses_sp = sp_size > 1
     engine.ulysses_sequence_parallel_size = sp_size
     batch = _batch()
@@ -61,8 +57,6 @@ def test_prompt_without_mask_after_preprocessing(engine, key, lengths, sp_size):
         batch[mask_key] = torch.arange(3) < torch.tensor(lengths)[:, None]
     embeds_padding_2_no_padding(batch)
     assert batch[key].is_nested
-    if lengths[0] != lengths[1]:
-        del batch[mask_key]  # Ragged input with only the nested lengths available.
 
     inputs = engine.prepare_model_inputs(batch, step=0)
 
@@ -77,7 +71,7 @@ def test_prompt_without_mask_after_preprocessing(engine, key, lengths, sp_size):
         torch.testing.assert_close(inputs[key], expected.masked_fill(~valid[..., None], 0))
 
 
-def test_preprocessing_keeps_packed_prompts_and_condition_lists(engine):
+def test_preprocessing_preserves_non_tensor_fields(engine):
     batch = _batch()
     rows = [torch.ones(2, 3), torch.zeros(1, 3)]
     batch["prompt_embeds"] = NonTensorStack(*rows)
@@ -134,57 +128,3 @@ def test_invalid_condition_count_leaves_all_modalities_nested(engine):
     for key in ("condition_video_rows", "condition_audio_rows"):
         assert batch[key].is_nested
         assert batch[f"{key}_mask"].is_nested
-
-
-@pytest.mark.parametrize("failure", ["load", "module", "adapter", "adapter_and_offload"])
-def test_train_entry_failure_restores_offload_and_preserves_exception(engine, monkeypatch, failure):
-    monkeypatch.setattr("verl.workers.engine.base.get_device_name", lambda: "mock_device")
-    engine._is_offload_param = engine._is_offload_optimizer = True
-    engine.to = MagicMock()
-    if failure == "adapter_and_offload":
-        engine.to.side_effect = [None, RuntimeError("offload failed")]
-    error = RuntimeError("training setup failed")
-    if failure == "load":
-        engine.to.side_effect = [error, None]
-    elif failure == "module":
-        engine.module.train = MagicMock(side_effect=error)
-    else:
-        engine._adapter.configure_train_mode.side_effect = error
-
-    with pytest.raises(RuntimeError) as raised, engine.train_mode(zero_grad_on_exit=False):
-        pytest.fail("failed setup must not enter the training body")
-
-    assert raised.value is error
-    if failure == "adapter_and_offload":
-        assert any("offload failed" in note for note in error.__notes__)
-    assert engine.mode is None
-    assert engine.to.call_args_list == [
-        call(device="mock_device", model=True, optimizer=True, grad=True),
-        call(device="cpu", model=True, optimizer=True, grad=True),
-    ]
-
-
-@pytest.mark.parametrize("first_failure", ["training", "zero_grad", "offload"])
-def test_train_exit_preserves_first_error_and_resets_mode(engine, monkeypatch, first_failure):
-    monkeypatch.setattr("verl.workers.engine.base.get_device_name", lambda: "mock_device")
-    engine._is_offload_param = engine._is_offload_optimizer = True
-    training_error = RuntimeError("training failed")
-    grad_error = RuntimeError("zero_grad failed")
-    offload_error = RuntimeError("offload failed")
-    engine.to = MagicMock(side_effect=[None, offload_error])
-    engine.optimizer_zero_grad = MagicMock(side_effect=grad_error if first_failure != "offload" else None)
-
-    with pytest.raises(RuntimeError) as raised, engine.train_mode(zero_grad_on_exit=first_failure != "training"):
-        if first_failure == "training":
-            raise training_error
-
-    assert engine.mode is None
-    engine.optimizer_zero_grad.assert_called_once_with()
-    engine.to.assert_called_with(device="cpu", model=True, optimizer=True, grad=True)
-    if first_failure == "offload":
-        assert raised.value is offload_error
-    else:
-        assert raised.value is (training_error if first_failure == "training" else grad_error)
-        assert any("offload failed" in note for note in raised.value.__notes__)
-        if first_failure == "training":
-            assert any("zero_grad failed" in note for note in raised.value.__notes__)

@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/26/2026.
+Last updated: 12/28/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -394,9 +394,9 @@ inputs. The typical steps are:
 1. Slice `latents[:, step]` and `timesteps[:, step]` for the current
    denoising step.
 2. Apply per-model timestep rescaling.
-3. Prepare the prompt embeddings and masks for your transformer. Both engines
-   pad variable-length tensor inputs and pass per-sample lists through unchanged.
-   Handle missing prompts and masks as `None` when your model supports them.
+3. Both engines restore nested prompt embeddings and masks to dense tensors
+   before calling the adapter. Convert them to the format your transformer
+   expects. Handle missing prompts and masks as `None` when your model supports them.
 4. Build the **positive** input dict and, if CFG is enabled, the
    **negative** input dict (same latent + timestep, negative text
    features).

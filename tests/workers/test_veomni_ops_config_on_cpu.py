@@ -615,7 +615,7 @@ def test_optional_negative_embeddings_reach_adapter(input_engine, negative):
     assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)
 
 
-def test_packed_lists_reach_adapter_without_stacking(input_engine):
+def test_prompt_lookup_preserves_non_tensor_values_after_slicing(input_engine):
     batch = TensorDict({"all_latents": torch.zeros(2, 2, 4), "all_timesteps": torch.ones(2, 1)}, batch_size=[2])
     prompts = [torch.ones(2, 3), torch.zeros(1, 3)]
     videos = [torch.ones(1, 3, 4), torch.zeros(1, 2, 4)]

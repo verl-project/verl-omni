@@ -17,7 +17,6 @@ import json
 import os
 import socket
 from contextlib import nullcontext
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -329,15 +328,6 @@ def test_train_mode_applies_adapter_after_train_and_clears_failed_gradients(monk
     with engine.train_mode(disable_auto_offload=True):
         weight.grad = torch.ones_like(weight)
     assert weight.grad is None
-
-    engine._is_offload_param = True
-    engine._is_offload_optimizer = False
-    engine.to = MagicMock()
-    engine.optimizer_zero_grad = MagicMock(side_effect=RuntimeError("zero failed"))
-    with pytest.raises(RuntimeError, match="zero failed"), engine.train_mode():
-        pass
-    assert engine.mode is None
-    engine.to.assert_called_with(device="cpu", model=True, optimizer=False, grad=True)
 
 
 def test_full_finetune_parallelizes_the_plain_model_with_engine_settings(monkeypatch, tmp_path):
