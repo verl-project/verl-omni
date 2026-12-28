@@ -25,7 +25,6 @@ import logging
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,7 @@ import torch
 import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
+from transfer_queue import KVBatchMeta
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
@@ -153,30 +153,6 @@ def _raw_prompt_has_media_blocks(raw_prompt: Any) -> bool:
             if isinstance(item, dict) and item.get("type") in MEDIA_BLOCK_TYPES:
                 return True
     return False
-
-
-class _ValidationReplayBuffer:
-    """Observe the sampled validation keys before verl clears each batch."""
-
-    def __init__(self, sampler: Any, on_batch: Callable[[list[str]], None]) -> None:
-        self._sampler = sampler
-        self._on_batch = on_batch
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._sampler, name)
-
-    def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[tq.KVBatchMeta, dict]:
-        """Forward selection and metrics unchanged, including for custom samplers."""
-        batch, metrics = self._sampler.sample(
-            global_steps=global_steps, partition_id=partition_id, batch_size=batch_size
-        )
-        if partition_id == "val":
-            try:
-                self._on_batch(batch.keys)
-            except BaseException:
-                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
-                raise
-        return batch, metrics
 
 
 def _final_validation_keys(keys: list[str], limit: int) -> list[str]:
@@ -380,15 +356,31 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if not trainer.get("validation_data_dir") and {"wandb", "swanlab"}.isdisjoint(loggers):
             return super()._validate()
 
-        # The pinned validator clears each batch before the table and JSONL hooks run.
-        sampler = self.replay_buffer
         self._validation_audio = {}
-        self.replay_buffer = _ValidationReplayBuffer(sampler, self._collect_validation_audio)
         try:
             return super()._validate()
         finally:
-            self.replay_buffer = sampler
             self._validation_audio = None
+
+    def _sample_replay(
+        self,
+        *,
+        global_steps: int,
+        partition_id: str,
+        batch_size: int,
+        prompts: TensorDict | None = None,
+    ) -> tuple[KVBatchMeta, dict, int]:
+        # verl clears each validation batch before the table and JSONL hooks run.
+        batch, metrics, exhausted = super()._sample_replay(
+            global_steps=global_steps, partition_id=partition_id, batch_size=batch_size, prompts=prompts
+        )
+        if partition_id == "val" and self._validation_audio is not None:
+            try:
+                self._collect_validation_audio(batch.keys)
+            except BaseException:
+                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                raise
+        return batch, metrics, exhausted
 
     def _collect_validation_audio(self, batch_keys: list[str]) -> None:
         samples = self._validation_audio
