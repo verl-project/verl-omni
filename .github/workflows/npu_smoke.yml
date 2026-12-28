@@ -24,33 +24,10 @@ on:
       - .github/qwen_tts_pin.txt
       # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
       - "!tests/**/*_on_cpu.py"
-  pull_request:
-    branches:
-      - main
-      - v0.*
-    types: [labeled]
-    paths:
-      - "verl_omni/**"
-      - "tests/gpu_smoke/check_gpu_smoke_log.py"
-      - "tests/npu_smoke/**"
-      - "tests/agent_loop/**"
-      - "tests/reward_loop/**"
-      - "tests/workers/**"
-      - "tests/trainer/**"
-      - "tests/pipelines/**"
-      - "tests/special_e2e/**"
-      - "tests/utils/**"
-      - "pyproject.toml"
-      - ".github/workflows/npu_smoke.yml"
-      - .github/vllm_omni_pin.txt
-      - .github/vllm_ascend_pin.txt
-      - .github/verl_pin.txt
-      - .github/qwen_tts_pin.txt
-      # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
-      - "!tests/**/*_on_cpu.py"
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-npu_smoke-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content and PR file metadata.
@@ -67,24 +44,48 @@ jobs:
     #   ci-npu-e2e                    -> e2e group
     # Pushes to main and release branches run the full suite.
     if: >-
-      github.repository_owner == 'verl-project' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.state == 'open') &&
-      (github.event_name != 'pull_request' ||
-       contains(github.event.pull_request.labels.*.name, 'ready-for-ci') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-npu') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-npu-core') ||
-       contains(github.event.pull_request.labels.*.name, 'ci-npu-e2e'))
+      !cancelled() && github.repository_owner == 'verl-project' &&
+      (github.event_name == 'push' || github.event.pull_request.state == 'open')
     runs-on: ubuntu-latest
     outputs:
+      run: ${{ steps.resolve-groups.outputs.run }}
       groups: ${{ steps.resolve-groups.outputs.groups }}
       jobs: ${{ steps.resolve-groups.outputs.jobs }}
     steps:
+      - name: Recheck live PR state and NPU labels
+        id: check-live-pr
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          live_state="$(jq -r '.state' <<< "${pr_json}")"
+          live_head="$(jq -r '.head.sha' <<< "${pr_json}")"
+          active="false"
+          live_labels="[]"
+          if [[ "${live_state}" == "open" && "${live_head}" == "${HEAD_SHA}" ]]; then
+            live_labels="$(jq -c '[.labels[]?.name]' <<< "${pr_json}")"
+            if jq -e '
+              map(ascii_downcase)
+              | any(. == "ready-for-ci" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")
+            ' <<< "${live_labels}" >/dev/null; then
+              active="true"
+            fi
+          else
+            echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping NPU smoke."
+          fi
+          echo "active=${active}" >> "$GITHUB_OUTPUT"
+          echo "labels=${live_labels}" >> "$GITHUB_OUTPUT"
       - name: Resolve NPU CI groups
         id: resolve-groups
+        if: github.event_name != 'pull_request' || steps.check-live-pr.outputs.active == 'true'
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '[]' }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && steps.check-live-pr.outputs.labels || '[]' }}
         run: |
           python3 - <<'PY'
           import json
@@ -97,29 +98,23 @@ jobs:
               "ci-npu-e2e": ("e2e",),
           }
           labels = json.loads(os.environ["PR_LABELS"]) if os.environ["EVENT_NAME"] == "pull_request" else ["ci-npu"]
-          selected = {group for label in labels for group in label_groups.get(label, ())}
+          selected = {group for label in labels for group in label_groups.get(label.lower(), ())}
           groups = [group for group in ("core", "e2e") if group in selected]
           if not groups:
               raise SystemExit("No NPU smoke groups selected.")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("run=true\n")
               output.write(f"groups={json.dumps(groups)}\n")
               jobs = ["shard-0", "shard-1"] if len(groups) == 2 else groups
               output.write(f"jobs={json.dumps(jobs)}\n")
           PY
 
-  pr_lint:
-    needs: resolve_groups
-    if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/pr-lint.yml
-    with:
-      bypass_label_gate: true
-
   npu_smoke:
-    needs: [resolve_groups, pr_lint]
+    needs: resolve_groups
     if: >-
       !cancelled() && needs.resolve_groups.result == 'success' &&
-      (github.event_name == 'push' || needs.pr_lint.result == 'success')
+      needs.resolve_groups.outputs.run == 'true'
     strategy:
       fail-fast: false
       max-parallel: 2

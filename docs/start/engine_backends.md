@@ -8,6 +8,9 @@ reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alt
 
 ## Installing VeOmni alongside vLLM
 
+For MiniMax H3 T2VA on Ascend, see the [A5 setup and V1 launch example](install_npu.md#minimax-h3-veomni-on-a5).
+The installation commands below target NVIDIA GPUs.
+
 `vllm==0.33.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.14` requires
 `torch==2.11.0+cu130`. A single `uv pip install` command cannot satisfy both
 requirements. If a matching wheel is available, installing `veomni[gpu]`
@@ -43,6 +46,13 @@ optimizer updates, expert-parallel weight export, and full-weight synchronizatio
 to the rollout workers. Qwen-Image also passed its full-parameter engine check
 and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
 checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
+
+## VeOmni diffusion LoRA weight sync
+
+With `actor_rollout_ref.actor.veomni_config.param_offload=true`, VeOmni leaves
+offloaded base weights on the CPU when syncing only the LoRA adapter. This
+applies once rollout has the base weights. For base exports or full-parameter
+training, VeOmni still loads the model onto the GPU or NPU.
 
 ## VeOmni diffusion optimizer
 

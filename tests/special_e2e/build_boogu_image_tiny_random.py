@@ -32,9 +32,15 @@ import argparse
 import json
 import os
 import shutil
+from pathlib import Path
 from typing import Any
 
 import torch
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/Boogu-Image")
 DEFAULT_SOURCE_MODEL = "Boogu/Boogu-Image-0.1-Base"
@@ -179,8 +185,11 @@ def _copy_pretrained_assets(source_model: str, output_dir: str) -> None:
     src = _resolve_source_dir(source_model)
     for subdir in ("processor", "scheduler"):
         dst = os.path.join(output_dir, subdir)
-        shutil.rmtree(dst, ignore_errors=True)
-        shutil.copytree(os.path.join(src, subdir), dst)
+        shutil.copytree(os.path.join(src, subdir), dst, dirs_exist_ok=True)
+
+
+def _checkpoint_is_complete(output_dir: Path) -> bool:
+    return is_json_object_file(output_dir / "model_index.json")
 
 
 def _write_model_index(output_dir: str) -> None:
@@ -204,19 +213,28 @@ def build(
     hidden_size: int = 16,
     seed: int = 42,
     dtype: torch.dtype = torch.bfloat16,
+    force: bool = True,
 ) -> str:
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = os.path.expanduser(output_dir)
     components = get_dummy_components(hidden_size=hidden_size, seed=seed)
 
-    components["transformer"].to(dtype).save_pretrained(os.path.join(output_dir, "transformer"))
-    with open(os.path.join(output_dir, "transformer", "transformer_boogu.py"), "w") as f:
-        f.write(_TRANSFORMER_SHIM)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        components["transformer"].to(dtype).save_pretrained(os.path.join(staging, "transformer"))
+        with open(os.path.join(staging, "transformer", "transformer_boogu.py"), "w", encoding="utf-8") as f:
+            f.write(_TRANSFORMER_SHIM)
+        components["vae"].to(dtype).save_pretrained(os.path.join(staging, "vae"))
+        components["mllm"].to(dtype).save_pretrained(os.path.join(staging, "mllm"))
+        _copy_pretrained_assets(source_model, staging)
+        _write_model_index(staging)
 
-    components["vae"].to(dtype).save_pretrained(os.path.join(output_dir, "vae"))
-    components["mllm"].to(dtype).save_pretrained(os.path.join(output_dir, "mllm"))
-
-    _copy_pretrained_assets(source_model, output_dir)
-    _write_model_index(output_dir)
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_complete,
+        force=force,
+        publish_last=("model_index.json",),
+    )
     return output_dir
 
 
@@ -228,9 +246,10 @@ def ensure_tiny_boogu_image_checkpoint(
     seed: int = 42,
     skip_if_exists: bool = True,
 ) -> str:
-    if skip_if_exists and os.path.isfile(os.path.join(output_dir, "model_index.json")):
+    output_dir = os.path.expanduser(output_dir)
+    if skip_if_exists and _checkpoint_is_complete(Path(output_dir)):
         return output_dir
-    return build(output_dir, source_model=source_model, hidden_size=hidden_size, seed=seed)
+    return build(output_dir, source_model=source_model, hidden_size=hidden_size, seed=seed, force=not skip_if_exists)
 
 
 def main() -> None:

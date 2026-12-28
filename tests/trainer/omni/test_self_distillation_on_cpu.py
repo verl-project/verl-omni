@@ -1285,7 +1285,12 @@ class TestSelfDistillationTrainerWiring:
                 cp_layout="thd",
                 local_cp_size=2,
             )
-        assert captured["kwargs"] == {"quant_align_size": 16, "cp_layout": "thd", "local_cp_size": 2}
+        assert captured["kwargs"] == {
+            "data_format": "thd",
+            "quant_align_size": 16,
+            "cp_layout": "thd",
+            "local_cp_size": 2,
+        }
 
     def test_extract_inline_multimodal_preserves_audio_url(self):
         from verl_omni.trainer.omni.trainer_base import _extract_inline_multimodal_data

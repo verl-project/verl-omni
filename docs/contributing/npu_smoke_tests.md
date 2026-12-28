@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/21/2026.
+Last updated: 12/23/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -292,8 +292,9 @@ may reformat files, so review changes and rerun it until all hooks pass.
 
 ## CI Triggers
 
-Pushes to main or v0.* run both groups. Pull requests targeting those branches
-run only after a supported label is applied:
+Pushes to main or v0.* run both groups directly via `.github/workflows/npu_smoke.yml`.
+Pull requests targeting those branches run via `.github/workflows/pr-ci.yml`
+(after `pr_lint` and matching `cpu_unit_tests`) once a supported label is applied:
 
 | Label | Requested groups |
 |---|---|

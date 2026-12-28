@@ -2,10 +2,16 @@ name: drop_ci_labels
 
 on:
   pull_request_target:
-    types: [synchronize, reopened]
+    types: [synchronize, reopened, closed, unlabeled]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{
+    github.event.action == 'closed' && 'closed' ||
+    (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci') && 'unlabeled') ||
+    (github.event.action == 'unlabeled' && github.run_id) ||
+    'sync'
+    }}
   cancel-in-progress: true
 
 permissions:
@@ -16,10 +22,12 @@ permissions:
 
 jobs:
   drop_label:
+    if: github.event.action != 'unlabeled' || contains(github.event.label.name, 'ci')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Remove CI labels
+        if: github.event.action == 'synchronize' || github.event.action == 'reopened'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -48,11 +56,12 @@ jobs:
           done <<< "${labels}"
           exit "${failed}"
 
-      - name: Cancel runs of superseded heads
-        # Label-triggered workflows skip pushes, so concurrency never stops old runs.
+      - name: Cancel stale or revoked runs
+        # Label-triggered workflows do not re-trigger on pushes, closes, or unlabels.
         if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -62,29 +71,173 @@ jobs:
             echo "Missing head repository or branch metadata; skipping run cancellation."
             exit 0
           fi
-          live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"
-          if [[ "${live_head}" != "${HEAD_SHA}" ]]; then
-            echo "Pull request #${PR_NUMBER} already moved to ${live_head}; skipping stale cancellation."
-            exit 0
-          fi
-          run_created_at="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)"
+          pr_response="$(gh api -i "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          pr_headers="$(awk '{ sub(/\r$/, ""); if ($0 == "") exit; print }' <<< "${pr_response}")"
+          pr_body="$(awk 'body { print; next } { line = $0; sub(/\r$/, "", line); if (line == "") body = 1 }' <<< "${pr_response}")"
+          live_state="$(jq -r '.state' <<< "${pr_body}")"
+          live_head="$(jq -r '.head.sha' <<< "${pr_body}")"
+          live_labels="$(jq -c '[.labels[]?.name]' <<< "${pr_body}")"
           branch_query="$(jq -rn --arg branch "${HEAD_BRANCH}" '$branch|@uri')"
+          cutoff_at=""
+          exclude_head_sha=""
+          revoke_all_labeled=false
+          revoked_paths="[]"
+          open_sibling_prs="[]"
+          open_sibling_shas="[]"
+          compute_unlabeled_revocation() {
+            local labels_json="$1"
+            local has_ci_label
+            has_ci_label="$(jq -r 'any(.[]; ascii_downcase | contains("ci"))' <<< "${labels_json}")"
+            if [[ "${has_ci_label}" == "false" ]]; then
+              revoke_all_labeled=true
+              revoked_paths="[]"
+            else
+              revoke_all_labeled=false
+              revoked_paths="$(jq -c '
+                map(ascii_downcase) as $labels | [
+                  (if ($labels | any(. == "ready-for-ci" or . == "ci-core" or . == "ci-e2e-omni" or . == "ci-e2e-diffusion" or . == "ci-npu" or . == "ci-npu-core" or . == "ci-npu-e2e")) then empty else ".github/workflows/pr-ci.yml" end),
+                  (if ($labels | any(. == ("L3-nightly-ci" | ascii_downcase))) then empty else ".github/workflows/l3_nightly.yml" end)
+                ]
+              ' <<< "${labels_json}")"
+            fi
+          }
+          case "${EVENT_ACTION}" in
+            synchronize|reopened)
+              if [[ "${live_state}" != "open" || "${live_head}" != "${HEAD_SHA}" ]]; then
+                echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping stale cancellation."
+                exit 0
+              fi
+              cutoff_at="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)"
+              if [[ -z "${cutoff_at}" || "${cutoff_at}" == "null" ]]; then
+                echo "::error::Missing created_at timestamp for workflow run ${GITHUB_RUN_ID}."
+                exit 1
+              fi
+              exclude_head_sha="${HEAD_SHA}"
+              ;;
+            closed|unlabeled)
+              http_date="$(awk 'tolower($0) ~ /^date:[[:space:]]*/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' <<< "${pr_headers}")"
+              if [[ -z "${http_date}" ]]; then
+                echo "::error::Missing HTTP Date header in pull request response."
+                exit 1
+              fi
+              if ! cutoff_at="$(date -u -d "${http_date}" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)" || [[ -z "${cutoff_at}" ]]; then
+                echo "::error::Failed to parse HTTP Date header: ${http_date}"
+                exit 1
+              fi
+              if [[ "${EVENT_ACTION}" == "closed" ]]; then
+                if [[ "${live_state}" != "closed" ]]; then
+                  echo "Pull request #${PR_NUMBER} is ${live_state}; skipping closed cancellation."
+                  exit 0
+                fi
+              else
+                if [[ "${live_state}" != "open" || "${live_head}" != "${HEAD_SHA}" ]]; then
+                  echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping stale unlabeled cancellation."
+                  exit 0
+                fi
+                compute_unlabeled_revocation "${live_labels}"
+                if [[ "${revoke_all_labeled}" == "false" && "${revoked_paths}" == "[]" ]]; then
+                  echo "Pull request #${PR_NUMBER} labels still admit all specialized workflows; nothing to cancel."
+                  exit 0
+                fi
+              fi
+              head_owner="${HEAD_REPO%%/*}"
+              owner_query="$(jq -rn --arg owner "${head_owner}" '$owner|@uri')"
+              sibling_json="$(
+                set -eo pipefail
+                gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${owner_query}:${branch_query}&per_page=100" --paginate \
+                  | jq -sc --arg head_repo "${HEAD_REPO}" --argjson pr_number "${PR_NUMBER}" '
+                      (add // []) | map(select(.number != $pr_number and .head.repo.full_name == $head_repo)) | {
+                        prs: map(.number),
+                        shas: map(.head.sha)
+                      }
+                    '
+              )"
+              open_sibling_prs="$(jq -c '.prs' <<< "${sibling_json}")"
+              open_sibling_shas="$(jq -c '.shas' <<< "${sibling_json}")"
+              ;;
+            *)
+              echo "::error::Unsupported pull_request_target action: ${EVENT_ACTION}"
+              exit 1
+              ;;
+          esac
           runs="$(
             set -eo pipefail
             for status in queued waiting pending requested in_progress; do
               gh api "repos/${GITHUB_REPOSITORY}/actions/runs?branch=${branch_query}&event=pull_request&status=${status}&per_page=100" --paginate \
                 | jq -r \
                     --arg head_repo "${HEAD_REPO}" \
-                    --arg head_sha "${HEAD_SHA}" \
-                    --arg run_created_at "${run_created_at}" \
+                    --arg exclude_head_sha "${exclude_head_sha}" \
+                    --arg cutoff_at "${cutoff_at}" \
+                    --arg event_action "${EVENT_ACTION}" \
                     --argjson pr_number "${PR_NUMBER}" \
-                    '.workflow_runs[] | select(.head_repository.full_name == $head_repo and .head_sha != $head_sha and .created_at != null and .created_at <= $run_created_at and ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr_number))) | .id'
+                    --argjson revoke_all_labeled "${revoke_all_labeled}" \
+                    --argjson revoked_paths "${revoked_paths}" \
+                    --argjson open_sibling_prs "${open_sibling_prs}" \
+                    --argjson open_sibling_shas "${open_sibling_shas}" \
+                    '.workflow_runs[]
+                    | . as $run
+                    | select(
+                        .head_repository.full_name == $head_repo
+                        and ($exclude_head_sha == "" or .head_sha != $exclude_head_sha)
+                        and .created_at != null
+                        and .created_at <= $cutoff_at
+                        and (
+                          (
+                            ((.pull_requests // []) | length) == 0
+                            and (($open_sibling_shas | index($run.head_sha)) == null)
+                          )
+                          or (
+                            any(.pull_requests // [] | .[]; .number == $pr_number)
+                            and all(.pull_requests // [] | .[]; .number as $num | ($open_sibling_prs | index($num)) == null)
+                          )
+                        )
+                        and (
+                          if $event_action == "unlabeled" then
+                            $revoke_all_labeled or (($revoked_paths | index($run.path)) != null)
+                          else
+                            true
+                          end
+                        )
+                      )
+                    | "\(.id)\t\(.path)"'
             done | sort -u
           )"
+          if [[ -n "${runs}" && ( "${EVENT_ACTION}" == "closed" || "${EVENT_ACTION}" == "unlabeled" ) ]]; then
+            recheck_body="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+            recheck_state="$(jq -r '.state' <<< "${recheck_body}")"
+            recheck_head="$(jq -r '.head.sha' <<< "${recheck_body}")"
+            if [[ "${EVENT_ACTION}" == "closed" ]]; then
+              if [[ "${recheck_state}" != "closed" ]]; then
+                echo "Pull request #${PR_NUMBER} is now ${recheck_state}; aborting closed cancellation."
+                exit 0
+              fi
+            else
+              if [[ "${recheck_state}" != "open" || "${recheck_head}" != "${HEAD_SHA}" ]]; then
+                echo "Pull request #${PR_NUMBER} is now ${recheck_state} at ${recheck_head}; aborting unlabeled cancellation."
+                exit 0
+              fi
+              recheck_labels="$(jq -c '[.labels[]?.name]' <<< "${recheck_body}")"
+              compute_unlabeled_revocation "${recheck_labels}"
+              if [[ "${revoke_all_labeled}" == "false" && "${revoked_paths}" == "[]" ]]; then
+                echo "Pull request #${PR_NUMBER} labels were restored before cancellation; aborting."
+                exit 0
+              fi
+              if [[ "${revoke_all_labeled}" == "false" ]]; then
+                filtered_runs=""
+                while IFS=$'\t' read -r run_id run_path; do
+                  [[ -n "${run_id}" ]] || continue
+                  if jq -e --arg path "${run_path}" 'index($path) != null' <<< "${revoked_paths}" >/dev/null; then
+                    filtered_runs+="${run_id}"$'\t'"${run_path}"$'\n'
+                  fi
+                done <<< "${runs}"
+                runs="${filtered_runs}"
+              fi
+            fi
+          fi
           failed=0
-          while IFS= read -r run; do
+          while IFS=$'\t' read -r run _run_path; do
             [[ -n "${run}" ]] || continue
-            echo "Cancelling run ${run} of a superseded head"
+            echo "Cancelling run ${run} (${EVENT_ACTION})"
             if err="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/cancel" 2>&1)"; then
               continue
             fi

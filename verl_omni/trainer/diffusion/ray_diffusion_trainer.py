@@ -89,6 +89,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import (
@@ -491,6 +492,7 @@ class BaseRayDiffusionTrainer(ABC):
             drop_last=True,
             collate_fn=collate_fn,
             sampler=train_sampler,
+            generator=determinism_generator(self.config),
         )
 
         val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
@@ -504,6 +506,7 @@ class BaseRayDiffusionTrainer(ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=collate_fn,
+            generator=determinism_generator(self.config),
         )
 
         assert len(self.train_dataloader) >= 1, "Train dataloader is empty!"
@@ -1347,12 +1350,13 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
@@ -1782,12 +1786,13 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
@@ -2710,12 +2715,13 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
