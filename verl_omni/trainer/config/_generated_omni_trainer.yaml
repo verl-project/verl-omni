@@ -1095,6 +1095,7 @@ trainer:
         path: null
         name: null
       sampler_kwargs: {}
+    log_val_audio: false
     watchdog:
       enabled: false
       window_size: 3
