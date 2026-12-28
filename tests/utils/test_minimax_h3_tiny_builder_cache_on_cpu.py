@@ -138,5 +138,19 @@ def test_offline_publish_updates_in_place_only_a_directory_this_builder_owns(
     builder.ensure_tiny_minimax_h3_checkpoint(str(output), offline=True)
 
     assert len(calls) == 1
-    assert calls[0]["allow_in_place_update"] is in_place
+    assert calls[0]["allow_in_place_update"]() is in_place
     assert calls[0]["force"] is False
+
+
+def test_offline_publish_rechecks_ownership_at_publication_time(monkeypatch, tmp_path, builder):
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "tiny_checkpoint.json").write_text('{"format_version": 6}')
+    calls = []
+    monkeypatch.setattr(
+        builder, "publish_checkpoint_atomically", lambda output_dir, populate, **kwargs: calls.append(kwargs)
+    )
+    builder.ensure_tiny_minimax_h3_checkpoint(str(output), offline=True)
+    (output / "tiny_checkpoint.json").write_text("replaced by someone else while staging")
+
+    assert calls[0]["allow_in_place_update"]() is False

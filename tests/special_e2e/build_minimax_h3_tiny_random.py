@@ -783,7 +783,7 @@ def ensure_tiny_minimax_h3_checkpoint(
         _populate,
         is_complete=lambda path: _checkpoint_is_complete(path, offline=offline),
         force=not skip_if_exists,
-        allow_in_place_update=not (offline and skip_if_exists)
+        allow_in_place_update=lambda: not (offline and skip_if_exists)
         or _is_builder_checkpoint_metadata(output / "tiny_checkpoint.json"),
         publish_last=("FL2VA/model_index.json", "Ref2VA/model_index.json", "tiny_checkpoint.json"),
     )

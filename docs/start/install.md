@@ -61,6 +61,8 @@ uv pip install -e ".[gpu]" --torch-backend=auto
 
 In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"` and use `--torch-backend=cu130` instead of `auto`.
 
+`vllm==0.35.0` pins `torchaudio==2.11.1`, which PyPI carries while PyTorch's `cu130` index stops at `2.11.0+cu130`; with `--torch-backend=cu130`, let uv fall back to PyPI (`--extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match`) or the install fails to resolve. vLLM 0.35.0 also pulls `flashinfer-python==0.7.6.post1`, whose first-run JIT compilation on 30B-class MoE models can exceed vLLM-Omni's default `stage_init_timeout=300`; pass `+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800` for a cold start.
+
 > **Use uv, not pip.** If `pip install` fails with `ResolutionImpossible` ("Cannot install verl-omni ... conflicting dependencies"), rerun the command with `uv pip install` — pip cannot reconcile the core `verl`/`vllm-omni` pins against this repo's ranges, while uv applies the `[tool.uv] override-dependencies` in `pyproject.toml`.
 
 ### Extras
