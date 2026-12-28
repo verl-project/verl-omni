@@ -77,6 +77,33 @@ def test_tq_conversion_forwards_field_projection_and_unpacks_extra_fields(monkey
     assert data.non_tensor_batch["reward_extra_info"].tolist() == [{"ocr": 0.25}, {"ocr": 0.75}]
 
 
+def test_audio_projection_restores_variable_length_waveforms_in_prompt_order(monkeypatch):
+    named = "media_artifact__audio"
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["second_0_0", "first_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0, "audio_alias": True}],
+    )
+    wave = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    stored = {"first_0_0": {named: wave[:, :2]}, "second_0_0": {named: wave, "audio": -wave}}
+
+    def read(keys, partition_id, select_fields):
+        return {field: torch.nested.as_nested_tensor([stored[k][field] for k in keys]) for field in select_fields}
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", read)
+    padded = torch.nn.functional.pad(wave[:, :2], (0, 2))
+    data = tq_utils.diffusion_tq_batch_to_dataproto(meta, select_fields=["audio", named])
+    torch.testing.assert_close(data.batch["audio"], torch.stack([padded, -wave]))
+    torch.testing.assert_close(data.batch[named], torch.stack([padded, wave]))
+    meta.tags[0]["audio_alias"] = True
+    data = tq_utils.diffusion_tq_batch_to_dataproto(meta, select_fields=["audio"])
+    assert set(data.batch.keys()) == {"audio"}
+    torch.testing.assert_close(data.batch["audio"], torch.stack([padded, wave]))
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda **kwargs: {})
+    with pytest.raises(ValueError, match="Missing aliased audio"):
+        tq_utils.diffusion_tq_batch_to_dataproto(meta)
+
+
 def test_canonicalize_orders_rows_prompt_major_and_keeps_tag_alignment():
     meta = KVBatchMeta(
         partition_id="train",

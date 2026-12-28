@@ -358,6 +358,17 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
         raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
 
 
+def _validate_tq_audio_deduplication(config: Any) -> None:
+    enabled = _select(config, "trainer.v1.deduplicate_tq_audio", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("trainer.v1.deduplicate_tq_audio must be a boolean")
+    if not enabled or not _select(config, "trainer.v1.worker_side_trajectory", False):
+        return
+    fields = _select(config, "actor_rollout_ref.model.trajectory_fields")
+    if "audio" in _select(fields, "required", []) or "audio" in _select(fields, "optional", []):
+        raise ValueError("Worker-side reads of audio require trainer.v1.deduplicate_tq_audio=false")
+
+
 def _instantiate_algorithm_config(config: Any) -> None:
     """Build ``algorithm`` so its dataclass ``__post_init__`` runs before Ray.
 
@@ -556,6 +567,8 @@ def validate_config(config: Any) -> None:
     _validate_omni_colocate_async(config)
 
     _validate_diffusion_colocate_async(config)
+
+    _validate_tq_audio_deduplication(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):
         strategy = _select(config, "actor_rollout_ref.actor.strategy")

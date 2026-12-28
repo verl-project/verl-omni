@@ -155,6 +155,7 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
         )
 
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    waveforms = torch.tensor([[[0.1, -0.1]], [[0.2, -0.2]]])
     outputs = []
     for session, value in enumerate((41, 179)):
         latent = MediaArtifact(
@@ -162,8 +163,11 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
             torch.full((16, 2, 2), float(value)),
             context=f"request={finished}, session={session}",
         )
-        fields = artifact_fields({"image_latent": latent}, "image_latent", None)
+        audio = MediaArtifact(MediaSpec("audio", "decoded", "CT", sample_rate=24000), waveforms[session])
+        fields = artifact_fields({"image_latent": latent, "audio": audio}, "image_latent")
         fields.update(
+            audio=audio.data,
+            audio_sample_rate=audio.spec.sample_rate,
             global_steps=3 + session,
             reward_extra_info={"ocr": value / 255},
             rollout_retries=session,
@@ -189,16 +193,18 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
 
     with monkeypatch.context() as patch:
         patch.setattr(tq, "async_kv_batch_put", put_in_partition)
-        asyncio.run(
-            worker._write_trajectories_to_tq(
-                outputs,
-                uid=finished,
-                trajectory={"step": 3},
-                validate=False,
-                index=int(prompt_batch["index"][1]),
-                gen_batch_seq=int(prompt_batch["gen_batch_seq"][1]),
+        for output, deduplicate in zip(outputs, (True, False), strict=True):
+            worker._deduplicate_tq_audio = deduplicate
+            asyncio.run(
+                worker._write_trajectories_to_tq(
+                    [output],
+                    uid=finished,
+                    trajectory={"step": 3},
+                    validate=False,
+                    index=int(prompt_batch["index"][1]),
+                    gen_batch_seq=int(prompt_batch["gen_batch_seq"][1]),
+                )
             )
-        )
 
     checkpoint_dir = tmp_path / "transfer_queue"
     tq.save_checkpoint(checkpoint_dir, metadata={"global_steps": 3})
@@ -206,14 +212,18 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
     tq.load_checkpoint(checkpoint_dir)
     restored = tq.kv_list(partition_id)[partition_id]
     for session in range(2):
-        assert restored[f"{finished}_{session}_0"]["rollout_retries"] == session
-        assert restored[f"{finished}_{session}_0"]["rollout_retry_wait_s"] == session * 0.25
+        tag = restored[f"{finished}_{session}_0"]
+        assert tag.get("audio_alias", False) == (session == 0)
+        assert tag["rollout_retries"] == session
+        assert tag["rollout_retry_wait_s"] == session * 0.25
 
     submitted = []
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1ColocateAsync)
     trainer.trainer_mode = "colocate_async"
     trainer.global_steps = 4
-    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"seed": 7}}, "trainer": {}})
+    trainer.config = OmegaConf.create(
+        {"actor_rollout_ref": {"rollout": {"seed": 7}}, "trainer": {"v1": {"deduplicate_tq_audio": False}}}
+    )
     trainer._rollout_seed_step = None
     trainer._rollout_seed_next_index = 0
     trainer.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
@@ -235,6 +245,7 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
         keys = [f"{finished}_1_0", finished_trajectory]
         meta = KVBatchMeta(partition_id=partition_id, keys=keys, tags=[items[k] for k in keys])
         data = tq_utils.diffusion_tq_batch_to_dataproto(meta)
+        torch.testing.assert_close(data.batch["audio"], waveforms)
         assert data.non_tensor_batch["preview_artifact"].tolist() == [None, None]
         assert data.non_tensor_batch["min_global_steps"].tolist() == [3, 4]
         assert data.non_tensor_batch["max_global_steps"].tolist() == [3, 4]

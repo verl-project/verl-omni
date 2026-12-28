@@ -23,6 +23,16 @@ def _config(**trainer):
     return OmegaConf.create({"trainer": {"resume_mode": "disable", **trainer}})
 
 
+@pytest.mark.parametrize("field_list", ["required", "optional"])
+def test_worker_audio_requires_physical_column(field_list):
+    config = _config(v1={"deduplicate_tq_audio": True, "worker_side_trajectory": True})
+    config.actor_rollout_ref = {"model": {"trajectory_fields": {field_list: ["audio"]}}}
+    with pytest.raises(ValueError, match="deduplicate_tq_audio"):
+        validate_config(config)
+    config.trainer.v1.deduplicate_tq_audio = False
+    validate_config(config)
+
+
 def test_validate_config_rejects_unknown_resume_mode():
     with pytest.raises(ValueError, match="Available options"):
         validate_config(_config(resume_mode="resumee"))

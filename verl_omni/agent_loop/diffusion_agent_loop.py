@@ -146,6 +146,8 @@ class DiffusionAgentLoopWorker:
         reward_loop_worker_handles: Legacy reward actors, or named reward worker groups.
     """
 
+    _deduplicate_tq_audio: bool = False
+
     def __init__(
         self,
         config: DictConfig,
@@ -154,6 +156,7 @@ class DiffusionAgentLoopWorker:
         reward_loop_worker_handles: list[ray.actor.ActorHandle] | dict[str, tuple[ray.actor.ActorHandle, ...]] = None,
     ):
         self.config = config
+        self._deduplicate_tq_audio = OmegaConf.select(config, "trainer.v1.deduplicate_tq_audio", default=False)
         rollout_config = config.actor_rollout_ref.rollout
         model_config = config.actor_rollout_ref.model
         self.rollout_config: DiffusionRolloutConfig = omega_conf_to_dataclass(rollout_config)
