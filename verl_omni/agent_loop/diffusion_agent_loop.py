@@ -151,7 +151,9 @@ class DiffusionAgentLoopWorker:
         config: DictConfig,
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] | None = None,
-        reward_loop_worker_handles: list[ray.actor.ActorHandle] | dict[str, tuple[ray.actor.ActorHandle, ...]] = None,
+        reward_loop_worker_handles: list[ray.actor.ActorHandle]
+        | dict[str, tuple[ray.actor.ActorHandle, ...]]
+        | None = None,
     ):
         self.config = config
         rollout_config = config.actor_rollout_ref.rollout
@@ -165,7 +167,9 @@ class DiffusionAgentLoopWorker:
         self.dataset_cls = get_dataset_class(config.data)
         self.reward_loop_worker_handles = reward_loop_worker_handles
         self.async_reward_client = create_async_reward_client(
-            reward_loop_worker_handles, get_streaming_reward_config(config)
+            reward_loop_worker_handles,
+            get_streaming_reward_config(config),
+            scorers_by_group=config.get("reward", {}).get("_scorers_by_group"),
         )
 
         self.tokenizer = self.model_config.tokenizer

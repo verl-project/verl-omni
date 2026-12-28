@@ -15,12 +15,13 @@
 import asyncio
 import logging
 import os
+from copy import deepcopy
 from pprint import pprint
 
 import hydra
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.trainer.constants_ppo import (
     available_physical_cores,
     batch_invariant_requested,
@@ -190,15 +191,22 @@ class DiffusionTaskRunnerV1:
 
     def init_agent_loop_manager(self):
         from verl_omni.agent_loop import create_diffusion_agent_loop_manager
+        from verl_omni.workers.config.reward import get_streaming_reward_config
 
         manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
         create = create_diffusion_agent_loop_manager
         if manager_class_fqn:
             create = load_class_from_fqn(manager_class_fqn, "AgentLoopManager").create
+        handles = self.trainer.get_reward_handles()
+        agent_config = self.config
+        if isinstance(handles, dict) and get_streaming_reward_config(self.config).extra_fields_by_scorer:
+            agent_config = deepcopy(self.config)
+            with open_dict(agent_config.reward):
+                agent_config.reward["_scorers_by_group"] = self.trainer.reward_loop_manager.scorers_by_group
         self.agent_loop_manager = create(
-            config=self.config,
+            config=agent_config,
             llm_client=self.trainer.get_llm_client(),
-            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+            reward_loop_worker_handles=handles,
         )
 
     def _close_agent_loops(self):

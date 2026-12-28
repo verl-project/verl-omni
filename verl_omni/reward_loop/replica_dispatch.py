@@ -14,6 +14,7 @@
 """Phase-local dispatch across complete reward replicas."""
 
 import asyncio
+from collections.abc import Callable
 
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
@@ -26,12 +27,14 @@ async def dispatch_reward_groups(
     batch_sizes: dict[str, int],
     rpc_owners: dict | None = None,
     *,
+    project: Callable[[str, DataProto], DataProto] | None = None,
     preserve_scoring_error_on_cancel: bool = False,
 ) -> dict[str, list]:
     """Score groups, restore sample order and drain accepted RPCs before returning.
 
     Groups absent from ``batch_sizes`` retain static padded splitting. Other
     groups dispatch at most one microbatch per replica, replenishing on completion.
+    A projection may select fields for each RPC without changing sample order or count.
     Failure or caller cancellation stops new dispatch, but does not cancel an RPC.
     Media contract errors take precedence over other scoring errors. With
     ``preserve_scoring_error_on_cancel``, group the selected error with caller
@@ -67,6 +70,8 @@ async def dispatch_reward_groups(
                     stop = min(start + batch_sizes[name], len(data))
                     next_index[name] = stop
                     chunk = data[start:stop]
+                if project is not None:
+                    chunk = project(name, chunk)
                 owner = (rpc_owners or {}).get(name)
                 if owner is None:
                     result = await worker.compute_score_batch.remote(chunk)

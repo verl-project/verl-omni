@@ -77,6 +77,8 @@ async def _score(client, data):
         ({"extra_fields": ["audio", "audio"]}, True, "extra_fields"),
         ({"extra_fields": [1]}, True, "extra_fields"),
         ({"extra_fields": [["audio"]]}, True, "extra_fields"),
+        ({"extra_fields_by_scorer": {"jpeg": ["x", "x"]}}, True, "distinct"),
+        ({"extra_fields_by_scorer": {"typo": []}}, True, "unknown scorers.*typo"),
         ({"enabled": True}, False, "named reward.models"),
         ({}, True, None),
         ({"enabled": None}, True, None),
@@ -184,13 +186,14 @@ def test_custom_manager_and_scorer_config(monkeypatch, enabled, named, missing):
     manager = (
         object if missing == "diffusion_base" else type("CustomManager", (DiffusionAgentLoopManagerTQ,), overrides)
     )
-    config = _config(named=named, enabled=enabled)
+    config = _config(named=named, enabled=enabled, extra_fields_by_scorer={"jpeg": []})
     config.reward.reward_manager = {
         "name": "MultiVisualRewardManager",
         "source": "importlib",
         "module": {"path": "pkg://verl_omni.reward_loop.reward_manager"},
     }
     config.reward.scorers = {"jpeg": {**JPEG, "kwargs": {}}}
+    validate_config(config)
     OmegaConf.update(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", "custom.Manager")
     monkeypatch.setattr(main_diffusion_v1, "load_class_from_fqn", lambda *_: manager)
 
@@ -425,6 +428,49 @@ async def test_named_payload_projection_and_batch_parity(primary, preview, keys)
     else:
         assert await _score(client, data) == await manager.run_single(data)
     assert data.non_tensor_batch["tool_extra_fields"][0] is fields and "trajectory" in fields
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default", [None, ["custom"]])
+async def test_streaming_fields_follow_scorers_in_each_worker_group(default):
+    from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager
+
+    config = _config(extra_fields=default, extra_fields_by_scorer={"pixel": [], "latent": ["prompt_embeds"]})
+    config.reward.num_workers = 1
+    config.reward.reward_functions = {"pixel": {"model": "quality"}, "latent": {}, "other": {}}
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = config
+    manager.multi_reward_model_manager = SimpleNamespace(models=config.reward.models)
+    manager._reward_worker_groups = {}
+    manager._reward_worker_group_configs = {}
+    received = {}
+
+    async def score(name, data):
+        received[name] = set(data.non_tensor_batch["tool_extra_fields"][0])
+        return {"reward_score": 1.0}
+
+    for name, terms in {"quality": ["pixel"], "shared": ["latent", "other"]}.items():
+        workers = [_worker(lambda data, name=name: score(name, data))]
+        group = manager._copy_reward_config({term: config.reward.reward_functions[term] for term in terms})
+        manager._register_worker_group(name, workers, group)
+
+    media = dict(media_kind="video", fps=24, frame_interval=2, audio=torch.ones(1, 12), audio_sample_rate=16_000)
+    fields = dict(media, prompt_embeds=torch.ones(4), custom=7, all_latents=torch.ones(8))
+    data = DataProto.from_dict(
+        tensors={"responses": torch.zeros(1, 8, 3, 4, 4, dtype=torch.uint8)},
+        non_tensors={"tool_extra_fields": [fields]},
+    )
+    handles = manager.reward_loop_worker_handles
+    assert type(handles) is dict and all(type(group) is tuple for group in handles.values())
+    streaming = get_streaming_reward_config(config)
+    with pytest.raises(ValueError, match="reward terms"):
+        create_async_reward_client(handles, streaming)
+    client = create_async_reward_client(handles, streaming, scorers_by_group=manager.scorers_by_group)
+    assert (await _score(client, data))["reward_score"] == 2.0
+    assert received["quality"] == set(media)
+    assert received["shared"] == (set(fields) if default is None else set(fields) - {"all_latents"})
+    assert data.non_tensor_batch["tool_extra_fields"][0] is fields
     await client.close()
 
 

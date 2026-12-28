@@ -29,6 +29,9 @@ streaming:
   # Optional generated fields sent to named groups; media fields are always retained. Null keeps all.
   extra_fields: null
 
+  # Override extra_fields by reward term name. Each worker group receives the union of its terms' fields.
+  extra_fields_by_scorer: {}
+
 # custom reward function definition
 custom_reward_function:
   # The path to the file containing your customized reward function.

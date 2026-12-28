@@ -238,6 +238,11 @@ class OmniRewardLoopManager(RewardLoopManager):
             return {name: tuple(workers) for name, workers in self._reward_worker_groups.items()}
         return super().reward_loop_worker_handles
 
+    @property
+    def scorers_by_group(self) -> dict[str, tuple[str, ...]]:
+        """Return the reward terms sharing each group after replica placement."""
+        return {name: tuple(cfg.reward.reward_functions) for name, cfg in self._reward_worker_group_configs.items()}
+
     def get_native_scorer_stats(self) -> dict[str, list[dict[str, dict[str, int | float]]]]:
         """Query every reward worker explicitly, preserving group and worker identity."""
         groups = getattr(self, "_reward_worker_groups", {})

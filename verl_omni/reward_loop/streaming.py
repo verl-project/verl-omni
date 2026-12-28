@@ -15,7 +15,7 @@
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 
 import numpy as np
@@ -47,7 +47,10 @@ def merge_reward_outputs(outputs: list[dict]) -> dict:
 
 
 def create_async_reward_client(
-    handles: list | dict | None, config: StreamingRewardConfig
+    handles: list | dict | None,
+    config: StreamingRewardConfig,
+    *,
+    scorers_by_group: Mapping[str, Sequence[str]] | None = None,
 ) -> "AsyncRewardClient | None":
     """Route a sample to one legacy worker or one replica per named group."""
     if handles is None:
@@ -55,26 +58,42 @@ def create_async_reward_client(
     if isinstance(handles, list):
         return AsyncRewardClient(lambda data: random.choice(handles).compute_score.remote(data))
 
-    retained = None
-    if config.extra_fields is not None:
-        retained = {*config.extra_fields, *ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes"}
+    media_keys = {*ROLLOUT_MEDIA_METADATA_KEYS, "audio", "img_shapes", "fps", "frame_interval"}
+    default = None if config.extra_fields is None else media_keys.union(config.extra_fields)
+    group_fields = {}
+    if config.extra_fields_by_scorer:
+        for name in handles:
+            terms = (scorers_by_group or {}).get(name)
+            if not terms:
+                raise ValueError(f"Scorer-specific fields require reward terms for worker group {name!r}")
+            selections = [config.extra_fields_by_scorer.get(term, config.extra_fields) for term in terms]
+            group_fields[name] = None if None in selections else media_keys.union(*selections)
+
+    def project_group(name, data):
+        return _project_extra_fields(data, group_fields[name])
 
     async def score(data):
         if len(data) != 1:
             raise ValueError(f"Streaming rewards require one sample, got {len(data)}")
-        if retained is not None and "tool_extra_fields" in data.non_tensor_batch:
-            fields = data.non_tensor_batch["tool_extra_fields"][0]
-            projected = {k: v for k, v in fields.items() if k in retained or k.startswith(ARTIFACT_PREFIX)}
-            data = DataProto(
-                batch=data.batch,
-                non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array([projected], dtype=object)},
-                meta_info=data.meta_info,
-            )
+        if not group_fields and default is not None:
+            data = _project_extra_fields(data, default)
         selected = {name: (random.choice(workers),) for name, workers in handles.items()}
-        outputs = await dispatch_reward_groups(data, selected, {})
+        outputs = await dispatch_reward_groups(data, selected, {}, project=project_group if group_fields else None)
         return merge_reward_outputs([values[0] for values in outputs.values()])
 
     return AsyncRewardClient(score, config)
+
+
+def _project_extra_fields(data: DataProto, retained: set[str] | None) -> DataProto:
+    if retained is None or "tool_extra_fields" not in data.non_tensor_batch:
+        return data
+    fields = data.non_tensor_batch["tool_extra_fields"][0]
+    projected = {k: v for k, v in fields.items() if k in retained or k.startswith(ARTIFACT_PREFIX)}
+    return DataProto(
+        batch=data.batch,
+        non_tensor_batch={**data.non_tensor_batch, "tool_extra_fields": np.array([projected], dtype=object)},
+        meta_info=data.meta_info,
+    )
 
 
 class AsyncRewardClient:
