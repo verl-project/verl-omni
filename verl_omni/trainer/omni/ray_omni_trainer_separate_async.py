@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
+"""Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass.
+
+Whenever the verl pin moves, re-diff ``_old_log_prob_weight_context`` and ``_setup``
+against the pinned ``PPOTrainerSeparateAsync._compute_old_log_prob`` and ``_setup``, respectively.
+"""
 
 from __future__ import annotations
 
@@ -99,6 +103,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
 
     @contextmanager
     def _old_log_prob_weight_context(self) -> Iterator[None]:
+        """Mirror the snapshot sequence in pinned verl's PPOTrainerSeparateAsync._compute_old_log_prob."""
         snapshot_id = self.local_trigger_step
         if snapshot_id == 0:
             if self.parameter_sync_step <= 1:
@@ -109,6 +114,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             try:
                 yield
             except BaseException:
+                # DIFF vs upstream: clear CPU slot 0 so a failed first step leaves no stale snapshot.
                 self.actor_rollout_wg.clear_cpu_model(0)
                 raise
             return
@@ -118,6 +124,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             self.actor_rollout_wg.restore_model_from_cpu(0)
             yield
         finally:
+            # DIFF vs upstream: restore live weights even on failure. Clear the CPU backup only if restore succeeds.
             self.actor_rollout_wg.restore_model_from_cpu(snapshot_id)
             self.actor_rollout_wg.clear_cpu_model(snapshot_id)
 

@@ -13,9 +13,10 @@
 # limitations under the License.
 """Base class of the omni v1 trainers (``omni_sync``/``omni_separate_async``).
 
-``PPOTrainer._setup`` exposes no rendezvous-port hook; ``_setup`` below is a faithful
-copy of the pinned verl body with local changes DIFF-marked — re-diff it
-against the verl pin whenever the pin moves.
+``PPOTrainer._setup`` exposes no rendezvous-port hook. Whenever the verl pin moves,
+re-diff all faithful copies against the pinned ``PPOTrainer`` methods:
+``_compute_old_log_prob``, ``_init_resource_pool_mgr``, ``_setup``, and ``_step_once``.
+Local changes are DIFF-marked.
 """
 
 from __future__ import annotations
@@ -315,6 +316,9 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
 
     def _compute_old_log_prob(self, batch: Any, metrics: dict[str, Any]) -> Any:
         """Compute old log probabilities and rollout diagnostics from one queue read."""
+        # Faithful copy of pinned verl's PPOTrainer._compute_old_log_prob for generated FSDP Omni
+        # with calculate_log_probs=true and bypass_mode=false.
+        # DIFF vs upstream: delegate bypass and calculate_log_probs=false to super() instead of inlining bypass.
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_mode = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
         if bypass_mode or not bool(self.config.actor_rollout_ref.rollout.get("calculate_log_probs", False)):
@@ -327,10 +331,12 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
+        # DIFF vs upstream: SeparateAsync wraps computation and length validation in CPU snapshot save/restore.
         with self._old_log_prob_weight_context():
             output = self.actor_rollout_wg.compute_log_prob(batch)
             assert len(output) == len(batch)
 
+        # DIFF vs upstream: calculate_log_probs is already true, so always fetch all five fields.
         data = tq.kv_batch_get(
             keys=batch.keys,
             partition_id=batch.partition_id,
@@ -352,7 +358,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         )
         metrics["actor/entropy"] = entropy_agg.detach().item()
         metrics.update(calculate_debug_metrics(data))
-        # DIFF vs upstream: emit shared rollout_corr/* metrics from the same batch.
+        # DIFF vs upstream: emit shared rollout_corr/* metrics from the same padded batch.
         metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
         return batch
 

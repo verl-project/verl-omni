@@ -99,7 +99,8 @@ and `bypass_mode=false`, they log `rollout_corr/*` by default, even without an
 The metrics include `kl`, `k3_kl`, the PPL family, `chi2_*`, `logprob_abs_diff_mean`,
 and `logprob_abs_diff_max`. Omni V1 uses `response_mask` to exclude padding.
 Diffusion also groups the mean absolute difference by denoising timestep in
-`rollout_corr/logprob_abs_diff/ts_{t}`.
+`rollout_corr/logprob_abs_diff/ts_{t}`. Each sample draws a random SDE window,
+so the aggregate hides how strongly the difference depends on the timestep.
 
 For diffusion, matched attention backends typically show bf16 noise with mean |Δlogp| in the 1e-5 range;
 guidance scale and later denoising steps amplify it. Values orders of magnitude above that indicate a
