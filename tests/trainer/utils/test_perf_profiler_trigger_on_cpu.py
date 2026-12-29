@@ -29,10 +29,10 @@ from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig, OmegaConf
 
 import verl_omni
-from verl_omni.trainer import perf_profiler_trigger
 from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.trainer.perf_profiler_trigger import (
+from verl_omni.trainer.utils import perf_profiler_trigger
+from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTrigger,
     PerfProfilerTriggerController,
     build_perf_profiler_controller,

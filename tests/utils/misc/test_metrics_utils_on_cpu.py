@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for ``verl_omni.utils.metrics_utils``."""
+"""CPU tests for ``verl_omni.utils.misc.metrics_utils``."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from verl_omni.utils.metrics_utils import AgenticRewardMetrics, GroupedMetricMean
+from verl_omni.utils.misc.metrics_utils import AgenticRewardMetrics, GroupedMetricMean
 
 
 def test_grouped_metric_mean_without_attribute_returns_overall_weighted_mean():

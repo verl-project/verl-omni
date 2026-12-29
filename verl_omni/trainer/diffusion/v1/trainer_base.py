@@ -102,13 +102,13 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
-from verl_omni.trainer.perf_profiler_trigger import (
+from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
     build_perf_profiler_controller,
 )
-from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.trainer.utils.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.distributed.determinism import determinism_generator
 from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
 from verl_omni.utils.logger.tracking import batch_items, validate_audio_batch

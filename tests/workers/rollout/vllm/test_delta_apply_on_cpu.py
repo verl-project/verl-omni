@@ -513,7 +513,7 @@ def test_omni_delta_sharded_registers_flattening_engine(monkeypatch):
     here: the parent class is what needs cupy, not the suffix loop."""
     from verl.checkpoint_engine import CheckpointEngineRegistry, DeltaShardedCheckpointEngine
 
-    from verl_omni.workers.checkpoint_engine import _flatten_flush_stream
+    from verl_omni.checkpoint_engine.omni import _flatten_flush_stream
 
     flushes = [
         ([(SPEC_NAME, torch.zeros(1)), (VALUES_NAME, torch.zeros(1))], True),

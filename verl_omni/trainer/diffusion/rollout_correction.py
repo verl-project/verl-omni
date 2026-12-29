@@ -29,10 +29,10 @@ import torch
 from verl import DataProto
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
 
-from verl_omni.trainer.rollout_consistency import (
+from verl_omni.trainer.utils.rollout_consistency import (
     compute_rollout_corr_metrics_from_batch as _compute_rollout_corr_metrics_from_batch,
 )
-from verl_omni.trainer.rollout_consistency import (
+from verl_omni.trainer.utils.rollout_consistency import (
     compute_rollout_corr_metrics_from_logprobs as _compute_rollout_corr_metrics_from_logprobs,
 )
 

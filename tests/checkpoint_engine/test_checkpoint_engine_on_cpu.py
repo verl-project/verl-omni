@@ -25,7 +25,7 @@ import pytest
 from verl.checkpoint_engine import base as checkpoint_engine
 from verl.workers.config.rollout import CheckpointEngineConfig
 
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager
+from verl_omni.checkpoint_engine import OmniCheckpointEngineManager
 
 
 @pytest.mark.parametrize(

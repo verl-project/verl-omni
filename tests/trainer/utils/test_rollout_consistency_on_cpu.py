@@ -29,7 +29,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 from verl_omni.trainer.diffusion.rollout_correction import (
     compute_rollout_corr_metrics_from_logprobs as diffusion_metrics,
 )
-from verl_omni.trainer.rollout_consistency import (
+from verl_omni.trainer.utils.rollout_consistency import (
     compute_rollout_corr_metrics_from_batch,
     compute_rollout_corr_metrics_from_logprobs,
 )

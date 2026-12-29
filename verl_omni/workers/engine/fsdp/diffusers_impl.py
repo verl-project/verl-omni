@@ -74,10 +74,10 @@ from verl_omni.pipelines.utils import (
     prepare_model_inputs,
     prepare_noisy_latents,
 )
-from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
+from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync

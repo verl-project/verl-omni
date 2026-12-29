@@ -18,7 +18,7 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pytest
 
-from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog
+from verl_omni.trainer.utils.training_watchdog import TrainingWatchdog, build_training_watchdog
 
 
 def _reward(*, zero=1.0, std=0.0, group=2.0, grad=0.0):

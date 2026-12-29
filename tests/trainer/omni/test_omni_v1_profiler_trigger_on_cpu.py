@@ -28,7 +28,7 @@ from verl.utils.profiler.config import TorchProfilerToolConfig
 from verl_omni.trainer import main_omni
 from verl_omni.trainer.omni import trainer_base
 from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
-from verl_omni.trainer.perf_profiler_trigger import select_target_configs
+from verl_omni.trainer.utils.perf_profiler_trigger import select_target_configs
 
 
 def _config(*options: str, name: str = "omni_trainer") -> DictConfig:

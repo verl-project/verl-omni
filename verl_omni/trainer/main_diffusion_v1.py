@@ -32,7 +32,7 @@ from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.misc.import_utils import load_class_from_fqn
 
 from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.distributed.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,

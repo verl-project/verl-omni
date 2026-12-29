@@ -20,7 +20,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from verl_omni.utils.lm_head import (
+from verl_omni.trainer.omni.lm_head import (
     _discover_weight_map,
     _filter_head_keys,
     load_lm_head_weight,

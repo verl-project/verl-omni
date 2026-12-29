@@ -46,7 +46,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
 )
-from verl_omni.trainer.perf_profiler_trigger import is_perf_profiler_trigger_enabled
+from verl_omni.trainer.utils.perf_profiler_trigger import is_perf_profiler_trigger_enabled
 from verl_omni.utils.distributed.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,

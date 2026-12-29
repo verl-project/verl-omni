@@ -76,8 +76,8 @@ def _entrypoint_stubs():
             use_composite_policy_gradient=lambda config: False,
             validate_separate_config=lambda config: None,
         ),
-        "verl_omni.utils.diffusion_attention": _module(
-            "verl_omni.utils.diffusion_attention", validate_attention_consistency=lambda config: None
+        "verl_omni.trainer.utils.diffusion_attention": _module(
+            "verl_omni.trainer.utils.diffusion_attention", validate_attention_consistency=lambda config: None
         ),
         "verl_omni.utils.misc.fs": _module(
             "verl_omni.utils.misc.fs", resolve_model_local_dir=lambda *args, **kwargs: ""

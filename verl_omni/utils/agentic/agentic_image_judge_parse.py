@@ -37,7 +37,7 @@ _AESTHETICS_KEYS = (
     "appeal",
 )
 
-_AGENTIC_DATA_DIR = Path(__file__).resolve().parent / "agentic"
+_AGENTIC_DATA_DIR = Path(__file__).resolve().parent
 
 
 def _load_judge_questions() -> tuple[dict[str, str], dict[str, str]]:

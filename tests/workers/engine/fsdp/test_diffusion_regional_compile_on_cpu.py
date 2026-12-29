@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
+from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repeated_blocks
 
 
 class _RegionalCompileModel(torch.nn.Module):
@@ -45,7 +45,7 @@ def _engine_config(*, strategy: str = "fsdp2", sp_size: int = 1):
 def eager_boundary_calls(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        "verl_omni.utils.diffusion_compile._keep_varlen_attention_metadata_eager",
+        "verl_omni.workers.engine.fsdp.diffusion_compile._keep_varlen_attention_metadata_eager",
         lambda: calls.append(True),
     )
     return calls

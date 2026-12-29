@@ -35,7 +35,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
 )
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.utils.distributed.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,

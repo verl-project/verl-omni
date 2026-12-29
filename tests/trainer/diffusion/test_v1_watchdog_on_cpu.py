@@ -70,7 +70,7 @@ def test_watchdog_default_does_not_construct_or_change_metrics(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("disabled watchdog must not be constructed")
 
-    monkeypatch.setattr("verl_omni.trainer.training_watchdog.TrainingWatchdog", forbidden)
+    monkeypatch.setattr("verl_omni.trainer.utils.training_watchdog.TrainingWatchdog", forbidden)
     trainer = _trainer(monkeypatch)
     metrics = {"actor/grad_norm": 0.0, "actor/ratio_mean": 10.0}
     trainer._report_training_watchdog(metrics)
