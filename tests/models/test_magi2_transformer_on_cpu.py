@@ -70,6 +70,13 @@ def test_flagship_checkpoint_layout_on_meta() -> None:
     assert set(magi2_lora_targets()) <= {name.removesuffix(".weight") for name in state if name.endswith(".weight")}
 
 
+def test_packed_metadata_cannot_drop_a_valid_token() -> None:
+    model = Magi2ForTraining(_small_architecture())
+    x, text, coords, modality, time, valid = _sample(torch.device("cpu"))
+    with pytest.raises(ValueError, match="valid rows"):
+        model(x, text, coords[: valid - 1], modality[: valid - 1], time, valid)
+
+
 def _dense_sink_oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
     ratio = q.size(1) // k.size(1)
     k = k.repeat_interleave(ratio, dim=1)

@@ -349,8 +349,8 @@ class Magi2ForTraining(NonDiffusersModelBase):
         for text position, three spatial/temporal coordinates, grid shape and
         reference grid shape. text has one feature row per valid text token.
         """
-        if not 0 < valid <= x.shape[0]:
-            raise ValueError("MAGI-2 forward requires at least one valid token")
+        if not 0 < valid <= min(x.size(0), coords.size(0), modality.size(0), time_features.size(0)):
+            raise ValueError("MAGI-2 requires x, coords, modality and time_features to cover all valid rows")
         order = _ModalityOrder.from_labels(modality[:valid])
         _, _, text_rows = order.counts
         if text.shape[0] != text_rows:
