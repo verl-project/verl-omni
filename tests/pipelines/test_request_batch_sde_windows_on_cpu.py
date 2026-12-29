@@ -14,9 +14,11 @@
 
 """CPU tests for per-sample SDE window sampling under request packing."""
 
+from types import SimpleNamespace
+
 import torch
 
-from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows
+from verl_omni.pipelines.request_batch import make_rollout_generators, sample_per_sample_sde_windows
 
 
 def _advanced_generator(seed: int, latent_numel: int = 8) -> torch.Generator:
@@ -49,3 +51,31 @@ def test_per_sample_sde_windows_match_serial_and_ignore_pack_order():
         device="cpu",
     )
     assert packed == [serial[i] for i in packed_order]
+
+
+def test_group_streams():
+    requests = [SimpleNamespace(extra_args={"initial_seed": seed, "sde_window_seed": 0}) for seed in (23, 42, 23)]
+    batch = SimpleNamespace(sampling_params_list=requests)
+    actions = [torch.Generator().manual_seed(seed) for seed in (1, 2, 3)]
+    states = [action.get_state() for action in actions]
+    latents, windows, device = make_rollout_generators(batch, generator=actions, device="cpu")
+    assert device == "cpu"
+    assert [latent.initial_seed() for latent in latents] == [23, 42, 23]
+    assert windows[0].initial_seed() == windows[2].initial_seed() != windows[1].initial_seed()
+    for latent, window in zip(latents, windows, strict=True):
+        assert not torch.equal(latent.get_state(), window.get_state())
+    torch.randn(123, generator=latents[0])
+    assert torch.equal(windows[0].get_state(), windows[2].get_state())
+    torch.randint(0, 10, (1,), generator=windows[1])
+    assert all(torch.equal(action.get_state(), state) for action, state in zip(actions, states, strict=True))
+
+
+def test_default_streams():
+    sample = SimpleNamespace(extra_args={})
+    batch = SimpleNamespace(sampling_params_list=[sample])
+    actions = [torch.Generator().manual_seed(1)]
+    latents, windows, device = make_rollout_generators(batch, generator=actions, device="cpu")
+    assert latents is windows is actions and device == "cpu"
+    sample.extra_args.update(sde_window_seed=7, global_steps=3)
+    latents, windows, device = make_rollout_generators(batch, generator=actions, device="cpu")
+    assert latents is actions and windows.initial_seed() == 9 and device == "cpu"
