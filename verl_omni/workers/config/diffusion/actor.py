@@ -59,7 +59,15 @@ class DiffusionLossConfig(BaseConfig):
     art_guidance_gain: float = 1.0
     art_mask_threshold: float = 1e-5
     art_reference_noise_level: float = 0.8
-    # OmniNFT-only modality weights and reference regularization coefficients.
+    # PDMD critic steps per student update, each with fresh noise.
+    pdmd_critic_steps: int = 5
+    # Learning rate of the separate fake-score adapter.
+    pdmd_fake_score_lr: float = 1e-5
+    # Stabilizer for projecting onto the student-critic residual.
+    pdmd_projection_eps: float = 1e-8
+    # Per-modality loss cap before weighting.
+    pdmd_loss_clamp: float = 5.0
+    # OmniNFT and PDMD modality weights.
     video_weight: float = 1.0
     audio_weight: float = 1.0
     video_ref_kl_coef: float = 0.0
@@ -80,6 +88,7 @@ class DiffusionLossConfig(BaseConfig):
             "dpo",
             "dmd2",
             "tdm",
+            "pdmd",
             "dance_grpo",
             "dual_grpo",
             "distill_kl",
@@ -108,7 +117,24 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        if self.loss_mode == "pdmd":
+            self._validate_pdmd()
         self._validate_art()
+
+    def _validate_pdmd(self) -> None:
+        if type(self.pdmd_critic_steps) is not int or self.pdmd_critic_steps < 1:
+            raise ValueError("pdmd_critic_steps must be a positive integer.")
+        for key in (
+            "pdmd_fake_score_lr",
+            "pdmd_projection_eps",
+            "pdmd_loss_clamp",
+            "adaptive_weight_min",
+            "video_weight",
+            "audio_weight",
+        ):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be finite and positive.")
 
     def _validate_art(self) -> None:
         if self.art_guidance_gain <= 0:
