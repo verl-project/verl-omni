@@ -39,23 +39,12 @@ because `validate-structure` forbids `test_*.py` under those directories. No fil
 (e.g. `enabled_gpu_count()` from `tests/utils/gpu_test_topology.py`). Keep GPU tests beside the CPU tests and let
 the filename keep them out of the CPU job.
 
-## CPU test signal and runtime invariants (review conventions)
+## CPU test quality and runtime budget (review conventions)
 
-Authoritative policy:
-[`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`](../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget).
-These are not yet automated hooks, so enforce them when writing or editing `*_on_cpu.py`:
-
-- **Contracts over boilerplate:** Test public contracts and meaningful branches only.
-  Do not test plain dataclass default values, exhaustive per-field invalid-type/boundary
-  matrices (`None`/`""`/`0`/`-1`), mock-to-mock glue assertions, or high-dimensional
-  Cartesian `@pytest.mark.parametrize` grids (use representative or pairwise cases).
-- **Latency red line:** Target **< 0.5 s** per CPU test case; refactor or explicitly
-  justify any case **> 3 s** (`--timeout=300` is a hang kill-switch, not a budget).
-- **No cold-start subprocess sprawl:** Do not use `subprocess`/`Popen`/`bash` in
-  `*_on_cpu.py` to cold-start Python for config or recipe checks — validate in-process
-  with Hydra `compose`. Never stack `@pytest.mark.parametrize` on subprocess cold
-  starts; reserve rare non-parametrized subprocesses strictly for genuine CLI
-  entrypoints or import-isolation checks.
-- **Reuse before creating:** Extend existing `tests/<module>/test_*_on_cpu.py` files
-  and share lightweight/tiny fixtures (module-scoped when read-only) instead of
-  creating duplicate test files or rebuilding synthetic models for small changes.
+These are review conventions rather than automated hooks; apply them whenever
+writing or editing `*_on_cpu.py`. Follow the authoritative policy and runtime
+thresholds in
+[`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`](../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget)
+— contract-focused assertions without boilerplate or Cartesian matrices, the
+per-test latency budget, in-process Hydra composition without parametrized
+subprocess cold starts, and reusing existing `*_on_cpu.py` files and fixtures.

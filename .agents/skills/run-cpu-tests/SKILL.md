@@ -48,10 +48,9 @@ object.__setattr__(cfg, "algorithm", "dpo")
 ([config.md](../../rules/config.md)). Reaching for this where plain construction
 works is a review comment.
 
-**Hydra config and recipe checks** — compose YAML in-process instead of spawning
-`subprocess`/`Popen`/`bash` cold-start Python processes in `*_on_cpu.py` (never
-stack `@pytest.mark.parametrize` on subprocesses; reserve rare non-parametrized
-subprocesses strictly for CLI entrypoints or import isolation):
+**Hydra config and recipe checks** — compose YAML in-process rather than spawning
+subprocess cold starts (policy in
+`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`):
 
 ```python
 from hydra import compose, initialize_config_dir
@@ -62,21 +61,22 @@ with initialize_config_dir(config_dir=str(config_dir), version_base=None):
 
 **Mocks, fixtures, and assertions** — mock external boundaries (model weights,
 I/O, services) and assert observable contract behavior rather than mock-to-mock
-wiring. Extend an existing `test_*_on_cpu.py` with representative/pairwise
-`@pytest.mark.parametrize` cases and module-scoped read-only tiny fixtures instead
-of rebuilding synthetic models per test (full anti-bloat rules:
-[testing.md](../../rules/testing.md)). `TensorDict` batches usually carry metadata,
-not pixels (`TensorDict({}, batch_size=2)` plus the fields under test). Use
+wiring. Extend existing `test_*_on_cpu.py` files and share module-scoped
+read-only tiny fixtures
+(`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`).
+`TensorDict` batches usually carry metadata, not pixels
+(`TensorDict({}, batch_size=2)` plus the fields under test). Use
 `torch.testing.assert_close(a, b, rtol=..., atol=...)` for tensors and
 `pytest.approx` for scalars — never `.equal()` on floats.
 
 ## Before opening a PR
 
-Check per-test latency on touched files with `--durations=10` against the `< 0.5 s`
-target and `> 3 s` refactor-or-justify threshold ([testing.md](../../rules/testing.md)):
+Report all per-test durations on touched files and check them against the
+latency budget in
+`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`:
 
 ```bash
-pytest -s -x --asyncio-mode=auto --durations=10 tests/path/to/test_file_on_cpu.py
+pytest -s -x --asyncio-mode=auto --durations=0 tests/path/to/test_file_on_cpu.py
 ```
 
 Paste the command **and its output** into the PR body (mandatory —
