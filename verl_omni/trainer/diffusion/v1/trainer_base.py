@@ -1662,6 +1662,11 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             actor_output.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
         return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
+    @staticmethod
+    def _trajectory_uid(key: str) -> str:
+        parts = key.rsplit("_", 2)
+        return parts[0] if len(parts) == 3 else key
+
     def _composite_prompt_uids(self, batch_meta: KVBatchMeta) -> list[str]:
         """Prompt uids in canonical diffusion-row order, each prompt once."""
         ordered = []
