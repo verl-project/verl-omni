@@ -76,10 +76,9 @@ VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
 # - actor_rollout_ref.rollout.calculate_log_probs=false: old log-probs come
 #   from the trainer's own actor forward; never build a captured-logprob
 #   channel (see docs/algo/duplex_grpo.md "Log-probability semantics").
-# - +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800:
-#   a cold duplex stage needs far more than the engine's 300 s init default
-#   (the orchestrator forwards this to OmniConfig.stage_init_timeout and
-#   raises init_timeout to match).
+# - stage_init_timeout: omni_trainer.yaml already pins 1800 s for the engine key (a
+#   cold duplex stage needs far more than the engine's 300 s init default), so the
+#   recipe does not repeat it.
 # - +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker=4:
 #   the rollout strategy sizes duplex_session.max_sessions to this times
 #   rollout.agent.num_workers (64 here): one live episode, one closing, and
@@ -169,7 +168,6 @@ VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_mode=duplex \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_chunk=false \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling=false \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800 \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_pg_tokens=control \
     "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker=${DUPLEX_MAX_SESSIONS_PER_WORKER}" \
     actor_rollout_ref.rollout.val_kwargs.n=1 \

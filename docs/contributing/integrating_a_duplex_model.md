@@ -63,9 +63,18 @@ payload per decode step through `build_unit_payload`
 `open_session(action_capture=True)` with `action_capture_unsupported`, and
 the loop surfaces that refusal as the error it is — a model PR cannot work
 around it. **A second duplex model starts with an upstream capture PR**, and
-the engine must record each step's log-probability under the distribution it
-actually sampled (post forbidden-token mask and temperature, pre top-k /
-top-p truncation): that is the quantity training recomputes.
+the engine must record each step's log-probability under the model's agreed
+pre-truncation policy measure — the joint training recomputes. A staged
+sampler captures the joint of exactly the stages its training measure
+evaluates, in the same order; MiniCPM-o draws its `chunk_eos` boundary
+against the raw logits' softmax and otherwise a content token from the
+forbidden-masked, temperature-scaled softmax
+(`verl_omni/pipelines/minicpm/duplex_policy_measure.py`), with no repetition
+penalty or top-k/top-p entering the recorded quantity. A single-stage plugin
+need not adopt that two-stage shape — it records its own pre-truncation
+measure. Once top-k/top-p is enabled, the pre-truncation probabilities are
+deliberately not the filtered draws' probabilities; only the shared
+pre-truncation definition keeps capture and recomputation comparable.
 
 Realistic next models at the current pin: **Haru** (134 ms frames, 24 kHz,
 a silence-continuation decision the trainer can treat as a silence token, a
@@ -325,9 +334,12 @@ reward.custom_reward_function.name=compute_score_duplex_turn_taking
   the engine's emission timestamps, which compress when a replica drains
   queued appends. Keep that in the collation; never read `time_s` for a
   score.
-- **Captured vs recomputed log-probabilities.** They differ by a systematic
-  offset and must never mix in one channel: training recomputes, the capture
-  is the audit channel.
+- **Captured vs recomputed log-probabilities.** At fixed weights, context
+  and temperature they agree up to numerical tolerance: the trainer-side hook
+  recomputes the same joint the capture recorded (`duplex_training.py`), and
+  the M0 parity check fails a replay that breaks the agreement. Keep them in
+  separate channels regardless — the capture is the audit channel and must
+  never feed rollout correction; training always recomputes.
 - **Pacing corruption on a slow box.** When the driver misses a unit's
   cadence deadline the engine injects a silent unit; inside a scored window
   that episode is dropped (mask 0, `duplex_pacing_corrupted` = 1, out of its

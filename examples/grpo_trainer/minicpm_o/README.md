@@ -61,11 +61,13 @@ for how the pieces fit a second model; this README covers running it.
 
 ## Run
 
+From the repository root (every command in this README runs there):
+
 ```bash
 export MODEL_PATH=/path/to/MiniCPM-o-4_5
 export TRAIN_FILE=/path/to/duplex_episodes_train.parquet
 export VAL_FILE=/path/to/duplex_episodes_val.parquet
-bash duplex_grpo/run_minicpmo_4_5_duplex_grpo_lora_v1.sh
+bash examples/grpo_trainer/minicpm_o/duplex_grpo/run_minicpmo_4_5_duplex_grpo_lora_v1.sh
 ```
 
 Defaults: 4×H800, colocated sync trainer, rollout TP=2, batch 32 segments ×
@@ -117,6 +119,8 @@ scored as a yield. This is PoC scope: capability verification, not SOTA.
   recipe; the 160-step numbers above were measured under the older regime.
   Re-validate before comparing against them, or pin `top_p=0.8 / top_k=20`
   to reproduce it.
-- **Entry gates.** The calibration audit and the M0 parity check are not part
-  of this tree yet; run them from the branch they ship on before a long run.
+- **Entry gates.** Before a long run, pass the calibration audit
+  (`tools/duplex/calibration_audit.py`) and the M0 parity check
+  (`tools/duplex/m0_parity_check.py`) over your checkpoints; usage lives in
+  `tools/duplex/README.md`.
 - **Closed loop.** The user track is replayed, not reactive.

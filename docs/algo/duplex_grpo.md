@@ -22,9 +22,12 @@ the boundary `<|chunk_eos|>`). Training on those decisions needs three things
 the turn-based paths do not have:
 
 1. **Capture** — the engine records every action with the log-probability of
-   the *exact distribution the runtime sampled* (on the forbidden-masked
-   logits, before the repetition penalty and the top-k/top-p truncation, at the
-   row's temperature), the forcing
+   the model's agreed pre-truncation policy measure, the joint training
+   recomputes (for MiniCPM-o: the `chunk_eos` boundary against the raw
+   logits' softmax, otherwise a content token from the forbidden-masked,
+   temperature-scaled logits at the row's temperature — no repetition penalty
+   or top-k/top-p applies, and pre-truncation values are not the filtered
+   draws' probabilities), the forcing
    taxonomy (`sampled` / `forced` / `reemit`), input-chunk origins
    (`client` / engine-injected silence), and the derived per-response seed.
    Each record set also carries a scope-level `model` extension (namespaced
@@ -266,7 +269,10 @@ actor's memory budget) three full runs — 160 steps at `β = 0.02`, 140 steps
 at `β = 0.02` on a second seed, 160 steps at `β = 0.04` — completed 460
 steps with zero engine errors, zero capture re-drives and zero failed-twice
 groups at 105–108 s/step, so the recipe default of 160 steps is about 5 h
-plus about 1.5 min per validation pass. Override `TOTAL_TRAINING_STEPS` per
+plus about 1.5 min per validation pass. These runs predate the engine commit that forwards
+`top_p` / `top_k` to the sampler, so they effectively sampled at the engine's then-hard-coded
+`top_p=0.8 / top_k=20`; the recipe now pins `top_p=1.0 / top_k=100`. Re-validate before
+comparing against these numbers, or pin `top_p=0.8 / top_k=20` to reproduce them. Override `TOTAL_TRAINING_STEPS` per
 launch. Use the balanced parquet (`--per-axis-cap auto`).
 
 An earlier two-step run's calibration (pause 0.367, turn 0.098,

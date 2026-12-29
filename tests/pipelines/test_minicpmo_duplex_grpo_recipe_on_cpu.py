@@ -124,8 +124,8 @@ def test_recipe_locks_the_kl_default_and_horizon(tmp_path):
 
 
 def test_recipe_locks_the_window_geometry_and_the_cold_stage_timeout(tmp_path):
-    """A duplex session's KV window binds ``max_model_len`` / ``max_num_batched_tokens``, a cold duplex
-    stage needs far more than the engine's init default, and stage 0 runs compiled with CUDA graphs
+    """A duplex session's KV window binds ``max_model_len`` / ``max_num_batched_tokens`` (the cold
+    stage's 1800 s init timeout is omni_trainer.yaml's default) and stage 0 runs compiled with CUDA graphs
     inside the colocated actor's memory budget.
 
     Eager stage 0 has a 17 ms floor per step at batch 1. Graphs at ``gpu_memory_utilization=0.45``
@@ -135,7 +135,6 @@ def test_recipe_locks_the_window_geometry_and_the_cold_stage_timeout(tmp_path):
     overrides = _recipe_overrides(tmp_path)
     assert _value(overrides, "actor_rollout_ref.rollout.max_model_len") == "8192"
     assert _value(overrides, "actor_rollout_ref.rollout.max_num_batched_tokens") == "8192"
-    assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout") == "1800"
     assert _value(overrides, "actor_rollout_ref.rollout.enforce_eager") == "false"
     assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
     assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling") == "false"
