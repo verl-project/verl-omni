@@ -320,7 +320,9 @@ class Magi2ForTraining(NonDiffusersModelBase):
 
     def __init__(self, architecture: Magi2Architecture):
         super().__init__()
-        self.config = PretrainedConfig(tie_word_embeddings=False, arch_config=asdict(architecture))
+        self.config = PretrainedConfig(
+            _class_name=type(self).__name__, tie_word_embeddings=False, arch_config=asdict(architecture)
+        )
         self.streams = architecture.streams
         self.pre_adapter = _InputAdapter(architecture)
         self.post_adapter = _OutputAdapter(architecture)

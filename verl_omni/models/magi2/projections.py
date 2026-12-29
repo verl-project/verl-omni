@@ -69,14 +69,15 @@ def project_by_modality(
         weight = projection.weight
         names = ()
     weight_slices = weight.chunk(groups, dim=0)
-    outputs = []
-    for index, x in enumerate(rows.split(row_counts) if groups > 1 else (rows,)):
-        if names:
-            name = names[0]
-            a = projection.lora_A[name].weight
-            b = projection.lora_B[name].weight.chunk(groups, dim=0)[index]
-            y = _MergedLoRA.apply(x, weight_slices[index], a, b, projection.scaling[name])
-        else:
-            y = F.linear(x, weight_slices[index])
-        outputs.append(y)
+    parts = rows.split(row_counts) if groups > 1 else (rows,)
+    if names:
+        name = names[0]
+        a = projection.lora_A[name].weight.float()
+        b_slices = projection.lora_B[name].weight.float().chunk(groups, dim=0)
+        outputs = [
+            _MergedLoRA.apply(x, w, a, b, projection.scaling[name])
+            for x, w, b in zip(parts, weight_slices, b_slices, strict=True)
+        ]
+    else:
+        outputs = [F.linear(x, w) for x, w in zip(parts, weight_slices, strict=True)]
     return torch.cat(outputs, dim=0) if groups > 1 else outputs[0]

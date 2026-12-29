@@ -17,6 +17,7 @@ import torch
 from peft import LoraConfig
 from torch import nn
 
+from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
 from verl_omni.models.magi2.attention import attention_with_sinks
 from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_lora_targets
 from verl_omni.models.magi2.projections import project_by_modality
@@ -60,6 +61,7 @@ def test_flagship_checkpoint_layout_on_meta() -> None:
     with torch.device("meta"):
         model = Magi2ForTraining(Magi2Architecture())
     state = model.state_dict()
+    assert _lora_task_type_from_actor_config(model.config.to_diff_dict()) is None
     assert len(state) == 856
     assert sum(x.nbytes for x in state.values()) == 965_086_119_424
     assert state["block.layers.2.mlp.moe_mlp.W_gate_up"].shape == (4096, 4096, 512)
@@ -96,13 +98,14 @@ def test_sink_attention_includes_the_sink_in_backward() -> None:
 
 
 @pytest.mark.parametrize("groups", [1, 3])
-def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int) -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int, dtype: torch.dtype) -> None:
     torch.manual_seed(1238)
     from peft import inject_adapter_in_model
 
     module = nn.ModuleDict({"proj": nn.Linear(4, 6 * groups, bias=False, dtype=torch.bfloat16)})
     inject_adapter_in_model(LoraConfig(r=2, lora_alpha=4, target_modules=["proj"]), module)
-    apply_lora_dtype(module, torch.float32)
+    apply_lora_dtype(module, dtype)
     set_lora_input_casting(module, enabled=True)
     projection = module["proj"]
     base = projection.get_base_layer().weight
@@ -120,11 +123,11 @@ def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int
             return full
         return torch.cat([r.chunk(groups, dim=-1)[i] for i, r in enumerate(full.split(counts))])
 
-    merged = base.float() + 2 * (b @ a)
+    merged = base.float() + 2 * (b.float() @ a.float())
     reference = select(rows @ merged.bfloat16().T)
-    torch.testing.assert_close(projected, reference, rtol=0, atol=0)
     grad = torch.randn_like(projected)
     dx, da, db = torch.autograd.grad(projected, (rows, a, b), grad)
+    torch.testing.assert_close(projected, reference, rtol=0, atol=0)
     dx_ref = torch.autograd.grad(reference, rows, grad)[0]
     torch.testing.assert_close(dx, dx_ref)
     da_ref, db_ref = torch.autograd.grad(select(rows.float() @ merged.T), (a, b), grad.float())
