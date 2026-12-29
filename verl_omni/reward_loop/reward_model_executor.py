@@ -28,8 +28,8 @@ from typing import Any, Callable
 
 import torch
 from verl.utils import hf_tokenizer
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fs import copy_to_local
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.misc.fs import copy_to_local
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned, settle_owned

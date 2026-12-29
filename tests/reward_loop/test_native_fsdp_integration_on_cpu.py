@@ -201,7 +201,7 @@ async def test_clipscore_batches_sharded_features_and_preserves_request_scales()
 
 def test_pinned_verl_worker_hooks_and_wrap_config_contract():
     from verl.single_controller.ray import RayWorkerGroup
-    from verl.utils.fsdp_utils import _select_fsdp2_wrap_targets
+    from verl.workers.engine.fsdp.utils.fsdp_utils import _select_fsdp2_wrap_targets
 
     for name in ("_get_master_addr_port", "_create_worker"):
         assert inspect.signature(getattr(native_fsdp._RankWorkerGroup, name)) == inspect.signature(

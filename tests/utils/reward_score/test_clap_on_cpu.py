@@ -22,7 +22,7 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from verl.utils.import_utils import load_extern_object, load_module
+from verl.utils.misc.import_utils import load_extern_object, load_module
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
 

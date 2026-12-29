@@ -70,8 +70,8 @@ class _Model(torch.nn.Module):
 
 @pytest.mark.parametrize("is_npu", [False, True], ids=["cuda", "npu"])
 def test_full_weight_reload_restores_layout_and_owns_cross_bucket_tensors(monkeypatch, is_npu):
-    from verl.utils.vllm import patch as verl_patch
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.patch import model_patch as verl_patch
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     from verl_omni.workers.rollout.vllm_rollout import npu_utils
 
@@ -139,8 +139,8 @@ class _DenseOmniModel(torch.nn.Module):
 
 @pytest.mark.parametrize("is_npu", [False, True], ids=["cuda", "npu"])
 def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkeypatch, is_npu):
-    from verl.utils.vllm import patch as verl_patch
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.patch import model_patch as verl_patch
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     from verl_omni.workers.rollout.vllm_rollout import npu_utils
 
@@ -187,7 +187,7 @@ def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkey
 
 @pytest.mark.parametrize("ar_worker", [True, False], ids=["ar", "diffusion"])
 def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker):
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     class Receiver:
         def __init__(self, **kwargs):
@@ -224,8 +224,8 @@ def test_lora_sync_owns_tensors_across_reused_ipc_buckets(monkeypatch, ar_worker
 
 @pytest.mark.parametrize("mode", ["diffusion", "dense", "delta", "sniffed_delta"])
 def test_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypatch, mode):
-    from verl.utils.vllm import patch as verl_patch
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.patch import model_patch as verl_patch
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     from verl_omni.workers.rollout.vllm_rollout import npu_utils
     from verl_omni.workers.rollout.vllm_rollout.delta_apply import SPEC_NAME

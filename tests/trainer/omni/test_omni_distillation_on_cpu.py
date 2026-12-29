@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from hydra import compose, initialize_config_module
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.workers.config.omni.distillation import OmniDistillationTeacherModelConfig
 

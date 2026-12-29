@@ -31,7 +31,7 @@ import torch
 import transfer_queue as tq
 from verl.experimental.agent_loop import AgentLoopOutput
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, AgentLoopWorkerTQ
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES
 
@@ -78,7 +78,7 @@ class AsyncTeacherHiddenStatesManager:
 
     def __init__(self, config, teacher_client: dict):
         from omegaconf import OmegaConf
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
         from verl.workers.config import DistillationConfig
 
         self.distillation_config: DistillationConfig = omega_conf_to_dataclass(config.distillation)
