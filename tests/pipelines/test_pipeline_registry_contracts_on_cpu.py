@@ -391,6 +391,7 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
         trainer = SimpleNamespace(
             config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator=key[1])),
             worker_side_trajectory=True,
+            trajectory_cache_max_bytes=0,
             tokenizer=SimpleNamespace(pad_token_id=0),
         )
 
