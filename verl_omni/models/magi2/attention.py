@@ -17,7 +17,6 @@
 from typing import Any
 
 import torch
-from torch.nn import functional as F
 
 
 class _FlashWithSinks(torch.autograd.Function):
@@ -76,13 +75,13 @@ def attention_with_sinks(
     """Attend over token-major Q/K/V with one frozen, zero-value sink per query head."""
     if query.device.type != "cpu":
         return _FlashWithSinks.apply(query, key, value, sinks)
-    q, k, v = (t.transpose(0, 1).unsqueeze(0).contiguous() for t in (query, key, value))
-    sink_index = k.size(-2)
-    k, v = F.pad(k, (0, 0, 0, 1)), F.pad(v, (0, 0, 0, 1))
-    if q.size(1) * q.size(-2) * k.size(-2) > 16 * 1024**2:
+    rows, heads, dim = query.shape
+    if rows * heads * key.size(0) > 16 * 1024**2:
         raise ValueError("MAGI-2 CPU attention is for small inputs. Use an accelerator for longer sequences.")
-    bias = F.pad(sinks.float().reshape(1, -1, 1, 1), (sink_index, 0))
-    result = F.scaled_dot_product_attention(
-        q.float(), k.float(), v.float(), attn_mask=bias, enable_gqa=q.size(1) != k.size(1)
-    )
-    return result.squeeze(0).transpose(0, 1).to(query.dtype)
+    repeat = heads // key.size(1)
+    k, v = (t.float().repeat_interleave(repeat, dim=1) for t in (key, value))
+    scores = torch.einsum("qhd,khd->hqk", query.float(), k) * dim**-0.5
+    # Native MAGI-2 rounds the attention output before applying the sink correction.
+    out = torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v).to(query.dtype)
+    scale = (scores.logsumexp(dim=-1).T - sinks).sigmoid()
+    return (out.float() * scale.unsqueeze(-1)).to(query.dtype)

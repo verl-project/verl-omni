@@ -97,6 +97,19 @@ def test_sink_attention_includes_the_sink_in_backward() -> None:
     _check_sink_attention(torch.device("cpu"))
 
 
+def test_cpu_attention_rounds_before_scaling_by_the_sink() -> None:
+    rng = torch.Generator().manual_seed(1238)
+    q, k, v = (torch.randn(33, h, 128, generator=rng, dtype=torch.bfloat16) for h in (16, 2, 2))
+    sinks = torch.linspace(-0.4, 6, steps=16)
+    output = attention_with_sinks(q, k, v, sinks)
+
+    # Query head 11 shares the second KV head with the other seven heads in its group.
+    scores = (q[:, 11].float() @ k[:, 1].float().T) * 128**-0.5
+    attended = (scores.softmax(dim=-1) @ v[:, 1].float()).bfloat16()
+    scale = (scores.logsumexp(dim=-1) - sinks[11]).sigmoid()
+    assert torch.equal(output[:, 11], (attended.float() * scale[:, None]).bfloat16())
+
+
 @pytest.mark.parametrize("groups", [1, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int, dtype: torch.dtype) -> None:
