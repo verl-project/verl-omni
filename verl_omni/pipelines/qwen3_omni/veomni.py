@@ -173,6 +173,14 @@ def map_qwen3_omni_moe_param(
             yield expert_name, projection[local_expert_idx].contiguous()
 
 
+def _get_input_embeddings(self) -> torch.nn.Module:
+    return self.thinker.get_input_embeddings()
+
+
+def _get_output_embeddings(self) -> torch.nn.Module:
+    return self.thinker.get_output_embeddings()
+
+
 def setup_backend(model_config, engine_config) -> None:
     """Validate the Thinker backend and install its optional integrations."""
     model_type = "qwen3_omni_moe"
@@ -202,9 +210,16 @@ def setup_backend(model_config, engine_config) -> None:
     if lora_settings.enabled:
         raise NotImplementedError(veomni_lora_error)
 
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+        Qwen3OmniMoeForConditionalGeneration,
+    )
     from verl.workers.engine.veomni.utils.veomni_utils import MOE_PARAM_HANDERS
 
     MOE_PARAM_HANDERS[model_type] = map_qwen3_omni_moe_param
+
+    # verl queries the root model for untied embeddings before FSDP wrapping.
+    Qwen3OmniMoeForConditionalGeneration.get_input_embeddings = _get_input_embeddings
+    Qwen3OmniMoeForConditionalGeneration.get_output_embeddings = _get_output_embeddings
 
 
 def prepare_inputs(model_inputs: dict, micro_batch: TensorDict, model_config) -> dict:

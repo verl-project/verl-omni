@@ -39,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PIN_FILES = {
     "vllm-omni": ".github/vllm_omni_pin.txt",
     "verl": ".github/verl_pin.txt",
+    "veomni": ".github/veomni_pin.txt",
 }
 # A PEP 440 release or pre-release version, without epoch or local segment; a dot only counts
 # when more of the version follows, so a sentence period never joins the token.

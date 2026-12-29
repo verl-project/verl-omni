@@ -220,7 +220,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
+            raise RuntimeError(
+                "VeOmni diffusion LoRA requires the veomni.lora module. Install the [veomni] extra."
+            ) from e
 
         target_modules = self.model_config.target_modules
         # VeOmni has no "all-linear" shorthand and otherwise injects zero adapters.

@@ -103,6 +103,7 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.model.tokenizer_path="${MODEL_PATH}" \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.use_fused_kernels=true \
+    actor_rollout_ref.model.fused_kernel_options.impl_backend=auto \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
     actor_rollout_ref.model.lora_rank=0 \
     actor_rollout_ref.model.lora.merge=false \

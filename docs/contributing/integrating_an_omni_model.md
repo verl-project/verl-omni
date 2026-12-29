@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/20/2026.
+Last updated: 12/25/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -329,7 +329,7 @@ Reference:
 
 ### VeOmni backend (optional)
 
-Install PyPI VeOmni **0.1.14** and its GPU kernels using the
+Install VeOmni **0.1.15** and its GPU kernels using the
 [optional engine backends guide](../start/engine_backends.md).
 The [Thinker GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#veomni-full-parameter-thinker-training)
 provides a complete launch example. Select the backend with:
@@ -384,7 +384,7 @@ as a model-specific reference:
   VeOmni constructs only the Thinker even when the checkpoint config enables
   speech; the guard detects changes to that behavior. These are the same
   excluded-module names used by the FSDP adapter.
-- VeOmni 0.1.14 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
+- VeOmni 0.1.15 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
   standalone model calls `create_causal_mask` directly, so no adapter
   causal-mask shim is needed.
 

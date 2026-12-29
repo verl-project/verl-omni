@@ -1,5 +1,5 @@
 # Qwen-Image LoRA RL with the VeOmni actor engine and vllm_omni rollout.
-# Requires veomni==0.1.14 for native LoRA support.
+# Install the [veomni] extra for native LoRA support.
 set -x
 
 # Set WORKSPACE to any writable directory; defaults to $HOME.
