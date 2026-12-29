@@ -47,8 +47,8 @@ EXIT_ERROR = 2
 
 
 def count_ci_test_files(root: Path = REPO_ROOT) -> int:
-    """Count the CI-test-tier files under ``tests/special_sanity``."""
-    return len(sorted((root / SANITY_DIRECTORY).glob(CI_TEST_FILE_GLOB)))
+    """Count the CI-test-tier files under ``tests/special_sanity``, at any depth."""
+    return len(sorted((root / SANITY_DIRECTORY).rglob(CI_TEST_FILE_GLOB)))
 
 
 def _names_within(name: str) -> bool:
@@ -60,8 +60,9 @@ def _imports_ci_package(tree: ast.AST) -> bool:
         if isinstance(node, ast.Import):
             if any(_names_within(alias.name) for alias in node.names):
                 return True
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and _names_within(node.module):
-            return True
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if _names_within(node.module) or any(_names_within(f"{node.module}.{alias.name}") for alias in node.names):
+                return True
     return False
 
 

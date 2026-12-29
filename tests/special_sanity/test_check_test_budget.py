@@ -50,7 +50,10 @@ def test_count_ci_test_files(tmp_path: Path) -> None:
     sanity.mkdir(parents=True)
     for name in ("test_a_on_cpu.py", "test_b_on_cpu.py", "check_c_on_cpu.py", "test_d.py"):
         (sanity / name).touch()
-    assert count_ci_test_files(tmp_path) == 2
+    # The sanity job collects nested files, so the tier counts them too.
+    (sanity / "nested").mkdir()
+    (sanity / "nested" / "test_e_on_cpu.py").touch()
+    assert count_ci_test_files(tmp_path) == 3
 
 
 def test_misplaced_ci_imports(tmp_path: Path) -> None:
@@ -60,6 +63,7 @@ def test_misplaced_ci_imports(tmp_path: Path) -> None:
     sanity.mkdir(parents=True)
     (utils / "test_misplaced_on_cpu.py").write_text("from tests.gpu_smoke.select_gpu_smoke_groups import main\n")
     (utils / "test_also_misplaced_on_cpu.py").write_text("import tests.npu_smoke\n")
+    (utils / "test_parent_import_on_cpu.py").write_text("from tests import gpu_smoke, npu_smoke\n")
     # A comment mentioning the import is not an import; tests.special_e2e builders are fixtures.
     (utils / "test_clean_on_cpu.py").write_text(
         "# from tests.gpu_smoke import x\nfrom tests.special_e2e.build_tiny import build\n"
@@ -67,7 +71,11 @@ def test_misplaced_ci_imports(tmp_path: Path) -> None:
     # The CI-test tier itself may import the smoke helpers it checks.
     (sanity / "test_selector_on_cpu.py").write_text("import tests.gpu_smoke\n")
     misplaced = list(misplaced_ci_imports(tmp_path))
-    assert [path.name for path in misplaced] == ["test_also_misplaced_on_cpu.py", "test_misplaced_on_cpu.py"]
+    assert [path.name for path in misplaced] == [
+        "test_also_misplaced_on_cpu.py",
+        "test_misplaced_on_cpu.py",
+        "test_parent_import_on_cpu.py",
+    ]
 
 
 def test_main_passes_under_the_budget(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
