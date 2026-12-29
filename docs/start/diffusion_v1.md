@@ -599,6 +599,14 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   For custom recipes, declare the tensors the training pipeline consumes,
   including embedding masks and any CFG inputs. Missing required fields
   raise without reading the full row.
+- `trainer.v1.trajectory_cache_max_bytes` (default `0`) enables CPU trajectory
+  reuse with `worker_side_trajectory=true`. It caps retained tensor storage per
+  worker between actor inference and update. For example, `67108864` allows
+  64 MiB per rank. The cache holds one shard from the current sampled batch.
+  A colocated reference can reuse it when its ordered rows and field projection
+  match. The update releases the entry, and oversized shards use the regular
+  TransferQueue read. Driver-computed log-probs, advantages, and call metadata
+  continue to come from the current request.
 - `trainer.reuse_proximal_anchor` (default `false`) takes the old log-probs of
   each step's first mini-batch from its own training forward, which runs before
   any optimizer step, and skips their separate `old_log_prob` forward. Later
