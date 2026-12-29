@@ -37,14 +37,15 @@ from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models import build_foundation_model
 from veomni.optim import build_lr_scheduler, build_optimizer
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.py_functional import append_to_dict
-from verl.utils.torch_dtypes import PrecisionType
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
-from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
@@ -53,6 +54,7 @@ from verl_omni.workers.config import (
     VeOmniDiffusionEngineConfig,
     VeOmniDiffusionOptimizerConfig,
 )
+from verl_omni.workers.engine.diffusion_loss_inputs import prepare_ppo_loss_data
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
 
 logger = logging.getLogger(__file__)
@@ -73,6 +75,19 @@ def _in_engine_parallel_state(method):
             return method(self, *args, **kwargs)
 
     return wrapper
+
+
+class _VeOmniFSDPCheckpointManager(FSDPCheckpointManager):
+    """Read LoRA settings from VeOmni's wrapper, which has no PEFT ``peft_config``."""
+
+    def _has_lora(self) -> bool:
+        return hasattr(self.model, "veomni_lora_config")
+
+    def _get_lora_train_meta(self, unwrap_model: torch.nn.Module) -> dict[str, int | str | None] | None:
+        if not self._has_lora():
+            return None
+        config = unwrap_model.get_lora_config()
+        return {"r": config.r, "lora_alpha": int(config.lora_alpha), "task_type": config.task_type}
 
 
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni"], device=["cuda", "npu"])
@@ -370,7 +385,7 @@ class VeOmniDiffusionEngine(BaseEngine):
 
     def initialize(self):
         self._build_model_optimizer()
-        self.checkpoint_manager = FSDPCheckpointManager(
+        self.checkpoint_manager = _VeOmniFSDPCheckpointManager(
             model=self.module,
             optimizer=self.optimizer,
             lr_scheduler=self.lr_scheduler,
@@ -486,36 +501,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-
-            if micro_batch.get("ref_log_prob", None) is not None:
-                data["ref_log_prob"] = micro_batch["ref_log_prob"][:, step]
-
-            if micro_batch.get("ref_prev_sample_mean", None) is not None:
-                data["ref_prev_sample_mean"] = micro_batch["ref_prev_sample_mean"][:, step]
-
-            if micro_batch.get("teacher_prev_sample_mean", None) is not None:
-                data["teacher_prev_sample_mean"] = micro_batch["teacher_prev_sample_mean"][:, step]
-
-            if micro_batch.get("old_prev_sample_mean", None) is not None:
-                data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
-
-            if micro_batch.get("rollout_is_weights", None) is not None:
-                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
-
+            data = prepare_ppo_loss_data(micro_batch, step)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"

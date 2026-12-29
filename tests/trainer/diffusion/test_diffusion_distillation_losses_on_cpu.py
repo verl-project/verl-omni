@@ -264,7 +264,7 @@ class TestDistillationRegistryAndConfig:
 
 def _compose_actor_config(overrides):
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     import verl_omni
 
@@ -279,7 +279,7 @@ def _compose_actor_config(overrides):
 
 class TestAuxiliaryDistillLoss:
     def _build_batch(self):
-        from verl.utils import tensordict_utils as tu
+        from verl.utils.tensor import tensordict_utils as tu
 
         torch.manual_seed(0)
         model_output = {

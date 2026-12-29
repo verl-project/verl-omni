@@ -367,7 +367,7 @@ def _instantiate_algorithm_config(config: Any) -> None:
     algorithm = _select(config, "algorithm", None)
     if algorithm is None or not _select(algorithm, "_target_", None):
         return
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     omega_conf_to_dataclass(algorithm)
 
@@ -587,7 +587,7 @@ def _validate_composite_v1_agent_loop(config: Any) -> None:
     if manager_fqn is None:
         return
 
-    from verl.utils.import_utils import load_class_from_fqn
+    from verl.utils.misc.import_utils import load_class_from_fqn
 
     from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ
 
@@ -682,12 +682,16 @@ def validate_config(config: Any) -> None:
     _instantiate_algorithm_config(config)
     _validate_composite_policy_gradient_config(config)
     _validate_separate_config(config)
-    # Omni actors have no ``diffusion_loss``; distillation gates are diffusion-only.
+    # Omni actors have no ``diffusion_loss``; these gates are diffusion-only.
     actor = _select(config, "actor_rollout_ref.actor", None)
     if actor is not None and _select(actor, "diffusion_loss", None) is not None:
-        from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
+        from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+            reuse_proximal_anchor,
+            validate_distillation_config,
+        )
 
         validate_distillation_config(config)
+        reuse_proximal_anchor(config)
 
 
 def _validate_dynamic_resource_scheduling(config: Any) -> None:

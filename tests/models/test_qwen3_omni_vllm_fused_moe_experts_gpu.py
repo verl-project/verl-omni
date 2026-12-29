@@ -17,7 +17,7 @@ import pytest
 import torch
 from transformers import Qwen3OmniMoeTextConfig
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextExperts
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from tests.utils.gpu_test_topology import enabled_gpu_count
 from verl_omni.models.transformers import qwen3_omni

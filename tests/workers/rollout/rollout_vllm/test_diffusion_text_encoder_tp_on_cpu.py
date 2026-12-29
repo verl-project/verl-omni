@@ -554,7 +554,7 @@ def test_hydra_exposes_parallel_fields_without_plus():
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     config_dir = Path(__file__).resolve().parents[4] / "verl_omni/trainer/config"
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):

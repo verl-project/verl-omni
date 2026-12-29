@@ -19,7 +19,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 from tensordict import NonTensorData, NonTensorStack, TensorDict
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop import composite_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop_tq import (

@@ -15,7 +15,6 @@
 
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
 
 
 def normalize_position_ids(data: TensorDict) -> None:
@@ -27,7 +26,10 @@ def normalize_position_ids(data: TensorDict) -> None:
         return
     tokens = data.get("input_ids")
     if tokens is None or tokens.layout != torch.jagged:
-        tu.maybe_fix_3d_position_ids(data)
+        # Deserialization can lose just the axis tag on an already token-packed buffer.
+        data["position_ids"] = torch.nested.nested_tensor_from_jagged(
+            positions.values(), positions.offsets(), jagged_dim=2
+        )
         return
 
     values = positions.values()

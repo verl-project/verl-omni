@@ -310,7 +310,7 @@ actor_rollout_ref:
 
 Shared PPO / FSDP / optim fields (`ppo_mini_batch_size`, `ppo_epochs`, `optim.lr`, `fsdp_config`, …) follow upstream verl — see the [verl Config Explanation](https://verl.readthedocs.io/en/latest/examples/config.html).
 
-VeOmni engine path (`strategy=veomni`) adds `veomni_config` / VeOmni optimizer fields; see {doc}`../start/engine_backends` and the `run_*_veomni.sh` recipes.
+For VeOmni settings, see {doc}`../start/engine_backends` and the [H3 Ascend recipe](minimax_h3/flowgrpo_trainer_minimax_h3.md#ascend-npu).
 
 ### `actor_rollout_ref.rollout` — `DiffusionRolloutConfig`
 

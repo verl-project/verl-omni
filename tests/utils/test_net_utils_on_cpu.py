@@ -15,6 +15,7 @@
 
 import random
 import socket
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,6 +86,44 @@ def test_raises_when_all_candidates_are_bound(monkeypatch):
     finally:
         for holder in holders:
             holder.close()
+
+
+class _BusyBelowRayWindowSocket:
+    """Stand-in socket whose bind fails below Ray's dashboard window and succeeds elsewhere."""
+
+    def __init__(self, *args, **kwargs):
+        self._port = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def setsockopt(self, *args):
+        pass
+
+    def bind(self, address):
+        if address[1] < net_utils.RAY_DASHBOARD_PORT_RANGE.start:
+            raise OSError(98, "address already in use")
+        self._port = address[1]
+
+
+@pytest.mark.parametrize("edge", [8265, 8316])
+def test_skips_ray_dashboard_scan_window_edges(monkeypatch, edge):
+    # The candidates end inside Ray's dashboard window and the scan starts at its last port.
+    monkeypatch.setattr(net_utils, "ephemeral_port_range", lambda: (edge + 1, 60999))
+    start_at_last_candidate = SimpleNamespace(randrange=lambda count: count - 1)
+    monkeypatch.setattr(net_utils.random, "SystemRandom", lambda: start_at_last_candidate)
+    assert net_utils.get_non_ephemeral_free_port("127.0.0.1") == 1024
+
+
+def test_steps_over_the_whole_ray_dashboard_scan_window(monkeypatch):
+    monkeypatch.setattr(net_utils, "ephemeral_port_range", lambda: (9000, 60999))
+    monkeypatch.setattr(net_utils.socket, "socket", _BusyBelowRayWindowSocket)
+    start_at_first_candidate = SimpleNamespace(randrange=lambda count: 0)
+    monkeypatch.setattr(net_utils.random, "SystemRandom", lambda: start_at_first_candidate)
+    assert net_utils.get_non_ephemeral_free_port("127.0.0.1") == net_utils.RAY_DASHBOARD_PORT_RANGE.stop
 
 
 def test_raises_when_ephemeral_range_leaves_no_candidates(monkeypatch):

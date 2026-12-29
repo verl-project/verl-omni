@@ -41,8 +41,8 @@ def api(monkeypatch):
             package = ModuleType(name)
             package.__path__ = [str(root.joinpath(*name.split(".")))]
             monkeypatch.setitem(sys.modules, name, package)
-    if "verl.utils.fsdp_utils" not in sys.modules:
-        upstream = ModuleType("verl.utils.fsdp_utils")
+    if "verl.workers.engine.fsdp.utils.fsdp_utils" not in sys.modules:
+        upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
         for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
             setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
         monkeypatch.setitem(sys.modules, upstream.__name__, upstream)

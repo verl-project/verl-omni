@@ -101,13 +101,30 @@ def test_dgpo_comparison_matches_experiment_settings(recipe_args):
     crd, dgpo = compose_recipe(crd_args), compose_recipe(dgpo_args)
     DGPOLoss.validate_trainer_config(dgpo)
     assert dgpo.actor_rollout_ref.actor.diffusion_loss.loss_mode == "dgpo"
+
+    def rollout_without_trace_identity(config):
+        rollout = OmegaConf.to_container(config.actor_rollout_ref.rollout, resolve=True)
+        # rollout.trace labels runs with each recipe's own trainer identity, asserted below.
+        rollout["trace"].pop("project_name")
+        rollout["trace"].pop("experiment_name")
+        return rollout
+
     for config in (crd, dgpo):
         assert config.trainer.resume_mode == "disable"
         assert config.trainer.max_actor_ckpt_to_keep == 2
+        assert OmegaConf.to_container(config.actor_rollout_ref.rollout.trace, resolve=True) == {
+            "_target_": "verl.workers.config.TraceConfig",
+            "project_name": config.trainer.project_name,
+            "experiment_name": config.trainer.experiment_name,
+            "backend": None,
+            "token2text": False,
+            "max_samples_per_step_per_worker": None,
+            "enable_otel": False,
+        }
+    assert rollout_without_trace_identity(crd) == rollout_without_trace_identity(dgpo)
     for key in (
         "data",
         "reward",
-        "actor_rollout_ref.rollout",
         "actor_rollout_ref.actor.optim",
         "actor_rollout_ref.actor.ppo_mini_batch_size",
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu",
@@ -169,7 +186,9 @@ def test_tiny_gpu_smoke_composes_crd_and_runs_checkpoint_regression(capture_laun
     model_path = Path(config.actor_rollout_ref.model.path)
     assert model_path.name == "model"
     assert model_path.parent.name.startswith("crd-e2e.")
-    assert calls[0] == ["tests/special_e2e/build_sd3_tiny_random.py", "--output-dir", str(model_path)]
+    # macOS TMPDIR ends in a slash, so the launcher's mktemp path carries a doubled separator.
+    assert calls[0][:2] == ["tests/special_e2e/build_sd3_tiny_random.py", "--output-dir"]
+    assert Path(calls[0][2]) == model_path
     assert config.trainer.n_gpus_per_node == 2
     assert config.reward.models == {}
     assert config.reward.custom_reward_function.path.endswith("crd_smoke_reward.py")
