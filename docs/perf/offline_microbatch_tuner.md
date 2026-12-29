@@ -75,7 +75,7 @@ Save `/tmp/sd35-plan.json` as:
 ```
 
 CPU admission may be run before GPU search with a request matching the identity and either candidate. It checks the scheduler, adapter, `TensorDict`, and `train_batch` signature without loading model weights or initializing CUDA. The standalone `admit` mode also accepts no request and then checks microbatch 1.
-Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `ok` result; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
+Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `admitted` status in the result file; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
 
 ```bash
 python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission.json
