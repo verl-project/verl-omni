@@ -87,7 +87,11 @@ def make_trainer(
         )
 
     trainer.actor_rollout_wg = backend("actor")
-    trainer.llm_server_manager = backend("rollout")  # one manager actor for both pools
+    rollout = backend("rollout")
+    trainer.llm_server_manager = SimpleNamespace(
+        start_profile=SimpleNamespace(remote=Mock(side_effect=rollout.start_profile)),
+        stop_profile=SimpleNamespace(remote=Mock(side_effect=rollout.stop_profile)),
+    )
     trainer.checkpoint_manager = SimpleNamespace(sleep_replicas=lambda: events.append(("sleep", trainer.global_steps)))
     trainer._resume_checkpoint_dir = None
     trainer.streaming_dataloader = SimpleNamespace(
@@ -281,31 +285,45 @@ def test_cleanup_failure_preserves_training_error(monkeypatch):
     assert events.count(("rollout", "stop")) == 1
 
 
-@pytest.mark.parametrize(("failing_target", "stop_kwargs"), [("ref", {"run_command": False}), ("rollout", {})])
-def test_start_failure_cleans_up_started_and_failing_targets(monkeypatch, failing_target, stop_kwargs):
-    trainer, events = make_trainer(monkeypatch, controller=True)
+def assert_failed_profile_start_is_cleaned_up(trainer, events, error):
     trainer.use_reference_policy = True
-    ref = trainer.ref_policy_wg = Mock()
     trainer.global_steps = 1
     trainer.prev_step_profile = False
     trainer.curr_step_profile = True
-    target = {"ref": ref, "rollout": trainer.llm_server_manager}[failing_target]
-    start_error = RuntimeError("start failed")
-    target.start_profile = Mock(side_effect=start_error)
-    target.stop_profile = Mock()
 
     with pytest.raises(RuntimeError) as exc:
         trainer._on_profiling_step_start()
 
+    assert exc.value is error
     assert events[0] == ("controller", "start", 1)
     assert events[-1] == ("controller", "stop", 1)
-    assert exc.value is start_error
     assert events.count(("actor", "stop")) == 1
-    ref.stop_profile.assert_called_once_with(run_command=False)
-    target.stop_profile.assert_called_once_with(**stop_kwargs)
+    trainer.ref_policy_wg.stop_profile.assert_called_once_with(run_command=False)
     assert not trainer._active_profile_targets
     assert not trainer._active_rollout_profile_targets
     assert not trainer._profile_window_active
+
+
+def test_ref_start_failure_cleans_up_before_rollout_starts(monkeypatch):
+    trainer, events = make_trainer(monkeypatch, controller=True)
+    trainer.ref_policy_wg = Mock()
+    error = RuntimeError("ref start failed")
+    trainer.ref_policy_wg.start_profile.side_effect = error
+
+    assert_failed_profile_start_is_cleaned_up(trainer, events, error)
+    trainer.llm_server_manager.start_profile.remote.assert_not_called()
+    trainer.llm_server_manager.stop_profile.remote.assert_not_called()
+
+
+def test_rollout_start_submission_failure_stops_rollout_and_workers(monkeypatch):
+    trainer, events = make_trainer(monkeypatch, controller=True)
+    trainer.ref_policy_wg = Mock()
+    error = RuntimeError("rollout start submission failed")
+    manager = trainer.llm_server_manager
+    manager.start_profile.remote.side_effect = error
+
+    assert_failed_profile_start_is_cleaned_up(trainer, events, error)
+    manager.stop_profile.remote.assert_called_once_with()
 
 
 def test_stop_failure_still_closes_remaining_targets(monkeypatch):

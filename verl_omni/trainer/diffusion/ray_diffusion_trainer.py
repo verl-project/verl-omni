@@ -1406,7 +1406,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
-                            self.llm_server_manager.start_profile()
+                            ray.get(self.llm_server_manager.start_profile.remote())
                             # streaming reward scores inside the gen window; colocate in the reward phase
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.start_profile()
@@ -1414,7 +1414,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                         if not self.separate:
                             self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
-                            self.llm_server_manager.stop_profile()
+                            ray.get(self.llm_server_manager.stop_profile.remote())
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.stop_profile()
 
@@ -1859,14 +1859,14 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
                         with marked_timer("gen", timing_raw, color="red"):
                             if curr_step_profile:
-                                self.llm_server_manager.start_profile()
+                                ray.get(self.llm_server_manager.start_profile.remote())
                                 # streaming reward scores inside the gen window; colocate in the reward phase
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.start_profile()
                             gen_batch_output = self._generate_sequences(gen_batch_output)
                             self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
-                                self.llm_server_manager.stop_profile()
+                                ray.get(self.llm_server_manager.stop_profile.remote())
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.stop_profile()
                             timing_raw.update(gen_batch_output.meta_info["timing"])
@@ -2426,7 +2426,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         # generate a batch
         with marked_timer("gen", timing_raw, color="red"):
             if curr_step_profile:
-                self.llm_server_manager.start_profile()
+                ray.get(self.llm_server_manager.start_profile.remote())
                 # streaming reward scores inside the gen window; colocate in the reward phase
                 if self.enable_agent_reward_loop:
                     self.reward_loop_manager.start_profile()
@@ -2434,7 +2434,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             if not self.separate:
                 self.checkpoint_manager.sleep_replicas()
             if curr_step_profile:
-                self.llm_server_manager.stop_profile()
+                ray.get(self.llm_server_manager.stop_profile.remote())
                 if self.enable_agent_reward_loop:
                     self.reward_loop_manager.stop_profile()
 
