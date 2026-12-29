@@ -45,13 +45,20 @@ def _names_within(name: str) -> bool:
     return any(name == package or name.startswith(f"{package}.") for package in MISPLACED_IMPORT_PACKAGES)
 
 
-def _imports_ci_package(tree: ast.AST) -> bool:
+def _imports_ci_package(tree: ast.AST, package: Sequence[str]) -> bool:
+    """Return True when ``tree`` imports a CI package, with relative imports resolved against ``package``."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             if any(_names_within(alias.name) for alias in node.names):
                 return True
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if _names_within(node.module) or any(_names_within(f"{node.module}.{alias.name}") for alias in node.names):
+        elif isinstance(node, ast.ImportFrom):
+            up = node.level - 1 if node.level else 0
+            if up > len(package):
+                continue
+            # An absolute import does not extend the file's package; a relative one starts from it.
+            base = package[: len(package) - up] if node.level else []
+            module = ".".join([*base, *([node.module] if node.module else [])])
+            if _names_within(module) or any(_names_within(f"{module}.{alias.name}") for alias in node.names):
                 return True
     return False
 
@@ -66,7 +73,8 @@ def misplaced_ci_imports(root: Path = REPO_ROOT) -> Iterator[Path]:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
-        if _imports_ci_package(tree):
+        package = path.relative_to(root).with_suffix("").parts[:-1]
+        if _imports_ci_package(tree, package):
             yield path
 
 
