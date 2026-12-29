@@ -70,7 +70,7 @@ algorithm:
   # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
 
-  # Distillation method used when trainer_type is distillation; only tdm is implemented
+  # Distillation method used when trainer_type is distillation (tdm or pdmd)
   distillation_method: tdm
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
