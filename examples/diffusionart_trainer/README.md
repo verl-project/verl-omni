@@ -1,6 +1,6 @@
 # DiffusionART Trainer
 
-Last updated: 12/28/2026
+Last updated: 12/29/2026
 
 This example post-trains `Qwen/Qwen-Image` with
 [DiffusionART](../../docs/algo/diffusionart.md) (aggregation-first reward
@@ -16,9 +16,9 @@ schedule and no KL term.
 
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
 > smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and one
-> GPU run of its first 30 steps (validation reward 9.26 → 12.90 on 16 prompts,
-> 10.33 → 13.55 on 96 unseen prompts; one run, audio rewards mostly flat). See
-> [Validation status](#validation-status).
+> GPU run of its 150 steps (10.33 → 14.79 on 96 unseen prompts, validation
+> reward 9.26 → 13.97 on 16 prompts; one run, the gain is mostly on the video
+> rewards). See [Validation status](#validation-status).
 
 An [LTX-2.3 text-to-audio-video recipe](#ltx-23-text-to-audio-video) follows the
 Qwen-Image one.
@@ -159,17 +159,17 @@ memory (the per-rank mini batch of `16` samples must stay divisible by it).
   ran on one 8×H200 node on 2026-12-18: two training steps at 8 prompts × 8
   samples, and validation before training plus one training step as shipped
   (2048 s for the step, about 40 GB per GPU during the actor update, 62 GB
-  peak during the rollout). The first 30 of the 150 steps (2026-12-22 to
-  2026-12-24) raise the combined validation reward on the 16 validation
-  prompts from 9.26 to 12.90 (11.27 at step 10, 12.18 at step 20). On 96
-  prompts drawn from training-file rows the recipe does not read, the step-30
-  checkpoint scores 13.55 against 10.33 for the base model (mean per-prompt
-  change +3.22, 95% bootstrap interval +2.81 to +3.63; 93 of 96 prompts
-  improve). Limits: one run, one sample per prompt, 16 validation prompts, 30
-  steps; the gain is almost entirely on the video rewards (VideoAlign 1.68 →
-  2.00, HPSv3 5.80 → 9.01) while the audio rewards stay close to the base
-  model (AudioBox 0.28 → 0.33, CLAP 0.71 → 0.69, DeSync 0.80 → 0.86). The
-  table is on the [algorithm page](../../docs/algo/diffusionart.md). There is
+  peak during the rollout). One run of the 150 steps (2026-12-22 to
+  2026-12-29) raises the combined reward on 96 prompts drawn from
+  training-file rows the recipe does not read from 10.33 for the base model
+  to 13.55 at step 30 and 14.79 at step 150 (mean per-prompt change +4.46,
+  95% bootstrap interval +3.84 to +5.07; 88 of 96 prompts improve), and the
+  recipe's own validation on 16 prompts from 9.26 to 13.97. Limits: one run,
+  one sample per prompt, 150 steps (about a quarter of one pass); most of the
+  gain is on the video rewards (HPSv3 7.21 → 10.91, VideoAlign 1.29 → 1.75 on
+  the 96 prompts), DeSync (0.76 → 0.97) and AudioBox (0.355 → 0.415) rise
+  mostly after step 30, and CLAP stays close to the base model. The figures
+  are on the [algorithm page](../../docs/algo/diffusionart.md). There is
   no GPU smoke entry because the
   repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
   runs made in October 2026 used an earlier implementation and predate the

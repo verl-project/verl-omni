@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/28/2026.
+Last updated: 12/29/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -328,26 +328,34 @@ the recipe as shipped: 2048 s for the step, about 40 GB per GPU during the
 actor update, 62 GB peak during the rollout) show that the path works and what
 a step costs.
 
-The first 30 of the recipe's 150 steps (2026-12-22 to 2026-12-24) raise the
-combined validation reward on the 16 validation prompts from 9.26 to 12.90:
+One run of the recipe's 150 steps (2026-12-22 to 2026-12-29; 30 steps, then
+continued from the step-30 checkpoint) was scored on 96 prompts drawn at random
+from the training-file rows that the recipe does not read in its 150 steps:
 
-![Validation rewards of the LTX-2.3 DiffusionART recipe over its first 30 steps](../assets/diffusionart_ltx2_val30.png)
+![Rewards of the LTX-2.3 DiffusionART recipe on 96 unseen prompts over its 150 steps](https://raw.githubusercontent.com/KeWang0622/verl-omni/5ad5ea6ec4517350a77225e8741927033ddf0132/ltx2_diffusionart_heldout150.png)
 
-Each panel starts at zero on its own scale; the points are the validations at
-steps 0, 5, 10, 18, 20 and 30. HPSv3 goes from 5.80 to 9.01 and VideoAlign from
-1.68 to 2.00; AudioBox, CLAP and DeSync stay within 0.06 of the base model.
+The combined reward goes from 10.33 for the base model to 13.55 at step 30 and
+14.79 at step 150. The mean per-prompt change from the base model is +3.22 at
+step 30 (95% bootstrap interval +2.81 to +3.63) and +4.46 at step 150 (+3.84 to
++5.07); step 150 against step 30 is +1.24 (+0.74 to +1.76). At step 150, 88 of
+the 96 prompts are above the base model (93 at step 30). Each panel starts at
+zero on its own scale; a bar is the 95% interval of the change from step 0.
 
-On 96 prompts drawn at random from the training-file rows that the recipe does
-not read in its 150 steps, the step-30 checkpoint scores 13.55 against 10.33
-for the base model: a mean per-prompt change of +3.22 (95% bootstrap interval
-+2.81 to +3.63), and 93 of the 96 prompts improve.
+The validation that the recipe itself runs uses 16 prompts:
 
-Limits of this evidence: one run, one sample per prompt, 16 validation prompts,
-and 30 steps (about 5% of one pass over the training file). The gain is almost
-entirely on the video rewards; the audio rewards stay close to the base model
-(on the 96 prompts AudioBox +0.01, CLAP +0.03, DeSync unchanged). The 96
-prompts are unseen rows of the same caption file, not a different
-distribution.
+![Validation rewards of the LTX-2.3 DiffusionART recipe over its 150 steps](https://raw.githubusercontent.com/KeWang0622/verl-omni/5ad5ea6ec4517350a77225e8741927033ddf0132/ltx2_diffusionart_val150.png)
+
+It goes from 9.26 to 12.90 at step 30 and 13.97 at step 150 (highest 14.34 at
+step 140). From step 60 on it stays between 13.45 and 14.34: 16 prompts are too
+few to show the slow rise that the 96 prompts show.
+
+Limits of this evidence: one run, one sample per prompt, and 150 steps (the
+recipe's default, about a quarter of one pass over the training file). Most of
+the gain is on the video rewards (on the 96 prompts HPSv3 7.21 → 10.91,
+VideoAlign 1.29 → 1.75). Of the audio rewards, DeSync (0.76 → 0.97) and
+AudioBox (0.355 → 0.415) rise, mostly after step 30; CLAP stays close to the
+base model (0.71 → 0.74). The 96 prompts are unseen rows of the same caption
+file, not a different distribution.
 
 There is no GPU smoke entry for LTX-2.3 because the
 repository has no tiny-random LTX-2.3 checkpoint builder. LTX-2.3 comparison
