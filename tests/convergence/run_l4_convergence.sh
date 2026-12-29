@@ -6,7 +6,8 @@ REPO_ROOT=$(cd -- "${SCRIPT_DIR}/../.." && pwd)
 cd "${REPO_ROOT}"
 
 OUTPUT_ROOT=${OUTPUT_ROOT:-tests/convergence/outputs/l4_convergence}
-export OUTPUT_ROOT="$(realpath -m "${OUTPUT_ROOT}")"
+mkdir -p -- "${OUTPUT_ROOT}"
+export OUTPUT_ROOT="$(cd -- "${OUTPUT_ROOT}" && pwd)"
 
 # L4 cases run on the 8-accelerator CI runner (L20x8 / linux-aarch64-a2b4-8).
 REQUIRED_GPUS=8
@@ -198,7 +199,6 @@ if [[ "${VERIFY_REPORTS}" -eq 1 ]]; then
     exit 0
 fi
 
-mkdir -p "${OUTPUT_ROOT}"
 ray stop --force || true
 
 failed=0
