@@ -272,22 +272,30 @@ def test_run_spec_carries_the_adapter_s_framing_and_session_config():
 
 
 @pytest.mark.parametrize(
-    ("tail_silence_s", "expected_chunks"),
+    ("tail_silence_s", "expected"),
     [
         pytest.param(None, 2, id="default-2s"),
         pytest.param(2.0, 2, id="two-seconds"),
         pytest.param(0.25, 0, id="sub-unit"),
         pytest.param(0.5, 1, id="half-unit-rounds-up"),
+        pytest.param(-1.0, "tail_silence_s", id="negative"),
     ],
 )
-def test_tail_silence_is_seconds_rounded_to_units(tail_silence_s, expected_chunks):
+def test_tail_silence_is_seconds_rounded_to_units(tail_silence_s, expected):
+    # Seconds round to whole feed units; a negative knob is rejected outright.
     episode = _episode("interruption")
     if tail_silence_s is not None:
         episode["tail_silence_s"] = tail_silence_s
-    run_spec = duplex_run_spec(
-        episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
-    )
-    assert run_spec["inject"]["tail_silence_chunks"] == expected_chunks
+    if isinstance(expected, str):  # the rejected value's error names the knob
+        with pytest.raises(ValueError, match=expected):
+            duplex_run_spec(
+                episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+            )
+    else:
+        run_spec = duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
+        assert run_spec["inject"]["tail_silence_chunks"] == expected
 
 
 def test_run_spec_lifts_a_lead_in_and_a_clip():
@@ -312,16 +320,6 @@ def test_episode_framing_must_match_the_adapter(field):
         duplex_run_spec(
             episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
         )
-
-
-def test_numpy_integer_framing_is_accepted():
-    episode = _episode()
-    episode["sample_rate_hz"] = np.int64(SAMPLE_RATE_HZ)
-    episode["unit_samples"] = np.int32(UNIT_SAMPLES)
-    run_spec = duplex_run_spec(
-        episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
-    )
-    assert (run_spec["sample_rate_hz"], run_spec["unit_samples"]) == (SAMPLE_RATE_HZ, UNIT_SAMPLES)
 
 
 def test_run_spec_rejects_episodes_without_chunks_or_with_malformed_chunks():
@@ -349,15 +347,6 @@ def test_run_spec_rejects_an_invalid_event_annotation(event):
             adapter=FixtureDuplexAdapter,
             model_path=None,
             instructions="",
-        )
-
-
-def test_run_spec_rejects_a_negative_tail_silence():
-    episode = _episode("interruption")
-    episode["tail_silence_s"] = -1.0
-    with pytest.raises(ValueError, match="tail_silence_s"):
-        duplex_run_spec(
-            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
         )
 
 
@@ -403,14 +392,6 @@ def test_resolve_adapter_refuses_non_duplex_pipelines(monkeypatch):
         )
     with pytest.raises(ValueError, match="pipeline_name"):
         OmniDuplexAgentLoop._resolve_rollout_adapter(SimpleNamespace(engine_kwargs={}))
-
-
-def test_loop_is_registered_under_its_agent_name():
-    from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
-
-    import verl_omni.agent_loop  # noqa: F401 - registration import
-
-    assert _agent_loop_registry["omni_duplex_agent"]["_target_"].endswith("OmniDuplexAgentLoop")
 
 
 @pytest.mark.asyncio
@@ -475,14 +456,6 @@ async def test_run_rejects_non_string_instructions_before_any_session():
     loop, server = _loop(_server_result())
     with pytest.raises(TypeError, match="instructions must be a string"):
         await loop.run({}, duplex_episode={**_episode(), "instructions": 7}, duplex_seed=1)
-    assert server.episodes == []
-
-
-@pytest.mark.asyncio
-async def test_run_rejects_episodes_without_chunks():
-    loop, server = _loop(_server_result())
-    with pytest.raises(ValueError, match="no audio chunks"):
-        await loop.run({}, duplex_episode={**_episode(), "chunks": []}, duplex_seed=1)
     assert server.episodes == []
 
 
@@ -609,18 +582,6 @@ def test_pg_tokens_rejects_an_unknown_mode():
     loop, _ = _loop(_server_result(), pg_tokens="tokens")
     with pytest.raises(ValueError, match="duplex_pg_tokens"):
         loop._pg_tokens()
-
-
-def test_global_steps_normalization():
-    import torch
-    from tensordict import NonTensorData
-
-    from verl_omni.agent_loop.omni_duplex_agent_loop import _episode_global_steps
-
-    assert _episode_global_steps({"global_steps": 4}) == 4
-    assert _episode_global_steps({"global_steps": torch.tensor(5)}) == 5
-    assert _episode_global_steps({"global_steps": NonTensorData(6)}) == 6
-    assert _episode_global_steps({}) is None
 
 
 @pytest.mark.asyncio

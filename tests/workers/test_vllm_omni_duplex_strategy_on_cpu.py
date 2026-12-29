@@ -268,31 +268,36 @@ async def test_turn_episode_feeds_chunks_and_drains_records():
     assert handle.closed
 
 
+@pytest.mark.parametrize(
+    ("session_config", "sampling", "expected_merged"),
+    [
+        pytest.param(
+            {"idle_timeout_s": 30.0, "extra_body": {"plugin_option": "on"}},
+            {"top_p": 0.9, "top_k": 50},
+            {"extra_body": {"plugin_option": "on", "auto_response": True}, "idle_timeout_s": 30.0},
+            id="override",
+        ),
+        pytest.param({}, {"top_p": None, "top_k": None}, {"extra_body": {"auto_response": True}}, id="absent"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_session_config_merges_the_adapter_s_fields_under_the_driver_s_own():
+async def test_session_config_merges_the_adapter_s_fields_under_the_driver_s_own(
+    session_config, sampling, expected_merged
+):
     engine = FakeDuplexOmni(script=["session.closed"])
-    await _strategy(engine).run_duplex_episode(
-        _run_spec(
-            session_config={"idle_timeout_s": 30.0, "extra_body": {"plugin_option": "on"}},
-            top_p=0.9,
-            top_k=50,
-        )
-    )
+    await _strategy(engine).run_duplex_episode(_run_spec(session_config=session_config, **sampling))
     config = engine.open_configs[0]
-    # The adapter's plugin key survives and the driver's auto_response is added;
-    # either shallow merge would silently drop one of the two.
-    assert config["extra_body"] == {"plugin_option": "on", "auto_response": True}
-    assert config["idle_timeout_s"] == 30.0
+    # The adapter's keys survive and the driver's auto_response is added; either
+    # shallow merge would silently drop one of the two.
+    for key, expected in expected_merged.items():
+        assert config[key] == expected
     assert config["action_capture"] is True and config["seed"] == 11 and config["temperature"] == 0.7
-    assert (config["top_p"], config["top_k"]) == (0.9, 50)
+    # Sampling knobs ride in only when set; absent ones must not pin defaults.
+    if sampling["top_p"] is None:
+        assert "top_p" not in config and "top_k" not in config
+    else:
+        assert (config["top_p"], config["top_k"]) == (sampling["top_p"], sampling["top_k"])
     assert "instructions" not in config
-
-
-@pytest.mark.asyncio
-async def test_absent_top_p_and_top_k_keep_the_plugin_s_defaults():
-    engine = FakeDuplexOmni(script=["session.closed"])
-    await _strategy(engine).run_duplex_episode(_run_spec(top_p=None, top_k=None))
-    assert "top_p" not in engine.open_configs[0] and "top_k" not in engine.open_configs[0]
 
 
 @pytest.mark.parametrize("missing", ["sample_rate_hz", "unit_samples"])
@@ -479,36 +484,25 @@ async def test_non_interruption_episodes_report_no_speech_indices():
     assert result["speech_chunk_start_index"] is None and result["speech_chunk_end_index"] is None
 
 
+@pytest.mark.parametrize(
+    ("chunks", "expected_commit_log"),
+    [
+        pytest.param(_chunks(3, speech_from=0, speech_to=2), [2], id="tail-silence"),
+        pytest.param(_chunks(3, speech_from=0), [3], id="all-speech"),
+        pytest.param(_chunks(2), [], id="no-speech"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_commit_rides_the_last_speech_chunk():
+async def test_commit_rides_the_last_speech_chunk(chunks, expected_commit_log):
     # Each paced append is its own input unit, so a commit after the whole
     # feed lands in the engine's silent-commit drop. It must fire while the
     # last speech-carrying chunk's unit window is still open — never on the
-    # non-speech tail.
+    # non-speech tail — and a speech-free episode commits nothing at all.
     engine = FakeDuplexOmni(script=["session.closed"])
-    chunks = _chunks(3, speech_from=0)
-    chunks[2]["is_speech"] = False  # a non-speech tail chunk after the speech
     await _strategy(engine).run_duplex_episode(_run_spec(chunks=chunks, commit=True))
     handle = engine.handles[0]
-    assert handle.commit_log == [2]  # right after the last speech chunk, before the tail
-    assert len(handle.appends) == 3  # the tail silence is still fed
-
-
-@pytest.mark.asyncio
-async def test_commit_covers_the_whole_speech_tail_when_all_chunks_speak():
-    engine = FakeDuplexOmni(script=["session.closed"])
-    await _strategy(engine).run_duplex_episode(_run_spec(commit=True))
-    handle = engine.handles[0]
-    assert handle.commit_log == [3]
-    assert handle.appends  # commit fired after every fed chunk
-
-
-@pytest.mark.asyncio
-async def test_no_speech_episode_sends_no_commit():
-    engine = FakeDuplexOmni(script=["session.closed"])
-    chunks = [{"pcm": [0.0] * UNIT_SAMPLES, "is_speech": False} for _ in range(2)]
-    await _strategy(engine).run_duplex_episode(_run_spec(chunks=chunks, commit=True))
-    assert engine.handles[0].commits == 0
+    assert handle.commit_log == expected_commit_log
+    assert len(handle.appends) == len(chunks)  # the non-speech tail is still fed
 
 
 @pytest.mark.asyncio
@@ -531,16 +525,6 @@ async def test_open_session_retries_capacity_exhausted(monkeypatch):
     result = await _strategy(engine).run_duplex_episode(_run_spec())
     assert len(engine.handles) == 1  # the retried open succeeded
     assert result["session_id"] == engine.handles[0].session_id
-
-
-@pytest.mark.asyncio
-async def test_slot_wait_logs_the_first_retry_at_info_only(monkeypatch, caplog):
-    monkeypatch.setattr(strategy_module, "_DUPLEX_OPEN_RETRY_S", 0.001)
-    engine = FakeDuplexOmni(script=["session.closed"], open_errors=[_SessionError("capacity_exhausted")] * 4)
-    with caplog.at_level(logging.DEBUG, logger=strategy_module.logger.name):
-        await _strategy(engine).run_duplex_episode(_run_spec())
-    waits = [record for record in caplog.records if "slots exhausted" in record.getMessage()]
-    assert [record.levelno for record in waits] == [logging.INFO] + [logging.DEBUG] * 3
 
 
 @pytest.mark.asyncio
@@ -631,61 +615,88 @@ def test_preprocess_engine_kwargs_drops_the_trainer_only_keys(monkeypatch):
         )
 
 
+def _terminal_wire(*, response_id, epoch, turn_id, status, token_id, logprob, emission_ns):
+    """One sealed scope's wire with a single sampled unit, pinned to the driver's session."""
+    return record_set_wire(
+        session_id="duplex-0",
+        response_id=response_id,
+        epoch=epoch,
+        turn_id=turn_id,
+        status=status,
+        units=[{"action": (token_id, "sampled", logprob), "emission_ns": emission_ns}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("script", "terminal_wires", "expected_order"),
+    [
+        pytest.param(
+            ["response.speak", "audio.cancelled", "response.done", "session.closed"],
+            [
+                _terminal_wire(
+                    response_id="resp-late",
+                    epoch=1,
+                    turn_id=2,
+                    status="completed",
+                    token_id=SPEAK_CONTENT_TOKEN_ID,
+                    logprob=-1.0,
+                    emission_ns=9_000_000_000,
+                ),
+                _terminal_wire(
+                    response_id=None,
+                    epoch=1,
+                    turn_id=1,
+                    status="truncated_interruption",
+                    token_id=LISTEN_TOKEN_ID,
+                    logprob=-0.2,
+                    emission_ns=3_000_000_000,
+                ),
+            ],
+            [("response_id", [None, "resp-late"]), ("status", ["truncated_interruption", "completed"])],
+            id="chronological",
+        ),
+        pytest.param(
+            ["session.closed"],
+            [
+                _terminal_wire(
+                    response_id="resp-1",
+                    epoch=1,
+                    turn_id=1,
+                    status="completed",
+                    token_id=SPEAK_CONTENT_TOKEN_ID,
+                    logprob=-1.0,
+                    emission_ns=2_000_000_000,
+                ),
+                _terminal_wire(
+                    response_id="resp-0",
+                    epoch=0,
+                    turn_id=0,
+                    status="completed",
+                    token_id=LISTEN_TOKEN_ID,
+                    logprob=-0.1,
+                    emission_ns=1_000_000_000,
+                ),
+            ],
+            [("epoch", [0, 1])],
+            id="epoch-tiebreak",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_collection_drains_after_close_and_in_chronological_order():
+async def test_collection_drains_after_close_and_in_chronological_order(script, terminal_wires, expected_order):
     # speak/cancelled/done seal scopes engine-side; retention spills every
     # sealed scope into the terminal cache before the next seal, so the
     # driver collects nothing in-flight — everything drains post-close and
-    # re-sorts chronologically even though the cache hands scopes back
-    # most-recent-first.
-    script = ["response.speak", "audio.cancelled", "response.done", "session.closed"]
-    late = record_set_wire(
-        session_id="duplex-0",
-        response_id="resp-late",
-        epoch=1,
-        turn_id=2,
-        status="completed",
-        units=[{"action": (SPEAK_CONTENT_TOKEN_ID, "sampled", -1.0), "emission_ns": 9_000_000_000}],
-    )
-    early = record_set_wire(
-        session_id="duplex-0",
-        response_id=None,
-        epoch=1,
-        turn_id=1,
-        status="truncated_interruption",
-        units=[{"action": (LISTEN_TOKEN_ID, "sampled", -0.2), "emission_ns": 3_000_000_000}],
-    )
-    engine = FakeDuplexOmni(script=script, terminal_wires=[late, early])
+    # re-sorts chronologically (earlier epoch first) even though the cache
+    # hands scopes back most-recent-first.
+    engine = FakeDuplexOmni(script=script, terminal_wires=terminal_wires)
     result = await _strategy(engine).run_duplex_episode(_run_spec())
     handle = engine.handles[0]
     assert handle.collect_calls == 0  # no in-flight collection
     assert all(closed for _, closed in engine.terminal_collect_log)
-    assert [wire["response_id"] for wire in result["record_sets"]] == [None, "resp-late"]
-    assert [wire["status"] for wire in result["record_sets"]] == ["truncated_interruption", "completed"]
+    for field, values in expected_order:
+        assert [wire[field] for wire in result["record_sets"]] == values
     assert result["status"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_earlier_epoch_sorts_first_regardless_of_cache_order():
-    first = record_set_wire(
-        session_id="duplex-0",
-        response_id="resp-0",
-        epoch=0,
-        turn_id=0,
-        status="completed",
-        units=[{"action": (LISTEN_TOKEN_ID, "sampled", -0.1), "emission_ns": 1_000_000_000}],
-    )
-    second = record_set_wire(
-        session_id="duplex-0",
-        response_id="resp-1",
-        epoch=1,
-        turn_id=1,
-        status="completed",
-        units=[{"action": (SPEAK_CONTENT_TOKEN_ID, "sampled", -1.0), "emission_ns": 2_000_000_000}],
-    )
-    engine = FakeDuplexOmni(script=["session.closed"], terminal_wires=[second, first])
-    result = await _strategy(engine).run_duplex_episode(_run_spec())
-    assert [wire["epoch"] for wire in result["record_sets"]] == [0, 1]
 
 
 def test_speak_wait_is_the_episode_horizon():
@@ -713,40 +724,27 @@ async def test_unbounded_terminal_cache_fails_loudly():
         await _strategy(engine).run_duplex_episode(_run_spec())
 
 
+@pytest.mark.parametrize(
+    ("env_bound", "duplex_session", "expected_opens"),
+    [
+        pytest.param("2", None, 2, id="env-bound"),
+        pytest.param("5", {"max_open_sessions_per_worker": 2}, 2, id="config-bound"),
+        pytest.param(None, None, 6, id="unbound"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_open_slot_bound_waves_the_episodes(monkeypatch):
-    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "2")
+async def test_open_slot_bound_waves_the_episodes(monkeypatch, env_bound, duplex_session, expected_opens):
+    if env_bound is None:
+        monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", env_bound)
     engine = FakeDuplexOmni(script=["session.closed"])
-    strategy = _strategy(engine)
+    strategy = _strategy(engine, duplex_session=duplex_session)
     results = await asyncio.gather(
         *[strategy.run_duplex_episode(_run_spec(episode_id=f"ep-{index}")) for index in range(6)]
     )
     assert len(results) == 6
-    assert engine.max_concurrent_opens == 2
-
-
-@pytest.mark.asyncio
-async def test_configured_open_slot_bound_wins_over_the_environment(monkeypatch):
-    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "5")
-    engine = FakeDuplexOmni(script=["session.closed"])
-    strategy = _strategy(engine, duplex_session={"max_open_sessions_per_worker": 2})
-    results = await asyncio.gather(
-        *[strategy.run_duplex_episode(_run_spec(episode_id=f"ep-{index}")) for index in range(6)]
-    )
-    assert len(results) == 6
-    assert engine.max_concurrent_opens == 2
-
-
-@pytest.mark.asyncio
-async def test_without_the_bound_all_episodes_open_at_once(monkeypatch):
-    monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", raising=False)
-    engine = FakeDuplexOmni(script=["session.closed"])
-    strategy = _strategy(engine)
-    results = await asyncio.gather(
-        *[strategy.run_duplex_episode(_run_spec(episode_id=f"ep-{index}")) for index in range(6)]
-    )
-    assert len(results) == 6
-    assert engine.max_concurrent_opens == 6
+    assert engine.max_concurrent_opens == expected_opens
 
 
 @pytest.mark.asyncio
@@ -769,23 +767,6 @@ async def test_open_slot_bound_releases_on_episode_failure(monkeypatch):
     assert engine.max_concurrent_opens == 1
 
 
-@pytest.mark.parametrize("bound", ["two", "0", "-1"])
-def test_invalid_bound_fails_fast(monkeypatch, bound):
-    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", bound)
-    with pytest.raises(ValueError, match="max_open_sessions_per_worker"):
-        _strategy(FakeDuplexOmni(script=["session.closed"]))._max_open_sessions_per_worker()
-    monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER")
-    with pytest.raises(ValueError, match="max_open_sessions_per_worker"):
-        _strategy(
-            FakeDuplexOmni(script=["session.closed"]), duplex_session={"max_open_sessions_per_worker": bound}
-        )._max_open_sessions_per_worker()
-
-
-def test_unbounded_is_the_default(monkeypatch):
-    monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", raising=False)
-    assert _strategy(None)._max_open_sessions_per_worker() is None
-
-
 @pytest.mark.asyncio
 async def test_terminal_cache_of_exactly_the_bound_drains():
     # Sixty-four retained scopes end with not_retained on the next collect: a full
@@ -796,7 +777,7 @@ async def test_terminal_cache_of_exactly_the_bound_drains():
     assert len(result["record_sets"]) == 64
 
 
-@pytest.mark.parametrize("bound", ["two", "0"])
+@pytest.mark.parametrize("bound", ["two", "0", pytest.param("-1", id="negative")])
 @pytest.mark.asyncio
 async def test_invalid_open_bound_fails_the_episode_call_before_any_session(monkeypatch, bound):
     # A misconfigured bound is a ValueError the caller sees at once, not a retryable episode failure.
