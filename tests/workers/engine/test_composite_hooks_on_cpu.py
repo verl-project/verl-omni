@@ -87,7 +87,7 @@ def test_diffusion_config_defaults_and_frozen_policy():
 def test_pipeline_config_rejects_explicit_null_cfg_interval():
     from hydra.errors import InstantiationException
     from omegaconf import OmegaConf
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     config = OmegaConf.create(
         "_target_: verl_omni.workers.config.diffusion.DiffusionPipelineConfig\ncfg_interval: null"

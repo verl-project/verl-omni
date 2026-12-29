@@ -36,14 +36,14 @@ from typing import Callable, Iterator
 
 import torch
 from torch.distributed.tensor import DTensor
-from verl.utils.device import get_device_id
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.device import get_device_id
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     fsdp_version,
     merged_lora_context,
     normalize_peft_param_name,
     replace_lora_wrapper,
 )
-from verl.utils.model import convert_weight_keys
 
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.fsdp_utils import collect_lora_params

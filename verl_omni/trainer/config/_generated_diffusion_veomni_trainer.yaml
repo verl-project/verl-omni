@@ -325,7 +325,8 @@ actor_rollout_ref:
       _target_: verl.workers.config.MultiTurnConfig
       enable: false
     engine_kwargs:
-      vllm_omni: {}
+      vllm_omni:
+        stage_init_timeout: 1800
     enable_prompt_embed_cache: false
     prompt_embed_cache_size: 32
     enable_prompt_embed_cache_routing_affinity: false
@@ -415,6 +416,14 @@ actor_rollout_ref:
     prometheus:
       _target_: verl.workers.config.PrometheusConfig
       enable: false
+    trace:
+      _target_: verl.workers.config.TraceConfig
+      project_name: ${oc.select:trainer.project_name,null}
+      experiment_name: ${oc.select:trainer.experiment_name,null}
+      backend: null
+      token2text: false
+      max_samples_per_step_per_worker: null
+      enable_otel: false
     quantization: null
     mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
     external_lib: null
@@ -435,6 +444,8 @@ actor_rollout_ref:
     config_path: null
     text_encoder_subfolder: text_encoder
     transformer_subfolder: transformer
+    train_ar: false
+    freeze_diffusion: false
     attn_backend: _flash_3_varlen_hub
     use_regional_compile: false
     regional_compile_options:
@@ -489,6 +500,7 @@ actor_rollout_ref:
       sde_contiguous: ${oc.select:actor_rollout_ref.rollout.algo.sde_contiguous,true}
     ar:
       _target_: verl_omni.workers.config.diffusion.DiffusionModelARConfig
+      target_modules: null
       override_config: {}
       optim:
         _target_: verl_omni.workers.config.diffusion.DiffusionModelAROptimizerConfig
@@ -759,6 +771,10 @@ algorithm:
     rollout_rs: null
     rollout_rs_threshold: null
 trainer:
+  determinism:
+    _target_: verl_omni.trainer.config.DeterminismConfig
+    enable: false
+    seed: null
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples
@@ -791,6 +807,7 @@ trainer:
   device: cuda
   use_v1: true
   train_ar: false
+  reuse_proximal_anchor: false
   v1:
     worker_side_trajectory: false
     watchdog:
@@ -889,7 +906,7 @@ transfer_queue:
       local_buffer_size: 1073741824
       hard_pin: true
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout:
     enable: false
     dump_dir: ~/.verl/rollout_dump

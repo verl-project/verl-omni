@@ -24,7 +24,7 @@ from model_fixtures import forward_inputs, tiny_transformer
 from peft import LoraConfig
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 
 def _tensor_outputs(output) -> tuple[torch.Tensor, ...]:

@@ -32,7 +32,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
 from verl_omni.trainer.diffusion.distillation.tdm import (
@@ -329,6 +329,7 @@ class FlowGRPOLoss(DiffusionLossFn):
         rollout_is_weights: Optional[torch.Tensor] = None,
         unit_weights: Optional[torch.Tensor] = None,
         loss_normalizer: Optional[float] = None,
+        defer_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the clipped policy objective and related metrics for FlowGRPO.
 
@@ -349,6 +350,7 @@ class FlowGRPOLoss(DiffusionLossFn):
                 IS weights and RS rejection (rejected samples have weight 0). When provided,
                 the per-element policy loss is multiplied by these (detached) weights before
                 the mean reduction.
+            defer_metrics (bool): Keep metrics as detached scalars on the input device.
         """
         assert config is not None, "config is required for FlowGRPOLoss!"
         if log_prob.shape != old_log_prob.shape or log_prob.shape != advantages.shape:
@@ -371,8 +373,6 @@ class FlowGRPOLoss(DiffusionLossFn):
             advantages = advantages.masked_fill(~valid, 0.0)
             if rollout_is_weights is not None:
                 rollout_is_weights = rollout_is_weights.masked_fill(~valid, 0.0)
-        else:
-            valid = torch.ones_like(log_prob, dtype=torch.bool)
         if loss_normalizer is not None and (not math.isfinite(loss_normalizer) or loss_normalizer <= 0):
             raise ValueError("FlowGRPO loss_normalizer must be finite and positive")
         loss_cfg = config.diffusion_loss
@@ -402,8 +402,10 @@ class FlowGRPOLoss(DiffusionLossFn):
             pg_loss = per_elem_loss.mean()
 
         with torch.no_grad():
-            ratio = ratio[valid] if valid.any() else ratio.new_ones(1)
-            log_ratio = log_ratio[valid] if valid.any() else log_ratio.new_zeros(1)
+            if unit_weights is not None:
+                ratio, log_ratio = ratio[valid], log_ratio[valid]
+                if not ratio.numel():
+                    ratio, log_ratio = ratio.new_ones(1), log_ratio.new_zeros(1)
             ppo_kl = torch.mean(-log_ratio)
             pg_clipfrac = torch.mean((torch.abs(ratio - 1.0) > loss_cfg.clip_ratio).float())
             pg_clipfrac_higher = torch.mean((ratio - 1.0 > loss_cfg.clip_ratio).float())
@@ -412,15 +414,17 @@ class FlowGRPOLoss(DiffusionLossFn):
             ratio_std = ratio.std(unbiased=ratio.numel() > 1)
 
         pg_metrics = {
-            "actor/ppo_kl": ppo_kl.detach().item(),
-            "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-            "actor/pg_clipfrac_higher": pg_clipfrac_higher.detach().item(),
-            "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
-            "actor/ratio_mean": ratio_mean.detach().item(),
-            "actor/ratio_square_mean": ratio.square().mean().detach().item(),
-            "actor/ratio_std": ratio_std.detach().item(),
+            "actor/ppo_kl": ppo_kl,
+            "actor/pg_clipfrac": pg_clipfrac,
+            "actor/pg_clipfrac_higher": pg_clipfrac_higher,
+            "actor/pg_clipfrac_lower": pg_clipfrac_lower,
+            "actor/ratio_mean": ratio_mean,
+            "actor/ratio_square_mean": ratio.detach().square().mean(),
+            "actor/ratio_std": ratio_std,
         }
-        return pg_loss, pg_metrics
+        if defer_metrics:
+            return pg_loss, pg_metrics
+        return pg_loss, {key: value.item() for key, value in pg_metrics.items()}
 
     def __call__(
         self,
@@ -437,6 +441,7 @@ class FlowGRPOLoss(DiffusionLossFn):
             rollout_is_weights=data.get("rollout_is_weights", None),
             unit_weights=data.get("loss_unit_weight", None),
             loss_normalizer=tu.get_non_tensor_data(data, "loss_normalizer", default=None),
+            defer_metrics=tu.get_non_tensor_data(data, "defer_diffusion_metrics", default=False),
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
@@ -1031,7 +1036,7 @@ class DiffusionNFTLoss(DiffusionLossFn):
         rewards = rewards.detach().float()
         advantages = rewards.clone()
         id2score: dict[Any, list[torch.Tensor]] = defaultdict(list)
-        batch_std = torch.std(rewards) if global_std else None
+        batch_std = torch.std(rewards, unbiased=rewards.numel() > 1) if global_std else None
 
         for idx, group_id in enumerate(uid):
             id2score[group_id].append(rewards[idx])
@@ -2704,7 +2709,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
             problems.append(
-                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "trainer.v1.trainer_mode must not be separate_async (its data actor can serve rollouts of an "
                 "older policy than the old adapter that recomputes v_old)"
             )
         return problems
@@ -2992,6 +2997,19 @@ class DiffusionARTLoss(DiffusionLossFn):
         return batch
 
 
+def _kl_transition_inputs(
+    model_output: dict[str, Any], data: TensorDict, target_mean: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mean, std = model_output["prev_sample_mean"], model_output["std_dev_t"]
+    valid = data.get("valid_trajectory", None)
+    if valid is None:
+        return mean, std
+
+    # A copied trajectory contributes zero KL while keeping the same denominator as the policy loss.
+    valid = valid.view(-1, *([1] * (mean.ndim - 1)))
+    return torch.where(valid, mean, target_mean), torch.where(valid, std, 1.0)
+
+
 @register_diffusion_loss("kl")
 class KLLoss(DiffusionLossFn):
     """KL divergence between current and reference reverse-SDE means."""
@@ -3056,10 +3074,11 @@ class KLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["ref_prev_sample_mean"])
         kl_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             ref_prev_sample_mean=data["ref_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
             unit_weights=data.get("loss_unit_weight", None),
             loss_normalizer=tu.get_non_tensor_data(data, "loss_normalizer", default=None),
         )
@@ -3312,10 +3331,11 @@ class DistillKLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["teacher_prev_sample_mean"])
         distill_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             teacher_prev_sample_mean=data["teacher_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
         )
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 

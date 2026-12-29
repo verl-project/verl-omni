@@ -23,9 +23,11 @@ from typing import Any
 
 from verl_omni.utils.agentic.config import agentic_get, agentic_get_bool
 from verl_omni.utils.agentic.max_passes import max_generate_passes
+from verl_omni.utils.agentic.text_clip import clip_to_sentences
 
 __all__ = [
     "build_forced_reflection",
+    "count_executed_generates",
     "count_successful_generates",
     "count_successful_judges",
     "fits_response_budget",
@@ -254,6 +256,34 @@ def _is_live_generate_observation(text: str) -> bool:
     )
 
 
+def _is_executed_generate_observation(text: str) -> bool:
+    return (
+        re.search(r"\bagentic_tool\s+ok=[01]\b", text, re.IGNORECASE) is not None
+        and re.search(r"\bbackend\s*=\s*(?!fewshot\b)[A-Za-z0-9_]+\b", text, re.IGNORECASE) is not None
+    )
+
+
+def count_executed_generates(messages: list[dict[str, Any]]) -> int:
+    """Count live ``generate_image`` observations the harness executed.
+
+    Includes ``ok=0`` refusals (such as pass-cap blocks) while excluding few-shot
+    prompt examples and dropped same-turn calls that never ran.
+
+    Args:
+        messages: Full chat message list.
+
+    Returns:
+        Number of live executed ``generate_image`` tool observations.
+    """
+    return sum(
+        1
+        for message in messages_after_last_user(messages)
+        if message.get("role") == "tool"
+        and _is_executed_generate_observation(tool_message_text(message))
+        and not _is_fewshot_observation(tool_message_text(message))
+    )
+
+
 def count_successful_judges(messages: list[dict[str, Any]]) -> int:
     """Count successful live judge observations after the live user turn.
 
@@ -353,15 +383,16 @@ def build_forced_reflection(
         flags=re.IGNORECASE | re.DOTALL,
     )
     good_enough = (good_enough_value or "").upper() == "YES"
-    findings = re.sub(r"\s+", " ", (findings_value or "").strip())[:220]
-    fixes = re.sub(r"\s+", " ", (fixes_value or "").strip())[:160]
+    findings = clip_to_sentences(findings_value or "", 220)
+    fixes = clip_to_sentences(fixes_value or "", 160)
     if not findings:
         findings = "see VL facet scores above"
+    findings_clause = findings if findings.endswith((".", "…", "!", "?", "。", "！", "？")) else f"{findings}."
 
     if good_enough:
         text = (
             f"Reflection: VL judge reports correctness={correctness}, aesthetics={aesthetics}, "
-            f"good_enough=YES. {findings} Stop now; do not call another tool. "
+            f"good_enough=YES. {findings_clause} Stop now; do not call another tool. "
             "Your next and only action must be exactly Done. agentic_stop_decision_required=1"
         )
         return text, True
@@ -369,14 +400,17 @@ def build_forced_reflection(
         text = (
             f"Reflection: VL judge reports correctness={correctness}, aesthetics={aesthetics}, "
             f"good_enough=NO after generate_image pass {generate_pass}/{max_passes}. "
-            f"{findings} {max_passes}-pass max reached; stop now and do not call another tool. "
+            f"{findings_clause} {max_passes}-pass max reached; stop now and do not call another tool. "
             "Your next and only action must be exactly Done. "
             "agentic_force_stop_max_passes=1 agentic_stop_decision_required=1"
         )
         return text, True
-    fix_note = f" Suggested fixes: {fixes}." if fixes and fixes.lower() != "none" else ""
+    fix_note = ""
+    if fixes and fixes.lower() != "none":
+        fix_clause = fixes if fixes.endswith((".", "…", "!", "?", "。", "！", "？")) else f"{fixes}."
+        fix_note = f" Suggested fixes: {fix_clause}"
     text = (
         f"Reflection: VL judge reports correctness={correctness}, aesthetics={aesthetics}, "
-        f"good_enough=NO. {findings}.{fix_note} Rewriting the diffusion prompt next."
+        f"good_enough=NO. {findings_clause}{fix_note} Rewriting the diffusion prompt next."
     )
     return text, False

@@ -34,18 +34,18 @@ from verl.checkpoint_engine import CheckpointEngineRegistry
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_device_name, get_torch_device, is_npu_available, set_expandable_segments
-from verl.utils.distributed import initialize_global_process_group_ray, set_numa_affinity
-from verl.utils.flops_counter import FlopsCounter
-from verl.utils.import_utils import import_external_libs
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_npu_available, set_expandable_segments
+from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
-from verl.utils.py_functional import append_to_dict
-from verl.utils.torch_functional import allgather_dict_into_dict
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.profiler.flops_counter import FlopsCounter
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
     DistillationConfig,
@@ -55,7 +55,7 @@ from verl.workers.config import (
     TrainingWorkerConfig,
 )
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
-from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
+from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
 from verl.workers.utils.losses import ppo_loss
 
 # Register nitrobrew / nitrobrew_reverse_kl aggregate into verl's loss registry.
@@ -200,7 +200,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         initialize_global_process_group_ray(timeout_second=None)
 
-        set_numa_affinity()
+        from verl_omni.tools.numa import spread_optimizer_workers
+
+        if is_npu_available or not spread_optimizer_workers(config, EngineRegistry, self.rank, torch.get_num_threads()):
+            set_numa_affinity()
 
         self.config = config
         self.model_config = self.config.model_config
@@ -269,6 +272,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -281,8 +285,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -470,15 +475,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if val and isinstance(val[0], Metric):
+                                output[key] = _aggregate_dp_metrics(val, dp_size=dp_size)
+                            elif val and isinstance(val[0], list):
+                                output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 if return_model_output:
@@ -526,6 +531,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
         delta_time = timer.last
 
@@ -722,8 +732,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
-        self.actor.set_loss_fn(loss_fn=loss_fn)
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        self.actor.set_loss_fn(loss_fn=loss_fn, prepare_batch_fn=prepare_batch_fn)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -1058,7 +1068,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        tu.assign_non_tensor(data, enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False))
+        tu.assign_non_tensor(
+            data,
+            enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False),
+            timestep_staging_chunk_size=self.config.actor.get("timestep_staging_chunk_size", 1),
+        )
         tu.assign_non_tensor(
             data,
             use_no_sync_for_gradient_accumulation=self.config.actor.get("use_no_sync_for_gradient_accumulation", False),
@@ -1505,3 +1519,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+def _aggregate_dp_metrics(metric_lists: list[Metric], dp_size: int) -> float:
+    merged = metric_lists[0].init_list()
+    for metric in metric_lists:
+        merged.extend(metric)
+    value = merged.aggregate()
+    if merged.aggregation == AggregationType.SUM:
+        value = value / dp_size
+    return float(value)

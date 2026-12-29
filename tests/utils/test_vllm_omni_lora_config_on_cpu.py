@@ -107,7 +107,7 @@ def test_diffusion_stages_own_no_llm_lora_fields():
 
 def test_real_verl_tensor_lora_loader_preserves_qwen_prefixes(monkeypatch):
     import torch
-    from verl.utils.vllm.utils import TensorLoRARequest, VLLMHijack
+    from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack
     from vllm.lora import lora_model
     from vllm.lora.lora_model import LoRAModel
     from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager

@@ -25,8 +25,8 @@ reshard_after_forward: true
 # Enable FSDP2 manual prefetching.
 forward_prefetch: true
 
-# Model dtype used while loading VeOmni weights. Match the working FSDP
-# Qwen-Image recipe to avoid keeping fp32 actor weights in colocated runs.
+# Default rollout export dtype for floating-point weights. Modules excluded from VeOmni
+# mixed precision export in FP32 unless the model adapter overrides the selection.
 model_dtype: bfloat16
 
 # Whether to use mixed precision in FSDP2.
@@ -57,7 +57,7 @@ activation_gpu_limit: 0.0
 strategy: veomni
 
 # Actor/ref attention; model.attn_backend applies to FSDP only. The VeOmni engine accepts
-# eager (native SDPA), flash_attention_2_hub and flash_attention_3_hub for every model.
+# eager (native SDPA), flash_attention_2_hub and flash_attention_3_hub where supported by the model and device.
 attn_implementation: eager
 
 # MoE backend selector.

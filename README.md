@@ -145,6 +145,13 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
+    <td><a href="examples/flowgrpo_trainer/cosmos3/README.md">Cosmos3-Edge</a></td>
+    <td>World model / Diffusion</td>
+    <td>Text → Image, Text + Image → Video</td>
+    <td>FlowGRPO (LoRA)</td>
+    <td>✅</td>
+  </tr>
+  <tr>
     <td>Wan2.2</td>
     <td>Diffusion generator</td>
     <td>Text → Video</td>

@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
-from verl.utils.reward_score import default_compute_score as _upstream_default_compute_score
+from verl.experimental.reward_loop.reward_score import default_compute_score as _upstream_default_compute_score
 
 from verl_omni.reward_loop.reward_manager.media import _reward_extra_info
 from verl_omni.workers.config.reward import DEPRECATED_AUDIO_MANAGER_MESSAGE

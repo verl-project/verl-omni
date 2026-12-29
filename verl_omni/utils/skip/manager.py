@@ -26,16 +26,16 @@ from functools import wraps
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.trainer.ppo.utils import need_reference_policy
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.skip import SkipManager
-from verl.utils.skip.base_skip import SKIP_REGISTRY
-from verl.utils.skip.config import RolloutTqSkipConfig
+from verl.trainer.utils.skip import SkipManager
+from verl.trainer.utils.skip.base_skip import SKIP_REGISTRY
+from verl.trainer.utils.skip.config import RolloutTqSkipConfig
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.utils.skip.config import OmniSkipConfig
 from verl_omni.utils.skip.stage_skip import STAGE_SKIP_ROLES
 from verl_omni.workers.config.reward import streaming_reward_enabled
 
-__all__ = ["annotate_stage", "init_skip_manager"]
+__all__ = ["annotate_stage", "init_skip_manager", "upstream_skip_config"]
 
 
 def annotate_stage(role: str) -> Callable:
@@ -81,11 +81,7 @@ def init_skip_manager(config: DictConfig) -> None:
     if not use_v1 and OmegaConf.select(config, "skip.rollout_tq.enable", default=False):
         raise ValueError("skip.rollout_tq requires trainer.use_v1=true. Use skip.rollout on V0.")
 
-    upstream_config = OmegaConf.create(config)
-    for role in ("rollout", "async_rollout"):
-        if role in upstream_config.skip:
-            with open_dict(upstream_config.skip):
-                del upstream_config.skip[role]
+    upstream_config = upstream_skip_config(config)
     rollout_config = OmegaConf.select(config, "skip.rollout")
     rollout = None
     if rollout_config is not None:
@@ -108,6 +104,26 @@ def init_skip_manager(config: DictConfig) -> None:
     _check_skip_conflicts(config)
 
 
+def upstream_skip_config(config: DictConfig) -> DictConfig:
+    """Copy ``config`` without the verl-omni-only ``skip`` keys that verl's schema rejects.
+
+    Args:
+        config: The whole trainer config; a missing ``skip`` block is copied as is.
+
+    Returns:
+        A copy of ``config`` with ``skip.rollout`` and ``skip.async_rollout`` dropped; ``config``
+        itself is left untouched.
+    """
+    upstream_config = OmegaConf.create(config)
+    skip = OmegaConf.select(upstream_config, "skip")
+    if skip is not None:
+        for role in ("rollout", "async_rollout"):
+            if role in skip:
+                with open_dict(skip):
+                    del skip[role]
+    return upstream_config
+
+
 def _check_skip_conflicts(config: DictConfig) -> None:
     enabled = {role for role in STAGE_SKIP_ROLES if role in SkipManager.skip_instances}
     if not enabled:
@@ -124,7 +140,10 @@ def _check_skip_conflicts(config: DictConfig) -> None:
             raise ValueError("omni_skip.ref_log_prob is inert: this configuration runs no reference policy.")
 
     trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
-    if trainer_type != "policy_gradient" and enabled & {"old_log_prob", "advantage"}:
+    if trainer_type not in {"policy_gradient", "composite_policy_gradient"} and enabled & {
+        "old_log_prob",
+        "advantage",
+    }:
         raise ValueError(
             f"omni_skip.old_log_prob / omni_skip.advantage are inert with algorithm.trainer_type={trainer_type}: "
             "direct-preference trainers never recompute old log probs or advantages."
@@ -140,6 +159,11 @@ def _check_skip_conflicts(config: DictConfig) -> None:
             raise ValueError(
                 "omni_skip.old_log_prob conflicts with algorithm.rollout_correction.bypass_mode: both "
                 "substitute old log probs, so the values actually used would be ambiguous. Disable one."
+            )
+        if bool(OmegaConf.select(config, "trainer.reuse_proximal_anchor", default=False)):
+            raise ValueError(
+                "omni_skip.old_log_prob conflicts with trainer.reuse_proximal_anchor: the rows anchored by the "
+                "training forward never reach the stage. Disable one."
             )
         from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 

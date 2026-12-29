@@ -18,9 +18,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tokenizer import normalize_token_ids
-from verl.utils.tracking import RLInsightLogger
 from vllm_omni.lora.request import LoRARequest
 
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
@@ -182,6 +182,18 @@ class OmniStrategyBase(ABC):
             engine_kwargs: The engine keyword-argument dict, mutated in place.
         """
         engine_kwargs.pop("output_mode", None)
+
+    @staticmethod
+    def _derive_init_timeout(engine_kwargs: dict[str, Any]) -> None:
+        """Seed the overall start-up deadline from the stage budget; a hyphenated key shadows its underscored twin."""
+
+        # A hyphenated key is a CLI-style override and wins over the config's underscored default.
+        for name in ("stage_init_timeout", "init_timeout"):
+            if name.replace("_", "-") in engine_kwargs:
+                engine_kwargs.pop(name, None)
+        stage_timeout = engine_kwargs.get("stage-init-timeout", engine_kwargs.get("stage_init_timeout"))
+        if stage_timeout is not None and engine_kwargs.get("init-timeout", engine_kwargs.get("init_timeout")) is None:
+            engine_kwargs["init_timeout"] = max(int(stage_timeout), 600)
 
     def collective_rpc_stage_ids(self, method: Any) -> list[int] | None:
         """Return pipeline stages targeted by a shared collective RPC.

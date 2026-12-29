@@ -119,7 +119,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.text_encoder_tp_size=$TEXT_ENCODER_TP \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.enable_cpu_offload=True \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout=1800 \
     +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.init_timeout=3600 \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.seed=42 \

@@ -27,8 +27,8 @@ import ray
 import torch
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss
@@ -72,7 +72,7 @@ class LoRAFSDPTestWorker(TrainingWorker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def report_fsdp_topology(self):
         import torch.distributed as dist
-        from verl.utils.fsdp_utils import fsdp_version
+        from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
 
         return {
             "fsdp_version": fsdp_version(self.engine.module),

@@ -43,7 +43,8 @@ def test_launcher_selects_the_separate_async_trainer():
     settings = _active_settings()
 
     assert "trainer.v1.trainer_mode=omni_separate_async" in settings
-    assert "trainer.v1.separate_async.num_warmup_batches=1" in settings
+    assert "trainer.v1.separate_async.watermark_batches=1" in settings
+    assert not any("num_warmup_batches" in line for line in settings)
     assert "trainer.v1.separate_async.parameter_sync_step=8" in settings
     assert "trainer.v1.sampler.max_off_policy_threshold=8" in settings
     assert "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl" in settings

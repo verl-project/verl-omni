@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 import torch
 from diffusers import ModelMixin, SchedulerMixin
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.config import DiffusionModelConfig
 
@@ -79,7 +79,7 @@ class DiffusionModelBase(ABC):
         """Resolve an adapter before a full ``DiffusionModelConfig`` exists."""
         key = (architecture, algorithm)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -145,7 +145,7 @@ class DiffusionModelBase(ABC):
 
     @classmethod
     def validate_engine_config(cls, engine_config) -> None:
-        """Validate adapter requirements before NFT engine initialization."""
+        """Validate adapter requirements before engine initialization."""
         return
 
     @classmethod
@@ -224,6 +224,30 @@ class DiffusionModelBase(ABC):
     def validate_lora_config(cls, model_config: DiffusionModelConfig) -> None:
         """Validate LoRA settings; default no-op. Override for rollout-sync-constrained models."""
         return
+
+    @classmethod
+    def veomni_export_fp32_module_names(cls, transformer: torch.nn.Module) -> set[str]:
+        """Return exact base module paths for FP32 rollout export before key remapping.
+
+        By default, select the types VeOmni excludes from mixed precision. Each
+        path covers only tensors owned directly by that module. Override this
+        hook when rollout needs a different selection, or return an empty set
+        to use the configured export dtype for all floating-point tensors.
+        """
+        get_ignored = getattr(transformer, "get_ignore_modules_in_mixed_precision", None)
+        ignored_types = get_ignored() if get_ignored is not None else None
+        if not ignored_types:
+            return set()
+        return {name for name, layer in transformer.named_modules() if isinstance(layer, ignored_types)}
+
+    @classmethod
+    def veomni_export_weight_keys(
+        cls, params: dict[str, torch.Tensor], module: torch.nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Map VeOmni base and adapter keys into the rollout checkpoint namespace."""
+        from verl.utils.tensor.model import convert_weight_keys
+
+        return convert_weight_keys(params, module)
 
     @classmethod
     def configure_veomni_lora(cls, transformer: torch.nn.Module) -> None:
@@ -643,7 +667,7 @@ class VllmOmniPipelineBase:
         M-RoPE) override this as a ``@staticmethod`` on the registered pipeline
         class; :meth:`resolve_ar_position_ids` dispatches to that override.
         """
-        from verl.utils.model import compute_position_id_with_mask
+        from verl.utils.tensor.model import compute_position_id_with_mask
 
         return compute_position_id_with_mask(attention_mask)
 
@@ -785,7 +809,7 @@ class OmniModelBase(ABC):
         """
         key = (architecture, stage)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -946,10 +970,10 @@ class OmniModelBase(ABC):
 
     @classmethod
     def get_megatron_forward(cls) -> Callable:
-        """Return the pipeline's model-forward callable for the BSHD LM engine.
+        """Return the pipeline's model-forward callable for the packed THD LM engine.
 
         The callable consumes the prepared token and multimodal inputs plus
-        verl's logits-processing arguments, and returns BSHD-postprocessed
+        verl's logits-processing arguments, and returns THD-postprocessed
         output. Import optional Megatron dependencies inside the override.
         """
         raise NotImplementedError(f"{cls.__name__} does not provide a Megatron forward.")
@@ -1236,7 +1260,7 @@ class DiffusionModelARBase:
         """Return the registered AR adapter, or ``None`` when AR is not trained."""
         external_lib: Optional[str] = getattr(model_config, "external_lib", None)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         return cls._registry.get((model_config.architecture, model_config.algorithm))

@@ -20,7 +20,7 @@ from hydra import compose, initialize_config_dir
 
 import verl_omni
 from verl_omni.trainer.config import DiffusionAlgoConfig
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import validate_distillation_config
+from verl_omni.utils.config import validate_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -55,27 +55,25 @@ def compose_cfg(overrides):
 
 class TestValidateDistillationConfig:
     def test_pure_distill_kl_passes(self):
-        validate_distillation_config(
-            compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
-        )
+        validate_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
     def test_auxiliary_distill_loss_passes(self):
-        validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.use_distill_loss=true"]))
+        validate_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.use_distill_loss=true"]))
 
     def test_default_config_passes(self):
-        validate_distillation_config(compose_cfg([]))
+        validate_config(compose_cfg([]))
 
     def test_enabled_but_no_distill_loss_raises(self):
         with pytest.raises(ValueError, match="distill"):
-            validate_distillation_config(compose_cfg(ENABLE))
+            validate_config(compose_cfg(ENABLE))
 
     def test_distill_loss_but_no_teacher_raises(self):
         with pytest.raises(ValueError, match="teacher"):
-            validate_distillation_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
+            validate_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
     def test_distill_fm_mse_rejected(self):
         with pytest.raises(NotImplementedError, match="distill_fm_mse"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -87,7 +85,7 @@ class TestValidateDistillationConfig:
 
     def test_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="guidance_scale"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -100,7 +98,7 @@ class TestValidateDistillationConfig:
 
     def test_inherited_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="model.pipeline.guidance_scale"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -112,7 +110,7 @@ class TestValidateDistillationConfig:
             )
 
     def test_teacher_cfg_with_student_cfg_passes(self):
-        validate_distillation_config(
+        validate_config(
             compose_cfg(
                 ENABLE
                 + [
@@ -124,7 +122,7 @@ class TestValidateDistillationConfig:
         )
 
     def test_teacher_without_cfg_under_cfg_free_student_passes(self):
-        validate_distillation_config(
+        validate_config(
             compose_cfg(
                 ENABLE
                 + [
@@ -137,7 +135,7 @@ class TestValidateDistillationConfig:
 
     def test_direct_preference_trainer_rejected(self):
         with pytest.raises(NotImplementedError, match="policy_gradient"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     ENABLE
                     + [
@@ -148,62 +146,58 @@ class TestValidateDistillationConfig:
             )
 
     def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
-        validate_distillation_config(compose_cfg(TDM))
+        validate_config(compose_cfg(TDM))
 
     def test_tdm_rejects_the_legacy_teacher_runtime(self):
         with pytest.raises(ValueError, match="distillation.enabled=false"):
-            validate_distillation_config(compose_cfg(TDM + ENABLE))
+            validate_config(compose_cfg(TDM + ENABLE))
 
     def test_tdm_requires_the_full_rollout_window(self):
         with pytest.raises(ValueError, match="sde_window_range"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=[0,3]"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=[0,3]"]))
 
     def test_tdm_requires_a_configured_rollout_window(self):
         with pytest.raises(ValueError, match="sde_window_range"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_range=null"]))
 
     def test_tdm_requires_a_matching_window_size(self):
         with pytest.raises(ValueError, match="sde_window_size"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=3"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=3"]))
 
     def test_tdm_requires_a_configured_window_size(self):
         with pytest.raises(ValueError, match="sde_window_size"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.sde_window_size=null"]))
 
     def test_tdm_rejects_a_scheduler_mismatched_with_the_rollout(self):
         with pytest.raises(ValueError, match="model.pipeline.num_inference_steps"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.model.pipeline.num_inference_steps=50"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.model.pipeline.num_inference_steps=50"]))
 
     def test_tdm_rejects_multiple_ppo_epochs(self):
         with pytest.raises(ValueError, match="ppo_epochs=1"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.actor.ppo_epochs=2"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.actor.ppo_epochs=2"]))
 
     def test_tdm_rejects_multiple_mini_batches_per_step(self):
         with pytest.raises(ValueError, match="train_batch_size"):
-            validate_distillation_config(compose_cfg(TDM + ["data.train_batch_size=8"]))
+            validate_config(compose_cfg(TDM + ["data.train_batch_size=8"]))
 
     def test_tdm_rejects_train_batch_size_scaled_by_rollout_n(self):
         with pytest.raises(ValueError, match="train_batch_size"):
-            validate_distillation_config(
-                compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=8"])
-            )
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=8"]))
 
     def test_tdm_accepts_rollout_n_with_one_mini_batch(self):
-        validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=4"]))
+        validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.n=2", "data.train_batch_size=4"]))
 
     def test_tdm_rejects_wrong_model_algorithm(self):
         with pytest.raises(ValueError, match="model.algorithm"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.model.algorithm=flow_grpo"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.model.algorithm=flow_grpo"]))
 
     def test_tdm_rejects_missing_fake_adapter(self):
         with pytest.raises(ValueError, match="policy_state_adapters"):
-            validate_distillation_config(
-                compose_cfg(TDM + ["+actor_rollout_ref.model.policy_state_adapters=[default]"])
-            )
+            validate_config(compose_cfg(TDM + ["+actor_rollout_ref.model.policy_state_adapters=[default]"]))
 
     def test_tdm_rejects_missing_ema_adapter(self):
         with pytest.raises(ValueError, match="policy_state_adapters"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(
                     TDM
                     + [
@@ -215,28 +209,28 @@ class TestValidateDistillationConfig:
 
     def test_tdm_rejects_worker_side_trajectory(self):
         with pytest.raises(ValueError, match="worker_side_trajectory"):
-            validate_distillation_config(compose_cfg(TDM + ["trainer.v1.worker_side_trajectory=true"]))
+            validate_config(compose_cfg(TDM + ["trainer.v1.worker_side_trajectory=true"]))
 
     @pytest.mark.parametrize("shape", ["height", "width"])
     def test_tdm_rejects_a_resolution_mismatched_with_the_rollout(self, shape):
         with pytest.raises(ValueError, match="height/width"):
-            validate_distillation_config(compose_cfg(TDM + [f"actor_rollout_ref.model.pipeline.{shape}=768"]))
+            validate_config(compose_cfg(TDM + [f"actor_rollout_ref.model.pipeline.{shape}=768"]))
 
     def test_tdm_rejects_stochastic_student_rollout(self):
         with pytest.raises(ValueError, match="noise_level=0.0"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.noise_level=0.5"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.algo.noise_level=0.5"]))
 
     def test_tdm_rejects_guided_student_rollout(self):
         with pytest.raises(ValueError, match="guidance_scale"):
-            validate_distillation_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"]))
+            validate_config(compose_cfg(TDM + ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"]))
 
     def test_tdm_loss_under_policy_gradient_raises(self):
         with pytest.raises(ValueError, match="trainer_type=distillation"):
-            validate_distillation_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
+            validate_config(compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=tdm"]))
 
     def test_distillation_trainer_requires_tdm_loss(self):
         with pytest.raises(ValueError, match="loss_mode=tdm"):
-            validate_distillation_config(
+            validate_config(
                 compose_cfg(ENABLE + ["algorithm.trainer_type=distillation", "algorithm.distillation_method=tdm"])
             )
 

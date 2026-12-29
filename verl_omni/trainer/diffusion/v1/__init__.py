@@ -34,7 +34,13 @@ from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionT
 def resolve_diffusion_trainer_cls(config: Any) -> type:
     """Return the v1 trainer class for a composed diffusion config."""
     algorithm = config.get("algorithm") or {}
-    if algorithm.get("trainer_type", "policy_gradient") == "distillation":
+    trainer_type = algorithm.get("trainer_type", "policy_gradient")
+    if trainer_type == "composite_policy_gradient":
+        raise NotImplementedError(
+            "algorithm.trainer_type=composite_policy_gradient is not supported on the v1 trainer; "
+            "launch `python -m verl_omni.trainer.main_diffusion`."
+        )
+    if trainer_type == "distillation":
         trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
         if trainer_mode != "sync":
             raise NotImplementedError(

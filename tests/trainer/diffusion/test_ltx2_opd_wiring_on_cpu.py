@@ -23,6 +23,7 @@ from hydra import compose, initialize_config_dir
 import verl_omni
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.model_base import DiffusionModelBase
+from verl_omni.utils.config import validate_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig, DiffusionPipelineConfig
 from verl_omni.workers.engine_workers import build_teacher_training_config
@@ -94,15 +95,15 @@ class TestLTX2OPDComposition:
     def test_one_step_off_is_rejected_on_sync(self):
         # the recipe runs sync, so the overlapped schedule has no async step to hide behind
         with pytest.raises(ValueError, match="one_step_off"):
-            make_trainer(OPD + ["distillation.scheduler=one_step_off"])
+            validate_config(compose_cfg(LTX2_T2AV + OPD + ["distillation.scheduler=one_step_off"]))
 
     def test_teacher_without_a_distillation_loss_raises(self):
         with pytest.raises(ValueError, match="no distillation loss is active"):
-            make_trainer([override for override in OPD if "loss_mode" not in override])
+            validate_config(compose_cfg(LTX2_T2AV + [override for override in OPD if "loss_mode" not in override]))
 
     def test_distill_loss_without_a_teacher_raises(self):
         with pytest.raises(ValueError, match="no teacher is configured"):
-            make_trainer(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
+            validate_config(compose_cfg(LTX2_T2AV + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
 
 class TestLTX2TeacherDerivation:

@@ -225,8 +225,6 @@ class DiffusionRolloutConfig(BaseConfig):
 
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
 
-    trace: TraceConfig = field(default_factory=TraceConfig)
-
     multi_turn: MultiTurnConfig = field(default_factory=MultiTurnConfig)
 
     # Use Prometheus to collect and monitor rollout statistics
@@ -243,6 +241,8 @@ class DiffusionRolloutConfig(BaseConfig):
     external_kv_cache_invalidation: ClassVar[str] = "reset"
     # Assigned by verl when the rollout replica starts.
     prefix_cache_namespace: Optional[str] = None
+
+    trace: TraceConfig = field(default_factory=TraceConfig)
 
     load_format: str = "dummy"
 

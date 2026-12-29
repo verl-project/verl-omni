@@ -1,6 +1,6 @@
 # Per-Stage Skip: Cache and Replay RL Pipeline Stages
 
-Last updated: 12/16/2026
+Last updated: 12/25/2026
 
 Stage skip replays the output of one RL pipeline stage for configured global
 steps instead of running it: reward scoring, old log-probs, reference outputs,
@@ -205,6 +205,7 @@ inert or unsafe:
 | `reward` with streaming rewards | Scoring happens inside rollout; use the rollout roles |
 | `ref_log_prob` with no reference policy | The stage never runs |
 | `old_log_prob` + `algorithm.rollout_correction.bypass_mode` | Both substitute old log-probs |
+| `old_log_prob` + `trainer.reuse_proximal_anchor` | The reused rows never reach the stage |
 | `old_log_prob` or `advantage` with `algorithm.trainer_type=direct_preference` | Those stages never run |
 | `old_log_prob` when the loss reads no recomputed log-probs | The stage never runs |
 | `advantage` on the V0 trainer | V0 computes advantages inline, with no hook |

@@ -292,11 +292,14 @@ def test_ref2va_actor_replays_full_layout_and_scores_only_targets(monkeypatch):
         [0.0, MINIMAX_H3_IMGVID_COND_TIMESTEP, MINIMAX_H3_AUDIO_REF_COND_TIMESTEP]
     )
 
+    from diffusers import MiniMaxH3Transformer3DModel
+
     module = MagicMock(
+        spec=MiniMaxH3Transformer3DModel,
         return_value=(
             torch.zeros_like(model_inputs["hidden_states"]),
             torch.zeros_like(model_inputs["audio_hidden_states"]),
-        )
+        ),
     )
     calls: list[tuple[int, int]] = []
 

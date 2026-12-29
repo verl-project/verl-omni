@@ -36,9 +36,9 @@ from typing import Any, Callable
 import torch
 from omegaconf import DictConfig, OmegaConf
 from verl.protocol import DataProto
-from verl.utils.skip import SkipManager
-from verl.utils.skip.base_skip import BaseSkip, register_skip
-from verl.utils.skip.rollout_skip import RolloutTqSkip
+from verl.trainer.utils.skip import SkipManager
+from verl.trainer.utils.skip.base_skip import BaseSkip, register_skip
+from verl.trainer.utils.skip.rollout_skip import RolloutTqSkip
 
 from verl_omni.utils.skip.config import StageAction
 
@@ -250,9 +250,7 @@ class DiffusionRolloutSkip(StageSkip):
         response = OmegaConf.select(global_config, "data.max_response_length", default=0)
         self.role = f"GBS{size}_N{n}_in{prompt}_out{response}"
         trainer_type = OmegaConf.select(global_config, "algorithm.trainer_type", default="policy_gradient")
-        self.composite = trainer_type == "policy_gradient" and bool(
-            OmegaConf.select(global_config, "trainer.train_ar", default=False)
-        )
+        self.composite = trainer_type == "composite_policy_gradient"
         self.repeats = n
         if self.composite:
             m = OmegaConf.select(global_config, "actor_rollout_ref.rollout.m", default=1)
@@ -314,7 +312,7 @@ class DiffusionRolloutTqSkip(RolloutTqSkip):
     """V1 rollout replay with a stable row order.
 
     Intentionally replaces verl's process-wide ``rollout_tq`` registration
-    so its existing replay-buffer annotation dumps diffusion rows in order.
+    so the data actor's sample annotation dumps diffusion rows in order.
     Upstream assigns replayed session ids by dumped key order, and
     ``ReplayBuffer.sample`` returns keys in arbitrary storage order. Dumping in
     canonical order keeps every replayed row where the record pass had it, so

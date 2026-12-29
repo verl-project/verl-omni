@@ -39,6 +39,7 @@ SHARED_AGENT_LOOP_MODULES = {
     "diffusion_agent_loop_tq",
     "diffusion_prompt",
     "omni_agent_loop",
+    "omni_duplex_agent_loop",
     "single_turn_agent_loop",
     "tool_agent_loop",
     "utils",

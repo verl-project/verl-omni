@@ -138,6 +138,7 @@ class AgenticRewardMetrics:
         "reward_correctness",
         "reward_aesthetics",
         "reward_done",
+        "reward_improve",
     )
     # Available at generate_sequences time (before the reward manager).
     ROLLOUT_KEYS: tuple[str, ...] = (
@@ -147,17 +148,22 @@ class AgenticRewardMetrics:
         "forced_reflection",
         "forced_first_generate",
         "forced_first_judge",
+        "refused_premature_judge",
+        "plan_turn_seen",
+        "num_dropped_tool_calls",
     )
     ARTIFACT_KEYS: tuple[str, ...] = (
         "reward_tool_call",
         "reward_correctness",
         "reward_aesthetics",
         "reward_done",
+        "reward_improve",
         "num_hermes_tool_calls",
         "num_generate_image_prompts",
         "num_judge_image_calls",
         "judge_parse_ok",
         "judge_parse_fail",
+        "judge_delta",
         "protocol_ok",
         "rewrite_after_yes",
         "reward_delta_c",

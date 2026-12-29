@@ -10,8 +10,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
 from verl.utils.profiler import DistProfiler
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.engine_workers import TrainingWorker
 
@@ -30,7 +30,7 @@ def worker():
         micro_batch_size_per_gpu=1,
         use_fused_kernels=False,
     )
-    worker.loss_fn = Mock()
+    worker.set_loss_fn(Mock())
     worker.profiler = DistProfiler(rank=0)
     worker.engine = SimpleNamespace(
         get_data_parallel_group=lambda: None,

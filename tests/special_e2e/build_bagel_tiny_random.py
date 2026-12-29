@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
@@ -49,6 +50,11 @@ from transformers import Qwen2TokenizerFast, SiglipVisionConfig, SiglipVisionMod
 from vllm_omni.diffusion.models.bagel.autoencoder import AutoEncoder, AutoEncoderParams
 
 from verl_omni.pipelines.bagel_flow_grpo.bagel_model import BagelForTraining, BagelTrainingConfig
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/BAGEL-MoT")
 
@@ -192,6 +198,14 @@ def _build_bagel_und_state_dict(
     }
 
 
+def _checkpoint_is_complete(output_dir: Path) -> bool:
+    return (
+        (output_dir / "ema.safetensors").is_file()
+        and (output_dir / "ae.safetensors").is_file()
+        and is_json_object_file(output_dir / "config.json")
+    )
+
+
 def ensure_tiny_bagel_checkpoint(
     output_dir: str,
     *,
@@ -201,16 +215,12 @@ def ensure_tiny_bagel_checkpoint(
 ) -> str:
     """Build and save a tiny BAGEL checkpoint if it does not already exist."""
     output_dir = os.path.expanduser(output_dir)
-    marker = os.path.join(output_dir, "ema.safetensors")
-    if skip_if_exists and os.path.isfile(marker) and os.path.isfile(os.path.join(output_dir, "config.json")):
+    if skip_if_exists and _checkpoint_is_complete(Path(output_dir)):
         return output_dir
 
-    os.makedirs(output_dir, exist_ok=True)
     torch.manual_seed(seed)
 
     tokenizer = _build_tiny_chatml_tokenizer(vocab_size=vocab_size)
-    tokenizer.save_pretrained(output_dir)
-
     bos_id = int(tokenizer.convert_tokens_to_ids("<|im_start|>"))
     eos_id = int(tokenizer.convert_tokens_to_ids("<|im_end|>"))
     soi_id = int(tokenizer.convert_tokens_to_ids("<|vision_start|>"))
@@ -239,45 +249,6 @@ def ensure_tiny_bagel_checkpoint(
         "end_of_image_id": eoi_id,
         "torch_dtype": "bfloat16",
     }
-
-    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(root_config, f, indent=2)
-    with open(os.path.join(output_dir, "llm_config.json"), "w", encoding="utf-8") as f:
-        json.dump(llm_config, f, indent=2)
-    with open(os.path.join(output_dir, "vit_config.json"), "w", encoding="utf-8") as f:
-        json.dump(vit_config, f, indent=2)
-    with open(os.path.join(output_dir, "generation_config.json"), "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "bos_token_id": bos_id,
-                "pad_token_id": pad_id,
-                "do_sample": True,
-                "eos_token_id": [eos_id, pad_id],
-                "temperature": 0.7,
-                "top_p": 0.8,
-                "top_k": 20,
-            },
-            f,
-            indent=2,
-        )
-    with open(os.path.join(output_dir, "preprocessor_config.json"), "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "do_convert_rgb": True,
-                "do_normalize": True,
-                "do_rescale": True,
-                "do_resize": True,
-                "image_mean": [0.5, 0.5, 0.5],
-                "image_processor_type": "SiglipImageProcessor",
-                "image_std": [0.5, 0.5, 0.5],
-                "processor_class": "BagelProcessor",
-                "rescale_factor": 0.00392156862745098,
-                "resample": 3,
-                "size": {"height": 224, "width": 224},
-            },
-            f,
-            indent=2,
-        )
 
     train_config = BagelTrainingConfig(
         hidden_size=llm_config["hidden_size"],
@@ -311,8 +282,59 @@ def ensure_tiny_bagel_checkpoint(
     ema_state_dict["language_model.lm_head.weight"] = (
         training_state_dict["embed_tokens.weight"].detach().clone().contiguous()
     )
-    save_file(ema_state_dict, os.path.join(output_dir, "ema.safetensors"))
-    save_file(_build_ae_state_dict(), os.path.join(output_dir, "ae.safetensors"))
+    ae_state_dict = _build_ae_state_dict()
+
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        tokenizer.save_pretrained(staging)
+        with open(os.path.join(staging, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(root_config, f, indent=2)
+        with open(os.path.join(staging, "llm_config.json"), "w", encoding="utf-8") as f:
+            json.dump(llm_config, f, indent=2)
+        with open(os.path.join(staging, "vit_config.json"), "w", encoding="utf-8") as f:
+            json.dump(vit_config, f, indent=2)
+        with open(os.path.join(staging, "generation_config.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "bos_token_id": bos_id,
+                    "pad_token_id": pad_id,
+                    "do_sample": True,
+                    "eos_token_id": [eos_id, pad_id],
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 20,
+                },
+                f,
+                indent=2,
+            )
+        with open(os.path.join(staging, "preprocessor_config.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "do_convert_rgb": True,
+                    "do_normalize": True,
+                    "do_rescale": True,
+                    "do_resize": True,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_processor_type": "SiglipImageProcessor",
+                    "image_std": [0.5, 0.5, 0.5],
+                    "processor_class": "BagelProcessor",
+                    "rescale_factor": 0.00392156862745098,
+                    "resample": 3,
+                    "size": {"height": 224, "width": 224},
+                },
+                f,
+                indent=2,
+            )
+        save_file(ema_state_dict, os.path.join(staging, "ema.safetensors"))
+        save_file(ae_state_dict, os.path.join(staging, "ae.safetensors"))
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_complete,
+        force=not skip_if_exists,
+        publish_last=("ema.safetensors", "ae.safetensors", "config.json"),
+    )
     return output_dir
 
 
