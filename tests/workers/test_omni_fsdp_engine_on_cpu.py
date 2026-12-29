@@ -603,7 +603,6 @@ def test_build_module_rejects_unsupported_optimizations_before_model_load(option
 
 def test_build_lora_module_casts_to_target_dtype():
     """Mock a module with LoRA params; verify cast to ``lora_dtype`` and tuner flag."""
-    pytest.importorskip("peft")
 
     from peft.tuners.tuners_utils import BaseTunerLayer
 
@@ -636,7 +635,6 @@ def test_build_lora_module_casts_to_target_dtype():
 
 def test_build_lora_module_bfloat16_cast():
     """LoRA params cast float32→bfloat16 when ``lora_dtype='bfloat16'``."""
-    pytest.importorskip("peft")
 
     from peft.tuners.tuners_utils import BaseTunerLayer
 
@@ -684,7 +682,6 @@ def test_build_lora_module_skips_when_lora_dtype_none():
 
 def test_omni_fsdp_engine_registers_named_ema_adapter_and_supports_ema_update():
     """``OmniFSDPEngine`` mixes in ``LoRAAdapterMixin`` for multi-adapter EMA self-distillation."""
-    pytest.importorskip("peft")
     from peft import LoraConfig, TaskType, get_peft_model
     from transformers import Qwen2Config, Qwen2ForCausalLM
 

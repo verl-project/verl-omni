@@ -47,7 +47,6 @@ def _require_version(pkg_name: str, min_version: str):
 @pytest.fixture(scope="module")
 def feature_extractor():
     """Installed WhisperFeatureExtractor (padding=True, 16kHz, hop=160)."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
     from transformers.models.whisper.feature_extraction_whisper import WhisperFeatureExtractor
 
@@ -57,7 +56,6 @@ def feature_extractor():
 @pytest.fixture
 def processor_with_dedup(monkeypatch):
     """Run the real adapter's configure_processor on stubs; returns a processor with dedup_pad_tokens bound."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
     from transformers import AutoConfig
     from transformers.models.qwen3_omni_moe import Qwen3OmniMoeThinkerForConditionalGeneration
@@ -122,7 +120,6 @@ def _rollout_frames_after_pad(waveform: np.ndarray, hop: int = HOP) -> int:
 
 def _audio_token_count(frames: int) -> int:
     """Audio token count via the shared _get_feat_extract_output_lengths formula."""
-    pytest.importorskip("transformers")
     from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import _get_feat_extract_output_lengths
 
     return int(_get_feat_extract_output_lengths(torch.tensor([frames])).item())

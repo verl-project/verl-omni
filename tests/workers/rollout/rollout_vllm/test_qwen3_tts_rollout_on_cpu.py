@@ -20,12 +20,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import verl  # noqa: F401
+import vllm_omni  # noqa: F401
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
-
-pytest.importorskip("verl")
-pytest.importorskip("vllm_omni")
-
 from vllm import SamplingParams
 
 from verl_omni.agent_loop.single_turn_agent_loop import OmniSingleTurnAgentLoop

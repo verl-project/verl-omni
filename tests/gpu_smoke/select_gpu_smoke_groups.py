@@ -62,6 +62,10 @@ GROUP_PATTERNS = {
         "tests/workers/**",
         "tests/gpu_smoke/run_gpu_smoke_core.sh",
         "tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py",
+        # Boogu-Image is a GPU-image stack: these adapter tests run only in this lane.
+        "tests/model_merger/test_boogu_image_merger.py",
+        "tests/model_merger/test_boogu_image_lora_fusion.py",
+        "tests/utils/test_boogu_image_flops_counter.py",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/agent_loop/**",
         "verl_omni/reward_loop/**",

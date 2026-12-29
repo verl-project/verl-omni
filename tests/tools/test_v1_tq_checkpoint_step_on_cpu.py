@@ -77,7 +77,7 @@ def test_invalid_checkpoint_directory_name(tmp_path):
 @pytest.mark.parametrize(
     "kind",
     [
-        pytest.param("fifo", marks=pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")),
+        "fifo",
         "directory",
     ],
 )

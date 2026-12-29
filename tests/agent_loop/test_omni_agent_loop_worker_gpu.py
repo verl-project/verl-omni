@@ -56,7 +56,7 @@ def _register_vllm_omni_rollout_on_ray_worker() -> None:
     import verl_omni.workers.rollout.base  # noqa: F401
 
 
-pytestmark = pytest.mark.skipif(not enabled_gpu_count(), reason="GPU required for L2 agent-loop smoke")
+assert enabled_gpu_count(), "GPU required for L2 agent-loop smoke"
 
 
 def _png_b64(color=(12, 34, 56)) -> str:
@@ -115,8 +115,7 @@ def init_config(tmp_path_factory) -> tuple[DictConfig, Path]:
     from hydra import compose, initialize_config_dir
 
     requested_gpus = resolve_requested_num_gpus(default_num_gpus=2)
-    if requested_gpus < 1:
-        pytest.skip("No GPU devices visible")
+    assert requested_gpus >= 1, "No GPU devices visible"
     tp_size = min(2, requested_gpus)
 
     model_path = ensure_tiny_qwen3_omni_checkpoint(

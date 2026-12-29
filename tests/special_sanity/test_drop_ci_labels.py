@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -170,20 +169,9 @@ def _workflow_steps() -> list[dict[str, Any]]:
 
 @pytest.fixture
 def shell_tools_available() -> None:
-    if shutil.which("jq") is None:
-        if os.environ.get("CI"):
-            pytest.fail("jq must be installed in CI to exercise drop-ci-labels.yml")
-        pytest.skip("jq is required to exercise drop-ci-labels.yml")
-    gnu_date = subprocess.run(
-        ["date", "-u", "-d", "Tue, 22 Dec 2026 14:00:10 GMT", "+%Y-%m-%dT%H:%M:%SZ"],
-        capture_output=True,
-        text=True,
-        check=False,
+    assert sys.platform == "linux", (
+        "drop-ci-labels.yml needs GNU coreutils date and jq; run this suite on the Linux sanity runner"
     )
-    if gnu_date.returncode != 0 or gnu_date.stdout.strip() != "2026-12-22T14:00:10Z":
-        if os.environ.get("CI"):
-            pytest.fail("GNU date -d must be installed in CI to exercise drop-ci-labels.yml")
-        pytest.skip("GNU date -d is required to exercise drop-ci-labels.yml")
 
 
 def _run_step(

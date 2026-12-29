@@ -27,7 +27,6 @@ def engine(request, monkeypatch):
 
         engine_cls = impl.PPODiffusersFSDPEngine
     else:
-        pytest.importorskip("veomni")
         from verl_omni.workers.engine.veomni import diffusion_impl as impl
 
         engine_cls = impl.VeOmniDiffusionEngine

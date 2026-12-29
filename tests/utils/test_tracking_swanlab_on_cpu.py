@@ -23,10 +23,8 @@ import swanlab
 import torch
 from PIL import Image
 
-pytest.importorskip("diffusers")
-
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec  # noqa: E402
-from verl_omni.utils.tracking import log_swanlab_media, wrap_val_samples_for_swanlab  # noqa: E402
+from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.utils.tracking import log_swanlab_media, wrap_val_samples_for_swanlab
 
 WARM = (191, 89, 38)
 
