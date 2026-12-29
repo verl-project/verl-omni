@@ -75,6 +75,8 @@ def test_build_episode_chunks_pads_the_final_chunk_and_rejects_bad_windows(user_
     assert np.all(chunks[-1]["pcm"][8000:] == 0.0)
     with pytest.raises(ValueError, match="empty"):
         _chunks(samples, start_s=2.0, end_s=2.0)
+    with pytest.raises(ValueError, match="before the track"):
+        _chunks(samples, start_s=-0.1, end_s=1.0)
     with pytest.raises(ValueError, match="past the audio"):
         _chunks(samples, start_s=20.0, end_s=21.0)
     # A window whose tail outruns the track clips to the audio (the last
@@ -91,12 +93,6 @@ def test_build_episode_chunks_cuts_by_the_unit_the_spec_declares(user_track):
     assert np.all(chunks[-1]["pcm"][:4800] == 0.5)  # inside the fixture's 1-4 s speech span
     assert np.all(chunks[-1]["pcm"][4800:] == 0.0)
     assert [chunk["start_s"] for chunk in chunks] == pytest.approx([0.0, 0.5, 1.0, 1.5, 2.0])
-
-
-def test_build_episode_chunks_rejects_a_start_before_the_track():
-    waveform = np.zeros(16000, dtype=np.float32)
-    with pytest.raises(ValueError, match="before the track"):
-        _chunks(waveform, start_s=-0.1, end_s=1.0)
 
 
 def _spec(user_track, axis: str, **framing) -> DuplexEpisodeSpec:
@@ -234,11 +230,6 @@ def test_interruption_lead_in_is_split_from_the_clip(user_track, tmp_path):
     assert [chunk["is_speech"] for chunk in episode["inject_clip_chunks"]] == [True, False]
 
 
-def test_dataset_refuses_rows_without_the_mining_columns(tmp_path):
-    with pytest.raises(ValueError, match="missing columns"):
-        DuplexEpisodeDataset([_parquet(tmp_path, [{"foo": 1}])])
-
-
 def test_dataset_refuses_a_row_the_build_left_unstamped(user_track, tmp_path):
     unstamped = DuplexEpisodeSpec(
         episode_id="dd-turn-0001",
@@ -259,6 +250,8 @@ def test_dataset_refuses_a_row_the_build_left_unstamped(user_track, tmp_path):
 
 
 def test_dataset_refuses_nonsensical_framing_and_rows_without_a_corpus(user_track, tmp_path):
+    with pytest.raises(ValueError, match="missing columns"):
+        DuplexEpisodeDataset([_parquet(tmp_path, [{"foo": 1}])])
     with pytest.raises(ValueError, match="declares framing sample_rate_hz=16000, unit_samples=0"):
         DuplexEpisodeDataset([_parquet(tmp_path, [_row(_spec(user_track, AXIS_TURN, unit_samples=0), [])])])
     with pytest.raises(ValueError, match="declares framing sample_rate_hz=-1"):

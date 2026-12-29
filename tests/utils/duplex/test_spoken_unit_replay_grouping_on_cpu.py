@@ -33,24 +33,17 @@ from verl_omni.utils.duplex.trajectory import AXIS_TURN, DuplexEpisodeEvent, Dup
 FORCED_CONTENT_TOKEN_ID = 7
 _PLACEHOLDERS = 10
 
-_LISTEN, _SPEAK, _CHUNK_EOS, _TURN_EOS = (
-    LISTEN_TOKEN_ID,
-    SPEAK_CONTENT_TOKEN_ID,
-    CHUNK_EOS_TOKEN_ID,
-    TURN_EOS_TOKEN_ID,
-)
-
 
 def _units() -> list[dict]:
     """Five ingested units: listen, engine silence, a 5-token spoken unit, a turn-end unit, listen."""
     five_token_spoken = spoken_unit(
-        token_ids=[_SPEAK, _SPEAK, _SPEAK, _SPEAK],
+        token_ids=[SPEAK_CONTENT_TOKEN_ID] * 4,
         emission_ns=3_000_000_000,
     )
     # The third step draws listen mid-turn: the engine emits a forced content token instead —
     # a forced row carrying the raw draw's logprob.
     five_token_spoken["actions"][2] = (FORCED_CONTENT_TOKEN_ID, "forced", -0.7, "content", "mid_turn_listen_rewrite")
-    turn_eos_unit = spoken_unit(token_ids=[_SPEAK, _TURN_EOS], emission_ns=4_000_000_000)
+    turn_eos_unit = spoken_unit(token_ids=[SPEAK_CONTENT_TOKEN_ID, TURN_EOS_TOKEN_ID], emission_ns=4_000_000_000)
     return [
         listen_unit(emission_ns=1_000_000_000),
         listen_unit(origin="engine", kind="forced", reason="force_listen", emission_ns=2_000_000_000),
@@ -62,14 +55,20 @@ def _units() -> list[dict]:
 
 #: Each unit's non-``reemit`` tokens (what its unit block must hold) and their kinds.
 _UNIT_TOKENS = [
-    ([_LISTEN], ["sampled"]),
-    ([_LISTEN], ["forced"]),
+    ([LISTEN_TOKEN_ID], ["sampled"]),
+    ([LISTEN_TOKEN_ID], ["forced"]),
     (
-        [_SPEAK, _SPEAK, FORCED_CONTENT_TOKEN_ID, _SPEAK, _CHUNK_EOS],
+        [
+            SPEAK_CONTENT_TOKEN_ID,
+            SPEAK_CONTENT_TOKEN_ID,
+            FORCED_CONTENT_TOKEN_ID,
+            SPEAK_CONTENT_TOKEN_ID,
+            CHUNK_EOS_TOKEN_ID,
+        ],
         ["sampled", "sampled", "forced", "sampled", "sampled"],
     ),
-    ([_SPEAK, _TURN_EOS, _CHUNK_EOS], ["sampled", "sampled", "sampled"]),
-    ([_LISTEN], ["sampled"]),
+    ([SPEAK_CONTENT_TOKEN_ID, TURN_EOS_TOKEN_ID, CHUNK_EOS_TOKEN_ID], ["sampled", "sampled", "sampled"]),
+    ([LISTEN_TOKEN_ID], ["sampled"]),
 ]
 
 
@@ -95,7 +94,7 @@ def test_spoken_unit_replay_grouping():
     assert response_ids.count(layout.unit_end_token_id) == num_units
     assert len(replay.unit_layouts) == num_units
     assert len(replay.audio_bounds) == num_units
-    assert response_ids.count(_CHUNK_EOS) == 2  # the two boundaries, each replayed once
+    assert response_ids.count(CHUNK_EOS_TOKEN_ID) == 2  # the two boundaries, each replayed once
 
     cursor = 0
     for unit_layout, (tokens, kinds) in zip(replay.unit_layouts, _UNIT_TOKENS, strict=True):
@@ -126,7 +125,7 @@ def test_spoken_unit_replay_grouping():
     # KV holds the terminator once, and the replayed input holds it once too.
     spoken_end = sum(1 + _PLACEHOLDERS + len(tokens) + 1 for tokens, _ in _UNIT_TOKENS[:3])
     assert response_ids[spoken_end - 2 : spoken_end + 1 + _PLACEHOLDERS] == [
-        _CHUNK_EOS,
+        CHUNK_EOS_TOKEN_ID,
         layout.unit_end_token_id,
         layout.unit_token_id,
         *[layout.audio_placeholder_token_id] * _PLACEHOLDERS,

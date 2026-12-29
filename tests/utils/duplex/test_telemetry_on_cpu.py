@@ -20,7 +20,7 @@ from tests.utils.duplex._duplex_fixtures import (
     CHUNK_EOS_TOKEN_ID,
     LISTEN_TOKEN_ID,
     SPEAK_TOKEN_ID,
-    listening_then_speaking_wires,
+    record_set_wire,
 )
 from verl_omni.utils.duplex.telemetry import (
     episode_rule_metrics,
@@ -68,27 +68,11 @@ def _trajectory(
                 "emission_ns": 1_000_000_000 + int(index * emission_step * 1e9),
             }
         )
-    wire = listening_then_speaking_wires()[0]
-    wire["response_id"] = response_id
-    wire["units"] = units
-    wire["token_ids"] = [unit["action"][0] for unit in units]
-    wire["logprobs"] = [unit["action"][2] for unit in units]
-    wire["action_kinds"] = ["sampled"] * len(units)
-    wire["reason_codes"] = [""] * len(units)
-    wire["stream_names"] = ["content"] * len(units)
-    wire["unit_offsets"] = list(range(0, len(units) + 1))
-    wire["stage_ids"] = [0] * len(units)
-    wire["input_modalities"] = ["audio"] * len(units)
-    wire["input_origins"] = ["client"] * len(units)
-    wire["input_commit_ns"] = [None] * len(units)
-    wire["emission_ns"] = [unit["emission_ns"] for unit in units]
-    wire["sampling_params"] = [{"temperature": 0.7, "top_k": 100, "top_p": 0.8}] * len(units)
-    wire["terminators"] = [[] for _ in units]
     return DuplexTrajectory.assemble(
         session_id="duplex-abc",
         seed=7,
         event=_event(axis),
-        record_set_wires=[wire],
+        record_set_wires=[record_set_wire(response_id=response_id, status="truncated_close", units=units)],
         client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in speak_pattern],
     )
 
@@ -103,6 +87,9 @@ def test_telemetry_measures_each_axis():
     assert pause["silence_share"] == pytest.approx(0.5)
     turn = _metrics(_trajectory(AXIS_TURN, [False, False, True, True]))
     assert turn["turn_latency_s"] == pytest.approx(0.0)  # speak onset exactly at turn end
+    # A barge-in reports its depth as a negative latency, the scorer's value.
+    early = _metrics(_trajectory(AXIS_TURN, [True, False, False]))
+    assert early["turn_latency_s"] == pytest.approx(-2.0)
     never = _metrics(_trajectory(AXIS_TURN, [False, False, False]))
     assert never["turn_latency_s"] == float("inf")
     yield_now = _metrics(_trajectory(AXIS_INTERRUPTION, [True, True, False, False]))
@@ -151,15 +138,6 @@ def test_interruption_yield_latency_is_onset_anchored_with_a_silence_floor():
     )
 
 
-def test_turn_axis_latency_is_signed_for_pre_turn_end_speech():
-    # A barge-in reports its depth as a negative latency, the scorer's value; only never speaking is inf.
-    early = _metrics(_trajectory(AXIS_TURN, [True, False, False]))
-    assert early["turn_latency_s"] == pytest.approx(-2.0)
-    # Onset exactly at the turn end reports a zero latency.
-    on_time = _metrics(_trajectory(AXIS_TURN, [False, False, True, True]))
-    assert on_time["turn_latency_s"] == pytest.approx(0.0)
-
-
 def test_duplicate_ngram_share_flags_repetition():
     repeated = _metrics(_trajectory(AXIS_PAUSE, [True] * 8, content_ids=[777] * 8))
     assert repeated["duplicate_ngram_share"] == 1.0
@@ -169,34 +147,18 @@ def test_duplicate_ngram_share_flags_repetition():
 
 def _trajectory_with_content(unit_tokens) -> DuplexTrajectory:
     """One speaking unit per token triple ``(decision, content, terminator)``."""
-    units = [list(tokens) for tokens in unit_tokens]
-    flat = [token for tokens in units for token in tokens]
-    offsets = [0]
-    for tokens in units:
-        offsets.append(offsets[-1] + len(tokens))
-    wire = listening_then_speaking_wires()[1]
-    wire["units"] = [
-        {"action": (tokens[0], "sampled", -0.3), "emission_ns": 1_000_000_000 + index * 1_000_000_000}
-        for index, tokens in enumerate(units)
+    units = [
+        {
+            "actions": [(token_id, "sampled", -0.3) for token_id in tokens],
+            "emission_ns": 1_000_000_000 + index * 1_000_000_000,
+        }
+        for index, tokens in enumerate(unit_tokens)
     ]
-    wire["token_ids"] = flat
-    wire["logprobs"] = [-0.3] * len(flat)
-    wire["action_kinds"] = ["sampled"] * len(flat)
-    wire["reason_codes"] = [""] * len(flat)
-    wire["stream_names"] = ["content"] * len(flat)
-    wire["unit_offsets"] = offsets
-    wire["stage_ids"] = [0] * len(units)
-    wire["input_modalities"] = ["audio"] * len(units)
-    wire["input_origins"] = ["client"] * len(units)
-    wire["input_commit_ns"] = [None] * len(units)
-    wire["emission_ns"] = [1_000_000_000 + index * 1_000_000_000 for index in range(len(units))]
-    wire["sampling_params"] = [{"temperature": 0.7, "top_k": 100, "top_p": 0.8}] * len(units)
-    wire["terminators"] = [[] for _ in units]
     return DuplexTrajectory.assemble(
         session_id="duplex-abc",
         seed=7,
         event=_event(AXIS_PAUSE),
-        record_set_wires=[wire],
+        record_set_wires=[record_set_wire(units=units)],
         client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in units],
     )
 

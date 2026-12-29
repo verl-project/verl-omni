@@ -41,17 +41,6 @@ _UNIT_NS = 1_000_000_000
 _REEMIT_SUFFIX = ("boundary", "terminator_reemit")
 
 
-def unit_row(
-    *,
-    origin: str = "client",
-    modality: str = "audio",
-    emission_ns: int | None = 1_000_000_000,
-    commit_ns: int | None = 990_000_000,
-) -> dict[str, Any]:
-    """One unit's input-side annotation."""
-    return {"modality": modality, "origin": origin, "commit_ns": commit_ns, "emission_ns": emission_ns}
-
-
 def listen_unit(
     *, origin: str = "client", kind: str = "sampled", emission_ns: int | None = _UNIT_NS, reason: str = ""
 ) -> dict[str, Any]:

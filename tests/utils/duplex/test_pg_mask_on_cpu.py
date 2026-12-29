@@ -182,26 +182,6 @@ def test_interruption_pacing_uses_the_audio_interval_not_the_emission_stamp():
     assert pacing_corrupted(event, [(engine.time_s, engine.time_s + 1.0)]) is False
 
 
-def test_reward_ignores_a_compressed_emission_clock():
-    from verl_omni.utils.reward_score.duplex_turn_taking import compute_score_duplex_turn_taking
-
-    event = DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(2.0, 3.0))
-
-    def score(replay: DuplexReplay) -> dict:
-        return compute_score_duplex_turn_taking(
-            "fixture-corpus",
-            "",
-            "",
-            extra_info={"duplex_replay": replay.to_extra_fields(include_pcm=False)},
-        )
-
-    steady = score(_replay(event))
-    compressed = score(_replay(event, unit_times=(0.0, 0.01, 0.02, 0.03, 0.04)))
-    assert compressed["score"] == steady["score"]
-    assert steady["duplex_clock_skew"] == pytest.approx(1.0)
-    assert compressed["duplex_clock_skew"] == pytest.approx(4.0 / 0.04)
-
-
 def test_interruption_episode_gates_units_before_the_speech_onset():
     replay = _replay(
         DuplexEpisodeEvent(axis=AXIS_INTERRUPTION, interrupt_speech_onset_s=3.0, interrupt_speech_end_s=4.0)

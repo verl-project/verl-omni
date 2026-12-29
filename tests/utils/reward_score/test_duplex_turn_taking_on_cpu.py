@@ -182,6 +182,8 @@ def test_rewards_read_the_audio_clock_not_the_emission_stamp():
     assert result["score"] == pytest.approx(-0.3 / 1.3)
     assert result["duplex_turn_latency_s"] == pytest.approx(0.0)
     assert result["duplex_clock_skew"] == pytest.approx(2.0 / 0.02)
+    # On an uncompressed clock the same episode's skew is exactly 1.0.
+    assert _score("turn", [False, False, True])["duplex_clock_skew"] == pytest.approx(1.0)
 
 
 def test_pacing_corrupted_column_follows_the_engine_units():
@@ -265,9 +267,7 @@ def test_trip_wire_ngram_ignores_the_repeated_decision_token():
     }
     result = compute_score_duplex_turn_taking("fixture-corpus", "", "", extra_info={"duplex_replay": replay})
     assert result["duplex_duplicate_ngram_share"] == 0.0
-
-
-def test_listen_units_do_not_manufacture_repeated_ngrams():
+    # A listen-heavy replay neither: the repeated listen decision token is not content.
     listen_heavy = compute_score_duplex_turn_taking(
         "fixture-corpus", "", "", extra_info={"duplex_replay": _replay("turn", [False, False, False, False])}
     )

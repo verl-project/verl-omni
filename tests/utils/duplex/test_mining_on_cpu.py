@@ -109,12 +109,6 @@ def test_negative_lead_clamps_to_the_track_start():
     assert pause.event.pause_window_s == (pytest.approx(0.62), pytest.approx(1.24))
 
 
-def test_pause_mining_skips_short_silences():
-    words = [WordTimestamp("a", 0.0, 0.5), WordTimestamp("b", 1.0, 1.5)]  # 0.5 s gap only
-    specs = mine_episodes(words, [], user_audio_ref="a.wav", dialogue_id="dd", axes=[AXIS_PAUSE])
-    assert specs == []
-
-
 def test_pause_mining_keeps_same_speaker_silences_inside_the_band():
     # Gaps of 0.6 s, 1.8 s, 0.5 s and 1.9 s: the band's two edges are pauses
     # (the speaker resumes), the 0.5 s one is too short and the 1.9 s one

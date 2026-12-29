@@ -251,6 +251,9 @@ def test_trainer_compute_advantage_wraps_verl_then_applies_the_gates(monkeypatch
     ):
         assert got == pytest.approx(expected)
     assert metrics == {"advantage/gated_token_share": pytest.approx(3 / 7), "advantage/excluded_sample_share": 0.25}
+    # The padded row's extras deep-copy the excluded member's; had they gated,
+    # the row would count as excluded (share 2/4) and the store would carry a
+    # second all-zero row.
     # The written fields are nested tensors over the batch's rows, as verl writes them.
     assert puts[-1]["advantages"].is_nested and puts[-1]["advantages"].size(0) == len(_KEYS)
 
@@ -268,17 +271,6 @@ def test_trainer_compute_advantage_without_gate_columns_writes_only_verls_fields
     stored = [row.tolist() for row in store["advantages"]]
     assert stored[0] == pytest.approx([0.5, 0.0, 0.5])
     assert stored[1] == pytest.approx([-0.5, 0.0, -0.5])
-
-
-def test_trainer_gates_null_the_padded_rows_deep_copied_extras(monkeypatch):
-    # The padded row's extras deep-copy the excluded member's; had they gated,
-    # the row would count as excluded (share 2/4) and the store would carry a
-    # second all-zero row.
-    trainer, batch, _, _, puts = _trainer_over_store(monkeypatch, _GATED_EXTRAS)
-    metrics: dict = {}
-    trainer._compute_advantage(batch, metrics)
-    assert metrics["advantage/excluded_sample_share"] == 0.25
-    assert len(puts) == 2
 
 
 def test_trainer_compute_advantage_reads_token_level_rewards_under_kl(monkeypatch):
