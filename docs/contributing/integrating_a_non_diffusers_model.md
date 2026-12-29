@@ -1,7 +1,7 @@
 (integrating_a_non_diffusers_model)=
 # How to Integrate a Non-Diffusers Model for FlowGRPO Training
 
-Last updated: 12/20/2026.
+Last updated: 12/29/2026.
 
 This guide walks you through integrating a **non-diffusers model** — a
 standalone `nn.Module` that does **not** inherit from `diffusers.ModelMixin`
@@ -270,6 +270,27 @@ class MyModelDiffusion(DiffusionModelBase):
 When `build_module()` returns a non-`None` value, the FSDP engine uses it
 directly. When it returns `None` (the default), the engine falls back to
 `diffusers.AutoModel.from_pretrained`.
+
+#### Loading directly into FSDP2 shards
+
+If a full checkpoint cannot fit on one host, override
+`DiffusionModelBase.fsdp2_load_plan(model_config)` and return an
+`FSDP2LoadPlan` from `verl_omni.tools.fsdp2_shard_loading`.
+The engine calls `build_module(dtype)` on the meta device. Construct each
+parameter and buffer in its intended dtype, including any FP32 layers.
+The engine attaches adapters, shards the module and allocates local storage.
+
+Use `load_local_state(module, mesh, seed)` to fill that storage in place.
+For indexed safetensors, pass the index path, a map from checkpoint names
+to destination tensors and the mesh to `load_indexed_safetensors`.
+Initialize any remaining state, including new LoRA factors and nonpersistent
+buffers. Both callbacks run locally. The engine coordinates failures between
+ranks before continuing.
+
+This path requires a 1D FSDP2 training mesh with `offload_policy=false`.
+Parameter offload between phases is supported. Resume adapters through the
+training checkpoint manager. The default `None` plan keeps the standard
+loader.
 
 ### 3.2 (Optional) `configure_trainable_params`
 
