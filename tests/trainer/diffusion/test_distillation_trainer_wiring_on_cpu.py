@@ -75,7 +75,6 @@ PDMD = [
     "actor_rollout_ref.rollout.pipeline.num_inference_steps=8",
     "actor_rollout_ref.rollout.algo.sde_window_size=8",
     "actor_rollout_ref.rollout.algo.sde_window_range=[0,8]",
-    "actor_rollout_ref.rollout.algo.sde_type=cps",
     "actor_rollout_ref.rollout.algo.noise_level=0.0",
 ]
 
@@ -115,6 +114,30 @@ def test_pdmd_batch_passes_update_settings_to_actor():
     assert tu.get_non_tensor_data(sent, "pdmd_fake_score_lr", default=None) == 2.5e-5
 
 
+def test_unknown_distillation_method_cannot_dispatch_a_pdmd_update():
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+    config = compose_cfg(PDMD)
+    trainer = PolicyGradientDiffusionTrainerV1Sync(config)
+    trainer.actor_rollout_wg = Mock()
+    config.algorithm.distillation_method = "unknown"
+    data = DataProto.from_dict(tensors={"all_latents": torch.zeros(1, 9, 1)})
+    batch = KVBatchMeta(partition_id="train", keys=["p0_0_0"], tags=[{}])
+    with pytest.raises(ValueError, match="distillation_method='unknown'"):
+        trainer._train_sampled_batch({}, {}, batch, data=data)
+    assert "pdmd_update_index" not in data.meta_info
+    trainer.actor_rollout_wg.update_actor.assert_not_called()
+
+
+@pytest.mark.parametrize("sde_type", ["sde", "cps"])
+def test_pdmd_requires_zero_noise_for_replay(sde_type):
+    config = compose_cfg(PDMD + [f"actor_rollout_ref.rollout.algo.sde_type={sde_type}"])
+    validate_config(config)
+    config.actor_rollout_ref.rollout.algo.noise_level = 0.1
+    with pytest.raises(ValueError, match="noise_level=0.0"):
+        validate_config(config)
+
+
 def test_pdmd_requires_a_fake_score_adapter():
     config = compose_cfg(PDMD)
     config.actor_rollout_ref.model.policy_state_adapters = ["default"]
@@ -130,8 +153,6 @@ def test_pdmd_requires_a_fake_score_adapter():
         ("actor.use_kl_loss=true", "use_kl_loss"),
         ("actor.ppo_micro_batch_size_per_gpu=2", "micro_batch"),
         ("model.lora_rank=0", "LoRA"),
-        ("rollout.algo.sde_type=sde", "sde_type"),
-        ("rollout.algo.noise_level=0.1", "noise_level"),
         ("rollout.pipeline.true_cfg_scale=3.0", "true_cfg_scale"),
         ("rollout.algo.sde_window_range=[0,7]", "sde_window_range"),
     ],
@@ -417,11 +438,12 @@ class TestTrainerRouting:
         config = compose_cfg(ENABLE + ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"])
         assert resolve_diffusion_trainer_cls(config) is PolicyGradientDiffusionTrainerV1Sync
 
-    def test_tdm_requires_sync_trainer_mode(self):
+    @pytest.mark.parametrize("settings", [TDM, PDMD], ids=["tdm", "pdmd"])
+    def test_distillation_requires_sync_trainer_mode(self, settings):
         from verl_omni.trainer.diffusion.v1 import resolve_diffusion_trainer_cls
 
-        config = compose_cfg(TDM + ENABLE + ["trainer.v1.trainer_mode=separate_async"])
-        with pytest.raises(NotImplementedError, match="trainer_mode='separate_async'"):
+        config = compose_cfg(settings + ["trainer.v1.trainer_mode=separate_async"])
+        with pytest.raises(NotImplementedError, match="distillation.*trainer_mode='separate_async'"):
             resolve_diffusion_trainer_cls(config)
 
     def test_v0_entry_rejects_distillation(self):

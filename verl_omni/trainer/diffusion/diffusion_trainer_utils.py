@@ -255,8 +255,6 @@ def _validate_local_distillation(config, enabled: bool, trainer_type: str, loss_
         rollout = config.actor_rollout_ref.rollout
         if (rollout.pipeline.get("true_cfg_scale") or 1) > 1:
             raise ValueError("PDMD requires true_cfg_scale<=1.0.")
-        if rollout.algo.sde_type != "cps":
-            raise ValueError("PDMD requires sde_type=cps for deterministic replay.")
 
 
 def validate_distillation_config(config) -> None:

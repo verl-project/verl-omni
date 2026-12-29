@@ -56,7 +56,7 @@ diffusion_loss:
   # DiffusionNFT prediction-space reference MSE coefficient
   ref_kl_coef: 0.0
 
-  # DiffusionNFT minimum adaptive denominator for x0 reconstruction losses
+  # Floor for the DiffusionNFT reconstruction denominator and the PDMD student–teacher normalizer
   adaptive_weight_min: 1e-5
 
   # DPO inverse temperature for pairwise flow-matching preference loss

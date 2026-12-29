@@ -279,7 +279,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.actor.diffusion_loss.adv_clip_max`: Max absolute advantage before computing the policy loss (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.mix_beta`: DiffusionNFT β for positive / implicit-negative prediction mixing (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.ref_kl_coef`: DiffusionNFT prediction-space reference MSE coefficient.
-- `actor_rollout_ref.actor.diffusion_loss.adaptive_weight_min`: DiffusionNFT minimum adaptive denominator for x0 reconstruction losses (must be `> 0`).
+- `actor_rollout_ref.actor.diffusion_loss.adaptive_weight_min`: Positive lower bound for the DiffusionNFT x0 reconstruction denominator and the PDMD student–teacher normalizer.
 - `actor_rollout_ref.actor.diffusion_loss.dpo_beta`: DPO inverse temperature for pairwise flow-matching preference loss.
 - `actor_rollout_ref.actor.diffusion_loss.crd_beta`: CRD implicit reward scale (finite, positive; default `1.0`).
 - `actor_rollout_ref.actor.diffusion_loss.crd_kl_min`: Minimum reward-adaptive anchor coefficient, between zero and `ref_kl_coef`.
@@ -312,6 +312,13 @@ V1 passes `pdmd_seed`, `pdmd_update_index`, `pdmd_critic_steps` and `pdmd_fake_s
 in `data.meta_info`. The adapter uses the seed and update index to sample fresh noise,
 manages a separate fake-score optimizer and schedules its updates before the student update.
 
+The adapter returns `prediction`, `target` and `critic` for each update. Each tensor pair
+is a two-element `(video, audio)` tuple with the sample axis first in both tensors.
+Keep stereo channels inside each audio sample.
+
+- For a student update, pass the student, teacher and fake-score endpoints as `prediction`, `target` and `critic`, respectively.
+- For a fake-score update, pass predicted and target velocities as `prediction` and `target`, and set `critic=None`.
+
 The following settings live under `actor_rollout_ref.actor.diffusion_loss`.
 
 | Field | Default | Effect |
@@ -319,7 +326,7 @@ The following settings live under `actor_rollout_ref.actor.diffusion_loss`.
 | `pdmd_critic_steps` | 5 | Fake-score updates the adapter should run per student update. |
 | `pdmd_fake_score_lr` | 1e-5 | Learning rate for the adapter's fake-score optimizer. The student uses `actor.optim.lr`. |
 | `pdmd_projection_eps` | 1e-8 | Stabilizer added to the squared student–critic residual norm. |
-| `adaptive_weight_min` | 1e-5 | Floor on the mean absolute student–teacher residual before projection. |
+| `adaptive_weight_min` | 1e-5 | PDMD reuses this DiffusionNFT setting as the floor for the student–teacher normalizer. Each sample and modality uses its own mean absolute residual before projection. |
 | `pdmd_loss_clamp` | 5.0 | Upper bound on each finite per-sample, per-modality MSE before weighting. |
 | `video_weight`, `audio_weight` | 1.0 each | Positive weights for the two independently projected losses. |
 

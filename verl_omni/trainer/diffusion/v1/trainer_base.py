@@ -341,9 +341,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
         if "sample_level_scores" not in data.batch:
             data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
-        if self.config.algorithm.distillation_method == "tdm":
+        method = self.config.algorithm.distillation_method
+        if method == "tdm":
             self._set_tdm_update_metadata(data)
-        else:
+        elif method == "pdmd":
             actor = self.config.actor_rollout_ref.actor
             data.meta_info.update(
                 pdmd_seed=int(actor.data_loader_seed),
@@ -351,6 +352,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 pdmd_critic_steps=int(actor.diffusion_loss.pdmd_critic_steps),
                 pdmd_fake_score_lr=float(actor.diffusion_loss.pdmd_fake_score_lr),
             )
+        else:
+            raise ValueError(f"Unknown distillation_method={method!r}. Expected 'tdm' or 'pdmd'.")
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._update_actor(data)
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))

@@ -3105,6 +3105,11 @@ class PDMDLoss(DiffusionLossFn):
         loss_clamp: float,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Return the weighted joint loss and separate unweighted modality diagnostics."""
+        for field, pair in (("prediction", prediction), ("target", target), ("critic", critic)):
+            if field == "critic" and pair is None:
+                continue
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(isinstance(x, torch.Tensor) for x in pair):
+                raise ValueError(f"PDMD {field} must be a (video, audio) tuple of two tensors.")
         stage = "fake_score" if critic is None else "student"
         losses = []
         metrics = {}

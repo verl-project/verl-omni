@@ -25,6 +25,22 @@ from verl_omni.workers.utils.losses import diffusion_loss
 STABILITY = {"eps": 1e-8, "normalizer_floor": 1e-5}
 
 
+@pytest.mark.parametrize("field", ["prediction", "target", "critic"])
+@pytest.mark.parametrize("invalid", ["stereo", "list", "short", "long", "non_tensor"])
+def test_pdmd_rejects_invalid_modality_pairs(field, invalid):
+    x = torch.zeros(1, 3)
+    outputs = {"prediction": (x, x), "target": (x, x), "critic": (x, x)}
+    outputs[field] = {
+        "stereo": torch.stack((x, x)),
+        "list": [x, x],
+        "short": (x,),
+        "long": (x, x, x),
+        "non_tensor": (x, None),
+    }[invalid]
+    with pytest.raises(ValueError, match=f"PDMD {field} must be"):
+        PDMDLoss.compute_loss(**outputs, weights=(1.0, 1.0), loss_clamp=5, **STABILITY)
+
+
 def test_projection_is_per_sample_and_uses_original_teacher_distance():
     student = torch.zeros(2, 1, 2, dtype=torch.bfloat16, requires_grad=True)
     teacher = torch.tensor([[[-3.0, -1.0]], [[-4.0, -6.0]]])
@@ -87,11 +103,14 @@ def test_clip_fraction_counts_only_samples_above_the_cap(stage):
     torch.testing.assert_close(video.grad, torch.tensor([[0.0, 0.0], [1 / 3, 1 / 3], [0.0, 0.0]]))
 
 
-def test_registry_preserves_modality_weights_and_gradient_accumulation():
+@pytest.mark.parametrize("floor,audio_loss", [(1e-5, 1.0), (2.0, 0.25)])
+def test_registry_preserves_normalizer_floor_modality_weights_and_gradient_accumulation(floor, audio_loss):
     config = FSDPDiffusionActorConfig(
         strategy="fsdp2",
         rollout_n=1,
-        diffusion_loss=DiffusionLossConfig(loss_mode="pdmd", video_weight=0.25, audio_weight=0.75),
+        diffusion_loss=DiffusionLossConfig(
+            loss_mode="pdmd", adaptive_weight_min=floor, video_weight=0.25, audio_weight=0.75
+        ),
     )
     data = tu.get_tensordict({})
     tu.assign_non_tensor(data, gradient_accumulation_steps=2, sp_size=1)
@@ -103,9 +122,9 @@ def test_registry_preserves_modality_weights_and_gradient_accumulation():
         "critic": (torch.tensor([[-2.0, 0.0]]), torch.zeros_like(audio)),
     }
     loss, stats = diffusion_loss(config, outputs, data)
-    assert loss.item() == pytest.approx((0.25 * 0.125 + 0.75) / 2)
+    assert loss.item() == pytest.approx((0.25 * 0.125 + 0.75 * audio_loss) / 2)
     assert stats["pdmd/student_video"].aggregate() == pytest.approx(0.125)
-    assert stats["pdmd/student_audio"].aggregate() == pytest.approx(1)
+    assert stats["pdmd/student_audio"].aggregate() == pytest.approx(audio_loss)
     assert "actor/loss" in stats
     outputs["critic"] = None
     _, stats = diffusion_loss(config, outputs, data)
