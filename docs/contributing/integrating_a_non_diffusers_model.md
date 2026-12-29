@@ -278,6 +278,8 @@ If a full checkpoint cannot fit on one host, override
 `FSDP2LoadPlan` from `verl_omni.tools.fsdp2_shard_loading`.
 The engine calls `build_module(dtype)` on the meta device. Construct each
 parameter and buffer in its intended dtype, including any FP32 layers.
+The plan preserves those dtypes through FSDP2. Leave `mixed_precision.param_dtype`
+unset or set it to the same dtype as `model_dtype`.
 The engine attaches adapters, shards the module and allocates local storage.
 
 Use `load_local_state(module, mesh, seed)` to fill that storage in place.

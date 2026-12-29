@@ -385,18 +385,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
-        mixed_precision_config = self.engine_config.mixed_precision
-        if mixed_precision_config is not None:
-            param_dtype = PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16"))
-            reduce_dtype = PrecisionType.to_dtype(mixed_precision_config.get("reduce_dtype", "fp32"))
-            buffer_dtype = PrecisionType.to_dtype(mixed_precision_config.get("buffer_dtype", "fp32"))
-        else:
-            param_dtype = torch.bfloat16
-            reduce_dtype = torch.float32
-            buffer_dtype = torch.float32
-
+        mixed_precision_config = self.engine_config.mixed_precision or {}
+        reduce_dtype = PrecisionType.to_dtype(mixed_precision_config.get("reduce_dtype", "fp32"))
+        buffer_dtype = PrecisionType.to_dtype(mixed_precision_config.get("buffer_dtype", "fp32"))
         model_cls = DiffusionModelBase.get_class(self.model_config)
-        preserve_fp32_modules = model_cls.preserve_fp32_modules()
 
         # Adapters may declare frozen subtrees to keep unsharded (fsdp2 only).
         ignored_names = list(model_cls.get_fsdp_ignored_module_names(self.model_config))
@@ -406,16 +398,14 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 f"got {self.engine_config.strategy!r}."
             )
 
-        # None preserves declared fp32 islands; a real dtype lets FSDP cast
-        # forward inputs and flatten parameters using the configured dtype.
-        param_dtype = _fsdp_param_dtype(
-            module,
-            param_dtype,
-            preserve_fp32_modules=preserve_fp32_modules,
-        )
-        if load_plan is not None:
-            # The plan builds each parameter in its checkpoint dtype.
-            param_dtype = None
+        # A load plan already built every parameter in its checkpoint dtype.
+        param_dtype = None
+        if load_plan is None:
+            param_dtype = _fsdp_param_dtype(
+                module,
+                PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16")),
+                preserve_fp32_modules=model_cls.preserve_fp32_modules(),
+            )
         # PEFT must cast inputs when FSDP leaves FP32 LoRA weights in place.
         if param_dtype is None and getattr(self.model_config, "lora_dtype", None) is not None:
             set_lora_input_casting(module, enabled=True)
@@ -574,6 +564,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             self.aux_lr_schedulers[name].load_state_dict(state["lr_scheduler"])
 
     def _prepare_sharded_load_module(self, load_plan: FSDP2LoadPlan) -> torch.nn.Module:
+        from verl.utils.tensor.torch_dtypes import PrecisionType
+
         if (
             self.engine_config.strategy != "fsdp2"
             or self.engine_config.offload_policy
@@ -584,8 +576,15 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             )
         if self._is_lora and resolve_lora_config(self.model_config).adapter_path is not None:
             raise ValueError("The FSDP2 load plan expects new adapters. Restore adapter weights from a checkpoint.")
+        model_dtype = self._model_dtype()
+        param_dtype = (self.engine_config.mixed_precision or {}).get("param_dtype")
+        if param_dtype is not None and PrecisionType.to_dtype(param_dtype) != model_dtype:
+            raise ValueError(
+                f"FSDP2 load plan requires mixed_precision.param_dtype={param_dtype!r} to match "
+                f"model_dtype={model_dtype}. Set them to the same dtype or omit mixed_precision.param_dtype."
+            )
         with torch.device("meta"):
-            module = load_plan.build_module(self._model_dtype())
+            module = load_plan.build_module(model_dtype)
         if self.model_config.enable_gradient_checkpointing:
             self._configure_gradient_checkpointing(module)
         module.can_generate = lambda: False

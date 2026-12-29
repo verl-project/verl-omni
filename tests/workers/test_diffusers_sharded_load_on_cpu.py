@@ -71,6 +71,18 @@ def _base_state() -> dict[str, torch.Tensor]:
     }
 
 
+def test_load_plan_rejects_conflicting_param_dtype():
+    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine._is_lora = False
+    engine.model_config = SimpleNamespace(enable_gradient_checkpointing=False)
+    engine.engine_config = FSDPEngineConfig(
+        strategy="fsdp2", model_dtype="bf16", mixed_precision={"param_dtype": "float16"}
+    )
+    plan = FSDP2LoadPlan(_Transformer, lambda module, mesh, seed: None)
+    with pytest.raises(ValueError, match=r"mixed_precision.param_dtype.*model_dtype"):
+        engine._prepare_sharded_load_module(plan)
+
+
 def _write_checkpoint(directory: Path) -> Path:
     state = _base_state()
     weights = {}
@@ -134,7 +146,9 @@ def _check_sharded_load(rank: int, directory: Path, device_type: str) -> None:
     engine.device_mesh = mesh
     engine._is_lora = True
     engine.use_ulysses_sp = False
-    engine.engine_config = FSDPEngineConfig(strategy="fsdp2", model_dtype="bf16", seed=36)
+    engine.engine_config = FSDPEngineConfig(
+        strategy="fsdp2", model_dtype="bf16", mixed_precision={"param_dtype": "bfloat16"}, seed=36
+    )
     engine.optimizer_config = FSDPOptimizerConfig(lr=0.01)
     engine.model_config = SimpleNamespace(
         enable_gradient_checkpointing=False,
