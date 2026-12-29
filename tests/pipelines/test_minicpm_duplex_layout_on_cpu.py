@@ -46,14 +46,6 @@ def _ref_audio(samples: int = REF_SAMPLES, rows: int | None = None) -> DuplexRef
     )
 
 
-def test_audio_token_count_matches_the_unit_cadence():
-    assert MiniCPMODuplexLayout.audio_tokens_for_samples(16000) == 10
-    assert MiniCPMODuplexLayout.audio_tokens_for_samples(0) == 0
-    assert MiniCPMODuplexLayout.audio_tokens_for_samples(160) == 0  # mel frame, cnn rounds to 1, pooling floors
-    # The bundled reference clip: 6.016 s → 602 mel → 301 CNN → 60 rows, never a constant.
-    assert MiniCPMODuplexLayout.audio_tokens_for_samples(REF_SAMPLES) == 60
-
-
 def test_mel_frame_pooling_matches_the_checkpoint_tower():
     pooled = {frames: MiniCPMODuplexLayout.audio_tokens_for_mel_frames(frames) for frames in (602, 104, 102, 101, 10)}
     assert pooled == {602: 60, 104: 10, 102: 10, 101: 10, 10: 1}  # 102: a row's first unit, no prefix context

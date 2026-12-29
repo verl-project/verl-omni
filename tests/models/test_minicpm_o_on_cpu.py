@@ -14,6 +14,7 @@
 """CPU tests for MiniCPM-o transformers remote-code compatibility shims."""
 
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -727,8 +728,24 @@ def _minicpm_snapshot() -> Path | None:
     return remote_code.parent if remote_code is not None else None
 
 
+@pytest.fixture
+def release_hf_modules():
+    """Release what a ``get_class_from_dynamic_module`` call binds — the ``transformers_modules`` package
+    and the HF module cache on ``sys.path`` — so a later test that lays out its own tree resolves it."""
+    from transformers.dynamic_module_utils import HF_MODULES_CACHE
+
+    bound = {name for name in sys.modules if name.startswith("transformers_modules")}
+    cache_on_path = HF_MODULES_CACHE in sys.path
+    yield
+    for name in [name for name in sys.modules if name.startswith("transformers_modules")]:
+        if name not in bound:
+            del sys.modules[name]
+    if not cache_on_path and HF_MODULES_CACHE in sys.path:
+        sys.path.remove(HF_MODULES_CACHE)
+
+
 @pytest.mark.skipif(_minicpm_snapshot() is None, reason="needs the local MiniCPM-o 4.5 snapshot's remote code")
-def test_patched_audio_embedding_streams_units_through_the_real_remote_encoder():
+def test_patched_audio_embedding_streams_units_through_the_real_remote_encoder(release_hf_modules):
     # The checkpoint's remote code on a tiny config: the streaming path runs
     # under the installed transformers, and units >= 1 (encoded with the KV
     # history the offline encoder lacks) come out different from offline.
