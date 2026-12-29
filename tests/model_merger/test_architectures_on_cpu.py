@@ -212,7 +212,7 @@ def dtensor_sources(tmp_path_factory):
 
 
 @pytest.mark.parametrize("layout", ["single", "dtensor"])
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_all_components_reload_and_forward(tmp_path, architecture, layout, request):
     config, model = _case(tmp_path, architecture)
     if layout == "dtensor":
@@ -248,7 +248,7 @@ def test_all_pipelines_reload_and_forward(tmp_path, architecture):
 
 
 def test_all_tiny_models_train_one_step_save_with_fsdp2_and_merge(tmp_path):
-    architectures = sorted(_TRANSFORMERS - {"BooguImagePipeline"})
+    architectures = sorted(_PIPELINES - {"BooguImagePipeline"})
     cases = {}
     for architecture in architectures:
         root = tmp_path / architecture
@@ -365,7 +365,7 @@ def test_wan_exports_both_transformers_without_a_component_choice(tmp_path):
     assert validate_artifact(result.output_dir)["tensor_directory"] == "transformer"
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_every_architecture_rejects_partial_checkpoint(tmp_path, architecture):
     config, model = _case(tmp_path, architecture)
     state = dict(model.state_dict())
@@ -605,7 +605,7 @@ def test_minimax_h3_native_pipeline_rejects_mismatched_actor_rope_theta(tmp_path
         merge_model(config)
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture):
     from safetensors.torch import load_file
 

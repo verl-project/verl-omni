@@ -105,6 +105,7 @@ def test_boogu_gpu_stack_files_select_the_ci_core_group():
         "tests/model_merger/test_boogu_image_merger.py",
         "tests/model_merger/test_boogu_image_lora_fusion.py",
         "tests/utils/test_boogu_image_flops_counter.py",
+        "tests/utils/test_fsdp_lora_collection_gpu.py",
     ):
         assert selector.select_group_names([path]) == ["ci-core"], path
 

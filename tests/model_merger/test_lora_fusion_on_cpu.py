@@ -30,7 +30,7 @@ from safetensors.torch import load_file, save_file
 from test_architectures_on_cpu import _case, _h3_native_state, _h3_pipeline_case, _tensor_outputs
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
-from verl_omni.model_merger.architectures import _TRANSFORMERS
+from verl_omni.model_merger.architectures import _PIPELINES, _TRANSFORMERS
 from verl_omni.model_merger.base_model_merger import generate_config_from_args, parse_args
 from verl_omni.model_merger.fsdp_model_merger import _pipeline_class
 from verl_omni.model_merger.lora import fuse_lora, plan_lora_fusion
@@ -96,7 +96,7 @@ def _published_state(root: Path, weights_name=None):
 
 
 @pytest.mark.parametrize("lora_only", [False, True], ids=["full_state", "lora_only"])
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_lora_component_matches_peft_merge_and_actor_forward(tmp_path, architecture, lora_only):
     config, actor = _lora_case(tmp_path, architecture, lora_only=lora_only)
     expected = run_forward(actor, architecture)
@@ -177,7 +177,7 @@ def lora_dtensor_cases(tmp_path_factory):
 
 
 @pytest.mark.parametrize("lora_only", [False, True], ids=["full_state", "lora_only"])
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_lora_two_rank_dtensor_checkpoints(architecture, lora_only, request):
     config, actor = request.getfixturevalue("lora_dtensor_cases")[architecture, lora_only]
     result = merge_model(config)
@@ -398,7 +398,7 @@ def test_lora_fusion_overflow_fails_closed(dtype, magnitude):
         fuse_lora(base, a, b, 2)
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 @pytest.mark.parametrize("lora_only", [False, True], ids=["full_state", "lora_only"])
 def test_lora_dtype_policy_and_fp32_islands(tmp_path, architecture, lora_only):
     config, actor = _lora_case(tmp_path, architecture, lora_only=lora_only)
@@ -415,7 +415,7 @@ def test_lora_dtype_policy_and_fp32_islands(tmp_path, architecture, lora_only):
 @pytest.fixture(scope="module")
 def fsdp2_lora_cases(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp("fsdp2-lora-training")
-    architectures = sorted(_TRANSFORMERS - {"BooguImagePipeline"})
+    architectures = sorted(_PIPELINES - {"BooguImagePipeline"})
     cases = {}
     for architecture in architectures:
         root = tmp_path / architecture
@@ -457,7 +457,7 @@ def fsdp2_lora_cases(tmp_path_factory):
     return cases
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS - {"BooguImagePipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_fsdp2_lora_training_checkpoints_fuse_to_the_trained_actor(architecture, request):
     config = request.getfixturevalue("fsdp2_lora_cases")[architecture]
     root = Path(config.local_dir).parent

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -169,8 +170,16 @@ def _workflow_steps() -> list[dict[str, Any]]:
 
 @pytest.fixture
 def shell_tools_available() -> None:
-    assert sys.platform == "linux", (
-        "drop-ci-labels.yml needs GNU coreutils date and jq; run this suite on the Linux sanity runner"
+    assert shutil.which("jq") is not None, "drop-ci-labels.yml needs jq on PATH"
+    # GNU date parses an HTTP date with -d; BSD date rejects the flag.
+    probe = subprocess.run(
+        ["date", "-u", "-d", "Thu, 01 Jan 1970 00:00:00 GMT", "+%Y-%m-%dT%H:%M:%SZ"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0 and probe.stdout.strip() == "1970-01-01T00:00:00Z", (
+        "drop-ci-labels.yml needs GNU coreutils date on PATH (BSD date rejects -d)"
     )
 
 

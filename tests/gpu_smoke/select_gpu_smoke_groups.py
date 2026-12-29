@@ -66,6 +66,7 @@ GROUP_PATTERNS = {
         "tests/model_merger/test_boogu_image_merger.py",
         "tests/model_merger/test_boogu_image_lora_fusion.py",
         "tests/utils/test_boogu_image_flops_counter.py",
+        "tests/utils/test_fsdp_lora_collection_gpu.py",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/agent_loop/**",
         "verl_omni/reward_loop/**",
