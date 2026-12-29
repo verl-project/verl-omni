@@ -34,10 +34,6 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
 from verl_omni.utils.config import reject_engine_side_expert_parallel, validate_expert_parallel_degree
 from verl_omni.workers.config import OmniModelConfig
-from verl_omni.workers.rollout.vllm_rollout.process_hidden_states import (
-    RETURN_FLAG_KEY,
-    extract_hidden_states,
-)
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
 
 logger = logging.getLogger(__file__)
@@ -45,6 +41,19 @@ logger.setLevel(logging.INFO)
 
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
 _STAGE_HANDOFF_CONNECTOR = "stage_handoff"
+
+
+def _extract_teacher_hidden_states(req_output) -> object:
+    outputs = getattr(req_output, "outputs", None)
+    if not outputs:
+        return None
+    multimodal_output = getattr(outputs[0], "multimodal_output", None)
+    if multimodal_output is None:
+        return None
+    if isinstance(multimodal_output, dict):
+        return multimodal_output.get("teacher_hidden_states")
+    getter = getattr(multimodal_output, "get", None)
+    return getter("teacher_hidden_states") if callable(getter) else None
 
 
 def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
@@ -498,7 +507,7 @@ class ARStrategy(OmniStrategyBase):
         if return_hidden:
             policy_stage_params = params[self._policy_stage_index] if isinstance(params, list) else params
             extra_args = dict(policy_stage_params.extra_args or {})
-            extra_args[RETURN_FLAG_KEY] = True
+            extra_args["return_hidden_states"] = True
             policy_stage_params.extra_args = extra_args
         return prompt, params
 
@@ -566,7 +575,7 @@ class ARStrategy(OmniStrategyBase):
 
         # Teacher hidden states ride CompletionOutput.multimodal_output when the
         # request opted in via sampling_params["return_hidden_states"].
-        hidden = extract_hidden_states(req_output)
+        hidden = _extract_teacher_hidden_states(req_output)
         if hidden is not None:
             extra_fields["teacher_hidden_states"] = hidden
         completion = req_output.outputs[0]
