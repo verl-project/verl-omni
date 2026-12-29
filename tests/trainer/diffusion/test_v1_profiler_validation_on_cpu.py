@@ -68,8 +68,8 @@ def test_allow_default_worker_capture_and_noncontinuous_profiling(startup, mode,
     startup.assert_called_once()
 
 
-@pytest.mark.parametrize("tool", ["npu", "torch"])
-def test_inactive_nsight_options_do_not_reject_other_tools(startup, tool):
+@pytest.mark.parametrize("tool", ["nsys", "npu", "torch"])
+def test_allow_controller_capture_range_at_startup(startup, tool):
     cfg = config(tool=tool)
     cfg.global_profiler.global_tool_config.nsys.controller_nsight_options["capture-range"] = "cudaProfilerApi"
     with pytest.raises(StartupReached):

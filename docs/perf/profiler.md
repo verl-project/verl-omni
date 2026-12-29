@@ -217,12 +217,10 @@ discrete profiled steps or contiguous step groups before Ray starts the
 TaskRunner.
 
 Diffusion V1 profiling has been validated with the NPU and PyTorch
-(`tool=torch`) backends. Nsight (`tool=nsys`) has been validated on V1 for
-worker-side capture only: the actor ranks record the configured steps and
-write one report each. For step-scoped controller capture on diffusion V1 or Omni V1,
-use the same `controller_nsight_options` shown above. These trainers
-start controller capture when the profiling window opens and stop it when the
-window closes.
+(`tool=torch`) backends. With the Nsight options above, Diffusion V1 and
+Omni V1 capture both the controller and the selected actor ranks around the
+configured steps. The controller starts capture before the workers and stops
+after them.
 
 `*.nsys-rep` files are written by Ray under
 `/tmp/ray/session_latest/logs/nsight/` on each node (this path is fixed by
