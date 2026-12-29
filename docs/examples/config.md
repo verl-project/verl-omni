@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/26/2026
+Last updated: 12/29/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -67,7 +67,7 @@ algorithm:
   rollout_correction: { ... }   # mirrors upstream RolloutCorrectionConfig
 ```
 
-- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `composite_policy_gradient` (DualGRPO; requires `actor_rollout_ref.model.train_ar=true`), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (TDM via `algorithm.distillation_method=tdm`).
+- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `composite_policy_gradient` (DualGRPO; requires `actor_rollout_ref.model.train_ar=true`), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (set `algorithm.distillation_method` to `tdm` or `pdmd`).
 - `algorithm.sample_source`: `online` (rollout + reward engines) or `offline` (actor-only, precomputed batches).
 - `algorithm.adv_estimator`: Advantage estimator name; defaults to `actor_rollout_ref.model.algorithm` (e.g. `flow_grpo`).
 - `algorithm.norm_adv_by_std_in_grpo`: Normalize advantages by within-group std (GRPO-style).
@@ -274,7 +274,7 @@ actor_rollout_ref:
 
 #### `diffusion_loss` — `DiffusionLossConfig`
 
-- `actor_rollout_ref.actor.diffusion_loss.loss_mode`: Loss registry key. One of `flow_grpo`, `flow_dppo`, `grpo_guard`, `diffusion_nft`, `omni_nft`, `dgpo`, `crd`, `awm`, `diffusion_art`, `dpo`, `dmd2`, `dance_grpo`, `distill_kl`, `distill_fm_mse`.
+- `actor_rollout_ref.actor.diffusion_loss.loss_mode`: Loss registry key. One of `flow_grpo`, `flow_dppo`, `grpo_guard`, `diffusion_nft`, `omni_nft`, `dgpo`, `crd`, `awm`, `diffusion_art`, `dpo`, `dmd2`, `tdm`, `pdmd`, `dance_grpo`, `distill_kl`, `distill_fm_mse`.
 - `actor_rollout_ref.actor.diffusion_loss.clip_ratio`: PPO-style clip ratio for diffusion policy loss (FlowGRPO default is very small, e.g. `1e-4`).
 - `actor_rollout_ref.actor.diffusion_loss.adv_clip_max`: Max absolute advantage before computing the policy loss (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.mix_beta`: DiffusionNFT β for positive / implicit-negative prediction mixing (must be `> 0`).
@@ -293,6 +293,42 @@ actor_rollout_ref:
 - `actor_rollout_ref.actor.diffusion_loss.art_reference_noise_level`: DiffusionART reference-SDE noise level of the trust-region drift score (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.kl_mask_threshold`: Flow-DPPO divergence threshold for masking high-KL updates (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.add_kl_coefficient`: Whether Flow-DPPO normalizes mean drift by the scheduler SDE noise scale.
+
+#### Projected distribution matching distillation (PDMD)
+
+PDMD requires a separately installed model adapter. Set `actor_rollout_ref.model.external_lib`
+to the Python module that registers the adapter for your architecture and `pdmd`.
+The MiniMax H3 adapter and training recipe are a separate integration.
+
+Use the synchronous V1 trainer with `algorithm.trainer_type=distillation`. Set `algorithm.distillation_method`,
+`actor_rollout_ref.model.algorithm` and `actor_rollout_ref.actor.diffusion_loss.loss_mode`
+to `pdmd`. The actor uses the frozen base as its teacher, so keep the external teacher
+runtime disabled. The rollout must record all transitions with zero noise and no guidance.
+Use FSDP2 with LoRA and one sample per microbatch. Set
+`actor_rollout_ref.model.policy_state_adapters=[fake]` to add the fake-score adapter.
+LoRA configuration automatically puts the student adapter (`default`) first.
+
+V1 passes `pdmd_seed`, `pdmd_update_index`, `pdmd_critic_steps` and `pdmd_fake_score_lr`
+in `data.meta_info`. The adapter uses the seed and update index to sample fresh noise,
+manages a separate fake-score optimizer and schedules its updates before the student update.
+
+The following settings live under `actor_rollout_ref.actor.diffusion_loss`.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `pdmd_critic_steps` | 5 | Fake-score updates the adapter should run per student update. |
+| `pdmd_fake_score_lr` | 1e-5 | Learning rate for the adapter's fake-score optimizer. The student uses `actor.optim.lr`. |
+| `pdmd_projection_eps` | 1e-8 | Stabilizer added to the squared student–critic residual norm. |
+| `adaptive_weight_min` | 1e-5 | Floor on the mean absolute student–teacher residual before projection. |
+| `pdmd_loss_clamp` | 5.0 | Upper bound on each finite per-sample, per-modality MSE before weighting. |
+| `video_weight`, `audio_weight` | 1.0 each | Positive weights for the two independently projected losses. |
+
+`pdmd/{stage}_{modality}_clipped` reports the fraction of samples whose finite MSE exceeds
+`pdmd_loss_clamp` for each stage (`student`, `fake_score`) and modality (`video`, `audio`).
+
+PDMD does not support rollout correction.
+Leave `bypass_mode=false`, `rollout_is=null` and `rollout_rs=null` in both
+`algorithm.rollout_correction` and `actor_rollout_ref.actor.rollout_correction`.
 
 #### Actor-level extras
 

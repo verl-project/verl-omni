@@ -120,6 +120,10 @@ actor_rollout_ref:
       art_guidance_gain: 1.0
       art_mask_threshold: 1.0e-05
       art_reference_noise_level: 0.8
+      pdmd_critic_steps: 5
+      pdmd_fake_score_lr: 1.0e-05
+      pdmd_projection_eps: 1.0e-08
+      pdmd_loss_clamp: 5.0
       video_weight: 1.0
       audio_weight: 1.0
       video_ref_kl_coef: 0.0

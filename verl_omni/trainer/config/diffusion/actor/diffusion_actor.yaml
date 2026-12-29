@@ -95,10 +95,22 @@ diffusion_loss:
   # DiffusionART reference-SDE noise level nu of the trust-region drift score
   art_reference_noise_level: 0.8
 
-  # OmniNFT video loss weight
+  # PDMD fresh-noise critic updates per student update
+  pdmd_critic_steps: 5
+
+  # PDMD fake-score adapter learning rate
+  pdmd_fake_score_lr: 1.0e-5
+
+  # PDMD residual projection denominator stabilizer
+  pdmd_projection_eps: 1.0e-8
+
+  # PDMD per-modality loss cap before weighting
+  pdmd_loss_clamp: 5.0
+
+  # OmniNFT and PDMD video loss weight
   video_weight: 1.0
 
-  # OmniNFT audio loss weight
+  # OmniNFT and PDMD audio loss weight
   audio_weight: 1.0
 
   # OmniNFT video prediction-space reference MSE coefficient

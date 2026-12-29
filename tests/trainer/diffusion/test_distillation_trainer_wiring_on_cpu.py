@@ -14,13 +14,18 @@
 """CPU tests for the diffusion distillation trainer wiring."""
 
 import os
+from unittest.mock import Mock
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
+from transfer_queue import KVBatchMeta
+from verl import DataProto
+from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer.config import DiffusionAlgoConfig
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.config import resolve_lora_config, validate_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
@@ -51,6 +56,104 @@ TDM = [
 def compose_cfg(overrides):
     with initialize_config_dir(config_dir=CONFIG_DIR, version_base=None):
         return compose(config_name="diffusion_trainer", overrides=overrides)
+
+
+PDMD = [
+    "algorithm.trainer_type=distillation",
+    "algorithm.distillation_method=pdmd",
+    "actor_rollout_ref.model.algorithm=pdmd",
+    "actor_rollout_ref.model.lora_rank=32",
+    "+actor_rollout_ref.model.policy_state_adapters=[fake]",
+    "actor_rollout_ref.actor.diffusion_loss.loss_mode=pdmd",
+    "actor_rollout_ref.actor.strategy=fsdp2",
+    "actor_rollout_ref.actor.ppo_mini_batch_size=16",
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+    "actor_rollout_ref.actor.use_kl_loss=false",
+    "actor_rollout_ref.rollout.n=1",
+    "data.train_batch_size=16",
+    "actor_rollout_ref.model.pipeline.num_inference_steps=8",
+    "actor_rollout_ref.rollout.pipeline.num_inference_steps=8",
+    "actor_rollout_ref.rollout.algo.sde_window_size=8",
+    "actor_rollout_ref.rollout.algo.sde_window_range=[0,8]",
+    "actor_rollout_ref.rollout.algo.sde_type=cps",
+    "actor_rollout_ref.rollout.algo.noise_level=0.0",
+]
+
+
+def test_pdmd_batch_passes_update_settings_to_actor():
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+    config = compose_cfg(
+        PDMD
+        + [
+            "actor_rollout_ref.actor.optim.lr=5e-5",
+            "actor_rollout_ref.actor.data_loader_seed=131",
+            "actor_rollout_ref.actor.diffusion_loss.pdmd_critic_steps=3",
+            "actor_rollout_ref.actor.diffusion_loss.pdmd_fake_score_lr=2.5e-5",
+            "trainer.nnodes=2",
+        ]
+    )
+    validate_config(config)
+    trainer = PolicyGradientDiffusionTrainerV1Sync(config)
+    assert config.actor_rollout_ref.actor.optim.lr == 5e-5
+    assert config.reward.num_workers == 0
+    assert resolve_lora_config(config.actor_rollout_ref.model).adapters == ("default", "fake")
+
+    trainer.global_steps = 17
+    trainer.actor_rollout_wg = Mock()
+    trainer.actor_rollout_wg.update_actor.return_value = tu.get_tensordict({}, non_tensor_dict={"metrics": {}})
+    size = config.data.train_batch_size
+    data = DataProto.from_dict(tensors={"all_latents": torch.zeros(size, 9, 1)})
+    batch = KVBatchMeta(partition_id="train", keys=[f"p{i}_0_0" for i in range(size)], tags=[{} for _ in range(size)])
+    assert trainer._train_sampled_batch({}, {}, batch, data=data) is batch
+
+    trainer.actor_rollout_wg.update_actor.assert_called_once()
+    sent = trainer.actor_rollout_wg.update_actor.call_args.args[0]
+    assert tu.get_non_tensor_data(sent, "pdmd_seed", default=None) == 131
+    assert tu.get_non_tensor_data(sent, "pdmd_update_index", default=None) == 17
+    assert tu.get_non_tensor_data(sent, "pdmd_critic_steps", default=None) == 3
+    assert tu.get_non_tensor_data(sent, "pdmd_fake_score_lr", default=None) == 2.5e-5
+
+
+def test_pdmd_requires_a_fake_score_adapter():
+    config = compose_cfg(PDMD)
+    config.actor_rollout_ref.model.policy_state_adapters = ["default"]
+    with pytest.raises(ValueError, match="policy_state_adapters"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize(
+    "override,match",
+    [
+        ("actor.diffusion_loss.loss_mode=tdm", "loss_mode=pdmd"),
+        ("actor.strategy=fsdp", "fsdp2"),
+        ("actor.use_kl_loss=true", "use_kl_loss"),
+        ("actor.ppo_micro_batch_size_per_gpu=2", "micro_batch"),
+        ("model.lora_rank=0", "LoRA"),
+        ("rollout.algo.sde_type=sde", "sde_type"),
+        ("rollout.algo.noise_level=0.1", "noise_level"),
+        ("rollout.pipeline.true_cfg_scale=3.0", "true_cfg_scale"),
+        ("rollout.algo.sde_window_range=[0,7]", "sde_window_range"),
+    ],
+)
+def test_pdmd_rejects_incompatible_replay(override, match):
+    with pytest.raises(ValueError, match=match):
+        validate_config(compose_cfg(PDMD + ["actor_rollout_ref." + override]))
+
+
+@pytest.mark.parametrize(
+    "correction",
+    [
+        ["algorithm.rollout_correction.rollout_is=sequence", "algorithm.rollout_correction.bypass_mode=true"],
+        ["algorithm.rollout_correction.rollout_rs=seq_mean_k1"],
+        ["actor_rollout_ref.actor.rollout_correction.rollout_is=sequence"],
+        ["actor_rollout_ref.actor.rollout_correction.bypass_mode=true"],
+    ],
+)
+def test_pdmd_rejects_rollout_correction(correction):
+    config = compose_cfg(PDMD + ["actor_rollout_ref.rollout.calculate_log_probs=true"] + correction)
+    with pytest.raises(ValueError, match="rollout_correction"):
+        validate_config(config)
 
 
 class TestValidateDistillationConfig:
@@ -176,14 +279,14 @@ class TestValidateDistillationConfig:
         options = TDM + overrides + ["trainer.n_gpus_per_node=4", "trainer.nnodes=1"]
         for override in ([], [f"actor_rollout_ref.actor.{degree}=0"]):
             cfg = compose_cfg(options + override)
-            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+            PolicyGradientDiffusionTrainerV1._validate_distillation_batch_geometry(cfg)
             cfg.actor_rollout_ref.actor.ppo_mini_batch_size = 3
             with pytest.raises(ValueError, match=r"data-parallel size \(4\)"):
-                PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+                PolicyGradientDiffusionTrainerV1._validate_distillation_batch_geometry(cfg)
 
         cfg = compose_cfg(options + [f"actor_rollout_ref.actor.{degree}=3"])
         with pytest.raises(ValueError, match="ulysses=3"):
-            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+            PolicyGradientDiffusionTrainerV1._validate_distillation_batch_geometry(cfg)
 
     def test_tdm_rejects_the_legacy_teacher_runtime(self):
         with pytest.raises(ValueError, match="distillation.enabled=false"):
@@ -330,7 +433,7 @@ class TestTrainerRouting:
     def test_tdm_uses_shared_trainer_hooks(self):
         from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
-        assert hasattr(PolicyGradientDiffusionTrainerV1Sync, "_train_tdm_batch")
+        assert hasattr(PolicyGradientDiffusionTrainerV1Sync, "_train_distillation_batch")
         assert hasattr(PolicyGradientDiffusionTrainerV1Sync, "_set_tdm_update_metadata")
 
     def test_tdm_rejects_gpu_count_that_cannot_split_mini_batch(self):
