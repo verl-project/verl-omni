@@ -194,7 +194,7 @@ def test_teacher_replica_passes_identity_to_upstream(monkeypatch):
 
 def test_teacher_hidden_states_opt_in_maps_flag_and_extracts_payload():
     from verl_omni.pipelines.rollout_request import OmniRolloutRequest
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import _extract_teacher_hidden_states
+    from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import _extract_teacher_hidden_states
 
     server = SimpleNamespace(
         config=SimpleNamespace(max_model_len=64, prompt_length=32, response_length=8),
