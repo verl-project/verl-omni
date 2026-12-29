@@ -29,6 +29,8 @@ def test_rollout_adapter_declares_no_duplex_support_by_default():
 def test_rollout_adapter_default_hooks_return_nothing(pipeline_mode):
     assert OmniRolloutPipelineBase.deploy_config_overrides(pipeline_mode) == {}
     assert OmniRolloutPipelineBase.duplex_session_config("/models/fixture") == {}
+    # Instructions ride the same call, so an adapter that forwards them to the session can.
+    assert OmniRolloutPipelineBase.duplex_session_config(None, instructions="Be terse.") == {}
 
 
 def test_rollout_adapter_refuses_the_duplex_replay_and_geometry_by_default():

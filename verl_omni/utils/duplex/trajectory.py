@@ -32,6 +32,7 @@ voids an episode (:func:`pacing_corrupted`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -112,6 +113,31 @@ class DuplexEpisodeEvent:
             raise ValueError("interruption episodes require interrupt_speech_onset_s")
         if self.axis == AXIS_INTERRUPTION and self.interrupt_speech_end_s is None:
             raise ValueError("interruption episodes require interrupt_speech_end_s")
+        for name, value in (
+            ("pause_window_s", self.pause_window_s),
+            ("user_turn_end_s", self.user_turn_end_s),
+            ("interrupt_speech_onset_s", self.interrupt_speech_onset_s),
+            ("interrupt_speech_end_s", self.interrupt_speech_end_s),
+        ):
+            for item in _anchor_seconds(value):
+                try:
+                    finite_non_negative = math.isfinite(item) and item >= 0
+                except TypeError as exc:
+                    raise ValueError(f"duplex event {name} must hold finite seconds >= 0, got {item!r}") from exc
+                if not finite_non_negative:
+                    raise ValueError(f"duplex event {name} must hold finite seconds >= 0, got {item!r}")
+        # Windows are ordered whenever both ends are carried, on any axis.
+        if self.pause_window_s is not None and not self.pause_window_s[0] < self.pause_window_s[1]:
+            raise ValueError(f"duplex event pause_window_s must be ordered [start, end), got {self.pause_window_s!r}")
+        if (
+            self.interrupt_speech_onset_s is not None
+            and self.interrupt_speech_end_s is not None
+            and not self.interrupt_speech_onset_s < self.interrupt_speech_end_s
+        ):
+            raise ValueError(
+                "duplex event interrupting speech must start before it ends, got "
+                f"onset {self.interrupt_speech_onset_s!r} and end {self.interrupt_speech_end_s!r}"
+            )
 
     @classmethod
     def from_mapping(cls, event: Mapping[str, Any]) -> DuplexEpisodeEvent:
@@ -125,18 +151,30 @@ class DuplexEpisodeEvent:
             event: ``{"axis", "pause_window_s", "user_turn_end_s",
             "interrupt_speech_onset_s", "interrupt_speech_end_s"}`` — the
             axis-specific anchors may be absent or ``None`` off their axis.
+            ``provenance``, when carried, must be a mapping.
 
         Returns:
-            The validated event.
+            The validated event, provenance included.
         """
         pause_window = event.get("pause_window_s")
+        provenance = event.get("provenance")
+        if provenance is not None and not isinstance(provenance, Mapping):
+            raise ValueError(f"duplex event provenance must be a mapping, got {type(provenance).__name__}")
         return cls(
             axis=str(event["axis"]),
             pause_window_s=_optional_pair(pause_window),
             user_turn_end_s=_optional_float(event.get("user_turn_end_s")),
             interrupt_speech_onset_s=_optional_float(event.get("interrupt_speech_onset_s")),
             interrupt_speech_end_s=_optional_float(event.get("interrupt_speech_end_s")),
+            provenance=dict(provenance) if provenance is not None else {},
         )
+
+
+def _anchor_seconds(value: float | tuple[float, float] | None) -> tuple[float, ...]:
+    """The seconds an anchor carries: both ends of a window, one scalar, or none."""
+    if value is None:
+        return ()
+    return value if isinstance(value, tuple) else (value,)
 
 
 def _optional_float(value: Any) -> float | None:
@@ -164,8 +202,9 @@ class DuplexUnitDecision:
     unit_index: int
     action_token_id: int
     action_kind: str
-    #: Engine emission clock, seconds from the episode's first unit.
-    time_s: float
+    #: Engine emission clock, seconds from the episode's first stamped unit;
+    #: ``None`` when the engine stamped this unit with no emission time.
+    time_s: float | None
     #: The input chunk's origin (``client`` / ``engine``-injected silence).
     origin: str
     #: True when the unit's decision action is a speak decision.
@@ -235,10 +274,14 @@ class DuplexTrajectory:
 
         Returns:
             One decision per record carrying at least one non-``reemit``
-            action; a record of only ``reemit`` rows opens none.
+            action; a record of only ``reemit`` rows opens none. ``unit_index``
+            is episode-wide (cumulative across scopes, as
+            ``token_unit_indices``); ``time_s`` is ``None`` for a unit the
+            engine stamped with no emission time.
         """
         decisions: list[DuplexUnitDecision] = []
         t0 = self._first_unit_time_ns()
+        unit_base = 0
         for scope_index, record_set in enumerate(self.record_sets):
             for record in record_set.records():
                 actions = [action for action in record.actions if action.action_kind != ACTION_REEMIT]
@@ -246,14 +289,14 @@ class DuplexTrajectory:
                     continue
                 action = actions[0]
                 emission = record.emission_ns
-                time_s = (emission - t0) / 1e9 if emission is not None and t0 is not None else float(record.unit_index)
+                time_s = (emission - t0) / 1e9 if emission is not None and t0 is not None else None
                 if silence_token_ids:
                     speaking = action.token_id not in silence_token_ids
                 else:
                     speaking = record.response_id is not None
                 decisions.append(
                     DuplexUnitDecision(
-                        unit_index=record.unit_index,
+                        unit_index=unit_base + record.unit_index,
                         action_token_id=action.token_id,
                         action_kind=action.action_kind,
                         time_s=time_s,
@@ -266,6 +309,7 @@ class DuplexTrajectory:
                         logprobs=tuple(item.logprob for item in actions),
                     )
                 )
+            unit_base += record_set.num_units()
         return decisions
 
     def _first_unit_time_ns(self) -> int | None:
@@ -515,7 +559,7 @@ def reanchor_interruption(
             fed chunk, or ``None``.
         speech_chunk_end_index: 1-based index of the last fed chunk of the
             clip, or ``None``.
-        seed: The per-session seed to re-assemble under.
+        seed: The per-session seed recorded on the anchored episode.
         unit_samples: PCM samples in one engine unit, as
             :func:`trajectory_audio_intervals` takes.
         audio_tokens_for_samples: The model's audio-embedding count for a clip
@@ -526,11 +570,13 @@ def reanchor_interruption(
     Returns:
         The episode with ``interrupt_speech_onset_s`` / ``interrupt_speech_end_s``
         on the audio clock; ``trajectory`` itself when there is nothing to
-        re-anchor.
+        re-anchor. The assembled action stream is kept as is; only ``seed``
+        and ``event`` change.
 
     Raises:
-        ValueError: When an index falls outside the fed chunks — the driver
-            and the records disagree.
+        ValueError: When an index falls outside the fed chunks or the closing
+            chunk precedes the first speech-carrying one — the driver and the
+            records disagree.
     """
     if trajectory.event.axis != AXIS_INTERRUPTION or speech_chunk_start_index is None or speech_chunk_end_index is None:
         return trajectory
@@ -551,16 +597,15 @@ def reanchor_interruption(
                 f"duplex episode {trajectory.session_id}: speech chunk index {index} outside the "
                 f"{len(client_spans)} fed chunks; the driver and the records disagree"
             )
+    if start_index > end_index:
+        raise ValueError(
+            f"duplex episode {trajectory.session_id}: the closing speech chunk {end_index} precedes the "
+            f"first speech-carrying chunk {start_index}; the driver and the records disagree"
+        )
     # The closing chunk's audio end, not its start: the start is up to one unit early.
     anchored = replace(
         trajectory.event,
         interrupt_speech_onset_s=client_spans[start_index - 1][0],
         interrupt_speech_end_s=client_spans[end_index - 1][1],
     )
-    return DuplexTrajectory.assemble(
-        session_id=trajectory.session_id,
-        seed=seed,
-        event=anchored,
-        record_set_wires=[record_set.to_wire() for record_set in trajectory.record_sets],
-        client_audio_chunks=list(trajectory.client_audio_chunks),
-    )
+    return replace(trajectory, seed=seed, event=anchored)

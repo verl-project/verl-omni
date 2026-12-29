@@ -1147,8 +1147,9 @@ class OmniRolloutPipelineBase:
         Args:
             trajectory: The assembled ``DuplexTrajectory``.
             processor: The model's processor.
-            instructions: The session's system text; the adapter owns any
-                default it substitutes for a falsy value.
+            instructions: The session's system text — the value
+                :meth:`duplex_session_config` passed to the session; the
+                adapter owns any default it substitutes for a falsy value.
             model_path: The actor model path (reference assets resolve from it).
             pg_tokens: The policy-gradient token mode (``"control"`` or
                 ``"all"``).
@@ -1159,7 +1160,7 @@ class OmniRolloutPipelineBase:
         raise NotImplementedError(f"{cls.__name__} does not support duplex rollout.")
 
     @classmethod
-    def duplex_session_config(cls, model_path: str) -> dict[str, Any]:
+    def duplex_session_config(cls, model_path: str | None, instructions: str | None = None) -> dict[str, Any]:
         """Return the ``open_session`` fields the adapter owns.
 
         Merged into the duplex agent loop's session config: the driver's own
@@ -1169,7 +1170,15 @@ class OmniRolloutPipelineBase:
         the driver's own.
 
         Args:
-            model_path: The actor model path.
+            model_path: The actor model path, or ``None`` when the loop has
+                no actor checkpoint configured.
+            instructions: The episode's system text (the same value
+                :meth:`build_duplex_replay` lays into the replay context). An
+                adapter whose engine plugin honours session ``instructions``
+                forwards it here — the loop refuses a row that carries
+                instructions the session config does not pass on, because the
+                replay would then score a context the session never ran. A
+                falsy value selects the model's default.
 
         Returns:
             The adapter's session-config fields; none by default.

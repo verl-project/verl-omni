@@ -24,7 +24,7 @@ the adapter that built the replay owns those.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,8 +74,9 @@ class DuplexUnitLayout:
     action_position: int
     num_audio_tokens: int
     speaking: bool
-    #: Engine emission clock, seconds from the episode's first stamped unit.
-    time_s: float
+    #: Engine emission clock, seconds from the episode's first stamped unit;
+    #: ``None`` when the engine stamped no emission time for this unit.
+    time_s: float | None
     #: Audio-clock interval ``[start, end)`` reconstructed from the unit's embeddings.
     audio_start_s: float
     audio_end_s: float
@@ -102,8 +103,11 @@ class DuplexReplay:
     seed: int
     prompt_ids: list[int]
     response_ids: list[int]
+    #: Validity mask over ``response_ids`` (1 = sampled action), one entry per
+    #: response token.
     response_mask: list[int]
-    #: Policy-gradient gate, a subset of ``response_mask``. The window part, on
+    #: Policy-gradient gate, a binary subset of ``response_mask`` (one entry per
+    #: response token; 1 only where ``response_mask`` is 1). The window part, on
     #: pause and interruption episodes, keeps units whose audio interval overlaps
     #: the scored event (turn episodes keep every unit). ``pg_tokens="control"``
     #: additionally keeps only the adapter's decision tokens. The KL term rides
@@ -147,7 +151,9 @@ class DuplexReplay:
                 consumes.
 
         Returns:
-            The JSON-safe mapping :meth:`from_extra_fields` reads back.
+            The transport mapping :meth:`from_extra_fields` reads back. Lists
+            and scalars are JSON-safe; ``unit_mels`` and, unless ``include_pcm``
+            is false, ``unit_pcm`` and ``ref_audio["pcm"]`` hold NumPy arrays.
         """
         payload: dict[str, Any] = {
             "session_id": self.session_id,
@@ -187,7 +193,7 @@ class DuplexReplay:
             payload["unit_pcm"] = [np.asarray(chunk, dtype=np.float32) for chunk in self.unit_pcm]
         if self.unit_mels is not None:
             payload["unit_mels"] = list(self.unit_mels)
-            payload["unit_mel_lens"] = list(self.unit_mel_lens or [])
+            payload["unit_mel_lens"] = list(self.unit_mel_lens) if self.unit_mel_lens is not None else None
         if self.ref_audio is not None:
             ref: dict[str, Any] = {
                 "sample_rate": int(self.ref_audio.sample_rate),
@@ -214,18 +220,28 @@ class DuplexReplay:
         Raises:
             ValueError: When the payload lacks ``instructions``,
                 ``sample_rate_hz`` or ``unit_samples``, when ``instructions`` is
-                not a string, or when a unit layout lacks its audio interval.
-                No reader-side default exists: the adapter that built the
-                replay owns those values.
+                not a string, when a unit layout lacks its audio interval, when
+                ``ref_audio`` is neither a mapping nor null, or when
+                ``response_mask`` / ``pg_mask`` / ``response_logprobs`` do not
+                align with ``response_ids`` or the masks are not binary with
+                ``pg_mask`` inside ``response_mask``. No reader-side default
+                exists: the adapter that built the replay owns those values.
         """
         ref = payload.get("ref_audio")
+        if ref is not None and not isinstance(ref, Mapping):
+            raise ValueError(f"duplex replay payload ref_audio must be a mapping or null, got {type(ref).__name__}")
+        response_ids = list(payload["response_ids"])
+        response_mask = list(payload["response_mask"])
+        pg_mask = list(payload["pg_mask"])
+        response_logprobs = list(payload["response_logprobs"])
+        _require_mask_contract(response_ids, response_mask, pg_mask, response_logprobs)
         return cls(
             session_id=payload["session_id"],
             seed=int(payload["seed"]),
             prompt_ids=list(payload["prompt_ids"]),
-            response_ids=list(payload["response_ids"]),
-            response_mask=list(payload["response_mask"]),
-            pg_mask=list(payload["pg_mask"]),
+            response_ids=response_ids,
+            response_mask=response_mask,
+            pg_mask=pg_mask,
             audio_bounds=[list(span) for span in payload["audio_bounds"]],
             unit_layouts=[
                 DuplexUnitLayout(
@@ -235,7 +251,7 @@ class DuplexReplay:
                     action_position=int(layout["action_position"]),
                     num_audio_tokens=int(layout["num_audio_tokens"]),
                     speaking=bool(layout["speaking"]),
-                    time_s=float(layout["time_s"]),
+                    time_s=None if layout["time_s"] is None else float(layout["time_s"]),
                     audio_start_s=float(_required_key(layout, "audio_start_s", "duplex unit layout")),
                     audio_end_s=float(_required_key(layout, "audio_end_s", "duplex unit layout")),
                     action_positions=tuple(int(position) for position in layout["action_positions"]),
@@ -245,8 +261,10 @@ class DuplexReplay:
             ],
             unit_pcm=[np.asarray(chunk, dtype=np.float32) for chunk in payload.get("unit_pcm") or []],
             unit_mels=list(payload["unit_mels"]) if payload.get("unit_mels") is not None else None,
-            unit_mel_lens=[int(value) for value in payload["unit_mel_lens"]] if payload.get("unit_mel_lens") else None,
-            response_logprobs=[float(value) for value in payload["response_logprobs"]],
+            unit_mel_lens=(
+                [int(value) for value in payload["unit_mel_lens"]] if payload.get("unit_mel_lens") is not None else None
+            ),
+            response_logprobs=[float(value) for value in response_logprobs],
             event=dict(payload["event"]),
             status=str(payload["status"]),
             model_extension=dict(payload["model"]),
@@ -257,8 +275,8 @@ class DuplexReplay:
             ref_audio=(
                 DuplexRefAudio(
                     pcm=np.asarray(ref["pcm"], dtype=np.float32) if ref.get("pcm") is not None else None,
-                    sample_rate=int(ref["sample_rate"]),
-                    num_audio_tokens=int(ref["num_audio_tokens"]),
+                    sample_rate=int(_required_key(ref, "sample_rate", "duplex replay payload ref_audio")),
+                    num_audio_tokens=int(_required_key(ref, "num_audio_tokens", "duplex replay payload ref_audio")),
                     source=str(ref.get("source", "")),
                 )
                 if isinstance(ref, Mapping)
@@ -278,6 +296,28 @@ def _required_str(mapping: Mapping[str, Any], key: str, what: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{what} key {key!r} must be a string, got {type(value).__name__}")
     return value
+
+
+def _require_mask_contract(
+    response_ids: Sequence[int], response_mask: Sequence[Any], pg_mask: Sequence[Any], response_logprobs: Sequence[Any]
+) -> None:
+    """Fail unless the per-token columns align with ``response_ids`` and the masks are binary.
+
+    ``pg_mask`` must sit inside ``response_mask``: a gated position is a valid response position.
+    """
+    length = len(response_ids)
+    for name, column in (
+        ("response_mask", response_mask),
+        ("pg_mask", pg_mask),
+        ("response_logprobs", response_logprobs),
+    ):
+        if len(column) != length:
+            raise ValueError(f"duplex replay payload {name} has {len(column)} entries for {length} response tokens")
+    for name, column in (("response_mask", response_mask), ("pg_mask", pg_mask)):
+        if any(value not in (0, 1) for value in column):
+            raise ValueError(f"duplex replay payload {name} must be binary over the response tokens")
+    if any(gate and not valid for gate, valid in zip(pg_mask, response_mask, strict=True)):
+        raise ValueError("duplex replay payload pg_mask must be a subset of response_mask")
 
 
 def _unwrap_non_tensor(value: Any) -> Any:

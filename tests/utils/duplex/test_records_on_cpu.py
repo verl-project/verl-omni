@@ -94,6 +94,8 @@ def _mutate_wire(wire: dict, mutation: str) -> None:
         wire["logprobs"] = [-0.1, -0.2]
     elif mutation == "action-kinds-length":
         wire["action_kinds"] = []
+    elif mutation == "action-kind-unknown":
+        wire["action_kinds"] = ["guessed"]
     elif mutation == "reason-codes-absent":
         del wire["reason_codes"]
     elif mutation == "stream-names-length":
@@ -129,6 +131,7 @@ def _mutate_wire(wire: dict, mutation: str) -> None:
         pytest.param("origin-unknown", "origin", id="origin-unknown"),
         pytest.param("logprobs-length", "'logprobs'", id="logprobs-length"),
         pytest.param("action-kinds-length", "'action_kinds'", id="action-kinds-length"),
+        pytest.param("action-kind-unknown", "invalid action kind 'guessed'", id="action-kind-unknown"),
         pytest.param("reason-codes-absent", "'reason_codes'", id="reason-codes-absent"),
         pytest.param("stream-names-length", "'stream_names'", id="stream-names-length"),
         pytest.param("unit-offsets-past-end", "unit_offsets", id="unit-offsets-past-end"),

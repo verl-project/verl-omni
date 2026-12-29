@@ -107,7 +107,8 @@ def validate_record_sets(record_sets: Sequence[DuplexActionRecordSet], *, sessio
     fail here as a :class:`RecordSetError`, not there as an ``IndexError``.
 
     Per scope: the record schema version this build reads, a sealed status,
-    every input origin in :data:`INPUT_ORIGINS`, the token columns (``token_ids``,
+    every input origin in :data:`INPUT_ORIGINS`, every action kind in
+    :data:`ACTION_KINDS`, the token columns (``token_ids``,
     ``logprobs``, ``action_kinds``, ``reason_codes``, ``stream_names``) of equal
     length, the unit columns (``input_modalities``, ``input_origins``,
     ``input_commit_ns``, ``emission_ns``, ``sampling_params`` and, when carried,
@@ -163,6 +164,9 @@ def _validate_record_set(record_set: DuplexActionRecordSet, session_id: str) -> 
         session_id=session_id,
         what="tokens",
     )
+    for kind in record_set.action_kinds:
+        if kind not in ACTION_KINDS:
+            raise RecordSetError(f"duplex episode {session_id}: invalid action kind {kind!r}")
     for origin in record_set.input_origins:
         if origin not in INPUT_ORIGINS:
             raise RecordSetError(f"duplex episode {session_id}: invalid action input origin {origin!r}")

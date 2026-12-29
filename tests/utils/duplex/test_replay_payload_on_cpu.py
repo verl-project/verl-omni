@@ -144,6 +144,39 @@ def test_from_extra_fields_refuses_a_non_text_instructions(value):
         DuplexReplay.from_extra_fields(payload)
 
 
+@pytest.mark.parametrize("value", [[], "bad", 3])
+def test_from_extra_fields_refuses_a_malformed_reference_clip(value):
+    # Silent discard would train on a context that never carried the reference block.
+    payload = _replay().to_extra_fields()
+    payload["ref_audio"] = value
+    with pytest.raises(ValueError, match="ref_audio must be a mapping or null"):
+        DuplexReplay.from_extra_fields(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        pytest.param("response_mask", [1], "has 1 entries for 2 response tokens", id="mask-short"),
+        pytest.param("pg_mask", [0, 1, 0], "has 3 entries for 2 response tokens", id="gate-long"),
+        pytest.param("response_logprobs", [0.0], "has 1 entries for 2 response tokens", id="logprobs-short"),
+        pytest.param("response_mask", [0, 2], "must be binary", id="mask-non-binary"),
+        pytest.param("pg_mask", [1, 1], "subset of response_mask", id="gate-outside-mask"),
+    ],
+)
+def test_from_extra_fields_refuses_misaligned_or_non_binary_masks(field, value, message):
+    payload = _replay().to_extra_fields()
+    payload[field] = value
+    with pytest.raises(ValueError, match=message):
+        DuplexReplay.from_extra_fields(payload)
+
+
+def test_extra_fields_round_trip_keeps_empty_mel_lens_and_an_unstamped_time():
+    replay = _replay(unit_layouts=[_layout(time_s=None)], unit_mels=[], unit_mel_lens=[])
+    restored = DuplexReplay.from_extra_fields(replay.to_extra_fields())
+    assert restored.unit_mel_lens == [] and restored.unit_mels == []
+    assert restored.unit_layouts[0].time_s is None
+
+
 def test_replay_payload_key_is_namespaced():
     assert DUPLEX_REPLAY_KEY == "duplex_replay"
 

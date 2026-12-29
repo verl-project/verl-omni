@@ -522,3 +522,71 @@ def test_assemble_surfaces_a_malformed_wire_payload_as_a_record_set_error():
             record_set_wires=[wire],
             client_audio_chunks=_chunks(1),
         )
+
+
+def test_unit_decisions_number_units_across_scopes_like_the_flat_stream():
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=_turn_event(),
+        record_set_wires=listening_then_speaking_wires(),
+        client_audio_chunks=_chunks(4),
+    )
+    decisions = trajectory.unit_decisions(silence_token_ids=_SILENCE)
+    # The listening scope owns units 0-1 and the response scope 2-3: episode-wide
+    # indices, as token_unit_indices, so a layout never repeats a unit index.
+    assert [decision.unit_index for decision in decisions] == [0, 1, 2, 3]
+    assert [decision.scope_index for decision in decisions] == [0, 0, 1, 1]
+    assert sorted(set(trajectory.token_unit_indices)) == [0, 1, 2, 3]
+
+
+def test_unit_decisions_leave_time_unset_without_an_emission_stamp():
+    wire = record_set_wire(units=[listen_unit(emission_ns=None), spoken_unit(emission_ns=None)])
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc", seed=7, event=_turn_event(), record_set_wires=[wire], client_audio_chunks=_chunks(2)
+    )
+    decisions = trajectory.unit_decisions(silence_token_ids=_SILENCE)
+    # No stamp means no emission clock: never a scope-local index read as seconds.
+    assert [decision.time_s for decision in decisions] == [None, None]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"axis": AXIS_TURN, "user_turn_end_s": float("nan")},
+        {"axis": AXIS_TURN, "user_turn_end_s": float("inf")},
+        {"axis": AXIS_TURN, "user_turn_end_s": -1.0},
+        {"axis": AXIS_PAUSE, "pause_window_s": (3.0, 1.0)},
+        {"axis": AXIS_PAUSE, "pause_window_s": (2.0, 2.0)},
+        {"axis": AXIS_INTERRUPTION, "interrupt_speech_onset_s": 3.0, "interrupt_speech_end_s": 3.0},
+        {"axis": AXIS_TURN, "user_turn_end_s": 2.0, "pause_window_s": (float("nan"), 1.0)},
+    ],
+)
+def test_event_annotation_rejects_non_finite_or_unordered_timing(fields):
+    with pytest.raises(ValueError):
+        DuplexEpisodeEvent(**fields)
+
+
+def test_event_from_mapping_keeps_provenance_and_rejects_a_non_mapping_one():
+    event = DuplexEpisodeEvent.from_mapping(
+        {"axis": "turn", "user_turn_end_s": 2.0, "provenance": {"dialogue_id": "d-7", "pause_s": 0.8}}
+    )
+    assert event.provenance == {"dialogue_id": "d-7", "pause_s": 0.8}
+    assert DuplexEpisodeEvent.from_mapping({"axis": "turn", "user_turn_end_s": 2.0}).provenance == {}
+    with pytest.raises(ValueError, match="provenance must be a mapping"):
+        DuplexEpisodeEvent.from_mapping({"axis": "turn", "user_turn_end_s": 2.0, "provenance": "d-7"})
+
+
+def test_reanchor_interruption_rejects_a_closing_chunk_before_the_first_speech_chunk():
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=_interruption_event(),
+        record_set_wires=listening_then_speaking_wires(),
+        client_audio_chunks=_chunks(4),
+    )
+    with pytest.raises(ValueError, match="precedes the first speech-carrying chunk"):
+        _reanchor(trajectory, speech_chunk_start_index=3, speech_chunk_end_index=2)
+    # One speech-carrying chunk closing the clip: onset at its start, end at its audio end.
+    same = _reanchor(trajectory, speech_chunk_start_index=2, speech_chunk_end_index=2)
+    assert same.event.interrupt_speech_end_s - same.event.interrupt_speech_onset_s == pytest.approx(1.0)
