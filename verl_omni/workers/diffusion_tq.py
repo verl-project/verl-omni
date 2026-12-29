@@ -21,7 +21,7 @@ from typing import Literal
 import torch
 import transfer_queue as tq
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_CACHE_SCOPE,

@@ -32,6 +32,7 @@ from verl_omni.utils.fs import resolve_model_local_dir
 from .rollout import DiffusionPipelineConfig, DiffusionRolloutAlgoConfig
 
 __all__ = [
+    "DIFFUSION_TQ_CACHE_SCOPE",
     "DiffusionModelAROptimizerConfig",
     "DiffusionModelARConfig",
     "DiffusionModelConfig",
