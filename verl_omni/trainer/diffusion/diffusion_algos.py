@@ -34,6 +34,7 @@ from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
+from verl_omni.trainer.diffusion.distillation.pdmd import pdmd_loss
 from verl_omni.trainer.diffusion.distillation.tdm import (
     effective_huber_c,
     flow_revised_x0,
@@ -3083,6 +3084,66 @@ class DMDLoss(DiffusionLossFn):
             )
             metrics = {"fake_score/loss": loss.detach(), "fake_score/active_elements": active}
         return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
+
+
+@register_diffusion_loss("pdmd")
+class PDMDLoss(DiffusionLossFn):
+    """Score each modality in its own endpoint space before combining losses."""
+
+    required_model_output_keys = ("prediction", "target", "critic")
+
+    @classmethod
+    def compute_loss(
+        cls,
+        *,
+        prediction: tuple[torch.Tensor, torch.Tensor],
+        target: tuple[torch.Tensor, torch.Tensor],
+        critic: tuple[torch.Tensor, torch.Tensor] | None,
+        weights: tuple[float, float],
+        eps: float,
+        normalizer_floor: float,
+        loss_clamp: float,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Return the weighted joint loss and separate unweighted modality diagnostics."""
+        for field, pair in (("prediction", prediction), ("target", target), ("critic", critic)):
+            if field == "critic" and pair is None:
+                continue
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(isinstance(x, torch.Tensor) for x in pair):
+                raise ValueError(f"PDMD {field} must be a (video, audio) tuple of two tensors.")
+        stage = "fake_score" if critic is None else "student"
+        losses = []
+        metrics = {}
+        for i, name in enumerate(("video", "audio")):
+            part, clipped = pdmd_loss(
+                prediction[i],
+                target[i],
+                critic=None if critic is None else critic[i],
+                eps=eps,
+                normalizer_floor=normalizer_floor,
+                loss_clamp=loss_clamp,
+            )
+            metrics[f"pdmd/{stage}_{name}"] = part.detach()
+            metrics[f"pdmd/{stage}_{name}_clipped"] = clipped
+            losses.append(weights[i] * part)
+        loss = losses[0] + losses[1]
+        metrics[f"pdmd/{stage}_loss"] = loss.detach()
+        return loss, metrics
+
+    def __call__(
+        self, *, config: DiffusionActorConfig, model_output: dict[str, Any], data: TensorDict
+    ) -> DiffusionLossResult:
+        """A critic endpoint marks a student update. Fake-score regression has no critic target."""
+        cfg = config.diffusion_loss
+        loss, metrics = self.compute_loss(
+            prediction=model_output["prediction"],
+            target=model_output["target"],
+            critic=model_output["critic"],
+            weights=(cfg.video_weight, cfg.audio_weight),
+            eps=cfg.pdmd_projection_eps,
+            normalizer_floor=cfg.adaptive_weight_min,
+            loss_clamp=cfg.pdmd_loss_clamp,
+        )
+        return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=model_output["critic"] is not None)
 
 
 @register_diffusion_loss("tdm")

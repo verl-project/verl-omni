@@ -188,7 +188,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         self.config = config
         self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
         if self._is_distillation:
-            self._configure_tdm_trainer(config)
+            if config.algorithm.distillation_method == "tdm":
+                self._configure_tdm_trainer(config)
+            self._configure_reward_workers(config)
+            self._validate_distillation_batch_geometry(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -280,8 +283,6 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         with open_dict(config):
             config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
             config.actor_rollout_ref.actor.optim.clip_grad = float(self.tdm_config.max_grad_norm)
-        self._configure_reward_workers(config)
-        self._validate_tdm_batch_geometry(config)
 
     @staticmethod
     def _configure_reward_workers(config) -> None:
@@ -290,7 +291,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 config.reward.num_workers = 0
 
     @staticmethod
-    def _validate_tdm_batch_geometry(config) -> None:
+    def _validate_distillation_batch_geometry(config) -> None:
         actor = config.actor_rollout_ref.actor
         mini_batch = int(actor.ppo_mini_batch_size)
         mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
@@ -329,7 +330,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if tdm.ema_decay is not None:
             data.meta_info["tdm_ema_decay"] = float(tdm.ema_decay)
 
-    def _train_tdm_batch(
+    def _train_distillation_batch(
         self,
         metrics: dict,
         timing_raw: dict,
@@ -340,7 +341,19 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
         if "sample_level_scores" not in data.batch:
             data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
-        self._set_tdm_update_metadata(data)
+        method = self.config.algorithm.distillation_method
+        if method == "tdm":
+            self._set_tdm_update_metadata(data)
+        elif method == "pdmd":
+            actor = self.config.actor_rollout_ref.actor
+            data.meta_info.update(
+                pdmd_seed=int(actor.data_loader_seed),
+                pdmd_update_index=int(self.global_steps),
+                pdmd_critic_steps=int(actor.diffusion_loss.pdmd_critic_steps),
+                pdmd_fake_score_lr=float(actor.diffusion_loss.pdmd_fake_score_lr),
+            )
+        else:
+            raise ValueError(f"Unknown distillation_method={method!r}. Expected 'tdm' or 'pdmd'.")
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._update_actor(data)
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
@@ -789,7 +802,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if data is None:
             data = self._read_training_batch(batch_meta)
         if getattr(self, "_is_distillation", False):
-            return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
+            return self._train_distillation_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
