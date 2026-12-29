@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,41 @@ from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionT
 from verl_omni.utils.config import validate_config
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 from verl_omni.workers.utils.losses import diffusion_loss
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_recipe_batches(tmp_path, smoke):
+    root = Path(__file__).resolve().parents[3]
+    recipe = root / "examples/tempflowgrpo_trainer/sd35/run_sd35_pickscore.sh"
+    python = tmp_path / "python3"
+    python.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n')
+    python.chmod(0o755)
+    variables = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    for name in ("MODEL_PATH", "PICKSCORE_MODEL_PATH", "PROCESSOR_PATH", "TRAIN_FILES", "VAL_FILES"):
+        variables[name] = str(tmp_path / name)
+    if smoke:
+        variables.update(STEPS="2", PROMPTS="1", MINI_BATCH="1", AGENT_WORKERS="1", MICRO_BATCH="2", MAX_NUM_SEQS="4")
+    result = subprocess.run(["bash", str(recipe)], env=variables, capture_output=True, text=True, check=True)
+    command = result.stdout.rstrip("\0").split("\0")
+    assert command[:2] == ["-m", "verl_omni.trainer.main_diffusion_v1"]
+    with initialize_config_dir(config_dir=str(root / "verl_omni/trainer/config"), version_base=None):
+        recipe_cfg = compose(config_name="diffusion_trainer", overrides=command[2:])
+    actor = recipe_cfg.actor_rollout_ref.actor
+    rollout = recipe_cfg.actor_rollout_ref.rollout
+    assert recipe_cfg.algorithm.adv_estimator == actor.diffusion_loss.loss_mode == "tempflow_grpo"
+    assert rollout.algo.sde_window_seed is None and rollout.algo.sde_window_size == 1
+    assert rollout.val_kwargs.algo.sde_window_range == [0, 1]
+    assert (rollout.n, rollout.seed_group_size) == (24, 6)
+    assert recipe_cfg.data.train_batch_size == (1 if smoke else 6)
+    assert actor.ppo_mini_batch_size == (1 if smoke else 3)
+    assert actor.ppo_micro_batch_size_per_gpu == (2 if smoke else 8)
+    assert rollout.agent.num_workers == (1 if smoke else 3)
+    assert rollout.max_num_seqs == (4 if smoke else 16)
+    assert "max_num_seqs" not in rollout.engine_kwargs.vllm_omni
+    assert recipe_cfg.trainer.total_training_steps == (2 if smoke else 10)
+    assert actor.ppo_epochs == 1 and actor.use_kl_loss and actor.kl_loss_coef == 0.001
+    assert recipe_cfg.trainer.n_gpus_per_node == 3 and recipe_cfg.reward.reward_model.n_gpus_per_node == 1
+    validate_config(recipe_cfg)
 
 
 @pytest.mark.parametrize(
