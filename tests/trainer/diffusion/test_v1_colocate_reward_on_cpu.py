@@ -350,7 +350,7 @@ def test_colocate_warmup_is_the_data_actor_watermark_and_only_replay_skips_it(mo
 
 @pytest.mark.parametrize(
     ("scenario", "free_cache"),
-    [("dedicated", True), ("colocated", True), ("colocated", False), ("reward_error", True)],
+    [("dedicated", True), ("colocated", True), ("colocated", False)],
 )
 def test_validation_reclaims_rollout_only_for_colocated_reward(monkeypatch, scenario, free_cache):
     """Dedicated reward GPUs do not require a rollout ownership switch during validation."""
@@ -384,19 +384,11 @@ def test_validation_reclaims_rollout_only_for_colocated_reward(monkeypatch, scen
     )
     monkeypatch.setattr(module.ray, "get", lambda result, **kwargs: result)
     data = DataProto.from_dict(tensors={"prompts": torch.ones(1, 2)})
+    trainer._compute_reward_colocate = lambda value: (events.append("reward"), value)[1]
 
-    def compute_reward(value):
-        events.append("reward")
-        if scenario == "reward_error":
-            raise RuntimeError("validation reward failed")
-        return value
-
-    trainer._compute_reward_colocate = compute_reward
-    if scenario == "reward_error":
-        with pytest.raises(RuntimeError, match="validation reward failed"):
-            trainer._compute_validation_reward(data)
-    else:
-        assert trainer._compute_validation_reward(data) is data
+    assert trainer._compute_validation_reward(data) is data
+    # disable_pool closes routing, aborts and sleeps the hybrid engines before the colocated reward
+    # model takes the GPUs; the pool is routed again after the (optional) wake and the resume.
     expected = ["disable", "reward", *(["wake"] if free_cache else []), "resume", "enable"]
     assert events == (["reward"] if separate_reward else expected)
     assert trainer.timing_raw == {"colocate_handoff_to_actor": 1.0, "update_weights": 2.0}

@@ -74,13 +74,12 @@ class PolicyGradientDiffusionTrainerV1ColocateAsync(PolicyGradientDiffusionTrain
         # In-flight hybrid requests are aborted rather than drained (the manager has no quiesce RPC).
         ray.get(manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
 
-        try:
-            return self._compute_reward_colocate(data)
-        finally:
-            if self.config.actor_rollout_ref.rollout.free_cache_engine:
-                self.checkpoint_manager.wake_up_replicas()
-            self.checkpoint_manager.resume_generation_replicas()
-            ray.get(manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
+        reward = self._compute_reward_colocate(data)
+        if self.config.actor_rollout_ref.rollout.free_cache_engine:
+            self.checkpoint_manager.wake_up_replicas()
+        self.checkpoint_manager.resume_generation_replicas()
+        ray.get(manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
+        return reward
 
     def prepare_step(self) -> dict:
         """Observe the sampleable depth from the data actor without consuming."""

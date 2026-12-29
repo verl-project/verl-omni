@@ -142,8 +142,6 @@ class DiffusionModelConfig(BaseConfig):
     # model type, e.g., "diffusion_model"
     model_type: str = "diffusion_model"
 
-    composite_mode: Optional[str] = None
-
     # whether to load tokenizer. This is useful when we only want to load model config
     load_tokenizer: bool = True
     tokenizer: Any = None
@@ -187,11 +185,6 @@ class DiffusionModelConfig(BaseConfig):
     lora_init_weights: str = "gaussian"
     target_modules: Optional[Any] = "all-linear"  # allow both "all-linear" and ["q_proj","k_proj"]
     target_parameters: Optional[list[str]] = None  # for lora adapter on nn.Parameter
-    lr_gen: Optional[float] = None
-    corl_freeze_und: bool = False
-    corl_freeze_gen: bool = False
-    # Frozen-policy control: skip optimizer and LR scheduler state changes.
-    corl_no_optimizer_step: bool = False
 
     exclude_modules: Optional[str] = None
 
@@ -245,12 +238,7 @@ class DiffusionModelConfig(BaseConfig):
     # Trainable AR config
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 
-    def _validate_optimizer_mode(self):
-        if self.corl_no_optimizer_step and not self.composite_mode:
-            raise ValueError("corl_no_optimizer_step requires composite_mode")
-
     def __post_init__(self):
-        self._validate_optimizer_mode()
         # Same-object check, before checkpoint and tokenizer I/O.
         if self.freeze_diffusion and not self.train_ar:
             raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")

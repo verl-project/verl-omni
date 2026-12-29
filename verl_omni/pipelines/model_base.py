@@ -267,6 +267,13 @@ class DiffusionModelBase(ABC):
         return None
 
     @classmethod
+    def get_optimizer_param_groups(
+        cls, module: torch.nn.Module, model_config: DiffusionModelConfig
+    ) -> Optional[list[dict[str, Any]]]:
+        """Return optimizer groups for the wrapped FSDP module, or None to use all parameters."""
+        return None
+
+    @classmethod
     def configure_trainable_params(
         cls,
         module: torch.nn.Module,

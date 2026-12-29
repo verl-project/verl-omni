@@ -169,7 +169,6 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
     import verl.workers.rollout.vllm.vllm_rollout as upstream
 
     from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniServerAdapter
-    from verl_omni.workers.rollout.vllm_rollout.zmq_utils import colocate_zmq_handle
 
     monkeypatch.setattr(base, "omega_conf_to_dataclass", lambda config: config)
     monkeypatch.setattr(upstream.ray, "get_runtime_context", lambda: SimpleNamespace(get_job_id=lambda: "test"))
@@ -191,7 +190,7 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
         assert (adapter.replica_rank, adapter.rollout_rank, adapter.node_rank) == (replica_rank, local, local // 4)
         assert adapter._has_server == (local == 0)
         assert adapter.config.tensor_model_parallel_size == tp
-        assert adapter.zmq_handle == colocate_zmq_handle("test", replica_rank, local % 4)
+        assert adapter.zmq_handle == f"ipc:///tmp/rl-colocate-zmq-test-replica-{replica_rank}-rank-{local % 4}.sock"
 
 
 async def test_sp_pool_divisibility_fails_before_launch():
@@ -413,9 +412,7 @@ def test_ar_adapter_keeps_parent_state(monkeypatch):
     config = RolloutConfig(name="vllm_omni", tensor_model_parallel_size=2)
     parent = upstream.ServerAdapter(config, None, None)
     local = vLLMOmniServerAdapter(config, None, None)
-    from verl_omni.workers.rollout.vllm_rollout.zmq_utils import namespace_colocate_zmq_handle
-
-    assert vars(local) == {**vars(parent), "zmq_handle": namespace_colocate_zmq_handle(parent.zmq_handle)}
+    assert vars(local) == vars(parent)
 
 
 @pytest.mark.parametrize("module_name", ["ray_diffusion_trainer", "v1.trainer_base", "v1.trainer_separate_async"])

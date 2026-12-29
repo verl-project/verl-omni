@@ -21,9 +21,41 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from tensordict import TensorDict
+from verl.workers.config.optimizer import FSDPOptimizerConfig
 from verl.workers.engine.base import EngineRegistry
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.workers.engine.fsdp import diffusers_impl
+
+
+class _GroupedAdapter(DiffusionModelBase):
+    @classmethod
+    def get_optimizer_param_groups(cls, module, model_config):
+        return [{"params": [module.weight]}, {"params": [module.bias], "lr": 0.02}]
+
+
+@pytest.mark.parametrize("strategy,use_orig_params", [("fsdp2", False), ("fsdp", True), ("fsdp", False)])
+def test_optimizer_param_groups(strategy, use_orig_params):
+    module = torch.nn.Linear(2, 1)
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        engine_config=SimpleNamespace(strategy=strategy, use_orig_params=use_orig_params),
+        optimizer_config=FSDPOptimizerConfig(lr=0.01),
+    )
+    build = diffusers_impl.DiffusersFSDPEngine._build_optimizer
+    with patch.object(DiffusionModelBase, "get_class", return_value=DiffusionModelBase):
+        default = build(engine, module)
+    assert len(default.param_groups) == 1
+    assert default.param_groups[0]["params"] == list(module.parameters())
+
+    with patch.object(DiffusionModelBase, "get_class", return_value=_GroupedAdapter):
+        if strategy == "fsdp" and not use_orig_params:
+            with pytest.raises(ValueError, match="use_orig_params=True"):
+                build(engine, module)
+            return
+        grouped = build(engine, module)
+    assert [group["lr"] for group in grouped.param_groups] == [0.01, 0.02]
+    assert [group["params"] for group in grouped.param_groups] == [[module.weight], [module.bias]]
 
 
 @pytest.mark.parametrize(
