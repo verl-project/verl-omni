@@ -115,11 +115,11 @@ Diff coverage thresholds should be introduced only after the baseline and except
 
 ### Test Quality and Runtime Budget
 
-CPU tests run on every PR with a recognized CI label whose changed paths match the CPU workflow path filter (see [ci_cd.md](ci_cd.md)), so keep each test high-signal and fast:
+CPU tests run on every PR with a recognized CI label whose changed paths match the CPU workflow path filter (and on `main` / `v0.*` pushes; see [ci_cd.md](ci_cd.md)), so keep each test high-signal and fast:
 
 - **Public contracts and key branches only:** Test observable behavior, invariants, and meaningful branches that would catch a real regression. Do not add tests for plain dataclass default values, exhaustive per-field invalid-type or boundary matrices (e.g., repeating `None`/`""`/`0`/`-1` across every field), mock-to-mock glue assertions that only verify mock wiring, or high-dimensional Cartesian-product `@pytest.mark.parametrize` grids (use representative combinations or pairwise cases instead).
 - **Per-test latency budget:** Target **< 0.5 s** per CPU test case. Any test exceeding **3 s** should be refactored (smaller inputs, shared fixture, or in-process call) or carry an explicit justification in the test and PR. `--timeout=300` is a hang kill-switch, not a per-test budget; inspect `--durations` before opening a PR.
-- **In-process over subprocess:** Validate configs and recipes in-process with Hydra `compose` rather than spawning cold-start Python or shell processes (`subprocess`, `Popen`, `bash`) in `*_on_cpu.py`. Never stack `@pytest.mark.parametrize` on top of subprocess cold starts. Keep rare non-parametrized subprocess tests strictly for genuine CLI entrypoints or process/import-isolation checks.
+- **In-process over cold-start subprocesses:** Do not spawn cold-start Python or real trainer subprocesses (`subprocess`, `Popen`, `bash`) in `*_on_cpu.py` to validate configs or recipes — compose configs in-process with Hydra `compose`. For shell recipes, fast `bash -n` checks or a lightweight stub-trainer `bash` run that captures `argv` and hands overrides to in-process Hydra `compose` are preferred over invoking the real Python trainer. Never stack `@pytest.mark.parametrize` on top of cold-start subprocesses; reserve rare non-parametrized cold-start subprocesses strictly for genuine CLI entrypoints or process/import-isolation checks.
 - **Reuse files and lightweight fixtures:** Extend an existing `tests/<module>/test_*_on_cpu.py` and share lightweight or tiny-model fixtures (module-scoped when read-only) instead of creating duplicate test files or rebuilding synthetic models for small changes.
 
 ### Local Commands

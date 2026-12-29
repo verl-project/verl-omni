@@ -49,13 +49,16 @@ object.__setattr__(cfg, "algorithm", "dpo")
 works is a review comment.
 
 **Hydra config and recipe checks** — compose YAML in-process rather than spawning
-subprocess cold starts (policy in
-`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`):
+cold-start Python trainer subprocesses (for shell recipes, capture `argv` via a
+lightweight stub trainer and pass it to `compose`; policy in
+[testing_guide.md](../../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget)).
+`initialize_config_dir` requires an absolute path:
 
 ```python
+from pathlib import Path
 from hydra import compose, initialize_config_dir
 
-with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+with initialize_config_dir(config_dir=str(Path(config_dir).resolve()), version_base=None):
     cfg = compose(config_name="...", overrides=[...])
 ```
 
@@ -63,7 +66,7 @@ with initialize_config_dir(config_dir=str(config_dir), version_base=None):
 I/O, services) and assert observable contract behavior rather than mock-to-mock
 wiring. Extend existing `test_*_on_cpu.py` files and share module-scoped
 read-only tiny fixtures
-(`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`).
+([testing_guide.md](../../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget)).
 `TensorDict` batches usually carry metadata, not pixels
 (`TensorDict({}, batch_size=2)` plus the fields under test). Use
 `torch.testing.assert_close(a, b, rtol=..., atol=...)` for tensors and
@@ -71,9 +74,9 @@ read-only tiny fixtures
 
 ## Before opening a PR
 
-Report all per-test durations on touched files and check them against the
-latency budget in
-`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`:
+Report all per-test phase durations on touched files and check each test case's
+combined `setup` + `call` + `teardown` total against the latency budget in
+[testing_guide.md](../../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget):
 
 ```bash
 pytest -s -x --asyncio-mode=auto --durations=0 tests/path/to/test_file_on_cpu.py
@@ -84,6 +87,6 @@ Paste the command **and its output** into the PR body (mandatory —
 
 <!--
 MAINTAINER GUIDE — keep this to the delta over docs/contributing/testing_guide.md.
-Update when cpu_unit_tests.yml changes its env or label gate, when the config/Hydra
-test idioms change, or when testing_guide.md's runtime budget changes.
+Update when cpu_unit_tests.yml changes its env or label gate, or when the
+config/Hydra test idioms change.
 -->
