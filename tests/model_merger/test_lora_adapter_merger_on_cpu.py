@@ -31,7 +31,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
 from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
-from verl_omni.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
 
 
 @pytest.fixture
