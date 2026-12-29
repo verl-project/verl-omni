@@ -95,7 +95,7 @@ def _read_dump(
         output_path = record.pop("output")
         _require(isinstance(output_path, str), f"{label}: missing image path")
         path = Path(output_path)
-        _require(path.parent.name == str(step) and ".." not in path.parts, f"{label}: invalid image path")
+        _require(path.parent.name == str(step), f"{label}: invalid image path")
         _require(path.name not in filenames, f"{label}: reused image {path.name}")
         filenames.add(path.name)
         # JSON equality must distinguish false, 0, 0.0 and -0.0, even in nested reward metadata.
@@ -141,7 +141,7 @@ def compare_artifacts(fixture_path: Path, left: Path, right: Path) -> dict[str, 
     """Align rows by decoded prompt and trajectory slot, checking dump order independently."""
     try:
         step, positions, expected = _fixture(fixture_path)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return {"status": "incomplete", "issues": [{"side": "fixture", "error": str(exc)}]}
 
     issues = []
@@ -155,7 +155,7 @@ def compare_artifacts(fixture_path: Path, left: Path, right: Path) -> dict[str, 
         try:
             roots[side] = _resolve_existing(path)
             dumps[side], prefixes[side] = _read_dump(roots[side], step, positions, set(expected))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             issues.append({"side": side, "error": str(exc)})
     if issues:
         return report

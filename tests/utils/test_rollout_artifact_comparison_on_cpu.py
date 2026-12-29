@@ -159,7 +159,7 @@ def test_matching_coverage_defects_are_incomplete(pair, damage):
         ("image_export_error", "encoder failed"),
         ("output", None),
         ("output", "/old/2/0.jpg"),
-        ("output", "../1/0.jpg"),
+        ("output", "/old/1/../0.jpg"),
         ("output", "/other/1/1.jpg"),
         ("output", "/old/1/9.jpg"),
     ],
@@ -169,6 +169,20 @@ def test_invalid_record(pair, field, value):
     rows = _read(right)
     rows[0][field] = value
     _write(right, rows)
+    report = compare_artifacts(*pair)
+    assert report["status"] == "incomplete"
+    assert report["issues"][0]["side"] == "right"
+
+
+def test_relative_writer_path_only_reads_from_dump_root(pair, monkeypatch):
+    _, left, right = pair
+    monkeypatch.chdir(right)
+    rows = _read(right)
+    rows[0]["output"] = f"../{left.name}/1/0.jpg"
+    _write(right, rows)
+    assert compare_artifacts(*pair)["status"] == "exact"
+
+    (right / "1/0.jpg").unlink()
     report = compare_artifacts(*pair)
     assert report["status"] == "incomplete"
     assert report["issues"][0]["side"] == "right"
@@ -257,6 +271,23 @@ def test_overflow_is_incomplete_even_in_nested_metadata(pair, field):
 def test_invalid_index(pair, data):
     (pair[1] / "1.jsonl").write_bytes(data)
     assert compare_artifacts(*pair)["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("side", ["fixture", "right"])
+def test_cli_reports_deeply_nested_json_as_incomplete(pair, side):
+    spec, left, right = pair
+    nested = "[" * 100_000 + "0" + "]" * 100_000
+    if side == "fixture":
+        spec.write_text('{"step": 1, "prompts": ' + nested + "}")
+    else:
+        index = right / "1.jsonl"
+        index.write_text(index.read_text().replace('"gts": null', '"gts": ' + nested, 1))
+
+    proc = subprocess.run([sys.executable, SCRIPT, "--fixture", spec, left, right], capture_output=True, text=True)
+    assert proc.returncode == 3, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["status"] == "incomplete"
+    assert report["issues"][0]["side"] == side
 
 
 def test_cli_json_and_exit_codes(pair):
