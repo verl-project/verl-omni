@@ -1,6 +1,6 @@
 # Profiling diffusion and Omni V1 training in VeRL-Omni
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -219,11 +219,10 @@ TaskRunner.
 Diffusion V1 profiling has been validated with the NPU and PyTorch
 (`tool=torch`) backends. Nsight (`tool=nsys`) has been validated on V1 for
 worker-side capture only: the actor ranks record the configured steps and
-write one report each. V1 does not implement controller capture start/stop
-calls, so controller `capture-range=cudaProfilerApi` is rejected when Nsight
-profiling steps are configured; the controller report covers the whole
-TaskRunner lifetime. This restriction does not apply to worker-side capture
-settings.
+write one report each. For step-scoped controller capture on V1, use the same
+`controller_nsight_options` shown above. Both sync and separate-async trainers
+start controller capture when the profiling window opens and stop it when the
+window closes.
 
 `*.nsys-rep` files are written by Ray under
 `/tmp/ray/session_latest/logs/nsight/` on each node (this path is fixed by
@@ -326,9 +325,9 @@ collect traces. Each profiled replica writes its trace to
 `{save_path}/agent_loop_rollout_replica_{replica_rank}` (named by the replica
 index, not the selected global rank), next to the actor traces.
 For diffusion V1 rollout collection, keep
-`global_profiler.profile_continuous_steps=False`. V1 rejects continuous-step profiling
-when rollout profiling is enabled and profiling steps are configured;
-actor-only continuous profiling remains allowed. In `separate_async`, select ranks
+`global_profiler.profile_continuous_steps=False`. To collect continuous windows
+on the controller and training workers, set `actor_rollout_ref.rollout.profiler.enable=False`.
+In `separate_async`, select ranks
 belonging to the standalone rollout replicas according to the actual worker
 layout, rather than using replica indices or physical device IDs.
 Combine with recipe 1 to capture the actor train phase and the rollout in the

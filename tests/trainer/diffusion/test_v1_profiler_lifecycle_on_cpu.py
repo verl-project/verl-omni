@@ -26,7 +26,9 @@ from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradient
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
-def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False):
+def make_trainer(
+    monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False, controller=False
+):
     events = []
     cls = {
         "sync": PolicyGradientDiffusionTrainerV1Sync,
@@ -51,6 +53,16 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         }
     )
     trainer.use_reference_policy = False
+    if controller:
+        trainer.config.global_profiler.tool = "nsys"
+        trainer.config.global_profiler.global_tool_config = {
+            "nsys": {"controller_nsight_options": {"capture-range": "cudaProfilerApi"}}
+        }
+        platform = SimpleNamespace(
+            profiler_start=lambda: events.append(("controller", "start", trainer.global_steps)),
+            profiler_stop=lambda: events.append(("controller", "stop", trainer.global_steps)),
+        )
+        monkeypatch.setattr("verl_omni.utils.profiler.get_platform", lambda: platform)
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None
@@ -126,11 +138,26 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     return trainer, events
 
 
+def assert_controller_wraps_actor(events, windows):
+    profiling = [event for event in events if event[0] in ("controller", "actor")]
+    expected = []
+    for start, end in windows:
+        expected.extend(
+            [
+                ("controller", "start", start),
+                ("actor", "start", {"role": "train", "profile_step": start}),
+                ("actor", "stop"),
+                ("controller", "stop", end),
+            ]
+        )
+    assert profiling == expected
+
+
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
-    trainer, events = make_trainer(monkeypatch, mode=mode)
+    trainer, events = make_trainer(monkeypatch, mode=mode, controller=True)
     trainer.fit(trainer.streaming_dataloader)
-    assert [e[2]["profile_step"] for e in events if e[:2] == ("actor", "start")] == [1, 2, 4]
+    assert_controller_wraps_actor(events, [(1, 1), (2, 2), (4, 4)])
     role = "rollout"
     assert events.count((role, "start", {})) == 3
     assert events.count((role, "stop")) == 3
@@ -213,10 +240,11 @@ def test_async_profiles_the_one_rollout_manager(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
-def test_continuous_rollout_windows(monkeypatch, mode):
+def test_continuous_profile_windows(monkeypatch, mode):
     """Check window scheduling independently of the mocked profiler backend."""
-    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True)
+    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True, controller=True)
     trainer.fit(trainer.streaming_dataloader)
+    assert_controller_wraps_actor(events, [(1, 2), (4, 4)])
     role = "rollout"
     assert events.count((role, "start", {})) == 2
     assert events.count((role, "stop")) == 2
@@ -255,7 +283,7 @@ def test_cleanup_failure_preserves_training_error(monkeypatch):
 
 @pytest.mark.parametrize(("failing_target", "stop_kwargs"), [("ref", {"run_command": False}), ("rollout", {})])
 def test_start_failure_cleans_up_started_and_failing_targets(monkeypatch, failing_target, stop_kwargs):
-    trainer, events = make_trainer(monkeypatch)
+    trainer, events = make_trainer(monkeypatch, controller=True)
     trainer.use_reference_policy = True
     ref = trainer.ref_policy_wg = Mock()
     trainer.global_steps = 1
@@ -269,6 +297,8 @@ def test_start_failure_cleans_up_started_and_failing_targets(monkeypatch, failin
     with pytest.raises(RuntimeError) as exc:
         trainer._on_profiling_step_start()
 
+    assert events[0] == ("controller", "start", 1)
+    assert events[-1] == ("controller", "stop", 1)
     assert exc.value is start_error
     assert events.count(("actor", "stop")) == 1
     ref.stop_profile.assert_called_once_with(run_command=False)

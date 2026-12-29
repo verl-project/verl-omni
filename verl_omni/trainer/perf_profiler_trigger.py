@@ -761,6 +761,8 @@ class PerfProfilerTriggerController:
 class ProfileWindowMixin:
     """Track V1 worker and rollout targets from partial startup through window cleanup."""
 
+    _controller_profiler = None
+
     def _init_profile_state(self) -> None:
         """Initialize state for worker and rollout profiling targets."""
         self._profile_window_active = False
@@ -813,6 +815,9 @@ class ProfileWindowMixin:
             raise RuntimeError("Profiling window is already active")
 
         try:
+            # Dynamic windows select worker roles; the controller follows the configured steps.
+            if roles is None and self._controller_profiler is not None:
+                self._controller_profiler.start()
             for *_, worker_group, kwargs in self._profile_worker_groups(roles):
                 self._start_profile_target(worker_group, **kwargs)
 
@@ -849,6 +854,16 @@ class ProfileWindowMixin:
                     if id(target) not in seen:
                         self._pending_finish_targets.append(target)
                         seen.add(id(target))
+        except BaseException:
+            if self._controller_profiler is not None:
+                try:
+                    self._controller_profiler.stop()
+                except BaseException:
+                    logger.exception("Additional failure stopping controller capture")
+            raise
+        else:
+            if self._controller_profiler is not None:
+                self._controller_profiler.stop()
         finally:
             self._profile_window_active = False
             if run_command:
