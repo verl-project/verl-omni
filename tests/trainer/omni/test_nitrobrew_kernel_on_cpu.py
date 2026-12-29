@@ -35,7 +35,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from tensordict import NonTensorData, NonTensorStack, TensorDict
-from verl.utils.ulysses import set_ulysses_sequence_parallel_group
+from verl.workers.engine.fsdp.utils.ulysses import set_ulysses_sequence_parallel_group
 
 from verl_omni.trainer.distillation.losses import _per_token_rollout_temperature, omni_distillation_ppo_loss
 from verl_omni.trainer.distillation.nitrobrew_loss import (
@@ -190,7 +190,8 @@ class TestMultiTeacherGrouping:
     @pytest.mark.parametrize("reverse", [False, True])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     @pytest.mark.parametrize("student_logit_scale", [1.0, 0.75, (0.5, 1.0, 1.5, 0.75, 1.25, 2.0, 0.625)])
-    def test_grouped_gradients_without_saved_logit_copies(self, reverse, dtype, student_logit_scale):
+    @pytest.mark.parametrize("response_rows", [None, torch.tensor([False, True, True, False, True, False, True])])
+    def test_grouped_gradients_without_saved_logit_copies(self, reverse, dtype, response_rows, student_logit_scale):
         z, w, s = _make_inputs(seed=15, n=7, v=2051)
         s[4, 1024] = -60.0
         z, w, s = z.to(dtype), w.to(dtype), s.to(dtype).requires_grad_()
@@ -209,14 +210,16 @@ class TestMultiTeacherGrouping:
             return tensor
 
         with torch.autograd.graph.saved_tensors_hooks(check_storage, lambda tensor: tensor):
-            output = compute(s[None], z[None], key_ids, unembeds, cfg, "thd", student_logit_scale)
+            output = compute(s[None], z[None], key_ids, unembeds, cfg, "thd", response_rows, student_logit_scale)
             loss = output["distillation_losses"][0]
         (gradient,) = torch.autograd.grad(loss, s, upstream)
 
-        expected_loss = torch.empty_like(loss)
-        expected_grad = torch.empty_like(gradient)
+        expected_loss = torch.zeros_like(loss)
+        expected_grad = torch.zeros_like(gradient)
         for key in (3, 9):
             mask = key_ids == key
+            if response_rows is not None:
+                mask &= response_rows
             group_logits = s.detach()[mask].requires_grad_()
             group_scale = (
                 student_logit_scale[mask, None]
@@ -246,11 +249,14 @@ class TestMultiTeacherGrouping:
         expected = _naive_forward_kl(z, w, s)
         assert torch.allclose(out["distillation_losses"][0], expected, atol=1e-5, rtol=1e-4)
 
-    def test_missing_teacher_raises(self):
+    @pytest.mark.parametrize(
+        "response_rows", [None, torch.tensor([True, True, False, False]), torch.zeros(4, dtype=torch.bool)]
+    )
+    def test_missing_teacher_raises(self, response_rows):
         z, w, s = _make_inputs(seed=10, n=4)
         key_ids = torch.tensor([0, 0, 5, 5])  # no unembed for id 5
         with pytest.raises(RuntimeError, match="no registered teacher unembedding"):
-            compute_nitrobrew_multi_kl(s[None], z[None], key_ids, {0: w}, self._config(), "thd")
+            compute_nitrobrew_multi_kl(s[None], z[None], key_ids, {0: w}, self._config(), "thd", response_rows)
 
     def test_kd_temperature_applied(self):
         z, w, s = _make_inputs(seed=11, n=4)
@@ -287,6 +293,39 @@ class TestUlyssesSharding:
             ]
         )
         assert torch.allclose(kl, expected, atol=1e-5, rtol=1e-4)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_shards_response_rows_with_padding(self, monkeypatch, rank):
+        import verl_omni.trainer.distillation.nitrobrew_loss as nl
+
+        def shard(tensor, dim):
+            if tensor.size(dim) % 2:
+                tensor = torch.cat([tensor, torch.zeros_like(tensor.narrow(dim, 0, 1))], dim=dim)
+            return tensor.chunk(2, dim=dim)[rank]
+
+        monkeypatch.setattr(nl, "get_ulysses_sequence_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(nl, "slice_input_tensor", shard)
+        z, w, s = _make_inputs(seed=7, n=5)
+        logits = shard(s[None], 1).requires_grad_()
+        cfg = type("C", (), {"distillation_loss": _LossConfig(log_prob_min_clamp=None)})()
+        result = nl.compute_nitrobrew_multi_kl(
+            logits,
+            z[None],
+            torch.zeros(5, dtype=torch.long),
+            {0: w},
+            cfg,
+            "thd",
+            response_rows=torch.tensor([False, False, False, True, False]),
+            student_logit_scale=torch.tensor([0.5, 1.0, 1.5, 0.75, 2.0]),
+        )["distillation_losses"]
+        reference = logits.detach().clone().requires_grad_()
+        selected = torch.tensor([rank == 1, False, False])
+        expected = _naive_forward_kl(shard(z, 0), w, reference[0] * 0.75) * selected
+        torch.testing.assert_close(result[0], expected, atol=1e-5, rtol=1e-4)
+        result.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(logits.grad, reference.grad, atol=1e-5, rtol=1e-4)
+        assert torch.count_nonzero(logits.grad[0, ~selected]) == 0
 
 
 def _processor_kl(data, student_logits, loss_mode, kd_temperature):
@@ -365,17 +404,17 @@ class TestRolloutTemperature:
         torch.testing.assert_close(raw.grad, torch.zeros_like(raw), atol=0, rtol=0)
 
     @pytest.mark.parametrize(
-        "use_remove_padding,per_sequence_temperature,dtype,rollout_temperature,temperature_dtype",
+        "per_sequence_temperature,dtype,rollout_temperature,temperature_dtype",
         [
-            (True, True, torch.float32, 0.7, torch.float32),
-            (True, True, torch.float32, 1e-10, torch.float32),
-            (True, True, torch.float32, 1e-50, torch.float64),
-            (True, True, torch.bfloat16, 0.7, torch.float32),
-            (False, False, torch.float32, 0.7, torch.float32),
+            (True, torch.float32, 0.7, torch.float32),
+            (True, torch.float32, 1e-10, torch.float32),
+            (True, torch.float32, 1e-50, torch.float64),
+            (True, torch.bfloat16, 0.7, torch.float32),
+            (False, torch.float32, 0.7, torch.float32),
         ],
     )
     def test_prepare_model_outputs_identical_logits(
-        self, loss_mode, use_remove_padding, per_sequence_temperature, dtype, rollout_temperature, temperature_dtype
+        self, loss_mode, per_sequence_temperature, dtype, rollout_temperature, temperature_dtype
     ):
         from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
@@ -390,19 +429,18 @@ class TestRolloutTemperature:
                 "teacher_unembeds": NonTensorData({"t0": w}),
                 "teacher_key_to_id": NonTensorData({"t0": 0}),
                 "temperature": temperature if per_sequence_temperature else NonTensorData(rollout_temperature),
-                "use_remove_padding": NonTensorData(use_remove_padding),
+                "use_remove_padding": NonTensorData(True),
                 "distillation_use_topk": NonTensorData(True),
                 "distillation_only": NonTensorData(True),
             },
             batch_size=[2],
         )
-        raw = hidden @ w.T
-        output_args = {"input_ids_rmpad_rolled": input_ids.values().roll(-1)}
-        if use_remove_padding:
-            raw = torch.cat((raw[0], raw[1, :1])).unsqueeze(0)
-            output_args.update(temperature_rmpad=temperature.repeat_interleave(input_ids.offsets().diff()), pad_size=0)
-        else:
-            output_args["temperature"] = temperature
+        raw = (hidden @ w.T).flatten(0, 1)[:3].unsqueeze(0)
+        output_args = {
+            "input_ids_rmpad_rolled": input_ids.values().roll(-1),
+            "temperature_rmpad": temperature.repeat_interleave(input_ids.offsets().diff()),
+            "pad_size": 0,
+        }
         raw.requires_grad_()
 
         config = SimpleNamespace(
@@ -577,7 +615,7 @@ def _assert_input_packer_distillation(loss_mode: str, ulysses_rank: int | None =
             "teacher_key_to_id": NonTensorData({"a": 0, "b": 1}),
             "teacher_key": NonTensorStack("a", "b"),
             "temperature": torch.tensor([0.7, 1.3]),
-            "use_remove_padding": NonTensorData(use_ulysses_sp),
+            "use_remove_padding": NonTensorData(True),
             "pad_token_id": NonTensorData(0),
             "distillation_use_topk": NonTensorData(True),
             "distillation_only": NonTensorData(True),
@@ -597,14 +635,13 @@ def _assert_input_packer_distillation(loss_mode: str, ulysses_rank: int | None =
     model_inputs, output_args = FSDPEngineWithLMHead.prepare_model_inputs(engine, data)
     input_ids = model_inputs["input_ids"]
     if ulysses_rank is None:
-        assert input_ids.shape == (2, 3)
-        assert input_ids[0, 2].item() == 0
-        expected_ids = torch.tensor([[1, 2, 0], [3, 4, 5]])
+        expected_ids = torch.tensor([[1, 2, 3, 4, 5]])
+        expected_temperature = torch.tensor([0.7, 0.7, 1.3, 1.3, 1.3])
     else:
         assert output_args["pad_size"] == 1
         expected_ids = torch.tensor([[1, 2, 3], [4, 5, 0]])[ulysses_rank].unsqueeze(0)
         expected_temperature = torch.tensor([[0.7, 0.7, 1.3], [1.3, 1.3, 1.0]])[ulysses_rank]
-        torch.testing.assert_close(output_args["temperature_rmpad"], expected_temperature)
+    torch.testing.assert_close(output_args["temperature_rmpad"], expected_temperature)
     torch.testing.assert_close(input_ids, expected_ids)
 
     kd_temperature = 2.0
@@ -634,7 +671,7 @@ def _assert_input_packer_distillation(loss_mode: str, ulysses_rank: int | None =
 
 
 @pytest.mark.parametrize("loss_mode", ["nitrobrew", "nitrobrew_reverse_kl"])
-def test_padded_input_packer_distillation(loss_mode: str) -> None:
+def test_packed_input_distillation(loss_mode: str) -> None:
     _assert_input_packer_distillation(loss_mode)
 
 

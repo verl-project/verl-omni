@@ -585,4 +585,11 @@ def test_registry_covers_repository_diffusers_training_architectures():
     # MiniMaxH3ImagePipeline uses an audio-free PDD native package (pdd_fused_heads + MiniMaxH3ImageVAE)
     # handled by minimax_h3_image_diffusion_nft.checkpoint; LoRA-only adapter export and standalone
     # MiniMaxH3Transformer3DModel publishing already reuse the registered MiniMaxH3Transformer3DModel layout.
-    assert found - {"OmniBagelForConditionalGeneration", "MiniMaxH3ImagePipeline"} == set(_TRANSFORMERS)
+    # Cosmos3 checkpoints ship native Cosmos3OmniPipeline / Cosmos3OmniDiffusersPipeline layouts rather than
+    # stock diffusers Pipeline classes and export generation-only LoRA adapters instead of full pipelines.
+    assert found - {
+        "OmniBagelForConditionalGeneration",
+        "MiniMaxH3ImagePipeline",
+        "Cosmos3OmniPipeline",
+        "Cosmos3OmniDiffusersPipeline",
+    } == set(_TRANSFORMERS)

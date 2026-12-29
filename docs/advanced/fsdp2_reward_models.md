@@ -9,9 +9,9 @@ For scorer configuration and the inference/scoring contract, see [Named Reward M
 
 ## Supported deployment
 
-The initial adapter supports pretrained PickScore with float32 inference, one node and one dedicated GPU
+The adapters support frozen PickScore and CLIPScore with float32 inference, one node and one dedicated GPU
 reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
-Streaming, shared-GPU phase scheduling, additional adapters and trainable reward parameters are separate integrations.
+Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
 For two replicas, set `n_gpus_per_node: 4` and `replica_groups: [[3, 1], [0, 2]]`. Each pair runs an independent
@@ -53,6 +53,12 @@ reward:
       name: compute_score_pickscore_native
       required: true
 ```
+
+For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` to
+`verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer`. Use
+`pkg://verl_omni.utils.reward_score.scorers.clipscore` and `compute_score_clipscore_batched` for the required term.
+The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
+`scale_factor * max(cosine, 0)`, with a default scale of 2.5.
 
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or

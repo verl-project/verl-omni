@@ -27,20 +27,23 @@ online-softmax; peak extra memory is O(N * C) per chunk instead of O(N * V).
 import math
 
 import torch
-from verl.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 from verl.workers.config import DistillationConfig
+from verl.workers.engine.fsdp.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 
 _CHUNK_V: int = 1024
 
 
-def _student_logsumexp(student_logits: torch.Tensor, inv_T_student: float | torch.Tensor, chunk_V: int) -> torch.Tensor:
+def _student_logsumexp(
+    student_logits: torch.Tensor, inv_T_student: float | torch.Tensor, chunk_V: int, rows: torch.Tensor | None = None
+) -> torch.Tensor:
     """Stable online logsumexp of the temperature-scaled student logits."""
-    N = student_logits.shape[0]
-    device = student_logits.device
-    s_max = student_logits.max(dim=-1, keepdim=True).values.float() * inv_T_student
-    s_sum = torch.zeros(N, dtype=torch.float32, device=device)
+    s_max = student_logits.max(dim=-1, keepdim=True).values
+    if rows is not None:
+        s_max = s_max.index_select(0, rows)
+    s_max = s_max.float() * inv_T_student
+    s_sum = torch.zeros_like(s_max.squeeze(1))
     for v in range(0, student_logits.shape[1], chunk_V):
-        s_chunk = student_logits[:, v : v + chunk_V].float() * inv_T_student
+        s_chunk = _student_chunk(student_logits, v, chunk_V, rows) * inv_T_student
         s_sum += (s_chunk - s_max).exp().sum(dim=1)
     return s_max.squeeze(1) + s_sum.log()
 
@@ -405,9 +408,19 @@ class _GroupedNitrobrewKL(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, z, student_logits, teacher_rows, temperature, inv_T_student, clamp, reverse, *weights):
-        s_lse = _student_logsumexp(student_logits, inv_T_student, _CHUNK_V)
         inv_T_student_tensor = inv_T_student if isinstance(inv_T_student, torch.Tensor) else None
-        out = s_lse.new_full(s_lse.shape, float("nan"))
+        out = student_logits.new_full((student_logits.shape[0],), float("nan"), dtype=torch.float32)
+        ctx.all_rows = sum(rows.numel() for rows in teacher_rows) == out.numel()
+        if ctx.all_rows:
+            s_lse = _student_logsumexp(student_logits, inv_T_student, _CHUNK_V)
+        else:
+            s_lse = torch.empty_like(out)
+            if teacher_rows:
+                selected = teacher_rows[0] if len(teacher_rows) == 1 else torch.cat(teacher_rows)
+                selected_scale = (
+                    inv_T_student if inv_T_student_tensor is None else inv_T_student_tensor.index_select(0, selected)
+                )
+                s_lse.index_copy_(0, selected, _student_logsumexp(student_logits, selected_scale, _CHUNK_V, selected))
         saved_groups = []
         for rows, W in zip(teacher_rows, weights, strict=True):
             z_group = z.index_select(0, rows)
@@ -444,8 +457,7 @@ class _GroupedNitrobrewKL(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         z, student_logits, inv_T_student_tensor, *saved_groups = ctx.saved_tensors
-        # Forward rejects unrouted tokens, so every row is written once.
-        grad_s = torch.empty_like(student_logits)
+        grad_s = torch.empty_like(student_logits) if ctx.all_rows else torch.zeros_like(student_logits)
         for start in range(0, len(saved_groups), 5):
             rows, W, t_lse, s_lse, kl_or_t_unc = saved_groups[start : start + 5]
             inv_T_student_group = (
@@ -496,6 +508,40 @@ def _unpack_hidden_states(
     return z, z.shape[1]
 
 
+def _student_inverse_temperature(
+    student_logit_scale: float | torch.Tensor,
+    key_ids: torch.Tensor,
+    logits_dtype: torch.dtype,
+    inv_T_teacher: float,
+) -> float | torch.Tensor:
+    inv_T_student: float | torch.Tensor
+    if isinstance(student_logit_scale, torch.Tensor):
+        assert student_logit_scale.shape == key_ids.shape, "student_logit_scale must match packed teacher_key_ids"
+        scale: float | torch.Tensor = (
+            student_logit_scale if student_logit_scale.is_floating_point() else student_logit_scale.float()
+        )
+        effective_scale: float | torch.Tensor = (
+            torch.where(scale > 0, scale.clamp(min=1e-8), 0.0).to(device=key_ids.device, dtype=logits_dtype).float()
+        )
+        inv_T_student = (effective_scale * inv_T_teacher).unsqueeze(1)
+        if not (torch.isfinite(inv_T_student) & (inv_T_student > 0)).all():
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    else:
+        if student_logit_scale == 1.0:
+            inv_T_student = inv_T_teacher
+        else:
+            scale = float(student_logit_scale)
+            if not (math.isfinite(scale) and scale > 0.0):
+                raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+            effective_scale = float(torch.tensor(max(scale, 1e-8), dtype=logits_dtype).float().item())
+            inv_T_student = effective_scale * inv_T_teacher
+        if inv_T_student != 1.0:
+            inv_T_student = float(torch.tensor(inv_T_student, dtype=torch.float32).item())
+        if not (math.isfinite(inv_T_student) and inv_T_student > 0.0):
+            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    return inv_T_student
+
+
 def _grouped_nitrobrew_kl(
     student_logits: torch.Tensor,
     teacher_hidden_states: torch.Tensor,
@@ -503,6 +549,7 @@ def _grouped_nitrobrew_kl(
     teacher_unembeds: dict[int, torch.Tensor],
     config: DistillationConfig,
     reverse: bool = False,
+    response_rows: torch.Tensor | None = None,
     student_logit_scale: float | torch.Tensor = 1.0,
 ) -> dict[str, torch.Tensor]:
     """Nitrobrew KL with per-token teacher routing (MOPD).
@@ -517,6 +564,7 @@ def _grouped_nitrobrew_kl(
         teacher_unembeds: id -> unembedding [V, D].
         config: DistillationConfig (kd_temperature, log_prob_min_clamp).
         reverse: KL(p_S || p_T) instead of KL(p_T || p_S).
+        response_rows: Optional packed mask of logits predicting response tokens.
         student_logit_scale: Positive rollout temperature, scalar or [T],
             compensating for the engine's prior division of student logits.
 
@@ -531,32 +579,10 @@ def _grouped_nitrobrew_kl(
     loss_config = config.distillation_loss
 
     key_ids = teacher_key_ids.to(device=device, dtype=torch.long)
+    if response_rows is not None:
+        response_rows = response_rows.to(device=device, dtype=torch.bool)
     inv_T_teacher = 1.0 / loss_config.kd_temperature if loss_config.kd_temperature != 0.0 else 1.0
-    inv_T_student: float | torch.Tensor
-    if isinstance(student_logit_scale, torch.Tensor):
-        assert student_logit_scale.shape == key_ids.shape, "student_logit_scale must match packed teacher_key_ids"
-        scale: float | torch.Tensor = (
-            student_logit_scale if student_logit_scale.is_floating_point() else student_logit_scale.float()
-        )
-        effective_scale: float | torch.Tensor = (
-            torch.where(scale > 0, scale.clamp(min=1e-8), 0.0).to(device=device, dtype=s_flat.dtype).float()
-        )
-        inv_T_student = (effective_scale * inv_T_teacher).unsqueeze(1)
-        if not (torch.isfinite(inv_T_student) & (inv_T_student > 0)).all():
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-    else:
-        if student_logit_scale == 1.0:
-            inv_T_student = inv_T_teacher
-        else:
-            scale = float(student_logit_scale)
-            if not (math.isfinite(scale) and scale > 0.0):
-                raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
-            effective_scale = float(torch.tensor(max(scale, 1e-8), dtype=s_flat.dtype).float().item())
-            inv_T_student = effective_scale * inv_T_teacher
-        if inv_T_student != 1.0:
-            inv_T_student = float(torch.tensor(inv_T_student, dtype=torch.float32).item())
-        if not (math.isfinite(inv_T_student) and inv_T_student > 0.0):
-            raise ValueError("student_logit_scale must be finite and positive for rollout temperature")
+    inv_T_student = _student_inverse_temperature(student_logit_scale, key_ids, s_flat.dtype, inv_T_teacher)
     sp_size = get_ulysses_sequence_parallel_world_size()
     if sp_size > 1:
         if isinstance(inv_T_student, torch.Tensor):
@@ -568,11 +594,20 @@ def _grouped_nitrobrew_kl(
         # but the key ids were built over the full packed length — shard them
         # with the same boundaries before the row-count check.
         key_ids = slice_input_tensor(key_ids.unsqueeze(0), dim=1).squeeze(0)
+        if response_rows is not None:
+            response_rows = slice_input_tensor(response_rows.unsqueeze(0), dim=1).squeeze(0)
     assert key_ids.shape[0] == T_sp, f"teacher_key_ids rows ({key_ids.shape[0]}) != tokens ({T_sp})"
 
+    if response_rows is not None:
+        assert response_rows.shape == key_ids.shape
+        registered = torch.zeros_like(response_rows)
     teacher_rows, weights = [], []
     for kid, W in teacher_unembeds.items():
-        rows = (key_ids == int(kid)).nonzero(as_tuple=True)[0]
+        mask = key_ids == int(kid)
+        if response_rows is not None:
+            registered |= mask
+            mask &= response_rows
+        rows = mask.nonzero(as_tuple=True)[0]
         if rows.numel() == 0:
             continue
         if rows.numel() == T_sp:
@@ -606,6 +641,9 @@ def _grouped_nitrobrew_kl(
             *weights,
         )
 
+    if response_rows is not None:
+        # Unregistered teachers must still fail the coverage check on prompt-only rows.
+        out = out.masked_fill(registered & ~response_rows, 0.0)
     missing = torch.isnan(out).sum().item()
     if missing:
         raise RuntimeError(
@@ -622,6 +660,7 @@ def compute_nitrobrew_multi_kl(
     teacher_unembeds: dict[int, torch.Tensor],
     config: DistillationConfig,
     data_format: str,
+    response_rows: torch.Tensor | None = None,
     student_logit_scale: float | torch.Tensor = 1.0,
 ) -> dict[str, torch.Tensor]:
     return _grouped_nitrobrew_kl(
@@ -631,6 +670,7 @@ def compute_nitrobrew_multi_kl(
         teacher_unembeds,
         config,
         reverse=False,
+        response_rows=response_rows,
         student_logit_scale=student_logit_scale,
     )
 
@@ -642,6 +682,7 @@ def compute_nitrobrew_multi_reverse_kl(
     teacher_unembeds: dict[int, torch.Tensor],
     config: DistillationConfig,
     data_format: str,
+    response_rows: torch.Tensor | None = None,
     student_logit_scale: float | torch.Tensor = 1.0,
 ) -> dict[str, torch.Tensor]:
     return _grouped_nitrobrew_kl(
@@ -651,5 +692,6 @@ def compute_nitrobrew_multi_reverse_kl(
         teacher_unembeds,
         config,
         reverse=True,
+        response_rows=response_rows,
         student_logit_scale=student_logit_scale,
     )

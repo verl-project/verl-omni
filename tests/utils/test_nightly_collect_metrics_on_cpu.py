@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The nightly PERF comparison judges each metric by its best observed step, so node contention cannot fail it."""
+"""The nightly PERF comparison judges each metric by its best quartile (p25/p75)."""
 
+import argparse
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -49,9 +51,22 @@ def test_contended_steps_do_not_fail_a_lower_is_better_metric():
 
     row = report[UPDATE_WEIGHTS]
     assert passed
-    assert row["statistic"] == "min"
+    assert row["statistic"] == "p25"
     assert row["current_value"] == pytest.approx(0.30)
     assert row["current_mean"] > row["current_value"]
+
+
+def test_single_fast_baseline_outlier_does_not_fail_lower_is_better_metric():
+    module = _load_collect_metrics()
+    baseline = _summary(module, "timing_s/gen", [1.35] + [1.52] * 17)
+    current = _summary(module, "timing_s/gen", [1.62] * 18)
+
+    passed, report = module._compare_summary(current, baseline, threshold=0.15)
+
+    row = report["timing_s/gen"]
+    assert passed
+    assert row["statistic"] == "p25"
+    assert row["baseline_value"] == pytest.approx(1.52)
 
 
 def test_a_uniform_slowdown_still_fails():
@@ -65,7 +80,7 @@ def test_a_uniform_slowdown_still_fails():
     assert report[UPDATE_WEIGHTS]["relative_delta"] == pytest.approx(1 / 3)
 
 
-def test_higher_is_better_metrics_compare_their_maximum():
+def test_higher_is_better_metrics_compare_their_upper_quartile():
     module = _load_collect_metrics()
     baseline = _summary(module, "perf/throughput", [10.0] * 20)
     contended = _summary(module, "perf/throughput", [6.0] * 12 + [10.0] * 8)
@@ -74,8 +89,58 @@ def test_higher_is_better_metrics_compare_their_maximum():
     assert module._compare_summary(contended, baseline, threshold=0.15)[0]
 
     row = module._compare_summary(regressed, baseline, threshold=0.15)[1]["perf/throughput"]
-    assert row["statistic"] == "max"
+    assert row["statistic"] == "p75"
     assert row["failed"]
+
+
+def test_legacy_baseline_without_quartiles_recomputes_from_metrics_for_compare(tmp_path: Path):
+    module = _load_collect_metrics()
+    baseline_steps = [{"step": step, "data": {"timing_s/gen": 1.35 if step == 3 else 1.52}} for step in range(3, 21)]
+    legacy_baseline = {
+        "metrics_for_compare": baseline_steps,
+        "summary_for_compare": {
+            "timing_s/gen": {
+                "count": 18.0,
+                "min": 1.35,
+                "max": 1.52,
+                "mean": sum(r["data"]["timing_s/gen"] for r in baseline_steps) / 18,
+            }
+        },
+    }
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(legacy_baseline), encoding="utf-8")
+
+    current_jsonl = tmp_path / "current.jsonl"
+    current_jsonl.write_text(
+        "\n".join(json.dumps({"step": step, "data": {"timing_s/gen": 1.62}}) for step in range(1, 21)),
+        encoding="utf-8",
+    )
+
+    args = argparse.Namespace(
+        metrics_jsonl=current_jsonl,
+        log_file=None,
+        baseline=baseline_path,
+        output=tmp_path / "out.json",
+        model="qwen-image",
+        algorithm="online-dpo",
+        perf_skip_steps=2,
+        threshold=0.15,
+        bootstrap_missing=False,
+    )
+    passed, output = module.collect(args)
+    row = output["baseline_compare"]["timing_s/gen"]
+    assert passed
+    assert row["statistic"] == "p25"
+    assert row["baseline_value"] == pytest.approx(1.52)
+
+
+def test_missing_comparison_statistic_raises_instead_of_skipping():
+    module = _load_collect_metrics()
+    baseline = {"timing_s/gen": {"count": 18.0, "min": 1.35, "max": 1.52, "mean": 1.51}}
+    current = _summary(module, "timing_s/gen", [1.62] * 18)
+
+    with pytest.raises(ValueError, match="Missing 'p25' statistic"):
+        module._compare_summary(current, baseline, threshold=0.15)
 
 
 def test_conclusion_prints_when_a_baseline_key_is_missing_from_current(capsys):
@@ -95,7 +160,7 @@ def test_conclusion_prints_when_a_baseline_key_is_missing_from_current(capsys):
     assert "[PERF] perf/throughput: missing in current, status=FAIL" in out
 
 
-def test_conclusion_prints_best_step_statistic_for_compared_rows(capsys):
+def test_conclusion_prints_quartile_statistic_for_compared_rows(capsys):
     module = _load_collect_metrics()
     baseline = _summary(module, UPDATE_WEIGHTS, [0.30] * 20)
     current = _summary(module, UPDATE_WEIGHTS, CONTENDED_STEPS)
@@ -105,4 +170,4 @@ def test_conclusion_prints_best_step_statistic_for_compared_rows(capsys):
     module._print_conclusion(passed, {"threshold": 0.15, "baseline_compare": compare}, Path("report.json"))
     out = capsys.readouterr().out
     assert "[PERF] PERFORMANCE COMPARISON: PASS" in out
-    assert f"[PERF] {UPDATE_WEIGHTS} (min): baseline=0.3, current=0.3," in out
+    assert f"[PERF] {UPDATE_WEIGHTS} (p25): baseline=0.3, current=0.3," in out

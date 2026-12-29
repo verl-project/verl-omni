@@ -24,9 +24,9 @@ from verl.trainer.distillation import (
     distillation_ppo_loss,
     register_distillation_loss,
 )
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.distillation.nitrobrew_loss import (
     compute_nitrobrew_multi_kl,
@@ -74,7 +74,7 @@ def _compute_nitrobrew_in_logits_processor(
     student_logits: torch.Tensor,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Chunked nitrobrew KL over the full student_logits tensor."""
+    """Compute packed Nitrobrew losses for the rows consumed by the aggregate."""
 
     loss_mode = distillation_config.distillation_loss.loss_mode
     reverse = loss_mode == "nitrobrew_reverse_kl"
@@ -98,6 +98,7 @@ def _compute_nitrobrew_in_logits_processor(
         teacher_unembeds=unembeds,
         config=distillation_config,
         data_format=data_format,
+        response_rows=_response_prediction_mask(data, key_ids),
         student_logit_scale=rollout_temperature,
     )
 
@@ -139,6 +140,28 @@ def _per_token_rollout_temperature(data, teacher_hidden_states: torch.Tensor) ->
     if not (math.isfinite(temperature) and temperature > 0.0 and temperature <= torch.finfo(torch.float32).max):
         raise ValueError("rollout temperature must be finite and positive")
     return temperature
+
+
+def _response_prediction_mask(data, key_ids: torch.Tensor) -> torch.Tensor | None:
+    """Select the left-shifted response spans used by no_padding_2_padding."""
+    prompts, responses = data.get("prompts"), data.get("responses")
+    if prompts is None or responses is None:
+        return None
+    if prompts.is_nested:
+        prompt_lens = prompts.offsets().diff()
+        response_lens = responses.offsets().diff()
+    else:
+        attention_mask = data.get("attention_mask")
+        if attention_mask is None or attention_mask.is_nested:
+            return None
+        prompt_lens = attention_mask[:, : prompts.shape[1]].sum(dim=1)
+        response_lens = attention_mask[:, prompts.shape[1] :].sum(dim=1)
+
+    ends = (prompt_lens + response_lens).cumsum(0)
+    positions = torch.arange(key_ids.numel(), device=ends.device)
+    seq = torch.searchsorted(ends[:-1], positions, right=True)
+    stop = ends[seq] - 1
+    return ((positions >= stop - response_lens[seq]) & (positions < stop)).to(key_ids.device)
 
 
 def _per_seq_teacher_keys(data) -> list[str] | None:
@@ -310,6 +333,6 @@ def omni_distillation_ppo_loss(
         data,
         dp_group,
         student_logits,
-        data_format,
+        data_format=data_format,
         **kwargs,
     )

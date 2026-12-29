@@ -46,8 +46,14 @@ import argparse
 import json
 import os
 import shutil
+from pathlib import Path
 
 import torch
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/MiniCPM-o-4_5")
 DEFAULT_SOURCE_MODEL = "openbmb/MiniCPM-o-4_5"
@@ -211,27 +217,41 @@ def _validate_checkpoint(output_dir: str) -> None:
         raise ValueError(f"Expected the remote MiniCPMOProcessor, got {type(processor).__name__}.")
 
 
+def _checkpoint_is_complete(output_dir: Path) -> bool:
+    return (output_dir / "model.safetensors").is_file() and is_json_object_file(output_dir / "config.json")
+
+
 def build(
     output_dir: str,
     *,
     source_model: str = DEFAULT_SOURCE_MODEL,
     seed: int = 42,
     dtype: torch.dtype = torch.bfloat16,
+    force: bool = True,
 ) -> str:
     """Construct and save the tiny MiniCPM-o 4.5 thinker checkpoint at ``output_dir``."""
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = os.path.expanduser(output_dir)
     source_dir = _source_dir(source_model)
-    _copy_source_files(source_dir, output_dir)
 
-    with open(os.path.join(output_dir, "config.json"), encoding="utf-8") as handle:
-        source_config = json.load(handle)
-    shrunk_config = _shrink_config(source_config)
-    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as handle:
-        json.dump(shrunk_config, handle, indent=2, sort_keys=True)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        _copy_source_files(source_dir, staging)
+        with open(os.path.join(staging, "config.json"), encoding="utf-8") as handle:
+            source_config = json.load(handle)
+        shrunk_config = _shrink_config(source_config)
+        with open(os.path.join(staging, "config.json"), "w", encoding="utf-8") as handle:
+            json.dump(shrunk_config, handle, indent=2, sort_keys=True)
+        _build_model(staging, seed=seed, dtype=dtype)
+        _finalize_sidecar_files(source_dir, staging, shrunk_config)
+        _validate_checkpoint(staging)
 
-    _build_model(output_dir, seed=seed, dtype=dtype)
-    _finalize_sidecar_files(source_dir, output_dir, shrunk_config)
-    _validate_checkpoint(output_dir)
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_complete,
+        force=force,
+        publish_last=("config.json", "model.safetensors"),
+    )
     return output_dir
 
 
@@ -246,11 +266,12 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Rebuild even when output-dir already contains weights.")
     args = parser.parse_args()
 
-    if not args.force and os.path.isfile(os.path.join(args.output_dir, "model.safetensors")):
-        print(f"Tiny MiniCPM-o checkpoint already present at {args.output_dir}")
+    output_dir = os.path.expanduser(args.output_dir)
+    if not args.force and _checkpoint_is_complete(Path(output_dir)):
+        print(f"Tiny MiniCPM-o checkpoint already present at {output_dir}")
         return
     dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[args.dtype]
-    output_dir = build(args.output_dir, source_model=args.source_model, seed=args.seed, dtype=dtype)
+    output_dir = build(output_dir, source_model=args.source_model, seed=args.seed, dtype=dtype, force=args.force)
     print(f"Tiny MiniCPM-o checkpoint ready at {output_dir}")
 
 

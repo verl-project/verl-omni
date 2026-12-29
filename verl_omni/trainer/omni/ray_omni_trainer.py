@@ -35,15 +35,14 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import marked_timer
-from verl.utils.fs import local_mkdir_safe
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
-from verl.utils.tracking import Tracking
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.logger.tracking import Tracking
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.fs import find_latest_ckpt_path, local_mkdir_safe, should_save_ckpt_esi
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
@@ -621,12 +620,13 @@ class OmniDirectPreferenceRayTrainer:
         self.checkpoint_manager.update_weights(self.global_steps)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             tracking.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dataloaders()
                 return
 

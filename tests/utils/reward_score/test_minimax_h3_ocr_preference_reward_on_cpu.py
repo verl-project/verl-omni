@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 REWARD_PATH = str(
     Path(__file__).resolve().parents[3]

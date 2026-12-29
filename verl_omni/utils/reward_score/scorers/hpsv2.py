@@ -20,7 +20,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 from verl_omni.utils.reward_score import hpsv2_reward
 from verl_omni.utils.reward_score.image_preference_utils import decoded_reward_image

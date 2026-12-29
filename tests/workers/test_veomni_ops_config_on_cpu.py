@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,6 +77,11 @@ def diffusion_actor_module(monkeypatch):
     return module
 
 
+class _FSDPCheckpointManager:
+    def __init__(self, model, **kwargs):
+        self.model = model
+
+
 @pytest.fixture
 def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     _install_package_stubs(
@@ -85,7 +90,7 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
             "verl_omni.pipelines",
             "verl_omni.workers.engine",
             "verl_omni.workers.engine.veomni",
-            "verl.utils.checkpoint",
+            "verl.workers.engine.fsdp.utils",
             "verl.workers.engine",
             "veomni",
             "veomni.distributed",
@@ -93,8 +98,8 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     )
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.checkpoint.fsdp_checkpoint_manager",
-        SimpleNamespace(FSDPCheckpointManager=MagicMock()),
+        "verl.workers.engine.fsdp.utils.checkpoint_manager",
+        SimpleNamespace(FSDPCheckpointManager=_FSDPCheckpointManager),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -183,6 +188,24 @@ def test_engine_validates_adapter_before_device_setup(monkeypatch, diffusion_eng
     adapter.validate_engine_config.assert_called_once_with(engine_config)
 
 
+def test_engine_checkpoint_manager_reads_veomni_lora_settings(diffusion_engine_module):
+    lora_config = SimpleNamespace(r=4, lora_alpha=16.0, task_type=None)
+    module = SimpleNamespace(veomni_lora_config={"default": lora_config}, get_lora_config=lambda: lora_config)
+    engine = MagicMock(module=module)
+    diffusion_engine_module.VeOmniDiffusionEngine.initialize(engine)
+    meta = engine.checkpoint_manager._get_lora_train_meta(module)
+    assert meta == {"r": 4, "lora_alpha": 16, "task_type": None}
+    assert isinstance(meta["lora_alpha"], int)
+    assert engine.checkpoint_manager._has_lora()
+
+
+def test_engine_checkpoint_manager_without_lora(diffusion_engine_module):
+    engine = MagicMock(module=SimpleNamespace())
+    diffusion_engine_module.VeOmniDiffusionEngine.initialize(engine)
+    assert not engine.checkpoint_manager._has_lora()
+    assert engine.checkpoint_manager._get_lora_train_meta(engine.module) is None
+
+
 @pytest.mark.parametrize("ignored_types", [None, ()])
 def test_empty_mixed_precision_exclusions_use_default_dtype(diffusion_engine_module, ignored_types):
     module = torch.nn.Linear(2, 2)
@@ -239,7 +262,8 @@ def test_engine_discovers_fp32_modules_before_sharding(
     assert weights["transformer.norm.weight"].dtype == (torch.float32 if override else torch.bfloat16)
 
 
-def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module):
+@pytest.mark.parametrize("param_offload", [False, True])
+def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engine_module, param_offload):
     impl = diffusion_engine_module
     monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
     model = torch.nn.Module()
@@ -259,6 +283,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     class Adapter(impl.DiffusionModelBase):
         @classmethod
         def veomni_export_weight_keys(cls, params, module):
+            assert params, "Unexpected empty weight mapping"
             assert not any(".base_layer." in key for key in params)
             return {k.removeprefix("dit."): v for k, v in params.items()}
 
@@ -267,7 +292,7 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
     engine.engine_config = SimpleNamespace(model_dtype="bfloat16")
     engine._adapter = Adapter
     engine._is_lora = True
-    engine._is_offload_param = False
+    engine._is_offload_param = param_offload
     engine._fp32_modules = {"dit.proj", "dit.wrapped.base_layer"}
     engine._get_lora_model_and_config = lambda _: (peft, config)
     base, metadata = engine.get_per_tensor_param()
@@ -282,8 +307,22 @@ def test_export_base_then_adapter_with_renamed_keys(monkeypatch, diffusion_engin
         "transformer.wrapped.bias": torch.float32,
         "transformer.ids": torch.int64,
     }
+    impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+    if param_offload:
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.offload_model_to_cpu.assert_not_called()
+    impl.load_model_to_gpu.reset_mock()
+    impl.offload_model_to_cpu.reset_mock()
+
     update, _ = engine.get_per_tensor_param(base_sync_done=True)
     assert {k: v.dtype for k, v in update} == {"transformer.wrapped.lora_A.weight": torch.bfloat16}
+    if param_offload:
+        impl.load_model_to_gpu.assert_not_called()
+        impl.offload_model_to_cpu.assert_called_once_with(peft)
+    else:
+        impl.load_model_to_gpu.assert_called_once_with(peft, "cpu")
+        impl.offload_model_to_cpu.assert_not_called()
 
 
 def test_offloaded_shard_moves_before_gather_and_uses_default_mapping(monkeypatch, diffusion_engine_module):

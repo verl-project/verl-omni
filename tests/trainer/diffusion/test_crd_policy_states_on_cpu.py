@@ -23,6 +23,7 @@ from omegaconf import OmegaConf
 from tests.workers.crd_fsdp_checkpoint import Engine
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import old_policy_decay
+from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
@@ -44,6 +45,7 @@ def make_trainer(engine):
                 "reference_policy_decay_schedule": "copy",
                 "reference_policy_update_interval": 1,
             },
+            "trainer": {"total_epochs": 1},
         }
     )
     return trainer
@@ -66,7 +68,7 @@ def test_ema_snapshots_are_independent_and_restore_trainability():
     assert [k for k, v in engine.module.lora_A.items() if v.requires_grad] == ["default"]
 
 
-def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
+def test_serialized_snapshots_resume_without_reinitialization(tmp_path, monkeypatch):
     engine = Engine()
     trainer = make_trainer(engine)
     trainer.global_steps = 2
@@ -78,7 +80,6 @@ def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
     # Run the real setup/init order, stubbing only cluster and model startup.
     for method in (
         "_init_tokenizer",
-        "_init_dataloader",
         "_init_dump_executor",
         "_init_resource_pool_mgr",
         "_normalize_dynamic_bsz_config",
@@ -87,12 +88,28 @@ def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
         "on_init_end",
     ):
         setattr(resumed, method, MagicMock())
+
+    def init_dataloader():
+        # No trainer.total_training_steps is configured, so the step budget awaits the data actor.
+        resumed.val_dataset = []
+        resumed.steps_per_epoch = resumed.total_training_steps = None
+
+    resumed._init_dataloader = init_dataloader
+    resumed.get_llm_client = lambda: None
+    resumed.get_reward_handles = lambda: None
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value, **kwargs: value)
+    dataset_info = {"steps_per_epoch": 1, "train_dataset_size": 2}
+    actor = SimpleNamespace(
+        get_train_dataloader_info=SimpleNamespace(remote=lambda: dataset_info),
+        init_agent_loop_manager=SimpleNamespace(remote=lambda **kwargs: dataset_info),
+    )
     resumed.resource_pool_manager = SimpleNamespace(create_resource_pool=lambda: None, resource_pool_dict={})
     resumed.checkpoint_manager = SimpleNamespace(sleep_replicas=lambda: None)
     resumed._load_checkpoint = lambda: resumed.actor_rollout_wg.module.load_state_dict(
         torch.load(path, weights_only=True)
     )
-    resumed.init()
+    resumed.init(streaming_dataloader=actor)
+    assert resumed.total_training_steps == dataset_info["steps_per_epoch"]
     for key, value in saved.items():
         torch.testing.assert_close(resumed.actor_rollout_wg.module.state_dict()[key], value)
     assert not torch.equal(saved["lora_A.default"], saved["lora_A.old"])
@@ -137,7 +154,7 @@ def test_v0_old_adapter_is_initialized_only_before_checkpoint_restoration(tmp_pa
             "global_profiler": {"steps": None},
         }
     )
-    monkeypatch.setattr("verl.utils.tracking.Tracking", MagicMock())
+    monkeypatch.setattr("verl.utils.logger.tracking.Tracking", MagicMock())
 
     trainer.fit()
 
