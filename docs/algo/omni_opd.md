@@ -168,6 +168,8 @@ routing semantics.
 - `topk` (int) — top-k size for `forward_kl_topk`.
 - `kd_temperature` (float) — softens both distributions before the KL in the
   full-vocabulary modes. Default: `1.0`.
+  In `nitrobrew` and `nitrobrew_reverse_kl`, the kernel undoes the engine's logit
+  scaling so `actor_rollout_ref.rollout.temperature` affects only sampling.
 - `log_prob_min_clamp` (float) — floors the student's per-token log-probs in the
   forward KL (`nitrobrew` only), capping each token's loss when the student
   assigns near-zero probability to teacher mass. The backward differentiates

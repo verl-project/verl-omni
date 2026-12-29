@@ -1,6 +1,6 @@
 # Diffusion On-Policy Distillation
 
-Last updated: 10/26/2026.
+Last updated: 12/25/2026.
 
 ## Background
 
@@ -202,9 +202,9 @@ missing key instead of training on stale values. The stage stays on whenever the
 rollout correction is enabled.
 
 Enabling the teacher without an active distillation loss (or vice versa) is
-rejected at startup. The teacher runtime produces `teacher_prev_sample_mean`,
-which only `distill_kl` consumes; `distill_fm_mse` has no producer on the
-policy-gradient path and is rejected.
+rejected at startup. `distill_fm_mse`, the loss of [DanceOPD](danceopd.md),
+reads the same `teacher_prev_sample_mean`, but only as `loss_mode`: it needs
+noise-free steps, which leave a policy loss no usable log-probs.
 
 ### Scoring configuration
 
