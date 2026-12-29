@@ -1,0 +1,204 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+from peft import LoraConfig
+from torch import nn
+
+from verl_omni.models.magi2.attention import attention_with_sinks
+from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_lora_targets
+from verl_omni.models.magi2.projections import project_by_modality
+from verl_omni.models.magi2.transformer import Magi2ForTraining
+from verl_omni.workers.engine.lora_adapter_mixin import apply_lora_dtype, set_lora_input_casting
+
+
+def _small_architecture() -> Magi2Architecture:
+    return Magi2Architecture(
+        layers=3,
+        hidden=64,
+        head_dim=32,
+        query_heads=4,
+        kv_heads=2,
+        streams=2,
+        video_channels=4,
+        audio_channels=8,
+        text_channels=12,
+        dense_intermediate=64,
+        modality_layers=(0, 2),
+        expert_layers=(1,),
+        experts=Magi2Experts(
+            heads=2, count=4, top_k=2, width=64, intermediate=32, shared_intermediate=32, modality_intermediate=32
+        ),
+    )
+
+
+def _sample(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    rng = torch.Generator(device=device).manual_seed(241)
+    x = torch.randn(8, 8, generator=rng, device=device)
+    text = torch.randn(2, 12, generator=rng, device=device)
+    modality = torch.tensor([2, 0, 0, 1, 2, 1, 0, 0], device=device)
+    coords = torch.zeros(8, 10, device=device)
+    coords[:, 4:] = 1
+    coords[:, 0] = torch.arange(8, device=device) / 8
+    time = torch.randn(8, 8, generator=rng, device=device)
+    return x, text, coords, modality, time, 7
+
+
+def test_flagship_checkpoint_layout_on_meta() -> None:
+    with torch.device("meta"):
+        model = Magi2ForTraining(Magi2Architecture())
+    state = model.state_dict()
+    assert len(state) == 856
+    assert sum(x.nbytes for x in state.values()) == 965_086_119_424
+    assert state["block.layers.2.mlp.moe_mlp.W_gate_up"].shape == (4096, 4096, 512)
+    assert state["block.layers.2.mlp.moe_mlp.W_down"].dtype == torch.bfloat16
+    assert state["block.layers.2.mlp.moe_mlp.router.expert_bias"].dtype == torch.float32
+    assert set(magi2_lora_targets()) <= {name.removesuffix(".weight") for name in state if name.endswith(".weight")}
+
+
+def _dense_sink_oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    ratio = q.size(1) // k.size(1)
+    k = k.repeat_interleave(ratio, dim=1)
+    v = v.repeat_interleave(ratio, dim=1)
+    logits = torch.einsum("qhd,khd->hqk", q.float(), k.float()) / q.size(-1) ** 0.5
+    logits = torch.cat((logits, sinks.view(-1, 1, 1).expand(-1, q.size(0), 1)), dim=-1)
+    return torch.einsum("hqk,khd->qhd", logits.softmax(dim=-1)[..., :-1], v.float()).to(q.dtype)
+
+
+def _check_sink_attention(device: torch.device) -> None:
+    torch.manual_seed(1238)
+    inputs = tuple(torch.randn(129, h, 128, device=device, dtype=torch.bfloat16, requires_grad=True) for h in (8, 1, 1))
+    sinks = torch.linspace(-0.4, 6, steps=8, device=device)
+    output = attention_with_sinks(*inputs, sinks)
+    reference = _dense_sink_oracle(*inputs, sinks)
+    atol = 0.012 if device.type != "cpu" else 0.004
+    torch.testing.assert_close(output.float(), reference.float(), rtol=0.025, atol=atol)
+    out_grads = torch.autograd.grad(output.float().square().sum(), inputs)
+    ref_grads = torch.autograd.grad(reference.float().square().sum(), inputs)
+    for got, expected in zip(out_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got.float(), expected.float(), rtol=0.035, atol=2 * atol)
+
+
+def test_sink_attention_includes_the_sink_in_backward() -> None:
+    _check_sink_attention(torch.device("cpu"))
+
+
+@pytest.mark.parametrize("groups", [1, 3])
+def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int) -> None:
+    torch.manual_seed(1238)
+    from peft import inject_adapter_in_model
+
+    module = nn.ModuleDict({"proj": nn.Linear(4, 6 * groups, bias=False, dtype=torch.bfloat16)})
+    inject_adapter_in_model(LoraConfig(r=2, lora_alpha=4, target_modules=["proj"]), module)
+    apply_lora_dtype(module, torch.float32)
+    set_lora_input_casting(module, enabled=True)
+    projection = module["proj"]
+    base = projection.get_base_layer().weight
+    saved = base.detach().clone()
+    a = projection.lora_A["default"].weight
+    b = projection.lora_B["default"].weight
+    with torch.no_grad():
+        b.normal_(std=0.2)
+    counts = (4097, 0, 3)
+    rows = torch.randn(sum(counts), 4, dtype=torch.bfloat16, requires_grad=True)
+    projected = project_by_modality(projection, rows, counts, groups)
+
+    def select(full: torch.Tensor) -> torch.Tensor:
+        if groups == 1:
+            return full
+        return torch.cat([r.chunk(groups, dim=-1)[i] for i, r in enumerate(full.split(counts))])
+
+    merged = base.float() + 2 * (b @ a)
+    reference = select(rows @ merged.bfloat16().T)
+    torch.testing.assert_close(projected, reference, rtol=0, atol=0)
+    grad = torch.randn_like(projected)
+    dx, da, db = torch.autograd.grad(projected, (rows, a, b), grad)
+    dx_ref = torch.autograd.grad(reference, rows, grad)[0]
+    torch.testing.assert_close(dx, dx_ref)
+    da_ref, db_ref = torch.autograd.grad(select(rows.float() @ merged.T), (a, b), grad.float())
+    torch.testing.assert_close(da, da_ref, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(db, db_ref, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(base, saved, rtol=0, atol=0)
+
+
+def test_routed_experts_match_dense_reference_across_token_chunks() -> None:
+    torch.manual_seed(1238)
+    cfg = _small_architecture()
+    moe = Magi2ForTraining(cfg).block.layers[1].mlp.moe_mlp.requires_grad_(False)
+    for param in moe.parameters():
+        param.normal_(std=0.045)
+    experts = cfg.experts
+    bank = (experts.heads, experts.count)
+    moe.router.expert_bias.view(bank)[:, -1] = -1
+    x = torch.randn(4097, experts.width, dtype=torch.bfloat16, requires_grad=True)
+    actual = moe(x)
+
+    tokens = x.unflatten(-1, (experts.heads, -1))
+    scores = torch.einsum("thd,hed->hte", tokens.float(), moe.router.weight.unflatten(0, bank)).sigmoid()
+    ids = (scores + moe.router.expert_bias.view(bank)[:, None]).topk(experts.top_k).indices
+    selected = scores.gather(-1, ids)
+    weights = torch.zeros_like(scores).scatter(-1, ids, selected / selected.sum(-1, keepdim=True) * experts.scale)
+    gate_up = torch.einsum("thd,hefd->htef", tokens, moe.W_gate_up.unflatten(0, bank))
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    gate = gate.clamp(max=7)
+    hidden = gate * (1.702 * gate).sigmoid() * (up.clamp(-7, 7) + 1)
+    values = torch.einsum("htef,hedf->hted", hidden.bfloat16(), moe.W_down.unflatten(0, bank))
+    expected = (values.float() * weights.unsqueeze(-1)).sum(2).transpose(0, 1).reshape_as(x).bfloat16()
+    torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(x)
+    dx = torch.autograd.grad(actual, x, grad)[0]
+    reference = torch.autograd.grad(expected, x, grad)[0]
+    torch.testing.assert_close(dx, reference, rtol=0.02, atol=0.002)
+
+
+def _check_trainable_velocity(device: torch.device) -> None:
+    torch.manual_seed(1238)
+    model = Magi2ForTraining(_small_architecture()).to(device)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" not in name:
+                p.normal_(std=0.045)
+    args = _sample(device)
+    with torch.no_grad():
+        original = model(*args)
+    targets = ["attention.linear_qkv", "attention.linear_proj"]
+    model.add_adapter(LoraConfig(r=3, lora_alpha=6, target_modules=targets), adapter_name="default")
+    model.set_adapter("default")
+    apply_lora_dtype(model, torch.float32)
+    set_lora_input_casting(model, enabled=True)
+    model.enable_gradient_checkpointing()
+    params = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    assert len(params) == 12 and all(".lora_" in name for name in params)
+    optimizer = torch.optim.AdamW(params.values(), lr=1e-2)
+    for step in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        prediction = model(*args)
+        assert prediction.shape == (8, 8)
+        assert prediction[[0, 4, 7]].count_nonzero().item() == 0
+        assert prediction[[1, 2, 6], 4:].count_nonzero().item() == 0
+        if step == 0:
+            torch.testing.assert_close(prediction, original, rtol=0, atol=0)
+        loss = prediction[[1, 2, 3, 5, 6]].square().mean()
+        loss.backward()
+        for param in params.values():
+            assert param.grad is not None and param.grad.isfinite().all()
+        if step == 1:
+            assert params["block.layers.0.attention.linear_qkv.lora_A.default.weight"].grad.abs().sum().item() > 0
+        assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+        optimizer.step()
+
+
+def test_dit_backpropagates_through_frozen_experts_with_checkpointing() -> None:
+    _check_trainable_velocity(torch.device("cpu"))
