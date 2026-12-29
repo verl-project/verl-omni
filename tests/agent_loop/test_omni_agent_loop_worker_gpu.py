@@ -35,16 +35,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
 from tests.smoke_rendezvous import configure_gloo_file_store
 from tests.special_e2e.build_qwen3_omni_tiny_random import ensure_tiny_qwen3_omni_checkpoint
 from tests.utils.gpu_test_topology import empty_gpu_cache, enabled_gpu_count, resolve_requested_num_gpus
 from verl_omni.agent_loop.omni_agent_loop import OmniAgentLoopManager, OmniAgentLoopWorker
 from verl_omni.tools.trajectory import resolve_run_dir
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 
 def _register_vllm_omni_rollout_on_ray_worker() -> None:
@@ -194,6 +194,7 @@ def init_config(tmp_path_factory) -> tuple[DictConfig, Path]:
         config.agentic_image_gen.force_first_end_step = 200
         config.agentic_image_gen.force_reflection_after_judge = False
         config.agentic_image_gen.e2e_root = str(run_root)
+    OmegaConf.resolve(config)
 
     return config, run_root
 
@@ -237,9 +238,10 @@ def run_omni_agent_loop_image_gen(config, ray_runtime_env, *, ray_init_kwargs: d
         ray.init(runtime_env=ray_runtime_env, **(ray_init_kwargs or {}))
         try:
             llm_server_manager = LLMServerManager.create(config=config)
+            ray.get(llm_server_manager.init_standalone_pool.remote(config=config))
             agent_loop_manager = OmniAgentLoopManager.create(
                 config=config,
-                llm_client=llm_server_manager.get_client(),
+                llm_client=LLMServerManager.build_client(llm_server_manager, config),
             )
 
             assert getattr(agent_loop_manager, "_monitor_tokenizer", None) is not None

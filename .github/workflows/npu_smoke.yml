@@ -120,7 +120,7 @@ jobs:
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: linux-aarch64-a2b4-8
+    runs-on: linux-aarch64-a2-8
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -154,6 +154,25 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
+      # The shared A2 pool mounts the home cache read-only. Give the job a writable home instead:
+      # the image's home is linked in, and the tiny checkpoints are rebuilt under the new cache.
+      - name: Give the job a writable home cache
+        shell: bash
+        run: |
+          JOB_HOME="$(mktemp -d "/tmp/verl-omni-home.XXXXXXXX")"
+          for entry in "${HOME}"/* "${HOME}"/.[!.]*; do
+            if [ -e "${entry}" ] && [ "$(basename "${entry}")" != .cache ]; then
+              ln -s "${entry}" "${JOB_HOME}/$(basename "${entry}")"
+            fi
+          done
+          # Only the pre-baked Hub repos are read in place; every other cache is regenerated.
+          mkdir -p "${JOB_HOME}/.cache/huggingface/hub"
+          for repo in "${HOME}/.cache/huggingface/hub"/models--*; do
+            if [ -e "${repo}" ]; then
+              ln -s "${repo}" "${JOB_HOME}/.cache/huggingface/hub/$(basename "${repo}")"
+            fi
+          done
+          echo "HOME=${JOB_HOME}" >> "${GITHUB_ENV}"
       - name: Prepare NPU image-edit dependency
         if: matrix.group != 'core'
         shell: bash
@@ -189,6 +208,10 @@ jobs:
         env:
           NPU_SMOKE_JOB: ${{ matrix.group }}
         run: |
+          # Datasets needs writable storage for Parquet locks and Arrow files even with local inputs.
+          HF_DATASETS_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hf-datasets.XXXXXXXX")"
+          export HF_DATASETS_CACHE
+          trap 'rm -rf -- "$HF_DATASETS_CACHE"' EXIT
           mkdir -p logs/npu_smoke/parallel
           case "${NPU_SMOKE_JOB}" in
             core|e2e)

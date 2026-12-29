@@ -38,7 +38,7 @@ from diffusers import (
 )
 from tensordict import TensorDict
 from transformers import CLIPTextConfig, CLIPTextModel, T5Config, T5EncoderModel
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch

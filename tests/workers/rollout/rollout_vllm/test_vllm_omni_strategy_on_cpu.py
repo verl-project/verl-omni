@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import inspect
 from argparse import Namespace
 from pathlib import Path
@@ -256,12 +257,35 @@ def test_ar_strategy_preserves_engine_kwarg_normalization(monkeypatch):
             {"stage_init_timeout": 45, "init-timeout": 90},
             {"stage-init-timeout": 45, "init-timeout": 90},
         ),
+        # The config default must not shadow a hyphenated override added on the command line.
+        (
+            {"stage_init_timeout": 1800, "stage-init-timeout": 3600},
+            {"stage-init-timeout": 3600, "init-timeout": 3600},
+        ),
     ],
 )
 def test_ar_strategy_preserves_hyphenated_timeout_kwargs(monkeypatch, timeout_kwargs, expected):
     monkeypatch.setattr(ar_strategy_module.OmniRolloutPipelineBase, "get_class", lambda pipeline_name: None)
     strategy = ARStrategy(SimpleNamespace(model_config=SimpleNamespace(true_on_policy=False)))
     engine_kwargs = {"pipeline_name": "missing", **timeout_kwargs}
+
+    strategy.preprocess_engine_kwargs(engine_kwargs)
+
+    assert engine_kwargs == expected
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "expected"),
+    [
+        ({"output_mode": "diffusion", "stage_init_timeout": 1800}, {"stage_init_timeout": 1800, "init_timeout": 1800}),
+        ({"stage_init_timeout": 1800, "init-timeout": 3600}, {"stage_init_timeout": 1800, "init-timeout": 3600}),
+        ({"stage_init_timeout": 1800, "init_timeout": 3600}, {"stage_init_timeout": 1800, "init_timeout": 3600}),
+    ],
+)
+def test_diffusion_strategy_seeds_the_overall_start_up_deadline(engine_kwargs, expected):
+    strategy = diffusion_strategy_module.DiffusionStrategy(
+        SimpleNamespace(config=SimpleNamespace(), model_config=SimpleNamespace())
+    )
 
     strategy.preprocess_engine_kwargs(engine_kwargs)
 
@@ -433,6 +457,22 @@ def test_ar_strategy_rejects_unknown_adapter_stages(monkeypatch, policy_stage_id
 
     with pytest.raises(ValueError, match=message):
         strategy.preprocess_engine_kwargs({"pipeline_name": "adapter"})
+
+
+def test_ar_strategy_raw_config_merge_keeps_the_parsed_timeouts():
+    # The config default (1800) must not overwrite the hyphenated override resolved during preprocessing.
+    config = SimpleNamespace(
+        logprobs_mode="raw_logprobs",
+        engine_kwargs={"vllm_omni": {"stage_init_timeout": 1800, "stage-init-timeout": 3600}},
+    )
+    engine_args = {}
+
+    ARStrategy(SimpleNamespace(config=config)).prepare_engine_args(
+        engine_args, Namespace(stage_init_timeout=3600, init_timeout=3600)
+    )
+
+    assert engine_args["stage_init_timeout"] == 3600
+    assert engine_args["init_timeout"] == 3600
 
 
 def test_ar_strategy_preserves_engine_argument_normalization():
@@ -880,7 +920,12 @@ async def test_weight_sync_rejects_missing_stage_from_pinned_orchestrator(select
         # The pinned engine client discards result.stage_ids at this boundary.
         return result.results
 
-    omni = SimpleNamespace(engine=SimpleNamespace(collective_rpc_async=dispatch))
+    omni = SimpleNamespace(
+        engine=SimpleNamespace(collective_rpc_async=dispatch),
+        _idle_timeout_s=None,
+        _idle_transition=None,
+        _guard_control_rpc=lambda: contextlib.nullcontext(),
+    )
 
     async def collective_rpc(**kwargs):
         return await AsyncOmni.collective_rpc(omni, **kwargs)
@@ -973,7 +1018,12 @@ async def test_weight_sync_rejects_pinned_stage_pool_error_envelope(error):
         kwargs.pop("stage_ids")
         return [await pool.collective_rpc(replica_id=0, **kwargs)]
 
-    omni = SimpleNamespace(engine=SimpleNamespace(collective_rpc_async=dispatch))
+    omni = SimpleNamespace(
+        engine=SimpleNamespace(collective_rpc_async=dispatch),
+        _idle_timeout_s=None,
+        _idle_transition=None,
+        _guard_control_rpc=lambda: contextlib.nullcontext(),
+    )
 
     async def collective_rpc(**kwargs):
         return await AsyncOmni.collective_rpc(omni, **kwargs)

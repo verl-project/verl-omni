@@ -36,7 +36,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from tests.reward_loop.test_native_fsdp_integration_on_cpu import config as fsdp_config
 from verl_omni.reward_loop import native_fsdp, reward_loop

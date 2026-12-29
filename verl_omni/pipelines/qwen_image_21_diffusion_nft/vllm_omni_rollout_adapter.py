@@ -108,6 +108,14 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             media = item.get("multi_modal_data") or {}
             if media.get("video") or media.get("audio"):
                 raise ValueError("Qwen-Image 2.1 accepts text and up to four reference images.")
+            images = media.get("image")
+            if images is not None and not isinstance(images, list | tuple):
+                images = [images]
+            if images is not None and len(images) > 4:
+                raise ValueError(
+                    "Qwen-Image 2.1 NFT replay supports at most four reference images: "
+                    "its condition layout has four slots per sample."
+                )
             extra = item.get("extra_args") or {}
             prompt = extra.get("prompt_text")
             if not isinstance(prompt, str):

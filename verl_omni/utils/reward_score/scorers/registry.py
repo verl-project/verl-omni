@@ -181,7 +181,7 @@ def load_reward_object(module_path: str, object_name: str) -> Any:
     In particular, resolving two attributes must not rerun
     class-registration decorators or recreate module-owned model state.
     """
-    from verl.utils.import_utils import load_extern_object, load_module
+    from verl.utils.misc.import_utils import load_extern_object, load_module
 
     if module_path.startswith("pkg://"):
         try:

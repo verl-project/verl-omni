@@ -64,7 +64,7 @@ def _build_default_path(engine, *, init_context, loaded_module):
         patch.object(diffusers_impl.DiffusionModelBase, "get_class", return_value=adapter_cls),
         patch("diffusers.AutoModel.from_config", return_value=loaded_module) as mock_from_config,
         patch("diffusers.AutoModel.from_pretrained", return_value=loaded_module) as mock_from_pretrained,
-        patch("verl.utils.torch_dtypes.PrecisionType") as precision_type,
+        patch("verl.utils.tensor.torch_dtypes.PrecisionType") as precision_type,
     ):
         precision_type.to_dtype.side_effect = lambda value: value
         result = engine._build_module()

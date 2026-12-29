@@ -38,9 +38,9 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.single_controller.ray.base import get_master_addr_port
-from verl.utils.device import get_device_name, get_torch_device, is_cuda_available
-from verl.utils.distributed import initialize_global_process_group_ray
-from verl.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available
+from verl.utils.distributed.distributed import initialize_global_process_group_ray
+from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.utils.asyncio_utils import await_owned
