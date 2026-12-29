@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -216,7 +216,13 @@ The seeding contract runs on CPU in CI:
 pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 ```
 
-For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+Run the V1 SD3.5 recipe twice with identical overrides (including the reward
+determinism settings) and separate `trainer.rollout_data_dir` directories.
+Use the [rollout artifact comparator](../../tools/consistency_checking/README.md#compare-v1-rollout-images-and-records)
+to check a saved step against an independent prompt and sample list. Both runs
+must match in decoded image dimensions and pixels, normalized JSONL records
+including per-sample rewards, and sample order. A differing `sde_window`
+indicates a seeding bug.
 
 ### TransferQueue rollout receipt check
 
