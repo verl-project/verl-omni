@@ -215,10 +215,12 @@ class DuplexStrategy(ARStrategy):
             raise ValueError(f"duplex run spec is missing required fields {missing}")
         _framing(run_spec)
         session_config = self._session_config(run_spec)
+        # A bad bound is a misconfiguration, not an episode failure: fail fast, before the re-drive path.
+        open_bound = self._max_open_sessions_per_worker()
         episode_id = str(run_spec["episode_id"])
         try:
             session_id, record_wires, fed_chunks, speech_chunk_span = await self._drive_session(
-                self._require_duplex_client(), run_spec, session_config
+                self._require_duplex_client(), run_spec, session_config, open_bound
             )
         except Exception as error:
             raise DuplexEpisodeError(f"duplex episode {episode_id} failed: {error}") from error
@@ -267,36 +269,43 @@ class DuplexStrategy(ARStrategy):
         return session_config
 
     async def _drive_session(
-        self, duplex_omni: Any, run_spec: Mapping[str, Any], session_config: Mapping[str, Any]
+        self,
+        duplex_omni: Any,
+        run_spec: Mapping[str, Any],
+        session_config: Mapping[str, Any],
+        open_bound: int | None,
     ) -> tuple[str, list[dict[str, Any]], list[list[float]], tuple[int, int] | None]:
         """Open, feed, close and drain one session under an open-slot lease.
 
         Returns:
             ``(session_id, record_wires, fed_chunks, speech_chunk_span)``.
+
+        Raises:
+            Exception: Whatever the session, the feed or the event consumer
+                raised; the session is closed, both child tasks are stopped and
+                the slot released on every exit path, cancellation included.
         """
         episode_id = str(run_spec["episode_id"])
         record_wires: list[dict[str, Any]] = []
         speech_chunk_span: tuple[int, int] | None = None
         session = None
         consumer: asyncio.Task | None = None
+        feed_task: asyncio.Task | None = None
         fed_chunks: list[list[float]] = []
         slot_held = False
+        drain_started = False
         try:
-            await self._acquire_open_slot(episode_id)
+            await self._acquire_open_slot(episode_id, open_bound)
             slot_held = True
             session = await self._open_session_with_slot_wait(duplex_omni, session_config)
             speak_onset: dict[str, float] = {}
             consumer = asyncio.create_task(self._consume_events(session, speak_onset, episode_id))
             feed_task = asyncio.create_task(self._feed_episode(session, run_spec, speak_onset, fed_chunks))
             await asyncio.wait({feed_task, consumer}, return_when=asyncio.FIRST_COMPLETED)
+            # The consumer's engine error is the one the caller must see; the
+            # still-running feed is stopped by the cleanup below.
             cause = consumer.exception() if consumer.done() else None
             if cause is not None:
-                if not feed_task.done():
-                    feed_task.cancel()
-                # Drain any feed outcome (cancel or closed-session append); the
-                # consumer's engine error is the one the caller must see.
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await feed_task
                 raise cause
             try:
                 speech_chunk_span = await feed_task
@@ -313,25 +322,36 @@ class DuplexStrategy(ARStrategy):
             await asyncio.wait_for(consumer, timeout=_TERMINAL_DRAIN_TIMEOUT_S)
             # The engine spills every sealed scope into the terminal cache before the next seal and drains
             # it after close, most recent first; nothing is collected in-flight, so the scopes re-sort.
+            drain_started = True
             record_wires.extend(await asyncio.to_thread(self._drain_terminal, duplex_omni, session.session_id))
             record_wires.sort(key=_record_sort_key)
         finally:
-            if consumer is not None and not consumer.done():
-                consumer.cancel()
-            if session is not None and not getattr(session, "closed", True):
-                try:
-                    await session.close(reason="rollout_error")
-                except Exception:
-                    logger.exception("duplex episode %s: session close failed", episode_id)
-            # A failure before the success-path drain must still collect sealed
-            # sets, or the engine expires them while the slot stays taken.
-            if session is not None and not record_wires:
-                try:
-                    await asyncio.to_thread(self._drain_terminal, duplex_omni, session.session_id)
-                except Exception:
-                    logger.exception("duplex episode %s: terminal drain failed", episode_id)
-            if slot_held:
-                self._release_open_slot()
+            try:
+                # Child tasks before the close: a feed still running would append
+                # to a closed session; both are awaited so nothing outlives the episode.
+                for task in (feed_task, consumer):
+                    if task is not None and not task.done():
+                        task.cancel()
+                for task in (feed_task, consumer):
+                    if task is not None:
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+                if session is not None and not getattr(session, "closed", True):
+                    try:
+                        await session.close(reason="rollout_error")
+                    except Exception:
+                        logger.exception("duplex episode %s: session close failed", episode_id)
+                # A failure before the success-path drain must still collect sealed
+                # sets, or the engine expires them while the slot stays taken. A drain
+                # that was interrupted is not repeated: its thread may still be collecting.
+                if session is not None and not drain_started and not record_wires:
+                    try:
+                        await asyncio.to_thread(self._drain_terminal, duplex_omni, session.session_id)
+                    except Exception:
+                        logger.exception("duplex episode %s: terminal drain failed", episode_id)
+            finally:
+                if slot_held:
+                    self._release_open_slot()
         return session.session_id, record_wires, fed_chunks, speech_chunk_span
 
     def _require_duplex_client(self) -> Any:
@@ -370,9 +390,13 @@ class DuplexStrategy(ARStrategy):
             )
         return bound
 
-    async def _acquire_open_slot(self, episode_id: str) -> None:
-        """Wait for one open-session slot when the per-worker bound is set."""
-        bound = self._max_open_sessions_per_worker()
+    async def _acquire_open_slot(self, episode_id: str, bound: int | None) -> None:
+        """Wait for one open-session slot when the per-worker bound is set.
+
+        Args:
+            episode_id: The episode waiting, for the log line.
+            bound: :meth:`_max_open_sessions_per_worker`, validated by the caller.
+        """
         if bound is None:
             return
         loop = asyncio.get_running_loop()
@@ -626,17 +650,19 @@ class DuplexStrategy(ARStrategy):
         fails loudly rather than silently dropping scopes.
         """
         wires: list[dict[str, Any]] = []
-        for _ in range(_TERMINAL_DRAIN_MAX_SCOPES):
+        while True:
             try:
                 record_set = duplex_omni.collect_action_records(session_id, timeout=_TERMINAL_DRAIN_TIMEOUT_S)
             except Exception as error:
                 if "not_retained" in str(error) or getattr(error, "code", "") == "action_capture_not_retained":
                     break
                 raise
+            # One more retained set than the bound means the cache never ends; exactly the
+            # bound is fine, the next collect answers not_retained.
+            if len(wires) >= _TERMINAL_DRAIN_MAX_SCOPES:
+                raise DuplexEpisodeError(
+                    f"duplex session {session_id}: the terminal cache never answered "
+                    f"action_capture_not_retained within {_TERMINAL_DRAIN_MAX_SCOPES} retained scopes"
+                )
             wires.append(record_set.to_wire())
-        else:
-            raise DuplexEpisodeError(
-                f"duplex session {session_id}: the terminal cache never answered "
-                f"action_capture_not_retained within {_TERMINAL_DRAIN_MAX_SCOPES} collects"
-            )
         return wires

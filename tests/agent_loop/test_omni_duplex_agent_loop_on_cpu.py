@@ -24,6 +24,7 @@ way a real adapter does.
 from __future__ import annotations
 
 import dataclasses
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,15 +32,16 @@ import numpy as np
 import pytest
 
 from tests.utils.duplex._duplex_fixtures import listening_then_speaking_wires
-from verl_omni.agent_loop.omni_duplex_agent_loop import OmniDuplexAgentLoop, duplex_run_spec
+from verl_omni.agent_loop.omni_duplex_agent_loop import OmniDuplexAgentLoop, dump_duplex_replay, duplex_run_spec
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.utils.duplex.records import ACTION_REEMIT
-from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexReplay, DuplexUnitLayout
+from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexRefAudio, DuplexReplay, DuplexUnitLayout
 from verl_omni.utils.duplex.trajectory import trajectory_audio_intervals
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexEpisodeError
 
 SAMPLE_RATE_HZ = 8000
 UNIT_SAMPLES = 8000
+_FIXTURE_LIST_TOKEN = 151664
 
 
 @OmniRolloutPipelineBase.register("fixture_duplex")
@@ -56,8 +58,9 @@ class FixtureDuplexAdapter(OmniRolloutPipelineBase):
         return sample_count // 800
 
     @classmethod
-    def duplex_session_config(cls, model_path: str | None) -> dict[str, Any]:
-        return {"extra_body": {"fixture_option": model_path or "unset"}}
+    def duplex_session_config(cls, model_path: str | None, instructions: str | None = None) -> dict[str, Any]:
+        # The fixture plugin honours session instructions, so the adapter forwards them.
+        return {"extra_body": {"fixture_option": model_path or "unset"}, "instructions": instructions or ""}
 
     @classmethod
     def build_duplex_replay(cls, trajectory, *, processor, instructions, model_path, pg_tokens) -> DuplexReplay:
@@ -258,9 +261,10 @@ def test_run_spec_carries_the_adapter_s_framing_and_session_config():
         sampling_params={"temperature": 0.7},
         adapter=FixtureDuplexAdapter,
         model_path="/m",
+        instructions="",
     )
     assert run_spec["sample_rate_hz"] == SAMPLE_RATE_HZ and run_spec["unit_samples"] == UNIT_SAMPLES
-    assert run_spec["session_config"] == {"extra_body": {"fixture_option": "/m"}}
+    assert run_spec["session_config"] == {"extra_body": {"fixture_option": "/m"}, "instructions": ""}
     assert run_spec["inject"] == {"delay_s": 0.6, "tail_silence_chunks": 2}
     assert run_spec["tail_horizon_s"] == 8.0 and run_spec["speak_wait_horizon_s"] == 30.0
     assert run_spec["temperature"] == 0.7 and run_spec["top_p"] is None and run_spec["top_k"] is None
@@ -280,14 +284,18 @@ def test_tail_silence_is_seconds_rounded_to_units(tail_silence_s, expected_chunk
     episode = _episode("interruption")
     if tail_silence_s is not None:
         episode["tail_silence_s"] = tail_silence_s
-    run_spec = duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+    run_spec = duplex_run_spec(
+        episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+    )
     assert run_spec["inject"]["tail_silence_chunks"] == expected_chunks
 
 
 def test_run_spec_lifts_a_lead_in_and_a_clip():
     episode = _episode("interruption")
     episode["inject_clip_chunks"] = [{"pcm": np.ones(UNIT_SAMPLES, dtype=np.float32), "is_speech": True}]
-    run_spec = duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+    run_spec = duplex_run_spec(
+        episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+    )
     assert run_spec["lead_in_chunks"] == episode["chunks"] and run_spec["chunks"] == episode["inject_clip_chunks"]
 
 
@@ -296,17 +304,23 @@ def test_episode_framing_must_match_the_adapter(field):
     episode = _episode()
     del episode[field]
     with pytest.raises(ValueError, match=f"does not carry {field}"):
-        duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
     episode[field] = getattr(FixtureDuplexAdapter, f"duplex_{field}") * 2
     with pytest.raises(ValueError, match=f"{field}=.*does not match"):
-        duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
 
 
 def test_numpy_integer_framing_is_accepted():
     episode = _episode()
     episode["sample_rate_hz"] = np.int64(SAMPLE_RATE_HZ)
     episode["unit_samples"] = np.int32(UNIT_SAMPLES)
-    run_spec = duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+    run_spec = duplex_run_spec(
+        episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+    )
     assert (run_spec["sample_rate_hz"], run_spec["unit_samples"]) == (SAMPLE_RATE_HZ, UNIT_SAMPLES)
 
 
@@ -314,10 +328,14 @@ def test_run_spec_rejects_episodes_without_chunks_or_with_malformed_chunks():
     episode = _episode()
     episode["chunks"] = []
     with pytest.raises(ValueError, match="no audio chunks"):
-        duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
     episode["chunks"] = [[0.0] * UNIT_SAMPLES]
     with pytest.raises(ValueError, match="must be"):
-        duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
 
 
 @pytest.mark.parametrize("event", [{}, {"axis": "bogus"}, {"axis": "pause"}])
@@ -325,7 +343,12 @@ def test_run_spec_rejects_an_invalid_event_annotation(event):
     # The event is validated where the run spec is built, so a bad row never opens a session.
     with pytest.raises(ValueError):
         duplex_run_spec(
-            {**_episode(), "event": event}, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None
+            {**_episode(), "event": event},
+            seed=1,
+            sampling_params={},
+            adapter=FixtureDuplexAdapter,
+            model_path=None,
+            instructions="",
         )
 
 
@@ -333,7 +356,9 @@ def test_run_spec_rejects_a_negative_tail_silence():
     episode = _episode("interruption")
     episode["tail_silence_s"] = -1.0
     with pytest.raises(ValueError, match="tail_silence_s"):
-        duplex_run_spec(episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None)
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
 
 
 @pytest.mark.parametrize(
@@ -410,7 +435,7 @@ async def test_run_maps_one_episode_onto_the_policy_sequence():
     )
     # Off-policy staleness tags verl's _compute_metrics int-casts.
     assert output.extra_fields["min_global_steps"] == 4 and output.extra_fields["max_global_steps"] == 4
-    assert output.extra_fields["reward_extra_info"] == {"duplex_pacing_corrupted": 0.0}
+    assert output.extra_fields["reward_extra_info"] == {"duplex_episode_failed": 0.0, "duplex_pacing_corrupted": 0.0}
     # The trainer's advantage-gate columns. A turn episode is not window-gated,
     # and the default control gate keeps the decisions, not the content tokens.
     assert output.extra_fields["advantage_mask"] == payload["pg_mask"]
@@ -437,10 +462,12 @@ async def test_run_lifts_interruption_injection_into_the_run_spec():
 
 @pytest.mark.asyncio
 async def test_run_passes_the_row_s_instructions_through():
-    loop, _ = _loop(_server_result())
+    loop, server = _loop(_server_result())
     episode = {**_episode(), "instructions": "Be terse."}
     output = await loop.run({}, duplex_episode=episode, duplex_seed=1)
     assert output.extra_fields[DUPLEX_REPLAY_KEY]["instructions"] == "Be terse."
+    # Parity: the session was opened with the same text the replay carries.
+    assert server.episodes[0]["session_config"]["instructions"] == "Be terse."
 
 
 @pytest.mark.asyncio
@@ -533,7 +560,9 @@ async def test_double_failure_is_a_degenerate_mask_zero_episode():
     # The degenerate payload is a complete replay payload: a reader never defaults these.
     assert payload["instructions"] == "" and payload["sample_rate_hz"] == SAMPLE_RATE_HZ
     assert payload["unit_samples"] == UNIT_SAMPLES
-    assert output.extra_fields["reward_extra_info"] == {"duplex_episode_failed": 1.0}
+    assert output.extra_fields["reward_extra_info"] == {"duplex_episode_failed": 1.0, "duplex_pacing_corrupted": 0.0}
+    # Built after the drive timer closed: the degenerate output carries the timing too.
+    assert output.metrics.generate_sequences >= 0.0
     assert output.extra_fields["min_global_steps"] == 9 and output.extra_fields["max_global_steps"] == 9
     # Dropped episodes leave their group's baseline under an all-zero gate.
     assert output.extra_fields["advantage_mask"] == [0] and output.extra_fields["advantage_exclude"] is True
@@ -600,7 +629,8 @@ async def test_interruption_anchors_are_rewritten_onto_the_unit_clock():
     # interrupting speech and the third closed it; both anchors must follow
     # those client units' audio, not the corpus-relative mining values.
     result = _server_result()
-    result["event"] = {"axis": "interruption", "interrupt_speech_onset_s": 99.0, "interrupt_speech_end_s": 99.0}
+    # Corpus-relative placeholders, far from the audio clock the anchors move onto.
+    result["event"] = {"axis": "interruption", "interrupt_speech_onset_s": 99.0, "interrupt_speech_end_s": 100.0}
     result["speech_chunk_start_index"] = 2
     result["speech_chunk_end_index"] = 3
     loop, _ = _loop(result)
@@ -614,7 +644,7 @@ async def test_interruption_anchors_are_rewritten_onto_the_unit_clock():
 @pytest.mark.asyncio
 async def test_out_of_range_interruption_anchor_fails():
     result = _server_result()
-    result["event"] = {"axis": "interruption", "interrupt_speech_onset_s": 1.0, "interrupt_speech_end_s": 1.0}
+    result["event"] = {"axis": "interruption", "interrupt_speech_onset_s": 1.0, "interrupt_speech_end_s": 3.0}
     result["speech_chunk_start_index"] = 1
     result["speech_chunk_end_index"] = 99
     loop, server = _loop(result)
@@ -652,7 +682,7 @@ async def test_engine_silence_outside_the_scored_window_keeps_the_episode():
     loop, _ = _loop(result)
     output = await loop.run({}, duplex_episode=_episode(), duplex_seed=3)
     assert output.response_ids and output.reward_score is None
-    assert output.extra_fields["reward_extra_info"] == {"duplex_pacing_corrupted": 0.0}
+    assert output.extra_fields["reward_extra_info"] == {"duplex_episode_failed": 0.0, "duplex_pacing_corrupted": 0.0}
     engine_layouts = [
         layout for layout in output.extra_fields[DUPLEX_REPLAY_KEY]["unit_layouts"] if layout["origin"] == "engine"
     ]
@@ -680,3 +710,78 @@ def test_capture_retry_classifier():
     assert _capture_retryable(ConnectionError("transport")) is True
     assert _capture_retryable(RecordSetError("contract")) is False
     assert _capture_retryable(ValueError("anchor outside the fed chunks")) is False
+
+
+class _InstructionsDroppingAdapter(FixtureDuplexAdapter):
+    """An adapter whose plugin ignores session instructions: it forwards none."""
+
+    @classmethod
+    def duplex_session_config(cls, model_path: str | None, instructions: str | None = None) -> dict[str, Any]:
+        return {"extra_body": {"fixture_option": model_path or "unset"}}
+
+
+@pytest.mark.asyncio
+async def test_run_refuses_instructions_the_adapter_does_not_pass_on(monkeypatch):
+    # Replay would carry the row's text while the session ran the plugin default: not a
+    # trainable episode, and the refusal comes before any session opens.
+    monkeypatch.setattr(OmniRolloutPipelineBase, "_registry", {"fixture_duplex": _InstructionsDroppingAdapter})
+    loop, server = _loop(_server_result())
+    with pytest.raises(ValueError, match="does not pass them to the session"):
+        await loop.run({}, duplex_episode={**_episode(), "instructions": "Be terse."}, duplex_seed=1)
+    assert server.episodes == []
+    # Without instructions on the row the same adapter drives normally.
+    output = await loop.run({}, duplex_episode=_episode(), duplex_seed=1)
+    assert output.extra_fields["reward_extra_info"] == {"duplex_episode_failed": 0.0, "duplex_pacing_corrupted": 0.0}
+
+
+@pytest.mark.parametrize("pcm", [["not-a-number"], [[]], []], ids=["text", "2d", "empty"])
+def test_run_spec_rejects_a_chunk_whose_pcm_is_not_a_non_empty_1d_array(pcm):
+    episode = {**_episode(), "chunks": [{"pcm": pcm, "is_speech": True}]}
+    with pytest.raises(ValueError, match="chunk pcm must be"):
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
+
+
+def test_dump_strips_every_audio_array_from_the_dumped_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_REPLAY_DUMP_DIR", str(tmp_path))
+    replay = DuplexReplay(
+        session_id="duplex-abc",
+        seed=7,
+        prompt_ids=[1],
+        response_ids=[_FIXTURE_LIST_TOKEN],
+        response_mask=[1],
+        pg_mask=[0],
+        audio_bounds=[[0, 1]],
+        unit_layouts=[
+            DuplexUnitLayout(
+                unit_index=0,
+                origin="client",
+                audio_span=(0, 1),
+                action_position=1,
+                num_audio_tokens=1,
+                speaking=False,
+                time_s=0.0,
+                audio_start_s=0.0,
+                audio_end_s=1.0,
+                action_positions=(1,),
+                action_token_ids=(_FIXTURE_LIST_TOKEN,),
+            )
+        ],
+        unit_pcm=[np.ones(4, dtype=np.float32)],
+        response_logprobs=[-0.1],
+        event={"axis": "turn", "user_turn_end_s": 2.0},
+        status="completed",
+        model_extension={},
+        sampling_params=(),
+        instructions="",
+        sample_rate_hz=8000,
+        unit_samples=8000,
+        ref_audio=DuplexRefAudio(pcm=np.ones(4, dtype=np.float32), sample_rate=8000, num_audio_tokens=1, source="test"),
+    )
+    payload = replay.to_extra_fields()  # include_pcm defaults to True
+    assert "unit_pcm" in payload and "pcm" in payload["ref_audio"]
+    assert dump_duplex_replay({DUPLEX_REPLAY_KEY: payload}, episode_id="ep-1") is True
+    line = json.loads((tmp_path / "duplex_replay.jsonl").read_text().splitlines()[-1])
+    assert "unit_pcm" not in line and "unit_mels" not in line
+    assert "pcm" not in line["ref_audio"] and line["ref_audio"]["sample_rate"] == 8000

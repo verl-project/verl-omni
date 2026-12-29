@@ -784,3 +784,113 @@ def test_invalid_bound_fails_fast(monkeypatch, bound):
 def test_unbounded_is_the_default(monkeypatch):
     monkeypatch.delenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", raising=False)
     assert _strategy(None)._max_open_sessions_per_worker() is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_cache_of_exactly_the_bound_drains():
+    # Sixty-four retained scopes end with not_retained on the next collect: a full
+    # cache drains; only a cache that keeps handing back sets fails.
+    wires = [record_set_wire(session_id="duplex-0", response_id=f"resp-{index}") for index in range(64)]
+    engine = FakeDuplexOmni(script=["session.closed"], terminal_wires=wires)
+    result = await _strategy(engine).run_duplex_episode(_run_spec())
+    assert len(result["record_sets"]) == 64
+
+
+@pytest.mark.parametrize("bound", ["two", "0"])
+@pytest.mark.asyncio
+async def test_invalid_open_bound_fails_the_episode_call_before_any_session(monkeypatch, bound):
+    # A misconfigured bound is a ValueError the caller sees at once, not a retryable episode failure.
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", bound)
+    engine = FakeDuplexOmni(script=["session.closed"])
+    with pytest.raises(ValueError, match="max_open_sessions_per_worker"):
+        await _strategy(engine).run_duplex_episode(_run_spec())
+    assert engine.handles == []
+
+
+class _StalledSession(FakeHandle):
+    """A session whose first append never returns: the episode task can only end by cancellation."""
+
+    async def append_audio(self, audio: bytes, **kwargs):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_drive_closes_the_session_and_releases_the_slot(monkeypatch):
+    monkeypatch.setenv("VERL_OMNI_DUPLEX_MAX_OPEN_SESSIONS_PER_WORKER", "1")
+    engine = FakeDuplexOmni(script=["session.closed"])
+    stalled_opens = 1
+
+    async def _stalling_first_open(config, **kwargs):
+        nonlocal stalled_opens
+        if stalled_opens:
+            stalled_opens -= 1
+            handle = _StalledSession(engine, f"duplex-{len(engine.handles)}", script=[])
+            engine.handles.append(handle)
+            engine.terminal_caches[handle.session_id] = [dict(wire) for wire in engine.terminal_wires]
+            engine.concurrent_opens += 1
+            return handle
+        return await FakeDuplexOmni.open_session(engine, config, **kwargs)
+
+    engine.open_session = _stalling_first_open
+    strategy = _strategy(engine)
+    task = asyncio.create_task(strategy.run_duplex_episode(_run_spec()))
+    await asyncio.sleep(0.05)
+    assert engine.handles and not engine.handles[0].closed
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The session was closed under the cleanup path, and the permit is back: the
+    # same bound-1 strategy admits the next episode without waiting.
+    assert engine.handles[0].closed and engine.handles[0].close_reason == "rollout_error"
+    assert strategy._open_slot_gate is not None and not strategy._open_slot_gate.locked()
+    assert isinstance(await asyncio.wait_for(strategy.run_duplex_episode(_run_spec()), 5), dict)
+
+
+def _server_with_strategy(strategy):
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer
+
+    server = vLLMOmniHttpServer.__new__(vLLMOmniHttpServer)
+    server._generate_strategy = strategy
+    server._submission_paused = False
+    server._rejecting = False
+    server._resume_event = asyncio.Event()
+    server._active_generations = 0
+    return server
+
+
+def _recording_strategy(record: dict[str, Any]) -> DuplexStrategy:
+    """A duplex strategy whose episode records the server's active count while it runs."""
+
+    class _Recording(DuplexStrategy):
+        async def run_duplex_episode(self, run_spec):
+            record["active"].append(record["server"]._active_generations)
+            record["calls"] += 1
+            await asyncio.sleep(0.01)
+            return {"ok": True}
+
+    return _Recording(None)
+
+
+@pytest.mark.asyncio
+async def test_server_admits_episodes_through_the_generation_gate():
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import DuplexEpisodeError
+
+    record: dict[str, Any] = {"active": [], "calls": 0}
+    server = _server_with_strategy(_recording_strategy(record))
+    record["server"] = server
+    server._submission_paused = True
+    task = asyncio.create_task(server.run_duplex_episode({"episode_id": "ep-1"}))
+    await asyncio.sleep(0.02)
+    # Paused admission holds the episode: nothing ran, nothing counts as active.
+    assert record["calls"] == 0 and server._active_generations == 0
+    # resume_generation reopens admission and wakes the waiters together.
+    server._submission_paused = False
+    server._resume_event.set()
+    assert await task == {"ok": True}
+    # The episode ran while counted as one active generation; the count is back to zero.
+    assert record["active"] == [1] and record["calls"] == 1 and server._active_generations == 0
+    server._submission_paused = True
+    server._rejecting = True
+    with pytest.raises(DuplexEpisodeError, match="rejecting new work"):
+        await server.run_duplex_episode({"episode_id": "ep-2"})
+    assert record["calls"] == 1 and server._active_generations == 0

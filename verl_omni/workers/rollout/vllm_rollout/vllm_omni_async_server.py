@@ -52,7 +52,7 @@ from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEO
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexStrategy
+from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexEpisodeError, DuplexStrategy
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -505,6 +505,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     async def run_duplex_episode(self, run_spec: dict[str, Any]) -> dict[str, Any]:
         """Drive one duplex session on the active strategy.
 
+        The episode enters through the same admission gate as ``generate``:
+        while submission is paused it waits for the resume event (bounded by
+        the admission timeout), and while the server is rejecting requests it
+        fails instead of waiting. An admitted episode counts as an active
+        generation until it returns, so ``quiesce_generation`` waits for open
+        sessions before validation sleeps or weights sync.
+
         Args:
             run_spec: One episode, as the duplex agent loop's run spec.
 
@@ -513,6 +520,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
         Raises:
             RuntimeError: When the server does not run the duplex strategy.
+            DuplexEpisodeError: When the server is rejecting new work.
         """
         strategy = self._generate_strategy
         if not isinstance(strategy, DuplexStrategy):
@@ -520,7 +528,17 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 "run_duplex_episode requires engine_kwargs.vllm_omni.output_mode=duplex; "
                 f"the server runs {type(strategy).__name__}"
             )
-        return await strategy.run_duplex_episode(run_spec)
+        timeout_s = float(os.getenv("VERL_OMNI_ADMISSION_TIMEOUT_S", str(DEFAULT_REQUEST_TIMEOUT_S)))
+        async with asyncio.timeout(timeout_s):
+            while self._submission_paused:
+                if self._rejecting:
+                    raise DuplexEpisodeError("the rollout server is rejecting new work; duplex episode not admitted")
+                await self._resume_event.wait()
+        self._active_generations += 1
+        try:
+            return await strategy.run_duplex_episode(run_spec)
+        finally:
+            self._active_generations -= 1
 
     async def collective_rpc(
         self,

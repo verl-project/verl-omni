@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
 from verl.utils.profiler import simple_timer
 
@@ -119,13 +120,16 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         server_id, server = await load_balancer.acquire_server.remote(request_id=request_id)
         return server_id, server, load_balancer
 
-    def _run_spec(self, episode: dict[str, Any], *, seed: int, sampling_params: dict[str, Any]) -> dict[str, Any]:
+    def _run_spec(
+        self, episode: dict[str, Any], *, seed: int, sampling_params: dict[str, Any], instructions: str
+    ) -> dict[str, Any]:
         return duplex_run_spec(
             episode,
             seed=seed,
             sampling_params=sampling_params,
             adapter=self.rollout_adapter,
             model_path=self._actor_model_path(),
+            instructions=instructions,
         )
 
     def _actor_model_path(self) -> str | None:
@@ -201,10 +205,13 @@ class OmniDuplexAgentLoop(AgentLoopBase):
         # Group members share the dataset row, so each episode mixes a fresh uuid into the seed; the
         # effective seed rides every sealed record set, which keeps a replay deterministic and auditable.
         seed = (int(kwargs.get("duplex_seed", 0) or 0) + uuid4().int) % (2**63)
-        run_spec = self._run_spec(episode, seed=seed, sampling_params=sampling_params)
+        run_spec = self._run_spec(episode, seed=seed, sampling_params=sampling_params, instructions=instructions)
         step = _episode_global_steps(kwargs)
 
         metrics = {}
+        # The twice-failed episode's columns, set inside the timer and emitted after it so the
+        # degenerate output carries the drive's timing like a clean one.
+        failure_extra: dict[str, float] | None = None
         with simple_timer("generate_sequences", metrics):
             request_id = f"duplex-{run_spec['episode_id']}-{uuid4().hex[:8]}"
             server_id, server, load_balancer = await self._episode_server(request_id)
@@ -223,7 +230,9 @@ class OmniDuplexAgentLoop(AgentLoopBase):
                         first_error,
                     )
                     seed = (int(kwargs.get("duplex_seed", 0) or 0) + uuid4().int) % (2**63)
-                    run_spec = self._run_spec(episode, seed=seed, sampling_params=sampling_params)
+                    run_spec = self._run_spec(
+                        episode, seed=seed, sampling_params=sampling_params, instructions=instructions
+                    )
                     _, trajectory = await self._drive_once(server, run_spec, episode, seed)
             except Exception as error:
                 if not _capture_retryable(error):
@@ -234,16 +243,19 @@ class OmniDuplexAgentLoop(AgentLoopBase):
                     type(error).__name__,
                     error,
                 )
-                return self._degenerate_output(
-                    episode,
-                    seed=seed,
-                    instructions=instructions,
-                    step=step,
-                    metrics=metrics,
-                    reward_extra_info={"duplex_episode_failed": 1.0},
-                )
+                # Both drop-rate columns on every outcome, so a mixed batch keeps one key set.
+                failure_extra = {"duplex_episode_failed": 1.0, "duplex_pacing_corrupted": 0.0}
             finally:
                 await load_balancer.release_server.remote(server_id=server_id, request_id=request_id)
+        if failure_extra is not None:
+            return self._degenerate_output(
+                episode,
+                seed=seed,
+                instructions=instructions,
+                step=step,
+                metrics=metrics,
+                reward_extra_info=failure_extra,
+            )
 
         replay = self.rollout_adapter.build_duplex_replay(
             trajectory,
@@ -284,9 +296,9 @@ class OmniDuplexAgentLoop(AgentLoopBase):
                 "duplex_replay_payload": replay,
                 "min_global_steps": step,
                 "max_global_steps": step,
-                # The clean episode's entry of the drop-rate column; the scorer
-                # reports the same flag from the replay it scores.
-                "reward_extra_info": {"duplex_pacing_corrupted": 0.0},
+                # The clean episode's entries of the two drop-rate columns (0.0 each);
+                # the scorer reports the same flags from the replay it scores.
+                "reward_extra_info": {"duplex_episode_failed": 0.0, "duplex_pacing_corrupted": 0.0},
                 "advantage_mask": list(replay.pg_mask),
                 "advantage_exclude": False,
             },
@@ -410,13 +422,16 @@ def duplex_run_spec(
     sampling_params: Mapping[str, Any],
     adapter: type[OmniRolloutPipelineBase],
     model_path: str | None,
+    instructions: str,
 ) -> dict[str, Any]:
     """Lift one dataset episode into the server-side run spec.
 
     The episode's ``sample_rate_hz`` and ``unit_samples`` must equal the
     adapter's ``duplex_sample_rate_hz`` / ``duplex_unit_samples``: the session
     feeds at that cadence and the trainer replays on the same audio clock.
-    ``session_config`` is the adapter's ``duplex_session_config(model_path)``.
+    ``session_config`` is the adapter's ``duplex_session_config(model_path,
+    instructions)``; the row's instructions reach the session through it or the
+    spec is refused, so the replay never scores a context the session did not run.
     An interruption row with ``inject_clip_chunks`` feeds ``chunks`` as the
     lead-in and the clip after the speak onset; rows without that key feed
     ``chunks`` as before. The row's optional knobs: ``tail_horizon_s`` (8.0),
@@ -430,14 +445,18 @@ def duplex_run_spec(
             optional ``top_p`` / ``top_k``).
         adapter: The duplex rollout adapter the loop resolved.
         model_path: The actor model path, for the adapter's session config.
+        instructions: The episode's system text as the replay will lay it into
+            the context (``""`` for the model's default); passed to the adapter's
+            session config.
 
     Returns:
         The run spec ``DuplexStrategy.run_duplex_episode`` consumes.
 
     Raises:
         ValueError: When the episode's event annotation is invalid, it carries
-            no audio chunks, a chunk is malformed, or its framing is absent or
-            differs from the adapter's.
+            no audio chunks, a chunk is not a non-empty 1-D numeric PCM array,
+            its framing is absent or differs from the adapter's, or the row
+            carries instructions the adapter's session config does not pass on.
     """
     episode_id = episode.get("episode_id")
     try:
@@ -464,11 +483,23 @@ def duplex_run_spec(
     clip_chunks = list(clip) if clip else []
     if not chunks and not clip_chunks:
         raise ValueError(f"duplex episode {episode_id!r} carries no audio chunks")
+    session_config = dict(adapter.duplex_session_config(model_path, instructions=instructions))
+    if instructions and session_config.get("instructions") != instructions:
+        raise ValueError(
+            f"duplex episode {episode_id!r} carries instructions but the adapter's session config does not pass "
+            "them to the session; the replay would score a context the session never ran"
+        )
     for chunk in [*chunks, *clip_chunks]:
         if not isinstance(chunk, dict) or "pcm" not in chunk:
             raise ValueError(
                 f"duplex episode {episode_id!r} chunks must be {{'pcm': float array, 'is_speech': bool}} mappings"
             )
+        try:
+            samples = np.asarray(chunk["pcm"], dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"duplex episode {episode_id!r} chunk pcm must be a numeric array") from exc
+        if samples.ndim != 1 or samples.size == 0:
+            raise ValueError(f"duplex episode {episode_id!r} chunk pcm must be a non-empty 1-D array")
     run_spec: dict[str, Any] = {
         "episode_id": str(episode["episode_id"]),
         "axis": str(episode["axis"]),
@@ -481,7 +512,7 @@ def duplex_run_spec(
         "tail_horizon_s": float(episode.get("tail_horizon_s", 8.0)),
         "sample_rate_hz": sample_rate_hz,
         "unit_samples": unit_samples,
-        "session_config": dict(adapter.duplex_session_config(model_path)),
+        "session_config": session_config,
     }
     if clip_chunks:
         run_spec["lead_in_chunks"] = chunks
@@ -560,7 +591,9 @@ def dump_duplex_replay(extra_fields: Mapping[str, Any], *, episode_id: str) -> b
         raise TypeError(
             f"duplex replay dump needs the payload under {DUPLEX_REPLAY_KEY!r}, got {type(payload).__name__}"
         )
-    line = {key: value for key, value in payload.items() if key not in ("unit_mels", "unit_mel_lens")}
+    line = {key: value for key, value in payload.items() if key not in ("unit_mels", "unit_mel_lens", "unit_pcm")}
+    if isinstance(line.get("ref_audio"), Mapping):
+        line["ref_audio"] = {key: value for key, value in line["ref_audio"].items() if key != "pcm"}
     dump_path = Path(dump_dir) / "duplex_replay.jsonl"
     dump_path.parent.mkdir(parents=True, exist_ok=True)
     with open(dump_path, "a", buffering=1, encoding="utf-8") as handle:
