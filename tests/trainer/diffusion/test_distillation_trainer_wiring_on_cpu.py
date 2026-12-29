@@ -71,7 +71,7 @@ class TestValidateDistillationConfig:
         with pytest.raises(ValueError, match="teacher"):
             validate_config(compose_cfg(["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl"]))
 
-    def test_distill_fm_mse_rejected(self):
+    def test_auxiliary_velocity_rejected(self):
         with pytest.raises(NotImplementedError, match="distill_fm_mse"):
             validate_config(
                 compose_cfg(
@@ -82,6 +82,21 @@ class TestValidateDistillationConfig:
                     ]
                 )
             )
+
+    @pytest.mark.parametrize(
+        "conflict", ["rollout.algo.noise_level=0.7", "model.algo.noise_level=0.7", "actor.use_kl_loss=true"]
+    )
+    def test_velocity_conflict(self, conflict):
+        """A start with noisy steps or the reference KL is refused; the settings that the message names fix it."""
+        overrides = ENABLE + [
+            "actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_fm_mse",
+            "actor_rollout_ref.rollout.algo.noise_level=0.0",
+            f"actor_rollout_ref.{conflict}",
+        ]
+        with pytest.raises(ValueError, match="noise-free"):
+            validate_config(compose_cfg(overrides))
+        fixes = ["actor_rollout_ref.model.algo.noise_level=0.0", "actor_rollout_ref.actor.use_kl_loss=false"]
+        validate_config(compose_cfg(overrides + fixes))
 
     def test_teacher_cfg_without_student_cfg_raises(self):
         with pytest.raises(ValueError, match="guidance_scale"):
@@ -147,6 +162,28 @@ class TestValidateDistillationConfig:
 
     def test_tdm_uses_the_shared_base_teacher_without_a_teacher_runtime(self):
         validate_config(compose_cfg(TDM))
+
+    @pytest.mark.parametrize(
+        "overrides, degree",
+        [
+            ([], "fsdp_config.ulysses_sequence_parallel_size"),
+            (["diffusion/model_engine=veomni_diffusion"], "veomni_config.ulysses_parallel_size"),
+        ],
+    )
+    def test_tdm_batch_geometry_reads_the_active_engine(self, overrides, degree):
+        from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+        options = TDM + overrides + ["trainer.n_gpus_per_node=4", "trainer.nnodes=1"]
+        for override in ([], [f"actor_rollout_ref.actor.{degree}=0"]):
+            cfg = compose_cfg(options + override)
+            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+            cfg.actor_rollout_ref.actor.ppo_mini_batch_size = 3
+            with pytest.raises(ValueError, match=r"data-parallel size \(4\)"):
+                PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
+
+        cfg = compose_cfg(options + [f"actor_rollout_ref.actor.{degree}=3"])
+        with pytest.raises(ValueError, match="ulysses=3"):
+            PolicyGradientDiffusionTrainerV1._validate_tdm_batch_geometry(cfg)
 
     def test_tdm_rejects_the_legacy_teacher_runtime(self):
         with pytest.raises(ValueError, match="distillation.enabled=false"):

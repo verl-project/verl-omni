@@ -58,10 +58,10 @@ case "${DATASET}" in
         export VAL_FILE=${VAL_FILE:-"$HOME/data/gsm8k/test.parquet"}
         # data_source="openai/gsm8k" dispatches to verl's built-in gsm8k reward;
         # null out the AVQA base's choice reward so the dispatch takes over.
-        # The OPD path runs unpacked (use_remove_padding=false below), so the
-        # log-prob/update passes materialize dense bsz x response_len x vocab
-        # tensors: the base recipe's 20480-token chunks and AVQA windows OOM
-        # GSM8K batches (~30 GiB single softmaxes, vocab 151748). GSM8K prompts
+        # The OPD path runs packed (use_remove_padding=true below), so the
+        # log-prob/update passes materialize chunk_tokens x vocab tensors; the
+        # base recipe's 20480-token chunks OOM GSM8K batches (~30 GiB single
+        # softmaxes, vocab 151748). GSM8K prompts
         # are <=~280 tokens with template and CoT answers < ~400, so sized
         # windows and 4096-token chunks keep transients under ~7 GiB. Other
         # short-task datasets need the same sizing (see README).
@@ -93,7 +93,7 @@ if (( TEACHER_GPUS <= 0 || TEACHER_TP <= 0 )) || (( TEACHER_GPUS % TEACHER_TP !=
 fi
 
 MODEL_PATH="${STUDENT_MODEL}" exec bash "${REPO_ROOT}/examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh" \
-    actor_rollout_ref.model.use_remove_padding=false \
+    actor_rollout_ref.model.use_remove_padding=true \
     distillation.enabled=true \
     distillation.nnodes=1 \
     distillation.n_gpus_per_node="${TEACHER_GPUS}" \

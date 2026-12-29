@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 from verl_omni.utils.reward_score import clap as _frozen
 from verl_omni.utils.reward_score.reward_utils import audio_info_from_batch

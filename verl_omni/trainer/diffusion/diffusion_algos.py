@@ -31,7 +31,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
 from verl_omni.trainer.diffusion.distillation.tdm import (
@@ -2670,7 +2670,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
             problems.append(
-                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "trainer.v1.trainer_mode must not be separate_async (its data actor can serve rollouts of an "
                 "older policy than the old adapter that recomputes v_old)"
             )
         return problems
@@ -3271,10 +3271,10 @@ class DistillKLLoss(DiffusionLossFn):
 
 @register_diffusion_loss("distill_fm_mse")
 class DistillFlowMatchingMSELoss(DiffusionLossFn):
-    """MSE between student and teacher flow/noise predictions (online policy distillation)."""
+    """MSE between student and teacher flow/noise predictions, recovered from the means of noise-free steps."""
 
-    required_model_output_keys = ("noise_pred",)
-    required_data_keys = ("teacher_noise_pred",)
+    required_model_output_keys = ("prev_sample_mean", "sqrt_dt")
+    required_data_keys = ("teacher_prev_sample_mean",)
 
     @classmethod
     def compute_loss(
@@ -3300,10 +3300,14 @@ class DistillFlowMatchingMSELoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
-        distill_loss, metrics = self.compute_loss(
-            noise_pred=model_output["noise_pred"],
-            teacher_noise_pred=data["teacher_noise_pred"],
-        )
+        mean, teacher_mean = model_output["prev_sample_mean"], data["teacher_prev_sample_mean"].detach()
+        row_shape = (-1, *([1] * (mean.ndim - 1)))
+        valid = data.get("valid_trajectory", None)
+        if valid is not None:
+            mean = torch.where(valid.view(row_shape), mean, teacher_mean)
+        # A noise-free step has mean ``sample - dt * velocity``, so the gap of the means over dt is the velocity gap.
+        dt = model_output["sqrt_dt"].view(row_shape) ** 2
+        distill_loss, metrics = self.compute_loss(noise_pred=mean / dt, teacher_noise_pred=teacher_mean / dt)
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 
 

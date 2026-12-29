@@ -33,36 +33,38 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fs import copy_to_local
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
+from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
     MixedPrecisionPolicy,
+    create_device_mesh,
     fsdp2_clip_grad_norm_,
     fsdp2_load_full_state_dict,
     fsdp_version,
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
+    get_sharding_strategy,
     init_fn,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
 )
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric import AggregationType, Metric
-from verl.utils.model import convert_weight_keys
-from verl.utils.py_functional import append_to_dict
-from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
-from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
-from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
-from verl.workers.engine.fsdp.utils import create_device_mesh, get_sharding_strategy
 from verl.workers.engine.spec import ShardSpec
-from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
+from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase
 from verl_omni.pipelines.utils import (
@@ -306,7 +308,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     def _build_module(self):
         from diffusers import AutoModel
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
 
@@ -377,7 +379,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_fsdp_module(self, module):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision_config = self.engine_config.mixed_precision
         if mixed_precision_config is not None:
@@ -504,7 +506,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
+        from verl.utils.tensor.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
 
         optim_config = self.optimizer_config
 
@@ -560,7 +565,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     def _build_model_optimizer(self):
         from diffusers import ContextParallelConfig
-        from verl.utils.model import print_model_size
+        from verl.utils.tensor.model import print_model_size
 
         # Load base model with specified configuration and dtype
         module = self._build_module()
@@ -713,35 +718,59 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         return output
 
     @staticmethod
-    def _unpad_nested_embeds(embeds: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Convert a jagged nested tensor pair (embeds, mask) to dense padded tensors."""
+    def _unpad_nested_embeds(
+        embeds: torch.Tensor, mask: torch.Tensor | None, key: str = "prompt_embeds"
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Restore dense embeddings and their mask, if supplied."""
+        lengths = embeds.offsets().diff()
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or not mask.is_nested:
+                raise ValueError(f"Nested {key} requires a nested {key}_mask.")
+            if not torch.equal(lengths, mask.offsets().diff()):
+                raise ValueError(f"Nested {key} and {key}_mask must have matching per-sample lengths.")
+
         batch_size = embeds.size(0)
-        max_seq_len = max(embeds.offsets().diff())
-        embed_dim = embeds.size(-1)
-        embeds = torch.nested.to_padded_tensor(embeds, padding=0, output_size=(batch_size, max_seq_len, embed_dim))
-        mask = torch.nested.to_padded_tensor(mask, padding=0, output_size=(batch_size, max_seq_len))
+        max_seq_len = lengths.max().item()
+        embeds = torch.nested.to_padded_tensor(
+            embeds, padding=0, output_size=(batch_size, max_seq_len, embeds.size(-1))
+        )
+        if mask is not None:
+            mask = torch.nested.to_padded_tensor(mask, padding=0, output_size=(batch_size, max_seq_len))
         return embeds, mask
 
     @staticmethod
-    def _pad_embeds_for_sp(embeds: torch.Tensor, mask: torch.Tensor, sp_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pad sequence dimension of (embeds, mask) to a multiple of sp_size."""
-        seq_len = embeds.size(1)
-        aligned_seq_len = (seq_len + sp_size - 1) // sp_size * sp_size
-        if aligned_seq_len > seq_len:
-            pad_len = aligned_seq_len - seq_len
+    def _pad_embeds_for_sp(
+        embeds: torch.Tensor, mask: torch.Tensor | None, sp_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Pad the sequence dimension to a multiple of sp_size and mask added tokens."""
+        pad_len = -embeds.size(1) % sp_size
+        if pad_len:
+            if mask is None:
+                mask = embeds.new_ones(embeds.shape[:2], dtype=torch.bool)
             embeds = torch.nn.functional.pad(embeds, (0, 0, 0, pad_len))
             mask = torch.nn.functional.pad(mask, (0, pad_len))
         return embeds, mask
 
-    def _unpad_condition_rows(self, micro_batch: TensorDict) -> None:
-        """Restore globally padded condition rows to the minibatch-local length.
+    def _prepare_prompt_tensor(
+        self, embeds: torch.Tensor | None, mask: torch.Tensor | None, key: str
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not isinstance(embeds, torch.Tensor):
+            return embeds, mask
+        if embeds.is_nested:
+            embeds, mask = self._unpad_nested_embeds(embeds, mask, key)
+        elif isinstance(mask, torch.Tensor) and mask.is_nested:
+            raise ValueError(f"Dense {key} requires a dense {key}_mask.")
+        if self.use_ulysses_sp:
+            embeds, mask = self._pad_embeds_for_sp(embeds, mask, self.ulysses_sequence_parallel_size)
+        return embeds, mask
 
-        Condition reference rows are padded to a global length and converted to
-        jagged nested tensors by ``embeds_padding_2_no_padding``. Architecture
-        adapters slice these rows with ``[:, :count]``, which is unsupported on a
-        nested tensor's jagged dim-0, so restore them to dense padded tensors and
-        validate the declared row counts against the validity mask.
+    def _unpad_condition_rows(self, micro_batch: TensorDict) -> None:
+        """Restore dense condition rows in place and check the declared row counts.
+
+        Adapters slice rows with ``[:, :count]``, which the jagged dimension produced
+        by ``embeds_padding_2_no_padding`` does not support.
         """
+        restored = {}
         for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
@@ -749,11 +778,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             mask_key = f"{key}_mask"
             mask = micro_batch.get(mask_key, None)
             if values.is_nested:
-                if not isinstance(mask, torch.Tensor) or not mask.is_nested:
+                if mask is None:
                     raise ValueError(f"Nested {key} requires a nested {mask_key}.")
-                values, mask = self._unpad_nested_embeds(values, mask)
-                micro_batch[key] = values
-                micro_batch[mask_key] = mask
+                values, mask = self._unpad_nested_embeds(values, mask, key)
+                restored[key] = values
+                restored[mask_key] = mask
+            elif isinstance(mask, torch.Tensor) and mask.is_nested:
+                raise ValueError(f"Dense {key} requires a dense {mask_key}.")
 
             count_key = key.replace("_rows", "_row_count")
             counts = micro_batch.get(count_key, None)
@@ -764,6 +795,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                     raise ValueError(
                         f"{mask_key} valid rows {valid.tolist()} do not match {count_key} {declared.tolist()}."
                     )
+
+        # Validate every modality before updating the batch.
+        micro_batch.update(restored)
 
     @abstractmethod
     def forward_backward_batch(
@@ -939,7 +973,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         if save_aux and hdfs_path is not None:
-            from verl.utils import hdfs_io
+            from verl.utils.misc import hdfs_io
 
             hdfs_io.makedirs(hdfs_path, exist_ok=True)
             hdfs_io.copy(src=state_path, dst=os.path.join(hdfs_path, os.path.basename(state_path)))
@@ -1296,28 +1330,14 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         """
         latents = micro_batch["all_latents"]
         timesteps = micro_batch["all_timesteps"]
-        prompt_embeds = micro_batch.get("prompt_embeds", None)
-        prompt_embeds_mask = micro_batch.get("prompt_embeds_mask", None)
-        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
-        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
-
-        if isinstance(prompt_embeds, torch.Tensor) and prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if isinstance(prompt_embeds, torch.Tensor) and sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            tu.get(micro_batch, "prompt_embeds"), tu.get(micro_batch, "prompt_embeds_mask"), "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            tu.get(micro_batch, "negative_prompt_embeds"),
+            tu.get(micro_batch, "negative_prompt_embeds_mask"),
+            "negative_prompt_embeds",
+        )
         self._unpad_condition_rows(micro_batch)
         return prepare_model_inputs(
             module=self.module,
@@ -1403,7 +1423,8 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
         negative_prompt_embeds_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Apply common nested-tensor and sequence-parallel padding to prompt embeds."""
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
+        if not isinstance(prompt_embeds, torch.Tensor):
+            raise TypeError("DPO requires a prompt_embeds tensor.")
         if not isinstance(prompt_embeds_mask, torch.Tensor):
             prompt_embeds_mask = None
         if not isinstance(negative_prompt_embeds, torch.Tensor):
@@ -1411,22 +1432,12 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
         if not isinstance(negative_prompt_embeds_mask, torch.Tensor):
             negative_prompt_embeds_mask = None
 
-        if prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            prompt_embeds, prompt_embeds_mask, "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            negative_prompt_embeds, negative_prompt_embeds_mask, "negative_prompt_embeds"
+        )
         return prompt_embeds, prompt_embeds_mask, negative_prompt_embeds, negative_prompt_embeds_mask
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1599,24 +1610,14 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
         negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
         negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
-
-        if prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        if not isinstance(prompt_embeds, torch.Tensor):
+            raise TypeError("NFT requires a prompt_embeds tensor.")
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            prompt_embeds, prompt_embeds_mask, "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            negative_prompt_embeds, negative_prompt_embeds_mask, "negative_prompt_embeds"
+        )
         self._unpad_condition_rows(micro_batch)
         model_inputs, negative_model_inputs = prepare_model_inputs(
             module=self.module,
@@ -1741,7 +1742,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, DiffusersFSDPEngine)
-        self.engine.optimizer_zero_grad()
+        if self.zero_grad_on_exit or exc_type is not None:
+            self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
 
 
@@ -1784,7 +1786,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
         """Reuse verl's FSDP wrap; under FSDP2 inject AR ``ignored_names``.
 
         verl's ``FSDPEngine._build_fsdp_module`` calls upstream
-        ``verl.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
+        ``verl.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
         we temporarily point that call at ``verl_omni.utils.fsdp_utils.apply_fsdp2``
         with names from ``DiffusionModelARBase.get_fsdp_ignored_module_names``.
         FSDP1 keeps the parent path unchanged.

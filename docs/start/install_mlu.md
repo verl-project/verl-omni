@@ -131,7 +131,7 @@ import verl
 import verl_hardware_plugin
 import verl_omni
 import vllm_omni
-from verl.utils.device import get_device_name, get_nccl_backend
+from verl.utils.distributed.device import get_device_name, get_nccl_backend
 from vllm.platforms import current_platform
 from vllm_omni.platforms import current_omni_platform
 

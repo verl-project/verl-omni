@@ -218,8 +218,8 @@ class TestDevicePeakOverride:
         assert any("must be positive" in str(w.message) for w in warned)
 
     def test_no_override_matches_upstream(self):
-        from verl.utils.device import is_device_available
-        from verl.utils.flops_counter import get_device_flops
+        from verl.utils.distributed.device import is_device_available
+        from verl.utils.profiler.flops_counter import get_device_flops
 
         if is_device_available():
             expected = float(get_device_flops("T"))

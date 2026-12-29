@@ -220,9 +220,9 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
-    <td rowspan="7">SD3.5</td>
-    <td rowspan="7">Diffusion generator</td>
-    <td rowspan="7">Text → Image</td>
+    <td rowspan="8">SD3.5</td>
+    <td rowspan="8">Diffusion generator</td>
+    <td rowspan="8">Text → Image</td>
     <td>DPO</td>
     <td>✅</td>
   </tr>
@@ -236,6 +236,10 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
   </tr>
   <tr>
     <td><a href="docs/algo/diffusion_opd.md">DiffusionOPD</a> (incl. MOPD)</td>
+    <td>✅</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/danceopd.md">DanceOPD</a></td>
     <td>✅</td>
   </tr>
   <tr>

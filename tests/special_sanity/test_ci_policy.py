@@ -867,7 +867,7 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
             specialized_labeled_pr.add(path.name)
 
     assert non_labeled_pr == set()
-    assert specialized_labeled_pr == {"pr-ci.yml", "l3_nightly.yml"}
+    assert specialized_labeled_pr == {"pr-ci.yml", "l3_nightly.yml", "l4_convergence.yml"}
 
     pr_ci_labels = set(
         re.findall(
@@ -882,10 +882,18 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
             _workflow("l3_nightly.yml")["jobs"]["setup"]["if"],
         )
     )
+    l4_labels = set(
+        re.findall(
+            r"github\.event\.label\.name\s*==\s*'([^']+)'",
+            _workflow("l4_convergence.yml")["jobs"]["check_npu_request"]["if"],
+        )
+    )
+    assert l4_labels == {"L4-npu-ci"}
     assert pr_ci_labels and l3_labels
     for wf_path, expected_labels in (
         (".github/workflows/pr-ci.yml", pr_ci_labels),
         (".github/workflows/l3_nightly.yml", l3_labels),
+        (".github/workflows/l4_convergence.yml", l4_labels),
     ):
         line = next(row for row in step1_run.splitlines() if wf_path in row)
         actual_labels = set(re.findall(r'\. == (?:\("([^"]+)" \| ascii_downcase\)|"([^"]+)")', line))
@@ -898,6 +906,7 @@ def test_dynamic_runner_cleanup_jobs_skip_when_no_runner_was_created() -> None:
         "gpu_smoke.yml": "setup_runner",
         "gpu_smoke_verl_latest.yml": "setup",
         "l3_nightly.yml": "setup",
+        "l4_convergence.yml": "setup_runner",
     }
     found: set[str] = set()
     for path in sorted(WORKFLOWS.glob("*.yml")):

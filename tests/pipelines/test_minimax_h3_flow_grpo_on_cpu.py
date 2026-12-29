@@ -851,6 +851,34 @@ def test_actor_accepts_a_shared_replicated_h3_layout() -> None:
     module.assert_not_called()
 
 
+def test_veomni_restores_dense_h3_prompts_before_packed_forward() -> None:
+    pytest.importorskip("veomni")
+    from tests.workers.veomni_lora_helpers import make_veomni_engine
+    from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import predict_row_velocities
+    from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
+
+    payload = _batched_actor_payload()
+    payload["prompt_embeds"][1] += 1
+    text = payload["prompt_embeds"]
+    payload["prompt_embeds"] = torch.nn.functional.pad(text, (0, 0, 0, 1))
+    payload["prompt_embeds_mask"] = torch.nn.functional.pad(payload["prompt_embeds_mask"], (0, 1))
+    batch = embeds_padding_2_no_padding(TensorDict(payload, batch_size=[2]))
+    assert batch["prompt_embeds"].is_nested
+
+    module = MagicMock()
+    engine = make_veomni_engine(module)
+    engine.model_config = SimpleNamespace(architecture="MiniMaxH3Pipeline", algorithm="flow_grpo", external_lib=None)
+    engine.use_ulysses_sp = False
+    inputs, _ = engine.prepare_model_inputs(batch, step=0)
+    torch.testing.assert_close(inputs["encoder_hidden_states"], text)
+
+    module.return_value.predictions = ([torch.zeros(1, 24, 2, 2, 2)] * 2, [torch.zeros(1, 32, 3)] * 2)
+    predict_row_velocities(module, inputs)
+    packed = module.call_args.kwargs
+    assert all(isinstance(packed[key], list) for key in ("x", "audio_x", "prompt_embeds"))
+    torch.testing.assert_close(torch.stack(packed["prompt_embeds"]), text)
+
+
 def test_actor_threads_the_ulysses_size_to_the_padding_runner() -> None:
     payload = _trajectory()
     payload["sp_size"] = 2
