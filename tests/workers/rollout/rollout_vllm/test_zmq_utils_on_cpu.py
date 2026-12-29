@@ -17,8 +17,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from verl.utils.device import get_visible_devices_keyword
-from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+from verl.utils.distributed.device import get_visible_devices_keyword
+from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
 from verl_omni.workers.rollout.vllm_rollout.utils import vLLMOmniColocateWorkerExtension
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id

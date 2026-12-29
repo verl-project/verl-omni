@@ -21,8 +21,8 @@ from typing import Any, Optional
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import import_external_libs
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.import_utils import import_external_libs
 from verl.workers.config.model import MtpConfig
 
 from verl_omni.utils.fs import resolve_model_local_dir

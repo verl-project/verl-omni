@@ -15,7 +15,7 @@
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_algos import DiffusionLossResult, DMDLoss, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.distillation.utils import dmd_gradient, dmd_surrogate_loss

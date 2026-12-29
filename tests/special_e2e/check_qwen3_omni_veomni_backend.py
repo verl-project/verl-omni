@@ -32,7 +32,7 @@ from veomni.arguments import AcceleratorConfig, FSDPConfig, OpsImplementationCon
 from veomni.distributed import parallel_state
 from veomni.models.auto import build_foundation_model
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import VeOmniEngineConfig, VeOmniOptimizerConfig
 
 from verl_omni.workers.engine.veomni.omni_impl import OmniVeOmniEngine
@@ -116,8 +116,8 @@ def _expected_thinker_shard(
 
 
 def _check_vllm_weights(path: Path, weights: dict[str, torch.Tensor]) -> None:
-    from verl.utils.device import get_device_name
-    from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
+    from verl.utils.distributed.device import get_device_name
+    from verl.workers.rollout.vllm.patch.model_patch import patch_vllm_moe_model_weight_loader
     from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import (
         destroy_model_parallel,

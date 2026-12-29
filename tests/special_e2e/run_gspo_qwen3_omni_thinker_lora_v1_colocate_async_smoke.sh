@@ -114,7 +114,7 @@ python3 -m verl_omni.trainer.main_omni \
     reward.reward_manager.source=register \
     reward.reward_manager.name=naive \
     trainer.v1.trainer_mode=omni_colocate_async \
-    trainer.v1.colocate_async.num_warmup_batches=1 \
+    trainer.v1.colocate_async.watermark_batches=1 \
     trainer.val_before_train=false \
     trainer.balance_batch=True \
     trainer.critic_warmup=0 \

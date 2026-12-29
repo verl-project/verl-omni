@@ -27,7 +27,7 @@ import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_algos import AWMLoss, get_diffusion_loss_fn
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig

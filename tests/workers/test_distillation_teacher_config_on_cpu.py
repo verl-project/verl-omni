@@ -104,7 +104,7 @@ def test_infer_teacher_batch_routes_by_teacher_key():
 
     import torch
     from tensordict import TensorDict
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 

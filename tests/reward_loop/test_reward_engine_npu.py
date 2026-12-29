@@ -14,10 +14,72 @@
 """Ascend ports of the GPU visual-reward manager integration cases."""
 
 import os
+import platform
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+
+_CANN_BATCH_INVARIANT_FLOOR = (9, 2, 0)
+
+
+def _cann_roots() -> list[Path]:
+    """Return candidate CANN install roots, mirroring vllm-ascend's cmake lookup order."""
+    roots: list[Path] = []
+    for var in ("ASCEND_HOME_PATH", "ASCEND_OPP_PATH"):
+        value = os.environ.get(var)
+        if value:
+            roots.append(Path(value))
+    if os.environ.get("ASCEND_OPP_PATH"):
+        roots.append(Path(os.environ["ASCEND_OPP_PATH"]).parent)
+    return roots or [Path("/usr/local/Ascend/ascend-toolkit/latest")]
+
+
+def _read_cann_version(path: Path) -> tuple[int, ...] | None:
+    if not path.is_file():
+        return None
+    match = re.search(
+        r"^version\s*=\s*(\d+(?:\.\d+)*)", path.read_text(errors="replace"), flags=re.MULTILINE | re.IGNORECASE
+    )
+    return _padded_version(match.group(1)) if match else None
+
+
+def _padded_version(text: str) -> tuple[int, ...]:
+    version = tuple(int(part) for part in text.split("."))
+    return version + (0,) * max(0, len(_CANN_BATCH_INVARIANT_FLOOR) - len(version))
+
+
+def _cann_version() -> tuple[int, ...] | None:
+    """Return the installed CANN toolkit version, or None when no version source is found."""
+    arch_dir = f"{platform.machine()}-linux"
+    for root in _cann_roots():
+        for name in ("version.info", "ascend_toolkit_install.info"):
+            for path in (root / name, root / "latest" / name, root / arch_dir / name):
+                version = _read_cann_version(path)
+                if version is not None:
+                    return version
+    # Image layouts that name the install root after the toolkit version.
+    for root in _cann_roots():
+        match = re.search(r"cann-(\d+(?:\.\d+)+)", str(root))
+        if match:
+            return _padded_version(match.group(1))
+    return None
+
+
+def _below_cann_floor(version: tuple[int, ...] | None) -> bool:
+    return version is not None and version < _CANN_BATCH_INVARIANT_FLOOR
+
+
+_CANN_VERSION = _cann_version()
+# vllm-ascend batch invariance calls set_deterministic_level(3), which CANN below the floor rejects.
+requires_cann_92 = pytest.mark.skipif(
+    _below_cann_floor(_CANN_VERSION),
+    reason=(
+        "vllm-ascend batch invariance needs CANN >= 9.2.0 for set_deterministic_level(3); found "
+        f"{'unknown' if _CANN_VERSION is None else '.'.join(map(str, _CANN_VERSION))}"
+    ),
+)
 
 
 @pytest.fixture(scope="module")
@@ -355,12 +417,14 @@ def _assert_reward_determinism(model_path: Path, *, num_replicas: int) -> None:
         )
 
 
+@requires_cann_92
 def test_deterministic_reward_reproducibility_single_replica_npu(npu_reward_checkpoint):
     """Port GPU deterministic reward scoring with one independent TP=2 replica."""
     _, model_path = npu_reward_checkpoint
     _assert_reward_determinism(model_path, num_replicas=1)
 
 
+@requires_cann_92
 def test_deterministic_reward_reproducibility_multi_replica_npu(npu_reward_checkpoint):
     """Port GPU deterministic reward scoring with two independent TP=1 replicas."""
     _, model_path = npu_reward_checkpoint
