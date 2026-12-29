@@ -1742,6 +1742,7 @@ def test_ar_deploy_config_omits_text_encoder_tp_size_on_ar_stages(tmp_path, monk
 
     class _Adapter:
         combine_engine_outputs = OmniRolloutPipelineBase.combine_engine_outputs
+        deploy_config_overrides = OmniRolloutPipelineBase.deploy_config_overrides
 
         @staticmethod
         def ensure_pipeline_registered(pipeline_mode):
