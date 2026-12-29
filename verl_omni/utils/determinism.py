@@ -26,11 +26,16 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 
 _MISSING = object()
 _POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_ENV)
+_FSDP_DIFFUSION_ACTOR_TARGETS = (
+    "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig",
+    "verl_omni.workers.config.diffusion.actor.FSDPDiffusionActorConfig",
+    "verl_omni.workers.config.FSDPDiffusionActorConfig",
+)
 
 
 def _policy(config: Any):
     node = OmegaConf.select(config, "trainer.determinism", default=None)
-    if node is None or not (node.get("enable", False) or node.get("strict_actor", False)):
+    if node is None or (not node.get("enable", False) and node.get("strict_actor", False) is False):
         return None
     try:
         return omega_conf_to_dataclass(node)
@@ -51,9 +56,8 @@ def _check_seed(node: Any, field: str, default: int | None, seed: int, path: str
 
 
 def _engine_nodes(config: Any) -> list[tuple[str, str, Any, bool]]:
-    diffusion = str(OmegaConf.select(config, "actor_rollout_ref.actor._target_", default="")).startswith(
-        "verl_omni.workers.config.diffusion."
-    )
+    target = str(OmegaConf.select(config, "actor_rollout_ref.actor._target_", default=""))
+    diffusion = target.startswith("verl_omni.workers.config.diffusion.") or target in _FSDP_DIFFUSION_ACTOR_TARGETS
     engines = []
     for role in ("actor", "ref"):
         if OmegaConf.select(config, f"actor_rollout_ref.{role}.megatron", default=_MISSING) is not _MISSING:
@@ -190,7 +194,7 @@ def prepare_determinism(config: Any) -> bool:
     if policy.strict_actor:
         actor = nodes["actor"]
         if (
-            actor.get("_target_") != "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig"
+            actor.get("_target_") not in _FSDP_DIFFUSION_ACTOR_TARGETS
             or actor.get("strategy") not in ("fsdp", "fsdp2")
             or actor.get("fsdp_config") is None
         ):

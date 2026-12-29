@@ -285,13 +285,26 @@ def test_determinism_generator_replays_stateful_dataloader_save_restore():
     )
 
 
-def test_enabled_switch_skips_batch_invariant_for_diffusion_engine():
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig",
+        "verl_omni.workers.config.diffusion.actor.FSDPDiffusionActorConfig",
+        "verl_omni.workers.config.FSDPDiffusionActorConfig",
+    ],
+)
+def test_diffusion_actor_targets_apply_the_same_policy(target, strict):
     config = _config(seed=7)
-    config.actor_rollout_ref.actor["_target_"] = "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig"
+    config.trainer.determinism.strict_actor = strict
+    actor = config.actor_rollout_ref.actor
+    actor._target_ = target
+    actor.strategy = "fsdp2"
 
     prepare_determinism(config)
 
-    assert "batch_invariant" not in config.actor_rollout_ref.actor.fsdp_config
+    assert actor.get("strict_deterministic_algorithms", False) is strict
+    assert "batch_invariant" not in actor.fsdp_config
     assert "batch_invariant" not in config.actor_rollout_ref.ref.fsdp_config
 
 
@@ -318,6 +331,7 @@ def test_fresh_ray_check_is_noop_when_policy_is_disabled(monkeypatch):
     import ray
 
     config = _config(enable=False)
+    config.trainer.determinism.strict_actor = False
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
 
     assert prepare_determinism(config) is False
@@ -367,7 +381,13 @@ def test_runtime_env_check_preserves_user_keys_without_writing(monkeypatch):
 
 @pytest.mark.parametrize(
     "enable,strict,error",
-    [(False, True, "enable=true"), (True, "false", "boolean")],
+    [
+        (False, True, "enable=true"),
+        (False, None, "boolean"),
+        (False, 0, "boolean"),
+        (False, "", "boolean"),
+        (True, "false", "boolean"),
+    ],
 )
 def test_invalid_strict_actor_fails_before_applying_policy(enable, strict, error):
     config = _config(enable=enable)
@@ -383,6 +403,7 @@ def test_invalid_strict_actor_fails_before_applying_policy(enable, strict, error
     "target,strategy",
     [
         ("omni.OmniActorConfig", "fsdp"),
+        ("omni.FSDPDiffusionActorConfig", "fsdp2"),
         ("diffusion.VeOmniDiffusionActorConfig", "veomni"),
     ],
 )
