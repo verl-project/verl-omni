@@ -30,7 +30,7 @@ _POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_
 
 def _policy(config: Any):
     node = OmegaConf.select(config, "trainer.determinism", default=None)
-    if node is None or not node.get("enable", False):
+    if node is None or not (node.get("enable", False) or node.get("strict_actor", False)):
         return None
     try:
         return omega_conf_to_dataclass(node)
@@ -187,6 +187,16 @@ def prepare_determinism(config: Any) -> bool:
 
     nodes = _policy_nodes(config)
     _check_seed_conflicts(nodes, policy.seed)
+    if policy.strict_actor:
+        actor = nodes["actor"]
+        if (
+            actor.get("_target_") != "verl_omni.workers.config.diffusion.FSDPDiffusionActorConfig"
+            or actor.get("strategy") not in ("fsdp", "fsdp2")
+            or actor.get("fsdp_config") is None
+        ):
+            raise ValueError("trainer.determinism.strict_actor=true requires a diffusion FSDP actor.")
+        with open_dict(actor):
+            actor["strict_deterministic_algorithms"] = True
     _apply_seed_policy(nodes, policy.seed)
     return True
 

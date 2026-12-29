@@ -17,8 +17,8 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -83,6 +83,18 @@ from verl_omni.workers.utils.padding import normalize_position_ids
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@contextmanager
+def _strict_actor_update() -> Iterator[None]:
+    """Restore process-wide PyTorch settings before the worker serves other roles."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
 
 def _get_engine_lora_config(engine, adapter_name: str = "default") -> dict | None:
@@ -1080,7 +1092,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if getattr(self, "_teacher_unembeds", None):
             data["teacher_unembeds"] = NonTensorData(self._teacher_unembeds)
             data["teacher_key_to_id"] = NonTensorData({key: i for i, key in enumerate(self._teacher_key_vocab)})
-        output = self.actor.train_mini_batch(data=data)
+        strict = self.config.actor.get("strict_deterministic_algorithms", False)
+        with _strict_actor_update() if strict else nullcontext():
+            output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
