@@ -14,7 +14,7 @@
 
 import pytest
 import torch
-from peft import LoraConfig
+from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
 
 from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
@@ -70,11 +70,26 @@ def test_flagship_checkpoint_layout_on_meta() -> None:
     assert set(magi2_lora_targets()) <= {name.removesuffix(".weight") for name in state if name.endswith(".weight")}
 
 
-def test_packed_metadata_cannot_drop_a_valid_token() -> None:
+def test_reset_rope_after_meta_materialization() -> None:
+    cfg = _small_architecture()
+    with torch.device("meta"):
+        model = Magi2ForTraining(cfg)
+    model.to_empty(device="cpu")
+    bands = model.pre_adapter.rope.bands
+    bands.fill_(torch.nan)
+    model.reset_buffers()
+    torch.testing.assert_close(bands, Magi2ForTraining(cfg).pre_adapter.rope.bands, rtol=0, atol=0)
+    assert "pre_adapter.rope.bands" not in model.state_dict()
+
+
+def test_packed_metadata_must_fit_the_hidden_states() -> None:
     model = Magi2ForTraining(_small_architecture())
     x, text, coords, modality, time, valid = _sample(torch.device("cpu"))
     with pytest.raises(ValueError, match="valid rows"):
         model(x, text, coords[: valid - 1], modality[: valid - 1], time, valid)
+    width = model.pre_adapter.video_embedder.out_features
+    with pytest.raises(ValueError, match="time_features"):
+        model(x, text, coords, modality, time.new_zeros(valid, width + model.streams), valid)
 
 
 def _dense_sink_oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
@@ -94,14 +109,22 @@ def _check_sink_attention(device: torch.device) -> None:
     reference = _dense_sink_oracle(*inputs, sinks)
     atol = 0.012 if device.type != "cpu" else 0.004
     torch.testing.assert_close(output.float(), reference.float(), rtol=0.025, atol=atol)
-    out_grads = torch.autograd.grad(output.float().square().sum(), inputs)
-    ref_grads = torch.autograd.grad(reference.float().square().sum(), inputs)
+    grad = torch.randn(*output.shape, 2, dtype=output.dtype, device=device)[..., 0]
+    out_grads = torch.autograd.grad(output, inputs, grad)
+    ref_grads = torch.autograd.grad(reference, inputs, grad)
     for got, expected in zip(out_grads, ref_grads, strict=True):
         torch.testing.assert_close(got.float(), expected.float(), rtol=0.035, atol=2 * atol)
 
 
 def test_sink_attention_includes_the_sink_in_backward() -> None:
     _check_sink_attention(torch.device("cpu"))
+
+
+@pytest.mark.parametrize("lengths", [(3, 2, 2), (3, 3, 2)])
+def test_sink_attention_rejects_mismatched_token_counts(lengths: tuple[int, int, int]) -> None:
+    q, k, v = (torch.zeros(n, 1, 32) for n in lengths)
+    with pytest.raises(ValueError, match="same token count"):
+        attention_with_sinks(q, k, v, torch.zeros(1))
 
 
 def test_cpu_attention_rounds_before_scaling_by_the_sink() -> None:
@@ -117,23 +140,25 @@ def test_cpu_attention_rounds_before_scaling_by_the_sink() -> None:
     assert torch.equal(output[:, 11], (attended.float() * scale[:, None]).bfloat16())
 
 
-@pytest.mark.parametrize("groups", [1, 3])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int, dtype: torch.dtype) -> None:
-    torch.manual_seed(1238)
-    from peft import inject_adapter_in_model
-
+def _lora_projection(groups: int, dtype: torch.dtype) -> nn.Module:
     module = nn.ModuleDict({"proj": nn.Linear(4, 6 * groups, bias=False, dtype=torch.bfloat16)})
     inject_adapter_in_model(LoraConfig(r=2, lora_alpha=4, target_modules=["proj"]), module)
     apply_lora_dtype(module, dtype)
     set_lora_input_casting(module, enabled=True)
-    projection = module["proj"]
+    with torch.no_grad():
+        module["proj"].lora_B["default"].weight.normal_(std=0.2)
+    return module["proj"]
+
+
+@pytest.mark.parametrize("groups", [1, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int, dtype: torch.dtype) -> None:
+    torch.manual_seed(1238)
+    projection = _lora_projection(groups, dtype)
     base = projection.get_base_layer().weight
     saved = base.detach().clone()
     a = projection.lora_A["default"].weight
     b = projection.lora_B["default"].weight
-    with torch.no_grad():
-        b.normal_(std=0.2)
     counts = (4097, 0, 3)
     rows = torch.randn(sum(counts), 4, dtype=torch.bfloat16, requires_grad=True)
     projected = project_by_modality(projection, rows, counts, groups)
@@ -154,6 +179,35 @@ def test_lora_projection_matches_merged_weights_and_factor_gradients(groups: int
     torch.testing.assert_close(da, da_ref, atol=1e-4, rtol=1e-5)
     torch.testing.assert_close(db, db_ref, atol=1e-4, rtol=1e-5)
     torch.testing.assert_close(base, saved, rtol=0, atol=0)
+
+
+def test_frozen_lora_saves_only_weights_for_present_modalities() -> None:
+    projection = _lora_projection(3, torch.float32).requires_grad_(False)
+    rows = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+    base = projection.get_base_layer().weight
+    saved = []
+
+    def pack(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.untyped_storage().data_ptr() != base.untyped_storage().data_ptr():
+            saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        output = project_by_modality(projection, rows, (3, 0, 2), 3)
+    assert saved == [(6, 4), (6, 4)]
+    a = projection.lora_A["default"].weight
+    b = projection.lora_B["default"].weight
+    video, _, text = (base.float() + 2 * (b @ a)).bfloat16().chunk(3)
+    expected = torch.cat((rows[:3] @ video.T, rows[3:] @ text.T))
+    torch.testing.assert_close(torch.autograd.grad(output.sum(), rows)[0], torch.autograd.grad(expected.sum(), rows)[0])
+
+
+def test_merged_lora_rejects_trainable_base() -> None:
+    projection = _lora_projection(1, torch.float32)
+    projection.get_base_layer().weight.requires_grad_(True)
+    output = project_by_modality(projection, torch.ones(3, 4, dtype=torch.bfloat16), (3, 0, 0), 1)
+    with pytest.raises(NotImplementedError, match="frozen"):
+        output.sum().backward()
 
 
 def test_routed_experts_match_dense_reference_across_token_chunks() -> None:

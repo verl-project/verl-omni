@@ -32,21 +32,34 @@ class _MergedLoRA(torch.autograd.Function):
         delta = b @ a
         merged = torch.add(weight, delta, alpha=scale, out=delta).to(weight.dtype)
         del delta
-        ctx.save_for_backward(x, merged, a, b)
+        need_x, _, need_a, need_b, _ = ctx.needs_input_grad
+        factor_inputs = (x, a, b) if need_a or need_b else ()
+        ctx.save_for_backward(merged if need_x else None, *factor_inputs)
         ctx.scale = scale
         return F.linear(x, merged)
 
     @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, None, torch.Tensor, torch.Tensor, None]:
-        x, merged, a, b = ctx.saved_tensors
-        dx = grad @ merged if ctx.needs_input_grad[0] else None
+    def backward(
+        ctx: Any, grad: torch.Tensor
+    ) -> tuple[torch.Tensor | None, None, torch.Tensor | None, torch.Tensor | None, None]:
+        if ctx.needs_input_grad[1]:
+            raise NotImplementedError("MAGI-2 merged LoRA requires a frozen base weight")
+        merged, *factor_inputs = ctx.saved_tensors
+        dx = grad @ merged if merged is not None else None
+        if not factor_inputs:
+            return dx, None, None, None, None
+
+        x, a, b = factor_inputs
         # Associate the products through the rank dimension. A full gate
         # projection would otherwise require a 32768 x 6144 gradient per modality.
-        da, db = torch.zeros_like(a), torch.zeros_like(b)
+        da = torch.zeros_like(a) if ctx.needs_input_grad[2] else None
+        db = torch.zeros_like(b) if ctx.needs_input_grad[3] else None
         for rows, dy in zip(x.split(4096), grad.split(4096), strict=True):
             rows, dy = rows.float(), dy.float()
-            da.addmm_((dy @ b).T, rows, alpha=ctx.scale)
-            db.addmm_(dy.T, F.linear(rows, a), alpha=ctx.scale)
+            if da is not None:
+                da.addmm_((dy @ b).T, rows, alpha=ctx.scale)
+            if db is not None:
+                db.addmm_(dy.T, F.linear(rows, a), alpha=ctx.scale)
         return dx, None, da, db, None
 
 
@@ -75,7 +88,7 @@ def project_by_modality(
         a = projection.lora_A[name].weight.float()
         b_slices = projection.lora_B[name].weight.float().chunk(groups, dim=0)
         outputs = [
-            _MergedLoRA.apply(x, w, a, b, projection.scaling[name])
+            _MergedLoRA.apply(x, w, a, b, projection.scaling[name]) if x.size(0) else F.linear(x, w)
             for x, w, b in zip(parts, weight_slices, b_slices, strict=True)
         ]
     else:

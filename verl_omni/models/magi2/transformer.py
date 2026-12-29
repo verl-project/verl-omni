@@ -334,6 +334,11 @@ class Magi2ForTraining(NonDiffusersModelBase):
         """Require the engine's indexed, rank-local loading path for the actor."""
         raise NotImplementedError("Use the MAGI-2 FSDP2 load plan to load the actor checkpoint.")
 
+    def reset_buffers(self) -> None:
+        """Restore nonpersistent RoPE frequencies after materializing the actor with to_empty."""
+        bands = self.pre_adapter.rope.bands
+        bands.copy_(magi2_rope_bands(bands.numel()))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -357,6 +362,8 @@ class Magi2ForTraining(NonDiffusersModelBase):
             raise ValueError("MAGI-2 text features do not match the valid text rows")
         trig = self.pre_adapter.rope(coords[:valid].float())
         hidden = self.pre_adapter(x[:valid], text, order)
+        if time_features.size(-1) > hidden.size(-1):
+            raise ValueError("MAGI-2 time_features cannot exceed the packed hidden width")
         time = time_features[:valid][order.sort].to(hidden.dtype)
         streams = torch.cat((time, hidden[:, time.size(-1) :]), dim=-1).unflatten(-1, (self.streams, -1))
         del hidden

@@ -18,12 +18,24 @@ from verl.utils.distributed.device import get_device_name
 
 from tests.models.test_magi2_transformer_on_cpu import _check_sink_attention, _check_trainable_velocity
 from tests.utils.gpu_test_topology import enabled_gpu_count
+from verl_omni.models.magi2.attention import attention_with_sinks
 
-pytestmark = pytest.mark.skipif(not enabled_gpu_count(), reason="requires a GPU")
+pytestmark = pytest.mark.skipif(
+    get_device_name() != "cuda" or not enabled_gpu_count(), reason="MAGI-2 uses vLLM's CUDA FlashAttention"
+)
 
 
 def test_flash_attention_sink_gradients() -> None:
     _check_sink_attention(torch.device(get_device_name()))
+
+
+def test_flash_attention_rejects_trainable_sinks() -> None:
+    device = torch.device(get_device_name())
+    qkv = torch.randn(16, 2, 128, device=device, dtype=torch.bfloat16)
+    sinks = torch.zeros(2, device=device, requires_grad=True)
+    output = attention_with_sinks(qkv, qkv, qkv, sinks)
+    with pytest.raises(NotImplementedError, match="frozen"):
+        output.sum().backward()
 
 
 def test_magi2_checkpointed_lora_update() -> None:

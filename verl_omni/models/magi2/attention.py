@@ -57,11 +57,13 @@ class _FlashWithSinks(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
+        if ctx.needs_input_grad[3]:
+            raise NotImplementedError("MAGI-2 FlashAttention requires frozen attention sinks")
         q, k, v, result, lse, bounds = ctx.saved_tensors
         length = q.size(0)
         unused = q.new_empty(0)  # No dropout state.
         dq, dk, dv = torch.ops.aten._flash_attention_backward(
-            grad, q, k, v, result, lse, bounds, bounds, length, length, 0.0, False, unused, unused
+            grad.contiguous(), q, k, v, result, lse, bounds, bounds, length, length, 0.0, False, unused, unused
         )
         return dq, dk, dv, None
 
@@ -73,6 +75,8 @@ def attention_with_sinks(
     sinks: torch.Tensor,
 ) -> torch.Tensor:
     """Attend over token-major Q/K/V with one frozen, zero-value sink per query head."""
+    if not query.size(0) == key.size(0) == value.size(0):
+        raise ValueError("MAGI-2 self-attention requires the same token count for query, key and value")
     if query.device.type != "cpu":
         return _FlashWithSinks.apply(query, key, value, sinks)
     rows, heads, dim = query.shape
