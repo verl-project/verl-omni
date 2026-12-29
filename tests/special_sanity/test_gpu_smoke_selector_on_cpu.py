@@ -132,6 +132,7 @@ def test_worker_surfaces_every_trainer_runs_select_full_suite():
     for path in (
         "verl_omni/workers/engine_workers.py",
         "verl_omni/checkpoint_engine/omni.py",
+        "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py",
         "verl_omni/workers/rollout/replica.py",
         "verl_omni/workers/utils/losses.py",
     ):

@@ -131,6 +131,13 @@ def _get_omni_impl_module():
         engine_mod = types.ModuleType("verl_omni.workers.engine")
         engine_mod.__path__ = [os.path.join(_VERL_OMNI_DIR, "workers", "engine")]
         sys.modules["verl_omni.workers.engine"] = engine_mod
+    # Same for ``verl_omni.workers.engine.fsdp``: ``omni_impl`` imports ``fsdp.utils.fsdp_utils``, and the
+    # real ``fsdp/__init__.py`` would import ``omni_impl`` back while it is still executing.
+    fsdp_mod = sys.modules.get("verl_omni.workers.engine.fsdp")
+    if fsdp_mod is None or not hasattr(fsdp_mod, "__path__"):
+        fsdp_mod = types.ModuleType("verl_omni.workers.engine.fsdp")
+        fsdp_mod.__path__ = [os.path.join(_VERL_OMNI_DIR, "workers", "engine", "fsdp")]
+        sys.modules["verl_omni.workers.engine.fsdp"] = fsdp_mod
 
     # Mock ``vllm_omni`` (CUDA-only, pulled in transitively).
     if "vllm_omni" not in sys.modules:

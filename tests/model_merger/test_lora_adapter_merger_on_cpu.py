@@ -39,7 +39,16 @@ def api(monkeypatch):
     # Isolate training/GPU registration; checkpoint I/O and PEFT remain real.
     before = set(sys.modules)
     root = Path(__file__).parents[2]
-    for name in ("verl_omni", "verl_omni.utils"):
+    # The engine packages are stubbed too: their real ``__init__`` files register FSDP engines, and the
+    # teardown below drops the modules without undoing that registration.
+    for name in (
+        "verl_omni",
+        "verl_omni.utils",
+        "verl_omni.workers",
+        "verl_omni.workers.engine",
+        "verl_omni.workers.engine.fsdp",
+        "verl_omni.workers.engine.fsdp.utils",
+    ):
         if name not in sys.modules:
             package = ModuleType(name)
             package.__path__ = [str(root.joinpath(*name.split(".")))]
