@@ -289,11 +289,19 @@ def _saved_tensor_names(output_dir: str) -> list[str]:
     index_path = os.path.join(output_dir, "model.safetensors.index.json")
     if os.path.isfile(index_path):
         with open(index_path, encoding="utf-8") as handle:
-            weight_map = json.load(handle).get("weight_map")
+            index = json.load(handle)
+        if not isinstance(index, dict):
+            raise ValueError(f"{index_path}: the shard index must be a JSON object")
+        weight_map = index.get("weight_map")
         if not isinstance(weight_map, dict) or not all(
             isinstance(name, str) and isinstance(shard, str) for name, shard in weight_map.items()
         ):
             raise ValueError(f"{index_path}: weight_map must map tensor names to shard files")
+        missing = sorted(
+            {shard for shard in weight_map.values() if not os.path.isfile(os.path.join(output_dir, shard))}
+        )
+        if missing:
+            raise ValueError(f"{index_path}: shards missing next to the index: {missing}")
         return sorted(weight_map)
     with safe_open(os.path.join(output_dir, "model.safetensors"), framework="pt") as handle:
         return sorted(handle.keys())

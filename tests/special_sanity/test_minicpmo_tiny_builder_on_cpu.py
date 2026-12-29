@@ -277,9 +277,15 @@ def test_saved_tensor_names_reads_the_single_file_and_the_shard_index(tmp_path):
     )
     assert builder._saved_tensor_names(str(tmp_path)) == ["llm.embed_tokens.weight", "tts.emb_text.weight"]
 
+    # The index wins over the single file, as for ``from_pretrained``, as long as its shard exists.
+    shard = tmp_path / "model-00001-of-00002.safetensors"
+    shard.write_bytes(b"")
     index = tmp_path / "model.safetensors.index.json"
-    index.write_text(json.dumps({"weight_map": {_TTS_TENSORS[0]: "model-00001-of-00002.safetensors"}}))
+    index.write_text(json.dumps({"weight_map": {_TTS_TENSORS[0]: shard.name}}))
     assert builder._saved_tensor_names(str(tmp_path)) == [_TTS_TENSORS[0]]
+    shard.unlink()
+    with pytest.raises(ValueError, match="shards missing"):
+        builder._saved_tensor_names(str(tmp_path))
 
 
 def test_checkpoint_is_complete_requires_the_tts_stage_only_for_the_talker_variant(tmp_path):
@@ -322,6 +328,11 @@ def test_saved_tensor_names_fails_closed_on_a_malformed_shard_index(tmp_path):
     with pytest.raises(ValueError, match="weight_map"):
         builder._saved_tensor_names(str(tmp_path))
     assert builder._checkpoint_is_complete(tmp_path, "talker") is False
+    for malformed in (b"[]", b"null"):
+        (tmp_path / "model.safetensors.index.json").write_bytes(malformed)
+        with pytest.raises(ValueError, match="JSON object"):
+            builder._saved_tensor_names(str(tmp_path))
+        assert builder._checkpoint_is_complete(tmp_path, "talker") is False
 
 
 def test_drop_stale_shard_layout_removes_only_the_sharded_files(tmp_path):
@@ -366,3 +377,22 @@ def test_talker_data_generator_publishes_each_split_by_rename(tmp_path, monkeypa
     monkeypatch.setattr(pd.DataFrame, "to_parquet", real_to_parquet)
     generator.build(tmp_path)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["train.parquet", "validation.parquet"]
+
+
+def test_talker_data_generator_writers_do_not_share_a_temporary(tmp_path, monkeypatch):
+    import pandas as pd
+
+    generator = _load_generator()
+    real_to_parquet = pd.DataFrame.to_parquet
+    temporaries = []
+
+    def recording_to_parquet(self, path, *args, **kwargs):
+        temporaries.append(Path(path))
+        return real_to_parquet(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", recording_to_parquet)
+    generator.build(tmp_path)
+    generator.build(tmp_path)
+    # Four writes, four distinct temporaries, none left behind.
+    assert len(temporaries) == 4 and len(set(temporaries)) == 4
+    assert not any(path.suffix == ".tmp" for path in tmp_path.iterdir())

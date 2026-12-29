@@ -28,6 +28,7 @@ talker on the whole generated assistant span when the chat template emits no
 
 import argparse
 import os
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -69,11 +70,17 @@ def build(output_dir: Path) -> None:
 
 
 def _write_split(frame: pd.DataFrame, path: Path) -> None:
-    # Publish by rename: an interrupted write must not leave a split under its final name, which
-    # the launcher's existence check would take for a finished build.
-    tmp_path = path.with_name(path.name + ".tmp")
-    frame.to_parquet(tmp_path, index=False)
-    os.replace(tmp_path, path)
+    # Publish by rename, from a per-writer temporary: an interrupted write must not leave a split
+    # under its final name, which the launcher's existence check would take for a finished build,
+    # and two runs sharing a data directory must not write each other's temporary.
+    handle, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    os.close(handle)
+    try:
+        frame.to_parquet(tmp_name, index=False)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
 
 
 def main() -> None:
