@@ -59,6 +59,8 @@ def test_misplaced_ci_imports(tmp_path: Path) -> None:
     # A comment mentioning the import is not an import; tests.special_e2e builders are fixtures.
     (utils / "test_clean_on_cpu.py").write_text(
         "# from tests.gpu_smoke import x\nfrom tests.special_e2e.build_tiny import build\n"
+        # A relative import that climbs past the package root cannot resolve; Python rejects it.
+        "from ...tests.gpu_smoke import main\n"
     )
     # The CI-test tier itself may import the smoke helpers it checks.
     (sanity / "test_selector_on_cpu.py").write_text("import tests.gpu_smoke\n")

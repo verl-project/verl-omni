@@ -53,7 +53,7 @@ def _imports_ci_package(tree: ast.AST, package: Sequence[str]) -> bool:
                 return True
         elif isinstance(node, ast.ImportFrom):
             up = node.level - 1 if node.level else 0
-            if up > len(package):
+            if node.level and up >= len(package):
                 continue
             # An absolute import does not extend the file's package; a relative one starts from it.
             base = package[: len(package) - up] if node.level else []
