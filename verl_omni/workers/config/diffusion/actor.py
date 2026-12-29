@@ -166,7 +166,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
         if self.strategy != "veomni":
             raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
         if self.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
+            raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
 
 
 @dataclass
