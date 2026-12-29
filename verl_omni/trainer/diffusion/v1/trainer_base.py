@@ -723,6 +723,54 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             self._step_sidecar = DiffusionStepSidecar()
         self._step_sidecar.record(batch_meta, data, algorithm)
 
+    def _prepare_composite_training_batch_meta(self, batch_meta: KVBatchMeta) -> KVBatchMeta:
+        if not self._is_composite:
+            return batch_meta
+        # Drop before converting so AR and DiT rows stay aligned for reward extract.
+        rollout = self.config.actor_rollout_ref.rollout
+        batch_meta = self._drop_incomplete_composite_groups(batch_meta, m=int(rollout.m), n=int(rollout.n))
+        if not batch_meta.keys:
+            raise ValueError(
+                "Composite training sampled no complete diffusion groups "
+                f"(expected rollout.m * rollout.n = {int(rollout.m) * int(rollout.n)} "
+                "rows per prompt). Enable trainer.v1.sampler.drop_incomplete_groups "
+                "so failure-tagged leftovers are refilled."
+            )
+        return batch_meta
+
+    def _populate_old_log_prob(
+        self,
+        data: DataProto,
+        metrics: dict,
+        timing_raw: dict,
+        bypass_recomputing_logprobs: bool,
+    ) -> DataProto:
+        if bypass_recomputing_logprobs:
+            apply_bypass_mode_to_diffusion_batch(data)
+            return data
+        if self.skip_old_log_prob:
+            return data
+
+        reused = self._proximal_anchor_rows(data)
+        if self.reuse_proximal_anchor:
+            metrics["actor/proximal_anchor_reused"] = 0.0 if reused is None else float(reused.mean())
+        if reused is None or not reused.all():
+            with marked_timer("old_log_prob", timing_raw, color="blue"):
+                old_log_prob = self._compute_old_log_prob(data if reused is None else data.select_idxs(~reused))
+                metrics.update(old_log_prob.meta_info.pop("metrics", {}))
+                if reused is not None:
+                    anchor = {}
+                    for key, value in old_log_prob.batch.items():
+                        anchor[key] = value.new_zeros((len(data), *value.shape[1:]))
+                        anchor[key][torch.from_numpy(~reused)] = value
+                    old_log_prob = DataProto.from_dict(tensors=anchor)
+                data = data.union(old_log_prob)
+            assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+        if reused is not None:
+            num_timesteps = data.batch["all_timesteps"].shape[1]
+            data.batch["reuse_proximal_anchor"] = torch.from_numpy(reused)[:, None].repeat(1, num_timesteps)
+        return data
+
     def _train_sampled_batch(
         self,
         metrics: dict,
@@ -732,17 +780,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         teacher_handle=None,
     ) -> KVBatchMeta:
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
-        if self._is_composite:
-            # Drop before converting so AR and DiT rows stay aligned for reward extract.
-            rollout = self.config.actor_rollout_ref.rollout
-            batch_meta = self._drop_incomplete_composite_groups(batch_meta, m=int(rollout.m), n=int(rollout.n))
-            if not batch_meta.keys:
-                raise ValueError(
-                    "Composite training sampled no complete diffusion groups "
-                    f"(expected rollout.m * rollout.n = {int(rollout.m) * int(rollout.n)} "
-                    "rows per prompt). Enable trainer.v1.sampler.drop_incomplete_groups "
-                    "so failure-tagged leftovers are refilled."
-                )
+        batch_meta = self._prepare_composite_training_batch_meta(batch_meta)
         if data is None:
             data = self._read_training_batch(batch_meta)
         if getattr(self, "_is_distillation", False):
@@ -768,27 +806,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         # Bypass mode: skip old_log_prob recompute (2 policies).
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
-        if bypass_recomputing_logprobs:
-            apply_bypass_mode_to_diffusion_batch(data)
-        elif not self.skip_old_log_prob:
-            reused = self._proximal_anchor_rows(data)
-            if self.reuse_proximal_anchor:
-                metrics["actor/proximal_anchor_reused"] = 0.0 if reused is None else float(reused.mean())
-            if reused is None or not reused.all():
-                with marked_timer("old_log_prob", timing_raw, color="blue"):
-                    old_log_prob = self._compute_old_log_prob(data if reused is None else data.select_idxs(~reused))
-                    metrics.update(old_log_prob.meta_info.pop("metrics", {}))
-                    if reused is not None:
-                        anchor = {}
-                        for key, value in old_log_prob.batch.items():
-                            anchor[key] = value.new_zeros((len(data), *value.shape[1:]))
-                            anchor[key][torch.from_numpy(~reused)] = value
-                        old_log_prob = DataProto.from_dict(tensors=anchor)
-                    data = data.union(old_log_prob)
-                assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
-            if reused is not None:
-                num_timesteps = data.batch["all_timesteps"].shape[1]
-                data.batch["reuse_proximal_anchor"] = torch.from_numpy(reused)[:, None].repeat(1, num_timesteps)
+        data = self._populate_old_log_prob(data, metrics, timing_raw, bypass_recomputing_logprobs)
 
         data = self._apply_rollout_correction(
             data,
