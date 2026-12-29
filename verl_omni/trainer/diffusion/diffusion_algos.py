@@ -195,6 +195,7 @@ class DiffusionAdvantageEstimator(str, Enum):
     """Advantage estimators specific to diffusion-based training."""
 
     FLOW_GRPO = "flow_grpo"
+    TEMPFLOW_GRPO = "tempflow_grpo"
     DANCE_GRPO = "dance_grpo"
 
 
@@ -316,6 +317,30 @@ def compute_flow_grpo_outcome_advantage(
     return scores, scores
 
 
+@register_diffusion_adv_est(
+    DiffusionAdvantageEstimator.TEMPFLOW_GRPO, trajectory_fields=("initial_seed", "all_timesteps")
+)
+@torch.no_grad()
+def tempflow_advantage(
+    sample_level_rewards: torch.Tensor,
+    index: np.ndarray,
+    initial_seed: np.ndarray | torch.Tensor,
+    all_timesteps: torch.Tensor,
+    config: Optional[DictConfig] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize rewards, shape (B, 1), among rows with the same prompt, initial seed and branching timestep."""
+    keys = zip(index, map(int, initial_seed), all_timesteps[:, 0].tolist(), strict=True)
+    groups = defaultdict(list)
+    for row, key in enumerate(keys):
+        groups[key].append(row)
+    advantages = torch.zeros_like(sample_level_rewards)
+    for rows in groups.values():
+        rewards = sample_level_rewards[rows]
+        std, mean = torch.std_mean(rewards, correction=0)
+        advantages[rows] = (rewards - mean) / (std + 1e-4)
+    return advantages, advantages
+
+
 @register_diffusion_loss("flow_grpo")
 @register_diffusion_loss("dance_grpo")
 class FlowGRPOLoss(DiffusionLossFn):
@@ -412,6 +437,14 @@ class FlowGRPOLoss(DiffusionLossFn):
             defer_metrics=tu.get_non_tensor_data(data, "defer_diffusion_metrics", default=False),
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
+
+
+@register_diffusion_loss("tempflow_grpo")
+class TempFlowLoss(FlowGRPOLoss):
+    """FlowGRPO objective with the adapter's timestep weights on the clipped policy term, never on KL."""
+
+    required_data_keys = (*FlowGRPOLoss.required_data_keys, "rollout_is_weights")
+    uses_seed_groups = True
 
 
 @register_diffusion_loss("flow_dppo")

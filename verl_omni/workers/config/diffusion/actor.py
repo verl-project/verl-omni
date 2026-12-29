@@ -69,6 +69,7 @@ class DiffusionLossConfig(BaseConfig):
         """Validate diffusion loss configuration."""
         valid_modes = [
             "flow_grpo",
+            "tempflow_grpo",
             "flow_dppo",
             "grpo_guard",
             "diffusion_nft",

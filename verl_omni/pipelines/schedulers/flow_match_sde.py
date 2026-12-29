@@ -51,6 +51,10 @@ class FlowMatchSDEDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
     and diffusers v0.37 branch.
     """
 
+    def diffusion_coefficient(self, sigma: torch.Tensor, noise_level: float | torch.Tensor) -> torch.Tensor:
+        """Return the SDE diffusion coefficient, using the second schedule value at the singular endpoint."""
+        return torch.sqrt(sigma / (1 - torch.where(sigma == 1, self.sigmas[1], sigma))) * noise_level
+
     def step(
         self,
         model_output: torch.FloatTensor,
@@ -208,11 +212,10 @@ class FlowMatchSDEDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
                 sigma = self.sigmas[sigma_idx].view(-1, *([1] * (len(sample.shape) - 1)))
                 sigma_prev = self.sigmas[sigma_idx + 1].view(-1, *([1] * (len(sample.shape) - 1)))
 
-            sigma_max = self.sigmas[1]
             dt = sigma_prev - sigma
 
         if sde_type == "sde":
-            std_dev_t = torch.sqrt(sigma / (1 - torch.where(sigma == 1, sigma_max, sigma))) * noise_level
+            std_dev_t = self.diffusion_coefficient(sigma, noise_level)
 
             prev_sample_mean = (
                 sample * (1 + std_dev_t**2 / (2 * sigma) * dt)
