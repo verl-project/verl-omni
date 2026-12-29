@@ -12,4 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""BF16 actor for Vidu S3 Editing Mini."""
+from .diffusers_training_adapter import ViduS3EditingNFT
+
+__all__ = ["ViduS3EditingNFT"]
+
+try:
+    from .vllm_omni_rollout_adapter import ViduS3EditingNFTPipeline as ViduS3EditingNFTPipeline
+except ModuleNotFoundError as error:
+    if error.name != "vllm_omni.diffusion.models.vidu_s3":
+        raise
+else:
+    __all__.append("ViduS3EditingNFTPipeline")

@@ -498,3 +498,7 @@ HunyuanImage-3.0 (MixGRPO / SRPO) appears on the project README as Planned or
 WIP and does not yet have a ready-to-run recipe, so it is omitted from the
 catalogue above. Qwen3-TTS DPO and GSPO remain WIP; its ready-to-run GRPO recipe
 is listed above.
+
+### Vidu S3 Editing Mini
+
+The [Editing Mini DiffusionNFT recipe](../../examples/diffusionnft_trainer/vidu_s3/README.md) accepts a source video, an edit instruction and one or two reference images. It trains BF16 LoRA adapters with FSDP2 and uses VideoAlign to score the backbone previews.

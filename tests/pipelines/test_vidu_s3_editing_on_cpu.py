@@ -103,8 +103,8 @@ def test_editing_replays_euler_inputs_through_eviction(editing_snapshot):
     probe = Path(__file__).resolve().parents[2] / "tools/consistency_checking/vidu_s3_editing_parity.py"
     report = runpy.run_path(str(probe))["run_parity"](editing_snapshot, "cpu")
     assert report["source_cache_hits"] == report["chunks"] == 9
-    assert {row["chunk"] for row in report["velocity"]} == {0, 1, 6, 7, 8}
-    assert len(report["velocity"]) == 10
+    assert {row["chunk"] for row in report["velocity"]} == set(range(9))
+    assert len(report["velocity"]) == 18
     assert all(row["max_abs"] == 0 for row in report["velocity"])
     assert len(report["lora_b_grad_max"]) == 3
 

@@ -199,6 +199,13 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
+    <td><a href="examples/diffusionnft_trainer/vidu_s3/README.md">Vidu S3 Editing Mini</a></td>
+    <td>Video diffusion</td>
+    <td>Video + text + reference images → video</td>
+    <td>DiffusionNFT (LoRA)</td>
+    <td>Ascend A3 development recipe</td>
+  </tr>
+  <tr>
     <td><a href="examples/dancegrpo_trainer/flux1/README.md">FLUX.1-dev</a></td>
     <td>Diffusion generator</td>
     <td>Text → Image</td>
@@ -337,4 +344,3 @@ If you find the project helpful, please cite and star ⭐
   urldate      = {2026-04-28}
 }
 ```
-

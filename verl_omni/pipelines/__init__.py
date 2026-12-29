@@ -74,6 +74,7 @@ from .sd3_dgpo import *  # noqa: F401, F403
 from .sd3_dpo import *  # noqa: F401, F403
 from .sd3_flow_grpo import *  # noqa: F401, F403
 from .sd3_tdm import *  # noqa: F401, F403
+from .vidu_s3_diffusion_nft import *  # noqa: F401, F403
 from .wan22_dance_grpo import *  # noqa: F401, F403
 
 __all__ = list(qwen3_omni.__all__)
@@ -107,3 +108,4 @@ __all__ += list(flux_dance_grpo.__all__)
 __all__ += list(diffusers_generic.__all__)
 __all__ += list(sd3_tdm.__all__)
 __all__ += ["vidu_s3_diffusion_nft"]
+__all__ += list(vidu_s3_diffusion_nft.__all__)

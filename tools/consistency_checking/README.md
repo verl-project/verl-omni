@@ -69,5 +69,5 @@ python tools/consistency_checking/vidu_s3_editing_parity.py \
 
 The probe uses synthetic 2×2 latent grids and a masked prompt. It replays the
 inputs to the last Euler step of earlier chunks, checks source KV reuse, and
-compares actor velocities at five positions before and after the first eviction.
+compares both actor velocities for every chunk before and after the first eviction.
 It does not run the VAE, score videos or update the model.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Differentiable velocity prediction for one causally conditioned Vidu S3 Editing Mini chunk."""
+"""Differentiable velocity prediction for Vidu S3 Editing Mini clips."""
 
 from pathlib import Path
 
@@ -80,6 +80,34 @@ class ViduS3EditingActor(ViduS3DenseBackbone, NonDiffusersModelBase):
             raise ValueError("prompt length exceeds the checkpoint's caption capacity or is empty")
         return self.c_embed(prompt.to(device=device, dtype=self.dtype))
 
+    def _validate_clip(
+        self,
+        noisy_latent: Tensor,
+        source_latents: Tensor,
+        reference_latents: tuple[Tensor, ...],
+        prefix_last_step_inputs: Tensor,
+    ) -> int:
+        """Return the number of chunks implied by the rollout history."""
+        if noisy_latent.ndim != 5 or noisy_latent.shape[:2] != (1, self.patch_embed[0].in_features):
+            raise ValueError("noisy_latent must contain a [1,C,F,H,W] clip")
+        _, channels, frames, h, w = noisy_latent.shape
+
+        def valid_video(x):
+            return x.ndim == 5 and x.shape[:2] == (1, channels) and x.shape[-2:] == (h, w)
+
+        if not valid_video(prefix_last_step_inputs) or not valid_video(source_latents):
+            raise ValueError("prefix and source latents must match target channels and spatial shape")
+        chunks = prefix_last_step_inputs.shape[2] + 1
+        if frames not in (1, chunks):
+            raise ValueError("Supply the final target alone or one target for every chunk in the clip")
+        if source_latents.shape[2] not in (1, chunks):
+            raise ValueError("supply one source frame or one for each prefix and target chunk")
+        if not 1 <= len(reference_latents) <= 2 or any(
+            x.ndim != 5 or x.shape[:3] != (1, channels, 1) for x in reference_latents
+        ):
+            raise ValueError("Editing needs one or two [1,C,1,H,W] references")
+        return chunks
+
     def forward(
         self,
         *,
@@ -91,23 +119,9 @@ class ViduS3EditingActor(ViduS3DenseBackbone, NonDiffusersModelBase):
         prefix_last_step_inputs: Tensor,
         prompt_mask: Tensor | None = None,
     ) -> Tensor:
-        """Return float32 velocity [1,C,1,H,W]; prefix entries are the inputs to rollout's final Euler step."""
-        if noisy_latent.ndim != 5 or noisy_latent.shape[:3] != (1, self.patch_embed[0].in_features, 1):
-            raise ValueError("noisy_latent must contain one [1,C,1,H,W] chunk")
-        _, channels, _, h, w = noisy_latent.shape
-
-        def valid_video(x):
-            return x.ndim == 5 and x.shape[:2] == (1, channels) and x.shape[-2:] == (h, w)
-
-        if not valid_video(prefix_last_step_inputs) or not valid_video(source_latents):
-            raise ValueError("prefix and source latents must match target channels and spatial shape")
-        chunks = prefix_last_step_inputs.shape[2] + 1
-        if source_latents.shape[2] not in (1, chunks):
-            raise ValueError("supply one source frame or one for each prefix and target chunk")
-        if not 1 <= len(reference_latents) <= 2 or any(
-            x.ndim != 5 or x.shape[:3] != (1, channels, 1) for x in reference_latents
-        ):
-            raise ValueError("Editing needs one or two [1,C,1,H,W] references")
+        """Predict float32 [1,C,F,H,W] velocities for a whole clip or just its final chunk."""
+        chunks = self._validate_clip(noisy_latent, source_latents, reference_latents, prefix_last_step_inputs)
+        _, channels, frames, h, w = noisy_latent.shape
         device = self.patch_embed[0].weight.device
 
         def tokens(x):
@@ -115,7 +129,7 @@ class ViduS3EditingActor(ViduS3DenseBackbone, NonDiffusersModelBase):
 
         caption = self._embed_prompt(prompt, prompt_mask, device)
         if timestep.numel() != 1:
-            raise ValueError("one scalar timestep is required for the target chunk")
+            raise ValueError("one scalar timestep is required per clip")
         zero = self.timestep_embed(torch.zeros(1, device=device, dtype=self.dtype))
         time = self.timestep_embed(timestep.reshape(1).to(device=device, dtype=self.dtype))
         head_dim = self.patch_embed[0].out_features // self.num_heads
@@ -134,19 +148,11 @@ class ViduS3EditingActor(ViduS3DenseBackbone, NonDiffusersModelBase):
         history = []
         source_segment = temporal_rotary(1, 1, head_dim, device, mode="pow", dtype=self.dtype)
         prefix_time = self.timestep_embed(time.new_tensor([self.timesteps[1]])) if chunks > 1 else None
-        for i in range(chunks):
-            is_target = i == chunks - 1
-            latent = noisy_latent[0, :, 0] if is_target else prefix_last_step_inputs[0, :, i]
-            # Rollout samples the target in token-major order, unlike the source and single reference.
+        scale = 1 + self.final_layer.adaln_modulation(time)
+        velocities = []
+
+        def run_chunk(latent, source, pos, embedding, sink):
             hidden = self.patch_embed(tokens(latent).contiguous())
-            source = self.patch_embed(tokens(source_latents[0, :, 0 if source_latents.shape[2] == 1 else i]))
-            sinks = min(self.sink_chunks, len(history))
-            pos = EditingPositions(
-                video_rotary([(1, h, w)], len(history), head_dim, device, mode="pow"),
-                video_rotary([(len(history) - sinks, h, w)], sinks, head_dim, device, mode="pow"),
-                source_segment,
-                sinks,
-            )
             current = []
             for j, block in enumerate(self.vidu_blocks):
                 hidden, source, kv, _ = self._checkpointed_call(
@@ -158,15 +164,32 @@ class ViduS3EditingActor(ViduS3DenseBackbone, NonDiffusersModelBase):
                     conditions[j],
                     [past[j] for past in history],
                     pos,
-                    time if is_target else prefix_time,
+                    embedding,
                     zero,
-                    i < self.sink_chunks,
+                    sink,
                 )
                 current.append(kv)
-            if not is_target:
+            return hidden, current
+
+        for i in range(chunks):
+            source = self.patch_embed(tokens(source_latents[0, :, 0 if source_latents.shape[2] == 1 else i]))
+            sinks = min(self.sink_chunks, len(history))
+            pos = EditingPositions(
+                video_rotary([(1, h, w)], len(history), head_dim, device, mode="pow"),
+                video_rotary([(len(history) - sinks, h, w)], sinks, head_dim, device, mode="pow"),
+                source_segment,
+                sinks,
+            )
+            sink = i < self.sink_chunks
+            if frames == chunks or i == chunks - 1:
+                target = noisy_latent[0, :, i if frames == chunks else 0]
+                hidden, _ = run_chunk(target, source, pos, time, sink)
+                velocity = self.final_layer.linear(self.final_layer.norm(hidden) * scale).float()
+                velocities.append(velocity.T.reshape(1, channels, 1, h, w))
+            if i + 1 < chunks:
+                # Only the rollout's final Euler input may extend the differentiable history.
+                _, current = run_chunk(prefix_last_step_inputs[0, :, i], source, pos, prefix_time, sink)
                 history.append(current)
                 if len(history) > self.sink_chunks + self.window_chunks:
                     history = history[: self.sink_chunks] + history[-self.window_chunks :]
-        scale = 1 + self.final_layer.adaln_modulation(time)
-        velocity = self.final_layer.linear(self.final_layer.norm(hidden) * scale).float()
-        return velocity.T.reshape(1, channels, 1, h, w).contiguous()
+        return torch.cat(velocities, dim=2).contiguous()

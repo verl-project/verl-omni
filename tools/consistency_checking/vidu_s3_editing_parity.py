@@ -101,20 +101,21 @@ def run_parity(root: Path, device: str) -> dict:
     actor.add_adapter(LoraConfig(r=2, lora_alpha=2, target_modules=["x_qkv", "timestep_embed.linear1"]))
     prefix = torch.cat([records[2 * i + 1][1] for i in range(n)], dim=2)
     metrics = []
-    for i in sorted({0, 1, n - 3, n - 2, n - 1}):
-        for j in (0, 1):
-            step, noisy, expected = records[2 * i + j]
-            kwargs = dict(
-                noisy_latent=noisy,
-                timestep=torch.tensor(actor.timesteps[step]),
-                source_latents=source[:, :, : i + 1],
-                reference_latents=refs,
-                prompt=prompt,
-                prompt_mask=mask,
-                prefix_last_step_inputs=prefix[:, :, :i],
-            )
-            with torch.no_grad():
-                predicted = actor(**kwargs).cpu()
+    for j in (0, 1):
+        level = records[j::2]
+        kwargs = dict(
+            noisy_latent=torch.cat([record[1] for record in level], dim=2),
+            timestep=torch.tensor(actor.timesteps[level[0][0]]),
+            source_latents=source,
+            reference_latents=refs,
+            prompt=prompt,
+            prompt_mask=mask,
+            prefix_last_step_inputs=prefix[:, :, :-1],
+        )
+        with torch.no_grad():
+            clip = actor(**kwargs).cpu()
+        for i, (step, _, expected) in enumerate(level):
+            predicted = clip[:, :, i : i + 1]
             delta = (predicted - expected).abs()
             rel_rmse = (delta.square().mean() / expected.square().mean().clamp_min(1e-12)).sqrt().item()
             metrics.append(dict(chunk=i, step=step, max_abs=delta.max().item(), relative_rmse=rel_rmse))
