@@ -149,6 +149,41 @@ def test_interruption_axis_anchors_the_yield_latency_to_the_speech_onset():
     assert talks_over["duplex_yield_latency_s"] == pytest.approx(3.5)
 
 
+def test_silent_before_the_onset_after_speaking_earlier_is_a_prompt_yield():
+    # The policy spoke from t=0 and was already silent when the interruption began:
+    # it had the floor, so the silent unit at the onset scores a prompt yield.
+    result = _score("interruption", [True, False, False, True])
+    assert result["score"] == 0.0
+    assert result["duplex_yield_latency_s"] == pytest.approx(0.0)
+
+
+def test_invalid_timing_overrides_are_rejected_before_scoring():
+    replay = _replay("turn", [False, False, False, True])
+    for kwargs in (
+        {"turn_full_credit_band_s": float("nan")},
+        {"turn_deadline_s": float("nan")},
+        {"turn_early_band_s": float("nan")},
+        {"turn_early_band_s": -0.5},
+        {"turn_full_credit_band_s": -1.0},
+        {"turn_deadline_s": -2.0},
+        {"yield_full_credit_band_s": float("nan")},
+        {"yield_deadline_s": float("inf")},
+        {"yield_full_credit_band_s": -1.0},
+        {"turn_full_credit_band_s": 4.0, "turn_deadline_s": 3.0},  # band past the deadline
+        {"yield_full_credit_band_s": 5.0, "yield_deadline_s": 3.0},
+    ):
+        with pytest.raises(ValueError, match="override"):
+            compute_score_duplex_turn_taking("fixture-corpus", "", "", extra_info={"duplex_replay": replay}, **kwargs)
+
+
+def test_a_zero_width_credit_band_override_still_scores():
+    # band == deadline: inside the band earns full credit, past it saturates.
+    past = _score("interruption", [True, True, True, True, False], yield_full_credit_band_s=1.0, yield_deadline_s=1.0)
+    assert past["score"] == -1.0  # the 2 s latency is past the deadline
+    on_band = _score("interruption", [True, True, False], yield_full_credit_band_s=1.0, yield_deadline_s=1.0)
+    assert on_band["score"] == 0.0  # the 1 s latency is inside the band
+
+
 def test_interruption_axis_floors_a_policy_that_was_not_speaking_at_the_onset():
     # Never spoke, or first speaks strictly after the onset: not interrupted.
     silent = _score("interruption", [False, False, False, False])

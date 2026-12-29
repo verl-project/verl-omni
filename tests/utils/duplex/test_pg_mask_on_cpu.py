@@ -140,6 +140,27 @@ def test_compressed_emission_clock_does_not_move_the_gate():
     assert compressed.unit_layouts[4].time_s == pytest.approx(0.08)
 
 
+def test_embedding_count_boundaries_do_not_drift_into_the_window():
+    # 3200-sample units pool to two embeddings at ten per second: 0.2 s per unit.
+    # Float-accumulated unit ends drift (0.2 + 0.2 + 0.2 -> 0.6000000000000001) and
+    # pushed the third unit, ending exactly at 0.6, into the [0.6, 0.8) window.
+    units = [listen_unit(emission_ns=(index + 1) * _UNIT_NS) for index in range(5)]
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(0.6, 0.8)),
+        record_set_wires=[record_set_wire(units=units)],
+        client_audio_chunks=[np.full(3200, 0.1, dtype=np.float32) for _ in range(5)],
+    )
+    replay = build_replay(trajectory, FakeDuplexLayout(), pg_tokens="all")
+    third, fourth = replay.unit_layouts[2], replay.unit_layouts[3]
+    assert third.audio_end_s == 0.6  # exact: accumulated as 6 embeddings / 10 per second
+    assert fourth.audio_start_s == 0.6
+    assert all(replay.pg_mask[position] == 0 for position in third.action_positions)
+    assert [replay.pg_mask[position] for position in fourth.action_positions] == [1]
+    assert sum(replay.pg_mask) == 1
+
+
 def test_control_mode_keeps_only_decision_tokens():
     units = [
         listen_unit(emission_ns=_UNIT_NS),

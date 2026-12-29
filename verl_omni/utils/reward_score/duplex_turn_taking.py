@@ -69,6 +69,33 @@ def _linear_penalty(latency_s: float, full_credit_band_s: float, deadline_s: flo
     return -(latency_s - full_credit_band_s) / (deadline_s - full_credit_band_s)
 
 
+def _validated_seconds(name: str, value: float) -> None:
+    """Reject a NaN, infinite, or negative seconds override before any episode is scored.
+
+    A NaN override would otherwise reach the arithmetic and return NaN rewards.
+    """
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"duplex turn-taking reward override {name} must be a finite, non-negative number of seconds, got {value!r}"
+        )
+
+
+def _validated_band_and_deadline(label: str, band_s: float, deadline_s: float) -> None:
+    """Reject an inverted band/deadline pair before any episode is scored.
+
+    A band past the deadline would hand full credit to the latest yields and
+    takes. A zero-width band (``band == deadline``) is a documented, valid
+    override.
+    """
+    _validated_seconds(f"{label} full-credit band", band_s)
+    _validated_seconds(f"{label} deadline", deadline_s)
+    if band_s > deadline_s:
+        raise ValueError(
+            f"duplex turn-taking reward overrides conflict: the {label} full-credit band ({band_s!r}s) must not "
+            f"exceed its deadline ({deadline_s!r}s), or late yields and takes earn full credit"
+        )
+
+
 def _turn_take_penalty(latency_s: float, early_band_s: float, full_credit_band_s: float, deadline_s: float) -> float:
     """Penalty for the signed delay from the turn end to the first speak.
 
@@ -134,6 +161,11 @@ def compute_score_duplex_turn_taking(
     turn_deadline = float(kwargs.get("turn_deadline_s", TURN_DEADLINE_S))
     yield_band = float(kwargs.get("yield_full_credit_band_s", YIELD_FULL_CREDIT_BAND_S))
     yield_deadline = float(kwargs.get("yield_deadline_s", YIELD_DEADLINE_S))
+    # Both axis windows validate their overrides at the entry, before any
+    # episode is scored.
+    _validated_seconds("turn early band", turn_early_band)
+    _validated_band_and_deadline("turn", turn_band, turn_deadline)
+    _validated_band_and_deadline("yield", yield_band, yield_deadline)
 
     metrics: dict[str, Any] = {"duplex_axis": event.axis, "duplex_num_units": len(layouts)}
     # Rewards and the pacing check share the audio clock. ``time_s`` stays the

@@ -136,6 +136,10 @@ def test_interruption_yield_latency_is_onset_anchored_with_a_silence_floor():
     assert interruption_yield_latency(event, speaking_times=[2.0, 3.0], silent_times=[0.0, 1.0, 4.0]) == pytest.approx(
         2.0
     )
+    # Spoke earlier, already silent before the onset: qualified (it had the floor),
+    # and the first silent decision at or after the onset measures the latency —
+    # here zero, the silent unit at 2.0 s.
+    assert interruption_yield_latency(event, speaking_times=[0.0], silent_times=[1.0, 2.0]) == pytest.approx(0.0)
 
 
 def test_duplicate_ngram_share_flags_repetition():
@@ -200,5 +204,20 @@ def test_layout_audio_intervals_requires_an_explicit_interval_on_every_layout():
         layout_audio_intervals([{"time_s": 0.0}])
     with pytest.raises(ValueError, match="explicit audio interval"):
         layout_audio_intervals([*explicit[:1], {"time_s": 1.0, "audio_start_s": 1.0}])
-    with pytest.raises(ValueError, match="must be non-empty"):
+    with pytest.raises(ValueError, match="finite, non-negative endpoints with start < end"):
         layout_audio_intervals([{"time_s": 0.0, "audio_start_s": 1.0, "audio_end_s": 1.0}])
+
+
+def test_layout_audio_intervals_reject_unmeasurable_intervals_but_allow_gaps():
+    # A gap between units is fine; a NaN or inf endpoint would slip past the
+    # ordering check and score the episode as NaN.
+    gapped = [{"audio_start_s": 0.0, "audio_end_s": 1.0}, {"audio_start_s": 5.0, "audio_end_s": 6.0}]
+    assert layout_audio_intervals(gapped) == [(0.0, 1.0), (5.0, 6.0)]
+    for bad in (
+        {"audio_start_s": float("nan"), "audio_end_s": 3.0},
+        {"audio_start_s": 0.0, "audio_end_s": float("nan")},
+        {"audio_start_s": 0.0, "audio_end_s": float("inf")},
+        {"audio_start_s": -0.5, "audio_end_s": 1.0},
+    ):
+        with pytest.raises(ValueError, match="finite, non-negative"):
+            layout_audio_intervals([bad])

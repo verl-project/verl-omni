@@ -230,6 +230,44 @@ def test_interruption_lead_in_is_split_from_the_clip(user_track, tmp_path):
     assert [chunk["is_speech"] for chunk in episode["inject_clip_chunks"]] == [True, False]
 
 
+def test_tracks_are_cached_per_requested_sample_rate(user_track, tmp_path, monkeypatch):
+    # One path at two rates is two waveforms: a 16 kHz row must not hand the
+    # 24 kHz row its array, which the 24 kHz indices would slice into the
+    # wrong audio.
+    import verl_omni.utils.duplex.episode_dataset as episode_dataset_module
+
+    calls: list[tuple[str, int]] = []
+
+    def fake_load(reference: str, sample_rate: int) -> np.ndarray:
+        calls.append((reference, sample_rate))
+        return np.full(sample_rate * 10, float(sample_rate), dtype=np.float32)
+
+    monkeypatch.setattr(episode_dataset_module, "_load_user_track", fake_load)
+    rows = [
+        _row(_spec(user_track, AXIS_TURN), []),
+        _row(_spec(user_track, AXIS_PAUSE, sample_rate_hz=24000, unit_samples=24000), []),
+    ]
+    dataset = DuplexEpisodeDataset([_parquet(tmp_path, rows)])
+    sixteen_k = dataset[0]["duplex_episode"]["chunks"][0]["pcm"]
+    twenty_four_k = dataset[1]["duplex_episode"]["chunks"][0]["pcm"]
+    assert calls == [(user_track[0], 16000), (user_track[0], 24000)]  # one load per rate
+    assert sixteen_k[0] == pytest.approx(16000.0)
+    assert twenty_four_k[0] == pytest.approx(24000.0)
+    assert set(dataset._waveform_cache) == {(user_track[0], 16000), (user_track[0], 24000)}
+
+
+def test_a_non_finite_tail_silence_is_refused(user_track, tmp_path):
+    # A hand-edited parquet would otherwise reach the driver with a non-finite tail.
+    # inf survives the parquet round-trip; nan degrades to a null field there and is
+    # caught by the missing-framing check.
+    spec = _spec(user_track, AXIS_TURN, tail_silence_s=float("inf"))
+    with pytest.raises(ValueError, match="tail silence finite and non-negative"):
+        DuplexEpisodeDataset([_parquet(tmp_path, [_row(spec, [])], "bad-inf.parquet")])
+    spec = _spec(user_track, AXIS_TURN, tail_silence_s=float("nan"))
+    with pytest.raises(ValueError, match="carries no tail_silence_s"):
+        DuplexEpisodeDataset([_parquet(tmp_path, [_row(spec, [])], "bad-nan.parquet")])
+
+
 def test_dataset_refuses_a_row_the_build_left_unstamped(user_track, tmp_path):
     unstamped = DuplexEpisodeSpec(
         episode_id="dd-turn-0001",

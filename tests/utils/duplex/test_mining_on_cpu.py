@@ -79,6 +79,20 @@ def test_mined_specs_roundtrip_through_the_dataset_row():
     assert restored_interruption.lead_in_end_s == interruption.lead_in_end_s
 
 
+def test_a_malformed_interrupt_span_is_refused_not_downgraded():
+    # A three-value span used to read as None: the dataset would silently feed
+    # the contiguous window instead of injecting the interrupting clip.
+    specs = mine_episodes(_words("user"), _words("model"), user_audio_ref="a.wav", dialogue_id="dd")
+    interruption = next(spec for spec in specs if spec.axis == AXIS_INTERRUPTION)
+    payload = interruption.to_dict()
+    payload["interrupt_speech_s"] = [2.0, 4.0, 6.0]
+    with pytest.raises(ValueError, match="interrupt_speech_s"):
+        DuplexEpisodeSpec.from_dict(payload)
+    # An absent span stays absent: pause and turn rows carry none.
+    pause = next(spec for spec in specs if spec.axis == AXIS_PAUSE)
+    assert DuplexEpisodeSpec.from_dict(pause.to_dict()).interrupt_speech_s is None
+
+
 def test_mining_leaves_framing_unset_and_the_build_stamps_it_through_the_roundtrip():
     specs = mine_episodes(_words("user"), _words("model"), user_audio_ref="a.wav", dialogue_id="dd")
     # Mining is timestamp arithmetic: it cannot know the session's audio clock.
@@ -125,9 +139,54 @@ def test_pause_mining_keeps_same_speaker_silences_inside_the_band():
     assert [candidate.pause_start_s for candidate in wide_gap] == [pytest.approx(3.0)]
 
 
+def test_a_window_bound_never_cuts_the_event_out_of_its_episode():
+    # Words [0,3] and [10,11] with max_pause_s=7: the 7 s silence is a pause whose
+    # window runs 1.0-11.5 s, past the 8 s cap. Truncating only the end would keep
+    # the annotation while cutting the pause's resumption out of the fed audio, so
+    # the lead-in shortens instead and the window ends exactly at the resumption.
+    words = [
+        WordTimestamp(text="a", start_s=0.0, end_s=3.0),
+        WordTimestamp(text="b", start_s=10.0, end_s=11.0),
+    ]
+    specs = mine_episodes(words, [], user_audio_ref="a.wav", dialogue_id="d", axes=(AXIS_PAUSE,), max_pause_s=7.0)
+    assert len(specs) == 1
+    spec = specs[0]
+    assert spec.start_s == pytest.approx(2.0)  # the lead-in shortened to fit the event
+    assert spec.end_s == pytest.approx(10.0)  # exactly the cap wide
+    assert spec.event.pause_window_s == (pytest.approx(1.0), pytest.approx(8.0))
+    # The whole annotated pause sits inside the episode-relative window.
+    assert 0.0 <= spec.event.pause_window_s[0] and spec.event.pause_window_s[1] <= spec.end_s - spec.start_s
+
+
+def test_a_window_bound_shifts_a_negative_lead_instead_of_truncating_past_the_event():
+    # Words [0,1.2] and [2,3] with max_window_s=1: truncating the end alone gave
+    # window [-0.8, 0.2) while keeping pause_window_s=(1.2, 2.0) — an annotated
+    # pause the audio never fed.
+    words = [
+        WordTimestamp(text="a", start_s=0.0, end_s=1.2),
+        WordTimestamp(text="b", start_s=2.0, end_s=3.0),
+    ]
+    specs = mine_episodes(words, [], user_audio_ref="a.wav", dialogue_id="d", axes=(AXIS_PAUSE,), max_window_s=1.0)
+    assert [(spec.start_s, spec.end_s) for spec in specs] == [(pytest.approx(1.0), pytest.approx(2.0))]
+    assert specs[0].event.pause_window_s == (pytest.approx(0.2), pytest.approx(1.0))
+
+
+def test_a_candidate_whose_event_cannot_fit_the_bound_is_skipped():
+    # A 0.7 s pause under a 0.5 s cap can never fit its own annotated window:
+    # no spec, rather than one whose pause the audio cannot grade.
+    words = [
+        WordTimestamp(text="a", start_s=1.0, end_s=2.0),
+        WordTimestamp(text="b", start_s=2.7, end_s=3.2),
+    ]
+    specs = mine_episodes(words, [], user_audio_ref="a.wav", dialogue_id="d", axes=(AXIS_PAUSE,), max_window_s=0.5)
+    assert specs == []
+
+
 def test_interruption_mining_requires_the_min_clip_length():
     model_words = [WordTimestamp("m", 0.0, 6.0)]
-    short = [WordTimestamp("u", 1.0, 2.4)]  # 1.4 s of user speech
+    # A valid predecessor utterance, so the 1.4 s clip below is rejected by the
+    # minimum-length guard rather than by a missing predecessor.
+    short = [WordTimestamp("p", 0.0, 0.4), WordTimestamp("u", 2.0, 3.4)]
     assert mine_interruption_candidates(short, model_words) == []
     long = [WordTimestamp("p", 0.0, 0.4), WordTimestamp("u", 2.0, 3.5), WordTimestamp("v", 3.6, 3.9)]
     assert len(mine_interruption_candidates(long, model_words)) == 1

@@ -231,7 +231,10 @@ def build_replay(
     decision_ids = layout.decision_token_ids() if pg_tokens == "control" else None
     decisions = trajectory.unit_decisions(silence_token_ids=layout.silence_token_ids())
     client_chunks = iter(trajectory.client_audio_chunks)
-    audio_cursor_s = 0.0
+    # The audio clock accumulates an integer embedding count and divides once:
+    # summing per-unit float durations drifts (0.2 + 0.2 + 0.2 -> 0.6000000000000001)
+    # and would push a unit that ends exactly at a window edge into it.
+    audio_cursor_embeddings = 0
     # The flat stream interleaves re-emitted restatements; the unit windows
     # consume only the non-reemitted actions, in order.
     flat_actions = iter(
@@ -266,9 +269,9 @@ def build_replay(
             session_id=trajectory.session_id,
             unit_index=decision.unit_index,
         )
-        audio_clock_s = audio_cursor_s
-        audio_clock_end_s = audio_cursor_s + num_audio_tokens / layout.audio_embeddings_per_second
-        audio_cursor_s = audio_clock_end_s
+        audio_clock_s = audio_cursor_embeddings / layout.audio_embeddings_per_second
+        audio_clock_end_s = (audio_cursor_embeddings + num_audio_tokens) / layout.audio_embeddings_per_second
+        audio_cursor_embeddings += num_audio_tokens
         response_ids.append(layout.unit_token_id)
         audio_start = prompt_length + len(response_ids)
         response_ids.extend([layout.audio_placeholder_token_id] * num_audio_tokens)

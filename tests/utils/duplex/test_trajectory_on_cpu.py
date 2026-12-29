@@ -380,6 +380,27 @@ def test_audio_intervals_follow_the_audio_geometry_in_decision_order():
     assert faster == [(0.0, 0.5), (0.5, 1.0), (1.0, 1.5), (1.5, 2.0), (2.0, 2.5)]
 
 
+def test_audio_interval_boundaries_accumulate_embedding_counts_not_float_durations():
+    # 3200-sample chunks pool to two embeddings at ten per second: 0.2 s per unit.
+    # Summing the per-unit float durations drifts (0.2 + 0.2 + 0.2 -> 0.6000000000000001)
+    # and would push a unit that ends exactly at 0.6 into a [0.6, ...) window.
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=_pause_event(),
+        record_set_wires=listening_then_speaking_wires(speak_units=3),
+        client_audio_chunks=_chunks(5, samples=3200),
+    )
+    intervals = trajectory_audio_intervals(
+        trajectory,
+        unit_samples=16000,
+        audio_tokens_for_samples=_tokens_for_samples,
+        audio_embeddings_per_second=10.0,
+    )
+    assert intervals == [(0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1.0)]
+    assert intervals[2][1] == 0.6  # exactly on the edge, not 0.6000000000000001
+
+
 def test_audio_intervals_size_units_by_their_fed_chunk_and_skip_reemit_rows():
     trajectory = DuplexTrajectory.assemble(
         session_id="duplex-abc",

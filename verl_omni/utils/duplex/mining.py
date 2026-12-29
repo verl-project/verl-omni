@@ -155,7 +155,12 @@ class DuplexEpisodeSpec:
             if value is None:
                 return None
             values = list(value)
-            return (float(values[0]), float(values[1])) if len(values) == 2 else None
+            if len(values) != 2:
+                raise ValueError(
+                    f"duplex episode spec {payload.get('episode_id')!r}: interrupt_speech_s must be a "
+                    f"[start, end] pair, got {value!r}"
+                )
+            return (float(values[0]), float(values[1]))
 
         def _optional(key: str, cast: type) -> Any:
             value = payload.get(key)
@@ -348,6 +353,13 @@ def _episode_relative(anchor_s: float | None, offset_s: float) -> float | None:
     return None if anchor_s is None else anchor_s - offset_s
 
 
+def _candidate_event_span_s(candidate: _SegmentCandidate) -> tuple[float, float]:
+    """The corpus-absolute span an episode must retain: the annotated event, not the context around it."""
+    if candidate.axis == AXIS_PAUSE:
+        return candidate.pause_start_s, candidate.pause_end_s
+    return candidate.turn_end_s, candidate.turn_end_s
+
+
 def mine_episodes(
     user_words: Sequence[WordTimestamp],
     model_words: Sequence[WordTimestamp],
@@ -407,7 +419,15 @@ def mine_episodes(
             if candidate.end_s - candidate.interrupt_start_s > max_window_s:
                 continue
         elif candidate.end_s - candidate.start_s > max_window_s:
-            candidate = replace(candidate, end_s=candidate.start_s + max_window_s)
+            # The bound must not cut the event out of its window: move the
+            # lead-in forward to keep the anchors (episode_spec re-derives the
+            # episode-relative ones), and skip a candidate whose event itself
+            # cannot fit the bound.
+            event_start_s, event_end_s = _candidate_event_span_s(candidate)
+            start_s = max(candidate.start_s, event_end_s - max_window_s)
+            if start_s > event_start_s:
+                continue
+            candidate = replace(candidate, start_s=start_s, end_s=start_s + max_window_s)
         specs.append(
             episode_spec(
                 candidate,

@@ -13,13 +13,16 @@ GPU.
 Write a JSONL manifest with one dialogue per line. Times are seconds into
 each track; `user_audio` must already be the user channel as a mono file.
 
+One physical JSONL line per dialogue (the example wraps only for display):
+
 ```json
-{"dialogue_id": "dt-0001",
- "data_source": "my-corpus",
- "user_audio": "/data/my-corpus/user/dt-0001.wav",
- "user_words": [{"text": "hello", "start_s": 0.52, "end_s": 0.91}],
- "model_words": [{"text": "hi", "start_s": 1.20, "end_s": 1.45}]}
+{"dialogue_id": "dt-0001", "data_source": "my-corpus", "user_audio": "/data/my-corpus/user/dt-0001.wav", "user_words": [{"text": "hello", "start_s": 0.5, "end_s": 1.0}, {"text": "there", "start_s": 1.0, "end_s": 1.5}, {"text": "look", "start_s": 1.5, "end_s": 2.0}, {"text": "at", "start_s": 2.0, "end_s": 2.6}, {"text": "this", "start_s": 3.4, "end_s": 4.0}, {"text": "diagram", "start_s": 4.0, "end_s": 4.4}, {"text": "yeah", "start_s": 6.0, "end_s": 6.5}, {"text": "I", "start_s": 6.5, "end_s": 7.0}, {"text": "see", "start_s": 7.0, "end_s": 7.5}, {"text": "it", "start_s": 7.5, "end_s": 8.0}], "model_words": [{"text": "sure", "start_s": 6.5, "end_s": 7.5}]}
 ```
+
+The example mines under the default thresholds: a 0.8 s intra-utterance pause
+(the 2.6 s -> 3.4 s silence), a floor-taking turn where the first utterance
+ends at 4.4 s, and an interruption when the second utterance overlaps the
+model's speech.
 
 Then mine it:
 

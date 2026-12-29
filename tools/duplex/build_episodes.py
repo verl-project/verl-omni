@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import zlib
 from dataclasses import replace
@@ -94,8 +95,8 @@ def _non_negative_float(value: str) -> float:
         parsed = float(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from error
-    if parsed < 0:
-        raise argparse.ArgumentTypeError(f"must be non-negative, got {parsed}")
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite, non-negative number, got {value!r}")
     return parsed
 
 
@@ -185,8 +186,13 @@ def build_rows(manifest_path: Path, args: argparse.Namespace) -> list[dict[str, 
             interruption_lead_s=args.interruption_lead_s,
         )
         dialogue_id = str(dialogue["dialogue_id"])
-        if "data_source" not in dialogue:
-            raise ValueError(f"manifest dialogue {dialogue_id!r} carries no data_source; every dialogue needs one")
+        data_source = dialogue.get("data_source")
+        if not (isinstance(data_source, str) and data_source):
+            raise ValueError(
+                f"manifest dialogue {dialogue_id!r} carries no usable data_source ({data_source!r}); "
+                "every dialogue needs a non-empty string corpus tag, not a null or non-string one that would "
+                "become a 'None-...' tag on the dataset rows"
+            )
         for spec in specs:
             if args.per_axis_cap and axis_counts[spec.axis] >= args.per_axis_cap:
                 continue
@@ -200,7 +206,7 @@ def build_rows(manifest_path: Path, args: argparse.Namespace) -> list[dict[str, 
                     "episode": replace(spec, **framing).to_dict(),
                     "user_words": window_words,
                     "duplex_seed": args.seed,
-                    "data_source": str(dialogue["data_source"]),
+                    "data_source": data_source,
                     "dialogue_id": dialogue_id,
                     "commit": True,
                     # Held-out split by dialogue, not by episode, so no
@@ -220,12 +226,30 @@ def _is_val(dialogue_id: str, fraction: float) -> bool:
     return fraction > 0 and (zlib.crc32(dialogue_id.encode("utf-8")) % 1000) < int(fraction * 1000)
 
 
+#: The three mining axes auto balance promised (the docstring and README name all three).
+_ALL_AXES = ("pause", "turn", "interruption")
+
+
 def _balance_axes(split: pd.DataFrame, seed: int) -> pd.DataFrame:
-    """Cap every axis to ``split``'s smallest axis (seeded choice of the rows kept)."""
+    """Cap every axis to ``split``'s smallest axis (seeded choice of the rows kept).
+
+    Auto mode promises a three-axis balance, so a non-empty split missing an
+    axis fails instead of reading as balanced: ``value_counts()`` would
+    silently drop the absent axis and let a val split or ``--max-episodes``
+    sample write as 1:1 when it is 1:1:0.
+    """
     if split.empty:
         return split
     axes = split["episode"].map(lambda spec: spec["axis"])
-    cap = int(axes.value_counts().min())
+    counts = axes.value_counts()
+    missing = [axis for axis in _ALL_AXES if counts.get(axis, 0) == 0]
+    if missing:
+        raise SystemExit(
+            "--per-axis-cap auto needs all three axes (pause, turn, interruption) in every split; "
+            f"this split mined none of {', '.join(missing)}. Mine the missing axis, or pass "
+            "--per-axis-cap 0 to keep the mix uncapped."
+        )
+    cap = int(min(counts[axis] for axis in _ALL_AXES))
     return split.groupby(axes).sample(n=cap, random_state=seed).sort_index()
 
 

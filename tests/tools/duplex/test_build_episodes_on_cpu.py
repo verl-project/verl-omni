@@ -105,10 +105,19 @@ def test_build_rows_split_by_dialogue_stamp_the_framing_and_carry_the_corpus(scr
     assert (args.min_pause_s, args.max_pause_s, args.min_interrupt_s) == (0.6, 1.8, 1.5)
 
 
-def test_build_rows_refuses_a_dialogue_without_a_corpus_tag(script, tmp_path):
+def test_build_rows_refuses_a_dialogue_without_a_usable_corpus_tag(script, tmp_path):
     args = script._parse_args(["--manifest", "unused", "--output", "unused", *_FRAMING])
-    with pytest.raises(ValueError, match="dd-0000.*carries no data_source"):
+    with pytest.raises(ValueError, match="dd-0000.*data_source"):
         script.build_rows(_manifest(tmp_path, with_source=False), args)
+    # A null tag would become the string "None" on the rows, and a non-string one
+    # is not a corpus tag either.
+    for bad in (None, 5):
+        manifest = _manifest(tmp_path, with_source=False)
+        dialogues = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+        dialogues[0]["data_source"] = bad
+        manifest.write_text("".join(json.dumps(dialogue) + "\n" for dialogue in dialogues), encoding="utf-8")
+        with pytest.raises(ValueError, match="usable data_source"):
+            script.build_rows(manifest, args)
 
 
 def test_build_auto_cap_balances_the_axes_inside_each_split(script, tmp_path):
@@ -143,6 +152,31 @@ def test_build_auto_cap_balances_the_axes_inside_each_split(script, tmp_path):
     }
 
 
+def test_auto_cap_fails_when_a_split_mined_no_interruptions(script, tmp_path):
+    # Two train dialogues mining pauses and turns only (no model speech to overlap):
+    # auto must refuse a "balanced" 1:1:0 split instead of writing it.
+    dialogues = [
+        {
+            "dialogue_id": dialogue_id,
+            "data_source": "fixture-corpus",
+            "user_audio": f"/data/user/{dialogue_id}.wav",
+            "user_words": [
+                {"text": "a", "start_s": start, "end_s": end}
+                for start, end in [(1.0, 2.0), (2.6, 3.0), (6.0, 7.0), (7.7, 8.0)]
+            ],
+            "model_words": [],
+        }
+        for dialogue_id in ("dd-0000", "dd-0001")  # both crc32 buckets land in train
+    ]
+    manifest = tmp_path / "no-interruptions.jsonl"
+    manifest.write_text("".join(json.dumps(dialogue) + "\n" for dialogue in dialogues), encoding="utf-8")
+    base = ["--manifest", str(manifest), *_FRAMING]
+    with pytest.raises(SystemExit, match="interruption"):
+        script.main([*base, "--output", str(tmp_path / "episodes.parquet")])
+    # 0 = no cap keeps the imbalanced mix writable.
+    assert script.main([*base, "--output", str(tmp_path / "uncapped.parquet"), "--per-axis-cap", "0"]) == 0
+
+
 def test_build_rejects_bad_thresholds_caps_and_framing(script):
     base = ["--manifest", "x", "--output", "y"]
     with pytest.raises(SystemExit):
@@ -160,5 +194,9 @@ def test_build_rejects_bad_thresholds_caps_and_framing(script):
         script._parse_args([*base, "--sample-rate-hz", "16000", "--unit-samples", "-1"])
     with pytest.raises(SystemExit):
         script._parse_args([*base, "--sample-rate-hz", "16000", "--unit-samples", "16000", "--tail-silence-s", "-0.5"])
+    with pytest.raises(SystemExit):
+        script._parse_args([*base, "--sample-rate-hz", "16000", "--unit-samples", "16000", "--tail-silence-s", "nan"])
+    with pytest.raises(SystemExit):
+        script._parse_args([*base, "--sample-rate-hz", "16000", "--unit-samples", "16000", "--tail-silence-s", "inf"])
     args = script._parse_args([*base, "--sample-rate-hz", "24000", "--unit-samples", "1920"])
     assert (args.sample_rate_hz, args.unit_samples, args.tail_silence_s) == (24000, 1920, 2.0)

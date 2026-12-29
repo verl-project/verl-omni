@@ -80,7 +80,7 @@ def test_spoken_unit_replay_grouping():
         seed=7,
         event=DuplexEpisodeEvent(axis=AXIS_TURN, user_turn_end_s=2.0),
         record_set_wires=[record_set_wire(units=units)],
-        client_audio_chunks=[rng.standard_normal(16000).astype(np.float32) for _ in range(4)],
+        client_audio_chunks=(chunks := [rng.standard_normal(16000).astype(np.float32) for _ in range(4)]),
     )
     layout = FakeDuplexLayout()
     replay = build_replay(trajectory, layout)
@@ -143,7 +143,14 @@ def test_spoken_unit_replay_grouping():
     assert replay.response_logprobs[forced_position] == 0.0
     assert sum(response_mask) == 9
 
-    # One PCM stream position per unit; the engine unit is one unit of digital silence.
+    # One PCM stream position per unit; the engine unit is one unit of digital silence;
+    # the replayed client PCM is the fed audio itself, in feed order.
     assert [pcm.size for pcm in replay.unit_pcm] == [layout.unit_samples] * num_units
+    client_pcm = [
+        pcm
+        for pcm, unit_layout in zip(replay.unit_pcm, replay.unit_layouts, strict=True)
+        if unit_layout.origin == "client"
+    ]
+    np.testing.assert_array_equal(np.stack(client_pcm), np.stack(chunks))
     assert np.all(replay.unit_pcm[1] == 0.0) and replay.unit_layouts[1].origin == "engine"
     assert all(np.any(replay.unit_pcm[index] != 0.0) for index in (0, 2, 3, 4))

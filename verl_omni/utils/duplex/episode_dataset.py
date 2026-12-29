@@ -32,6 +32,7 @@ Selected from the run config::
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -150,11 +151,12 @@ def _framed_spec(payload: Mapping[str, Any], *, index: int) -> DuplexEpisodeSpec
             f"duplex episode row {index} ({spec.episode_id}) carries no {', '.join(missing)}; "
             "rebuild the parquet with tools/duplex/build_episodes.py so every spec carries its framing"
         )
-    if spec.sample_rate_hz <= 0 or spec.unit_samples <= 0 or spec.tail_silence_s < 0:
+    tail_silence_ok = math.isfinite(spec.tail_silence_s) and spec.tail_silence_s >= 0
+    if spec.sample_rate_hz <= 0 or spec.unit_samples <= 0 or not tail_silence_ok:
         raise ValueError(
             f"duplex episode row {index} ({spec.episode_id}) declares framing sample_rate_hz={spec.sample_rate_hz}, "
             f"unit_samples={spec.unit_samples}, tail_silence_s={spec.tail_silence_s}; the rate and unit must be "
-            "positive and the tail silence non-negative"
+            "positive and the tail silence finite and non-negative"
         )
     return spec
 
@@ -203,17 +205,21 @@ class DuplexEpisodeDataset(Dataset):
         if self.dataframe["data_source"].isna().any():
             raise ValueError("duplex episode parquet has rows without a corpus data_source")
         self.specs = [_framed_spec(payload, index=index) for index, payload in enumerate(self.dataframe["episode"])]
-        self._waveform_cache: dict[str, np.ndarray] = {}
+        # Keyed by the track and the requested rate: the same file at two
+        # rates is two waveforms, and a stale one would be sliced at the
+        # wrong rate's sample indices.
+        self._waveform_cache: dict[tuple[str, int], np.ndarray] = {}
 
     def __len__(self) -> int:
         return len(self.dataframe)
 
     def _waveform(self, spec: DuplexEpisodeSpec) -> np.ndarray:
-        if spec.user_audio_ref not in self._waveform_cache:
+        key = (spec.user_audio_ref, spec.sample_rate_hz)
+        if key not in self._waveform_cache:
             if len(self._waveform_cache) >= self._WAVEFORM_CACHE_LIMIT:
                 self._waveform_cache.pop(next(iter(self._waveform_cache)))
-            self._waveform_cache[spec.user_audio_ref] = _load_user_track(spec.user_audio_ref, spec.sample_rate_hz)
-        return self._waveform_cache[spec.user_audio_ref]
+            self._waveform_cache[key] = _load_user_track(*key)
+        return self._waveform_cache[key]
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         row = self.dataframe.iloc[index].to_dict()

@@ -28,6 +28,7 @@ adapter's layout, never from a cadence constant here.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -225,7 +226,10 @@ def layout_audio_intervals(layouts: Sequence[Mapping[str, Any]]) -> list[tuple[f
         One interval per layout, in order.
 
     Raises:
-        ValueError: When a layout lacks its interval or carries an empty one.
+        ValueError: When a layout lacks its interval, or carries one that is
+            not finite, negative, or empty. Gaps between units are fine; an
+            unmeasurable interval is not — a NaN end would otherwise slip
+            past the ordering check and score the episode as NaN.
     """
     intervals: list[tuple[float, float]] = []
     for layout in layouts:
@@ -235,8 +239,10 @@ def layout_audio_intervals(layouts: Sequence[Mapping[str, Any]]) -> list[tuple[f
                 f"got keys {sorted(layout)}"
             )
         start, end = float(layout["audio_start_s"]), float(layout["audio_end_s"])
-        if end <= start:
-            raise ValueError(f"duplex unit audio interval [{start}, {end}) must be non-empty")
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            raise ValueError(
+                f"duplex unit audio interval [{start}, {end}) must have finite, non-negative endpoints with start < end"
+            )
         intervals.append((start, end))
     return intervals
 
@@ -270,11 +276,15 @@ def interruption_yield_latency(
     """The yield latency from the interrupting speech onset, or ``None``.
 
     The policy was interrupted when its first speak is at or before the onset,
-    including the onset unit the driver uses as the injection point. A policy
-    that never spoke, or whose first speak falls strictly after the onset,
-    was not speaking when the interruption began: ``None``. Otherwise the
-    latency runs from the onset to the first silent decision at or after it;
-    ``inf`` when the policy talks on through the rest of the episode.
+    including the onset unit the driver uses as the injection point — and a
+    policy that had already returned to silence before the onset qualifies
+    too: it was on the floor when the interruption began and yields at the
+    onset, and the first silent decision at or after the onset measures how
+    promptly. A policy that never spoke, or whose first speak falls strictly
+    after the onset, had not taken the floor when the interruption began, so
+    there is no yield to measure: ``None``. Otherwise the latency runs from
+    the onset to the first silent decision at or after it; ``inf`` when the
+    policy talks on through the rest of the episode.
 
     Args:
         event: The interruption episode's annotation (anchors on the unit
