@@ -46,7 +46,7 @@ from verl_omni.utils.determinism import (
     validate_determinism_runtime_env,
 )
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.nsight import _resolve_controller_nsight_options
+from verl_omni.utils.nsight import resolve_controller_nsight_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     normalize_reward_config,
@@ -178,7 +178,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        nsight_options = _resolve_controller_nsight_options(config)
+        nsight_options = resolve_controller_nsight_options(config)
         runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
     else:
         runner = task_runner_class.remote()

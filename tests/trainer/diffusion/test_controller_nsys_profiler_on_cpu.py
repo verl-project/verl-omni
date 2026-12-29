@@ -20,7 +20,7 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayT
 from verl_omni.utils.nsight import (
     ControllerNsightProfiler,
     _count_controller_capture_ranges,
-    _resolve_controller_nsight_options,
+    resolve_controller_nsight_options,
 )
 
 
@@ -94,12 +94,12 @@ def test_count_controller_capture_ranges():
 
 
 def test_resolve_controller_capture_range_end():
-    options = _resolve_controller_nsight_options(_make_config([1, 2, 5], continuous=True))
+    options = resolve_controller_nsight_options(_make_config([1, 2, 5], continuous=True))
     assert options["capture-range-end"] == "repeat-shutdown:2"
 
 
 def test_preserve_explicit_controller_capture_range_end():
-    options = _resolve_controller_nsight_options(
+    options = resolve_controller_nsight_options(
         _make_config([1, 2, 5], continuous=False, capture_range_end="repeat-shutdown:7")
     )
     assert options["capture-range-end"] == "repeat-shutdown:7"
@@ -114,7 +114,7 @@ def test_preserve_controller_options_without_capture_range():
     }
     config.global_profiler.global_tool_config.nsys.controller_nsight_options = controller_options
 
-    options = _resolve_controller_nsight_options(config)
+    options = resolve_controller_nsight_options(config)
 
     assert options == controller_options
 

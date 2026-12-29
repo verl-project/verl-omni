@@ -25,7 +25,7 @@ def _count_controller_capture_ranges(profile_steps: list[int], profile_continuou
     return sum(index == 0 or step != steps[index - 1] + 1 for index, step in enumerate(steps))
 
 
-def _resolve_controller_nsight_options(config) -> dict:
+def resolve_controller_nsight_options(config: DictConfig) -> dict:
     """Resolve controller Nsight options for the configured profiling steps."""
     nsight_options = OmegaConf.to_container(config.global_profiler.global_tool_config.nsys.controller_nsight_options)
     if nsight_options.get("capture-range") == "cudaProfilerApi" and nsight_options.get("capture-range-end") is None:
