@@ -28,7 +28,7 @@ import ray
 from omegaconf import DictConfig, OmegaConf
 
 from verl_omni.trainer.training_watchdog import nonnegative_int
-from verl_omni.utils.nsight import ControllerNsightProfiler
+from verl_omni.utils.nsight import ControllerNsightProfiler, is_controller_capture_enabled
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -453,6 +453,8 @@ def build_perf_profiler_controller(
         raise ValueError("perf_profiler_trigger supports global_profiler.tool=torch, torch_memory, npu, or nsys")
     if tool == "nsys" and not profiler.get("steps"):
         raise ValueError("perf_profiler_trigger with nsys requires nonempty global_profiler.steps")
+    if is_controller_capture_enabled(config):
+        raise ValueError("perf_profiler_trigger does not yet support step-scoped Nsight controller capture")
     trigger = PerfProfilerTrigger(**options)
     targets = select_target_configs(role_profilers, tool=tool)
     if not targets:
@@ -820,9 +822,7 @@ class ProfileWindowMixin:
             raise RuntimeError("Profiling window is already active")
 
         try:
-            # Dynamic windows select worker roles; the controller follows the configured steps.
-            if roles is None:
-                self._controller_profiler.start()
+            self._controller_profiler.start()
             for *_, worker_group, kwargs in self._profile_worker_groups(roles):
                 self._start_profile_target(worker_group, **kwargs)
 

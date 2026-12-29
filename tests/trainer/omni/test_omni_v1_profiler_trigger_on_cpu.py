@@ -203,14 +203,11 @@ def test_deferred_finish_command_at_train_end(
 def test_unfinished_rollout_only_window_skips_deferred_finish_command(trainer: OmniPPOTrainerSync) -> None:
     trainer.config.global_profiler.steps = [1]
     trainer.curr_step_profile = True
-    with patch.object(trainer._controller_profiler, "start", wraps=trainer._controller_profiler.start) as start:
-        _step(trainer, 1, "values")
-        start.assert_called_once_with()
-        assert trainer._pending_finish_targets
+    _step(trainer, 1, "values")
+    assert trainer._pending_finish_targets
 
-        trainer.curr_step_profile = True
-        trainer._open_profile_window({"rollout"})
-        start.assert_called_once_with()
+    trainer.curr_step_profile = True
+    trainer._open_profile_window({"rollout"})
     trainer.on_sample_end()
     assert trainer._profile_window_active
     assert not trainer._has_active_profile_targets()
@@ -268,7 +265,7 @@ def test_train_end_cancels_unfinished_capture(trainer: OmniPPOTrainerSync) -> No
     assert controller.trigger.triggers_emitted == 0
 
 
-def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_trigger_rejects_step_scoped_controller_capture() -> None:
     config = _config(
         "global_profiler.tool=nsys",
         "global_profiler.steps=[1,2]",
@@ -276,8 +273,18 @@ def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
         "global_profiler.perf_profiler_trigger.enabled=true",
         "actor_rollout_ref.actor.profiler.enable=true",
     )
+    with pytest.raises(ValueError, match="does not yet support step-scoped Nsight controller capture"):
+        OmniPPOTrainerSync(config)
+
+
+def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config(
+        "global_profiler.tool=nsys",
+        "global_profiler.steps=[1,2]",
+        "global_profiler.perf_profiler_trigger.enabled=true",
+        "actor_rollout_ref.actor.profiler.enable=true",
+    )
     trainer = OmniPPOTrainerSync(config)
-    assert trainer._controller_profiler.enabled
     for method in ("_init_tokenizer", "_init_dataloader", "_init_dump_executor", "_init_resource_pool_mgr"):
         monkeypatch.setattr(trainer, method, Mock())
     trainer.role_worker_mapping = {Role.ActorRollout: object}

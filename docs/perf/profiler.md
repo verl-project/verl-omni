@@ -541,9 +541,11 @@ matches the global tool and an active role.
 
 Roles that share a worker group share a capture. Rollout uses the backend's
 replica selection. For `nsys`, configure nonempty `global_profiler.steps` so
-Ray starts the workers under Nsight. An explicit Nsight capture range limit
-counts static windows against the available ranges before a trigger can
-schedule a capture.
+Ray starts the workers under Nsight. If workers have an explicit capture range
+limit, the trigger reserves ranges for upcoming static windows before scheduling
+a capture. The trigger does not yet support step-scoped Nsight controller capture
+(`controller_nsight_options.capture-range=cudaProfilerApi`) because the controller
+range count only includes windows scheduled by `global_profiler.steps`.
 
 After warmup, the trigger builds a rolling median from comparable normal steps.
 Once the baseline has enough samples, a step counts as slow when it meets both

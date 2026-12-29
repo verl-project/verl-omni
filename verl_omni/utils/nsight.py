@@ -37,17 +37,19 @@ def _resolve_controller_nsight_options(config) -> dict:
     return nsight_options
 
 
+def is_controller_capture_enabled(config: DictConfig) -> bool:
+    return (
+        OmegaConf.select(config, "global_profiler.tool") == "nsys"
+        and OmegaConf.select(config, "global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range")
+        == "cudaProfilerApi"
+    )
+
+
 class ControllerNsightProfiler:
     """Track controller CUDA-profiler API capture independently of worker lifecycles."""
 
     def __init__(self, config: DictConfig):
-        self.enabled = (
-            OmegaConf.select(config, "global_profiler.tool") == "nsys"
-            and OmegaConf.select(
-                config, "global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range"
-            )
-            == "cudaProfilerApi"
-        )
+        self.enabled = is_controller_capture_enabled(config)
         self.active = False
 
     def start(self) -> bool:
