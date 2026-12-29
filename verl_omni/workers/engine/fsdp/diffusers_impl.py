@@ -21,6 +21,7 @@ import os
 import shutil
 import warnings
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from contextlib import nullcontext
 from typing import Any, Callable, Iterator, Optional
 
@@ -32,35 +33,38 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fs import copy_to_local
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
+from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
     MixedPrecisionPolicy,
+    create_device_mesh,
     fsdp2_clip_grad_norm_,
     fsdp2_load_full_state_dict,
     fsdp_version,
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
+    get_sharding_strategy,
     init_fn,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
 )
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.model import convert_weight_keys
-from verl.utils.py_functional import append_to_dict
-from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
-from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
-from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
-from verl.workers.engine.fsdp.utils import create_device_mesh, get_sharding_strategy
 from verl.workers.engine.spec import ShardSpec
-from verl.workers.engine.utils import enable_full_determinism, prepare_micro_batches
+from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase
 from verl_omni.pipelines.utils import (
@@ -74,6 +78,7 @@ from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
 from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -303,7 +308,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     def _build_module(self):
         from diffusers import AutoModel
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
 
@@ -374,7 +379,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_fsdp_module(self, module):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision_config = self.engine_config.mixed_precision
         if mixed_precision_config is not None:
@@ -501,7 +506,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
+        from verl.utils.tensor.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
 
         optim_config = self.optimizer_config
 
@@ -557,7 +565,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     def _build_model_optimizer(self):
         from diffusers import ContextParallelConfig
-        from verl.utils.model import print_model_size
+        from verl.utils.tensor.model import print_model_size
 
         # Load base model with specified configuration and dtype
         module = self._build_module()
@@ -652,7 +660,29 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    @staticmethod
+    def _materialize_step_scalars(output_lst):
+        """Batch the transfer of detached losses and mean metrics before DP aggregation."""
+        pending = defaultdict(list)
+        for output in output_lst:
+            losses = output.get("loss", [])
+            for index, value in enumerate(losses):
+                if isinstance(value, torch.Tensor):
+                    pending[value.device, value.dtype].append((losses, index, value))
+            for metrics in output.get("metrics", []):
+                for key, value in metrics.items():
+                    if isinstance(value, torch.Tensor):
+                        pending[value.device, value.dtype].append((metrics, key, value))
+
+        for entries in pending.values():
+            values = torch.stack([value.reshape(()) for _, _, value in entries]).tolist()
+            for (container, key, _), value in zip(entries, values, strict=True):
+                if isinstance(key, str):
+                    value = Metric(aggregation=AggregationType.MEAN, value=value)
+                container[key] = value
+
     def postprocess_batch_func(self, output_lst, indices, data: TensorDict):
+        self._materialize_step_scalars(output_lst)
         model_output = {}
         losses = []
         aggregated_metrics = {}
@@ -914,7 +944,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         if save_aux and hdfs_path is not None:
-            from verl.utils import hdfs_io
+            from verl.utils.misc import hdfs_io
 
             hdfs_io.makedirs(hdfs_path, exist_ok=True)
             hdfs_io.copy(src=state_path, dst=os.path.join(hdfs_path, os.path.basename(state_path)))
@@ -1025,23 +1055,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             "sp_size",
         ]
         if timesteps_key == "all_timesteps":
+            shared_keys.append("valid_trajectory")
             latents = data.get("all_latents", None)
             if not isinstance(latents, torch.Tensor) or latents.ndim != 4 or latents.shape[1] != num_steps + 1:
                 raise ValueError("Staged PPO all_latents must have shape (batch, timesteps + 1, tokens, channels).")
             required = ("all_timesteps", "all_latents", "advantages", "prompt_embeds")
-            step_fields = dict.fromkeys(
-                (
-                    "all_timesteps",
-                    "old_log_probs",
-                    "advantages",
-                    "ref_log_prob",
-                    "ref_prev_sample_mean",
-                    "teacher_prev_sample_mean",
-                    "old_prev_sample_mean",
-                    "rollout_is_weights",
-                ),
-                1,
-            )
+            step_fields = dict.fromkeys(("all_timesteps", *PPO_LOSS_STEP_FIELDS), 1)
             step_fields["all_latents"] = 2
         else:
             latents = data.get("latents_clean", None)
@@ -1251,9 +1270,20 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine with PPO forward/backward and I/O preparation."""
 
+    supports_training_model_output = True
+
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        if (
+            not forward_only
+            and "reuse_proximal_anchor" in data
+            and any(isinstance(module, torch.nn.Dropout) and module.p > 0 for module in self.module.modules())
+        ):
+            raise ValueError(
+                "trainer.reuse_proximal_anchor=true requires a training forward without dropout, but the actor has "
+                "active dropout modules, e.g. from the lora_dropout of an adapter loaded from model.lora_adapter_path."
+            )
         custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
             self, data, loss_function, forward_only
         )
@@ -1330,37 +1360,8 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         model_output = self.prepare_model_outputs(output=raw_output, micro_batch=micro_batch)
 
         if loss_function is not None:
-            data = tu.get_tensordict(
-                {
-                    key: micro_batch[key][:, step]
-                    for key in ("old_log_probs", "advantages")
-                    if micro_batch.get(key, None) is not None
-                },
-            )
-            tu.assign_non_tensor(
-                data,
-                gradient_accumulation_steps=tu.get_non_tensor_data(
-                    micro_batch, "gradient_accumulation_steps", default=None
-                ),
-                sp_size=tu.get_non_tensor_data(micro_batch, "sp_size", default=None),
-            )
-
-            # TODO (mike): refactor the data preparation logic here
-            if micro_batch.get("ref_log_prob", None) is not None:
-                data["ref_log_prob"] = micro_batch["ref_log_prob"][:, step]
-
-            if micro_batch.get("ref_prev_sample_mean", None) is not None:
-                data["ref_prev_sample_mean"] = micro_batch["ref_prev_sample_mean"][:, step]
-
-            if micro_batch.get("teacher_prev_sample_mean", None) is not None:
-                data["teacher_prev_sample_mean"] = micro_batch["teacher_prev_sample_mean"][:, step]
-
-            if micro_batch.get("old_prev_sample_mean", None) is not None:
-                data["old_prev_sample_mean"] = micro_batch["old_prev_sample_mean"][:, step]
-
-            if micro_batch.get("rollout_is_weights", None) is not None:
-                data["rollout_is_weights"] = micro_batch["rollout_is_weights"][:, step]
-
+            data = prepare_ppo_loss_data(micro_batch, step)
+            tu.assign_non_tensor(data, defer_diffusion_metrics=True)
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
@@ -1368,8 +1369,9 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
             metrics = {}
 
         output = {
-            "model_output": model_output,
-            "loss": loss.detach().item(),
+            # Training callers can ask for the log-probs; the other outputs are latent-sized.
+            "model_output": model_output if forward_only else {"log_probs": model_output["log_probs"].detach()},
+            "loss": loss.detach(),
             "metrics": metrics,
         }
 
@@ -1782,7 +1784,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
         """Reuse verl's FSDP wrap; under FSDP2 inject AR ``ignored_names``.
 
         verl's ``FSDPEngine._build_fsdp_module`` calls upstream
-        ``verl.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
+        ``verl.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
         we temporarily point that call at ``verl_omni.utils.fsdp_utils.apply_fsdp2``
         with names from ``DiffusionModelARBase.get_fsdp_ignored_module_names``.
         FSDP1 keeps the parent path unchanged.

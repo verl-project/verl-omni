@@ -32,7 +32,7 @@ args=(
   data.max_response_length=256
   data.filter_overlong_prompts=true
   actor_rollout_ref.model.model_type=omni_model
-  actor_rollout_ref.model.use_remove_padding=false
+  actor_rollout_ref.model.use_remove_padding=true
   actor_rollout_ref.actor.ppo_mini_batch_size=16
   actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1
   actor_rollout_ref.actor.use_dynamic_bsz=false
@@ -42,7 +42,7 @@ args=(
   actor_rollout_ref.actor.clip_ratio_high=0.0004
   actor_rollout_ref.actor.clip_ratio_c=10.0
   actor_rollout_ref.actor.optim.weight_decay=0.1
-  actor_rollout_ref.actor.megatron.use_remove_padding=false
+  actor_rollout_ref.actor.megatron.use_remove_padding=true
   actor_rollout_ref.actor.megatron.tensor_model_parallel_size=4
   actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1
   actor_rollout_ref.actor.megatron.context_parallel_size=1
@@ -105,7 +105,7 @@ args=(
 printf '%q ' "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" > "${RUN_DIR}/command.txt"
 printf '\n' >> "${RUN_DIR}/command.txt"
 git rev-parse HEAD > "${RUN_DIR}/commit.txt"
-VLLM_LOGGING_STREAM=ext://sys.stderr "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" \
+VLLM_LOGGING_STREAM=ext://sys.stderr VEOMNI_VERBOSITY=ERROR "${PYTHON:-python3}" -m verl_omni.trainer.main_omni "${args[@]}" \
   --cfg job --resolve > "${RUN_DIR}/config.yaml" 2> >(tee "${RUN_DIR}/config.log" >&2)
 # Let CPU regression tests exercise the launcher's exact Hydra composition.
 if [[ ${AUDIO_MCQ_CONFIG_ONLY:-0} == 1 ]]; then

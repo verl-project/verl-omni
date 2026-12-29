@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
-from verl.utils.torch_functional import get_response_mask
+from verl.utils.tensor.torch_functional import get_response_mask
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -132,7 +132,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         valid_mask = attention_mask[0].bool()
         text_position_ids = torch.ones((1, attention_mask.shape[-1]), dtype=torch.long)
         text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
-        # M-RoPE layout: B x 4 x seq_len.
         return text_position_ids.unsqueeze(1).expand(-1, 4, -1)
 
     def _get_qwen_text_response(
@@ -151,12 +150,11 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             if seed is not None:
                 _seed_rollout_device(int(seed), device)
 
-            # ref： https://github.com/verl-project/verl/blob/main/verl/workers/rollout/hf_rollout.py#L54
             outputs = self.text_encoder.generate(
                 input_ids=prompt_ids.to(device),
                 attention_mask=attention_mask.to(device),
                 return_dict_in_generate=True,
-                output_scores=return_logprobs,  # apply temperature, top_p, top_k, repetition_penalty
+                output_scores=return_logprobs,
                 **ar_kwargs,
             )
         max_new_tokens = ar_kwargs["max_new_tokens"]
@@ -172,7 +170,7 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             seq = torch.cat((seq, delta_tokens), dim=1)
         assert seq.shape[1] == sequence_length
 
-        output_ids = seq[:, prompt_ids.shape[1] :]  # remove prompt prefix
+        output_ids = seq[:, prompt_ids.shape[1] :]
         output_texts = self.tokenizer.batch_decode(output_ids, skip_special_tokens=True)  # CoT+refined prompt
 
         logprobs = None
@@ -220,14 +218,12 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             ``text_encoder_responses``: a list of ``B * num_responses_per_prompt`` CoT + refined prompt texts
 
         """
-        # prepare input tensors
         dtype = dtype or self.text_encoder.dtype
         if attention_mask is None:
             attention_mask = torch.ones_like(prompt_ids, dtype=torch.long)
         prompt_ids = prompt_ids.unsqueeze(0) if prompt_ids.ndim == 1 else prompt_ids
         attention_mask = attention_mask.unsqueeze(0) if attention_mask.ndim == 1 else attention_mask
 
-        # generate response for each prompt
         ar_response_ids_list: list[torch.Tensor] = []
         ar_all_log_probs: list[torch.Tensor] = []
         all_text_encoder_responses: list[str] = []
@@ -249,7 +245,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         else:
             ar_all_log_probs = None
 
-        # compute attention masks and position ids
         eos_ids = getattr(self.text_encoder.generation_config, "eos_token_id", None)
         if eos_ids is None:
             eos_ids = self.tokenizer.eos_token_id
@@ -396,7 +391,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         parameters in *req* take precedence over the keyword arguments.
         """
 
-        # input and args preparation
         request_batch = req if isinstance(req, DiffusionRequestBatch) else DiffusionRequestBatch(requests=[req])
         return_batch = isinstance(req, DiffusionRequestBatch)
         prompts = request_batch.prompts
@@ -434,8 +428,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
                 return_batch=return_batch,
             )
 
-        # Stage 2: DiT image generation
-        # input and args preparation
         negative_prompt_ids, negative_prompt_lengths = _collate_prompt_rows(
             prompts,
             ("negative_prompt_ids",),
@@ -504,7 +496,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
         )
         do_true_cfg = true_cfg_scale > 1 and has_neg_prompt
 
-        # encode refined prompt
         prompt_embeds, prompt_embeds_mask = self.encode_prompt(
             prompt_ids=prompt_token_ids,
             attention_mask=prompt_mask,
@@ -562,7 +553,6 @@ class QwenImagePipelineWithDualLogProb(QwenImagePipelineWithLogProb):
             device=self.device,
         )
 
-        # diffusion rollout, image generation
         latents, all_latents, all_log_probs, all_timesteps = self.diffuse(
             prompt_embeds,
             prompt_embeds_mask,

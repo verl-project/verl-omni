@@ -34,7 +34,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor

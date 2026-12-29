@@ -216,8 +216,8 @@ def _initial_digest(engine: Any, params: dict[str, Any], workload: WorkloadIdent
 def _training_data(payload: dict[str, Any], budget: int) -> Any:
     import torch
     from tensordict import TensorDict
-    from verl.utils import tensordict_utils as tu
-    from verl.workers.utils.padding import left_right_2_no_padding
+    from verl.utils.tensor import tensordict_utils as tu
+    from verl.utils.tensor.padding import left_right_2_no_padding
 
     batch_size = len(payload["input_ids"])
     data = left_right_2_no_padding(

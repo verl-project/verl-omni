@@ -22,7 +22,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from torch.utils.checkpoint import checkpoint
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 pytest.importorskip("veomni")
 from veomni.distributed.offloading import (  # noqa: E402
@@ -82,6 +82,8 @@ def _make_runtime_engine(
     engine = object.__new__(veomni_impl.VeOmniDiffusionEngine)
     engine.module = module
     engine.scheduler = None
+    engine._adapter = veomni_impl.DiffusionModelBase
+    engine._fp32_modules = set()
     engine._is_lora = False
     engine.ulysses_sequence_parallel_size = 1
     engine._parallel_state = SimpleNamespace(dp_group=None)

@@ -50,16 +50,18 @@ source .venv/bin/activate
 2. Install vLLM
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
+uv pip install vllm==0.35.0
 ```
 
 3. Install the rollout engine and training stack
 
 ```bash
-uv pip install -e ".[gpu]" --torch-backend=auto
+uv pip install -e ".[gpu]"
 ```
 
-In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"` and use `--torch-backend=cu130` instead of `auto`.
+In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"`.
+
+No `--torch-backend` is needed: the PyPI wheels of `torch==2.14.0` are the CUDA 13.0 builds, and PyTorch's `cu130` index lacks the `torchvision` and `torchaudio` versions vLLM 0.35.0 pins.
 
 > **Use uv, not pip.** If `pip install` fails with `ResolutionImpossible` ("Cannot install verl-omni ... conflicting dependencies"), rerun the command with `uv pip install` — pip cannot reconcile the core `verl`/`vllm-omni` pins against this repo's ranges, while uv applies the `[tool.uv] override-dependencies` in `pyproject.toml`.
 
@@ -131,7 +133,7 @@ python -c "import verl_omni; print('VeRL-Omni ready')"
 
 CUDA Dockerfile: [`docker/Dockerfile.cuda`](https://github.com/verl-project/verl-omni/blob/main/docker/Dockerfile.cuda)
 
-The CUDA image is intended for NVIDIA GPU training and rollout. The base image is pinned to **CUDA 13.0.2** to match the cu130-pinned Python stack; changing it requires updating the torch backend and the pyproject pins together.
+The CUDA image is intended for NVIDIA GPU training and rollout. The base image is pinned to **CUDA 13.0.2** to match the PyPI torch wheels (CUDA 13.0 builds); changing it means updating the base image and the pyproject pins together.
 
 Build context is controlled by the repo-root [`.dockerignore`](https://github.com/verl-project/verl-omni/blob/main/.dockerignore); keep large local folders such as `.venv`, `data/`, and `checkpoints/` out of the context.
 

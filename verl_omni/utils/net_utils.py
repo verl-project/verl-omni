@@ -16,6 +16,10 @@ import random
 import socket
 from collections.abc import Sequence
 
+# Every ``ray.init`` binds the first free port from 8265 (older Ray: 8266) upwards
+# for its dashboard, up to 50 retries, so a port picked here is stolen before the worker listens.
+RAY_DASHBOARD_PORT_RANGE = range(8265, 8317)
+
 
 def ephemeral_port_range() -> tuple[int, int]:
     try:
@@ -27,7 +31,7 @@ def ephemeral_port_range() -> tuple[int, int]:
 
 
 def get_non_ephemeral_free_port(address: str = "127.0.0.1") -> int:
-    """Pick a free port below the kernel's ephemeral port range.
+    """Pick a free port below the kernel's ephemeral port range and outside Ray's dashboard window.
 
     The consumer binds the port only after worker spawn + model load, and ports
     inside the ephemeral range can be claimed as source ports by unrelated
@@ -42,6 +46,8 @@ def get_non_ephemeral_free_port(address: str = "127.0.0.1") -> int:
     start = random.SystemRandom().randrange(len(candidates))
     for offset in range(len(candidates)):
         port = candidates[(start + offset) % len(candidates)]
+        if port in RAY_DASHBOARD_PORT_RANGE:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:

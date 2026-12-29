@@ -144,7 +144,7 @@ def launch(monkeypatch):
     monkeypatch.setattr(entrypoint.ray, "get", lambda ref: ref)
     monkeypatch.setattr(entrypoint, "is_cuda_available", True)
     monkeypatch.setattr(entrypoint, "DiffusionTaskRunnerV1", actor)
-    monkeypatch.setattr("verl.utils.import_utils.is_nvtx_available", lambda: True)
+    monkeypatch.setattr("verl.utils.misc.import_utils.is_nvtx_available", lambda: True)
     monkeypatch.setattr(
         "verl_omni.trainer.main_diffusion._resolve_controller_nsight_options", lambda cfg: {"trace": "nvtx"}
     )

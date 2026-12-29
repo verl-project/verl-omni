@@ -15,7 +15,7 @@
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.utils.padding import normalize_position_ids
 

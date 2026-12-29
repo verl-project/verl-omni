@@ -21,7 +21,7 @@ import re
 from typing import Any
 
 import torch
-from verl.utils.torch_functional import get_response_mask
+from verl.utils.tensor.torch_functional import get_response_mask
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 

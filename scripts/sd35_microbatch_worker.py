@@ -246,7 +246,7 @@ def validate_request(request: Any, workload: dict[str, str]) -> dict[str, Any]:
 def admit(model_path: Path, payload: dict[str, Any], microbatch: int, classes: tuple):
     import torch
     from tensordict import TensorDict
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     base, registry, engine_cls, loss_fn, scheduler_cls = classes
     model, actor = configure(microbatch, model_path)

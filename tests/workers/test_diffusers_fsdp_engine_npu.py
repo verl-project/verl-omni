@@ -32,7 +32,7 @@ def test_diffusers_fsdp_engine_npu(monkeypatch, fsdp_init_method):
     import ray
     import torch
     import torch_npu  # noqa: F401
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     from tests.workers.test_diffusers_fsdp_engine import create_training_config, run_diffusers_engine_batches
 

@@ -28,8 +28,8 @@ import torch.distributed as dist
 from safetensors.torch import load_file, save_file
 from tensordict import TensorDict
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
 
 from verl_omni.pipelines.minimax_h3_flow_grpo.common import flatten_joint_latents
