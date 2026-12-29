@@ -90,7 +90,7 @@ from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.profiler import ControllerNsightProfiler
+from verl_omni.utils.nsight import ControllerNsightProfiler
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import (
     _export_video,

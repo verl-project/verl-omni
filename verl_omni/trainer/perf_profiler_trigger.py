@@ -27,6 +27,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from verl_omni.trainer.training_watchdog import nonnegative_int
+from verl_omni.utils.nsight import ControllerNsightProfiler
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -761,10 +762,9 @@ class PerfProfilerTriggerController:
 class ProfileWindowMixin:
     """Track V1 worker and rollout targets from partial startup through window cleanup."""
 
-    _controller_profiler = None
-
     def _init_profile_state(self) -> None:
         """Initialize state for worker and rollout profiling targets."""
+        self._controller_profiler = ControllerNsightProfiler(self.config)
         self._profile_window_active = False
         self._step_aborted = False
         self._active_profile_targets: list[Any] = []
@@ -816,7 +816,7 @@ class ProfileWindowMixin:
 
         try:
             # Dynamic windows select worker roles; the controller follows the configured steps.
-            if roles is None and self._controller_profiler is not None:
+            if roles is None:
                 self._controller_profiler.start()
             for *_, worker_group, kwargs in self._profile_worker_groups(roles):
                 self._start_profile_target(worker_group, **kwargs)
@@ -855,15 +855,13 @@ class ProfileWindowMixin:
                         self._pending_finish_targets.append(target)
                         seen.add(id(target))
         except BaseException:
-            if self._controller_profiler is not None:
-                try:
-                    self._controller_profiler.stop()
-                except BaseException:
-                    logger.exception("Additional failure stopping controller capture")
+            try:
+                self._controller_profiler.stop()
+            except BaseException:
+                logger.exception("Additional failure stopping controller capture")
             raise
         else:
-            if self._controller_profiler is not None:
-                self._controller_profiler.stop()
+            self._controller_profiler.stop()
         finally:
             self._profile_window_active = False
             if run_command:

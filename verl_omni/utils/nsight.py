@@ -11,10 +11,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Controller capture state for diffusion trainers."""
+"""Controller Nsight launch options and capture state."""
 
 from omegaconf import DictConfig, OmegaConf
 from verl.plugin.platform import get_platform
+
+
+def _count_controller_capture_ranges(profile_steps: list[int], profile_continuous_steps: bool) -> int:
+    """Return the number of CUDA profiler capture ranges emitted by the controller."""
+    steps = sorted(set(profile_steps))
+    if not profile_continuous_steps:
+        return len(steps)
+    return sum(index == 0 or step != steps[index - 1] + 1 for index, step in enumerate(steps))
+
+
+def _resolve_controller_nsight_options(config) -> dict:
+    """Resolve controller Nsight options for the configured profiling steps."""
+    nsight_options = OmegaConf.to_container(config.global_profiler.global_tool_config.nsys.controller_nsight_options)
+    if nsight_options.get("capture-range") == "cudaProfilerApi" and nsight_options.get("capture-range-end") is None:
+        capture_count = _count_controller_capture_ranges(
+            OmegaConf.select(config, "global_profiler.steps"),
+            OmegaConf.select(config, "global_profiler.profile_continuous_steps", default=False),
+        )
+        nsight_options["capture-range-end"] = f"repeat-shutdown:{capture_count}"
+    return nsight_options
 
 
 class ControllerNsightProfiler:

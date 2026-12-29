@@ -219,8 +219,8 @@ TaskRunner.
 Diffusion V1 profiling has been validated with the NPU and PyTorch
 (`tool=torch`) backends. Nsight (`tool=nsys`) has been validated on V1 for
 worker-side capture only: the actor ranks record the configured steps and
-write one report each. For step-scoped controller capture on V1, use the same
-`controller_nsight_options` shown above. Both sync and separate-async trainers
+write one report each. For step-scoped controller capture on diffusion V1 or Omni V1,
+use the same `controller_nsight_options` shown above. These trainers
 start controller capture when the profiling window opens and stop it when the
 window closes.
 

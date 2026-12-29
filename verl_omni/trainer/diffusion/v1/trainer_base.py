@@ -111,7 +111,6 @@ from verl_omni.trainer.training_watchdog import build_training_watchdog, report_
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.profiler import ControllerNsightProfiler
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config import DiffusionTDMConfig
@@ -369,10 +368,6 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         """
         managers = [getattr(self, "llm_server_manager", None)]
         return [manager for manager in managers if manager is not None]
-
-    def _init_profile_state(self) -> None:
-        super()._init_profile_state()
-        self._controller_profiler = ControllerNsightProfiler(self.config)
 
     def _profile_role_configs(self) -> dict[str, DictConfig | None]:
         roles = self.config.actor_rollout_ref

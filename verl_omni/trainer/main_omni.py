@@ -58,6 +58,7 @@ from verl_omni.utils.determinism import (
     validate_determinism_runtime_env,
 )
 from verl_omni.utils.fs import resolve_model_local_dir
+from verl_omni.utils.nsight import _resolve_controller_nsight_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
@@ -377,9 +378,12 @@ def launch_ray_task_runner(
         from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        nsight_options = OmegaConf.to_container(
-            config.global_profiler.global_tool_config.nsys.controller_nsight_options
-        )
+        if uses_v1_trainer(config):
+            nsight_options = _resolve_controller_nsight_options(config)
+        else:
+            nsight_options = OmegaConf.to_container(
+                config.global_profiler.global_tool_config.nsys.controller_nsight_options
+            )
         runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
     else:
         runner = task_runner_class.remote()
