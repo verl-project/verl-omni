@@ -26,7 +26,7 @@ def launcher(tmp_path):
     assert bash is not None, "The stage-skip launcher requires Bash"
     script = tmp_path / "examples/stage_skip/run_sd35_medium_ocr_replay.sh"
     script.parent.mkdir(parents=True)
-    source = Path(__file__).parents[2] / "examples/stage_skip" / script.name
+    source = Path(__file__).parents[3] / "examples/stage_skip" / script.name
     shutil.copyfile(source, script)
     recipe = tmp_path / "examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh"
     recipe.parent.mkdir(parents=True)

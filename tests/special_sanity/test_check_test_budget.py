@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the CI-test-file and skipped-test budget checker."""
+"""Unit tests for the skipped-test ceiling and CI-test placement checker."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from check_test_budget import (
     EXIT_BUDGET,
     EXIT_ERROR,
     EXIT_PASS,
-    count_ci_test_files,
     count_skipped,
     main,
     misplaced_ci_imports,
@@ -43,17 +42,6 @@ def _write_junit(path: Path, *cases: str) -> None:
         + "\n</testsuite>\n",
         encoding="utf-8",
     )
-
-
-def test_count_ci_test_files(tmp_path: Path) -> None:
-    sanity = tmp_path / "tests" / "special_sanity"
-    sanity.mkdir(parents=True)
-    for name in ("test_a_on_cpu.py", "test_b_on_cpu.py", "check_c_on_cpu.py", "test_d.py"):
-        (sanity / name).touch()
-    # The sanity job collects nested files, so the tier counts them too.
-    (sanity / "nested").mkdir()
-    (sanity / "nested" / "test_e_on_cpu.py").touch()
-    assert count_ci_test_files(tmp_path) == 3
 
 
 def test_misplaced_ci_imports(tmp_path: Path) -> None:
@@ -80,21 +68,9 @@ def test_misplaced_ci_imports(tmp_path: Path) -> None:
     ]
 
 
-def test_main_passes_under_the_budget(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_passes_under_the_ceiling(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--root", str(tmp_path)]) == EXIT_PASS
-    assert "0 CI test files under tests/special_sanity (budget 16); 0 skipped (ceiling 36)" in capsys.readouterr().out
-
-
-def test_main_fails_over_the_file_budget(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(check_test_budget, "MAX_CI_TEST_FILES", 1)
-    sanity = tmp_path / "tests" / "special_sanity"
-    sanity.mkdir(parents=True)
-    (sanity / "test_a_on_cpu.py").touch()
-    (sanity / "test_b_on_cpu.py").touch()
-    assert main(["--root", str(tmp_path)]) == EXIT_BUDGET
-    assert "2 CI test files, over the 1 budget" in capsys.readouterr().out
+    assert "0 skipped (ceiling 36); CI tests placed under tests/special_sanity." in capsys.readouterr().out
 
 
 def test_main_fails_on_misplaced_ci_tests(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

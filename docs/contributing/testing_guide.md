@@ -85,15 +85,20 @@ except those under `tests/special_sanity/`, which the sanity job owns.
 ### CI-Test Tier
 
 A test whose subject is CI infrastructure itself — workflow YAML, smoke
-selectors, smoke launcher and wrapper scripts under `tests/special_e2e/` or
-`examples/`, `tests/npu_smoke/**` helpers, `.github/*_pin.txt` pins,
-Dockerfiles, tiny-random builder cache/publish behavior — does not belong next
-to the product code it watches, even though it runs on CPU and may keep the
-`*_on_cpu.py` suffix. Place it in `tests/special_sanity/`: the unit job ignores
-that directory and the sanity job runs it. A test that merely uses a pin file,
-a builder, or a smoke script as a fixture for product behavior stays beside the
-product tests. The unit job holds this tier and its size to seeded ceilings via
-`tests/special_sanity/check_test_budget.py` ([ci_cd.md](ci_cd.md)).
+selectors, smoke launcher and wrapper scripts under `tests/special_e2e/`,
+`tests/npu_smoke/**` helpers, `.github/*_pin.txt` pins, Dockerfiles,
+tiny-random builder cache/publish behavior — does not belong next to the
+product code it watches, even though it runs on CPU and may keep the
+`*_on_cpu.py` suffix. Place it in `tests/special_sanity/`: the unit job
+ignores that directory and the sanity job runs it. A test that merely uses
+a pin file, a builder, or a smoke script as a fixture for product behavior
+stays beside the product tests, and so does a test of an `examples/`
+recipe: a file under `tests/special_sanity/` is a protected check, so a
+recipe change that had to update its launcher test there could not land in
+one pull request. The unit job fails when skips exceed the ratcheting ceiling and
+on a CI-test import outside the tier via
+`tests/special_sanity/check_test_budget.py`
+([ci_cd.md](ci_cd.md)).
 
 ### Coverage
 

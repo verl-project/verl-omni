@@ -28,7 +28,6 @@ on:
       - "tests/npu_smoke/**"
       - "tests/special_e2e/**"
       - "tests/convergence/**"
-      - "examples/**/*.sh"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

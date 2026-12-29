@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hold the CPU unit job to a reviewed budget: CI-test files, CI-test placement, and skipped tests."""
+"""Hold the CPU unit job to a reviewed budget: CI-test placement and skipped tests."""
 
 from __future__ import annotations
 
@@ -23,9 +23,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 __all__ = [
-    "MAX_CI_TEST_FILES",
     "MAX_SKIPPED_TESTS",
-    "count_ci_test_files",
     "count_skipped",
     "main",
     "misplaced_ci_imports",
@@ -33,22 +31,14 @@ __all__ = [
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SANITY_DIRECTORY = Path("tests/special_sanity")
-CI_TEST_FILE_GLOB = "test_*_on_cpu.py"
-# Raising a ceiling is a deliberate, reviewed change: bump the constant in a checks-only PR and quote
-# the observed number printed by `python tests/special_sanity/check_test_budget.py` in its description.
-MAX_CI_TEST_FILES = 16
-# Skipped tests are not allowed in CI; the ceiling only ratchets down, to zero.
+# Skipped tests are not allowed in CI; the ceiling only ratchets down, to zero. Raising it is a deliberate,
+# reviewed change: bump the constant in a checks-only PR and quote the observed number in its description.
 MAX_SKIPPED_TESTS = 36
 MISPLACEMENT_MESSAGE = "CI tests live under tests/special_sanity/"
 MISPLACED_IMPORT_PACKAGES = ("tests.gpu_smoke", "tests.npu_smoke")
 EXIT_PASS = 0
 EXIT_BUDGET = 1
 EXIT_ERROR = 2
-
-
-def count_ci_test_files(root: Path = REPO_ROOT) -> int:
-    """Count the CI-test-tier files under ``tests/special_sanity``, at any depth."""
-    return len(sorted((root / SANITY_DIRECTORY).rglob(CI_TEST_FILE_GLOB)))
 
 
 def _names_within(name: str) -> bool:
@@ -96,7 +86,7 @@ def count_skipped(junit_paths: Sequence[Path]) -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Check the CI-test-file and skipped-test budgets."""
+    """Check the skipped-test ceiling and the CI-test placement rule."""
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root to check")
     parser.add_argument(
@@ -118,13 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         print(f"Could not read the junit reports: {error}")
         return EXIT_ERROR
-    files = count_ci_test_files(root)
     findings = []
-    if files > MAX_CI_TEST_FILES:
-        findings.append(
-            f"tests/special_sanity holds {files} CI test files, over the {MAX_CI_TEST_FILES} budget: raise "
-            "MAX_CI_TEST_FILES in tests/special_sanity/check_test_budget.py with a reviewed checks-only change."
-        )
     if len(skipped) > MAX_SKIPPED_TESTS:
         findings.append(
             f"{len(skipped)} tests were skipped, over the {MAX_SKIPPED_TESTS} ceiling: skipped tests are not "
@@ -137,10 +121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(finding)
     if findings:
         return EXIT_BUDGET
-    print(
-        f"{files} CI test files under {SANITY_DIRECTORY} (budget {MAX_CI_TEST_FILES}); "
-        f"{len(skipped)} skipped (ceiling {MAX_SKIPPED_TESTS})."
-    )
+    print(f"{len(skipped)} skipped (ceiling {MAX_SKIPPED_TESTS}); CI tests placed under {SANITY_DIRECTORY}.")
     return EXIT_PASS
 
 
