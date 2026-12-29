@@ -327,7 +327,7 @@ def test_rollout_start_submission_failure_stops_rollout_and_workers(monkeypatch)
 
 
 def test_stop_failure_still_closes_remaining_targets(monkeypatch):
-    trainer, events = make_trainer(monkeypatch, continuous=True)
+    trainer, events = make_trainer(monkeypatch, continuous=True, controller=True)
     trainer.config.global_profiler.steps = [1]
     trainer.use_reference_policy = True
     stop_error = RuntimeError("stop failed")
@@ -345,6 +345,7 @@ def test_stop_failure_still_closes_remaining_targets(monkeypatch):
     trainer.ref_policy_wg.stop_profile.assert_called_once_with(run_command=True)
     assert events.count(("actor", "stop")) == 1
     assert events.count(("rollout", "stop")) == 1
+    assert events[-1] == ("controller", "stop", 1)
     assert not trainer._active_profile_targets
     assert not trainer._active_rollout_profile_targets
     assert not trainer._profile_window_active

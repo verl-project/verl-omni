@@ -846,6 +846,7 @@ class ProfileWindowMixin:
         ]
         if close_rollout or self.config.global_profiler.profile_continuous_steps:
             groups.append((self._active_rollout_profile_targets, self._stop_rollout_manager))
+        groups.append(([self._controller_profiler], lambda controller: controller.stop()))
         try:
             self._stop_profile_targets(*groups)
             if (
@@ -861,14 +862,6 @@ class ProfileWindowMixin:
                     if id(target) not in seen:
                         self._pending_finish_targets.append(target)
                         seen.add(id(target))
-        except BaseException:
-            try:
-                self._controller_profiler.stop()
-            except BaseException:
-                logger.exception("Additional failure stopping controller capture")
-            raise
-        else:
-            self._controller_profiler.stop()
         finally:
             self._profile_window_active = False
             if run_command:
