@@ -21,11 +21,11 @@ from argparse import Namespace
 from typing import Any, Optional
 
 import yaml
-from verl.utils.device import get_visible_devices_keyword
+from verl.utils.distributed.device import get_visible_devices_keyword
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
-from verl.workers.rollout.vllm_rollout.utils import extract_prompt_logprobs, get_vllm_max_lora_rank
-from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+from verl.workers.rollout.vllm.utils.vllm_utils import extract_prompt_logprobs, get_vllm_max_lora_rank
+from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 from vllm import SamplingParams
 from vllm_omni.config.stage_config import StageExecutionType
 from vllm_omni.lora.request import LoRARequest
@@ -44,6 +44,7 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
+_STAGE_HANDOFF_CONNECTOR = "stage_handoff"
 
 
 def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
@@ -76,6 +77,9 @@ def _drop_none_mapping_values(value: Any) -> Any:
     if isinstance(value, list):
         return [_drop_none_mapping_values(item) for item in value]
     return value
+
+
+_TIMEOUT_KEYS = frozenset({"stage_init_timeout", "stage-init-timeout", "init_timeout", "init-timeout"})
 
 
 class ARStrategy(OmniStrategyBase):
@@ -209,10 +213,7 @@ class ARStrategy(OmniStrategyBase):
                 hf_overrides.update(adapter_overrides)
                 engine_kwargs["hf_overrides"] = hf_overrides
 
-        stage_init_timeout = engine_kwargs.get("stage_init_timeout") or engine_kwargs.get("stage-init-timeout")
-        init_timeout = engine_kwargs.get("init_timeout") or engine_kwargs.get("init-timeout")
-        if stage_init_timeout is not None and init_timeout is None:
-            engine_kwargs["init_timeout"] = max(int(stage_init_timeout), 600)
+        self._derive_init_timeout(engine_kwargs)
 
         for underscore_key in (
             "stage_configs_path",
@@ -306,11 +307,20 @@ class ARStrategy(OmniStrategyBase):
             device_count = len([device for device in visible_devices.split(",") if device.strip()])
             devices = ",".join(str(device_id) for device_id in range(device_count))
             text_encoder_tp_size = getattr(self.server.config, "text_encoder_tp_size", 1)
+            if len(stages) > 1:
+                # A declared hop makes vLLM-Omni wire one SharedMemoryConnector scope across stages;
+                # stage 0 thereby gets role=sender, inert while async_chunk is false.
+                deploy_dict["connectors"] = {_STAGE_HANDOFF_CONNECTOR: {"name": "SharedMemoryConnector"}}
             deploy_dict["stages"] = [
                 {
                     "stage_id": stage.stage_id,
                     "devices": devices,
                     "tensor_parallel_size": tp_size,
+                    **(
+                        {"input_connectors": {f"from_stage_{stages[index - 1].stage_id}": _STAGE_HANDOFF_CONNECTOR}}
+                        if index
+                        else {}
+                    ),
                     # Only diffusion stages own text_encoder_tp_size.
                     **(
                         {"text_encoder_tp_size": text_encoder_tp_size}
@@ -323,7 +333,7 @@ class ARStrategy(OmniStrategyBase):
                     **({"enable_expert_parallel": True} if stage.stage_id in expert_parallel_stage_ids else {}),
                     "engine_extras": stage_extras[stage.stage_id],
                 }
-                for stage in stages
+                for index, stage in enumerate(stages)
             ]
         else:
             raise RuntimeError(
@@ -368,8 +378,9 @@ class ARStrategy(OmniStrategyBase):
                 engine_args[timeout_key] = int(timeout_value)
         engine_args["logprobs_mode"] = getattr(self.server.config, "logprobs_mode", "processed_logprobs")
         omni_kwargs = getattr(self.server.config, "engine_kwargs", {}).get("vllm_omni", {})
+        # The parsed timeouts already reflect the config; a raw re-merge would undo a hyphenated override.
         for key, value in omni_kwargs.items():
-            if key in engine_args and value is not None:
+            if key in engine_args and key not in _TIMEOUT_KEYS and value is not None:
                 engine_args[key] = value
 
         if isinstance(engine_args.get("compilation_config"), dict):

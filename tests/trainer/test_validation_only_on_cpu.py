@@ -36,7 +36,7 @@ from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrain
     ],
 )
 def test_val_only_without_pre_training_validation(trainer_cls, monkeypatch):
-    monkeypatch.setattr("verl.utils.tracking.Tracking", MagicMock())
+    monkeypatch.setattr("verl.utils.logger.tracking.Tracking", MagicMock())
     monkeypatch.setattr("verl_omni.trainer.omni.ray_omni_trainer.Tracking", MagicMock())
     trainer = MagicMock()
     trainer.config = OmegaConf.create(

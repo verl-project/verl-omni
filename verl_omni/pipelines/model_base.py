@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 import torch
 from diffusers import ModelMixin, SchedulerMixin
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.config import DiffusionModelConfig
 
@@ -79,7 +79,7 @@ class DiffusionModelBase(ABC):
         """Resolve an adapter before a full ``DiffusionModelConfig`` exists."""
         key = (architecture, algorithm)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -232,7 +232,8 @@ class DiffusionModelBase(ABC):
         By default, select the types VeOmni excludes from mixed precision. Each
         path covers only tensors owned directly by that module. Override this
         hook when rollout needs a different selection, or return an empty set
-        to use the configured export dtype for all floating-point tensors.
+        to disable module-level FP32 exceptions. Full-model and LoRA base
+        exports always preserve persistent FP32 buffers.
         """
         get_ignored = getattr(transformer, "get_ignore_modules_in_mixed_precision", None)
         ignored_types = get_ignored() if get_ignored is not None else None
@@ -245,7 +246,7 @@ class DiffusionModelBase(ABC):
         cls, params: dict[str, torch.Tensor], module: torch.nn.Module
     ) -> dict[str, torch.Tensor]:
         """Map VeOmni base and adapter keys into the rollout checkpoint namespace."""
-        from verl.utils.model import convert_weight_keys
+        from verl.utils.tensor.model import convert_weight_keys
 
         return convert_weight_keys(params, module)
 
@@ -332,10 +333,11 @@ class DiffusionModelBase(ABC):
                 of shape (B, T, ...) or a selected/noised latent of shape (B, ...).
             timesteps (torch.Tensor): timestep tensor from the micro-batch; either a full
                 trajectory of shape (B, T) or a selected timestep of shape (B,).
-            prompt_embeds (torch.Tensor): dense positive prompt embeddings, shape (B, L, D).
-            prompt_embeds_mask (torch.Tensor): attention mask for prompt_embeds, shape (B, L).
-            negative_prompt_embeds (torch.Tensor): dense negative prompt embeddings, shape (B, L, D).
-            negative_prompt_embeds_mask (torch.Tensor): attention mask for negative_prompt_embeds.
+            prompt_embeds: dense prompt embeddings of shape (B, L, D), or None for models
+                that use other conditioning inputs.
+            prompt_embeds_mask: attention mask of shape (B, L), or None if absent.
+            negative_prompt_embeds: dense negative prompt embeddings of shape (B, L, D), or None.
+            negative_prompt_embeds_mask: attention mask for negative embeddings, or None.
             micro_batch (TensorDict): the full micro-batch, available for architecture-specific
                 metadata (e.g. height, width, vae_scale_factor).
             step (int): the current denoising step index.
@@ -667,7 +669,7 @@ class VllmOmniPipelineBase:
         M-RoPE) override this as a ``@staticmethod`` on the registered pipeline
         class; :meth:`resolve_ar_position_ids` dispatches to that override.
         """
-        from verl.utils.model import compute_position_id_with_mask
+        from verl.utils.tensor.model import compute_position_id_with_mask
 
         return compute_position_id_with_mask(attention_mask)
 
@@ -809,7 +811,7 @@ class OmniModelBase(ABC):
         """
         key = (architecture, stage)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         try:
@@ -970,10 +972,10 @@ class OmniModelBase(ABC):
 
     @classmethod
     def get_megatron_forward(cls) -> Callable:
-        """Return the pipeline's model-forward callable for the BSHD LM engine.
+        """Return the pipeline's model-forward callable for the packed THD LM engine.
 
         The callable consumes the prepared token and multimodal inputs plus
-        verl's logits-processing arguments, and returns BSHD-postprocessed
+        verl's logits-processing arguments, and returns THD-postprocessed
         output. Import optional Megatron dependencies inside the override.
         """
         raise NotImplementedError(f"{cls.__name__} does not provide a Megatron forward.")
@@ -1260,7 +1262,7 @@ class DiffusionModelARBase:
         """Return the registered AR adapter, or ``None`` when AR is not trained."""
         external_lib: Optional[str] = getattr(model_config, "external_lib", None)
         if external_lib is not None:
-            from verl.utils.import_utils import import_external_libs
+            from verl.utils.misc.import_utils import import_external_libs
 
             import_external_libs(external_lib)
         return cls._registry.get((model_config.architecture, model_config.algorithm))
