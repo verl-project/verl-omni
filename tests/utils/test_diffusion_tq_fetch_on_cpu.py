@@ -293,3 +293,30 @@ def test_unsupported_enabled_modes_fail_at_trainer_construction(overrides, messa
 
     with pytest.raises(ValueError, match=message):
         PolicyGradientDiffusionTrainerV1Sync(compose_trainer(overrides))
+
+
+def test_indexed_trajectory_reads_restore_pairs_and_preserve_condition(storage):
+    endpoints = torch.arange(2 * 3 * 2 * 4, dtype=torch.float32).reshape(2, 3, 2, 4)
+    storage.payload.pop("all_latents")
+    storage.payload["trajectory_endpoints"] = endpoints
+    storage.payload["trajectory_endpoint_indices"] = torch.tensor([[[0, 1], [1, 2]]] * 2)
+    storage.payload["trajectory_step_ids"] = torch.tensor([[3, 4], [6, 7]])
+    storage.payload["condition_image_latents"] = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4)
+
+    full = read_training_batch(projected=False).to_tensordict()
+    deferred = read_training_batch().select_idxs([1, 0, 1]).to_tensordict()
+    fields = DiffusionTrajectoryFieldsConfig(
+        required=["all_latents", "all_next_latents", "condition_image_latents"],
+    )
+    materialized = materialize_diffusion_trajectory(deferred, fields)
+
+    expected = {
+        "all_latents": endpoints[:, :-1],
+        "all_next_latents": endpoints[:, 1:],
+        "condition_image_latents": storage.payload["condition_image_latents"],
+    }
+    for name, value in expected.items():
+        torch.testing.assert_close(full[name], value, rtol=0, atol=0)
+        torch.testing.assert_close(materialized[name], value[[1, 0, 1]], rtol=0, atol=0)
+    assert "trajectory_endpoints" not in full and "trajectory_endpoints" not in materialized
+    assert "trajectory_endpoint_indices" not in full and "trajectory_endpoint_indices" not in materialized

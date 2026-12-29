@@ -17,6 +17,7 @@ import torch
 import transfer_queue as tq
 from tensordict import TensorDict
 
+from verl_omni.utils.diffusion_trajectory import restore_trajectory_endpoints, trajectory_endpoint_projection
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS, DiffusionTrajectoryFieldsConfig
 from verl_omni.workers.utils.padding import diffusion_sequence_fields, embeds_padding_2_no_padding
 
@@ -59,7 +60,11 @@ def materialize_diffusion_trajectory(data: TensorDict, fields: DiffusionTrajecto
 
     keys = data.get(DIFFUSION_TQ_KEYS).tolist()
     unique_keys = list(dict.fromkeys(keys))
-    fetched = tq.kv_batch_get(keys=unique_keys, partition_id="train", select_fields=fields.required + fields.optional)
+    requested_fields = fields.required + fields.optional
+    fetched = tq.kv_batch_get(
+        keys=unique_keys, partition_id="train", select_fields=trajectory_endpoint_projection(requested_fields)
+    )
+    restore_trajectory_endpoints(fetched, requested_fields)
     if missing := set(fields.required).difference(fetched.keys()):
         raise ValueError(f"Missing required diffusion trajectory fields: {sorted(missing)}")
     # TQ drops missing keys when other requested rows still exist.

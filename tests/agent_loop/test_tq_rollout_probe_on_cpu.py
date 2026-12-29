@@ -223,3 +223,35 @@ async def test_snapshot_failure_preserves_put_result(worker, tmp_path, monkeypat
     assert accepted == ["fresh_run_uid_0_0", "fresh_run_uid_1_0"]
     assert "invalid receipt" in caplog.text
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_indexed_writer_keeps_receipts_on_the_replay_schema(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv(tq_rollout_probe.CAPTURE_DIR_ENV, str(tmp_path))
+    output = _output(0.25)
+    timeline = torch.arange(12, dtype=torch.bfloat16).reshape(1, 3, 4)
+    output.extra_fields.update(
+        all_latents=timeline[:, :2],
+        all_next_latents=timeline[:, 1:],
+        trajectory_step_ids=torch.tensor([[4, 5]]),
+        condition_image_latents=torch.ones(1, 1, 4),
+    )
+    output.response_logprobs = torch.zeros(1, 2)
+    written = []
+
+    async def put(**kwargs):
+        written.append(kwargs["fields"])
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", put)
+    await worker._write_trajectories_to_tq(
+        [(0, output)], uid="indexed", trajectory={"step": 8}, validate=False, index=5, gen_batch_seq=3
+    )
+    assert len(written) == 1
+    fields = written[0]
+    assert "all_latents" not in fields and "all_next_latents" not in fields
+    torch.testing.assert_close(fields["trajectory_endpoints"], timeline, rtol=0, atol=0)
+    torch.testing.assert_close(fields["condition_image_latents"], output.extra_fields["condition_image_latents"])
+    assert fields["trajectory_endpoint_indices"].tolist() == [[[0, 1], [1, 2]]]
+    receipt = json.loads(next(tmp_path.glob("*.jsonl")).read_text())
+    digest = hashlib.sha256(timeline[0, :2].reshape(-1).view(torch.uint8).numpy()).hexdigest()
+    assert receipt["rows"][0]["tensors"]["all_latents"]["sha256"] == digest
