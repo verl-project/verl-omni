@@ -299,3 +299,16 @@ def test_pacing_window_follows_the_overridden_deadlines():
     )
     assert default["duplex_pacing_corrupted"] == 1.0
     assert shortened["duplex_pacing_corrupted"] == 0.0
+
+
+def test_clock_skew_is_unreported_without_an_emission_stamp():
+    # An unstamped endpoint leaves the emission span undefined: the skew column is
+    # dropped and every other column is the stamped one's.
+    stamped = compute_score_duplex_turn_taking(
+        "fixture-corpus", "", "", extra_info={"duplex_replay": _replay("turn", [False, True, True])}
+    )
+    assert "duplex_clock_skew" in stamped
+    unstamped = _replay("turn", [False, True, True])
+    unstamped["unit_layouts"][-1]["time_s"] = None
+    result = compute_score_duplex_turn_taking("fixture-corpus", "", "", extra_info={"duplex_replay": unstamped})
+    assert result == {key: value for key, value in stamped.items() if key != "duplex_clock_skew"}

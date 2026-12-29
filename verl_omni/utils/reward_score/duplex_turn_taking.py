@@ -162,9 +162,12 @@ def compute_score_duplex_turn_taking(
         metrics["duplex_yield_latency_s"] = float("inf") if latency is None else latency
     else:
         raise ValueError(f"duplex replay carries unknown axis {event.axis!r}")
-    if len(layouts) >= 2:
+    # The emission clock exists only where the engine stamped emissions; an unstamped
+    # endpoint leaves the skew unreported rather than read as a span.
+    first_time, last_time = layouts[0].get("time_s"), layouts[-1].get("time_s")
+    if len(layouts) >= 2 and first_time is not None and last_time is not None:
         audio_span = float(layouts[-1]["audio_start_s"]) - float(layouts[0]["audio_start_s"])
-        emission_span = float(layouts[-1]["time_s"]) - float(layouts[0]["time_s"])
+        emission_span = float(last_time) - float(first_time)
         if emission_span > 1e-9:
             metrics["duplex_clock_skew"] = audio_span / emission_span
         elif audio_span > 1e-9:

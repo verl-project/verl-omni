@@ -217,8 +217,9 @@ def test_pause_speaking_fraction_counts_audio_overlap_and_rejects_empty_windows(
     wide = DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(1.0, 3.0))
     # A half-second unit inside the window on each side: 0.5 s + 0.5 s of 2 s.
     assert pause_speaking_fraction(wide, speaking_intervals=[(0.5, 1.5), (2.5, 3.5)]) == pytest.approx(0.5)
-    with pytest.raises(ValueError, match="positive length"):
-        pause_speaking_fraction(DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(1.0, 1.0)), speaking_intervals=[])
+    # An empty window is refused at the annotation, before any scoring reads it.
+    with pytest.raises(ValueError, match="pause_window_s must be ordered"):
+        DuplexEpisodeEvent(axis=AXIS_PAUSE, pause_window_s=(1.0, 1.0))
 
 
 def test_layout_audio_intervals_requires_an_explicit_interval_on_every_layout():

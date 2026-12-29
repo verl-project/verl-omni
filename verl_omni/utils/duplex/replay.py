@@ -338,6 +338,7 @@ def build_replay(
             "user_turn_end_s": trajectory.event.user_turn_end_s,
             "interrupt_speech_onset_s": trajectory.event.interrupt_speech_onset_s,
             "interrupt_speech_end_s": trajectory.event.interrupt_speech_end_s,
+            "provenance": dict(trajectory.event.provenance),
         },
         status=trajectory.status,
         model_extension=model_extension,

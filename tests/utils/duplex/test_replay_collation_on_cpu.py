@@ -268,3 +268,22 @@ def test_audio_clock_rejects_a_layout_whose_embeddings_disagree_with_the_fed_sam
 
     with pytest.raises(RecordSetError, match="fed 16000 samples \\(1.0000 s\\) but pools to 40 embeddings"):
         build_replay(_trajectory(), DoubleSpeed())
+
+
+def test_replay_event_keeps_the_mining_provenance():
+    event = DuplexEpisodeEvent(
+        axis=AXIS_INTERRUPTION,
+        interrupt_speech_onset_s=1.0,
+        interrupt_speech_end_s=4.0,
+        provenance={"dialogue_id": "d-7"},
+    )
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=event,
+        record_set_wires=listening_then_speaking_wires(),
+        client_audio_chunks=[np.zeros(16000, dtype=np.float32) for _ in range(4)],
+    )
+    replay = build_replay(trajectory, FakeDuplexLayout())
+    assert replay.event["provenance"] == {"dialogue_id": "d-7"}
+    assert DuplexEpisodeEvent.from_mapping(replay.to_extra_fields()["event"]) == event
