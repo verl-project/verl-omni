@@ -36,6 +36,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
 )
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
 from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
+from verl_omni.tools.step1_training_capture import STEP1_CAPTURE_DIR_ENV, STEP1_ROW_KEY
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.utils.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import named_streaming_enabled
@@ -63,6 +64,7 @@ async def write_diffusion_trajectories_to_tq(
     partition_id = "val" if validate else "train"
     # Track the rollout model version this trajectory was generated against.
     step = trajectory["step"] if trajectory else global_steps
+    capture_row_keys = not validate and step == 1 and os.getenv(STEP1_CAPTURE_DIR_ENV)
 
     # Sessions of one group usually produce identical field sets; per-session
     # reward scoring can differ, so partition rows by field signature to keep
@@ -100,7 +102,9 @@ async def write_diffusion_trajectories_to_tq(
             if non_tensor_key in kwargs:
                 field[non_tensor_key] = kwargs[non_tensor_key]
 
-        field["extra_fields"] = DiffusionAgentLoopWorkerTQ._trajectory_metadata(extra, min_step, max_step)
+        field["extra_fields"] = DiffusionAgentLoopWorkerTQ._trajectory_metadata(
+            extra, min_step, max_step, step1_row_key=key if capture_row_keys else None
+        )
 
         prompt_len = int(internal.prompt_ids.shape[-1])
         tag = {
@@ -385,8 +389,12 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         )
 
     @staticmethod
-    def _trajectory_metadata(extra: dict[str, Any], min_step: int | None, max_step: int | None) -> dict[str, Any]:
+    def _trajectory_metadata(
+        extra: dict[str, Any], min_step: int | None, max_step: int | None, *, step1_row_key: str | None = None
+    ) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
+        if step1_row_key is not None:
+            metadata[STEP1_ROW_KEY] = step1_row_key
         if "img_shapes" in extra:
             metadata["img_shapes"] = extra["img_shapes"]
         if (reward_extra_info := extra.get("reward_extra_info")) is not None:

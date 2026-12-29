@@ -1,6 +1,6 @@
 # Diffusion consistency checking
 
-Last updated: 12/25/2026
+Last updated: 12/28/2026
 
 These tools compare saved training and rollout evidence. They separate numerical
 log-probability differences from a declared scheduler-input contract violation;
@@ -11,6 +11,7 @@ module/operator localization uses the existing [#620 workflow](../../docs/perf/d
 | `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. The existing `scripts/check_diffusion_consistency.py` command forwards here. |
 | `replay_diffusion_trainer_capture.py` | Read shared trainer capture events and compare every saved driver row/timestep; diagnose recognized timestep/sigma contracts in saved engine probes. |
 | `compare_tq_rollout.py` | Compare two independent V1 diffusion TransferQueue receipts for tensor equality and raw put submission order. |
+| [Step-1 capture](#capture-step-1-training) | Record the first V1 sync actor updates and their inputs for CPU comparison. |
 | `compare_step1_training.py` | Compare two saved step-1 training batches and their optimizer updates against an independent fixture on CPU. |
 | [SD3.5 recipe](sd3/README.md) | Collect a fixed real rollout/actor first-forward pair, retain independent pins and replay it on CPU. |
 
@@ -55,6 +56,81 @@ declared before running the fixture. The tool reports exact tensor equality by
 identity and raw put submission order separately. Exit status 0 requires both
 to agree and every tensor to be finite. The raw order check uses the worker's
 submission sequence before trainer reordering or storage retrieval.
+
+### Capture step-1 training
+
+Use the [step-1 observer](../../verl_omni/tools/step1_training_capture.py)
+with a fresh V1 sync Flow-GRPO job, one PPO Diffusers FSDP actor rank, one
+sampled batch per sync and one unpadded pass. Use the `flow_grpo` loss and advantage
+estimator. Each trainable parameter must have a gradient at every optimizer
+update or at none of them, as the offline fixture declares one gradient
+specification per name. The batch may span multiple updates. For
+example, two prompts with `rollout.n=2`, `ppo_mini_batch_size=2` and
+`ppo_micro_batch_size_per_gpu=1` give one update over four microbatches.
+Use the same fixed checkpoint, ordered data, effective config and placement for
+both runs. Prepare the [independent fixture](#compare-step-1-training-diagnostics)
+before either run.
+
+Append these overrides to a compatible training command. Replace the config ID
+with the fixture's ID and use a **new, nonexistent absolute directory** for
+each run, accessible to both driver and actor.
+
+```bash
+actor_rollout_ref.rollout.calculate_log_probs=true \
++ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=verl_omni.tools.step1_training_capture.install_step1_capture \
++ray_kwargs.ray_init.runtime_env.env_vars.VERL_OMNI_STEP1_CAPTURE_DIR=/absolute/run-a \
++ray_kwargs.ray_init.runtime_env.env_vars.VERL_OMNI_STEP1_CONFIG_ID=sd35-fixed-v1
+```
+
+Capture is off by default. Ray accepts one setup hook. If another hook is
+already installed, call `install_step1_capture()` from it and keep both env vars.
+Ray imports the dotted hook at worker startup. Follow the
+[editable installation instructions](../../docs/start/install.md) in each
+worker environment so it can import this checkout and its training and rollout
+dependencies. Launching from the repository root alone can leave the worker
+unable to import `verl_omni`. An import error naming `vllm_omni`
+comes from rollout adapter registration during package initialization.
+Use normal actor log-probability recomputation. Disable reference and teacher
+policies, KL and distillation losses, rollout correction (bypass, importance
+sampling and rejection sampling), proximal anchor reuse, worker-side trajectory
+loading and timestep staging. Set determinism flags, seeds and precision in
+the launcher. Compare two independent captures to evaluate reproducibility
+on the chosen hardware.
+
+Declare the following inventory in the fixture.
+
+| Category | Observations |
+| --- | --- |
+| Rewards | Per-row `rm_scores` before advantage computation |
+| Row reductions | `sample_level_rewards`, `advantages`, `returns` as received by the training forward |
+| Step reductions | `critic/rewards/mean`, `critic/rewards/min`, `critic/rewards/max` as float64 scalars from trainer metrics |
+| Trajectories | `all_latents`, `all_timesteps`, `rollout_log_probs`, `old_log_probs` from each actual actor microbatch |
+| Gradients and parameters | All trainable names from `engine.module.named_parameters()`, checked against the optimizer, at every update |
+
+For each prompt, compute `input_id` from its padded token IDs exactly as
+stored in the TQ `prompts` row. The ordered dataset and other conditioning
+inputs belong in the independently recorded config identity.
+
+```python
+import hashlib
+import json
+
+input_id = "sha256:" + hashlib.sha256(json.dumps(token_ids, separators=(",", ":")).encode()).hexdigest()
+```
+
+During step 1 the rollout writer puts the full trajectory key in each training
+row. The driver checks these keys against the requested TQ order before
+training, including sessions sharing a prompt. The actor carries the same keys
+through microbatching and writes a temporary `actor.pt` after training.
+The driver joins by full trajectory key and publishes `run.json` last, after
+step metrics and `tensors.pt` are complete. A skipped optimizer step or incomplete capture
+fails the diagnostic job. Discard partial directories. Use a small fixture
+and private storage for these model and sample tensors. The actor keeps a CPU
+copy of the trainable parameters and available gradients for each update.
+Snapshot copies and file I/O affect timing. Check for nonzero gradients and
+parameter movement when selecting inputs. See the
+[CPU capture test](../../tests/tools/test_step1_training_capture_on_cpu.py)
+for a complete example with two optimizer updates.
 
 ### Compare step-1 training diagnostics
 
@@ -192,5 +268,5 @@ fails. Only `exact` exits successfully.
 The CLI loads the two small payloads into host memory. It compares the evidence
 supplied by the producer. The `stepped` flag records a producer declaration.
 The tiny SGD test verifies a nonzero update by comparing the weights before
-and after each optimizer step. Live capture, multi-rank
-shards and repeated-row/padded training schedules require separate validation.
+and after each optimizer step. GPU replay remains unvalidated. Multi-rank
+shards and repeated-row/padded schedules are outside this capture format.
