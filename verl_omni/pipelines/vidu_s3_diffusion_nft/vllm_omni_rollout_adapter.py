@@ -23,6 +23,7 @@ from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
 from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline, build_payload
 from vllm_omni.diffusion.models.vidu_s3.utils import watermark_frames
 from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 from verl_omni.pipelines.diffusion_rollout_output import (
     install_rollout_postprocessor,
@@ -138,9 +139,11 @@ class ViduS3EditingNFTPipeline(ViduS3Pipeline):
         text = (request.sampling_params.extra_args or {}).get("vidu_editing_prompt")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Editing rollout requires the original instruction")
-        native_request = copy(request)
-        native_request.prompts = [text]
-        payload = build_payload(native_request, self.task, cache=self.conditioning)
+        # Batch.prompts is derived from the individual requests. Keep the scheduler's prompt intact.
+        native_request = copy(request.requests[0])
+        native_request.prompt = text
+        batch_request = DiffusionRequestBatch(requests=[native_request])
+        payload = build_payload(batch_request, self.task, cache=self.conditioning)
         inputs = self._prepare_rollout(payload, group)
         # The native media encoder pads short clips to at least nine frames.
         # Wan emits one head frame and four frames per later latent, so omit

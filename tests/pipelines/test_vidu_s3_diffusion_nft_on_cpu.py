@@ -142,7 +142,13 @@ def test_rollout_publishes_clean_latents_and_cropped_preview(monkeypatch):
     )
     model.load_vae = lambda: SimpleNamespace(decode_chunk=lambda z: torch.zeros(1, 3, 4, 2, 2))
     monkeypatch.setattr(rollout, "get_world_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(rollout, "build_payload", lambda request, task, cache: {"num_frames": 5})
+
+    def build_payload(batch_request, task, cache):
+        assert batch_request.prompts == ["Edit the coat"]
+        assert batch_request.sampling_params is request.sampling_params
+        return {"num_frames": 5}
+
+    monkeypatch.setattr(rollout, "build_payload", build_payload)
     monkeypatch.setattr(rollout, "watermark_frames", lambda frames: frames)
 
     def sample_clip(source, *args):
@@ -150,11 +156,15 @@ def test_rollout_publishes_clean_latents_and_cropped_preview(monkeypatch):
         return dict(sample)
 
     model.transformer = SimpleNamespace(sample_editing_clip=sample_clip)
-    request = SimpleNamespace(
-        is_dummy_run=lambda: False,
+    item = SimpleNamespace(
+        request_id="edit-1",
+        is_dummy_run_request_id=lambda request_id: False,
+        prompt="original",
         sampling_params=SimpleNamespace(extra_args={"vidu_editing_prompt": "Edit the coat"}, output_type="latent"),
     )
+    request = rollout.DiffusionRequestBatch(requests=[item])
     output = model.forward(request).output
+    assert request.prompts == ["original"]
     postprocess = rollout.pipeline_vidu_s3.get_vidu_s3_post_process_func(None)
     assert postprocess(output) is output
     assert postprocess((b"native mp4", None)) == {"video": [b"native mp4"], "fps": 24}
