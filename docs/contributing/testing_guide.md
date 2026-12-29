@@ -115,7 +115,7 @@ Diff coverage thresholds should be introduced only after the baseline and except
 
 ### Test Quality and Runtime Budget
 
-CPU tests run on every PR with a recognized CI label whose changed paths match the CPU workflow path filter (and on `main` / `v0.*` pushes; see [ci_cd.md](ci_cd.md)), so keep each test high-signal and fast:
+CPU tests run on matching PRs and pushes (see [ci_cd.md](ci_cd.md) for label, branch, and path triggers), so keep each test high-signal and fast:
 
 - **Public contracts and key branches only:** Test observable behavior, invariants, and meaningful branches that would catch a real regression. Do not add tests for plain dataclass default values, exhaustive per-field invalid-type or boundary matrices (e.g., repeating `None`/`""`/`0`/`-1` across every field), mock-to-mock glue assertions that only verify mock wiring, or high-dimensional Cartesian-product `@pytest.mark.parametrize` grids (use representative combinations or pairwise cases instead).
 - **Per-test latency budget:** Target **< 0.5 s** per CPU test case. Any test exceeding **3 s** should be refactored (smaller inputs, shared fixture, or in-process call) or carry an explicit justification in the test and PR. `--timeout=300` is a hang kill-switch, not a per-test budget; inspect `--durations` before opening a PR.
