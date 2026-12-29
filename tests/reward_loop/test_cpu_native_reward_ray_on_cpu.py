@@ -686,3 +686,24 @@ def test_cpu_rank_startup_rollback_and_replica_budget(monkeypatch):
         assert ray.get([actor.ready.remote() for actor in facades], timeout=10) == [1, 1]
     finally:
         ray.shutdown()
+
+
+def test_mixed_cpu_fsdp_rejects_before_starting_shared_workers(monkeypatch):
+    cfg = fsdp_config()
+    cfg.reward.reward_model.enable_resource_pool = False
+    cfg.reward.models.pickscore.placement.resource = "cpu"
+    cfg.reward.reward_functions.rule = {"path": "rule", "name": "score"}
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = cfg
+    manager.multi_reward_model_manager = MultiRewardModelManager(cfg)
+
+    def unexpected(*args):
+        pytest.fail("Shared reward workers were submitted before checking CPU capacity")
+
+    monkeypatch.setattr(manager, "_create_node_affinity_workers", unexpected)
+    ray.init(address="local", num_cpus=3, num_gpus=0, include_dashboard=False, object_store_memory=128 * 1024**2)
+    group = placement_group([{"CPU": 3}])
+    ray.get(group.ready(), timeout=30)
+
+    with pytest.raises(ValueError, match="requires 3 CPUs.*only 0 CPUs are currently available"):
+        manager._init_reward_loop_workers()

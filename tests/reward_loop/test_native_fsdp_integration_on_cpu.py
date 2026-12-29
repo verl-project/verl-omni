@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 from omegaconf import OmegaConf
+from verl.protocol import DataProto
 
 from verl_omni.reward_loop import native_fsdp
 from verl_omni.reward_loop import reward_loop as reward_loop_module
@@ -31,6 +32,7 @@ from verl_omni.reward_loop.native_fsdp import (
     NativeFSDPRequestError,
     terminate_ranks,
 )
+from verl_omni.reward_loop.replica_dispatch import dispatch_reward_groups
 from verl_omni.reward_loop.reward_loop import OmniFSDPRewardLoopWorker, OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model import MultiRewardModelManager
 from verl_omni.trainer import main_diffusion_v1 as main_module
@@ -327,6 +329,82 @@ async def test_invalid_scoring_request_keeps_deployment_open(monkeypatch, cause)
 
     assert not owner._closed
     assert await owner.run_rpc("compute_score_batch", valid) == scores
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fatal_replica", [0, 1])
+async def test_rank_failure_and_cleanup_error_take_precedence_over_request_rejection(monkeypatch, fatal_replica):
+    cfg = config()
+    cfg.reward.models.pickscore.placement.replica_groups = [[0, 1], [2, 3]]
+    owner = MultiRewardModelManager(cfg, SimpleNamespace(world_size=4)).models["pickscore"]
+    fatal = RuntimeError("rank failed")
+    cleanup = TimeoutError("rank termination unconfirmed")
+    reject = NativeFSDPRequestError("invalid prompt")
+    submitted = asyncio.Event()
+
+    async def invalid(data):
+        submitted.set()
+        raise reject
+
+    async def broken(data):
+        await submitted.wait()
+        raise fatal
+
+    rpcs = [invalid, invalid]
+    rpcs[fatal_replica] = broken
+    facades = [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=rpc)) for rpc in rpcs]
+    ranks = [object() for _ in range(4)]
+    owner.bind_workers(facades)
+    owner.bind_rank_workers(ranks)
+
+    terminate = Mock(side_effect=[None, cleanup])
+    monkeypatch.setattr(native_fsdp, "terminate_ranks", terminate)
+    data = DataProto.from_dict(tensors={"x": torch.arange(2)})
+    with pytest.raises(ExceptionGroup, match="FSDP facade operation and cleanup failed") as error:
+        await dispatch_reward_groups(data, {"pickscore": facades}, {}, rpc_owners={"pickscore": owner})
+    assert owner._closed
+    assert error.value.exceptions == (fatal, owner._termination_error)
+    assert owner._termination_error.exceptions == (cleanup,)
+    assert [call.args[0] for call in terminate.call_args_list] == [facades, ranks]
+
+
+@pytest.mark.parametrize("stage", ["submit", "readiness", "native"])
+def test_mixed_cpu_fsdp_startup_releases_shared_workers(monkeypatch, stage):
+    cfg = config()
+    cfg.reward.reward_model.enable_resource_pool = False
+    cfg.reward.models.pickscore.placement.resource = "cpu"
+    cfg.reward.models.pickscore.fsdp = {"timeout": 7}
+    cfg.reward.reward_functions.rule = {"path": "rule", "name": "score"}
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = cfg
+    manager.multi_reward_model_manager = MultiRewardModelManager(cfg)
+    worker = SimpleNamespace(__ray_ready__=SimpleNamespace(remote=Mock(return_value="ready")))
+    primary = TimeoutError("startup failed")
+
+    def create(*args):
+        yield worker
+        if stage == "submit":
+            raise primary
+
+    monkeypatch.setattr(manager, "_create_node_affinity_workers", create)
+    monkeypatch.setattr(manager, "_check_cpu_fsdp_capacity", Mock())
+    wait = Mock(side_effect=primary if stage == "readiness" else None)
+    monkeypatch.setattr(reward_loop_module.ray, "get", wait)
+    start_native = Mock(side_effect=primary)
+    monkeypatch.setattr(manager, "_register_native_worker_groups", start_native)
+    terminate = Mock()
+    monkeypatch.setattr(native_fsdp, "terminate_ranks", terminate)
+
+    with pytest.raises(TimeoutError) as error:
+        manager._init_reward_loop_workers()
+
+    assert error.value is primary
+    if stage != "submit":
+        wait.assert_called_once_with(["ready"], timeout=7)
+    else:
+        wait.assert_not_called()
+    assert start_native.call_count == (stage == "native")
+    terminate.assert_called_once_with([worker], 7)
 
 
 @pytest.mark.asyncio

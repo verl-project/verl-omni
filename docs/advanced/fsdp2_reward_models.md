@@ -67,7 +67,9 @@ scoring on the controller node. Two replicas with `cpus_per_worker: 2` need ten 
 The V1 controller reserves one more CPU on that node. Also budget for the CPUs reserved there by
 TransferQueue and the actor and rollout placement groups. Ray CPUs reserved by a placement group are
 unavailable to reward workers even while the group is idle. Startup checks the CPUs currently available
-on the controller node before launching any reward worker. No reward GPU pool is needed.
+on the controller node before launching any reward worker. For mixed rewards, shared scoring workers must
+become ready within the FSDP startup timeout. Startup failure also releases any shared workers already created.
+No reward GPU pool is needed.
 
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or
@@ -102,7 +104,8 @@ If any replica fails to start, the owner shuts down all facades and ranks create
 
 Typed request errors, such as PickScore rejecting a multi-frame video or CLIPScore rejecting a non-text
 prompt, fail the batch and leave the deployment open for later requests. A rank error, timeout, partial
-submission or facade failure invalidates the whole deployment. Cleanup attempts every
+submission or facade failure invalidates the whole deployment. When another replica rejects a request in the
+same batch, dispatch surfaces the deployment failure and any associated cleanup error. Cleanup attempts every
 facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.

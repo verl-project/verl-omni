@@ -331,6 +331,6 @@ def test_shared_workers_start_before_native_cpus_are_reserved(monkeypatch):
     manager._create_node_affinity_workers = lambda *args: [shared]
     manager._create_native_workers = reserve_native
     monkeypatch.setattr(loop_module.ray, "remote", lambda cls: cls)
-    monkeypatch.setattr(loop_module.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(loop_module.ray, "get", lambda refs, timeout=None: refs)
     manager._init_reward_loop_workers()
     assert calls == ["shared_ready", "native_cpu_reserved"]
