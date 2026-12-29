@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/28/2026.
+Last updated: 12/29/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -690,6 +690,19 @@ For launch knobs and measured speedups, see
 This is separate from step-wise continuous batching
 (`step_execution=true`). For that path, see
 [`integrating_a_stepwise_continuous_batching_model.md`](integrating_a_stepwise_continuous_batching_model.md).
+
+### 4.4 Native sequence parallelism
+
+By default the registry installs the sequence-parallel hooks declared in
+each DiT's `_sp_plan`. If the pipeline already shards and gathers its own
+sequences, implement `validate_native_rollout_sequence_parallelism(self, parallel_config)`
+on the rollout adapter. Check the initialized groups against the requested
+layout and raise `ValueError` on a mismatch.
+
+The registry calls this method after construction when the sequence parallel
+size exceeds one. It still configures the VAE. Native setup requires at least
+one live module in `_dit_modules` and rejects a mix of native and generic
+plans to avoid sharding the same input twice.
 
 ---
 

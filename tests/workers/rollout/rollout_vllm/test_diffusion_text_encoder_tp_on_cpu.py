@@ -571,3 +571,33 @@ def test_hydra_exposes_parallel_fields_without_plus():
     assert rollout.vae_patch_parallel_size == 4
     assert rollout.vae_use_tiling is True
     assert rollout.ulysses_degree == rollout.ring_degree == 1
+
+
+def test_native_sp_validates_groups_and_still_configures_vae(monkeypatch):
+    pipeline = _SPPipeline()
+    pipeline.transformer = nn.Identity()
+    pipeline.transformers_ref = None
+    pipeline.validate_native_rollout_sequence_parallelism = Mock()
+    apply_hooks = Mock()
+    monkeypatch.setattr("vllm_omni.diffusion.hooks.sequence_parallel.apply_sequence_parallel", apply_hooks)
+    od_config, _ = _parallel_setup(pipeline, ulysses_degree=2, vae_patch_parallel_size=2)
+    pipeline.validate_native_rollout_sequence_parallelism.assert_called_once_with(od_config.parallel_config)
+    pipeline.vae.set_parallel_size.assert_called_once_with(2, mode="tile")
+    apply_hooks.assert_not_called()
+
+
+def test_native_sp_rejects_a_conflicting_generic_plan():
+    pipeline = _SPPipeline()
+    pipeline.validate_native_rollout_sequence_parallelism = Mock()
+    with pytest.raises(ValueError, match="without generic SP plans"):
+        _parallel_setup(pipeline, ulysses_degree=2)
+    pipeline.validate_native_rollout_sequence_parallelism.assert_not_called()
+
+
+def test_native_sp_propagates_group_mismatch():
+    pipeline = _SPPipeline()
+    pipeline.transformer = nn.Identity()
+    pipeline.transformers_ref = None
+    pipeline.validate_native_rollout_sequence_parallelism = Mock(side_effect=ValueError("wrong Ulysses group size"))
+    with pytest.raises(ValueError, match="wrong Ulysses group size"):
+        _parallel_setup(pipeline, ulysses_degree=2)
