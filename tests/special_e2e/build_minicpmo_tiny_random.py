@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -72,6 +73,7 @@ except ImportError:
     from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 VARIANTS = ("thinker", "talker")
+_SHARD_FILE_RE = re.compile(r"model-\d+-of-\d+\.safetensors")
 DEFAULT_OUTPUT_DIRS = {
     "thinker": os.path.expanduser("~/models/tiny-random/MiniCPM-o-4_5"),
     "talker": os.path.expanduser("~/models/tiny-random/MiniCPM-o-4_5-talker"),
@@ -287,9 +289,27 @@ def _saved_tensor_names(output_dir: str) -> list[str]:
     index_path = os.path.join(output_dir, "model.safetensors.index.json")
     if os.path.isfile(index_path):
         with open(index_path, encoding="utf-8") as handle:
-            return sorted(json.load(handle)["weight_map"])
+            weight_map = json.load(handle).get("weight_map")
+        if not isinstance(weight_map, dict) or not all(
+            isinstance(name, str) and isinstance(shard, str) for name, shard in weight_map.items()
+        ):
+            raise ValueError(f"{index_path}: weight_map must map tensor names to shard files")
+        return sorted(weight_map)
     with safe_open(os.path.join(output_dir, "model.safetensors"), framework="pt") as handle:
         return sorted(handle.keys())
+
+
+def _drop_stale_shard_layout(output_dir: str) -> None:
+    """Remove a previous sharded checkpoint's index and shards from a freshly published single file."""
+    # ``from_pretrained`` prefers a shard index over ``model.safetensors``, so one left behind by an
+    # earlier build would send the trainer to weights this build never wrote.
+    index_path = os.path.join(output_dir, "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return
+    os.remove(index_path)
+    for name in os.listdir(output_dir):
+        if _SHARD_FILE_RE.fullmatch(name):
+            os.remove(os.path.join(output_dir, name))
 
 
 def _validate_tts_tensors(tensor_names: list[str], init_tts: bool) -> None:
@@ -385,6 +405,7 @@ def build(
         force=force,
         publish_last=("config.json", "model.safetensors"),
     )
+    _drop_stale_shard_layout(output_dir)
     return output_dir
 
 

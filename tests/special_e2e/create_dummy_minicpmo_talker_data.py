@@ -27,6 +27,7 @@ talker on the whole generated assistant span when the chat template emits no
 """
 
 import argparse
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -63,8 +64,16 @@ def build(output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     train_rows = [_row(text, f"train-{index}", "train") for index, text in enumerate(_TRAIN_TEXTS)]
     validation_rows = [_row(text, f"validation-{index}", "validation") for index, text in enumerate(_VALIDATION_TEXTS)]
-    pd.DataFrame(train_rows).to_parquet(output_dir / "train.parquet", index=False)
-    pd.DataFrame(validation_rows).to_parquet(output_dir / "validation.parquet", index=False)
+    _write_split(pd.DataFrame(train_rows), output_dir / "train.parquet")
+    _write_split(pd.DataFrame(validation_rows), output_dir / "validation.parquet")
+
+
+def _write_split(frame: pd.DataFrame, path: Path) -> None:
+    # Publish by rename: an interrupted write must not leave a split under its final name, which
+    # the launcher's existence check would take for a finished build.
+    tmp_path = path.with_name(path.name + ".tmp")
+    frame.to_parquet(tmp_path, index=False)
+    os.replace(tmp_path, path)
 
 
 def main() -> None:

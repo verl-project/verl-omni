@@ -20,15 +20,24 @@ from pathlib import Path
 import pytest
 
 _BUILDER_PATH = Path(__file__).resolve().parents[2] / "tests/special_e2e/build_minicpmo_tiny_random.py"
+_GENERATOR_PATH = Path(__file__).resolve().parents[2] / "tests/special_e2e/create_dummy_minicpmo_talker_data.py"
 
 
-def _load_builder():
-    spec = importlib.util.spec_from_file_location("minicpmo_tiny_builder_under_test", _BUILDER_PATH)
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_builder():
+    return _load_module("minicpmo_tiny_builder_under_test", _BUILDER_PATH)
+
+
+def _load_generator():
+    return _load_module("minicpmo_talker_data_generator_under_test", _GENERATOR_PATH)
 
 
 def _source_config(**overrides) -> dict:
@@ -295,3 +304,65 @@ def test_checkpoint_is_complete_requires_the_tts_stage_only_for_the_talker_varia
     # A malformed weight file is fail-closed for the talker, never an error.
     (tmp_path / "model.safetensors").write_bytes(b"not safetensors")
     assert builder._checkpoint_is_complete(tmp_path, "talker") is False
+
+
+def test_saved_tensor_names_fails_closed_on_a_malformed_shard_index(tmp_path):
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+
+    builder = _load_builder()
+    tmp_path.joinpath("config.json").write_text('{"init_tts": true}', encoding="utf-8")
+    save_file({name: torch.zeros(1) for name in (*_THINKER_TENSORS, *_TTS_TENSORS)}, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": None}), encoding="utf-8")
+
+    # The index wins over the single file, as it does for ``from_pretrained``; a malformed one is
+    # a ValueError for the reader and an absent stage for the talker gate.
+    with pytest.raises(ValueError, match="weight_map"):
+        builder._saved_tensor_names(str(tmp_path))
+    assert builder._checkpoint_is_complete(tmp_path, "talker") is False
+
+
+def test_drop_stale_shard_layout_removes_only_the_sharded_files(tmp_path):
+    import json
+
+    builder = _load_builder()
+    for name in (
+        "model.safetensors",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "config.json",
+    ):
+        tmp_path.joinpath(name).write_bytes(b"x")
+    tmp_path.joinpath("model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}), encoding="utf-8")
+
+    builder._drop_stale_shard_layout(str(tmp_path))
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.json", "model.safetensors"]
+    # A single-file checkpoint has nothing to drop and is left untouched.
+    builder._drop_stale_shard_layout(str(tmp_path))
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.json", "model.safetensors"]
+
+
+def test_talker_data_generator_publishes_each_split_by_rename(tmp_path, monkeypatch):
+    import pandas as pd
+
+    generator = _load_generator()
+    real_to_parquet = pd.DataFrame.to_parquet
+    writes = []
+
+    def interrupted_to_parquet(self, path, *args, **kwargs):
+        writes.append(Path(path).name)
+        if len(writes) == 2:
+            raise OSError("interrupted")
+        return real_to_parquet(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted_to_parquet)
+    with pytest.raises(OSError, match="interrupted"):
+        generator.build(tmp_path)
+    # The finished split is under its final name; nothing half-written is.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["train.parquet"]
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", real_to_parquet)
+    generator.build(tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["train.parquet", "validation.parquet"]
