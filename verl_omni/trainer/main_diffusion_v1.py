@@ -32,7 +32,11 @@ from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.misc.import_utils import load_class_from_fqn
 
 from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
-from verl_omni.utils.config import export_full_determinism_env, validate_config
+from verl_omni.utils.config import (
+    export_full_determinism_env,
+    validate_composite_v1_config,
+    validate_config,
+)
 from verl_omni.utils.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,
@@ -83,6 +87,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
                     "Named reward streaming requires agent_loop_manager_class to extend "
                     "DiffusionAgentLoopManagerTQ with callable create and raise_if_reward_failed methods"
                 )
+    validate_composite_v1_config(config)
     # Reject unsupported profiling combinations before starting Ray or workers.
     if OmegaConf.select(config, "global_profiler.steps"):
         if (

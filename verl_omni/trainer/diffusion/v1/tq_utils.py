@@ -176,6 +176,7 @@ def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
     select_fields: list[str] | None = None,
+    preserve_key_order: bool = False,
 ) -> DataProto:
     """Read TQ rows and assemble a diffusion ``DataProto``.
 
@@ -184,13 +185,18 @@ def diffusion_tq_batch_to_dataproto(
         pad_token_id: Padding token id for variable-length prompt token tensors.
         select_fields: Optional TQ fields to retrieve. ``None`` preserves the
             full-payload behavior required by training and validation.
+        preserve_key_order: Read rows in ``batch_meta.keys`` order. Composite AR
+            rows are requested already ordered by prompt and trace.
 
     Returns:
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
         whose ``non_tensor_batch`` carries row metadata and ``extra_fields``.
     """
-    sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
-    keys = [batch_meta.keys[i] for i in sort_idx]
+    if preserve_key_order:
+        keys = list(batch_meta.keys)
+    else:
+        sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
+        keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id
 
     data = tq.kv_batch_get(
