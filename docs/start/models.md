@@ -122,6 +122,7 @@ alignment and does not directly enforce source-image preservation.
 | Diffusion-DPO (offline, v0 by design) | `examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh` | 3×GPU |
 | [DiffusionOPD](../algo/diffusion_opd.md) (single teacher, OCR) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh` | 3×GPU (2 actor+rollout+teacher, 1 reward) |
 | [DiffusionOPD](../algo/diffusion_opd.md) (multi-teacher / MOPD) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
+| [DanceOPD](../algo/danceopd.md) (multi-teacher, one per step) | `examples/danceopd_trainer/sd35/run_sd35_medium_danceopd.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
 | [CRD](../algo/crd.md) (SD3.5-Medium LoRA, V1 sync) | `examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 2×GPU (1 actor/rollout, 1 reward) |
 | [DGPO](../algo/dgpo.md) (LoRA, V1 sync) | `examples/dgpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
 | [AWM](../algo/awm.md) (Medium LoRA, V1 sync) | `examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
@@ -513,6 +514,7 @@ trainer's README in `examples/`.
 | [DualGRPO](../algo/dualgrpo.md) | Manual smoke (v0) | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | — | NPU ✅ | — | — | — | — | — | — |
+| [DanceOPD](../algo/danceopd.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 
 HunyuanImage-3.0 (MixGRPO / SRPO) appears on the project README as Planned or

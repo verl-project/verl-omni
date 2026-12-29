@@ -245,18 +245,17 @@ def validate_distillation_config(config) -> None:
         # TDM's teacher is the frozen base checkpoint with all LoRA adapters disabled,
         # so it needs no separate teacher runtime or distillation.teacher_models entry.
         return
-    distill_active = loss_mode == "distill_kl" or actor.use_distill_loss
+    distill_active = loss_mode in ("distill_kl", "distill_fm_mse") or actor.use_distill_loss
     if enabled and not distill_active:
         raise ValueError(
             "distillation.enabled=true but no distillation loss is active; set "
-            "actor.diffusion_loss.loss_mode=distill_kl or actor.use_distill_loss=true."
+            "actor.diffusion_loss.loss_mode=distill_kl or distill_fm_mse, or actor.use_distill_loss=true."
         )
     if distill_active and not enabled:
         raise ValueError(
             "A distillation loss is active but no teacher is configured; set distillation.enabled=true "
             "and distillation.teacher_models.teacher_model.model_path."
         )
-    # The rollout guidance check below is a distill_kl requirement.
     if enabled:
         student_guidance_scale = config.actor_rollout_ref.rollout.pipeline.get("guidance_scale") or 0.0
         inherited_guidance_scale = config.actor_rollout_ref.model.pipeline.get("guidance_scale") or 0.0
@@ -273,8 +272,13 @@ def validate_distillation_config(config) -> None:
                 )
     if enabled and actor.use_distill_loss and actor.distill_loss_mode != "distill_kl":
         raise NotImplementedError(
-            f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
-            f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
+            f"distill_loss_mode={actor.distill_loss_mode!r} is not supported: distill_fm_mse needs noise-free steps, "
+            "which leave the main loss no usable log-probs. Use it as diffusion_loss.loss_mode."
+        )
+    if loss_mode == "distill_fm_mse" and (config.actor_rollout_ref.model.algo.noise_level != 0 or actor.use_kl_loss):
+        raise ValueError(
+            "loss_mode=distill_fm_mse needs noise-free steps and the reference KL noisy ones: set "
+            "model.algo.noise_level=0.0 (defaults to rollout.algo.noise_level) and actor.use_kl_loss=false."
         )
     if enabled and trainer_type != "policy_gradient":
         raise NotImplementedError("Distillation losses require algorithm.trainer_type=policy_gradient.")
