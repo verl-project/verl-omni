@@ -56,7 +56,9 @@ def _register_vllm_omni_rollout_on_ray_worker() -> None:
     import verl_omni.workers.rollout.base  # noqa: F401
 
 
-assert enabled_gpu_count(), "GPU required for L2 agent-loop smoke"
+@pytest.fixture(autouse=True)
+def _require_gpu() -> None:
+    assert enabled_gpu_count(), "GPU required for L2 agent-loop smoke"
 
 
 def _png_b64(color=(12, 34, 56)) -> str:
