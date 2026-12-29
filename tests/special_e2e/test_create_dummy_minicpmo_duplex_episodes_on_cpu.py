@@ -73,32 +73,30 @@ def _speech_pattern(episode):
     return [int(chunk["is_speech"]) for chunk in episode["chunks"]]
 
 
-def test_turn_rows_speech_stops_at_the_user_turn_end(data_dir):
+@pytest.mark.parametrize(
+    ("axis", "row"),
+    [(AXIS_TURN, 0), (AXIS_PAUSE, 1), (AXIS_INTERRUPTION, 2)],
+    ids=["turn", "pause", "interruption"],
+)
+def test_axis_rows_carry_their_speech_pattern(data_dir, axis, row):
     dataset = DuplexEpisodeDataset([str(data_dir / "train.parquet")])
-    episode = dataset[0]["duplex_episode"]
-    assert episode["axis"] == AXIS_TURN and episode["event"]["user_turn_end_s"] == 3.0
-    # Three one-second units of the user's utterance, then silence the policy should take the floor in.
-    assert _speech_pattern(episode) == [1, 1, 1, 0, 0, 0, 0]
-    assert all(chunk["pcm"].shape == (16000,) for chunk in episode["chunks"])
-
-
-def test_pause_rows_mark_the_intra_utterance_silence(data_dir):
-    dataset = DuplexEpisodeDataset([str(data_dir / "train.parquet")])
-    episode = dataset[1]["duplex_episode"]
-    assert episode["axis"] == AXIS_PAUSE and list(episode["event"]["pause_window_s"]) == [1.5, 2.3]
-    # The 0.8 s gap lies inside the second unit, which still carries the first burst's tail.
-    assert _speech_pattern(episode) == [1, 1, 1, 1, 0, 0]
-
-
-def test_interruption_rows_feed_a_lead_in_then_the_clip(data_dir):
-    dataset = DuplexEpisodeDataset([str(data_dir / "train.parquet")])
-    episode = dataset[2]["duplex_episode"]
-    assert episode["axis"] == AXIS_INTERRUPTION
-    assert episode["inject_delay_s"] == 0.6
-    assert (episode["event"]["interrupt_speech_onset_s"], episode["event"]["interrupt_speech_end_s"]) == (6.0, 8.0)
-    # The completed lead-in utterance, then — after the policy's speak onset — the clip and its tail.
-    assert _speech_pattern(episode) == [1, 1, 1]
-    assert _speech_pattern({"chunks": episode["inject_clip_chunks"]}) == [1, 1, 0, 0, 0]
+    episode = dataset[row]["duplex_episode"]
+    assert episode["axis"] == axis
+    if axis == AXIS_TURN:
+        assert episode["event"]["user_turn_end_s"] == 3.0
+        # Three one-second units of the user's utterance, then silence the policy should take the floor in.
+        assert _speech_pattern(episode) == [1, 1, 1, 0, 0, 0, 0]
+        assert all(chunk["pcm"].shape == (16000,) for chunk in episode["chunks"])
+    elif axis == AXIS_PAUSE:
+        assert list(episode["event"]["pause_window_s"]) == [1.5, 2.3]
+        # The 0.8 s gap lies inside the second unit, which still carries the first burst's tail.
+        assert _speech_pattern(episode) == [1, 1, 1, 1, 0, 0]
+    else:
+        assert episode["inject_delay_s"] == 0.6
+        assert (episode["event"]["interrupt_speech_onset_s"], episode["event"]["interrupt_speech_end_s"]) == (6.0, 8.0)
+        # The completed lead-in utterance, then — after the policy's speak onset — the clip and its tail.
+        assert _speech_pattern(episode) == [1, 1, 1]
+        assert _speech_pattern({"chunks": episode["inject_clip_chunks"]}) == [1, 1, 0, 0, 0]
 
 
 def test_the_track_is_a_tone_burst_timeline_at_the_stream_rate(data_dir):

@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch.nn.functional import log_softmax, softmax
 
+from tests.pipelines._minicpm_duplex_fixtures import StubDuplexTokenizer
 from verl_omni.pipelines.minicpm.duplex_policy_measure import (
     resolve_forbidden_token_ids,
     two_stage_logprob,
@@ -189,30 +190,23 @@ def test_boundary_row_gradient_is_delta_eos_minus_softmax():
     torch.testing.assert_close(gradient, expected, atol=1e-7, rtol=0.0)
 
 
-class _StubTokenizer:
-    """Special-token lookups only; unknown tokens encode to nothing (never one id)."""
-
-    unk_token_id = 0
-
-    def __init__(self, *, bad_token_ids: list[int] | None = None, **special_ids: int):
-        self.ids = {"<|tts_pad|>": _TTS_PAD, "<|chunk_eos|>": _CHUNK_EOS} | special_ids
-        if bad_token_ids is not None:
-            self.bad_token_ids = bad_token_ids
-
-    def convert_tokens_to_ids(self, token: str) -> int:
-        return self.ids.get(token, self.unk_token_id)
-
-    def encode(self, token: str, add_special_tokens: bool = False) -> list[int]:
-        return []
+# The shared stub resolves the duplex specials to this file's own ids: the fixtures' table ids
+# fall outside the 8-token vocab these logit rows score.
+_SPECIAL_IDS = {"<|tts_pad|>": _TTS_PAD, "<|chunk_eos|>": _CHUNK_EOS}
 
 
 def test_forbidden_set_is_tts_pad_then_bad_token_ids_then_chunk_eos():
-    assert resolve_forbidden_token_ids(_StubTokenizer(bad_token_ids=[_BAD, 9])) == [_TTS_PAD, _BAD, 9, _CHUNK_EOS]
-    assert resolve_forbidden_token_ids(_StubTokenizer()) == [_TTS_PAD, _CHUNK_EOS]
+    assert resolve_forbidden_token_ids(StubDuplexTokenizer(bad_token_ids=[_BAD, 9], **_SPECIAL_IDS)) == [
+        _TTS_PAD,
+        _BAD,
+        9,
+        _CHUNK_EOS,
+    ]
+    assert resolve_forbidden_token_ids(StubDuplexTokenizer(**_SPECIAL_IDS)) == [_TTS_PAD, _CHUNK_EOS]
 
 
 @pytest.mark.parametrize("missing", ["<|tts_pad|>", "<|chunk_eos|>"])
 def test_forbidden_set_fails_closed_on_an_unresolvable_special_token(missing):
-    stub = _StubTokenizer(bad_token_ids=[_BAD], **{missing: 0})  # resolves to unk
+    stub = StubDuplexTokenizer(bad_token_ids=[_BAD], **{**_SPECIAL_IDS, missing: 0})  # resolves to unk
     with pytest.raises(RecordSetError, match="cannot resolve the engine's forbidden set|no single id"):
         resolve_forbidden_token_ids(stub)

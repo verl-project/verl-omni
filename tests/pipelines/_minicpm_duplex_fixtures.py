@@ -86,6 +86,27 @@ class FakeTokenizer:
         return ids
 
 
+class StubDuplexTokenizer:
+    """A checkpoint tokenizer stub: the duplex specials resolve to their table ids, everything else to unk.
+
+    ``special_ids`` overrides one special token's id (e.g. to ``unk_token_id`` to fail a resolver);
+    ``bad_token_ids`` is only set when given, so resolvers see the attribute exactly when provided.
+    """
+
+    unk_token_id = 0
+
+    def __init__(self, bad_token_ids: list[int] | None = None, **special_ids: int) -> None:
+        self.ids = {"<|tts_pad|>": TOKEN_TABLE["<|tts_pad|>"], "<|chunk_eos|>": CHUNK_EOS_TOKEN_ID} | special_ids
+        if bad_token_ids is not None:
+            self.bad_token_ids = bad_token_ids
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self.ids.get(token, self.unk_token_id)
+
+    def encode(self, token: str, add_special_tokens: bool = False) -> list[int]:
+        return []
+
+
 class FakeMelProcessor:
     """The exact streaming mel processor's chunk geometry (``StreamingMelProcessorExact``)."""
 

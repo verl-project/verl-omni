@@ -26,6 +26,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor import torch_functional as verl_F
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
+from tests.pipelines._minicpm_duplex_fixtures import StubDuplexTokenizer
 from verl_omni.pipelines.minicpm.duplex_policy_measure import two_stage_logprob
 from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMThinkerAdapter
 from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY
@@ -204,33 +205,30 @@ def test_missing_replay_mels_or_bounds_fail_closed():
         )
 
 
-def test_degenerate_zero_unit_payload_passes_through():
+@pytest.mark.parametrize("case", ["alone", "mixed_with_a_good_row"])
+def test_degenerate_zero_unit_payload_passes_through(case):
     # The failure-tolerance path's zero-unit payload (no mels, no bounds)
-    # contributes empty media containers instead of failing the micro-batch.
-    input_ids = _padded_ids(1, 2, [[(3, 5)]])
+    # contributes empty media containers instead of failing the micro-batch;
+    # a sibling good row keeps its media.
+    payloads = ([_payload([[3, 5]])] if case == "mixed_with_a_good_row" else []) + [{"audio_bounds": []}]
+    input_ids = _padded_ids(len(payloads), 2, [[(3, 5)]] * len(payloads))
     result = MiniCPMThinkerAdapter.prepare_model_inputs(
-        {"input_ids": input_ids, "position_ids": torch.arange(input_ids.shape[1])[None]},
-        {DUPLEX_REPLAY_KEY: [{"audio_bounds": []}]},
-        model_config=None,
-    )
-    data = result["data"]
-    assert data["audio_features"] == [[]]
-    assert data["audio_feature_lens"] == [[]]
-    assert data["audio_bounds"] == [[]]
-
-
-def test_degenerate_row_keeps_the_good_rows_media():
-    input_ids = _padded_ids(2, 2, [[(3, 5)], [(3, 5)]])
-    payloads = [_payload([[3, 5]]), {"audio_bounds": []}]
-    result = MiniCPMThinkerAdapter.prepare_model_inputs(
-        {"input_ids": input_ids, "position_ids": torch.arange(input_ids.shape[1]).expand(2, -1).contiguous()},
+        {
+            "input_ids": input_ids,
+            "position_ids": torch.arange(input_ids.shape[1]).expand(len(payloads), -1).contiguous(),
+        },
         {DUPLEX_REPLAY_KEY: payloads},
         model_config=None,
     )
     data = result["data"]
-    assert data["audio_bounds"][0] == [[3, 5]]  # the good row keeps its bounds
-    assert data["audio_bounds"][1] == []  # the degenerate row is empty
-    assert len(data["audio_feature_lens"][0]) == 1
+    if case == "alone":
+        assert data["audio_features"] == [[]]
+        assert data["audio_feature_lens"] == [[]]
+        assert data["audio_bounds"] == [[]]
+    else:
+        assert data["audio_bounds"][0] == [[3, 5]]  # the good row keeps its bounds
+        assert data["audio_bounds"][1] == []  # the degenerate row is empty
+        assert len(data["audio_feature_lens"][0]) == 1
 
 
 def test_count_mismatch_fails_closed():
@@ -254,23 +252,10 @@ _RESPONSE_MASK = [[1, 0, 1, 0], [0, 1, 0]]
 _TEMPERATURES = [0.7, 0.0]
 
 
-class _DuplexTokenizer:
-    """Checkpoint-tokenizer stub: the duplex specials resolve; ``bad_token_ids`` only when given."""
-
-    unk_token_id = 0
-
-    def __init__(self, bad_token_ids: list[int] | None = None) -> None:
-        if bad_token_ids is not None:
-            self.bad_token_ids = bad_token_ids
-
-    def convert_tokens_to_ids(self, token: str) -> int:
-        return {"<|tts_pad|>": _TTS_PAD, "<|chunk_eos|>": _CHUNK_EOS}.get(token, self.unk_token_id)
-
-    def encode(self, token: str, add_special_tokens: bool = False) -> list[int]:
-        return []
-
-
-_STUB_TOKENIZER = _DuplexTokenizer(bad_token_ids=[_BAD])
+# The shared stub resolves the duplex specials to this file's own ids: the fixtures' table ids
+# fall outside the 16-token vocab these packed-logit rows score.
+_SPECIAL_IDS = {"<|tts_pad|>": _TTS_PAD, "<|chunk_eos|>": _CHUNK_EOS}
+_STUB_TOKENIZER = StubDuplexTokenizer(bad_token_ids=[_BAD], **_SPECIAL_IDS)
 
 
 def _model_config(tokenizer=_STUB_TOKENIZER):
@@ -409,7 +394,7 @@ class TestAdaptModelOutputs:
         with pytest.raises(RuntimeError, match="processor"):
             _hook(logits, verl_output, micro_batch, _model_config(tokenizer=None))
         with pytest.raises(ValueError, match="bad_token_ids"):
-            _hook(logits, verl_output, micro_batch, _model_config(_DuplexTokenizer()))
+            _hook(logits, verl_output, micro_batch, _model_config(StubDuplexTokenizer(**_SPECIAL_IDS)))
         with pytest.raises(RuntimeError, match="processor"):
             _hook(logits, verl_output, micro_batch, None)
         torch.testing.assert_close(
@@ -439,26 +424,24 @@ def _omni_engine() -> OmniFSDPEngine:
     return engine
 
 
-def test_engine_dispatch_returns_verl_output_untouched_without_a_duplex_replay():
+@pytest.mark.parametrize("with_replay", [False, True], ids=["absent", "present"])
+def test_engine_dispatch_applies_the_measure_only_on_a_duplex_replay(with_replay):
     micro_batch, _ = _duplex_micro_batch(seed=0)
-    del micro_batch[DUPLEX_REPLAY_KEY]
-    verl_output = {"log_probs": "verl"}
+    if with_replay:
+        logits = _packed_logits()
+        verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=False)
+        verl_values = verl_output["log_probs"].values().clone()
+        forward_args = (SimpleNamespace(logits=logits), _packed_output_args(micro_batch))
+    else:
+        del micro_batch[DUPLEX_REPLAY_KEY]
+        verl_output = {"log_probs": "verl"}
+        forward_args = (object(), {})  # never touched without a replay
     with patch.object(FSDPEngineWithLMHead, "prepare_model_outputs", return_value=verl_output):
-        assert (
-            _omni_engine().prepare_model_outputs(object(), {}, micro_batch, logits_processor_func=None) is verl_output
-        )
-
-
-def test_engine_dispatch_applies_the_measure_on_a_duplex_batch():
-    micro_batch, _ = _duplex_micro_batch(seed=0)
-    logits = _packed_logits()
-    verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=False)
-    verl_values = verl_output["log_probs"].values().clone()
-    with patch.object(FSDPEngineWithLMHead, "prepare_model_outputs", return_value=verl_output):
-        output = _omni_engine().prepare_model_outputs(
-            SimpleNamespace(logits=logits), _packed_output_args(micro_batch), micro_batch, logits_processor_func=None
-        )
-    changed = (output["log_probs"].values() != verl_values).nonzero().flatten().tolist()
-    assert changed == [2, 4, 9]  # the masked response positions only
-    assert output["log_probs"].offsets().tolist() == [0, 7, 12]
-    assert verl_output["log_probs"].values().tolist() == verl_values.tolist()  # verl's output is left as it was
+        output = _omni_engine().prepare_model_outputs(*forward_args, micro_batch, logits_processor_func=None)
+    if with_replay:
+        changed = (output["log_probs"].values() != verl_values).nonzero().flatten().tolist()
+        assert changed == [2, 4, 9]  # the masked response positions only
+        assert output["log_probs"].offsets().tolist() == [0, 7, 12]
+        assert verl_output["log_probs"].values().tolist() == verl_values.tolist()  # verl's output is left as it was
+    else:
+        assert output is verl_output

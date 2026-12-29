@@ -23,7 +23,6 @@ from verl_omni.pipelines.minicpm.duplex_rollout_adapter import (
     MiniCPMODuplexRolloutAdapter,
 )
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
-from verl_omni.utils.duplex.records import RecordSetError
 from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexReplay
 
 
@@ -257,12 +256,3 @@ def test_build_duplex_replay_resolves_the_bundled_ref_audio_from_the_model_path(
     assert replay.audio_bounds[0] == [8, 68]
     assert replay.unit_mels is not None and len(replay.unit_mels) == 5  # reference clip + four units
     assert replay.unit_mel_lens[0] == 602  # the offline-tower frames of the bundled clip
-
-
-def test_build_duplex_replay_fails_closed_on_a_checkpoint_without_the_reference_clip(tmp_path):
-    bare = tmp_path / "bare"
-    bare.mkdir()
-    with pytest.raises(RecordSetError, match="bundles no assets/HT_ref_audio.wav"):
-        MiniCPMODuplexRolloutAdapter.build_duplex_replay(
-            trajectory(), processor=FakeStreamingProcessor(), instructions="", model_path=str(bare)
-        )

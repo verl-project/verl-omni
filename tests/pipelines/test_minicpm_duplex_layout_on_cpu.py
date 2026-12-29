@@ -21,6 +21,7 @@ from tests.pipelines._minicpm_duplex_fixtures import (
     TOKEN_TABLE,
     FakeStreamingProcessor,
     FakeTokenizer,
+    StubDuplexTokenizer,
     layout,
     trajectory,
 )
@@ -237,22 +238,12 @@ def test_resampled_reference_clip_follows_the_engine_normalization(tmp_path):
     assert ref.num_audio_tokens in (59, 60, 61)
 
 
-def test_streaming_mel_extraction_pools_every_clip_to_its_span():
-    replay = build_replay(trajectory(), layout())
-    features, lens = layout().extract_unit_mels(FakeStreamingProcessor(), replay)
-    assert len(features) == len(replay.unit_layouts)
-    # Mel frames per clip: the first unit's chunk is 16480 samples, later ones 16000.
-    assert lens == [104, 101, 101, 101]
-    assert all(clip.shape == (80, frames) for clip, frames in zip(features, lens, strict=True))
-    assert all(MiniCPMODuplexLayout.audio_tokens_for_mel_frames(frames) == 10 for frames in lens)
-
-
 def test_streaming_call_sequence_mirrors_the_engine_session():
     replay = build_replay(trajectory(), layout())
     shared = FakeStreamingProcessor()
     shared_mel = shared._streaming_mel_processor
     shared_extractor = shared.audio_processor
-    layout().extract_unit_mels(shared, replay)
+    features, lens = layout().extract_unit_mels(shared, replay)
     # Configured exactly once per episode, as the engine's per-session copy.
     assert shared.set_streaming_mode_calls == [
         {
@@ -279,58 +270,59 @@ def test_streaming_call_sequence_mirrors_the_engine_session():
     # The shared processor keeps its own extractor and mel processor: the copy's are new objects.
     assert shared._streaming_mel_processor is shared_mel
     assert shared.audio_processor is shared_extractor
+    # Every returned clip pools one-to-one onto its unit span.
+    assert len(features) == len(replay.unit_layouts)
+    # Mel frames per clip: the first unit's chunk is 16480 samples, later ones 16000.
+    assert lens == [104, 101, 101, 101]
+    assert all(clip.shape == (80, frames) for clip, frames in zip(features, lens, strict=True))
+    assert all(MiniCPMODuplexLayout.audio_tokens_for_mel_frames(frames) == 10 for frames in lens)
 
 
-def test_reference_front_end_must_pool_to_the_placeholders():
-    replay = build_replay(trajectory(), layout(), ref_audio=_ref_audio())
+class _ShortOfflineFrontEnd(FakeStreamingProcessor):
+    """The offline front end pools the reference clip to fewer frames than the <unit> placeholders."""
 
-    class ShortFrames(FakeStreamingProcessor):
-        def process_audio(self, audios):
-            return {"audio_features": np.ones((1, 80, 300), dtype=np.float32), "audio_feature_lens": [np.array([300])]}
-
-    with pytest.raises(RecordSetError, match="60 <unit> placeholders"):
-        layout().extract_unit_mels(ShortFrames(), replay)
-
-    class NoOffline(FakeStreamingProcessor):
-        process_audio = None
-
-    with pytest.raises(RecordSetError, match="process_audio"):
-        layout().extract_unit_mels(NoOffline(), replay)
+    def process_audio(self, audios):
+        return {"audio_features": np.ones((1, 80, 300), dtype=np.float32), "audio_feature_lens": [np.array([300])]}
 
 
-def test_unit_clips_must_pool_to_their_spans():
-    replay = build_replay(trajectory(), layout())
-
-    class ShortUnits(FakeStreamingProcessor):
-        def process_audio_streaming(self, audio_chunk, reset=False, return_batch_feature=False):
-            feature = super().process_audio_streaming(audio_chunk, reset, return_batch_feature)
-            frames = feature["audio_feature_lens"][0] - 10  # 91 frames pool to 9 rows, not the span's 10
-            feature["audio_features"] = feature["audio_features"][:, :, : int(frames[0])]
-            feature["audio_feature_lens"] = [frames]
-            return feature
-
-    with pytest.raises(RecordSetError, match="cannot splice one-to-one"):
-        layout().extract_unit_mels(ShortUnits(), replay)
+class _NoOfflineApi(FakeStreamingProcessor):
+    process_audio = None
 
 
-def test_processor_without_streaming_api_fails_loudly():
-    replay = build_replay(trajectory(), layout())
+class _ShortUnitClips(FakeStreamingProcessor):
+    """Every streaming chunk pools to ten frames fewer than the unit spans."""
 
-    class Offline:
-        sampling_rate = 16000
+    def process_audio_streaming(self, audio_chunk, reset=False, return_batch_feature=False):
+        feature = super().process_audio_streaming(audio_chunk, reset, return_batch_feature)
+        frames = feature["audio_feature_lens"][0] - 10  # 91 frames pool to 9 rows, not the span's 10
+        feature["audio_features"] = feature["audio_features"][:, :, : int(frames[0])]
+        feature["audio_feature_lens"] = [frames]
+        return feature
 
-    with pytest.raises(RecordSetError, match="process_audio_streaming"):
-        layout().extract_unit_mels(Offline(), replay)
+
+class _NoStreamingApi:
+    sampling_rate = 16000
 
 
-def test_sample_rate_mismatch_is_rejected():
-    replay = build_replay(trajectory(), layout())
+class _WrongSampleRate(FakeStreamingProcessor):
+    sampling_rate = 44100
 
-    class WrongRate(FakeStreamingProcessor):
-        sampling_rate = 44100
 
-    with pytest.raises(RecordSetError, match="44100"):
-        layout().extract_unit_mels(WrongRate(), replay)
+@pytest.mark.parametrize(
+    ("processor_cls", "with_reference", "refusal"),
+    [
+        (_ShortOfflineFrontEnd, True, "60 <unit> placeholders"),
+        (_NoOfflineApi, True, "process_audio"),
+        (_ShortUnitClips, False, "cannot splice one-to-one"),
+        (_NoStreamingApi, False, "process_audio_streaming"),
+        (_WrongSampleRate, False, "44100"),
+    ],
+    ids=["short_offline_front_end", "no_offline_api", "short_unit_clips", "no_streaming_api", "wrong_sample_rate"],
+)
+def test_extract_unit_mels_refuses_a_processor_that(processor_cls, with_reference, refusal):
+    replay = build_replay(trajectory(), layout(), ref_audio=_ref_audio() if with_reference else None)
+    with pytest.raises(RecordSetError, match=refusal):
+        layout().extract_unit_mels(processor_cls(), replay)
 
 
 # Engine contracts: the layout's mirrors against the pinned vLLM-Omni.
@@ -374,11 +366,7 @@ def test_audio_token_count_locks_to_the_engine(sample_count):
 def test_forbidden_set_locks_to_the_engine_composition():
     policy = _engine_policy()
 
-    class StubTokenizer(FakeTokenizer):
-        unk_token_id = 0
-        bad_token_ids = [12, 13]
-
-    stub = StubTokenizer()
+    stub = StubDuplexTokenizer(bad_token_ids=[12, 13])
     engine_ids = policy.MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(stub)
     engine_set = policy.MiniCPMO45DuplexPolicy.native_forbidden_token_ids(engine_ids, bad_token_ids=stub.bad_token_ids)
     assert (

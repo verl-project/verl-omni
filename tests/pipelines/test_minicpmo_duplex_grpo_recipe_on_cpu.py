@@ -123,27 +123,22 @@ def test_recipe_locks_the_kl_default_and_horizon(tmp_path):
     assert _value(overrides, "trainer.total_training_steps") == "160"
 
 
-def test_recipe_runs_stage_zero_with_cuda_graphs_in_the_memory_budget(tmp_path):
-    """Stage 0 runs compiled with CUDA graphs inside the colocated actor's memory budget.
-
-    Eager stage 0 has a 17 ms floor per step at batch 1. Graphs at
-    ``gpu_memory_utilization=0.45`` held 80 GB per GPU and the actor's log-prob
-    forward ran out of memory. 0.35 leaves about 3 GiB free at the actor's peak.
-    Synchronous scheduling drops one scheduler step per listening unit.
-    """
-    overrides = _recipe_overrides(tmp_path)
-    assert _value(overrides, "actor_rollout_ref.rollout.enforce_eager") == "false"
-    assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
-    assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling") == "false"
-
-
 def test_recipe_locks_the_window_geometry_and_the_cold_stage_timeout(tmp_path):
-    """A duplex session's KV window binds ``max_model_len`` / ``max_num_batched_tokens``, and a cold
-    duplex stage needs far more than the engine's init default."""
+    """A duplex session's KV window binds ``max_model_len`` / ``max_num_batched_tokens``, a cold duplex
+    stage needs far more than the engine's init default, and stage 0 runs compiled with CUDA graphs
+    inside the colocated actor's memory budget.
+
+    Eager stage 0 has a 17 ms floor per step at batch 1. Graphs at ``gpu_memory_utilization=0.45``
+    held 80 GB per GPU and the actor's log-prob forward ran out of memory; 0.35 leaves about 3 GiB
+    free at the actor's peak. Synchronous scheduling drops one scheduler step per listening unit.
+    """
     overrides = _recipe_overrides(tmp_path)
     assert _value(overrides, "actor_rollout_ref.rollout.max_model_len") == "8192"
     assert _value(overrides, "actor_rollout_ref.rollout.max_num_batched_tokens") == "8192"
     assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.stage_init_timeout") == "1800"
+    assert _value(overrides, "actor_rollout_ref.rollout.enforce_eager") == "false"
+    assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
+    assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling") == "false"
 
 
 def test_recipe_locks_the_duplex_engine_surface(tmp_path):
