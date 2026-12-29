@@ -1,0 +1,579 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit tests for the standalone MAGI-2 §4.4 offline prompt-embedding cache."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+_MODULE_PATH = Path(__file__).resolve().parents[2] / "verl_omni/utils/dataset/magi2_prompt_cache.py"
+
+
+def _load_cache_module():
+    try:
+        import verl_omni.utils.dataset.magi2_prompt_cache as mod
+
+        return mod
+    except ImportError:
+        spec = importlib.util.spec_from_file_location("magi2_prompt_cache_under_test", _MODULE_PATH)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+cache_mod = _load_cache_module()
+
+PromptCacheCorruptionError = cache_mod.PromptCacheCorruptionError
+PromptCacheError = cache_mod.PromptCacheError
+PromptCacheMismatchError = cache_mod.PromptCacheMismatchError
+PromptCacheMissingError = cache_mod.PromptCacheMissingError
+PromptCacheSample = cache_mod.PromptCacheSample
+PromptEmbeddingCacheReader = cache_mod.PromptEmbeddingCacheReader
+PromptEmbeddingCacheWriter = cache_mod.PromptEmbeddingCacheWriter
+PromptEncoderSpec = cache_mod.PromptEncoderSpec
+EncodedPrompt = cache_mod.EncodedPrompt
+Magi2TextEncoderAdapter = cache_mod.Magi2TextEncoderAdapter
+build_prompt_embeds_mask = cache_mod.build_prompt_embeds_mask
+build_spec_from_model_dir = cache_mod.build_spec_from_model_dir
+compute_config_digest = cache_mod.compute_config_digest
+compute_reference_digest = cache_mod.compute_reference_digest
+produce_prompt_embedding_cache = cache_mod.produce_prompt_embedding_cache
+resolve_model_revision = cache_mod.resolve_model_revision
+sha256_file = cache_mod.sha256_file
+sha256_text = cache_mod.sha256_text
+
+
+class _TinyDeterministicEncoder:
+    """Lightweight CPU mock matching the MAGI-2 prefix+prompt-suffix contract."""
+
+    def __init__(self, hidden_size: int = 16, dtype: torch.dtype = torch.bfloat16) -> None:
+        self.hidden_size = hidden_size
+        self.dtype = dtype
+        self.calls: list[tuple[str, list[dict[str, Any]] | None]] = []
+        torch.manual_seed(42)
+        self._embed_table = torch.randn(512, hidden_size, dtype=torch.float32)
+        self._proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        with torch.no_grad():
+            self._proj.weight.copy_(torch.eye(hidden_size) * 0.5 + 0.01 * torch.randn(hidden_size, hidden_size))
+
+    def _tokenize(self, prompt: str, groups: list[dict[str, Any]] | None) -> tuple[list[int], int]:
+        prefix = [10, 11, 12]
+        if groups:
+            prefix.extend([20 + len(groups), 21])
+        prompt_ids = [100 + (ord(ch) % 200) for ch in prompt]
+        # Mirror MAGI-2 build_inputs trailing <|im_end|> token after prompt suffix.
+        return prefix + prompt_ids + [13], len(prefix)
+
+    def encode_with_inputs(self, prompt: str, groups: list[dict[str, Any]] | None = None) -> EncodedPrompt:
+        self.calls.append((prompt, groups))
+        all_ids, prompt_start = self._tokenize(prompt, groups)
+        input_ids = torch.tensor([all_ids], dtype=torch.int64)
+        attention_mask = torch.ones((1, len(all_ids)), dtype=torch.int64)
+        with torch.inference_mode():
+            hidden = self._proj(self._embed_table[input_ids[0]])
+            # Mirror Magi2TextEncoder.encode slicing from prompt_start onward.
+            features = hidden[prompt_start:].to(device="cpu", dtype=self.dtype).contiguous()
+        return EncodedPrompt(
+            prompt_embeds=features,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            prompt_start=prompt_start,
+            prompt_embeds_mask=torch.ones((features.shape[0],), dtype=torch.bool),
+            prompt_sha256=sha256_text(prompt),
+            reference_digest=compute_reference_digest(groups) if groups else None,
+        )
+
+
+def _make_spec(hidden_size: int = 16, dtype: str = "bfloat16", **overrides: Any) -> PromptEncoderSpec:
+    defaults: dict[str, Any] = {
+        "model_id": "Qwen/Qwen3.5-27B",
+        "encoder_revision": "rev-enc-0001",
+        "tokenizer_revision": "rev-tok-0001",
+        "config_digest": "a" * 64,
+        "feature_layer": 61,
+        "hidden_size": hidden_size,
+        "dtype": dtype,
+    }
+    defaults.update(overrides)
+    return PromptEncoderSpec(**defaults)
+
+
+def _fixed_samples() -> list[PromptCacheSample]:
+    return [
+        PromptCacheSample(sample_id="clip-001", prompt="A runner sprints"),
+        PromptCacheSample(
+            sample_id="clip/002 with spaces",
+            prompt="Rain hits glass",
+            groups=[{"audio": "/tmp/rain.wav"}],
+        ),
+        PromptCacheSample(sample_id="clip-003", prompt="Hi!"),
+    ]
+
+
+def test_roundtrip_and_uncached_parity(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()
+    cache_dir = tmp_path / "cache"
+
+    # Reference uncached outputs.
+    uncached = {sample.sample_id: encoder.encode_with_inputs(sample.prompt, sample.groups) for sample in samples}
+    encoder.calls.clear()
+
+    manifest_path = produce_prompt_embedding_cache(cache_dir, spec, samples, encoder, verify_roundtrip=True)
+    assert manifest_path.is_file()
+    assert len(encoder.calls) == len(samples)
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert len(reader) == len(samples)
+    assert reader.sample_ids == tuple(sorted(s.sample_id for s in samples))
+    assert reader.validate_all() == len(samples)
+
+    for sample in samples:
+        assert sample.sample_id in reader
+        ref = uncached[sample.sample_id]
+        cached = reader.read(
+            sample.sample_id,
+            expected_input_ids=ref.input_ids,
+            expected_attention_mask=ref.attention_mask,
+            expected_prompt=sample.prompt,
+            expected_prompt_start=ref.prompt_start,
+            expected_reference_digest=sample.reference_digest,
+        )
+        # Exact MAGI-2 contract shapes & dtypes.
+        expected_len = ref.prompt_embeds.shape[0]
+        assert cached.prompt_embeds.shape == (1, expected_len, 16)
+        assert cached.prompt_embeds.dtype == torch.bfloat16
+        assert cached.prompt_embeds_mask.shape == (1, expected_len)
+        assert cached.prompt_embeds_mask.dtype == torch.bool
+        assert bool(cached.prompt_embeds_mask.all().item())
+        assert cached.input_ids.shape == ref.input_ids.shape
+        assert cached.attention_mask.shape == ref.attention_mask.shape
+        assert cached.prompt_start == ref.prompt_start
+
+        # Exact bitwise parity against uncached encoding.
+        torch.testing.assert_close(cached.prompt_embeds, ref.prompt_embeds.unsqueeze(0), rtol=0, atol=0)
+        assert torch.equal(cached.input_ids, ref.input_ids)
+        assert torch.equal(cached.attention_mask, ref.attention_mask)
+        assert set(cached.to_training_dict().keys()) == {"prompt_embeds", "prompt_embeds_mask"}
+
+    # Returned tensors must be isolated copies (mutating caller copy does not affect cache).
+    first_read = reader.read("clip-001")
+    first_read.prompt_embeds.zero_()
+    second_read = reader.read("clip-001")
+    torch.testing.assert_close(
+        second_read.prompt_embeds,
+        uncached["clip-001"].prompt_embeds.unsqueeze(0),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_read_batch_right_padding_and_mask(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()
+    cache_dir = tmp_path / "cache"
+    produce_prompt_embedding_cache(cache_dir, spec, samples, encoder)
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    batch = reader.read_batch([s.sample_id for s in samples])
+    expected_lengths = [reader.read(s.sample_id).prompt_embeds.shape[1] for s in samples]
+    max_len = max(expected_lengths)
+
+    assert batch.prompt_embeds.shape == (len(samples), max_len, 16)
+    assert batch.prompt_embeds.dtype == torch.bfloat16
+    assert batch.prompt_embeds_mask.shape == (len(samples), max_len)
+    assert batch.prompt_embeds_mask.dtype == torch.bool
+    for idx, seq_len in enumerate(expected_lengths):
+        assert bool(batch.prompt_embeds_mask[idx, :seq_len].all().item())
+        assert not bool(batch.prompt_embeds_mask[idx, seq_len:].any().item())
+        assert bool((batch.prompt_embeds[idx, seq_len:] == 0).all().item())
+
+    padded = reader.read("clip-003", pad_to_length=max_len + 4)
+    assert padded.prompt_embeds.shape == (1, max_len + 4, 16)
+    assert padded.prompt_embeds_mask.shape == (1, max_len + 4)
+    short_len = expected_lengths[2]
+    assert bool(padded.prompt_embeds_mask[0, :short_len].all().item())
+    assert not bool(padded.prompt_embeds_mask[0, short_len:].any().item())
+
+    with pytest.raises(PromptCacheMismatchError, match="pad_to_length"):
+        reader.read("clip-001", pad_to_length=1)
+
+
+def test_build_prompt_embeds_mask_helper() -> None:
+    mask = build_prompt_embeds_mask(3, pad_to_length=5)
+    assert mask.shape == (1, 5)
+    assert mask.dtype == torch.bool
+    assert mask.tolist() == [[True, True, True, False, False]]
+
+    with pytest.raises(PromptCacheMismatchError):
+        build_prompt_embeds_mask(4, pad_to_length=2)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("model_id", "Qwen/Qwen3.5-9B"),
+        ("encoder_revision", "rev-enc-stale"),
+        ("tokenizer_revision", "rev-tok-stale"),
+        ("config_digest", "b" * 64),
+        ("feature_layer", 60),
+        ("hidden_size", 32),
+        ("dtype", "float32"),
+        ("prompt_template_digest", "c" * 64),
+        ("extra", {"sdpa_backend": "flash"}),
+    ],
+)
+def test_rejects_stale_or_mismatched_spec_on_open(tmp_path: Path, field_name: str, bad_value: Any) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "cache"
+    produce_prompt_embedding_cache(cache_dir, spec, _fixed_samples()[:1], encoder)
+
+    mismatched = replace(spec, **{field_name: bad_value})
+    with pytest.raises(PromptCacheMismatchError, match=field_name):
+        PromptEmbeddingCacheReader.open(cache_dir, mismatched)
+
+
+def test_rejects_mismatched_sample_bindings(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()
+    cache_dir = tmp_path / "cache"
+    produce_prompt_embedding_cache(cache_dir, spec, samples, encoder)
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    ref = encoder.encode_with_inputs(samples[0].prompt, samples[0].groups)
+
+    with pytest.raises(PromptCacheMissingError):
+        reader.read("does-not-exist")
+
+    # Wrong input_ids (same length, different token)
+    bad_ids = ref.input_ids.clone()
+    bad_ids[0, -2] += 1
+    with pytest.raises(PromptCacheMismatchError, match="input_ids"):
+        reader.read(samples[0].sample_id, expected_input_ids=bad_ids)
+
+    # Wrong attention_mask (bit flipped)
+    bad_mask = ref.attention_mask.clone()
+    bad_mask[0, 0] = 0
+    with pytest.raises(PromptCacheMismatchError, match="attention_mask"):
+        reader.read(samples[0].sample_id, expected_attention_mask=bad_mask)
+
+    # Non-binary attention_mask
+    non_binary_mask = ref.attention_mask.clone()
+    non_binary_mask[0, 0] = 2
+    with pytest.raises(PromptCacheMismatchError, match="strictly 0 or 1"):
+        reader.read(samples[0].sample_id, expected_attention_mask=non_binary_mask)
+
+    # Wrong prompt text / digest
+    with pytest.raises(PromptCacheMismatchError, match="prompt_sha256"):
+        reader.read(samples[0].sample_id, expected_prompt="Different prompt")
+
+    # Wrong prompt_start
+    with pytest.raises(PromptCacheMismatchError, match="prompt_start"):
+        reader.read(samples[0].sample_id, expected_prompt_start=ref.prompt_start + 1)
+
+    # Wrong reference_digest
+    with pytest.raises(PromptCacheMismatchError, match="reference_digest"):
+        reader.read(samples[1].sample_id, expected_reference_digest=compute_reference_digest([{"audio": "other.wav"}]))
+
+
+def test_rejects_corrupted_or_tampered_shard_and_manifest(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()[:2]
+    cache_dir = tmp_path / "cache"
+    produce_prompt_embedding_cache(cache_dir, spec, samples, encoder)
+
+    manifest_path = cache_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    shard0 = cache_dir / manifest["entries"]["clip-001"]["file"]
+    shard1 = cache_dir / manifest["entries"]["clip/002 with spaces"]["file"]
+    orig_shard0_bytes = shard0.read_bytes()
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+
+    # 1. Bit-flip corruption caught by SHA-256 checksum.
+    corrupted = bytearray(orig_shard0_bytes)
+    corrupted[-1] ^= 0xFF
+    shard0.write_bytes(bytes(corrupted))
+    with pytest.raises(PromptCacheCorruptionError, match="Checksum mismatch"):
+        reader.read("clip-001")
+
+    # Restore shard0.
+    shard0.write_bytes(orig_shard0_bytes)
+    assert reader.read("clip-001").sample_id == "clip-001"
+
+    # 2. Swapped shards caught even when checksum verification is skipped (sample_id metadata mismatch).
+    orig_shard1_bytes = shard1.read_bytes()
+    shard0.write_bytes(orig_shard1_bytes)
+    with pytest.raises(PromptCacheMismatchError, match="sample_id"):
+        reader.read("clip-001", verify_checksum=False)
+    shard0.write_bytes(orig_shard0_bytes)
+
+    # 3. Corrupted tensor dtype inside shard caught even without checksum verification.
+    with safe_open(str(shard0), framework="pt", device="cpu") as handle:
+        meta = dict(handle.metadata() or {})
+        tensors = {k: handle.get_tensor(k) for k in handle.keys()}
+    bad_tensors = dict(tensors)
+    bad_tensors["prompt_embeds"] = tensors["prompt_embeds"].to(dtype=torch.float32)
+    save_file(bad_tensors, str(shard0), metadata=meta)
+    with pytest.raises(PromptCacheCorruptionError, match="dtype"):
+        reader.read("clip-001", verify_checksum=False)
+
+    # 4. Non-finite value inside shard caught even without checksum verification.
+    nan_tensors = dict(tensors)
+    nan_embeds = tensors["prompt_embeds"].clone()
+    nan_embeds[0, 0] = float("nan")
+    nan_tensors["prompt_embeds"] = nan_embeds
+    save_file(nan_tensors, str(shard0), metadata=meta)
+    with pytest.raises(PromptCacheCorruptionError, match="non-finite"):
+        reader.read("clip-001", verify_checksum=False)
+
+    # 5. Tampered shape inside shard caught even without checksum verification.
+    shape_tensors = dict(tensors)
+    shape_tensors["prompt_embeds"] = tensors["prompt_embeds"][:, :8].contiguous()
+    save_file(shape_tensors, str(shard0), metadata=meta)
+    with pytest.raises(PromptCacheCorruptionError, match="hidden_size"):
+        reader.read("clip-001", verify_checksum=False)
+
+    # 6. Extra unexpected tensor key inside shard rejected.
+    extra_tensors = dict(tensors)
+    extra_tensors["rogue"] = torch.zeros(1)
+    save_file(extra_tensors, str(shard0), metadata=meta)
+    with pytest.raises(PromptCacheCorruptionError, match="Unexpected tensor keys"):
+        reader.read("clip-001", verify_checksum=False)
+
+    # 7. Restore shard0 and tamper manifest spec_digest -> rejected on open.
+    shard0.write_bytes(orig_shard0_bytes)
+    bad_manifest = dict(manifest)
+    bad_manifest["spec_digest"] = "0" * 64
+    manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(PromptCacheCorruptionError, match="spec_digest"):
+        PromptEmbeddingCacheReader.open(cache_dir, spec)
+
+    # 8. Path traversal in manifest rejected on open.
+    traversal_manifest = json.loads(json.dumps(manifest))
+    traversal_manifest["entries"]["clip-001"]["file"] = "../escape.safetensors"
+    manifest_path.write_text(json.dumps(traversal_manifest), encoding="utf-8")
+    with pytest.raises(PromptCacheCorruptionError, match="escapes cache directory"):
+        PromptEmbeddingCacheReader.open(cache_dir, spec)
+
+    # 9. Schema version mismatch rejected on open.
+    schema_manifest = json.loads(json.dumps(manifest))
+    schema_manifest["schema_version"] = 999
+    manifest_path.write_text(json.dumps(schema_manifest), encoding="utf-8")
+    with pytest.raises(PromptCacheMismatchError, match="schema_version"):
+        PromptEmbeddingCacheReader.open(cache_dir, spec)
+
+
+def test_writer_rejects_bad_inputs_and_duplicates(tmp_path: Path) -> None:
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "cache"
+    with PromptEmbeddingCacheWriter(cache_dir, spec) as writer:
+        good = EncodedPrompt(
+            prompt_embeds=torch.ones((4, 16), dtype=torch.bfloat16),
+            input_ids=torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64),
+            attention_mask=torch.ones((6,), dtype=torch.int64),
+            prompt_start=2,
+        )
+        writer.write_entry("s1", good, prompt="hello")
+
+        with pytest.raises(PromptCacheError, match="Duplicate sample_id"):
+            writer.write_entry("s1", good, prompt="hello")
+
+        with pytest.raises(PromptCacheError, match="non-finite"):
+            bad = replace(good, prompt_embeds=torch.tensor([[float("inf")] * 16], dtype=torch.bfloat16))
+            writer.write_entry("s_inf", bad)
+
+        with pytest.raises(PromptCacheError, match="tail length"):
+            too_long = replace(good, prompt_embeds=torch.ones((5, 16), dtype=torch.bfloat16))
+            writer.write_entry("s_long", too_long)
+
+    # Non-empty dir rejected unless overwrite=True.
+    with pytest.raises(PromptCacheError, match="non-empty"):
+        PromptEmbeddingCacheWriter(cache_dir, spec)
+
+
+def test_config_digest_and_magi2_encoder_adapter(tmp_path: Path) -> None:
+    model_dir = tmp_path / "qwen35"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"hidden_size": 5120, "num_hidden_layers": 64}\n', encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text('{"bos_token": null}\n', encoding="utf-8")
+
+    spec1 = build_spec_from_model_dir(
+        model_dir,
+        encoder_revision="hf-rev-1",
+        tokenizer_revision="tok-rev-1",
+        hidden_size=16,
+    )
+    digest_before = compute_config_digest(model_dir)
+    assert spec1.config_digest == digest_before
+
+    # Changing tokenizer_config.json changes config_digest.
+    (model_dir / "tokenizer_config.json").write_text('{"bos_token": "<|im_start|>"}\n', encoding="utf-8")
+    assert compute_config_digest(model_dir) != digest_before
+
+    # Adapter calls build_inputs() once and wraps Magi2TextEncoder interface.
+    class _FakeMagi2TextEncoder:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+            self.build_calls = 0
+
+        def build_inputs(self, prompt: str, groups: list[dict[str, Any]]) -> tuple[dict[str, torch.Tensor], int]:
+            self.build_calls += 1
+            return {
+                "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.int64),
+                "attention_mask": torch.ones((1, 6), dtype=torch.int64),
+            }, 2
+
+        def _embed(self, inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+            seq = inputs["input_ids"].shape[1]
+            return torch.ones((1, seq, 16), dtype=torch.bfloat16), torch.arange(seq).unsqueeze(0)
+
+        def encode_prepared(self, features: dict[str, Any]) -> torch.Tensor:
+            start = features["prompt_start"]
+            return features["inputs_embeds"][0, start:].to(device="cpu", dtype=torch.bfloat16)
+
+    fake = _FakeMagi2TextEncoder()
+    adapter = Magi2TextEncoderAdapter(fake)
+    encoded = adapter.encode_with_inputs("test prompt", groups=[{"image": "a.png"}])
+    assert fake.build_calls == 1
+    assert encoded.prompt_embeds.shape == (4, 16)
+    assert encoded.prompt_embeds.dtype == torch.bfloat16
+    assert encoded.prompt_start == 2
+    assert encoded.prompt_embeds_mask is not None and encoded.prompt_embeds_mask.dtype == torch.bool
+    assert encoded.reference_digest == compute_reference_digest([{"image": "a.png"}])
+    assert encoded.prompt_sha256 == sha256_text("test prompt")
+
+
+def test_spec_rejects_empty_revisions_and_preserves_bool_attention_mask(tmp_path: Path) -> None:
+    with pytest.raises(PromptCacheError, match="encoder_revision"):
+        _make_spec(encoder_revision="   ")
+    with pytest.raises(PromptCacheError, match="tokenizer_revision"):
+        _make_spec(tokenizer_revision="")
+    with pytest.raises(PromptCacheError, match="config_digest"):
+        _make_spec(config_digest="")
+    with pytest.raises(PromptCacheError, match="dtype"):
+        _make_spec(dtype="int8")
+
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "bool_mask_cache"
+    bool_mask = torch.tensor([[True, True, True, True, False]], dtype=torch.bool)
+    encoded = EncodedPrompt(
+        prompt_embeds=torch.arange(32, dtype=torch.bfloat16).reshape(2, 16),
+        input_ids=torch.tensor([[1, 2, 3, 4, 0]], dtype=torch.int64),
+        attention_mask=bool_mask,
+        prompt_start=2,
+    )
+    with PromptEmbeddingCacheWriter(cache_dir, spec) as writer:
+        writer.write_entry("bool-1", encoded, prompt="ab")
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    loaded = reader.read("bool-1", expected_attention_mask=bool_mask)
+    assert loaded.attention_mask.dtype == torch.bool
+    assert torch.equal(loaded.attention_mask, bool_mask)
+    assert loaded.prompt_embeds.shape == (1, 2, 16)
+    assert loaded.prompt_embeds_mask.shape == (1, 2)
+    assert loaded.prompt_embeds_mask.dtype == torch.bool
+    torch.testing.assert_close(loaded.prompt_embeds, encoded.prompt_embeds.unsqueeze(0), rtol=0, atol=0)
+
+
+def test_sdpa_backend_persisted_and_validated(tmp_path: Path) -> None:
+    with pytest.raises(PromptCacheError, match="sdpa_backend"):
+        _make_spec(sdpa_backend="   ")
+
+    spec = _make_spec(hidden_size=16, sdpa_backend="cudnn")
+    cache_dir = tmp_path / "sdpa_cache"
+    encoded = EncodedPrompt(
+        prompt_embeds=torch.ones((2, 16), dtype=torch.bfloat16),
+        input_ids=torch.tensor([[1, 2, 3]], dtype=torch.int64),
+        attention_mask=torch.ones((1, 3), dtype=torch.int64),
+        prompt_start=1,
+    )
+    with PromptEmbeddingCacheWriter(cache_dir, spec) as writer:
+        writer.write_entry("s1", encoded, prompt="hi")
+
+    manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["binding"]["sdpa_backend"] == "cudnn"
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert reader.spec.sdpa_backend == "cudnn"
+
+    with pytest.raises(PromptCacheMismatchError, match="sdpa_backend"):
+        PromptEmbeddingCacheReader.open(cache_dir, replace(spec, sdpa_backend="flash"))
+    with pytest.raises(PromptCacheMismatchError, match="sdpa_backend"):
+        PromptEmbeddingCacheReader.open(cache_dir, replace(spec, sdpa_backend=None))
+
+
+def test_resolve_model_revision_and_auto_spec(tmp_path: Path) -> None:
+    sha_hf = "a" * 40
+    snap_dir = tmp_path / "hub" / "models--Qwen--Qwen3.5-27B" / "snapshots" / sha_hf
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "config.json").write_text('{"hidden_size": 5120}\n', encoding="utf-8")
+    (snap_dir / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+
+    # Direct HF snapshot layout
+    assert resolve_model_revision(snap_dir) == sha_hf
+
+    # Symlink pointing into HF snapshot layout
+    link_dir = tmp_path / "model_link"
+    link_dir.symlink_to(snap_dir)
+    assert resolve_model_revision(link_dir) == sha_hf
+
+    # Auto-resolved spec from snapshot directory with sdpa_backend
+    spec = build_spec_from_model_dir(snap_dir, hidden_size=16, sdpa_backend="cudnn")
+    assert spec.encoder_revision == sha_hf
+    assert spec.tokenizer_revision == sha_hf
+    assert spec.sdpa_backend == "cudnn"
+
+    # Git checkout: detached HEAD
+    sha_git = "b" * 40
+    git_repo = tmp_path / "git_model"
+    (git_repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (git_repo / ".git" / "HEAD").write_text(f"{sha_git}\n", encoding="utf-8")
+    assert resolve_model_revision(git_repo) == sha_git
+
+    # Git checkout: symbolic ref -> loose ref
+    sha_main = "c" * 40
+    (git_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_repo / ".git" / "refs" / "heads" / "main").write_text(f"{sha_main}\n", encoding="utf-8")
+    assert resolve_model_revision(git_repo) == sha_main
+
+    # Git checkout: symbolic ref -> packed-refs
+    sha_packed = "d" * 40
+    (git_repo / ".git" / "refs" / "heads" / "main").unlink()
+    (git_repo / ".git" / "packed-refs").write_text(f"# pack-refs\n{sha_packed} refs/heads/main\n", encoding="utf-8")
+    assert resolve_model_revision(git_repo) == sha_packed
+
+    # Plain directory falls back or raises clearly
+    plain_dir = tmp_path / "plain_model"
+    plain_dir.mkdir()
+    assert resolve_model_revision(plain_dir, fallback_revision="manual-rev") == "manual-rev"
+    with pytest.raises(PromptCacheError, match="Could not resolve model revision"):
+        resolve_model_revision(plain_dir)
