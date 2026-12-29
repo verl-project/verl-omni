@@ -136,8 +136,8 @@ class AsyncTeacherHiddenStatesManager:
         hidden = teacher_output.extra_fields.get("teacher_hidden_states", None)
         if hidden is None:
             raise RuntimeError(
-                "Teacher returned no teacher_hidden_states; check that the teacher engine has the "
-                "hidden-states patch applied and return_hidden_states was requested."
+                "Teacher returned no teacher_hidden_states; check that return_hidden_states was "
+                "requested and the teacher engine supports it."
             )
         if hidden.shape[0] != len(sequence_ids):
             raise RuntimeError(

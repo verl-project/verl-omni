@@ -53,4 +53,12 @@ run_test 7 "Qwen3-Omni Thinker GSPO LoRA + on-policy distillation e2e (V1)" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS=2 \
     bash tests/special_e2e/run_opd_qwen3_omni_thinker_lora_v1_smoke.sh "${omni_trainer_args[@]}"
 
+# MiniCPM-o 4.5 talker recipe: tiny random remote-code checkpoint WITH the talker
+# stage; the frozen thinker answers on-policy, the talker speaks it, and the actor
+# teacher-forces the codec frames through the packed talker forward (2+ samples
+# per micro-batch, use_remove_padding=true).
+run_test 8 "MiniCPM-o 4.5 talker OPD recipe LoRA e2e (collocated sync, V1, packed actor)" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS=2 \
+    bash tests/special_e2e/run_talker_opd_minicpmo_lora_smoke.sh "${omni_trainer_args[@]}"
+
 gpu_smoke_summary

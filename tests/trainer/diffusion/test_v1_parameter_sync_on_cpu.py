@@ -465,6 +465,11 @@ def test_ar_advantages():
     assert ar_batch.batch["advantages"].tolist() == [[2], [2]]
     assert batch.batch["advantages"].tolist() == [[3], [4]]
 
+    sync_trainer = object.__new__(_SyncTrainerStub)
+    sync_trainer.config = trainer.config
+    ar_batch = DataProto.from_single_dict({"rm_scores": rewards, "old_log_probs": torch.zeros(2, 1), "uid": uid})
+    assert sync_trainer._compute_ar_advantage(ar_batch).batch["advantages"].tolist() == [[2], [2]]
+
 
 def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
     def baseline_shift(sample_level_rewards, index, reward_baselines, config=None):
