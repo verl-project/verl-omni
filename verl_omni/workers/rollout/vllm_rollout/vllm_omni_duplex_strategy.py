@@ -488,9 +488,10 @@ class DuplexStrategy(ARStrategy):
         commit) first, then silence at the unit cadence until the policy
         speaks — the engine emits that decision only after the unit's audio is
         appended, so an unfed wait cannot observe a floor-take — then waits
-        ``inject.delay_s`` and feeds the clip; the commit rides its last speech
-        chunk. A model that never speaks within the horizon still gets the
-        speech fed.
+        ``inject.delay_s`` and feeds the clip (a clip whose inject instant
+        expired while the lead-in was fed starts at the next live deadline,
+        still one unit per append); the commit rides its last speech chunk. A
+        model that never speaks within the horizon still gets the speech fed.
 
         Returns:
             For interruption episodes, ``(start, end)``: the 1-based indices,
@@ -546,10 +547,21 @@ class DuplexStrategy(ARStrategy):
             schedule = clock[0]
             # A slot past the inject instant is dropped. The clip starts at
             # the onset plus the requested delay.
-            if schedule > onset + delay:
-                schedule = onset + delay
+            inject_at = onset + delay
+            if schedule > inject_at:
+                # A policy that spoke during the lead-in leaves the inject instant in the
+                # past once the lead-in ends: the clip starts now, at a live deadline, so its
+                # appends keep the unit cadence instead of running back-to-back.
+                if inject_at < loop.time():
+                    logger.warning(
+                        "duplex episode %s: the inject instant (%.2fs after the speak onset) passed before the "
+                        "lead-in ended; starting the interrupting clip now",
+                        run_spec["episode_id"],
+                        delay,
+                    )
+                schedule = max(inject_at, loop.time())
             else:
-                while schedule < onset + delay - unit_seconds / 2:
+                while schedule < inject_at - unit_seconds / 2:
                     await self._submit_at(
                         session,
                         {"pcm": _silence_chunk(unit_samples), "is_speech": False},
@@ -559,7 +571,7 @@ class DuplexStrategy(ARStrategy):
                     )
                     schedule += unit_seconds
                     schedule = max(schedule, loop.time())
-                schedule = max(schedule, onset + delay)
+                schedule = max(schedule, inject_at)
             # Both anchors ride the fed-chunk index: the clip's first and last
             # speech-carrying chunks open and close the speech (the tail is silence).
             speech_chunk_span = (len(fed_chunks) + speech_indices[0] + 1, len(fed_chunks) + last_speech_index + 1)

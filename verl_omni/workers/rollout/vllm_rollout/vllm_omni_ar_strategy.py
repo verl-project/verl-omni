@@ -348,6 +348,16 @@ class ARStrategy(OmniStrategyBase):
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
         deploy_dict.update(adapter_cls.deploy_config_overrides(pipeline_mode))
         if deploy_dict.get("session_mode") == "duplex":
+            if lora_extras:
+                # The pinned duplex engine reads no LoRA selector from the session config, so a
+                # trainable unmerged adapter would be synced but never selected: every session
+                # would run the base weights while the actor trains the adapter. Merged LoRA
+                # rides in the base weights and needs no engine LoRA args (lora_extras is empty).
+                raise ValueError(
+                    "vLLM-Omni's duplex engine takes LoRA only as merged weights: the session config "
+                    "carries no LoRA selector, so rollout sessions would run the base weights while the "
+                    "actor trains the adapter. Set actor_rollout_ref.model.lora.merge=True."
+                )
             capacity = _duplex_session_capacity(engine_kwargs, self.server.config)
             if capacity is not None:
                 # A parked session holds its runner slot until the next step frees it, so the

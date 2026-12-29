@@ -412,6 +412,31 @@ async def test_clip_starts_at_onset_plus_delay_at_the_unit_cadence(caplog):
 
 
 @pytest.mark.asyncio
+async def test_clip_appends_keep_the_unit_cadence_when_the_policy_spoke_during_the_lead_in(caplog):
+    # The speak event lands after the first lead-in unit, so the inject instant
+    # (onset + delay) has expired by the time the lead-in ends. The clip must
+    # start at a live deadline and stay one unit per append, not run back-to-
+    # back against the expired one.
+    engine = FakeDuplexOmni(script=[("after_append", 1, "response.speak")])
+    unit_seconds = UNIT_SAMPLES / SAMPLE_RATE_HZ
+    spec = _interruption_spec(
+        lead_in_chunks=_chunks(10, speech_from=0),
+        chunks=_chunks(3, speech_from=0),
+        inject={"delay_s": 0.6 * unit_seconds, "tail_silence_chunks": 0},
+        speak_wait_horizon_s=8.0,
+    )
+    with caplog.at_level(logging.WARNING):
+        await _strategy(engine).run_duplex_episode(spec)
+    times = engine.handles[0].append_times
+    assert len(times) == 13  # the lead-in, then the clip, no tail
+    clip = times[10:]
+    assert all(later - earlier >= unit_seconds / 2 for earlier, later in zip(clip, clip[1:], strict=False))
+    assert clip[0] >= times[9]  # never before the lead-in's last append
+    assert "past the unit deadline" not in caplog.text  # no append ran against an expired schedule
+    assert "inject instant" in caplog.text and "starting the interrupting clip now" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_interruption_lead_in_is_fed_before_the_clip_and_does_not_commit():
     engine = FakeDuplexOmni(script=["response.speak", "response.done", "session.closed"])
     result = await _strategy(engine).run_duplex_episode(
@@ -572,8 +597,9 @@ async def test_generate_hooks_refuse():
 
 def test_requires_a_duplex_engine_client():
     strategy = _strategy(None)
+    # The validator raises synchronously; no event loop is needed (or leaked).
     with pytest.raises(DuplexEpisodeError, match="did not build a duplex engine client"):
-        asyncio.get_event_loop_policy().new_event_loop().run_until_complete(strategy._require_duplex_client())
+        strategy._require_duplex_client()
 
 
 def test_strategy_selector_routes_duplex():
@@ -655,6 +681,8 @@ def _terminal_wire(*, response_id, epoch, turn_id, status, token_id, logprob, em
             [("response_id", [None, "resp-late"]), ("status", ["truncated_interruption", "completed"])],
             id="chronological",
         ),
+        # Epoch 0 carries the larger turn id and emission time, so only the epoch
+        # member of the sort key places it first: a key without epoch returns [1, 0].
         pytest.param(
             ["session.closed"],
             [
@@ -665,20 +693,20 @@ def _terminal_wire(*, response_id, epoch, turn_id, status, token_id, logprob, em
                     status="completed",
                     token_id=SPEAK_CONTENT_TOKEN_ID,
                     logprob=-1.0,
-                    emission_ns=2_000_000_000,
+                    emission_ns=1_000_000_000,
                 ),
                 _terminal_wire(
                     response_id="resp-0",
                     epoch=0,
-                    turn_id=0,
+                    turn_id=2,
                     status="completed",
                     token_id=LISTEN_TOKEN_ID,
                     logprob=-0.1,
-                    emission_ns=1_000_000_000,
+                    emission_ns=9_000_000_000,
                 ),
             ],
             [("epoch", [0, 1])],
-            id="epoch-tiebreak",
+            id="epoch-overrides-turn-and-time",
         ),
     ],
 )
@@ -875,3 +903,32 @@ async def test_server_admits_episodes_through_the_generation_gate():
     with pytest.raises(DuplexEpisodeError, match="rejecting new work"):
         await server.run_duplex_episode({"episode_id": "ep-2"})
     assert record["calls"] == 1 and server._active_generations == 0
+
+
+@pytest.mark.asyncio
+async def test_server_parked_episode_fails_fast_once_the_gate_turns_rejecting(monkeypatch):
+    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as server_module
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import DuplexEpisodeError
+
+    # abort_all_requests(reject_request=True) flips _rejecting and clears an already-clear
+    # resume event (the lifecycle suite pins it clear): a waiter parked under the earlier,
+    # non-rejecting pause is woken by nobody and would wait out the admission timeout.
+    monkeypatch.setattr(server_module, "_ADMISSION_RECHECK_S", 0.05)
+    record: dict[str, Any] = {"active": [], "calls": 0}
+    server = _server_with_strategy(_recording_strategy(record))
+    record["server"] = server
+    server._submission_paused = True
+    parked = asyncio.create_task(server.run_duplex_episode({"episode_id": "ep-1"}))
+    await asyncio.sleep(0.02)
+    assert record["calls"] == 0 and not server._resume_event.is_set()
+    server._rejecting = True  # the rejecting transition, resume event left clear
+    with pytest.raises(DuplexEpisodeError, match="rejecting new work"):
+        await asyncio.wait_for(parked, 1)
+    assert record["calls"] == 0 and server._active_generations == 0
+    # A paused, non-rejecting gate still parks: the admission timeout bounds it, nothing is admitted.
+    server._rejecting = False
+    monkeypatch.setenv("VERL_OMNI_ADMISSION_TIMEOUT_S", "0.2")
+    parked = asyncio.create_task(server.run_duplex_episode({"episode_id": "ep-2"}))
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(parked, 2)
+    assert record["calls"] == 0 and server._active_generations == 0

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import numbers
 import os
 from collections.abc import Mapping
@@ -429,6 +430,8 @@ def duplex_run_spec(
     The episode's ``sample_rate_hz`` and ``unit_samples`` must equal the
     adapter's ``duplex_sample_rate_hz`` / ``duplex_unit_samples``: the session
     feeds at that cadence and the trainer replays on the same audio clock.
+    The row's ``axis`` must equal its event annotation's: the driver keys the
+    injection on the former and the assembly and scoring on the latter.
     ``session_config`` is the adapter's ``duplex_session_config(model_path,
     instructions)``; the row's instructions reach the session through it or the
     spec is refused, so the replay never scores a context the session did not run.
@@ -436,7 +439,8 @@ def duplex_run_spec(
     lead-in and the clip after the speak onset; rows without that key feed
     ``chunks`` as before. The row's optional knobs: ``tail_horizon_s`` (8.0),
     ``tail_silence_s`` (2.0 s, rounded half up to whole units), ``inject_delay_s``
-    (0.6) and ``speak_wait_horizon_s`` (30.0).
+    (0.6) and ``speak_wait_horizon_s`` (30.0); each must be a finite number of
+    seconds ``>= 0``.
 
     Args:
         episode: The dataset row's episode mapping.
@@ -453,16 +457,24 @@ def duplex_run_spec(
         The run spec ``DuplexStrategy.run_duplex_episode`` consumes.
 
     Raises:
-        ValueError: When the episode's event annotation is invalid, it carries
-            no audio chunks, a chunk is not a non-empty 1-D numeric PCM array,
-            its framing is absent or differs from the adapter's, or the row
-            carries instructions the adapter's session config does not pass on.
+        ValueError: When the episode's event annotation is invalid or its axis
+            differs from the row's, it carries no audio chunks, a chunk is not
+            a non-empty 1-D numeric PCM array, its framing is absent or differs
+            from the adapter's, a time knob is negative or not finite, or the
+            row carries instructions the adapter's session config does not pass
+            on.
     """
     episode_id = episode.get("episode_id")
     try:
-        DuplexEpisodeEvent.from_mapping(dict(episode.get("event") or {}))
+        event = DuplexEpisodeEvent.from_mapping(dict(episode.get("event") or {}))
     except KeyError as exc:
         raise ValueError(f"duplex episode {episode_id!r}: event annotation lacks {exc}") from exc
+    axis = str(episode.get("axis"))
+    if axis != event.axis:
+        raise ValueError(
+            f"duplex episode {episode_id!r}: axis {episode.get('axis')!r} disagrees with its event annotation's "
+            f"axis {event.axis!r}; the driver would inject and the scorer would grade different episodes"
+        )
     for name, declared, value in (
         ("sample_rate_hz", adapter.duplex_sample_rate_hz, episode.get("sample_rate_hz")),
         ("unit_samples", adapter.duplex_unit_samples, episode.get("unit_samples")),
@@ -502,32 +514,56 @@ def duplex_run_spec(
             raise ValueError(f"duplex episode {episode_id!r} chunk pcm must be a non-empty 1-D array")
     run_spec: dict[str, Any] = {
         "episode_id": str(episode["episode_id"]),
-        "axis": str(episode["axis"]),
+        "axis": axis,
         "seed": int(seed),
         "chunks": clip_chunks or chunks,
         "event": dict(episode.get("event") or {}),
         "temperature": float(sampling_params.get("temperature", 0.7)),
         "top_p": float(sampling_params["top_p"]) if sampling_params.get("top_p") is not None else None,
         "top_k": int(sampling_params["top_k"]) if sampling_params.get("top_k") is not None else None,
-        "tail_horizon_s": float(episode.get("tail_horizon_s", 8.0)),
+        # An infinite tail would hold the session (and its open slot) forever; a negative
+        # one starves the speak wait. Checked here, before a server is acquired.
+        "tail_horizon_s": _non_negative_seconds(
+            episode.get("tail_horizon_s", 8.0), name="tail_horizon_s", episode_id=episode_id
+        ),
         "sample_rate_hz": sample_rate_hz,
         "unit_samples": unit_samples,
         "session_config": session_config,
     }
     if clip_chunks:
         run_spec["lead_in_chunks"] = chunks
-    if episode.get("axis") == "interruption":
-        tail_silence_s = float(episode.get("tail_silence_s", 2.0))
-        if not (tail_silence_s >= 0):
-            raise ValueError(f"duplex episode {episode_id!r} tail_silence_s must be >= 0, got {tail_silence_s!r}")
+    if axis == "interruption":
+        tail_silence_s = _non_negative_seconds(
+            episode.get("tail_silence_s", 2.0), name="tail_silence_s", episode_id=episode_id
+        )
         run_spec["inject"] = {
-            "delay_s": float(episode.get("inject_delay_s", 0.6)),
+            "delay_s": _non_negative_seconds(
+                episode.get("inject_delay_s", 0.6), name="inject_delay_s", episode_id=episode_id
+            ),
             "tail_silence_chunks": int(tail_silence_s / (unit_samples / sample_rate_hz) + 0.5),
         }
-        run_spec["speak_wait_horizon_s"] = float(episode.get("speak_wait_horizon_s", 30.0))
+        run_spec["speak_wait_horizon_s"] = _non_negative_seconds(
+            episode.get("speak_wait_horizon_s", 30.0), name="speak_wait_horizon_s", episode_id=episode_id
+        )
     if episode.get("commit"):
         run_spec["commit"] = True
     return run_spec
+
+
+def _non_negative_seconds(value: Any, *, name: str, episode_id: Any) -> float:
+    """One of the episode's time knobs as a finite number of seconds ``>= 0``.
+
+    Raises:
+        ValueError: When the knob is not a real number, or is negative or not
+            finite: the server would sleep or wait on it without a bound.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"duplex episode {episode_id!r} {name} must be a number of seconds, got {value!r}") from error
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"duplex episode {episode_id!r} {name} must be a finite number of seconds >= 0, got {value!r}")
+    return seconds
 
 
 def _undeclared_framing(adapter: type[OmniRolloutPipelineBase]) -> list[str]:

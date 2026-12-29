@@ -351,6 +351,62 @@ def test_run_spec_rejects_an_invalid_event_annotation(event):
 
 
 @pytest.mark.parametrize(
+    ("row_axis", "event_axis"),
+    [("turn", "interruption"), ("interruption", "turn")],
+)
+@pytest.mark.asyncio
+async def test_run_spec_refuses_a_row_axis_that_disagrees_with_its_event(row_axis, event_axis):
+    # The driver keys injection on the row's axis and the assembly and scoring on the
+    # event's: a mismatch would inject and grade different episodes. Refused first.
+    episode = {**_episode(event_axis), "axis": row_axis}
+    with pytest.raises(ValueError, match=f"axis {row_axis!r} disagrees with its event annotation's axis"):
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
+    loop, server = _loop(_server_result())
+    with pytest.raises(ValueError, match="disagrees with its event annotation"):
+        await loop.run({}, duplex_episode=episode, duplex_seed=1)
+    assert server.episodes == [] and loop.server_manager._load_balancer.acquired == []  # no server acquired
+
+
+@pytest.mark.parametrize(
+    ("knob", "value"),
+    [
+        *[("tail_horizon_s", value) for value in (float("inf"), float("-inf"), float("nan"), -1.0)],
+        ("speak_wait_horizon_s", float("inf")),
+        ("speak_wait_horizon_s", -1.0),
+        ("inject_delay_s", float("inf")),
+        ("inject_delay_s", -0.5),
+        ("tail_silence_s", float("inf")),
+    ],
+    ids=[
+        "tail-inf",
+        "tail-neg-inf",
+        "tail-nan",
+        "tail-negative",
+        "wait-inf",
+        "wait-negative",
+        "delay-inf",
+        "delay-negative",
+        "silence-inf",
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_spec_refuses_non_finite_or_negative_time_knobs_before_acquiring_a_server(knob, value):
+    # An infinite tail or wait would hold the session and its open slot forever (the
+    # admission timeout covers admission only); a negative one starves the wait.
+    episode = {**_episode("interruption"), knob: value}
+    with pytest.raises(ValueError, match=f"{knob} must be a finite number of seconds >= 0"):
+        duplex_run_spec(
+            episode, seed=1, sampling_params={}, adapter=FixtureDuplexAdapter, model_path=None, instructions=""
+        )
+    loop, server = _loop(_server_result())
+    with pytest.raises(ValueError, match=knob):
+        await loop.run({}, duplex_episode=episode, duplex_seed=1)
+    assert server.episodes == [] and loop.server_manager._load_balancer.acquired == []
+
+
+@pytest.mark.parametrize(
     "undeclared",
     [
         pytest.param({"duplex_sample_rate_hz": None}, id="sample-rate"),
@@ -502,6 +558,26 @@ async def test_partial_capture_twice_is_a_mask_zero_episode():
     assert output.response_ids == [0] and output.response_mask == [0]
     assert output.extra_fields["advantage_exclude"] is True
     assert len(server.episodes) == 2
+
+
+@pytest.mark.asyncio
+async def test_uncaptured_speech_tail_is_re_driven_once():
+    # The driver's closing anchor names the close-flush tail the capture omitted:
+    # a short capture (the tolerated one), re-driven like any other instead of
+    # surfacing as a permanent contract error.
+    tail_omitted = _server_result()
+    tail_omitted["event"] = {"axis": "interruption", "interrupt_speech_onset_s": 1.0, "interrupt_speech_end_s": 3.0}
+    tail_omitted["client_chunks"] = [np.zeros(UNIT_SAMPLES, dtype=np.float32) for _ in range(5)]
+    tail_omitted["speech_chunk_start_index"] = 3
+    tail_omitted["speech_chunk_end_index"] = 5  # the fifth fed chunk; the records carry four client units
+    captured = {**_server_result(), "event": dict(tail_omitted["event"])}
+    captured["speech_chunk_start_index"] = 3
+    captured["speech_chunk_end_index"] = 4
+    loop, server = _loop(captured, script=[tail_omitted, captured])
+    output = await loop.run({}, duplex_episode=_episode("interruption"), duplex_seed=11)
+    assert output.response_ids and output.extra_fields["advantage_exclude"] is False
+    assert len(server.episodes) == 2  # the original drive plus the retry
+    assert loop.server_manager._load_balancer.released_count == 1
 
 
 @pytest.mark.asyncio
@@ -730,6 +806,8 @@ def test_dump_strips_every_audio_array_from_the_dumped_payload(tmp_path, monkeyp
             )
         ],
         unit_pcm=[np.ones(4, dtype=np.float32)],
+        unit_mels=[np.ones((1, 4, 8), dtype=np.float32)],
+        unit_mel_lens=[4],
         response_logprobs=[-0.1],
         event={"axis": "turn", "user_turn_end_s": 2.0},
         status="completed",
@@ -741,8 +819,10 @@ def test_dump_strips_every_audio_array_from_the_dumped_payload(tmp_path, monkeyp
         ref_audio=DuplexRefAudio(pcm=np.ones(4, dtype=np.float32), sample_rate=8000, num_audio_tokens=1, source="test"),
     )
     payload = replay.to_extra_fields()  # include_pcm defaults to True
+    # Every audio array is present going in, so its absence below is the dump's doing.
     assert "unit_pcm" in payload and "pcm" in payload["ref_audio"]
+    assert "unit_mels" in payload and "unit_mel_lens" in payload
     assert dump_duplex_replay({DUPLEX_REPLAY_KEY: payload}, episode_id="ep-1") is True
     line = json.loads((tmp_path / "duplex_replay.jsonl").read_text().splitlines()[-1])
-    assert "unit_pcm" not in line and "unit_mels" not in line
+    assert "unit_pcm" not in line and "unit_mels" not in line and "unit_mel_lens" not in line
     assert "pcm" not in line["ref_audio"] and line["ref_audio"]["sample_rate"] == 8000

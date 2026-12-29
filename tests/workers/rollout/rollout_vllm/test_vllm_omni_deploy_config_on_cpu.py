@@ -562,7 +562,9 @@ class _AsyncChunkAdapter(_OneStageAdapter):
         return {"async_chunk": True}
 
 
-def _run_adapter_write_deploy_config(monkeypatch, adapter_cls, *, engine_kwargs=None, num_workers=None):
+def _run_adapter_write_deploy_config(
+    monkeypatch, adapter_cls, *, engine_kwargs=None, num_workers=None, model_config=None
+):
     """Generate the deploy config ``adapter_cls`` declares, through the AR strategy's writer.
 
     Returns the parsed deploy config and the engine-kwargs mapping after the write.
@@ -572,7 +574,8 @@ def _run_adapter_write_deploy_config(monkeypatch, adapter_cls, *, engine_kwargs=
         config.agent = types.SimpleNamespace(num_workers=num_workers)
     fake_self = types.SimpleNamespace(
         config=config,
-        model_config=types.SimpleNamespace(lora={}, lora_rank=0, true_on_policy=False),
+        # No trainable LoRA unless a test brings one.
+        model_config=model_config or types.SimpleNamespace(lora={}, lora_rank=0, true_on_policy=False),
     )
     monkeypatch.setenv(get_visible_devices_keyword(), "0,1")
     engine_kwargs = dict(engine_kwargs or {})
@@ -672,6 +675,22 @@ def test_duplex_capacity_refuses_non_positive_or_missing_factors(monkeypatch, en
         _run_adapter_write_deploy_config(
             monkeypatch, _DuplexAdapter, engine_kwargs=engine_kwargs, num_workers=num_workers
         )
+
+
+def test_duplex_deploy_refuses_a_trainable_unmerged_lora(monkeypatch):
+    # The pinned duplex engine reads no LoRA selector from the session config: a synced
+    # unmerged adapter would never be selected and every session would run the base weights
+    # while the actor trains the adapter. Refused at deploy time, before any session opens.
+    unmerged = types.SimpleNamespace(lora={}, lora_rank=16, true_on_policy=False)
+    with pytest.raises(ValueError, match=r"duplex engine takes LoRA only as merged weights.*lora\.merge=True"):
+        _run_adapter_write_deploy_config(monkeypatch, _DuplexAdapter, model_config=unmerged)
+    # Merged LoRA rides in the base weights: the duplex deploy goes through without engine LoRA args.
+    merged = types.SimpleNamespace(lora={"merge": True}, lora_rank=16, true_on_policy=False)
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _DuplexAdapter, model_config=merged)
+    assert deploy["session_mode"] == "duplex" and "enable_lora" not in deploy["stages"][0]["engine_extras"]
+    # The turn-based AR deploy keeps its unmerged LoRA engine args.
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _OneStageAdapter, model_config=unmerged)
+    assert deploy["stages"][0]["engine_extras"]["enable_lora"] is True
 
 
 @pytest.mark.parametrize("value", ["4", 4, [1]])

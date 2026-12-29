@@ -13,6 +13,7 @@
 # limitations under the License.
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -58,6 +59,10 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+#: How often a parked duplex episode re-reads the admission gate. The rejecting
+#: transition (``abort_all_requests(reject_request=True)``) clears an already-clear
+#: resume event and so wakes nobody; a paused, non-rejecting call still parks.
+_ADMISSION_RECHECK_S = 1.0
 
 
 def _abort_ack_timeout_s() -> float:
@@ -507,10 +512,12 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
         The episode enters through the same admission gate as ``generate``:
         while submission is paused it waits for the resume event (bounded by
-        the admission timeout), and while the server is rejecting requests it
-        fails instead of waiting. An admitted episode counts as an active
-        generation until it returns, so ``quiesce_generation`` waits for open
-        sessions before validation sleeps or weights sync.
+        the admission timeout, and re-checked every :data:`_ADMISSION_RECHECK_S`
+        so a gate that turns rejecting wakes a parked episode too), and while
+        the server is rejecting requests it fails instead of waiting. An
+        admitted episode counts as an active generation until it returns, so
+        ``quiesce_generation`` waits for open sessions before validation sleeps
+        or weights sync.
 
         Args:
             run_spec: One episode, as the duplex agent loop's run spec.
@@ -533,7 +540,10 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             while self._submission_paused:
                 if self._rejecting:
                     raise DuplexEpisodeError("the rollout server is rejecting new work; duplex episode not admitted")
-                await self._resume_event.wait()
+                # The rejecting transition leaves the resume event clear, so the wait is
+                # bounded and the gate re-read; the admission timeout above still bounds the park.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._resume_event.wait(), timeout=_ADMISSION_RECHECK_S)
         self._active_generations += 1
         try:
             return await strategy.run_duplex_episode(run_spec)
