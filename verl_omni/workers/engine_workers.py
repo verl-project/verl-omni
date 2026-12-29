@@ -17,7 +17,6 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -700,7 +699,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.ref: TrainingWorker = None
         self.teachers: dict[str, TrainingWorker] = {}
         self.rollout: BaseRollout = None
-        self._trajectory_materializer: Callable[[TensorDict], TensorDict] | None = None
+        self._trajectory_materializer: DiffusionTrajectoryMaterializer | None = None
         assert self.role in ["actor", "rollout", "ref", "teacher", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
