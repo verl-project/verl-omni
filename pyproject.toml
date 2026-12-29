@@ -90,6 +90,7 @@ dev = [
     "py-spy",
     "pytest-asyncio",
     "pytest-rerunfailures",
+    "pytest-timeout",
     "pytest-xdist",
 ]
 ocr = [

@@ -19,10 +19,10 @@ the steps for adding a test. Follow it. This skill adds what it does not cover.
   label is single-use: `drop-ci-labels.yml` removes every label whose name contains
   `ci` on every `synchronize`, so a new push does **not** re-run the job until you
   re-add a label whose name contains `ci`.
-- `tests/special_sanity/` runs as its own job; its suffix-less `test_*.py` and
-  `check_*.py` files are skipped by the CPU job's `python_files` override, but its
-  two `*_on_cpu.py` files (`test_gpu_smoke_log_guard_on_cpu.py`,
-  `test_gpu_smoke_selector_on_cpu.py`) match it and run in both jobs.
+- `tests/special_sanity/` runs as its own job (sanity) and the CPU unit job ignores the
+  whole directory (`--ignore=tests/special_sanity`): CI-infrastructure tests live there
+  even when suffixed `*_on_cpu.py` (see the guide's Placement / CI-Test Tier sections).
+  A failing `tests/special_sanity/*_on_cpu.py` belongs to sanity, not the unit job.
 
 ## Idioms the guide leaves to the reader
 
