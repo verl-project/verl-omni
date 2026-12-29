@@ -78,8 +78,25 @@ def test_session_config_carries_the_speech_gated_listen_opt_in():
     # The driver merges extra_body key-wise over its own auto_response; the
     # plugin key that keeps a sampled listen during user speech must survive.
     assert MiniCPMODuplexRolloutAdapter.duplex_session_config("/models/MiniCPM-o-4_5") == {
-        "extra_body": {"allow_speech_interruption": True}
+        "extra_body": {"allow_speech_interruption": True},
+        "instructions": "",
     }
+
+
+@pytest.mark.parametrize("instructions", [None, "", "You are terse."])
+def test_session_config_passes_the_instructions_to_the_session(instructions):
+    # Rollout/replay parity: the plugin builds the system prompt from the session
+    # instructions exactly as the replay's context layout does, so the loop's
+    # parity guard (a row's instructions must reach the session config) holds.
+    policy = pytest.importorskip(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy",
+        reason="the engine's MiniCPM-o 4.5 duplex policy module is not importable",
+    )
+    config = MiniCPMODuplexRolloutAdapter.duplex_session_config(None, instructions=instructions)
+    replay_text = layout().context_layout(instructions, ref_audio_rows=60).instructions
+    assert policy.MiniCPMO45DuplexPolicy.session_context_texts(config["instructions"], True) == (
+        policy.MiniCPMO45DuplexPolicy.session_context_texts(replay_text, True)
+    )
 
 
 def test_deploy_config_declares_duplex_session_mode(monkeypatch):

@@ -109,8 +109,9 @@ Members the collation consumes:
   session embeds a reference clip — the audio markers with one unit
   placeholder per embedding row. The layout owns the default it substitutes
   for a falsy `instructions` and **must substitute exactly what the engine
-  does**: the driver never sends `instructions`, so the engine opens with
-  its default and a replay with another text shifts every
+  does**: the session receives the same `instructions` the replay lays in
+  (through `duplex_session_config`), the engine applies its own default to a
+  falsy text, and a replay that substituted a different one would shift every
   policy-gradient position silently. MiniCPM-o's default,
   `"Streaming Omni Conversation."`, is locked against the engine's
   `session_context_texts`.
@@ -162,14 +163,18 @@ The duplex interface (`verl_omni/pipelines/model_base.py`):
   pg_tokens)`** — the layout plus `build_replay`, then the mel features
   attached (`unit_mels` / `unit_mel_lens`). `model_path` is the actor
   checkpoint the engine resolved the bundled reference clip from.
-- **`duplex_session_config(model_path)`** — the `open_session` fields the
-  adapter owns. The driver owns `modalities`, `action_capture`, `seed`,
-  `temperature` and `extra_body.auto_response`; a nested `extra_body`
-  merges key-wise, so plugin keys survive. MiniCPM-o returns
-  `{"extra_body": {"allow_speech_interruption": True}}`: the engine's
-  speech-gated opt-in that keeps a sampled listen during user speech a
-  listen, so speech before the user's turn end is the policy's own barge-in
-  and scores as one.
+- **`duplex_session_config(model_path, instructions)`** — the `open_session`
+  fields the adapter owns. The driver owns `modalities`, `action_capture`,
+  `seed`, `temperature` and `extra_body.auto_response`; a nested `extra_body`
+  merges key-wise, so plugin keys survive. Pass `instructions` through when
+  the plugin builds its system prompt from the session instructions, as
+  MiniCPM-o's does: the loop refuses a row whose non-empty instructions the
+  config does not pass on, because the replay would score a context the
+  session never ran. MiniCPM-o returns
+  `{"extra_body": {"allow_speech_interruption": True}, "instructions": ...}`.
+  `allow_speech_interruption` is the engine's speech-gated opt-in that keeps a
+  sampled listen during user speech a listen, so speech before the user's turn
+  end is the policy's own barge-in and scores as one.
 - **`deploy_config_overrides(pipeline_mode)`** — the deploy-config fields the
   mode needs: `session_mode: duplex`, the model runner that publishes
   capture (`model_runner: v2` for MiniCPM-o), and the `duplex_session`
@@ -248,10 +253,10 @@ chunks the driver feeds, with speech hints and the framing fields.
   policy speaks, then the clip.
 - **`commit=true`** lets the driver commit on the last speech chunk;
   `duplex_seed` seeds the session; `data_source` is the corpus tag (the
-  dataset appends the axis). Leave `instructions` absent: the driver does not
-  send it, so the engine opens with its default and the layout substitutes
-  the same text — a non-default row text would describe a context the
-  engine did not open.
+  dataset appends the axis). `instructions` is optional on the row: when
+  present it reaches the session through `duplex_session_config` and the
+  replay through the layout, so both carry the same text; leave it absent
+  for the model's default.
 - Optional per-row knobs: `tail_silence_s` (2.0 s, rounded to whole
   units), `inject_delay_s` (0.6), `tail_horizon_s` (8.0),
   `speak_wait_horizon_s` (30.0).

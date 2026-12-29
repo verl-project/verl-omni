@@ -168,21 +168,26 @@ class MiniCPMODuplexRolloutAdapter(MiniCPMORolloutAdapter):
         }
 
     @classmethod
-    def duplex_session_config(cls, model_path: str) -> dict[str, Any]:
-        """The plugin key the duplex turn-taking depends on.
+    def duplex_session_config(cls, model_path: str | None, instructions: str | None = None) -> dict[str, Any]:
+        """The plugin key the duplex turn-taking depends on, and the session's system text.
 
         ``extra_body.allow_speech_interruption`` is the engine's speech-gated
         opt-in: a sampled ``listen`` on a unit marked as user speech stays a
         listen, so speech before the user's turn end is the policy's own
-        barge-in and scores as one.
+        barge-in and scores as one. ``instructions`` is passed through as the
+        session's instructions: the plugin builds the system prompt from it (a
+        falsy value selects the model default), exactly as the replay's context
+        layout does, so the session and the replay score the same text.
 
         Args:
             model_path: The actor model path (unused).
+            instructions: The episode's system text, ``None`` or ``""`` for the
+                model default.
 
         Returns:
             The adapter's ``open_session`` fields.
         """
-        return {"extra_body": {"allow_speech_interruption": True}}
+        return {"extra_body": {"allow_speech_interruption": True}, "instructions": instructions or ""}
 
     @classmethod
     def build_duplex_replay(
