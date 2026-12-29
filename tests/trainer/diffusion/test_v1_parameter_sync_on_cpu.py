@@ -398,6 +398,7 @@ def test_estimator_fields(monkeypatch, metadata):
     trainer.config = OmegaConf.create({"algorithm": {"adv_estimator": "scaled", "global_std": False}})
     trainer.tokenizer = SimpleNamespace(pad_token_id=0)
     trainer.worker_side_trajectory = True
+    trainer.trajectory_cache_max_bytes = 0
     stored = {
         "prompts": torch.ones(3, 1),
         "rm_scores": torch.ones(3, 1),
