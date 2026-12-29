@@ -214,7 +214,7 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 | **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B) and `nvidia/Cosmos3-Nano` (16B; shared adapter package also inspects `Cosmos3-Super*` 64B) |
 | **Architecture** | Mixture-of-Transformers (`Cosmos3OmniTransformer`, Nemotron/Qwen3 understanding backbone + generation DiT stream with 3D M-RoPE) |
 | **Modality** | Text → Image and Text + First-Frame Image → Video (`Cosmos3OmniPipeline` / `Cosmos3OmniDiffusersPipeline`) |
-| **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`) |
+| **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`, plus optional `mlp_moe_gen.{gate_proj,up_proj,down_proj}`) |
 | **Condition images** | Zero for T2I; exactly one first-frame reference image for I2V |
 
 **Supported trainers:**
