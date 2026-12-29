@@ -2,49 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compose the public Geo3K launcher and check the full-model V1 formulation."""
 
-import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 
-import pytest
 from omegaconf import OmegaConf
+
+from tests.trainer.omni.megatron_launcher_utils import compose_megatron_launcher_config
 
 
 def test_geo3k_full_model_recipe(tmp_path):
     root = Path(__file__).parents[3]
     launcher = root / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh"
-    env = dict(
-        os.environ,
-        GEO3K_CONFIG_ONLY="1",
-        MODEL_PATH="/tmp/model",
-        TRAIN_FILE="/tmp/train.parquet",
-        VAL_FILE="/tmp/test.parquet",
-        OUTPUT_DIR=str(tmp_path),
-        PYTHON=sys.executable,
+    returncode, stderr, path = compose_megatron_launcher_config(
+        launcher,
+        tmp_path,
+        tmp_path / "_stub",
+        env_overrides={
+            "GEO3K_CONFIG_ONLY": "1",
+            "MODEL_PATH": "/tmp/model",
+            "TRAIN_FILE": "/tmp/train.parquet",
+            "VAL_FILE": "/tmp/test.parquet",
+        },
     )
-    process = subprocess.Popen(
-        ["bash", str(launcher)],
-        cwd=root,
-        env=env,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
-        pytest.fail(f"Geo3K config timed out: {stderr[-2000:]}")
-    assert process.returncode == 0, stderr[-3000:]
-    [path] = tmp_path.glob("run.*/config.yaml")
+    assert returncode == 0, stderr[-3000:]
+    assert path is not None
     config = OmegaConf.load(path)
     model, actor, rollout = (config.actor_rollout_ref[k] for k in ("model", "actor", "rollout"))
     assert model.model_type == "omni_model" and model.lora.rank == 0

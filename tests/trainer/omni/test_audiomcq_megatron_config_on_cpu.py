@@ -3,10 +3,6 @@
 """Catch FSDP dispatch and stale V0 config keys before allocating Megatron GPUs."""
 
 import inspect
-import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +12,7 @@ from omegaconf import OmegaConf
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import McoreActorConfig, McoreEngineConfig
 
+from tests.trainer.omni.megatron_launcher_utils import compose_megatron_launcher_config
 from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
 
 REPO_ROOT = Path(__file__).parents[3]
@@ -24,42 +21,22 @@ LAUNCHER = REPO_ROOT / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron
 
 @pytest.fixture(scope="module")
 def public_recipe_config(tmp_path_factory):
-    output_dir = tmp_path_factory.mktemp("audiomcq-config") / "artifacts"
-    env = os.environ.copy()
-    env.pop("VERL_USE_EXTERNAL_MODULES", None)  # the default case is asserted below
-    env.update(
-        {
+    base_dir = tmp_path_factory.mktemp("audiomcq-config")
+    output_dir = base_dir / "artifacts"
+    returncode, stderr, config_path = compose_megatron_launcher_config(
+        LAUNCHER,
+        output_dir,
+        base_dir / "_stub",
+        env_overrides={
             "AUDIO_MCQ_CONFIG_ONLY": "1",
             "MODEL_PATH": "/tmp/model",
-            "OUTPUT_DIR": str(output_dir),
-            "PYTHON": sys.executable,
             "TRAIN_FILE": "/tmp/train.parquet",
             "VAL_FILE": "/tmp/validation.parquet",
-        }
+        },
+        unset_env=("VERL_USE_EXTERNAL_MODULES",),
     )
-    # The real Hydra entry point may take over a minute to import on CPU CI.
-    # Own the entire process group so a timeout cannot orphan shell/tee children.
-    process = subprocess.Popen(
-        ["bash", str(LAUNCHER)],
-        cwd=REPO_ROOT,
-        env=env,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
-        pytest.fail(f"AudioMCQ config-only launcher timed out; stdout={stdout[-2000:]}, stderr={stderr[-2000:]}")
-    assert process.returncode == 0, f"AudioMCQ config-only launcher failed: {stderr[-2000:]}"
-    [config_path] = output_dir.glob("run.*/config.yaml")
+    assert returncode == 0, f"AudioMCQ config-only launcher failed: {stderr[-2000:]}"
+    assert config_path is not None
     return config_path
 
 

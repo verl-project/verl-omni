@@ -2,51 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compose the shared AVQA video dataset on the Megatron separate-async route."""
 
-import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
 
+from tests.trainer.omni.megatron_launcher_utils import compose_megatron_launcher_config
+
+_UNSET_ENV = ("NUM_GPUS", "ROLLOUT_GPUS", "ROLLOUT_TP", "MAX_PROMPT_LENGTH", "MAX_RESPONSE_LENGTH")
+
 
 def _compose(tmp_path, overrides, *arguments):
     root = Path(__file__).parents[3]
     launcher = root / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh"
-    env = dict(
-        os.environ,
-        AVQA_VIDEO_CONFIG_ONLY="1",
-        MODEL_PATH="/tmp/model",
-        TRAIN_FILE="/tmp/avqa_video_train.parquet",
-        VAL_FILE="/tmp/avqa_video_validation.parquet",
-        OUTPUT_DIR=str(tmp_path),
-        PYTHON=sys.executable,
+    env_overrides = {
+        "AVQA_VIDEO_CONFIG_ONLY": "1",
+        "MODEL_PATH": "/tmp/model",
+        "TRAIN_FILE": "/tmp/avqa_video_train.parquet",
+        "VAL_FILE": "/tmp/avqa_video_validation.parquet",
+        **overrides,
+    }
+    returncode, stderr, _ = compose_megatron_launcher_config(
+        launcher,
+        tmp_path,
+        tmp_path / "_stub",
+        env_overrides=env_overrides,
+        unset_env=_UNSET_ENV,
+        arguments=arguments,
     )
-    for key in ("NUM_GPUS", "ROLLOUT_GPUS", "ROLLOUT_TP", "MAX_PROMPT_LENGTH", "MAX_RESPONSE_LENGTH"):
-        env.pop(key, None)
-    env.update(overrides)
-    process = subprocess.Popen(
-        ["bash", str(launcher), *arguments],
-        cwd=root,
-        env=env,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        _, stderr = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
-        pytest.fail("AVQA video config composition timed out")
-    return process.returncode, stderr
+    return returncode, stderr
 
 
 @pytest.mark.parametrize(

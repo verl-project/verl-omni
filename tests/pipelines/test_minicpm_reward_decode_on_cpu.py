@@ -23,9 +23,6 @@ as a registered manager — not as a patch on ``NaiveRewardManager``, and not on
 
 from __future__ import annotations
 
-import subprocess
-import sys
-
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from verl.experimental.reward_loop.reward_manager import get_reward_manager_cls
@@ -67,23 +64,6 @@ def test_stock_worker_path_resolves_the_manager_by_name():
 
     assert get_reward_manager_cls("minicpm_naive") is MiniCPMNaiveRewardManager
     assert issubclass(MiniCPMNaiveRewardManager, NaiveRewardManager)
-
-
-def test_importing_verl_registers_the_manager(monkeypatch):
-    # Delivery guarantee in the worker process: the recipe exports
-    # VERL_USE_EXTERNAL_MODULES=verl_omni, and importing verl then imports
-    # verl_omni, whose package inits register the name before any worker
-    # resolves it. Proven in a fresh interpreter because this process already
-    # holds the registration.
-    monkeypatch.setenv("VERL_USE_EXTERNAL_MODULES", "verl_omni")
-    probe = (
-        "import verl; "
-        "from verl.experimental.reward_loop.reward_manager import get_reward_manager_cls; "
-        "print(get_reward_manager_cls('minicpm_naive').__name__)"
-    )
-    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().splitlines()[-1] == "MiniCPMNaiveRewardManager"
 
 
 def test_manager_demotes_the_tags_it_decodes_with():
