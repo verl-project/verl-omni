@@ -88,6 +88,50 @@ _H3_TOPLEVEL_RENAMES = (
 )
 
 
+_DIFFUSION_CONFIG_MARKERS = frozenset(
+    {
+        "latents_dim",
+        "audio_latents_dim",
+        "rope_inv_freq_len",
+        "adaln_out_features",
+        "final_adaln_out_features",
+        "patch_size",
+        "num_refiner_layers",
+        "ffn_hidden_size",
+        "condition_model_type",
+    }
+)
+
+
+def _lora_task_type_from_actor_config(actor_config: Mapping) -> str | None:
+    """Classify LoRA task type without misreading VeOmni native diffusion metadata."""
+    if "_class_name" in actor_config or "_diffusers_version" in actor_config:
+        return None
+    model_type = actor_config.get("model_type")
+    if isinstance(model_type, str) and model_type:
+        try:
+            from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+            if model_type in CONFIG_MAPPING:
+                return "CAUSAL_LM"
+        except ImportError:
+            pass
+    architectures = actor_config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    if model_type == _H3_NATIVE_CLASS or _H3_NATIVE_CLASS in architectures:
+        return None
+    if any(
+        isinstance(name, str) and name.endswith(("ForCausalLM", "ForConditionalGeneration")) for name in architectures
+    ):
+        return "CAUSAL_LM"
+    if any(key in actor_config for key in _DIFFUSION_CONFIG_MARKERS):
+        return None
+    if not isinstance(model_type, str) or not model_type:
+        raise ValueError("Cannot determine LoRA task_type: actor config has no model_type or architectures")
+    return "CAUSAL_LM"
+
+
 def _transformer_class(architecture: str):
     if architecture not in _TRANSFORMERS:
         raise ValueError(f"Unsupported publishing architecture: {architecture}")
@@ -237,6 +281,27 @@ def _canonical_config_value(value):
     return value
 
 
+_VEOMNI_CONFIG_METADATA_KEYS = frozenset(
+    {"model_type", "transformers_version", "ops_implementation", "encoder_data_balance", "tie_word_embeddings"}
+)
+
+
+def _strip_veomni_metadata(config: dict, cls) -> dict:
+    """Drop VeOmni/Transformers serialization metadata when it mirrors a Diffusers config."""
+    if config.get("_class_name") == cls.__name__ and config.get("model_type") == cls.__name__:
+        return {key: value for key, value in config.items() if key not in _VEOMNI_CONFIG_METADATA_KEYS}
+    return config
+
+
+def _strip_dit_prefix(state: Mapping[str, torch.Tensor]) -> Mapping[str, torch.Tensor]:
+    """Map VeOmni's ``dit.`` wrapper prefix back onto the canonical transformer schema."""
+    if state and all(key.startswith("dit.") for key in state):
+        stripped = {key.removeprefix("dit."): value for key, value in state.items()}
+        if len(stripped) == len(state):
+            return stripped
+    return state
+
+
 def _portable_config(config: dict) -> dict:
     """Remove only location metadata; never rewrite behavior-affecting values."""
     result = {}
@@ -249,8 +314,8 @@ def _portable_config(config: dict) -> dict:
 
 def _transformer_schema(base: Path, source_config_path: Path, architecture: str):
     cls = _transformer_class(architecture)
-    base_config = read_json(base / "config.json")
-    source_config = read_json(source_config_path)
+    base_config = _strip_veomni_metadata(read_json(base / "config.json"), cls)
+    source_config = _strip_veomni_metadata(read_json(source_config_path), cls)
     fields = set(inspect.signature(cls.__init__).parameters) - {"self"}
     for config in (base_config, source_config):
         if config.get("_class_name") != cls.__name__:
@@ -279,6 +344,31 @@ def _transformer_schema(base: Path, source_config_path: Path, architecture: str)
     return shapes, keep_fp32
 
 
+def _fp32_weight_keys(mapping: Mapping[str, Path]) -> set[str]:
+    keys = set()
+    for path in set(mapping.values()):
+        with safe_open(path, framework="pt", device="cpu") as archive:
+            for key in archive.keys():
+                if archive.get_slice(key).get_dtype() == "F32":
+                    keys.add(key)
+    return keys
+
+
+def _h3_source_fp32_keys(
+    source_shapes: Mapping[str, tuple[int, ...]],
+    keep_fp32: tuple[str, ...],
+    native_mapping: Mapping[str, Path],
+    native_source: bool,
+) -> set[str]:
+    if native_source:
+        return _fp32_weight_keys(native_mapping)
+    return {
+        target
+        for target, (_, names) in _h3_conversion_plan(source_shapes).items()
+        if any(part in name.split(".") for name in names for part in keep_fp32)
+    }
+
+
 def _weight_shapes(mapping: Mapping[str, Path]) -> dict[str, tuple[int, ...]]:
     shapes = {}
     for path in sorted(set(mapping.values())):
@@ -293,13 +383,64 @@ def _read_weight(mapping: Mapping[str, Path], key: str) -> torch.Tensor:
         return archive.get_tensor(key)
 
 
+def _h3_native_source_schema(
+    raw_source_config: dict, native_config: dict, native_root: Path
+) -> tuple[dict[str, tuple[int, ...]], tuple, dict, Mapping[str, Path], dict[str, tuple[int, ...]], bool]:
+    hidden_size = raw_source_config.get("hidden_size")
+    if not isinstance(hidden_size, int):
+        raise ValueError("MiniMax H3 native source config is missing hidden_size")
+    for field in ("num_attention_heads", "attention_head_dim", "ffn_hidden_size", "rope_inv_freq_len"):
+        if not isinstance(raw_source_config.get(field), int):
+            raise ValueError(f"MiniMax H3 native source config is missing {field}")
+    for name in (*_H3_SHARED_CONFIG_FIELDS, *_H3_CONFIG_RENAMES.values()):
+        if name not in native_config:
+            if name in ("norm_eps", "qk_norm_eps", "final_norm_eps") and raw_source_config.get(name) is not None:
+                raise ValueError(f"MiniMax H3 native/base config is missing {name}")
+            continue
+        if _canonical_config_value(native_config.get(name)) != _canonical_config_value(raw_source_config.get(name)):
+            raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
+    if native_config.get("adaln_out_features") != 18 * hidden_size:
+        raise ValueError("MiniMax H3 native adaln_out_features mismatch")
+    if native_config.get("final_adaln_out_features") != 2 * hidden_size:
+        raise ValueError("MiniMax H3 native final_adaln_out_features mismatch")
+    native_mapping = weight_files(native_root, "model.safetensors")
+    native_shapes = _weight_shapes(native_mapping)
+    if "rope.inv_freq" not in native_shapes:
+        raise ValueError("MiniMax H3 native base is missing rope.inv_freq")
+    if native_shapes["rope.inv_freq"] != (raw_source_config["rope_inv_freq_len"],):
+        raise ValueError("MiniMax H3 native base rope.inv_freq shape does not match the actor config")
+    rope_len = raw_source_config["rope_inv_freq_len"]
+    rope_theta = float(raw_source_config.get("rope_theta", 10000.0))
+    expected_rope = 1.0 / (rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+    if not torch.equal(expected_rope, _read_weight(native_mapping, "rope.inv_freq")):
+        raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
+    source_shapes = {key: shape for key, shape in native_shapes.items() if key != "rope.inv_freq"}
+    iteration_config = {
+        "num_attention_heads": raw_source_config.get("num_attention_heads"),
+        "attention_head_dim": raw_source_config.get("attention_head_dim"),
+        "ffn_dim": raw_source_config.get("ffn_hidden_size"),
+        "rope_freq_dim": raw_source_config.get("rope_inv_freq_len"),
+        "rope_theta": raw_source_config.get("rope_theta", 10000.0),
+    }
+    return source_shapes, (), iteration_config, native_mapping, native_shapes, True
+
+
 def _h3_source_schema(source_config_path: Path, native_root: Path):
     """Validate equivalent Diffusers/native H3 configs and derive both tensor schemas."""
     cls = _transformer_class("MiniMaxH3Pipeline")
-    source_config = read_json(source_config_path)
+    raw_source_config = read_json(source_config_path)
     native_config = read_json(native_root / "config.json")
-    if source_config.get("_class_name") != cls.__name__ or native_config.get("_class_name") != _H3_NATIVE_CLASS:
-        raise ValueError("MiniMax H3 requires a Diffusers actor config and native MiniMaxH3DiTModel base")
+    if native_config.get("_class_name") != _H3_NATIVE_CLASS:
+        raise ValueError("MiniMax H3 requires a native MiniMaxH3DiTModel base")
+    native_source = raw_source_config.get("_class_name") == _H3_NATIVE_CLASS or (
+        "_class_name" not in raw_source_config and raw_source_config.get("model_type") == _H3_NATIVE_CLASS
+    )
+    if native_source:
+        return _h3_native_source_schema(raw_source_config, native_config, native_root)
+
+    source_config = _strip_veomni_metadata(raw_source_config, cls)
+    if source_config.get("_class_name") != cls.__name__:
+        raise ValueError("MiniMax H3 requires a Diffusers actor config or native MiniMaxH3DiTModel source")
     fields = set(inspect.signature(cls.__init__).parameters) - {"self"}
     if any(key not in fields and not key.startswith("_") for key in source_config):
         raise ValueError("Unrecognized MiniMax H3 actor config fields")
@@ -325,7 +466,7 @@ def _h3_source_schema(source_config_path: Path, native_root: Path):
 
     native_mapping = weight_files(native_root, "model.safetensors")
     native_shapes = _weight_shapes(native_mapping)
-    return source_shapes, keep_fp32, source_config, native_mapping, native_shapes
+    return source_shapes, keep_fp32, source_config, native_mapping, native_shapes, False
 
 
 def _h3_conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[str, tuple[str, tuple[str, ...]]]:
@@ -515,6 +656,7 @@ class FSDPModelMerger(BaseModelMerger):
                     state = normalized
                 elif any("lora_" in key for key in state):
                     state = extract_base_state_dict(state)
+                state = _strip_dit_prefix(state)
                 if states and set(state) != set(states[0]):
                     raise ValueError("Model rank files disagree on tensor names")
                 states.append(state)
@@ -574,6 +716,28 @@ class FSDPModelMerger(BaseModelMerger):
             for key, shape in sorted(expected_shapes.items()):
                 yield key, self._schema_tensor(states, plan, key, shape, base_mapping)
 
+    def _iter_h3_native_source_weights(
+        self,
+        source_shapes: Mapping[str, tuple[int, ...]],
+        native_mapping: Mapping[str, Path],
+        native_shapes: Mapping[str, tuple[int, ...]],
+        lora_metadata: Mapping | None = None,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        if set(source_shapes) != set(native_shapes) - {"rope.inv_freq"}:
+            raise ValueError("MiniMax H3 native source schema does not match the native base")
+        with self._rank_states(source_shapes, lora_metadata) as (states, lora_plan):
+            if lora_plan is not None and not lora_plan.sources:
+                raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
+            for target in sorted(native_shapes):
+                if target == "rope.inv_freq":
+                    value = _read_weight(native_mapping, target)
+                else:
+                    value = self._schema_tensor(states, lora_plan, target, native_shapes[target], native_mapping)
+                value = value.contiguous()
+                if tuple(value.shape) != native_shapes[target]:
+                    raise ValueError(f"MiniMax H3 native tensor shape mismatch: {target}")
+                yield target, value
+
     def iter_h3_native_weights(
         self,
         source_shapes: Mapping[str, tuple[int, ...]],
@@ -581,8 +745,17 @@ class FSDPModelMerger(BaseModelMerger):
         native_mapping: Mapping[str, Path],
         native_shapes: Mapping[str, tuple[int, ...]],
         lora_metadata: Mapping | None = None,
+        native_source: bool = False,
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Convert complete Diffusers H3 tensors to the native fused checkpoint layout."""
+        """Yield native MiniMax H3 tensors from a Diffusers or VeOmni-native actor checkpoint."""
+        if native_source:
+            yield from self._iter_h3_native_source_weights(source_shapes, native_mapping, native_shapes, lora_metadata)
+            return
+        heads = int(source_config["num_attention_heads"])
+        head_dim = int(source_config["attention_head_dim"])
+        ff_half = int(source_config["ffn_dim"])
+        rope_len = int(source_config["rope_freq_dim"])
+        rope_theta = float(source_config.get("rope_theta", 10000.0))
         plan = _h3_conversion_plan(source_shapes)
         if set(plan) | {"rope.inv_freq"} != set(native_shapes):
             raise ValueError(
@@ -590,11 +763,6 @@ class FSDPModelMerger(BaseModelMerger):
                 f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
                 f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
             )
-        heads = int(source_config["num_attention_heads"])
-        head_dim = int(source_config["attention_head_dim"])
-        ff_half = int(source_config["ffn_dim"])
-        rope_len = int(source_config["rope_freq_dim"])
-        rope_theta = float(source_config.get("rope_theta", 10000.0))
         with self._rank_states(source_shapes, lora_metadata) as (states, lora_plan):
             if lora_plan is not None and not lora_plan.sources:
                 raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
@@ -634,6 +802,7 @@ class FSDPModelMerger(BaseModelMerger):
             target,
             self.config.base_model,
             adapter_name=self.config.adapter_name,
+            strip_dit_prefix=True,
         )
         # verl defaults missing task types to CAUSAL_LM when saving checkpoint metadata. That is
         # only right for omni actors, whose saved HF config is a transformers config.
@@ -642,8 +811,7 @@ class FSDPModelMerger(BaseModelMerger):
         if not actor_config_path.is_file():
             raise FileNotFoundError(actor_config_path)
         actor_config = read_json(actor_config_path)
-        causal_lm = "model_type" in actor_config and "_class_name" not in actor_config
-        adapter_config["task_type"] = "CAUSAL_LM" if causal_lm else None
+        adapter_config["task_type"] = _lora_task_type_from_actor_config(actor_config)
         write_json(target / "adapter_config.json", adapter_config)
         weights = load_file(target / "adapter_model.safetensors")
         manifest = {
@@ -743,17 +911,13 @@ class FSDPModelMerger(BaseModelMerger):
         native_weight_name = None
         if native_h3:
             _check_h3_pipeline(base)
-            source_shapes, keep_fp32, source_config, native_mapping, native_shapes = _h3_source_schema(
+            source_shapes, keep_fp32, source_config, native_mapping, native_shapes, native_source = _h3_source_schema(
                 source_config_path, model_root
             )
             raw_weights = self.iter_h3_native_weights(
-                source_shapes, source_config, native_mapping, native_shapes, lora_metadata
+                source_shapes, source_config, native_mapping, native_shapes, lora_metadata, native_source=native_source
             )
-            fp32_keys = {
-                target
-                for target, (_, names) in _h3_conversion_plan(source_shapes).items()
-                if any(part in name.split(".") for name in names for part in keep_fp32)
-            }
+            fp32_keys = _h3_source_fp32_keys(source_shapes, keep_fp32, native_mapping, native_source)
             trained_weight_files = set(native_mapping.values())
             native_weight_name = "model.safetensors"
         else:

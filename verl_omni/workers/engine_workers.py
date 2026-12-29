@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 import torch
 from codetiming import Timer
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -722,9 +722,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             tool_config = None
 
-        self.enable_routing_replay = (
-            self.config.actor.strategy == "megatron" and self.config.actor.megatron.router_replay.mode != "disabled"
-        )
+        # Diffusion also uses strategy="veomni", but has no actor.veomni replay config.
+        strategy = config.actor.strategy
+        self.enable_routing_replay = strategy in ("megatron", "veomni") and OmegaConf.select(
+            config.actor, f"{strategy}.router_replay.mode"
+        ) in ("R2", "R3")
 
         DistProfilerExtension.__init__(
             self, DistProfiler(rank=self.rank, config=profiler_config, tool_config=tool_config)

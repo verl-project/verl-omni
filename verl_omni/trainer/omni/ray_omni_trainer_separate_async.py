@@ -11,9 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass (RFC #320)."""
+"""Omni separate-async trainer: a thin ``PPOTrainerSeparateAsync`` subclass.
+
+Whenever the verl pin moves, re-diff ``_old_log_prob_weight_context`` and ``_setup``
+against the pinned ``PPOTrainerSeparateAsync._compute_old_log_prob`` and ``_setup``, respectively.
+"""
+
+from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import numpy as np
 import ray
@@ -21,7 +30,6 @@ import transfer_queue as tq
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.core_algos import agg_loss
-from verl.trainer.ppo.rollout_corr_helper import compute_rollout_corr_metrics_from_logprobs
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -34,6 +42,7 @@ from verl.utils.tensor.padding import response_from_nested, response_to_nested
 
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
+from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
@@ -90,6 +99,33 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
             and engine.router_replay.mode != "R2"  # The old-policy RPC records the routes for R2.
         )
 
+    @contextmanager
+    def _old_log_prob_weight_context(self) -> Iterator[None]:
+        """Mirror the snapshot sequence in pinned verl's PPOTrainerSeparateAsync._compute_old_log_prob."""
+        snapshot_id = self.local_trigger_step
+        if snapshot_id == 0:
+            if self.parameter_sync_step <= 1:
+                yield
+                return
+
+            self.actor_rollout_wg.save_model_to_cpu(0)
+            try:
+                yield
+            except BaseException:
+                # DIFF vs upstream: clear CPU slot 0 so a failed first step leaves no stale snapshot.
+                self.actor_rollout_wg.clear_cpu_model(0)
+                raise
+            return
+
+        self.actor_rollout_wg.save_model_to_cpu(snapshot_id)
+        try:
+            self.actor_rollout_wg.restore_model_from_cpu(0)
+            yield
+        finally:
+            # DIFF vs upstream: restore live weights even on failure. Clear the CPU backup only if restore succeeds.
+            self.actor_rollout_wg.restore_model_from_cpu(snapshot_id)
+            self.actor_rollout_wg.clear_cpu_model(snapshot_id)
+
     def _compute_old_log_prob(self, batch, metrics):
         if self.config.trainer.get("reuse_proximal_anchor", False):
             reuse = self._can_reuse_proximal_anchor(batch)
@@ -138,7 +174,7 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         batch.extra_info["reuse_proximal_anchor"] = True
         return batch
 
-    def _update_actor(self, batch, metrics):
+    def _update_actor(self, batch: Any, metrics: dict[str, Any]) -> Any:
         if not batch.extra_info.get("reuse_proximal_anchor", False):
             return super()._update_actor(batch, metrics)
 
@@ -179,14 +215,9 @@ class OmniPPOTrainerSeparateAsync(OmniPPOTrainer, PPOTrainerSeparateAsync):
         ).item()
         if ar.rollout.calculate_log_probs:
             metrics.update(calculate_debug_metrics(data))
-            if self.config.algorithm.get("rollout_correction") is not None:
-                metrics.update(
-                    compute_rollout_corr_metrics_from_logprobs(
-                        log_prob=data.batch["old_log_probs"],
-                        rollout_log_prob=data.batch["rollout_log_probs"],
-                        response_mask=data.batch["response_mask"],
-                    )
-                )
+            rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+            bypass_mode = bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
+            metrics.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=bypass_mode))
         return batch
 
     def _init_tokenizer(self):

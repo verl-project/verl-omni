@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/22/2026
+Last updated: 12/26/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -212,23 +212,19 @@ actor_rollout_ref:
 
 #### LoRA config resolution
 
-`verl_omni.utils.config.resolve_lora_config` is the single authority for LoRA
-configuration; trainer entry points read its `LoRASettings` instead of the raw
-keys. The engine wrap gates still read the raw keys and cutover when engine
-gating unifies (#693). Resolution rules:
+The trainer and the VeOmni diffusion engine use the `LoRASettings` returned
+by `verl_omni.utils.config.resolve_lora_config` to decide whether to enable LoRA.
 
-- The rank is the flat `actor_rollout_ref.model.lora_rank`. A nested
-  `model.lora.rank` set without the flat key raises a `ValueError` ("set
-  `lora_rank`"): the engine rank gates read the flat spelling, so a nested-only
-  value would silently run full-parameter training where LoRA was intended.
-  Setting both spellings to different positive values also raises.
+- Set the rank with `actor_rollout_ref.model.lora_rank`. A positive nested
+  `model.lora.rank` raises a `ValueError` unless `lora_rank` has the same value.
 - `merge` is read only from the nested `actor_rollout_ref.model.lora.merge`.
-- The adapter path is the flat `actor_rollout_ref.model.lora_adapter_path`,
-  same rule as rank: a nested-only `lora.adapter_path` raises; setting both
-  spellings to different paths raises a `ValueError`. The FSDP wrap gate keys
-  on rank only, so pair an adapter with `lora_rank` until engine gating
-  unifies (#693): a rank-0 adapter path enables LoRA for the trainer without
-  the engine wrapping PEFT.
+- To load a saved adapter, set `actor_rollout_ref.model.lora_adapter_path`.
+  Setting only the nested `model.lora.adapter_path` or specifying two different
+  paths raises a `ValueError`.
+  - With VeOmni diffusion, you can leave `lora_rank=0`. The engine reads the
+    rank and target modules from the adapter's `adapter_config.json`.
+  - FSDP and FSDP2 require `lora_rank > 0` to load a PEFT adapter. The path
+    alone enables LoRA in the trainer but leaves the adapter unloaded.
 - `alpha` is read only from the flat `actor_rollout_ref.model.lora_alpha`. The
   nested `lora.alpha` key is Megatron grammar and is unread: composed omni configs
   currently carry `lora.alpha: 32` next to `lora_alpha: 16` (both injected from
@@ -303,7 +299,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.actor.loss_scale_factor`: Optional global scale on the diffusion loss; `null` disables.
 - `actor_rollout_ref.actor.use_kl_loss` / `kl_loss_coef`: Enable KL against the reference policy (FlowGRPO).
 - `actor_rollout_ref.actor.use_distill_loss`: Enable teacher-anchored online policy distillation.
-- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl` or `distill_fm_mse`.
+- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl`. `distill_fm_mse` works only as `diffusion_loss.loss_mode` — see [DanceOPD](../algo/danceopd.md).
 - `actor_rollout_ref.actor.distill_loss_coef`: Distillation loss coefficient.
 - `distillation.enabled` / `distillation.teacher_models.<name>.{key,model_path,world_size}` / `distillation.teacher_key` / `distillation.{n_gpus_per_node,nnodes}`: Frozen teachers (routed per sample, colocated or on their own pool) that produce the `teacher_*` batch keys the distillation losses consume — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 - `actor_rollout_ref.actor.rollout_correction.*`: Per-actor mirror of `algorithm.rollout_correction` (used when `bypass_mode=True` for per-step RS inside `diffusion_loss`).

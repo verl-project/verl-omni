@@ -271,10 +271,12 @@ For a parity check against the synchronous baseline, run the same recipe with
   cache when `reset_prefix_cache=True`. Prefix-hash reuse after
   sleep/wake is still an upstream vllm-omni residual; the example and
   smoke keep `enable_prefix_caching=False`.
-- **Decoupled PPO is the default.** Generated omni config ships
-  `algorithm.rollout_correction.bypass_mode: false`, and nothing in this
-  trainer forces bypass, so the parent's save/restore path
-  (`PPOTrainerSeparateAsync._compute_old_log_prob`) runs on GPU.
+- **Decoupled PPO is the default.** With the generated defaults
+  `calculate_log_probs=true` and `algorithm.rollout_correction.bypass_mode=false`,
+  SeparateAsync calls `OmniPPOTrainer._compute_old_log_prob` when proximal
+  anchor reuse does not apply. `OmniPPOTrainerSeparateAsync._old_log_prob_weight_context`
+  handles CPU snapshot save/restore. `PPOTrainerSeparateAsync._compute_old_log_prob`
+  runs only when `calculate_log_probs=false` or `bypass_mode=true`.
   `OmniDetachActorWorker` supplies the CPU snapshot used when
   `parameter_sync_step > 1`. The MMK12 example sets `parameter_sync_step=8`
   so that path is engaged. Cover save/restore plus hard-abort/weight-sync

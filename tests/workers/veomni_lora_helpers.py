@@ -39,6 +39,7 @@ def make_veomni_engine(
     engine._adapter = veomni_impl.DiffusionModelBase
     engine._fp32_modules = set()
     engine._is_lora = lora_rank > 0 or lora_adapter_path is not None
+    engine._local_lora_adapter_path = lora_adapter_path
     # DiffusionModelConfig.__post_init__ does I/O; set the fields under test directly.
     model_config = object.__new__(DiffusionModelConfig)
     object.__setattr__(model_config, "lora_rank", lora_rank)
