@@ -27,7 +27,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
 from vllm_omni.diffusion.models.ltx2.ltx2_guidance import (
     LTXGuidancePlan,

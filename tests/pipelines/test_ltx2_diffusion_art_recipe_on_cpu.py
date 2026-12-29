@@ -25,7 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from hydra import compose, initialize_config_module
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.agent_loop.diffusion_agent_loop import _config_to_sampling_dict
 from verl_omni.pipelines.ltx2_diffusion_art.config import LTXARTPipelineConfig
