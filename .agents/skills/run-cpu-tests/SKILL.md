@@ -6,8 +6,10 @@ description: How to write and run verl-omni CPU tests (test_*_on_cpu.py) that ex
 # Run & Write CPU Tests
 
 `docs/contributing/testing_guide.md` is authoritative for the layer hierarchy, the
-`*_on_cpu.py` naming rule, placement, coverage, the local `pytest` invocations, and
-the steps for adding a test. Follow it. This skill adds what it does not cover.
+`*_on_cpu.py` naming rule, placement, coverage, quality/runtime budget, the local
+`pytest` invocations, and the steps for adding a test; see
+[testing.md](../../rules/testing.md) for path-scoped gates and invariants. Follow
+both. This skill adds operational idioms and CI deltas they leave to the reader.
 
 ## What CI does that the guide's local commands don't
 
@@ -46,19 +48,42 @@ object.__setattr__(cfg, "algorithm", "dpo")
 ([config.md](../../rules/config.md)). Reaching for this where plain construction
 works is a review comment.
 
-**Mocks and assertions** — `MagicMock` the transformer and assert on call args and
-output shapes rather than on real model output. `TensorDict` batches usually carry
-metadata, not pixels (`TensorDict({}, batch_size=2)` plus the fields under test).
-Use `torch.testing.assert_close(a, b, rtol=..., atol=...)` for tensors and
+**Hydra config and recipe checks** — compose YAML in-process instead of spawning
+`subprocess`/`Popen`/`bash` cold-start Python processes in `*_on_cpu.py` (never
+stack `@pytest.mark.parametrize` on subprocesses; reserve rare non-parametrized
+subprocesses strictly for CLI entrypoints or import isolation):
+
+```python
+from hydra import compose, initialize_config_dir
+
+with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+    cfg = compose(config_name="...", overrides=[...])
+```
+
+**Mocks, fixtures, and assertions** — mock external boundaries (model weights,
+I/O, services) and assert observable contract behavior rather than mock-to-mock
+wiring. Extend an existing `test_*_on_cpu.py` with representative/pairwise
+`@pytest.mark.parametrize` cases and module-scoped read-only tiny fixtures instead
+of rebuilding synthetic models per test (full anti-bloat rules:
+[testing.md](../../rules/testing.md)). `TensorDict` batches usually carry metadata,
+not pixels (`TensorDict({}, batch_size=2)` plus the fields under test). Use
+`torch.testing.assert_close(a, b, rtol=..., atol=...)` for tensors and
 `pytest.approx` for scalars — never `.equal()` on floats.
 
 ## Before opening a PR
+
+Check per-test latency on touched files with `--durations=10` against the `< 0.5 s`
+target and `> 3 s` refactor-or-justify threshold ([testing.md](../../rules/testing.md)):
+
+```bash
+pytest -s -x --asyncio-mode=auto --durations=10 tests/path/to/test_file_on_cpu.py
+```
 
 Paste the command **and its output** into the PR body (mandatory —
 [commit-and-pr](../commit-and-pr/SKILL.md)), then run `pre-commit run --all-files`.
 
 <!--
 MAINTAINER GUIDE — keep this to the delta over docs/contributing/testing_guide.md.
-Update when cpu_unit_tests.yml changes its env or its label gate, or when the
-config-construction idiom changes.
+Update when cpu_unit_tests.yml changes its env or label gate, when the config/Hydra
+test idioms change, or when testing_guide.md's runtime budget changes.
 -->
