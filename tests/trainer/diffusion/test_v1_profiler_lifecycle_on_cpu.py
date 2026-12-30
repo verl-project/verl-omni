@@ -161,7 +161,8 @@ def assert_controller_wraps_actor(events, windows):
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
     trainer, events = make_trainer(monkeypatch, mode=mode, controller=True)
-    trainer.fit(trainer.streaming_dataloader)
+    trainer.fit()
+    assert ("reissue", 1) in events
     assert_controller_wraps_actor(events, [(1, 1), (2, 2), (4, 4)])
     role = "rollout"
     assert events.count((role, "start", {})) == 3

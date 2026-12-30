@@ -154,6 +154,11 @@ class TestOfflineDistillationConfigAndValidation:
         [
             (["distillation.enabled=true", "distillation.teacher_models.teacher_model.model_path=/t"], "enabled=false"),
             (["trainer.val_only=true"], "val_only|no online rollout server"),
+            (["trainer.use_v1=false"], "use_v1"),
+            (["trainer.v1.trainer_mode=separate_async"], "trainer_mode"),
+            (["trainer.v1.trainer_mode=colocate_async"], "colocate_async|trainer_mode"),
+            (["actor_rollout_ref.actor.diffusion_loss.video_weight=-1"], "video_weight"),
+            (["actor_rollout_ref.actor.diffusion_loss.audio_weight=.nan"], "audio_weight"),
             (["trainer.rollout_data_dir=/tmp/rollouts"], "trainer.rollout_data_dir"),
             (["actor_rollout_ref.actor.ppo_epochs=2"], "ppo_epochs=1"),
             (["data.train_batch_size=8"], "train_batch_size"),
@@ -185,6 +190,57 @@ class TestOfflineDistillationConfigAndValidation:
 
 
 class TestOfflineDistillationTrainerLifecycle:
+    @pytest.fixture
+    def make_trainer(self, monkeypatch, tmp_path):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+        from verl_omni.utils.dataset import rl_dataset
+
+        monkeypatch.setattr(rl_dataset, "create_rl_dataset", lambda *args, **kwargs: _TinyOfflineDataset())
+        monkeypatch.setattr(rl_dataset, "get_collate_fn", lambda config: None)
+
+        def build(*overrides):
+            cfg = compose_cfg(
+                OFFLINE_DMD2
+                + [
+                    f"trainer.default_local_dir={tmp_path}",
+                    "trainer.logger=[console]",
+                    "data.dataloader_num_workers=0",
+                    "trainer.total_epochs=3",
+                ]
+                + list(overrides)
+            )
+            trainer = PolicyGradientDiffusionTrainerV1Sync(cfg)
+            trainer.init_tokenizer()
+            trainer._init_dataloader()
+            trainer.actor_rollout_wg = Mock()
+            trainer.actor_rollout_wg.update_actor.return_value = tu.get_tensordict(
+                {}, non_tensor_dict={"metrics": {"dmd/loss": 0.25}}
+            )
+            trainer.checkpoint_manager = NoOpCheckpointManager()
+            return trainer
+
+        return build
+
+    @pytest.mark.parametrize("mode", ["separate_async", "colocate_async"])
+    def test_direct_async_trainer_rejects_offline_distillation(self, mode):
+        from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+
+        cfg = compose_cfg(OFFLINE_DMD2)
+        trainer_cls = get_diffusion_trainer_cls(mode)
+        with pytest.raises(ValueError, match="sync trainer"):
+            trainer_cls(cfg)
+        cfg.trainer.v1.trainer_mode = mode
+        with pytest.raises(ValueError, match="trainer_mode=sync"):
+            trainer_cls(cfg)
+
+    def test_offline_batch_geometry_error_omits_rollout_count(self):
+        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+        cfg = compose_cfg(OFFLINE_DMD2 + ["trainer.n_gpus_per_node=3"])
+        with pytest.raises(ValueError, match="ppo_mini_batch_size") as exc:
+            PolicyGradientDiffusionTrainerV1Sync(cfg)
+        assert "rollout.n" not in str(exc.value)
+
     def test_trainer_uses_actor_only_role_and_skips_tokenizer_when_disabled(self):
         from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
@@ -220,41 +276,18 @@ class TestOfflineDistillationTrainerLifecycle:
         PolicyGradientDiffusionTrainerV1Sync(cfg)
         assert cfg.actor_rollout_ref.actor.optim.lr == pytest.approx(4e-5)
 
-    def test_step_pulls_offline_batches_and_passes_dmd_metadata(self, monkeypatch):
-        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-
-        cfg = compose_cfg(
-            OFFLINE_DMD2
-            + [
-                "actor_rollout_ref.actor.data_loader_seed=77",
-                "dmd.fake_update_ratio=3",
-                "dmd.fake_score_optim.lr=3e-5",
-                "data.dataloader_num_workers=0",
-                "data.shuffle=false",
-                "trainer.total_epochs=2",
-            ]
+    def test_step_pulls_offline_batches_and_passes_dmd_metadata(self, make_trainer):
+        trainer = make_trainer(
+            "actor_rollout_ref.actor.data_loader_seed=77",
+            "dmd.fake_update_ratio=3",
+            "dmd.fake_score_optim.lr=3e-5",
+            "data.shuffle=false",
+            "trainer.total_epochs=2",
         )
-        monkeypatch.setattr(
-            "verl_omni.utils.dataset.rl_dataset.create_rl_dataset",
-            lambda *args, **kwargs: _TinyOfflineDataset(size=8),
-        )
-        monkeypatch.setattr(
-            "verl_omni.utils.dataset.rl_dataset.get_collate_fn",
-            lambda *args, **kwargs: None,
-        )
-
-        trainer = PolicyGradientDiffusionTrainerV1Sync(cfg)
-        trainer.init_tokenizer()
-        trainer._init_dataloader()
         assert trainer.val_dataset is None
         assert trainer.val_dataloader is None
         assert trainer.steps_per_epoch == 2
         assert trainer.total_training_steps == 4
-
-        trainer.actor_rollout_wg = Mock()
-        trainer.actor_rollout_wg.update_actor.return_value = tu.get_tensordict(
-            {}, non_tensor_dict={"metrics": {"dmd/loss": 0.25}}
-        )
 
         seen_prompt_ids = []
         for step_idx in (1, 2, 3):
@@ -279,54 +312,74 @@ class TestOfflineDistillationTrainerLifecycle:
         assert seen_prompt_ids == [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 2, 3]]
         trainer._shutdown_dataloaders()
 
-    def test_checkpoint_saves_and_restores_offline_dataloader_state(self, monkeypatch, tmp_path):
-        from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+    def test_offline_loader_uses_custom_sampler(self, make_trainer, monkeypatch):
+        def reverse(data_source, data_config):
+            return range(len(data_source) - 1, -1, -1)
 
-        cfg = compose_cfg(
-            OFFLINE_DMD2
-            + [
-                f"trainer.default_local_dir={tmp_path}",
-                "data.dataloader_num_workers=0",
-                "data.shuffle=false",
-                "trainer.total_epochs=2",
-            ]
+        monkeypatch.setattr("verl_omni.utils.dataset.rl_dataset.load_extern_object", lambda path, name: reverse)
+        trainer = make_trainer(
+            "data.shuffle=false", "data.sampler.class_path=custom.py", "data.sampler.class_name=reverse"
         )
-        monkeypatch.setattr(
-            "verl_omni.utils.dataset.rl_dataset.create_rl_dataset",
-            lambda *args, **kwargs: _TinyOfflineDataset(size=8),
-        )
-        monkeypatch.setattr(
-            "verl_omni.utils.dataset.rl_dataset.get_collate_fn",
-            lambda *args, **kwargs: None,
-        )
+        assert trainer._next_offline_batch().batch["prompt_id"].tolist() == [7, 6, 5, 4]
 
-        trainer = PolicyGradientDiffusionTrainerV1Sync(cfg)
-        trainer.init_tokenizer()
-        trainer._init_dataloader()
-        trainer.actor_rollout_wg = Mock()
-        trainer.checkpoint_manager = NoOpCheckpointManager()
-
-        first = trainer._next_offline_batch()
-        assert first.batch["prompt_id"].tolist() == [0, 1, 2, 3]
-        trainer.global_steps = 1
+    @pytest.mark.parametrize(
+        "saved_step,shuffle,deterministic", [(1, False, False), (1, True, False), (1, True, True), (2, True, True)]
+    )
+    def test_checkpoint_saves_and_restores_offline_dataloader_state(
+        self, make_trainer, tmp_path, saved_step, shuffle, deterministic
+    ):
+        overrides = [f"data.shuffle={shuffle}", "data.seed=77"]
+        if deterministic:
+            overrides.extend(["trainer.determinism.enable=true", "trainer.determinism.seed=77"])
+        trainer = make_trainer(*overrides)
+        first = trainer._next_offline_batch().batch["prompt_id"]
+        expected = torch.randperm(8, generator=torch.Generator().manual_seed(77)) if shuffle else torch.arange(8)
+        torch.testing.assert_close(first, expected[:4])
+        if saved_step == 2:
+            torch.testing.assert_close(trainer._next_offline_batch().batch["prompt_id"], expected[4:])
+        trainer.global_steps = saved_step
         trainer._save_checkpoint()
 
-        data_ckpt = tmp_path / "global_step_1" / "data.pt"
+        data_ckpt = tmp_path / f"global_step_{saved_step}" / "data.pt"
         assert data_ckpt.is_file()
-
-        resumed = PolicyGradientDiffusionTrainerV1Sync(cfg)
-        resumed.init_tokenizer()
-        resumed._init_dataloader()
-        resumed.actor_rollout_wg = Mock()
+        resumed = make_trainer(*overrides)
         resumed._load_checkpoint()
-        assert resumed.global_steps == 1
+        assert resumed.global_steps == saved_step
         resumed._restore_dataloader_state()
-        second = resumed._next_offline_batch()
-        assert second.batch["prompt_id"].tolist() == [4, 5, 6, 7]
+        for _ in range(saved_step, trainer.total_training_steps):
+            continuous = trainer._next_offline_batch().batch["prompt_id"]
+            torch.testing.assert_close(resumed._next_offline_batch().batch["prompt_id"], continuous)
 
         data_ckpt.unlink()
-        with pytest.raises(FileNotFoundError, match="global_step_1/data.pt"):
+        with pytest.raises(FileNotFoundError, match=f"global_step_{saved_step}/data.pt"):
             resumed._restore_dataloader_state()
+
+    def test_offline_fit_skips_validation_and_saves_checkpoints(self, make_trainer, tmp_path):
+        trainer = make_trainer("trainer.val_before_train=true", "trainer.test_freq=1", "trainer.save_freq=3")
+        trainer._init_dump_executor()
+        trainer._validate = Mock(side_effect=AssertionError("offline validation"))
+        trainer.fit(streaming_dataloader=None)
+
+        assert trainer.actor_rollout_wg.update_actor.call_count == 6
+        assert [call.args[2] for call in trainer.actor_rollout_wg.save_checkpoint.call_args_list] == [3, 6]
+        for step in (3, 6):
+            assert (tmp_path / f"global_step_{step}" / "data.pt").is_file()
+        assert trainer._offline_train_iter is None
+        assert trainer.train_dataloader._iterator is None
+
+    def test_offline_fit_rejects_val_only(self, make_trainer):
+        trainer = make_trainer("trainer.val_only=true")
+        with pytest.raises(ValueError, match="no online rollout server"):
+            trainer.fit(streaming_dataloader=None)
+        trainer.actor_rollout_wg.update_actor.assert_not_called()
+
+    def test_offline_fit_releases_iterator_on_update_failure(self, make_trainer):
+        trainer = make_trainer()
+        trainer.actor_rollout_wg.update_actor.side_effect = RuntimeError("actor update failed")
+        with pytest.raises(RuntimeError, match="actor update failed"):
+            trainer.fit(streaming_dataloader=None)
+        assert trainer._offline_train_iter is None
+        assert trainer.train_dataloader._iterator is None
 
 
 class TestDualModalityDMDLoss:
@@ -431,6 +484,80 @@ class TestDualModalityDMDLoss:
         assert pred_v.grad is not None and pred_a.grad is not None
         assert gen_v.grad is None and gen_a.grad is None
         assert noise_v.grad is None and noise_a.grad is None
+
+    @pytest.mark.parametrize(
+        "stage,disabled,masked",
+        [
+            ("student", "audio", True),
+            ("student", "video", False),
+            ("fake_score", "video", True),
+            ("fake_score", "audio", False),
+        ],
+    )
+    def test_disabled_modality_does_not_contribute(self, stage, disabled, masked):
+        active = torch.ones(1, 2, requires_grad=True)
+        inactive = torch.tensor([[float("nan"), float("inf")]], requires_grad=True)
+        zero = torch.zeros_like(active)
+
+        def pair(enabled, ignored):
+            return (enabled, ignored) if disabled == "audio" else (ignored, enabled)
+
+        weights = {f"{disabled}_weight": 0.0}
+        mask = torch.zeros_like(inactive, dtype=torch.bool) if masked else None
+        outputs = {"gradient_mask": pair(None, mask)}
+        if stage == "student":
+            outputs.update(
+                generated_x0=pair(active, inactive),
+                teacher_x0=(zero, zero),
+                fake_x0=pair(active.detach(), inactive.detach()),
+            )
+            expected_loss = 0.5
+        else:
+            outputs.update(noise_pred=pair(active, inactive), noise=(zero, zero), generated_x0=(zero, zero))
+            expected_loss = 1.0
+        result = DMDLoss()(config=self._actor(**weights), model_output=outputs, data=self._batch(1, stage))
+        prefix = "dmd" if stage == "student" else "fake_score"
+        torch.testing.assert_close(result.loss, torch.tensor(expected_loss))
+        assert result.metrics[f"{prefix}/active_elements"] == active.numel()
+        assert result.metrics[f"{prefix}/{disabled}_loss"] == 0
+        if stage == "student":
+            assert result.metrics["dmd/normalizer"] == 1
+            assert result.metrics["dmd/nonfinite"] == 0
+        result.loss.backward()
+        torch.testing.assert_close(active.grad, torch.full_like(active, expected_loss))
+        torch.testing.assert_close(inactive.grad, torch.zeros_like(inactive))
+
+        outputs["gradient_mask"] = pair(torch.zeros_like(active, dtype=torch.bool), None)
+        with pytest.raises(ValueError, match="all-masked"):
+            DMDLoss()(config=self._actor(**weights), model_output=outputs, data=self._batch(1, stage))
+
+    @pytest.mark.parametrize("stage", ["student", "fake_score"])
+    def test_mixed_tensors_and_pairs_or_invalid_masks_raise_value_error(self, stage):
+        t = torch.ones(2, 2)
+        keys = (
+            ("generated_x0", "fake_x0", "teacher_x0") if stage == "student" else ("noise_pred", "noise", "generated_x0")
+        )
+        loss = DMDLoss()
+        actor, data = self._actor(), self._batch(2, stage)
+        for key in (*keys, "gradient_mask"):
+            with pytest.raises(ValueError, match="pairs|gradient_mask"):
+                loss(config=actor, model_output={**dict.fromkeys(keys, t), key: (t, t)}, data=data)
+        with pytest.raises(ValueError, match="gradient_mask"):
+            loss(config=actor, model_output={**dict.fromkeys(keys, (t, t)), "gradient_mask": (None, True)}, data=data)
+
+    def test_direct_loss_calls_validate_modality_weights(self):
+        pair = (torch.ones(2, 2), torch.ones(2, 2))
+        with pytest.raises(ValueError, match="video_weight"):
+            DMDLoss.compute_loss(generated_x0=pair, fake_x0=pair, teacher_x0=pair, video_weight=-1)
+        with pytest.raises(ValueError, match="audio_weight"):
+            DMDLoss._compute_fake_score_loss(
+                noise_pred=pair,
+                noise=pair,
+                generated_x0=pair,
+                gradient_mask=None,
+                video_weight=1.0,
+                audio_weight=float("nan"),
+            )
 
     def test_dual_modality_rejects_mismatched_tuples(self):
         t = torch.ones(2, 2)

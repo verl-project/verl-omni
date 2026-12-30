@@ -22,7 +22,7 @@ from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.misc.config import omega_conf_to_dataclass
 
-from verl_omni.workers.config import DiffusionDMDConfig
+from verl_omni.workers.config import DiffusionDMDConfig, DiffusionLossConfig
 
 # ``rollout_media`` artifact field names, spelled literally to keep this core
 # trainer module free of the pipeline package's import graph.
@@ -242,8 +242,15 @@ def _validate_trajectory_distillation(config, enabled: bool, method: str) -> Non
         )
 
 
+def validate_offline_distillation_mode(config: Any) -> None:
+    """Reject trainers that require a rollout server before allocating workers."""
+    if not config.trainer.get("use_v1", False) or config.trainer.v1.trainer_mode != "sync":
+        raise ValueError("Offline distillation requires trainer.use_v1=true and trainer.v1.trainer_mode=sync.")
+
+
 def _validate_offline_distillation(config, enabled: bool, method: str) -> None:
     """Validate actor-only offline distillation that synthesizes trajectories inside the actor."""
+    validate_offline_distillation_mode(config)
     if enabled:
         raise ValueError(
             f"{method.upper()} uses the frozen base checkpoint as its teacher; set distillation.enabled=false."
@@ -270,6 +277,7 @@ def _validate_offline_distillation(config, enabled: bool, method: str) -> None:
     model = config.actor_rollout_ref.model
     if model.get("algorithm") != method:
         raise ValueError(f"{method.upper()} requires actor_rollout_ref.model.algorithm={method}.")
+    DiffusionLossConfig.validate_dmd2_weights(actor.diffusion_loss.video_weight, actor.diffusion_loss.audio_weight)
     dmd = omega_conf_to_dataclass(config.dmd, DiffusionDMDConfig)
     adapters = set(model.get("policy_state_adapters", ()))
     required_adapters = {"fake"}

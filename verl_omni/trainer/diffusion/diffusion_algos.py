@@ -41,7 +41,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     tdm_fake_score_loss,
     tdm_surrogate_loss,
 )
-from verl_omni.workers.config import DiffusionActorConfig
+from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 
 logger = logging.getLogger(__name__)
 
@@ -3022,26 +3022,31 @@ class KLLoss(DiffusionLossFn):
         return DiffusionLossResult(loss=kl_loss, metrics=metrics)
 
 
-def _unpack_dual_modality(
-    value: Any,
-    name: str,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return ``(video, audio)`` when ``value`` is a 2-tuple of tensors, else ``None``."""
-    if isinstance(value, tuple):
+def _dmd_pair_masks(gradient_mask: Any, **inputs: Any) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
+    """Return a mask pair for paired inputs, or None for a single modality."""
+    if all(isinstance(value, torch.Tensor) for value in inputs.values()):
+        if gradient_mask is not None and not isinstance(gradient_mask, torch.Tensor):
+            raise ValueError("Single-modality gradient_mask must be a tensor or None.")
+        return None
+    for name, value in inputs.items():
+        if not isinstance(value, tuple):
+            raise ValueError("DMDLoss inputs must all be tensors or all be pairs.")
         if len(value) != 2 or not all(isinstance(item, torch.Tensor) for item in value):
             raise ValueError(f"{name} dual-modality tuple must contain exactly 2 tensors (video, audio).")
-        return value
-    return None
-
-
-def _unpack_dual_mask(mask: Any) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    if mask is None:
+    if gradient_mask is None:
         return None, None
-    if isinstance(mask, tuple):
-        if len(mask) != 2:
-            raise ValueError("Dual-modality gradient_mask tuple must contain exactly 2 entries (video, audio).")
-        return mask[0], mask[1]
-    raise ValueError("Dual-modality DMDLoss requires gradient_mask to be None or a (video, audio) 2-tuple.")
+    if (
+        not isinstance(gradient_mask, tuple)
+        or len(gradient_mask) != 2
+        or any(item is not None and not isinstance(item, torch.Tensor) for item in gradient_mask)
+    ):
+        raise ValueError("Dual-modality gradient_mask must be a pair of tensors or None entries.")
+    return gradient_mask
+
+
+def _disabled_dmd_loss(prediction: torch.Tensor) -> torch.Tensor:
+    # An empty reduction keeps a zero gradient without multiplying non-finite predictions by zero.
+    return prediction[:0].sum(dtype=torch.float32)
 
 
 @register_diffusion_loss("dmd2")
@@ -3069,29 +3074,31 @@ class DMDLoss(DiffusionLossFn):
         """Compute the fp32 distribution-matching surrogate, not paired regression."""
         from verl_omni.trainer.diffusion.distillation.utils import dmd_gradient, dmd_surrogate_loss
 
-        gen_pair = _unpack_dual_modality(generated_x0, "generated_x0")
-        if gen_pair is not None:
-            fake_pair = _unpack_dual_modality(fake_x0, "fake_x0")
-            teacher_pair = _unpack_dual_modality(teacher_x0, "teacher_x0")
-            if fake_pair is None or teacher_pair is None:
-                raise ValueError(
-                    "Dual-modality DMDLoss requires generated_x0, fake_x0, and teacher_x0 to all be pairs."
+        DiffusionLossConfig.validate_dmd2_weights(video_weight, audio_weight)
+        masks = _dmd_pair_masks(gradient_mask, generated_x0=generated_x0, fake_x0=fake_x0, teacher_x0=teacher_x0)
+        if masks is not None:
+
+            def modality_loss(index: int, weight: float):
+                if weight == 0:
+                    zero = _disabled_dmd_loss(generated_x0[index])
+                    return zero, {
+                        "dmd/loss": zero.detach(),
+                        "dmd/normalizer": zero.detach(),
+                        "dmd/gradient_norm": zero.detach(),
+                        "dmd/nonfinite": 0,
+                        "dmd/active_elements": 0,
+                    }
+                return cls.compute_loss(
+                    generated_x0=generated_x0[index],
+                    fake_x0=fake_x0[index],
+                    teacher_x0=teacher_x0[index],
+                    normalization_epsilon=normalization_epsilon,
+                    gradient_mask=masks[index],
                 )
-            mask_v, mask_a = _unpack_dual_mask(gradient_mask)
-            loss_v, metrics_v = cls.compute_loss(
-                generated_x0=gen_pair[0],
-                fake_x0=fake_pair[0],
-                teacher_x0=teacher_pair[0],
-                normalization_epsilon=normalization_epsilon,
-                gradient_mask=mask_v,
-            )
-            loss_a, metrics_a = cls.compute_loss(
-                generated_x0=gen_pair[1],
-                fake_x0=fake_pair[1],
-                teacher_x0=teacher_pair[1],
-                normalization_epsilon=normalization_epsilon,
-                gradient_mask=mask_a,
-            )
+
+            loss_v, metrics_v = modality_loss(0, video_weight)
+            loss_a, metrics_a = modality_loss(1, audio_weight)
+            active_modalities = int(video_weight > 0) + int(audio_weight > 0)
             loss = video_weight * loss_v + audio_weight * loss_a
             return loss, {
                 "dmd/loss": loss.detach(),
@@ -3099,7 +3106,7 @@ class DMDLoss(DiffusionLossFn):
                 "dmd/audio_loss": metrics_a["dmd/loss"],
                 "dmd/video_normalizer": metrics_v["dmd/normalizer"],
                 "dmd/audio_normalizer": metrics_a["dmd/normalizer"],
-                "dmd/normalizer": 0.5 * (metrics_v["dmd/normalizer"] + metrics_a["dmd/normalizer"]),
+                "dmd/normalizer": (metrics_v["dmd/normalizer"] + metrics_a["dmd/normalizer"]) / active_modalities,
                 "dmd/gradient_norm": torch.hypot(metrics_v["dmd/gradient_norm"], metrics_a["dmd/gradient_norm"]),
                 "dmd/nonfinite": metrics_v["dmd/nonfinite"] + metrics_a["dmd/nonfinite"],
                 "dmd/active_elements": metrics_v["dmd/active_elements"] + metrics_a["dmd/active_elements"],
@@ -3140,15 +3147,17 @@ class DMDLoss(DiffusionLossFn):
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         from verl_omni.trainer.diffusion.distillation.utils import fake_score_loss
 
-        pred_pair = _unpack_dual_modality(noise_pred, "noise_pred")
-        if pred_pair is not None:
-            noise_pair = _unpack_dual_modality(noise, "noise")
-            gen_pair = _unpack_dual_modality(generated_x0, "generated_x0")
-            if noise_pair is None or gen_pair is None:
-                raise ValueError("Dual-modality fake_score loss requires noise_pred, noise, and generated_x0 pairs.")
-            mask_v, mask_a = _unpack_dual_mask(gradient_mask)
-            loss_v, active_v = fake_score_loss(pred_pair[0], noise_pair[0], gen_pair[0], gradient_mask=mask_v)
-            loss_a, active_a = fake_score_loss(pred_pair[1], noise_pair[1], gen_pair[1], gradient_mask=mask_a)
+        DiffusionLossConfig.validate_dmd2_weights(video_weight, audio_weight)
+        masks = _dmd_pair_masks(gradient_mask, noise_pred=noise_pred, noise=noise, generated_x0=generated_x0)
+        if masks is not None:
+
+            def modality_loss(index: int, weight: float):
+                if weight == 0:
+                    return _disabled_dmd_loss(noise_pred[index]), 0
+                return fake_score_loss(noise_pred[index], noise[index], generated_x0[index], gradient_mask=masks[index])
+
+            loss_v, active_v = modality_loss(0, video_weight)
+            loss_a, active_a = modality_loss(1, audio_weight)
             loss = video_weight * loss_v + audio_weight * loss_a
             return loss, {
                 "fake_score/loss": loss.detach(),
@@ -3173,8 +3182,8 @@ class DMDLoss(DiffusionLossFn):
                 teacher_x0=model_output["teacher_x0"],
                 normalization_epsilon=tu.get_non_tensor_data(data, "dmd_normalization_epsilon", default=1e-6),
                 gradient_mask=gradient_mask,
-                video_weight=float(loss_cfg.video_weight),
-                audio_weight=float(loss_cfg.audio_weight),
+                video_weight=loss_cfg.video_weight,
+                audio_weight=loss_cfg.audio_weight,
             )
         else:
             loss, metrics = self._compute_fake_score_loss(
@@ -3182,8 +3191,8 @@ class DMDLoss(DiffusionLossFn):
                 noise=model_output["noise"],
                 generated_x0=model_output["generated_x0"],
                 gradient_mask=gradient_mask,
-                video_weight=float(loss_cfg.video_weight),
-                audio_weight=float(loss_cfg.audio_weight),
+                video_weight=loss_cfg.video_weight,
+                audio_weight=loss_cfg.audio_weight,
             )
         return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
 

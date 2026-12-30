@@ -81,6 +81,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     reuse_proximal_anchor,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
+    validate_offline_distillation_mode,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
@@ -197,6 +198,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         self._is_offline_distillation = (
             self._is_distillation and config.algorithm.get("sample_source", "online") == "offline"
         )
+        if self._is_offline_distillation:
+            validate_offline_distillation_mode(config)
+            if type(self) is not get_diffusion_trainer_cls("sync"):
+                raise ValueError("Offline distillation requires the sync trainer.")
         self._init_distillation_config(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
@@ -312,8 +317,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     def _validate_distillation_batch_geometry(config) -> None:
         actor = config.actor_rollout_ref.actor
         mini_batch = int(actor.ppo_mini_batch_size)
+        batch_expression = "ppo_mini_batch_size"
         if config.algorithm.get("sample_source", "online") != "offline":
             mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
+            batch_expression += " * rollout.n"
         world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
         if actor.strategy == "veomni":
             sp_size = actor.veomni_config.get("ulysses_parallel_size", 1)
@@ -325,7 +332,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         dp_size = world_size // ulysses
         if mini_batch % dp_size != 0:
             raise ValueError(
-                f"data-parallel size ({dp_size}) must divide ppo_mini_batch_size * rollout.n ({mini_batch}); "
+                f"data-parallel size ({dp_size}) must divide {batch_expression} ({mini_batch}); "
                 "adjust NUM_GPUS or the batch size."
             )
 
@@ -423,10 +430,13 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
         return batch_meta
 
-    def init(self, streaming_dataloader=None):
-        """Initialize workers, rollout server, reward loop, checkpoint engine, then attach the data actor."""
+    def _attach_streaming_dataloader(self, streaming_dataloader) -> None:
         if streaming_dataloader is not None:
             self.streaming_dataloader = streaming_dataloader
+
+    def init(self, streaming_dataloader=None):
+        """Initialize workers, rollout server, reward loop, checkpoint engine, then attach the data actor."""
+        self._attach_streaming_dataloader(streaming_dataloader)
         self._setup()
         self.on_init_end()
         if self.streaming_dataloader is not None:
@@ -566,11 +576,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         assert val_metrics, f"{val_metrics=}"
         pprint(f"Initial validation metrics: {val_metrics}")
         self.logger.log(data=val_metrics, step=self.global_steps)
-        if val_only:
-            self._shutdown_dump_executor()
-            self._shutdown_dataloaders()
-            return True
-        return False
+        return val_only
 
     def _restore_dataloader_state(self) -> None:
         if self.streaming_dataloader is not None:
@@ -588,7 +594,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
     def fit(self, streaming_dataloader=None) -> None:
         """Run the v1 training loop, mirroring upstream ``PPOTrainer.fit``."""
-        self.streaming_dataloader = streaming_dataloader
+        self._attach_streaming_dataloader(streaming_dataloader)
         self._init_profile_state()
         controller = self._perf_profiler_controller
         if controller is not None:
@@ -608,29 +614,30 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        if self._run_initial_validation():
-            return
-
-        if self._training_watchdog is not None:
-            self._training_watchdog.reset()
-        current_epoch = self.global_steps // self.steps_per_epoch
-        progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Diffusion Training")
-
-        self.global_steps += 1
-        SkipManager.set_step(self.global_steps)
-        # Mode hooks that reclaim rollout replicas run before the data actor re-issues in-flight
-        # prompts and refills its watermark.
-        self.on_train_begin()
-        self._restore_dataloader_state()
-        self.prev_step_profile = False
-        self.curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
-        )
-        self.next_step_profile = False
-
         try:
+            if self._run_initial_validation():
+                self._shutdown_dump_executor()
+                return
+
+            if self._training_watchdog is not None:
+                self._training_watchdog.reset()
+            current_epoch = self.global_steps // self.steps_per_epoch
+            progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Diffusion Training")
+
+            self.global_steps += 1
+            SkipManager.set_step(self.global_steps)
+            # Mode hooks that reclaim rollout replicas run before the data actor re-issues in-flight
+            # prompts and refills its watermark.
+            self.on_train_begin()
+            self._restore_dataloader_state()
+            self.prev_step_profile = False
+            self.curr_step_profile = (
+                self.global_steps in self.config.global_profiler.steps
+                if self.config.global_profiler.steps is not None
+                else False
+            )
+            self.next_step_profile = False
+
             last_val_metrics = None
             while self.global_steps <= self._training_step_limit:
                 # Final checkpoint/validation use the configured step cap.
@@ -718,8 +725,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             self._on_profiling_train_end()
             log_skip_summary(self.logger, self.global_steps)
             self._shutdown_dump_executor()
-            self._shutdown_dataloaders()
         finally:
+            self._shutdown_dataloaders()
             sidecar = getattr(self, "_step_sidecar", None)
             if sidecar is not None:
                 sidecar.clear()
@@ -1304,7 +1311,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 self.config.actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu = 16384
 
     def _init_dataloader(self):
-        from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, get_collate_fn
+        from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, get_collate_fn
 
         self._train_dataloader_info_logged = False
         if getattr(self, "_is_offline_distillation", False):
@@ -1319,7 +1326,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 dataset=self.train_dataset,
                 batch_size=self.config.data.train_batch_size,
                 num_workers=self.config.data["dataloader_num_workers"],
-                shuffle=self.config.data.get("shuffle", True),
+                sampler=create_rl_sampler(self.config.data, self.train_dataset),
                 drop_last=True,
                 collate_fn=get_collate_fn(self.config.data),
                 generator=determinism_generator(self.config),
