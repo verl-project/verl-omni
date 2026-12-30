@@ -76,9 +76,7 @@ VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
 # - actor_rollout_ref.rollout.calculate_log_probs=false: old log-probs come
 #   from the trainer's own actor forward; never build a captured-logprob
 #   channel (see docs/algo/duplex_grpo.md "Log-probability semantics").
-# - stage_init_timeout: omni_trainer.yaml already pins 1800 s for the engine key (a
-#   cold duplex stage needs far more than the engine's 300 s init default), so the
-#   recipe does not repeat it.
+# - stage_init_timeout: omni_trainer.yaml's 1800 s stands (a cold stage needs more than 300 s).
 # - +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker=4:
 #   the rollout strategy sizes duplex_session.max_sessions to this times
 #   rollout.agent.num_workers (64 here): one live episode, one closing, and

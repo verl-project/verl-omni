@@ -112,15 +112,9 @@ scored as a yield. This is PoC scope: capability verification, not SOTA.
 
 ### Known gaps
 
-- **Sampling regime.** The recipe samples rollouts at `temperature=1.2 /
-  top_p=1.0 / top_k=100`. The validated runs predate the engine commit that
-  forwards `top_p` / `top_k` to the sampler, so they effectively sampled at
-  the engine's then-hard-coded 0.8 / 20. The current engine honours the
-  recipe; the 160-step numbers above were measured under the older regime.
-  Re-validate before comparing against them, or pin `top_p=0.8 / top_k=20`
-  to reproduce it.
-- **Entry gates.** Before a long run, pass the calibration audit
-  (`tools/duplex/calibration_audit.py`) and the M0 parity check
-  (`tools/duplex/m0_parity_check.py`) over your checkpoints; usage lives in
-  `tools/duplex/README.md`.
+- **Sampling regime.** The validated runs predate the engine's `top_p` / `top_k`
+  forwarding; `docs/algo/duplex_grpo.md` states the two regimes and how to reproduce
+  the validated one.
+- **Entry gates.** Pass the calibration audit and the M0 parity check
+  (`tools/duplex/README.md`) before a long run.
 - **Closed loop.** The user track is replayed, not reactive.

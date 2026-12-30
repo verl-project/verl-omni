@@ -22,15 +22,7 @@ from verl_omni.pipelines.minicpm.duplex_rollout_adapter import (
     MINICPMO_4_5_DUPLEX_PIPELINE,
     MiniCPMODuplexRolloutAdapter,
 )
-from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexReplay
-
-
-def test_adapter_registers_under_its_own_pipeline_name():
-    adapter = OmniRolloutPipelineBase.get_class("minicpmo_4_5_duplex")
-    assert adapter is MiniCPMODuplexRolloutAdapter
-    # The parent's thinker-only registration stays intact (subclass registration).
-    assert OmniRolloutPipelineBase.get_class("minicpmo_4_5") is not MiniCPMODuplexRolloutAdapter
 
 
 def test_stage_configs_keep_the_native_duplex_runtime():

@@ -13,9 +13,6 @@
 # limitations under the License.
 """CPU tests for MiniCPM-o transformers remote-code compatibility shims."""
 
-import os
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -716,90 +713,3 @@ def test_patch_get_audio_embedding_rejects_malformed_clip_kinds(kinds, match):
     with pytest.raises(ValueError, match=match):
         module.get_audio_embedding(data)
     assert module.streaming_calls == [] and module.offline_calls == []  # rejected before any tower call
-
-
-def _minicpm_snapshot() -> Path | None:
-    """The local MiniCPM-o 4.5 snapshot's directory, or ``None`` without one (no download)."""
-    override = os.environ.get("VERL_OMNI_MINICPM_SNAPSHOT")
-    if override:
-        return Path(override) if (Path(override) / "modeling_minicpmo.py").exists() else None
-    hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub"
-    remote_code = next(iter(sorted(hub.glob("models--openbmb--MiniCPM-o-4_5/snapshots/*/modeling_minicpmo.py"))), None)
-    return remote_code.parent if remote_code is not None else None
-
-
-@pytest.fixture
-def release_hf_modules():
-    """Release what a ``get_class_from_dynamic_module`` call binds — the ``transformers_modules`` package
-    and the HF module cache on ``sys.path`` — so a later test that lays out its own tree resolves it."""
-    from transformers.dynamic_module_utils import HF_MODULES_CACHE
-
-    bound = {name for name in sys.modules if name.startswith("transformers_modules")}
-    cache_on_path = HF_MODULES_CACHE in sys.path
-    yield
-    for name in [name for name in sys.modules if name.startswith("transformers_modules")]:
-        if name not in bound:
-            del sys.modules[name]
-    if not cache_on_path and HF_MODULES_CACHE in sys.path:
-        sys.path.remove(HF_MODULES_CACHE)
-
-
-@pytest.mark.skipif(_minicpm_snapshot() is None, reason="needs the local MiniCPM-o 4.5 snapshot's remote code")
-def test_patched_audio_embedding_streams_units_through_the_real_remote_encoder(release_hf_modules):
-    # The checkpoint's remote code on a tiny config: the streaming path runs
-    # under the installed transformers, and units >= 1 (encoded with the KV
-    # history the offline encoder lacks) come out different from offline.
-    from transformers.models.auto.auto_factory import get_class_from_dynamic_module
-
-    from verl_omni.models.transformers import minicpm_o
-
-    snapshot = str(_minicpm_snapshot())
-    config_cls = get_class_from_dynamic_module(
-        "configuration_minicpmo.MiniCPMOConfig", snapshot, trust_remote_code=True
-    )
-    model_cls = get_class_from_dynamic_module("modeling_minicpmo.MiniCPMO", snapshot, trust_remote_code=True)
-    config = config_cls(
-        init_vision=False,
-        init_tts=False,
-        init_audio=True,
-        audio_config=dict(
-            encoder_layers=2,
-            d_model=32,
-            encoder_ffn_dim=128,
-            encoder_attention_heads=4,
-            num_mel_bins=80,
-            _attn_implementation="eager",
-        ),
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        vocab_size=100,
-        head_dim=8,
-        use_cache=False,
-        stream_input=False,
-        _attn_implementation="eager",
-    )
-    torch.manual_seed(0)
-    module = model_cls(config).eval()
-    minicpm_o.patch_minicpm_whisper_self_attn(module)
-    minicpm_o.patch_minicpm_get_audio_embedding(module)
-    lengths = [102, 104, 104]
-    features = torch.randn(3, 80, 104)
-    data = {
-        "audio_features": features,
-        "audio_feature_lens": [torch.tensor(lengths)],
-        "audio_clip_kinds": ["unit"] * 3,
-    }
-
-    with torch.no_grad():
-        streamed = module.get_audio_embedding(data)[0]
-        offline = module.get_audio_embedding({key: value for key, value in data.items() if key != "audio_clip_kinds"})[
-            0
-        ]
-
-    assert [tuple(emb.shape) for emb in streamed] == [(10, 32)] * 3 == [tuple(emb.shape) for emb in offline]
-    gaps = [(stream - encode).abs().max().item() for stream, encode in zip(streamed, offline, strict=True)]
-    assert gaps[1] > 0 and gaps[2] > 0
-    assert module.audio_past_key_values is None

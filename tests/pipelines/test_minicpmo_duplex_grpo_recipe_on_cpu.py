@@ -113,17 +113,7 @@ def test_recipe_locks_rollout_and_validation_sampling(tmp_path):
     assert _value(overrides, "actor_rollout_ref.rollout.val_kwargs.top_k") is None
 
 
-def test_recipe_locks_the_kl_default_and_horizon(tmp_path):
-    """The quoted results are for kl_loss_coef=0.04 over 160 steps.
-
-    See docs/algo/duplex_grpo.md, "Choosing the KL coefficient".
-    """
-    overrides = _recipe_overrides(tmp_path)
-    assert _value(overrides, "actor_rollout_ref.actor.kl_loss_coef") == "0.04"
-    assert _value(overrides, "trainer.total_training_steps") == "160"
-
-
-def test_recipe_locks_the_window_geometry_and_the_cold_stage_timeout(tmp_path):
+def test_recipe_locks_the_window_geometry_the_cold_stage_timeout_and_the_horizon(tmp_path):
     """A duplex session's KV window binds ``max_model_len`` / ``max_num_batched_tokens`` (the cold
     stage's 1800 s init timeout is omni_trainer.yaml's default) and stage 0 runs compiled with CUDA graphs
     inside the colocated actor's memory budget.
@@ -135,6 +125,8 @@ def test_recipe_locks_the_window_geometry_and_the_cold_stage_timeout(tmp_path):
     overrides = _recipe_overrides(tmp_path)
     assert _value(overrides, "actor_rollout_ref.rollout.max_model_len") == "8192"
     assert _value(overrides, "actor_rollout_ref.rollout.max_num_batched_tokens") == "8192"
+    assert _value(overrides, "actor_rollout_ref.actor.kl_loss_coef") == "0.04"
+    assert _value(overrides, "trainer.total_training_steps") == "160"
     assert _value(overrides, "actor_rollout_ref.rollout.enforce_eager") == "false"
     assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
     assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.async_scheduling") == "false"
