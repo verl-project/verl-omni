@@ -115,6 +115,26 @@ def test_agent_loop_pads_only_declared_condition_row_fields(tmp_path):
     assert "condition_extra_rows_mask" not in batch.batch
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "condition_row_fields",
+        "max_prompt_embed_length",
+        "output",
+        "outputs",
+        "sampling_params",
+        "session_id",
+        "trajectory",
+        "validate",
+    ],
+)
+def test_extract_prompt_rejects_reserved_agent_loop_fields(field):
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    batch = TensorDict({"uid": torch.tensor([1]), field: torch.tensor([2])}, batch_size=[1])
+    with pytest.raises(ValueError, match=rf"Prompt field '{field}' is reserved by the diffusion agent-loop path"):
+        worker_cls._extract_prompt(batch, 0)
+
+
 def _tq_worker(tmp_path, fields: list[str]):
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
     worker.model_config = _model_config(tmp_path, condition_row_fields=fields)

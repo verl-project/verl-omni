@@ -274,7 +274,22 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
     def _extract_prompt(batch: TensorDict, i: int) -> dict:
         """Extract per-sample fields from a TensorDict row."""
         prompt = {}
+        reserved = {
+            "condition_row_fields",
+            "max_prompt_embed_length",
+            "output",
+            "outputs",
+            "sampling_params",
+            "session_id",
+            "trajectory",
+            "validate",
+        }
         for k, v in batch.items():
+            if k in reserved:
+                raise ValueError(
+                    f"Prompt field {k!r} is reserved by the diffusion agent-loop path; "
+                    "rename or drop the dataset column."
+                )
             if isinstance(v, torch.Tensor):
                 prompt[k] = v[i]
             elif isinstance(v, NonTensorStack):
