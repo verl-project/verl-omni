@@ -19,6 +19,8 @@ import importlib
 import importlib.util
 from typing import Any
 
+from verl_omni.utils.misc.attention import VEOMNI_ATTENTION_BACKENDS, actor_fa_available
+
 ACTOR_FA2_BACKEND = "flash_varlen_hub"
 ACTOR_FA3_BACKEND = "_flash_3_varlen_hub"
 ACTOR_NATIVE_BACKEND = "native"
@@ -30,18 +32,6 @@ ROLLOUT_CUDNN_BACKEND = "CUDNN_ATTN"
 FA_ROLLOUT_BACKENDS = ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB")
 ACTOR_BACKENDS = (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND, ACTOR_NATIVE_BACKEND, ACTOR_CUDNN_BACKEND, "_native_npu")
 ROLLOUT_BACKENDS = FA_ROLLOUT_BACKENDS + (ROLLOUT_SDPA_BACKEND, ROLLOUT_CUDNN_BACKEND)
-VEOMNI_ATTENTION_BACKENDS = {
-    "eager": ACTOR_NATIVE_BACKEND,
-    "veomni_eager": ACTOR_NATIVE_BACKEND,
-    "flash_attention_2": ACTOR_FA2_BACKEND,
-    "flash_attention_2_hub": ACTOR_FA2_BACKEND,
-    "flash_attention_3": ACTOR_FA3_BACKEND,
-    "flash_attention_3_hub": ACTOR_FA3_BACKEND,
-}
-
-
-def actor_fa_available() -> bool:
-    return importlib.util.find_spec("kernels") is not None
 
 
 def _cuda_supports_rollout_fa() -> bool:

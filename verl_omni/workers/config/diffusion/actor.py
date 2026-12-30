@@ -24,7 +24,7 @@ from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.engine import EngineConfig, FSDPEngineConfig
 from verl.workers.config.optimizer import OptimizerConfig
 
-from verl_omni.trainer.utils.diffusion_attention import VEOMNI_ATTENTION_BACKENDS, actor_fa_available
+from verl_omni.utils.misc.attention import VEOMNI_ATTENTION_BACKENDS, actor_fa_available
 
 from .model import DiffusionModelConfig
 
