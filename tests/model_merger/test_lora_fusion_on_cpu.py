@@ -119,6 +119,18 @@ def test_lora_component_matches_peft_merge_and_actor_forward(tmp_path, architect
 
 
 @pytest.mark.parametrize("lora_only", [False, True], ids=["full_state", "lora_only"])
+def test_lora_fusion_accepts_peft_wrapped_dit_prefix(tmp_path, lora_only):
+    config, actor = _lora_case(tmp_path, "QwenImagePipeline", lora_only=lora_only)
+    rank_file = Path(config.local_dir) / "model_world_size_1_rank_0.pt"
+    state = torch.load(rank_file, weights_only=False)
+    wrapped = {"base_model.model.dit." + key.removeprefix("base_model.model."): value for key, value in state.items()}
+    torch.save(wrapped, rank_file)
+    result = merge_model(config)
+    assert not (result.output_dir / "lora_adapter").exists()
+    torch.testing.assert_close(_published_state(result.output_dir), _peft_merged_state(actor), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("lora_only", [False, True], ids=["full_state", "lora_only"])
 def test_lora_fusion_accepts_fsdp_wrapped_peft_state(tmp_path, lora_only):
     config, actor = _lora_case(tmp_path, "QwenImagePipeline", lora_only=lora_only)
     rank_file = Path(config.local_dir) / "model_world_size_1_rank_0.pt"

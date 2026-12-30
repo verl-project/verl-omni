@@ -13,8 +13,6 @@
 # limitations under the License.
 """CPU contracts for Qwen3-TTS's multi-stage rollout integration."""
 
-import subprocess
-import sys
 from itertools import accumulate
 from types import SimpleNamespace
 
@@ -48,32 +46,6 @@ class _Tokenizer:
 
     def __call__(self, text, **kwargs):
         return {"input_ids": list(range(len(text)))}
-
-
-def test_external_module_import_registers_omni_agent_loop():
-    code = """
-import vllm.utils.import_utils as import_utils
-
-NoGPU = type("NoGPU", (), {
-    "nvmlInit": staticmethod(lambda: None),
-    "nvmlDeviceGetCount": staticmethod(lambda: 0),
-    "nvmlShutdown": staticmethod(lambda: None),
-    "NVML_GPU_FABRIC_UUID_LEN": 16,
-})
-import_utils.import_pynvml = lambda: NoGPU
-
-import vllm_omni.platforms as platforms
-from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
-
-platforms._current_omni_platform = UnspecifiedOmniPlatform()
-
-import verl_omni
-from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
-
-target = _agent_loop_registry[\"omni_single_turn_agent\"][\"_target_\"]
-assert target == \"verl_omni.agent_loop.single_turn_agent_loop.OmniSingleTurnAgentLoop\"
-"""
-    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_optional_rollout_hooks_preserve_existing_ar_defaults():

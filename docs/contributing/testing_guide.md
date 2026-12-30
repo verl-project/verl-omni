@@ -1,6 +1,6 @@
 # Testing Guide
 
-Last updated: 12/16/2026.
+Last updated: 12/29/2026.
 
 This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tests and leaving room for higher layers such as L2 GPU smoke tests.
 
@@ -12,6 +12,7 @@ This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tes
   - [Scope](#scope)
   - [File Naming](#file-naming)
   - [Placement](#placement)
+  - [CI-Test Tier](#ci-test-tier)
   - [Coverage](#coverage)
   - [Local Commands](#local-commands)
   - [Adding a New L1 Test](#adding-a-new-l1-test)
@@ -52,7 +53,9 @@ Use L1 for lightweight coverage of:
 - Loss functions, advantage computation, registries, and metric utilities.
 - Pipeline or adapter boundary behavior that can be tested with mocks.
 
-Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. Each runs in its own sequential pytest step.
+Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. They run in one step on two `--dist loadfile` workers, so each file keeps a fresh process.
+
+No test is skipped in CI. A `skipif`, `importorskip`, `pytest.skip` or `xfail` that fires in the unit job counts against the skipped-test ceiling in `tests/special_sanity/check_test_budget.py` and fails the job once over it. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard.
 
 ### File Naming
 
@@ -76,7 +79,26 @@ Place tests under the top-level module they cover. For example:
 Special workflow folders such as `tests/special_e2e/`, `tests/special_sanity/`,
 `tests/nightly/` (L3), and `tests/convergence/` (L4 runners) are reserved for
 non-L1 jobs. Gate helpers under those trees may still have `*_on_cpu.py`
-coverage next to them; the CPU workflow will pick those files up.
+coverage next to them; the CPU workflow picks up every `*_on_cpu.py` file
+except those under `tests/special_sanity/`, which the sanity job owns.
+
+### CI-Test Tier
+
+A test whose subject is CI infrastructure itself — workflow YAML, smoke
+selectors, smoke launcher and wrapper scripts under `tests/special_e2e/`,
+`tests/npu_smoke/**` helpers, `.github/*_pin.txt` pins, Dockerfiles,
+tiny-random builder cache/publish behavior — does not belong next to the
+product code it watches, even though it runs on CPU and may keep the
+`*_on_cpu.py` suffix. Place it in `tests/special_sanity/`: the unit job
+ignores that directory and the sanity job runs it. A test that merely uses
+a pin file, a builder, or a smoke script as a fixture for product behavior
+stays beside the product tests, and so does a test of an `examples/`
+recipe: a file under `tests/special_sanity/` is a protected check, so a
+recipe change that had to update its launcher test there could not land in
+one pull request. The unit job fails when skips exceed the ratcheting ceiling and
+on a CI-test import outside the tier via
+`tests/special_sanity/check_test_budget.py`
+([ci_cd.md](ci_cd.md)).
 
 ### Coverage
 
@@ -96,21 +118,25 @@ To run only L1-style tests locally:
 
 ```bash
 printf '[pytest]\npython_files = *_on_cpu.py\n' > pytest.ini
-pytest -s -x --asyncio-mode=auto -n auto --dist loadfile --cov=verl_omni --cov-report=term-missing --cov-report=xml:coverage.xml \
+pytest -s -x --asyncio-mode=auto -n auto --dist loadfile --durations=50 --timeout=300 \
+  --cov=verl_omni --cov-report=term-missing --cov-report=xml:coverage.xml \
   --ignore=tests/models/test_flash_attention_3_graph_break_on_cpu.py \
   --ignore=tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py \
-  --ignore=tests/special_distributed/test_v1_actor_dispatch_on_cpu.py tests/
+  --ignore=tests/special_distributed/test_v1_actor_dispatch_on_cpu.py \
+  --ignore=tests/special_sanity tests/
 ```
 
 `-n auto --dist loadfile` mirrors CI: `pytest-xdist` (from the `dev` extra) runs
 one worker per CPU core and keeps each test file inside a single worker, so
-file-local shared state behaves as in the sequential run. Ray state is process-global, so CI excludes
-the two Ray files from the parallel run and starts a fresh pytest process for
-each file.
+file-local shared state behaves as in the sequential run. `--timeout=300` kills a
+hung test before the job ceiling does. Ray state is process-global, so CI
+excludes the two Ray files from the parallel run and runs them in one step with
+two `--dist loadfile` workers — one fresh pytest process per file:
 
 ```bash
-pytest -s -x --asyncio-mode=auto tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py
-pytest -s -x --asyncio-mode=auto tests/special_distributed/test_v1_actor_dispatch_on_cpu.py
+python -m pytest -s -x --asyncio-mode=auto --timeout=300 -n 2 --dist loadfile \
+  tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py \
+  tests/special_distributed/test_v1_actor_dispatch_on_cpu.py
 ```
 
 To run a single new L1 test file while iterating:

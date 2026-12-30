@@ -63,7 +63,7 @@ class TestSkipOldLogProb:
         )
         assert skip_old_log_prob(cfg) is True
 
-    @pytest.mark.parametrize("loss_mode", ["dgpo", "dmd2"])
+    @pytest.mark.parametrize("loss_mode", ["dgpo", "dmd2", "distill_fm_mse"])
     def test_other_log_prob_free_losses_skip(self, loss_mode):
         cfg = compose_cfg([f"actor_rollout_ref.actor.diffusion_loss.loss_mode={loss_mode}"])
         assert skip_old_log_prob(cfg) is True
