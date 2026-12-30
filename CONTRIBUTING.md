@@ -39,16 +39,21 @@ pre-commit run --all-files
 pre-commit run --all-files --show-diff-on-failure --color=always ruff
 ```
 
-Pull requests labeled `ready-for-ci` run the `Lint` workflow (Ruff lint/format,
-sanity hooks, CI-policy enforcement, and incremental `check-pr-lint`), while
-the persistent `auto-lint` label re-runs it automatically on every push;
-labeled GPU or NPU workflows also run `Lint` before allocating accelerator
-runners. Stage your changes and run `uvx pre-commit run check-pr-lint` locally;
+Pull requests labeled `ready-for-ci` or a targeted GPU/NPU smoke label run the
+`Lint` reusable workflow (`pr-lint.yml`: Ruff lint/format, sanity hooks,
+CI-policy enforcement, and incremental `check-pr-lint`) once inside `pr-ci.yml`,
+followed by matching `cpu_unit_tests`, before allocating GPU or NPU smoke runners. Stage your changes and run
+`uvx pre-commit run check-pr-lint` locally;
 see [PR Lint Checks](docs/contributing/pr_lint_checks.md) for the rule catalog,
 baseline semantics, and checker regression command.
 
 The test workflows start only after a maintainer applies a CI label such as
 `ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
+
+The `check_pr_format` workflow checks the PR title and description automatically
+on every open pull request on open, push, reopen or edit.
+Keep every section of the PR template and write `N/A` where a section does
+not apply.
 
 ## Testing
 
@@ -117,6 +122,7 @@ Additional guides:
 - [How to Add a New Omni Model](docs/contributing/integrating_an_omni_model.md)
 - [How to Add Continuous Batching (Step-Execution) Support for a Diffusion Model](docs/contributing/integrating_a_stepwise_continuous_batching_model.md)
 - [Testing Guide](docs/contributing/testing_guide.md)
+- [Testing a New Model Integration](docs/contributing/testing_a_new_model.md)
 - [GPU Smoke Tests](docs/contributing/gpu_smoke_tests.md)
 - [NPU Smoke Tests](docs/contributing/npu_smoke_tests.md)
 - [CI/CD Layers](docs/contributing/ci_cd.md)

@@ -40,8 +40,6 @@ from pathlib import Path
 
 import torch
 
-NATIVE_CLASS = "MiniMaxH3DiTModel"
-DIFFUSERS_CLASS = "MiniMaxH3Transformer3DModel"
 NATIVE_INDEX = "model.safetensors.index.json"
 DIFFUSERS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
 PDD_FILES = ("pdd_fused_heads.safetensors", "pdd_config.json")
@@ -85,8 +83,9 @@ _FC1_SUFFIX = ".mlp.fc1.weight"
 
 def diffusers_config(native_config: dict) -> dict:
     """Translate an audio-free native transformer config to ``MiniMaxH3Transformer3DModel``'s."""
-    if native_config.get("_class_name") != NATIVE_CLASS:
-        raise ValueError(f"Expected a {NATIVE_CLASS} config, got {native_config.get('_class_name')!r}.")
+    native_class = "MiniMaxH3DiTModel"
+    if native_config.get("_class_name") != native_class:
+        raise ValueError(f"Expected a {native_class} config, got {native_config.get('_class_name')!r}.")
     if native_config.get("audio_enabled", True) is not False:
         raise ValueError("The image converter handles audio-free releases only (audio_enabled: false).")
     hidden = int(native_config["hidden_size"])
@@ -98,7 +97,7 @@ def diffusers_config(native_config: dict) -> dict:
     config.update({target: native_config[source] for source, target in _CONFIG_RENAMES.items()})
     config["patch_size"] = list(config["patch_size"])
     config["rope_theta"] = float(native_config.get("rope_theta", 10000.0))
-    config["_class_name"] = DIFFUSERS_CLASS
+    config["_class_name"] = "MiniMaxH3Transformer3DModel"
     return config
 
 

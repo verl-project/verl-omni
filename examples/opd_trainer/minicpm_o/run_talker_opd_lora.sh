@@ -49,7 +49,7 @@ python3 -m verl_omni.trainer.main_omni \
     actor_rollout_ref.model.lora_dtype=float32 \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
-    actor_rollout_ref.model.use_remove_padding=false \
+    actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.exclude_modules=".*llm.*|.*vpm.*|.*apm.*|.*resampler.*|.*code2wav.*|.*code_predictor.*|.*codec_decoder.*|.*audio_decoder.*|.*audio_generator.*" \
     actor_rollout_ref.model.target_modules="['q_proj','k_proj','v_proj','o_proj']" \
     actor_rollout_ref.actor.strategy=fsdp2 \

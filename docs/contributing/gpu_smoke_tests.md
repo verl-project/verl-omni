@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/18/2026.
+Last updated: 12/29/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -15,8 +15,8 @@ The smoke suite is split by code-change coverage under `tests/gpu_smoke/`:
 
 | Group script | CI label | Default GPUs | What it covers |
 |---|---|---|---|
-| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts |
-| [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, Qwen3-Omni colocate-async) and the Qwen3-Omni true on-policy gate, which runs on Hopper GPUs and is reported as skipped elsewhere |
+| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, and the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image) |
+| [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, MiniCPM-o 4.5 talker OPD recipe LoRA on the packed actor, Qwen3-Omni colocate-async, Qwen3-Omni on-policy distillation with a frozen `vllm_omni` teacher pool) |
 | [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards; Boogu-Image DiffusionNFT; Qwen-Image VeOmni LoRA FlowGRPO; v0 Bagel PickScore LoRA FlowGRPO and the v0 separate layout; image-preview, H3 offload-placeholder and V1 checkpoint-recovery pytest cases |
 
 [`run_gpu_smoke_tests.sh`](../../tests/gpu_smoke/run_gpu_smoke_tests.sh) runs all
@@ -113,8 +113,8 @@ Smoke tests need a working CUDA environment, Ray, and the pinned `verl` /
 `vllm-omni` dependencies. From the repo root:
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
-uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]" --torch-backend=auto
+uv pip install vllm==0.35.0
+uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]"
 ```
 
 Run `ray stop --force` before starting if a previous Ray session is still active.
@@ -249,16 +249,21 @@ of oversubscribing devices.
 
 ### Other CI workflows on PRs
 
-Several non-GPU workflows also run when a PR carries any label whose name
-contains `ci` (including the labels above):
+On pull requests, `.github/workflows/pr-ci.yml` runs `pr-lint.yml` and (when
+the diff matches `cpu_unit_tests.yml`'s `paths:` filter) a single
+`cpu_unit_tests.yml` pass before starting `gpu_smoke.yml` and `npu_smoke.yml`.
+Several standalone non-GPU workflows also run when a PR carries any label whose
+name contains `ci`:
 
 - `pre-commit.yml`
-- `cpu_unit_tests.yml`
 - `sanity.yml`
 - `doc.yml`
-- `check-pr-title.yml`
 
-So adding `ci-core` triggers both the core GPU smoke group and the CPU checks.
+`check-pr-format.yml` checks PR title and description automatically on every
+open pull request without a label.
+
+So adding `ci-core` runs lint, matching CPU unit tests, the core GPU smoke
+group, and the standalone CPU checks.
 
 ### Label auto-removal
 

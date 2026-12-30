@@ -26,8 +26,8 @@ from typing import Any
 import torch
 from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.base_config import BaseConfig
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 # Shared verbatim so the launch notices and the manager-level warning cannot drift.
 DEPRECATED_AUDIO_MANAGER_MESSAGE = (
@@ -47,7 +47,6 @@ DEPRECATED_VISUAL_MANAGER_MESSAGE = (
 
 __all__ = [
     "DEPRECATED_AUDIO_MANAGER_MESSAGE",
-    "DEPRECATED_USE_ACCELERATOR_MESSAGE",
     "DEPRECATED_VISUAL_MANAGER_MESSAGE",
     "REWARD_TERM_METADATA_KEYS",
     "EngineRewardModelConfig",
@@ -81,8 +80,6 @@ __all__ = [
     "warn_deprecated_reward_config",
 ]
 
-_ENGINE_BACKENDS = {"engine"}
-_NATIVE_BACKENDS = {"native"}
 REWARD_TERM_METADATA_KEYS = frozenset(
     {
         "path",
@@ -225,6 +222,8 @@ class StreamingRewardConfig(BaseConfig):
     timeout: float | None = None
     # Optional generated fields sent to named groups; media fields are always retained. Null keeps all fields.
     extra_fields: list[str] | None = None
+    # Prefer available reward replicas on the same Ray node as the submitting agent.
+    prefer_local_workers: bool = False
 
     def __post_init__(self) -> None:
         if self.extra_fields is not None and (
@@ -235,6 +234,10 @@ class StreamingRewardConfig(BaseConfig):
             raise ValueError("reward.streaming.extra_fields must be a list of distinct non-empty strings or null")
         if self.enabled is not None and not isinstance(self.enabled, bool):
             raise ValueError("reward.streaming.enabled must be a boolean or null")
+        if not isinstance(self.prefer_local_workers, bool):
+            raise ValueError("reward.streaming.prefer_local_workers must be a boolean")
+        if self.prefer_local_workers and self.enabled is False:
+            raise ValueError("reward.streaming.prefer_local_workers requires named reward streaming")
         _validate_positive_int(self.max_inflight, "reward.streaming.max_inflight")
         if self.timeout is not None and (
             isinstance(self.timeout, bool)
@@ -256,10 +259,12 @@ def get_streaming_reward_config(config) -> StreamingRewardConfig:
         raise ValueError("reward.streaming must be a mapping")
     if isinstance(value, DictConfig):
         value = OmegaConf.to_container(value, resolve=True)
-    settings = omega_conf_to_dataclass(value, StreamingRewardConfig)
     # Structured config conversion can coerce strings and integers to booleans.
     if value.get("enabled") is not None and not isinstance(value["enabled"], bool):
         raise ValueError("reward.streaming.enabled must be a boolean or null")
+    if not isinstance(value.get("prefer_local_workers", False), bool):
+        raise ValueError("reward.streaming.prefer_local_workers must be a boolean")
+    settings = omega_conf_to_dataclass(value, StreamingRewardConfig)
     for key, raw in value.items():
         if raw != settings[key]:
             raise ValueError(f"Invalid reward.streaming.{key}: {raw!r}")
@@ -602,7 +607,7 @@ def has_reward_models(config) -> bool:
 
 def is_engine_backend(backend: str | None) -> bool:
     """Return whether a backend name selects the managed engine path."""
-    return backend in _ENGINE_BACKENDS
+    return backend == "engine"
 
 
 def has_engine_reward_models(config) -> bool:
@@ -612,7 +617,7 @@ def has_engine_reward_models(config) -> bool:
 
 def has_native_reward_models(config) -> bool:
     """Return whether any configured named model uses the native backend."""
-    return any(model.get("backend") in _NATIVE_BACKENDS for model in get_reward_model_entries(config).values())
+    return any(model.get("backend") == "native" for model in get_reward_model_entries(config).values())
 
 
 def has_fsdp_reward_models(config) -> bool:
@@ -748,13 +753,15 @@ def _streaming_blocker(config, models) -> str | None:
 
 def named_streaming_enabled(config) -> bool:
     """Resolve auto mode conservatively and reject incompatible explicit requests."""
-    enabled = get_streaming_reward_config(config).enabled
+    settings = get_streaming_reward_config(config)
+    enabled = True if settings.prefer_local_workers else settings.enabled
     if enabled is False:
         return False
     models = get_reward_model_entries(config)
     if not models:
         if enabled:
-            raise ValueError("reward.streaming.enabled requires named reward.models")
+            option = "prefer_local_workers" if settings.prefer_local_workers else "enabled"
+            raise ValueError(f"reward.streaming.{option} requires named reward.models")
         return False
     if enabled is None:
         agent = config.get("actor_rollout_ref", {}).get("rollout", {}).get("agent", {})

@@ -35,23 +35,22 @@ from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from verl import DataProto
-from verl.checkpoint_engine import CheckpointEngineManager
-from verl.plugin.platform import get_platform
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
 from verl.single_controller.ray.base import create_colocated_worker_cls, split_resource_pool
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.metric_utils import compute_variance_proxy_metrics, process_validation_metrics
 from verl.trainer.ppo.utils import Role, WorkerType, need_reference_policy
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
-from verl.utils.skip import SkipManager
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.trainer.utils.skip import SkipManager
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.logger.tracking import ValidationGenerationsLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.fs import find_latest_ckpt_path, should_save_ckpt_esi
+from verl.utils.misc.import_utils import load_class_from_fqn
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.rollout_media import (
     previews_from_batch,
@@ -62,6 +61,7 @@ from verl_omni.pipelines.rollout_media import (
 )
 from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import (
+    ESTIMATOR_FIELDS_REGISTRY,
     compute_flow_grpo_outcome_advantage,
     get_diffusion_adv_estimator_fn,
     get_diffusion_loss_fn,
@@ -80,7 +80,6 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
-    validate_distillation_config,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (
     apply_bypass_mode_to_diffusion_batch,
@@ -89,15 +88,17 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
-from verl_omni.utils.tracking import (
-    _export_video,
+from verl_omni.trainer.utils.nsight import ControllerNsightProfiler
+from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import (
     batch_items,
+    export_video,
     log_val_samples,
     validate_audio_batch,
 )
+from verl_omni.utils.misc.config import resolve_lora_config, validate_seed_groups
 from verl_omni.workers.config.reward import reward_is_enabled, reward_role_required, streaming_reward_enabled
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -118,57 +119,13 @@ def _json_encode_default(obj):
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def use_composite_policy_gradient(config) -> bool:
-    """Return whether this run trains an AR and a diffusion together.
-
-    Joint-training sets ``trainer.train_ar=True``.
-    """
-    train_ar = bool(OmegaConf.select(config, "trainer.train_ar", default=False))
-    return train_ar
-
-
-def validate_separate_config(config) -> None:
-    """Validate the synchronous separate trainer/generator topology."""
-    separate = OmegaConf.select(config, "actor_rollout_ref.separate", default=False)
-    if not isinstance(separate, bool):
-        raise ValueError("actor_rollout_ref.separate must be a bool.")
-    if not separate:
-        return
-
-    if (config.algorithm.trainer_type, config.algorithm.sample_source) != ("policy_gradient", "online"):
-        raise ValueError(
-            "Separate mode requires algorithm.trainer_type='policy_gradient' and algorithm.sample_source='online'."
-        )
-    if config.actor_rollout_ref.hybrid_engine:
-        raise ValueError("Separate mode requires actor_rollout_ref.hybrid_engine=false.")
-
-    # A resolver ValueError means LoRA was requested in some spelling; its flat-key
-    # hint is a dead end where the flat key is refused too.
-    separate_lora_error = (
-        "Separate mode currently supports full finetuning only; "
-        "actor_rollout_ref.model.lora.rank, actor_rollout_ref.model.lora_rank, and "
-        "actor_rollout_ref.model.lora_adapter_path must respectively be 0, 0, and null."
-    )
-    try:
-        lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
-    except ValueError as e:
-        raise ValueError(separate_lora_error) from e
-    if lora_settings.enabled:
-        raise ValueError(separate_lora_error)
-
-    rollout = config.actor_rollout_ref.rollout
-    if rollout.nnodes <= 0 or rollout.n_gpus_per_node <= 0:
-        raise ValueError("Separate mode requires positive rollout nnodes and n_gpus_per_node.")
-    if rollout.checkpoint_engine.backend == "naive":
-        raise ValueError("Separate mode requires a non-naive checkpoint engine backend.")
-
-
 def compute_advantage(
     data: DataProto,
     adv_estimator: str,
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: Optional[DiffusionAlgoConfig] = None,
+    has_trajectory: bool = True,
 ) -> DataProto:
     """Compute advantage estimates for diffusion policy optimization.
 
@@ -185,6 +142,8 @@ def compute_advantage(
             Defaults to True.
         config (DiffusionAlgoConfig, optional): Configuration object for algorithm settings.
             Defaults to None.
+        has_trajectory (bool, optional): Whether the rows carry a DiT trajectory. AR rows do not, so their
+            estimator call gets no ``trajectory_fields``. Defaults to True.
 
     Returns:
         DataProto: The updated data with computed ``advantages`` and ``returns`` in its batch.
@@ -206,6 +165,12 @@ def compute_advantage(
     if adv_estimator_fn is compute_flow_grpo_outcome_advantage:
         adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         adv_kwargs["global_std"] = global_std
+    for key in ESTIMATOR_FIELDS_REGISTRY.get(adv_estimator, ()) if has_trajectory else ():
+        if key not in data.batch and key not in data.non_tensor_batch:
+            raise ValueError(f"Advantage estimator {adv_estimator} requires trajectory field {key!r}.")
+        if key in adv_kwargs:
+            raise ValueError(f"Trajectory field {key!r} would replace a built-in estimator argument.")
+        adv_kwargs[key] = data.batch[key] if key in data.batch else data.non_tensor_batch[key]
     advantages, returns = adv_estimator_fn(**adv_kwargs)
 
     data.batch["advantages"] = advantages
@@ -311,7 +276,7 @@ def dump_generations(
         for i in range(n):
             video_path = os.path.join(visual_folder, f"{i}.mp4")
             try:
-                _export_video(
+                export_video(
                     previews[i] if previews is not None else outputs[i],
                     video_path,
                     fps=fps,
@@ -432,6 +397,8 @@ class BaseRayDiffusionTrainer(ABC):
             device_name (str, optional): Device name for training (e.g., "cuda", "cpu"). Defaults to None.
         """
 
+        validate_seed_groups(config, supported=False)
+
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
         self.processor = processor
@@ -477,7 +444,6 @@ class BaseRayDiffusionTrainer(ABC):
 
         self.use_teacher_policy = is_distillation_enabled(config.get("distillation"))
         self.distillation_config = omega_conf_to_dataclass(config.distillation) if self.use_teacher_policy else None
-        validate_distillation_config(config)
         self.skip_old_log_prob = skip_old_log_prob(config)
         if self.skip_old_log_prob:
             sys_logger.info("The actor loss reads no log-probs; skipping the old_log_prob stage.")
@@ -485,16 +451,7 @@ class BaseRayDiffusionTrainer(ABC):
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
         self.checkpoint_manager = None
-        controller_nsight_options = OmegaConf.select(
-            self.config,
-            "global_profiler.global_tool_config.nsys.controller_nsight_options",
-            default={},
-        )
-        self._controller_nsys_profile_enabled = (
-            OmegaConf.select(self.config, "global_profiler.tool") == "nsys"
-            and controller_nsight_options.get("capture-range") == "cudaProfilerApi"
-        )
-        self._controller_nsys_profile_active = False
+        self._controller_profiler = ControllerNsightProfiler(self.config)
 
         # initialize SkipManager (verl rollout skip + verl-omni stage skip; no-op until configured).
         init_skip_manager(self.config)
@@ -538,6 +495,7 @@ class BaseRayDiffusionTrainer(ABC):
             drop_last=True,
             collate_fn=collate_fn,
             sampler=train_sampler,
+            generator=determinism_generator(self.config),
         )
 
         val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
@@ -551,6 +509,7 @@ class BaseRayDiffusionTrainer(ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=collate_fn,
+            generator=determinism_generator(self.config),
         )
 
         assert len(self.train_dataloader) >= 1, "Train dataloader is empty!"
@@ -1093,14 +1052,20 @@ class BaseRayDiffusionTrainer(ABC):
             self.reward_loop_manager.reward_loop_workers if self.enable_agent_reward_loop else None
         )
 
-        self.llm_server_manager = LLMServerManager.create(
-            config=self.config,
-            worker_group=None if self.separate else self.actor_rollout_wg,
-            rollout_resource_pool=None if self.separate else actor_rollout_resource_pool,
-        )
+        self.llm_server_manager = LLMServerManager.create(config=self.config)
+        pool = LLMServerManager.STANDALONE_POOL if self.separate else LLMServerManager.HYBRID_POOL
+        if self.separate:
+            ray.get(self.llm_server_manager.init_standalone_pool.remote(config=self.config))
+        else:
+            ray.get(
+                self.llm_server_manager.init_hybrid_pool.remote(
+                    worker_handles=self.actor_rollout_wg.workers,
+                    rollout_resource_pool=actor_rollout_resource_pool,
+                )
+            )
         self.async_rollout_manager = AgentLoopManager.create(
             config=self.config,
-            llm_client=self.llm_server_manager.get_client(),
+            llm_client=LLMServerManager.build_client(self.llm_server_manager, self.config),
             reward_loop_worker_handles=reward_loop_worker_handles,
         )
 
@@ -1108,7 +1073,7 @@ class BaseRayDiffusionTrainer(ABC):
         self.checkpoint_manager = CheckpointEngineManager(
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
+            rollout=RolloutPoolHandle(self.llm_server_manager, pool),
         )
 
         # sleep all replicas to load checkpoint
@@ -1130,7 +1095,7 @@ class BaseRayDiffusionTrainer(ABC):
                 self._save_checkpoint()
 
     def _save_checkpoint(self):
-        from verl.utils.fs import local_mkdir_safe
+        from verl.utils.misc.fs import local_mkdir_safe
 
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(
@@ -1272,12 +1237,7 @@ class BaseRayDiffusionTrainer(ABC):
 
         controller_profile_started = False
         try:
-            if self._controller_nsys_profile_enabled:
-                if self._controller_nsys_profile_active:
-                    raise RuntimeError("Controller Nsight profiling is already active")
-                get_platform().profiler_start()
-                self._controller_nsys_profile_active = True
-                controller_profile_started = True
+            controller_profile_started = self._controller_profiler.start()
 
             self.actor_rollout_wg.start_profile(role="e2e", profile_step=self.global_steps)
             if self.use_reference_policy and not self.ref_in_actor:
@@ -1287,10 +1247,7 @@ class BaseRayDiffusionTrainer(ABC):
                     wg.start_profile(profile_step=self.global_steps)
         except Exception:
             if controller_profile_started:
-                try:
-                    get_platform().profiler_stop()
-                finally:
-                    self._controller_nsys_profile_active = False
+                self._controller_profiler.stop()
             raise
 
     def _stop_profiling(self, do_profile: bool) -> None:
@@ -1306,11 +1263,7 @@ class BaseRayDiffusionTrainer(ABC):
                 for wg in self.teacher_model_manager.teacher_wg.values():
                     wg.stop_profile()
         finally:
-            if self._controller_nsys_profile_active:
-                try:
-                    get_platform().profiler_stop()
-                finally:
-                    self._controller_nsys_profile_active = False
+            self._controller_profiler.stop()
 
     @abstractmethod
     def fit(self):
@@ -1375,7 +1328,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
         The light-weight advantage computation is done on the driver process.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -1394,12 +1347,13 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
@@ -1464,7 +1418,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
-                            self.llm_server_manager.start_profile()
+                            ray.get(self.llm_server_manager.start_profile.remote())
                             # streaming reward scores inside the gen window; colocate in the reward phase
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.start_profile()
@@ -1472,7 +1426,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                         if not self.separate:
                             self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
-                            self.llm_server_manager.stop_profile()
+                            ray.get(self.llm_server_manager.stop_profile.remote())
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.stop_profile()
 
@@ -1807,7 +1761,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
         Online algorithms generate rollouts and compute rewards live.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -1829,12 +1783,13 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
@@ -1916,14 +1871,14 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
                         with marked_timer("gen", timing_raw, color="red"):
                             if curr_step_profile:
-                                self.llm_server_manager.start_profile()
+                                ray.get(self.llm_server_manager.start_profile.remote())
                                 # streaming reward scores inside the gen window; colocate in the reward phase
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.start_profile()
                             gen_batch_output = self._generate_sequences(gen_batch_output)
                             self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
-                                self.llm_server_manager.stop_profile()
+                                ray.get(self.llm_server_manager.stop_profile.remote())
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.stop_profile()
                             timing_raw.update(gen_batch_output.meta_info["timing"])
@@ -2060,6 +2015,11 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
     trace, then applies policy-gradient loss to the AR and to the DiT respectively.
     The composite engine alternates those stages on one worker.
 
+    With ``actor_rollout_ref.model.freeze_diffusion=true``, DiT old_log_prob /
+    policy-gradient update are skipped (images are still rolled out for AR
+    rewards). ``CompositeFSDPEngine`` reads the same flag, skips building the
+    DiT training engine, and keeps the stage fixed on AR.
+
     A reference model or teacher is not supported in this trainer.
     """
 
@@ -2070,6 +2030,16 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         if self.use_reference_policy or self.use_teacher_policy:
             raise ValueError("Composite trainer does not support a reference model or teacher yet.")
 
+        self.freeze_diffusion = bool(
+            OmegaConf.select(config, "actor_rollout_ref.model.freeze_diffusion", default=False)
+        )
+        if self.skip_old_log_prob:
+            # Base trainer logs a full old_log_prob skip; AR still recomputes for the AR update.
+            sys_logger.info(
+                "The DiT loss reads no log-probs; skipping DiT old_log_prob only "
+                "(AR old_log_prob still runs for the AR update)."
+            )
+
     def _builtin_agent_loop_manager(self):
         """Return the agent loop that emits one AR trace and its diffusion samples."""
         from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopManager
@@ -2078,7 +2048,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     @annotate_stage("old_log_prob")
     def _compute_ar_old_log_prob(self, batch: DataProto) -> tuple[DataProto, Optional[float]]:
-        from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 
         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
         # step 1: convert dataproto to tensordict.
@@ -2086,12 +2056,16 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         # step 2: convert from padding to nopadding
         batch_td = left_right_2_no_padding(batch_td)
         # step 3: add meta info
-        tu.assign_non_tensor(
-            batch_td,
+        assign_kwargs = dict(
             calculate_entropy=True,
             compute_loss=False,
             temperature=self.config.actor_rollout_ref.rollout.ar.temperature,
         )
+        # When DiT old_log_prob is skipped, keep the composite engine on AR so the
+        # following AR update does not land on the DiT sub-engine.
+        if self.skip_old_log_prob:
+            assign_kwargs["toggle_on"] = False
+        tu.assign_non_tensor(batch_td, **assign_kwargs)
         output = self.actor_rollout_wg.infer_actor_batch(batch_td)
         # gather output
         entropy = tu.get(output, "entropy")
@@ -2108,13 +2082,18 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
     def _extract_ar_reward_tensor(self, batch_reward: Any, ar_batch: DataProto, avg_size: int) -> Any:
         if "rm_scores" not in ar_batch.batch.keys():
-            assert "reward/ar" in batch_reward.non_tensor_batch.keys(), (
-                "`ar` must be used as reward function name for "
-                "ar reward computation when using MultiVisualRewardManager"
+            # A dedicated ``ar`` term (weight 0) is averaged and removed from the diffusion
+            # metrics. Without it, the AR advantage is the mean of the combined reward and
+            # the per-sample diffusion metrics stay in place.
+            detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
+            reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
+            assert reward_key in batch_reward.non_tensor_batch.keys(), (
+                "AR reward needs reward/ar, or reward/combined when no separate AR term is configured"
             )
 
-            # extract raw scores for prompt-image pairs
-            reward_scores = batch_reward.non_tensor_batch.pop("reward/ar")
+            reward_scores = batch_reward.non_tensor_batch[reward_key]
+            if detach_from_diffusion:
+                batch_reward.non_tensor_batch.pop(reward_key)
 
             # compute average score for each raw-refined prompt pairs
             num_rewards = ar_batch.batch["responses"].shape[0]
@@ -2122,16 +2101,22 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
             )
             reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-            reward_tensor = torch.from_numpy(reward_mean).float()
-            ar_batch.batch["rm_scores"] = reward_tensor
-            ar_batch.non_tensor_batch["reward/ar"] = reward_mean
+            ar_batch.batch["rm_scores"] = torch.from_numpy(reward_mean).float()
+            ar_batch.non_tensor_batch[reward_key] = reward_mean
 
-            batch_reward.meta_info["reward_extra_keys"].remove("reward/ar")
+            if detach_from_diffusion:
+                batch_reward.meta_info["reward_extra_keys"].remove(reward_key)
             all_reward_keys = list(batch_reward.meta_info["reward_extra_keys"])
-            reward_extra_keys = ["reward/ar"]
+            reward_extra_keys = [reward_key]
+            sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
             for key in all_reward_keys:
-                if key.startswith("reward/ar/"):
-                    sub_scores = batch_reward.non_tensor_batch.pop(key)
+                if key == reward_key:
+                    continue
+                if key.startswith(sub_prefix):
+                    sub_scores = batch_reward.non_tensor_batch[key]
+                    if detach_from_diffusion:
+                        batch_reward.non_tensor_batch.pop(key)
+                        batch_reward.meta_info["reward_extra_keys"].remove(key)
                     is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
                     if is_number:
                         if sub_scores.ndim == 1:
@@ -2140,14 +2125,12 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                     else:
                         sub_reward = sub_scores[::avg_size]
                     ar_batch.non_tensor_batch[key] = sub_reward
-
                     reward_extra_keys.append(key)
-                    batch_reward.meta_info["reward_extra_keys"].remove(key)
             ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
     @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
-        from verl.workers.utils.padding import left_right_2_no_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding
 
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -2198,12 +2181,12 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         ar_logger = self.config.trainer.logger.copy()
         if "wandb" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_wandb
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_wandb
 
             ar_logger.remove("wandb")  # table set output as wandb image already
             log_ar_generations_to_wandb(self.validation_generations_logger, samples, self.global_steps)
         if "swanlab" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_swanlab
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_swanlab
 
             ar_logger.remove("swanlab")  # "val-generations" table set output as media already
             log_ar_generations_to_swanlab(self.validation_generations_logger, samples, self.global_steps)
@@ -2448,13 +2431,270 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         )
         return metric_dict
 
+    def _composite_step_rollout_and_reward(
+        self, batch, gen_batch_for_rollout, timing_raw, curr_step_profile, rollout_m, rollout_n
+    ):
+        """Generate AR/DiT samples and extract rewards for one step."""
+        # generate a batch
+        with marked_timer("gen", timing_raw, color="red"):
+            if curr_step_profile:
+                ray.get(self.llm_server_manager.start_profile.remote())
+                # streaming reward scores inside the gen window; colocate in the reward phase
+                if self.enable_agent_reward_loop:
+                    self.reward_loop_manager.start_profile()
+            ar_gen_batch_output, gen_batch_output = self._generate_sequences(gen_batch_for_rollout)
+            if not self.separate:
+                self.checkpoint_manager.sleep_replicas()
+            if curr_step_profile:
+                ray.get(self.llm_server_manager.stop_profile.remote())
+                if self.enable_agent_reward_loop:
+                    self.reward_loop_manager.stop_profile()
+
+            timing_raw.update(gen_batch_output.meta_info["timing"])
+            gen_batch_output.meta_info.pop("timing", None)
+
+        batch = batch.repeat(repeat_times=rollout_m, interleave=True)
+        # copy batch
+        ar_batch = DataProto(
+            batch=batch.batch.copy(),
+            non_tensor_batch=batch.non_tensor_batch.copy(),
+            meta_info=batch.meta_info.copy(),
+        )
+        ar_batch = ar_batch.union(ar_gen_batch_output)
+        if rollout_n > 1:
+            batch = batch.repeat(repeat_times=rollout_n, interleave=True)
+        batch = batch.union(gen_batch_output)
+
+        with marked_timer("reward", timing_raw, color="yellow"):
+            # compute reward model score
+            if self.use_rm and "rm_scores" not in batch.batch.keys():
+                if curr_step_profile:
+                    self.reward_loop_manager.start_profile()
+                batch_reward = self._compute_reward_colocate(batch)
+                if curr_step_profile:
+                    self.reward_loop_manager.stop_profile()
+                self._extract_ar_reward_tensor(batch_reward, ar_batch, avg_size=rollout_n)
+                batch = batch.union(batch_reward)
+
+            # extract reward_tensor and reward_extra_infos_dict for training
+            reward_tensor, reward_extra_infos_dict = extract_reward(batch)
+            ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
+
+        return (
+            ar_batch,
+            batch,
+            reward_tensor,
+            reward_extra_infos_dict,
+            ar_reward_tensor,
+            ar_reward_extra_infos_dict,
+        )
+
+    def _composite_step_policy_update(
+        self,
+        ar_batch,
+        batch,
+        metrics,
+        timing_raw,
+        reward_tensor,
+        reward_extra_infos_dict,
+        ar_reward_tensor,
+        ar_reward_extra_infos_dict,
+    ):
+        """Compute old log-probs, advantages, and run AR/DiT actor updates."""
+        # Bypass mode: skip old_log_prob recompute (2 policies).
+        # Decoupled mode: recompute old_log_probs as proximal anchor (3 policies).
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+        if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+            ar_batch.batch["old_log_probs"] = ar_batch.batch["rollout_ar_log_probs"]
+            if not self.freeze_diffusion:
+                apply_bypass_mode_to_diffusion_batch(batch)
+        else:
+            # AR always needs old_log_probs for the AR update.
+            with marked_timer("old_log_prob", timing_raw, color="blue"):
+                ar_old_log_prob, ar_old_log_prob_mfu = self._compute_ar_old_log_prob(ar_batch)
+                if ar_old_log_prob_mfu is not None:
+                    metrics.update({"perf/ar/mfu/actor_infer": ar_old_log_prob_mfu})
+                ar_batch = ar_batch.union(ar_old_log_prob)
+                if not self.freeze_diffusion and not self.skip_old_log_prob:
+                    old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                    if old_log_prob_mfu is not None:
+                        metrics.update({"perf/mfu/actor_infer": old_log_prob_mfu})
+                    batch = batch.union(old_log_prob)
+
+        assert "old_log_probs" in ar_batch.batch, f'"old_log_probs" not in {ar_batch.batch.keys()=}'
+        if not self.freeze_diffusion and not self.skip_old_log_prob:
+            assert "old_log_probs" in batch.batch, f'"old_log_probs" not in {batch.batch.keys()=}'
+
+        # TODO: add AR rollout correction metrics computation
+        if not self.freeze_diffusion:
+            metrics.update(
+                compute_rollout_corr_metrics_from_batch(
+                    batch,
+                    bypass_mode=bool(bypass_recomputing_logprobs),
+                )
+            )
+
+        # Decoupled-mode rollout correction (old vs rollout).
+        # In bypass mode old == rollout, so correction runs per-step in ``diffusion_loss``.
+        if (
+            not self.freeze_diffusion
+            and not bypass_recomputing_logprobs
+            and rollout_correction_enabled(rollout_corr_config)
+        ):
+            with marked_timer("rollout_corr", timing_raw, color="cyan"):
+                batch, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(batch, rollout_corr_config)
+                metrics.update(rollout_corr_metrics)
+
+        with marked_timer("adv", timing_raw, color="brown"):
+            # we combine with rule-based rm
+            reward_extra_infos_dict: dict[str, list]
+            batch.batch["sample_level_scores"] = reward_tensor
+
+            if reward_extra_infos_dict:
+                batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
+
+            num_timesteps = batch.batch["all_timesteps"].shape[1]
+            batch.batch["sample_level_rewards"] = batch.batch["sample_level_scores"].expand(-1, num_timesteps)
+
+            # compute advantages, executed on the driver process
+            norm_adv_by_std_in_grpo = self.config.algorithm.get(
+                "norm_adv_by_std_in_grpo", True
+            )  # GRPO adv normalization factor
+
+            if not self.freeze_diffusion:
+                batch = compute_advantage(
+                    batch,
+                    adv_estimator=self.config.algorithm.adv_estimator,
+                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                    global_std=self.config.algorithm.global_std,
+                    config=self.config.algorithm,
+                )
+
+            # One scalar per trace. Repeating it across response tokens before
+            # the group std counts each reward once per token, including pads.
+            ar_scores = ar_reward_tensor
+            if ar_scores.ndim == 1:
+                ar_scores = ar_scores.unsqueeze(-1)  # (batch, 1)
+            ar_batch.batch["sample_level_scores"] = ar_scores
+            ar_batch.batch["sample_level_rewards"] = ar_scores
+            if ar_reward_extra_infos_dict:
+                ar_batch.non_tensor_batch.update({k: np.array(v) for k, v in ar_reward_extra_infos_dict.items()})
+            ar_batch = compute_advantage(
+                ar_batch,
+                adv_estimator=self.config.algorithm.adv_estimator,
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                global_std=self.config.algorithm.global_std,
+                config=self.config.algorithm,
+                has_trajectory=False,
+            )
+            response_length = ar_batch.batch["old_log_probs"].shape[1]
+            ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()
+            ar_batch.batch["returns"] = ar_batch.batch["returns"].expand(-1, response_length).contiguous()
+
+        # update actor
+        with marked_timer("update_actor", timing_raw, color="red"):
+            ar_actor_output = self._update_ar_actor(ar_batch)
+            if self.freeze_diffusion:
+                # Composite engine stays on AR when freeze_diffusion is set.
+                actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": {}})
+            else:
+                actor_output = self._update_actor(batch)
+
+        return ar_batch, batch, metrics, actor_output, ar_actor_output
+
+    def _composite_step_finalize(
+        self,
+        batch,
+        metrics,
+        timing_raw,
+        reward_extra_infos_dict,
+        actor_output,
+        ar_actor_output,
+        is_last_step,
+    ):
+        """Checkpoint, weight sync, and optional rollout logging."""
+        self._maybe_save_checkpoint(is_last_step, timing_raw)
+
+        # update weights from trainer to rollout
+        with marked_timer("update_weights", timing_raw, color="red"):
+            self.checkpoint_manager.update_weights(self.global_steps)
+
+        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+        metrics.update(actor_output_metrics)
+        ar_actor_output_metrics = reduce_metrics(ar_actor_output.meta_info["metrics"])
+        metrics.update(ar_actor_output_metrics)
+
+        # Log rollout generations if enabled
+        rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
+        save_freq = self.config.trainer.get("rollout_data_save_freq", 1)
+        if rollout_data_dir and save_freq > 0 and self.global_steps % save_freq == 0:
+            self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
+
+        return metrics
+
+    def _composite_log_diffusion_variance_metrics(self, batch, metrics):
+        """Attach DiT variance-proxy metrics when diffusion is being trained."""
+        if self.freeze_diffusion:
+            return metrics
+        gradient_norm = metrics.get("actor/grad_norm", None)
+        metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
+        self._nonfinite_grad_streak = track_nonfinite_grad_streak(self._nonfinite_grad_streak, gradient_norm)
+        metrics["train/nonfinite_grad_steps"] = self._nonfinite_grad_streak
+        return metrics
+
+    def _composite_fit_step(
+        self,
+        batch,
+        gen_batch_for_rollout,
+        metrics,
+        timing_raw,
+        curr_step_profile,
+        rollout_m,
+        rollout_n,
+        is_last_step,
+    ):
+        """Run generation through weight sync for one composite training step."""
+        with marked_timer("step", timing_raw):
+            (
+                ar_batch,
+                batch,
+                reward_tensor,
+                reward_extra_infos_dict,
+                ar_reward_tensor,
+                ar_reward_extra_infos_dict,
+            ) = self._composite_step_rollout_and_reward(
+                batch, gen_batch_for_rollout, timing_raw, curr_step_profile, rollout_m, rollout_n
+            )
+            _, batch, metrics, actor_output, ar_actor_output = self._composite_step_policy_update(
+                ar_batch,
+                batch,
+                metrics,
+                timing_raw,
+                reward_tensor,
+                reward_extra_infos_dict,
+                ar_reward_tensor,
+                ar_reward_extra_infos_dict,
+            )
+            metrics = self._composite_step_finalize(
+                batch,
+                metrics,
+                timing_raw,
+                reward_extra_infos_dict,
+                actor_output,
+                ar_actor_output,
+                is_last_step,
+            )
+        return batch, metrics, reward_extra_infos_dict
+
     def fit(self):
         """Run joint training: AR and diffusion policy gradient in one step.
 
         AR and DiT may return batches with different batch sizes and shapes.
+        When ``freeze_diffusion`` is set, only the AR policy is updated.
         """
         from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -2473,12 +2713,13 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 return
 
         # add tqdm
@@ -2539,162 +2780,16 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 )
 
                 is_last_step = self.global_steps >= self.total_training_steps
-                with marked_timer("step", timing_raw):
-                    # generate a batch
-                    with marked_timer("gen", timing_raw, color="red"):
-                        if curr_step_profile:
-                            self.llm_server_manager.start_profile()
-                            # streaming reward scores inside the gen window; colocate in the reward phase
-                            if self.enable_agent_reward_loop:
-                                self.reward_loop_manager.start_profile()
-                        ar_gen_batch_output, gen_batch_output = self._generate_sequences(gen_batch_for_rollout)
-                        if not self.separate:
-                            self.checkpoint_manager.sleep_replicas()
-                        if curr_step_profile:
-                            self.llm_server_manager.stop_profile()
-                            if self.enable_agent_reward_loop:
-                                self.reward_loop_manager.stop_profile()
-
-                        timing_raw.update(gen_batch_output.meta_info["timing"])
-                        gen_batch_output.meta_info.pop("timing", None)
-
-                    batch = batch.repeat(repeat_times=rollout_m, interleave=True)
-                    # copy batch
-                    ar_batch = DataProto(
-                        batch=batch.batch.copy(),
-                        non_tensor_batch=batch.non_tensor_batch.copy(),
-                        meta_info=batch.meta_info.copy(),
-                    )
-                    ar_batch = ar_batch.union(ar_gen_batch_output)
-                    if rollout_n > 1:
-                        batch = batch.repeat(repeat_times=rollout_n, interleave=True)
-                    batch = batch.union(gen_batch_output)
-
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
-                            if curr_step_profile:
-                                self.reward_loop_manager.start_profile()
-                            batch_reward = self._compute_reward_colocate(batch)
-                            if curr_step_profile:
-                                self.reward_loop_manager.stop_profile()
-                            self._extract_ar_reward_tensor(batch_reward, ar_batch, avg_size=rollout_n)
-                            batch = batch.union(batch_reward)
-
-                        # extract reward_tensor and reward_extra_infos_dict for training
-                        reward_tensor, reward_extra_infos_dict = extract_reward(batch)
-                        ar_reward_tensor, ar_reward_extra_infos_dict = extract_reward(ar_batch)
-
-                    # Bypass mode: skip old_log_prob recompute (2 policies).
-                    # Decoupled mode: recompute old_log_probs as proximal anchor (3 policies).
-                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-                    bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-                    if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
-                        ar_batch.batch["old_log_probs"] = ar_batch.batch["rollout_ar_log_probs"]
-                        apply_bypass_mode_to_diffusion_batch(batch)
-                    elif not self.skip_old_log_prob:  # Recompute old_log_probs
-                        with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            ar_old_log_prob, ar_old_log_prob_mfu = self._compute_ar_old_log_prob(ar_batch)
-                            if ar_old_log_prob_mfu is not None:
-                                metrics.update({"perf/ar/mfu/actor_infer": ar_old_log_prob_mfu})
-                            ar_batch = ar_batch.union(ar_old_log_prob)
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
-                            if old_log_prob_mfu is not None:
-                                metrics.update({"perf/mfu/actor_infer": old_log_prob_mfu})
-                            batch = batch.union(old_log_prob)
-
-                    assert "old_log_probs" in ar_batch.batch, f'"old_log_probs" not in {ar_batch.batch.keys()=}'
-                    assert "old_log_probs" in batch.batch, f'"old_log_probs" not in {batch.batch.keys()=}'
-
-                    # TODO: add AR rollout correction metrics computation
-                    metrics.update(
-                        compute_rollout_corr_metrics_from_batch(
-                            batch,
-                            bypass_mode=bool(bypass_recomputing_logprobs),
-                        )
-                    )
-
-                    # Decoupled-mode rollout correction (old vs rollout).
-                    # In bypass mode old == rollout, so correction runs per-step in ``diffusion_loss``.
-                    if not bypass_recomputing_logprobs and rollout_correction_enabled(rollout_corr_config):
-                        with marked_timer("rollout_corr", timing_raw, color="cyan"):
-                            batch, rollout_corr_metrics = apply_rollout_correction_to_diffusion_batch(
-                                batch, rollout_corr_config
-                            )
-                            metrics.update(rollout_corr_metrics)
-
-                    with marked_timer("adv", timing_raw, color="brown"):
-                        # we combine with rule-based rm
-                        reward_extra_infos_dict: dict[str, list]
-                        batch.batch["sample_level_scores"] = reward_tensor
-
-                        if reward_extra_infos_dict:
-                            batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-
-                        num_timesteps = batch.batch["all_timesteps"].shape[1]
-                        batch.batch["sample_level_rewards"] = batch.batch["sample_level_scores"].expand(
-                            -1, num_timesteps
-                        )
-
-                        # compute advantages, executed on the driver process
-                        norm_adv_by_std_in_grpo = self.config.algorithm.get(
-                            "norm_adv_by_std_in_grpo", True
-                        )  # GRPO adv normalization factor
-
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            global_std=self.config.algorithm.global_std,
-                            config=self.config.algorithm,
-                        )
-
-                        # One scalar per trace. Repeating it across response tokens before
-                        # the group std counts each reward once per token, including pads.
-                        ar_scores = ar_reward_tensor
-                        if ar_scores.ndim == 1:
-                            ar_scores = ar_scores.unsqueeze(-1)  # (batch, 1)
-                        ar_batch.batch["sample_level_scores"] = ar_scores
-                        ar_batch.batch["sample_level_rewards"] = ar_scores
-                        if ar_reward_extra_infos_dict:
-                            ar_batch.non_tensor_batch.update(
-                                {k: np.array(v) for k, v in ar_reward_extra_infos_dict.items()}
-                            )
-                        ar_batch = compute_advantage(
-                            ar_batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            global_std=self.config.algorithm.global_std,
-                            config=self.config.algorithm,
-                        )
-                        response_length = ar_batch.batch["old_log_probs"].shape[1]
-                        ar_batch.batch["advantages"] = (
-                            ar_batch.batch["advantages"].expand(-1, response_length).contiguous()
-                        )
-                        ar_batch.batch["returns"] = ar_batch.batch["returns"].expand(-1, response_length).contiguous()
-
-                    # update actor
-                    with marked_timer("update_actor", timing_raw, color="red"):
-                        ar_actor_output = self._update_ar_actor(ar_batch)
-                        actor_output = self._update_actor(batch)
-
-                    self._maybe_save_checkpoint(is_last_step, timing_raw)
-
-                    # update weights from trainer to rollout
-                    with marked_timer("update_weights", timing_raw, color="red"):
-                        self.checkpoint_manager.update_weights(self.global_steps)
-
-                    actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                    metrics.update(actor_output_metrics)
-                    ar_actor_output_metrics = reduce_metrics(ar_actor_output.meta_info["metrics"])
-                    metrics.update(ar_actor_output_metrics)
-
-                    # Log rollout generations if enabled
-                    rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                    save_freq = self.config.trainer.get("rollout_data_save_freq", 1)
-                    if rollout_data_dir and save_freq > 0 and self.global_steps % save_freq == 0:
-                        self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
-
+                batch, metrics, reward_extra_infos_dict = self._composite_fit_step(
+                    batch,
+                    gen_batch_for_rollout,
+                    metrics,
+                    timing_raw,
+                    curr_step_profile,
+                    rollout_m,
+                    rollout_n,
+                    is_last_step,
+                )
                 # validate
                 if self.config.trainer.test_freq > 0 and (
                     is_last_step or self.global_steps % self.config.trainer.test_freq == 0
@@ -2732,16 +2827,11 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 # collect metrics
                 metrics.update(compute_data_metrics_diffusion(batch=batch))
                 n_gpus = self.resource_pool_manager.get_n_gpus()
-                num_images = batch.batch["advantages"].shape[0]
+                num_images = batch.batch["sample_level_rewards"].shape[0]
                 metrics.update(compute_timing_metrics_diffusion(timing_raw=timing_raw, num_images=num_images))
                 metrics.update(compute_throughput_metrics_diffusion(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
                 metrics.update(compute_reward_extra_metrics_diffusion(reward_extra_infos_dict))
-                # compute variance proxy metrics
-                gradient_norm = metrics.get("actor/grad_norm", None)
-                metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
-                self._nonfinite_grad_streak = track_nonfinite_grad_streak(self._nonfinite_grad_streak, gradient_norm)
-                metrics["train/nonfinite_grad_steps"] = self._nonfinite_grad_streak
-
+                metrics = self._composite_log_diffusion_variance_metrics(batch, metrics)
                 logger.log(data=metrics, step=self.global_steps)
 
                 progress_bar.update(1)

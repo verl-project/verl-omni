@@ -120,7 +120,7 @@ def test_flow_grpo_advantage_return(norm_adv_by_std_in_grpo: bool, global_std: b
 def test_dance_grpo_loss_registered_and_callable():
     """``dance_grpo`` loss function is registered and can be invoked."""
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -195,7 +195,7 @@ def test_flow_grpo_advantage_grouped_uids(norm_adv_by_std_in_grpo: bool, global_
 
 def test_compute_policy_loss_flow_grpo() -> None:
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -234,6 +234,18 @@ def test_compute_policy_loss_flow_grpo() -> None:
         assert "actor/pg_clipfrac" in pg_metrics
         assert "actor/pg_clipfrac_higher" in pg_metrics
         assert "actor/pg_clipfrac_lower" in pg_metrics
+
+        deferred_loss, deferred_metrics = flow_grpo_loss.compute_loss(
+            old_log_prob=rollout_log_probs[:, step],
+            log_prob=current_log_probs[:, step].requires_grad_(),
+            advantages=advantages[:, step],
+            config=actor_config,
+            defer_metrics=True,
+        )
+        torch.testing.assert_close(deferred_loss, pg_loss, rtol=0, atol=0)
+        assert deferred_metrics.keys() == pg_metrics.keys()
+        assert all(value.ndim == 0 and not value.requires_grad for value in deferred_metrics.values())
+        assert {key: value.item() for key, value in deferred_metrics.items()} == pg_metrics
 
 
 def _dual_grpo_actor_config():
@@ -277,7 +289,7 @@ def test_dual_grpo_ar_matches_vanilla_and_caps_negative_ratio() -> None:
     """A huge token ratio on a negative advantage is capped by clip_ratio_c."""
     from tensordict import TensorDict
     from verl.trainer.ppo.core_algos import get_policy_loss_fn
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     config = _dual_grpo_actor_config()
     old_log_prob = torch.zeros(1, 4)
@@ -327,7 +339,7 @@ def test_dual_grpo_ar_loss_invariant_to_micro_batch_split() -> None:
     masked mean, so summing two halves yields ~2x the full-batch loss.
     """
     from tensordict import TensorDict
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
 
     config = _dual_grpo_actor_config()
     old_log_prob = torch.zeros(2, 4)
@@ -398,7 +410,7 @@ def test_flow_grpo_loss_with_zeroed_pad_rows() -> None:
     require a masked reduction or unpad-before-loss.
     """
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -485,7 +497,7 @@ def _reference_flow_dppo_loss(
 @pytest.mark.parametrize("add_kl_coefficient", [True, False])
 def test_compute_policy_loss_flow_dppo_applies_asymmetric_kl_mask(add_kl_coefficient: bool) -> None:
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -585,6 +597,20 @@ def test_compute_diffusion_nft_group_advantages(norm_by_std: bool, global_std: b
         # group means are zero after std normalization
         torch.testing.assert_close(advantages[0:2].mean(), torch.tensor(0.0), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(advantages[2:4].mean(), torch.tensor(0.0), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("norm_by_std", [True, False])
+@pytest.mark.parametrize("global_std", [True, False])
+def test_compute_diffusion_nft_group_advantages_single_row(norm_by_std: bool, global_std: bool) -> None:
+    rewards = torch.tensor([4.5])
+    uid = np.array(["p1"], dtype=object)
+
+    advantages = diffusion_algos.DiffusionNFTLoss._compute_group_advantages(
+        rewards=rewards, uid=uid, norm_by_std=norm_by_std, global_std=global_std
+    )
+
+    assert advantages.shape == (1,)
+    torch.testing.assert_close(advantages, torch.zeros_like(rewards), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("adv_mode", ["continuous", "positive_only", "negative_only", "one_only", "binary"])
@@ -734,7 +760,7 @@ def test_prepare_online_dpo_actor_batch() -> None:
 
 def test_compute_policy_loss_diffusion_nft() -> None:
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -813,7 +839,7 @@ def test_diffusion_nft_reward_signal_scaling() -> None:
     `positive_loss` steadily *improving* while the graded reward fell.
     """
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 
@@ -953,7 +979,7 @@ def test_grpo_guard_ratio_statistics(dtype: torch.dtype, batch_size: int, use_is
 
 def test_compute_policy_loss_grpo_guard() -> None:
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
 

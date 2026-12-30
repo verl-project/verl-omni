@@ -40,7 +40,6 @@ from verl_omni.workers.config.omni.distillation import SelfDistillationConfig
 __all__ = [
     "MEDIA_BLOCK_SPECS",
     "MEDIA_BLOCK_TYPES",
-    "SELF_DISTILLATION_PROMPT_FIELD",
     "RepromptedTeacherSample",
     "TeacherContextDecision",
     "align_teacher_sequence_outputs",

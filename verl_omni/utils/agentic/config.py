@@ -22,7 +22,9 @@ each sample's ``extra_info`` for reward workers, which never see Hydra.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 __all__ = [
@@ -54,11 +56,19 @@ SCORER_KNOB_KEYS: tuple[str, ...] = (
     "good_enough_threshold",
 )
 
-_YAML_PATH = Path(__file__).resolve().parents[2] / "trainer" / "config" / "agentic" / "image_gen_tools.yaml"
-
-_yaml_defaults: dict[str, Any] | None = None
 _cfg: dict[str, Any] = {}
 _bound: bool = False
+
+
+@lru_cache(maxsize=1)
+def _load_yaml_agentic_image_gen_defaults() -> Mapping[str, Any]:
+    from omegaconf import OmegaConf
+
+    yaml_path = Path(__file__).resolve().parents[2] / "trainer" / "config" / "agentic" / "image_gen_tools.yaml"
+    raw = OmegaConf.to_container(OmegaConf.load(yaml_path), resolve=True)
+    if not isinstance(raw, dict):
+        raise TypeError(f"expected mapping in {yaml_path}, got {type(raw).__name__}")
+    return MappingProxyType(dict(raw))
 
 
 def yaml_agentic_image_gen_defaults() -> dict[str, Any]:
@@ -67,15 +77,7 @@ def yaml_agentic_image_gen_defaults() -> dict[str, Any]:
     Returns:
         Shallow copy of the yaml mapping.
     """
-    global _yaml_defaults
-    if _yaml_defaults is None:
-        from omegaconf import OmegaConf
-
-        raw = OmegaConf.to_container(OmegaConf.load(_YAML_PATH), resolve=True)
-        if not isinstance(raw, dict):
-            raise TypeError(f"expected mapping in {_YAML_PATH}, got {type(raw).__name__}")
-        _yaml_defaults = dict(raw)
-    return dict(_yaml_defaults)
+    return dict(_load_yaml_agentic_image_gen_defaults())
 
 
 def _node_to_dict(node: Any) -> dict[str, Any]:

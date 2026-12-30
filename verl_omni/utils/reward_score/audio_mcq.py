@@ -17,13 +17,13 @@ import unicodedata
 from typing import Any
 
 _ANSWER_PATTERN = re.compile(r"<answer\s*>(.*?)</answer\s*>", flags=re.IGNORECASE | re.DOTALL)
-_SURROUNDING_PUNCTUATION = " \t\r\n\"'`“”‘’.,;:!?！？。，；："
 
 
 def _normalize_answer(value: Any) -> str:
+    surrounding_punctuation = " \t\r\n\"'`“”‘’.,;:!?！？。，；："
     value = unicodedata.normalize("NFKC", str(value))
     value = " ".join(value.split())
-    return value.strip(_SURROUNDING_PUNCTUATION).casefold()
+    return value.strip(surrounding_punctuation).casefold()
 
 
 def _ground_truth_fields(ground_truth: Any) -> tuple[str, list[str], list[int]]:

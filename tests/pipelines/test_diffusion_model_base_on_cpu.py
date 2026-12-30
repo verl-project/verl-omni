@@ -107,7 +107,6 @@ class TestDiffusionModelBaseRegistry:
 
 class TestVllmOmniPipelineBaseRegistry:
     def test_builtin_qwen_rollout_algorithms_registered(self):
-        pytest.importorskip("vllm_omni")
         from verl_omni.pipelines.qwen_image_diffusion_nft.vllm_omni_rollout_adapter import (
             QwenImageDiffusionNFTPipeline,
         )
@@ -117,7 +116,6 @@ class TestVllmOmniPipelineBaseRegistry:
         assert VllmOmniPipelineBase.get_class("QwenImagePipeline", "diffusion_nft") is QwenImageDiffusionNFTPipeline
 
     def test_ar_position_ids_default_is_1d_and_dual_grpo_uses_mrope(self):
-        pytest.importorskip("vllm_omni")
         import torch
 
         from verl_omni.pipelines.qwen_image_dual_grpo.vllm_omni_rollout_adapter import (
@@ -142,7 +140,6 @@ class TestVllmOmniPipelineBaseRegistry:
         assert torch.equal(dual_ids[0, 0], dual_ids[0, 3])
 
     def test_diffusion_nft_rollout_does_not_override_sde_trajectory_loop(self):
-        pytest.importorskip("vllm_omni")
         from verl_omni.pipelines.qwen_image_diffusion_nft.vllm_omni_rollout_adapter import (
             QwenImageDiffusionNFTPipeline,
         )
@@ -152,7 +149,6 @@ class TestVllmOmniPipelineBaseRegistry:
         assert "diffuse" not in QwenImageDiffusionNFTPipeline.__dict__
 
     def test_sd3_latent_postprocess_is_defined_by_sd3_adapter(self, monkeypatch):
-        pytest.importorskip("vllm_omni")
         import torch
 
         from verl_omni.pipelines.sd3_flow_grpo import vllm_omni_rollout_adapter

@@ -25,7 +25,7 @@ from verl.trainer.ppo.utils import create_rl_sampler as _upstream_create_rl_samp
 from verl.utils.dataset.rl_dataset import RLHFDataset as _UpstreamRLHFDataset
 from verl.utils.dataset.rl_dataset import collate_fn as _upstream_collate_fn
 from verl.utils.dataset.rl_dataset import get_dataset_class as _upstream_get_dataset_class
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 logger = logging.getLogger(__name__)
 

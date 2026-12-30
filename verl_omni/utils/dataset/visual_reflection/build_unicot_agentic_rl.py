@@ -30,10 +30,11 @@ prompt. Validation is metadata-only; the builder does not require
 ``images.zip`` or read image pixels.
 
 Reward weights are set at build time with ``RPCO_W_REFLECT``, ``RPCO_W_PLAN``,
-``RPCO_W_FORMAT``, ``RPCO_W_TOOL``, and ``RPCO_W_RESULT``. Each defaults to 1.0
-and accepts a finite, non-negative float. Resolved values are stored as ``w_<dimension>``
-in every row's ``ground_truth`` and in ``build_report.json`` under
-``reward_weights``; reuse these values when reproducing a build.
+``RPCO_W_FORMAT``, ``RPCO_W_TOOL``, ``RPCO_W_RESULT``, and ``RPCO_W_IMPROVE``.
+Each defaults to 1.0 and accepts a finite, non-negative float. Resolved values
+are stored as ``w_<dimension>`` in every row's ``ground_truth`` and in
+``build_report.json`` under ``reward_weights``; reuse these values when
+reproducing a build.
 """
 
 from __future__ import annotations
@@ -44,12 +45,17 @@ import json
 import math
 import os
 import random
+import shutil
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from verl_omni.utils.agentic.plan_protocol import delta_subtasks
 from verl_omni.utils.dataset.visual_reflection import VisualReflectionDataError
 from verl_omni.utils.dataset.visual_reflection.contracts import RejectionReason, derive_prompt_source_dedup_key
 from verl_omni.utils.dataset.visual_reflection.partition import assign_source_splits
@@ -64,43 +70,79 @@ from verl_omni.utils.dataset.visual_reflection.unicot_breakdown import (
     parse_unicot_breakdown_record,
 )
 
-REFLECT_ABILITY = "agentic_generate_self_reflect"
-PLAN_ABILITY = "agentic_plan_generate"
 REFLECT_DATA_SOURCE = "unicot_reflection"
-BREAKDOWN_DATA_SOURCE = "unicot_breakdown"
-# Parquet data_source follows task_type. Hub corpus stays on extra_info.unicot_source.
-PLAN_DATA_SOURCE = BREAKDOWN_DATA_SOURCE
-REWARD_DIMS = ("reflect", "plan", "format", "tool", "result")
+REWARD_DIMS = ("reflect", "plan", "format", "tool", "result", "improve")
 MANIFEST_ID = "agentic_rl_unicot_v1"
+PLAN_REFERENCE_TRANSFORM = "delta_part_v1"
 
-REFLECT_SYSTEM_PROMPT = """You are a visual creation agent with two tools:
-1) generate_image — create an image from a complete diffusion prompt
-2) judge_image — inspect the last generated image and return structured feedback
+REFLECT_SYSTEM_PROMPT = """You are a visual creation agent. You have two tools:
+generate_image draws an image from a complete diffusion prompt; judge_image inspects the
+last generated image and returns structured feedback.
 
-Protocol:
-1. Call generate_image with a complete prompt for the user's request.
-2. Call judge_image on the last generated image.
-3. Reflect briefly on the feedback. If the image needs improvement, rewrite the
-   diffusion prompt and repeat. If it is good enough, finish with Done.
+The loop, and there is no other: generate an image, judge it, then rewrite the diffusion
+prompt from the judge's findings and generate again. Keep going while the judge finds
+fault. Once the judge is good enough — or another pass cannot improve the image — stop
+with a reply of exactly Done. and no tool call.
 
-Always generate before judging, judge before deciding, and use no other tools."""
+Rewriting rules — the rewrite is the work, not a formality:
+- The user's request is the content spec; your diffusion prompt is a rendering
+  recipe for the generate_image tool. The tool never sees the request, so anything
+  the recipe does not say does not get drawn. A rewrite keeps the content and
+  changes the recipe.
+- Rewrite drastically. A prompt that grows by one quality assertion per pass is not
+  a rewrite: the tool reads the same recipe and returns the same defect. Never
+  append reassurances such as "the text is legible", "clearly rendered" or "high
+  quality" — change what the tool actually reads.
+- Change at least two things that reach the pixels: subject and framing, composition
+  and layout grid, medium and style, palette and contrast, lighting, camera angle or
+  aspect ratio, level of detail, and — when the image must show text — the typography
+  strategy (how many words, which lines, weight, case, size on the canvas, placement,
+  and the background behind the glyphs). Never ask for more words than the tool can
+  draw legibly.
+- Fail forward from the last judge: resolve every finding and apply the
+  suggested_fixes. Never re-send a recipe this rollout already used — the earlier
+  prompts are in the conversation, so mine them for what already failed and try a
+  materially different one rather than a reworded repeat.
+- Preserve every explicit requirement of the request: subjects, colours, counts, and
+  any literal strings that must appear. Reordering or translating the wording is
+  allowed; silently dropping requested content is not.
 
-PLAN_SYSTEM_PROMPT = """You are a visual creation agent with two tools:
-1) generate_image — create an image from a complete diffusion prompt
-2) judge_image — inspect the last generated image and return structured feedback
+Always generate before judging, judge before deciding, and use no other tools.
+The brevity note on the user turn bounds your private thinking and your reflection
+only — never let it shorten or water down a diffusion prompt."""
 
-Protocol:
-1. Write a short numbered plan of at most three complete subtask image prompts.
-2. Call generate_image once per planned subtask, in order.
-3. After the final image, call judge_image on that image.
-4. Reflect briefly on the feedback and finish with Done.
+PLAN_SYSTEM_PROMPT = """You are a visual creation agent. You have two tools: generate_image draws an image
+from a complete diffusion prompt; judge_image inspects the last generated image and
+returns structured feedback.
 
-Do not judge between subtasks or generate more images than the plan lists."""
+What you do, in order:
+- Your first reply is the plan: a numbered list of the parts of the one image you are
+  about to make, carrying no tool call.
+- From then on every generate_image call carries the whole plan: join the numbered items,
+  in order, one item per line, and pass that text as "prompt". The list is one image, not
+  one image per item — never call the tool with a single item, and never paraphrase what
+  you wrote.
+- After each image, call judge_image before anything else, and read its findings.
+- Your next reply is the revision: fix what the findings fault, split an item that asked
+  for too much, drop what the judge rejected, and keep what it accepted — then call
+  generate_image with the revised list in that same reply. The revision and its call are
+  one reply: apart from the plan, a reply that carries no tool call ends the rollout, so
+  never send a revised list on its own.
+- Once the judge is good enough — or another pass cannot improve the image — stop
+  with a reply of exactly Done. and no tool call.
 
-_BREVITY_SUFFIX = (
-    " Keep any private thinking to one short paragraph; do not repeat the request, "
-    "and keep the final reflection concise (≤4 sentences)."
-)
+Plan rules:
+- Items are the visual parts of one complete diffusion prompt (at most three parts; one
+  item is enough when the request is already one unified scene).
+- Never open an item with "keep the previous elements unchanged" or "add the following
+  details" — generate_image starts from scratch every call, so state the content directly.
+- Rewrite drastically between passes: change concrete visual choices (framing, layout,
+  style, lighting, typography strategy) rather than appending generic quality assertions.
+- Preserve every explicit subject, count, colour, and literal string from the request.
+
+Always generate before judging, judge before deciding, and use no other tools.
+The brevity note on the user turn bounds your private thinking and your reflection
+only — never let it shorten or water down a diffusion prompt."""
 
 
 class _TextOnlyImageResolver:
@@ -130,7 +172,11 @@ class _TextOnlyImageResolver:
 
 def _with_brevity(prompt: str) -> str:
     """Append the agent's response-length guidance to a source prompt."""
-    return f"{prompt.rstrip()}{_BREVITY_SUFFIX}"
+    brevity_suffix = (
+        " Keep any private thinking to one short paragraph; do not repeat the request, "
+        "and keep the final reflection concise (≤4 sentences)."
+    )
+    return f"{prompt.rstrip()}{brevity_suffix}"
 
 
 def _env_weight(dim: str) -> float:
@@ -272,18 +318,18 @@ def _parse_breakdown_rows(
         ground_truth: dict[str, Any] = {
             "user_request": parsed.prompt,
             "task_type": parsed.task_type,
-            "expected_num_images": parsed.expected_num_images,
+            "expected_num_images": 1 if parsed.plan_expected else parsed.expected_num_images,
             "plan_expected": parsed.plan_expected,
             **weights,
         }
         if parsed.plan_expected:
-            ground_truth["reference_subtasks"] = list(parsed.subtasks)
+            ground_truth["reference_subtasks"] = list(delta_subtasks(parsed.subtasks))
         rows.append(
             {
                 "data_id": parsed.data_id,
                 "task_type": parsed.task_type,
                 "prompt_text": parsed.prompt,
-                "expected_num_images": parsed.expected_num_images,
+                "expected_num_images": 1 if parsed.plan_expected else parsed.expected_num_images,
                 "ground_truth": ground_truth,
                 "source_dataset": UNICOT_BREAKDOWN_DATASET_ID,
                 "split_record": _split_record(
@@ -364,12 +410,13 @@ def _build_parquet_row(row: dict[str, Any], *, split: str, index: int) -> dict[s
     prompt = row["prompt_text"]
     is_plan = row["task_type"] == "plan"
     return {
-        "data_source": (PLAN_DATA_SOURCE if is_plan else REFLECT_DATA_SOURCE),
+        # Parquet data_source follows task_type. Hub corpus stays on extra_info.unicot_source.
+        "data_source": ("unicot_breakdown" if is_plan else REFLECT_DATA_SOURCE),
         "prompt": [
             {"role": "system", "content": PLAN_SYSTEM_PROMPT if is_plan else REFLECT_SYSTEM_PROMPT},
             {"role": "user", "content": _with_brevity(prompt)},
         ],
-        "ability": PLAN_ABILITY if is_plan else REFLECT_ABILITY,
+        "ability": "agentic_plan_generate" if is_plan else "agentic_generate_self_reflect",
         "reward_model": {"style": "rule", "ground_truth": dict(row["ground_truth"])},
         "extra_info": {
             "split": split,
@@ -410,11 +457,28 @@ def build_rows(
     return parquet_rows, counts, selection
 
 
+def snapshot_pair(train: str, val: str, directory: str) -> None:
+    """Pin both inputs for one launch and reject incomplete or mismatched builds."""
+    build_ids = set()
+    for split, source in (("train", train), ("val", val)):
+        target = Path(directory) / f"{split}.parquet"
+        shutil.copyfile(source, target)
+        metadata = pq.read_metadata(target).metadata or {}
+        if metadata.get(b"unicot_split") != split.encode() or not metadata.get(b"unicot_build"):
+            raise ValueError(f"Missing or incorrect {split} metadata. Set REBUILD_UNICOT=1")
+        build_ids.add(metadata[b"unicot_build"])
+    if len(build_ids) != 1:
+        raise ValueError("UniCoT splits come from different builds. Set REBUILD_UNICOT=1")
+
+
 def main_cli(
     *,
     reflection_dir: str,
     breakdown_dir: str,
     local_save_dir: str,
+    train_output: str | None = None,
+    val_output: str | None = None,
+    snapshot_dir: str | None = None,
     train_size: int | None,
     val_size: int | None,
     mix_ratio: float,
@@ -447,13 +511,22 @@ def main_cli(
 
     split_by_identity, partition_id = _assign_splits(rows, seed=seed, val_ratio=val_ratio)
     output_dir = Path(local_save_dir)
+    destinations = {
+        "train": Path(train_output or output_dir / "train.parquet"),
+        "val": Path(val_output or output_dir / "val.parquet"),
+    }
+    if destinations["train"].resolve() == destinations["val"].resolve():
+        raise ValueError("Training and validation output paths must differ")
     output_dir.mkdir(parents=True, exist_ok=True)
+    build_id = uuid.uuid4().hex
     report: dict[str, Any] = {
+        "build_id": build_id,
         "manifest_id": MANIFEST_ID,
         "partition_id": partition_id,
         "seed": seed,
         "val_ratio": val_ratio,
         "reward_weights": weights,
+        "plan_reference_transform": PLAN_REFERENCE_TRANSFORM,
         "source_configs": {
             "reflection": unicot_converter_config(),
             "breakdown": breakdown_converter_config(),
@@ -475,8 +548,22 @@ def main_cli(
             parquet_rows,
             columns=["data_source", "prompt", "ability", "reward_model", "extra_info"],
         )
-        destination = output_dir / f"{split}.parquet"
-        dataframe.to_parquet(destination)
+        destination = destinations[split]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        table = pa.Table.from_pandas(dataframe, preserve_index=False)
+        metadata = {
+            **(table.schema.metadata or {}),
+            b"unicot_build": build_id.encode(),
+            b"unicot_split": split.encode(),
+        }
+        pending = destination.with_name(f".{destination.name}.{build_id}.tmp")
+        try:
+            pq.write_table(table.replace_schema_metadata(metadata), pending)
+            if snapshot_dir is not None:
+                shutil.copyfile(pending, Path(snapshot_dir) / f"{split}.parquet")
+            pending.replace(destination)
+        finally:
+            pending.unlink(missing_ok=True)
         report["splits"][split] = {**counts, "total": len(dataframe), **selection}
         print(f"[INFO] {split}: wrote {len(dataframe)} rows ({counts}) to {destination}")
     (output_dir / "build_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
@@ -488,13 +575,16 @@ def main() -> None:
         description="Build UniCoT agentic RL parquet files",
         epilog=(
             "Build-time reward weights: RPCO_W_REFLECT, RPCO_W_PLAN, RPCO_W_FORMAT, "
-            "RPCO_W_TOOL, RPCO_W_RESULT. Each accepts a non-negative float (default: 1.0). "
+            "RPCO_W_TOOL, RPCO_W_RESULT, RPCO_W_IMPROVE. Each accepts a non-negative float (default: 1.0). "
             "Resolved w_<dimension> values are saved in ground_truth and in "
             "build_report.json under reward_weights."
         ),
     )
     parser.add_argument("--breakdown_dir", default=os.environ.get("UNICOT_BREAKDOWN_DIR", ""))
     parser.add_argument("--reflection_dir", default=os.environ.get("UNICOT_REFLECTION_DIR", ""))
+    parser.add_argument("--train_output")
+    parser.add_argument("--val_output")
+    parser.add_argument("--snapshot_dir")
     parser.add_argument("--local_save_dir", default=os.path.expanduser("~/data/agentic_unicot"))
     parser.add_argument("--train_size", type=int, default=None, help="None uses the full train split")
     parser.add_argument("--val_size", type=int, default=None, help="None uses the full validation split")
@@ -517,6 +607,9 @@ def main() -> None:
         reflection_dir=args.reflection_dir,
         breakdown_dir=args.breakdown_dir,
         local_save_dir=args.local_save_dir,
+        train_output=args.train_output,
+        val_output=args.val_output,
+        snapshot_dir=args.snapshot_dir,
         train_size=args.train_size,
         val_size=args.val_size,
         mix_ratio=args.mix_ratio,

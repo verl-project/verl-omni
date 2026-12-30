@@ -31,14 +31,6 @@ import torch.nn.functional as F
 from PIL import Image
 
 IGNORE_INDEX = -100
-IMAGE_INPUT_INDEX = -200
-VIDEO_INPUT_INDEX = -300
-AUDIO_INPUT_INDEX = -400
-
-QWEN_OMNI_SYSTEM_MESSAGE = (
-    "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, "
-    "capable of perceiving auditory and visual inputs, as well as generating text and speech."
-)
 
 __all__ = ["process_qwen3_omni_sample"]
 
@@ -441,10 +433,14 @@ def process_qwen3_omni_sample(
         sample["conversations"] if ("conversations" in sample and len(sample["conversations"]) > 0) else sample
     )
 
+    system_message = (
+        "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, "
+        "capable of perceiving auditory and visual inputs, as well as generating text and speech."
+    )
     input_conversations = [
         {
             "role": "system",
-            "content": [{"type": "text", "text": QWEN_OMNI_SYSTEM_MESSAGE}],
+            "content": [{"type": "text", "text": system_message}],
         },
     ]
     for conversation in conversations:
@@ -490,9 +486,9 @@ def process_qwen3_omni_sample(
     image_mask = input_ids == image_token_id
     video_mask = input_ids == video_token_id
     audio_mask = input_ids == audio_token_id
-    input_ids[image_mask] = IMAGE_INPUT_INDEX
-    input_ids[video_mask] = VIDEO_INPUT_INDEX
-    input_ids[audio_mask] = AUDIO_INPUT_INDEX
+    input_ids[image_mask] = -200
+    input_ids[video_mask] = -300
+    input_ids[audio_mask] = -400
 
     position_id_returns = position_id_func(
         input_ids=input_ids.unsqueeze(0),

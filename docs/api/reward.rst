@@ -30,6 +30,7 @@ profiler control over the reward-model rollout servers.
    verl_omni.utils.reward_score.default_compute_score_image
    verl_omni.utils.reward_score.http_scorer_client.compute_score
    verl_omni.utils.reward_score.audio_http_scorer_client.compute_score
+   verl_omni.utils.reward_score.geneval_http_scorer_client.compute_score_geneval
    verl_omni.utils.reward_score.vlm_as_a_judge.compute_score_unified_reward
 
 Reward Loop Manager
@@ -111,6 +112,14 @@ Audio HTTP Scorer Client
 
 .. automodule:: verl_omni.utils.reward_score.audio_http_scorer_client
    :members: compute_score
+
+GenEval HTTP Scorer Client
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Starting the GenEval server and selecting the scorer: :ref:`geneval-http-scorer`.
+
+.. automodule:: verl_omni.utils.reward_score.geneval_http_scorer_client
+   :members: compute_score_geneval
 
 Class-based Scorer Protocol
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

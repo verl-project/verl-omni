@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fail a GPU smoke test whose log holds a rollout error the trainer swallowed.
+"""Fail a GPU or NPU smoke test whose log holds a rollout error the trainer swallowed.
 
 The TransferQueue agent loops (verl_omni ``DiffusionAgentLoopWorkerTQ`` and verl
 ``AgentLoopWorkerTQ``) catch every session exception, log it, tag the prompt group

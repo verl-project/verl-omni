@@ -27,7 +27,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned, settle_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -88,6 +88,10 @@ class OmniRewardLoopWorker(RewardLoopWorker):
                 self.native_reward_executors,
             )
 
+    def get_score_node_id(self) -> str:
+        """Report the actual Ray node receiving this worker's scoring payloads."""
+        return ray.get_runtime_context().get_node_id()
+
     async def compute_score_batch(self, data: DataProto) -> list[dict]:
         """Keep sample work inside its RPC lifetime, including on failure."""
         results = await asyncio.gather(
@@ -105,9 +109,9 @@ class OmniRewardLoopWorker(RewardLoopWorker):
     def get_native_scorer_stats(self) -> dict[str, dict[str, int | float]]:
         """Read local class-based scorer counters without changing model residency."""
         return {
-            name: executor.get_runtime_stats()
+            name: stats
             for name, executor in self.native_reward_executors.items()
-            if isinstance(executor, NativeRewardExecutor) and executor._is_scorer
+            if hasattr(executor, "get_runtime_stats") and (stats := executor.get_runtime_stats())
         }
 
     async def wake_up_reward_model(self, model_name: str) -> None:
@@ -154,7 +158,7 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         self._replica = attach_replica(workers, processor_path, timeout)
         super().__init__(config, reward_model_specs=specs)
         name = next(iter(specs))
-        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica)}
+        self.native_reward_executors = {name: NativeFSDPExecutor(self._replica, specs[name].executor_config["model"])}
         self.reward_manager.set_reward_executors({}, self.native_reward_executors)
 
     def ready(self):
@@ -411,10 +415,10 @@ class OmniRewardLoopManager(RewardLoopManager):
         )
 
     def _create_fsdp_workers(self, config, spec, model):
-        from .native_fsdp import build_replica, validate_executor_config
+        from .native_fsdp import build_replica, resolve_processor_path, validate_executor_config
 
         validate_executor_config(model.executor)
-        processor_path = model.executor.kwargs.get("processor_path")
+        processor_path = resolve_processor_path(model)
         owner = self.multi_reward_model_manager.models[model.name]
         workers = []
         try:
@@ -426,6 +430,7 @@ class OmniRewardLoopManager(RewardLoopManager):
                     timeout=model.fsdp.timeout,
                     collective_timeout=model.fsdp.collective_timeout,
                     bundle_indices=indices,
+                    executor_model=model.executor.model,
                 )
                 owner.bind_rank_workers(replica.worker_group.workers)
                 worker = ray.remote(OmniFSDPRewardLoopWorker).remote(

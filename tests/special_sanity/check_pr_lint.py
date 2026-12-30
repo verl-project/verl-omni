@@ -34,10 +34,13 @@ from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
+from check_module_globals import NON_CALLER_PREFIXES, git_grep_paths
+from check_module_globals import file_findings as module_global_file_findings
+from check_module_globals import snapshot_findings as module_global_snapshot_findings
 
 RUFF_RULES = (
     "F401,F811,F841,F822,RET505,RET506,SIM114,C901,S110,S112,E722,B006,B012,B018,B023,"
-    "PLE0101,PLE0604,PLE0605,PLW0127,PLW1510,PIE794,SIM115,RUF006,S307,S602,T100,ERA001"
+    "PLE0101,PLE0604,PLE0605,PLW0127,PLW0603,PLW1510,PIE794,SIM115,RUF006,S307,S602,T100,ERA001"
 )
 TEST_RUFF_RULES = "PT015,T100"
 PIN_FILE_PATTERNS = (
@@ -118,7 +121,6 @@ BINARY_SUFFIXES = frozenset(
 )
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _LINE_NUMBER_RE = re.compile(r"\bline \d+\b")
-_VO019_NON_CALLER_PREFIXES = ("tests/special_sanity/", ".agents/", ".github/")
 
 
 class Finding(NamedTuple):
@@ -197,8 +199,6 @@ def _ruff_findings(path: str, source: bytes) -> Iterator[Finding]:
         return
 
     rules = RUFF_RULES if path.startswith("verl_omni/") else TEST_RUFF_RULES
-    if path.startswith("verl_omni/") and not path.startswith("verl_omni/utils/reward_score/"):
-        rules += ",PLW0603"
     try:
         lint = subprocess.run(
             [
@@ -244,6 +244,7 @@ def _findings(path: str, source: bytes) -> list[Finding]:
         return [Finding(error.lineno or 1, "E999", error.msg)]
 
     findings = hygiene + [Finding(*finding) for finding in python_findings(path, tree)]
+    findings.extend(Finding(*finding) for finding in module_global_file_findings(path, tree))
     findings.extend(Finding(*finding) for finding in comment_findings(path, source, tree=tree))
     if path.startswith(("verl_omni/", "tests/")):
         findings.extend(_ruff_findings(path, source))
@@ -433,22 +434,10 @@ def _dead_function_candidates(source: bytes) -> list[tuple[int, str, str]]:
 
 def _has_external_reference(snapshot: str, own_path: str, name: str, root: str | None = None) -> bool:
     target_root = root or _repo_root()
-    result = subprocess.run(
-        ["git", "-C", target_root, "grep", "-I", "-F", "-w", "-l", "-z", "-e", name, snapshot],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=False,
+    return any(
+        rel != own_path and not rel.startswith(NON_CALLER_PREFIXES)
+        for rel in git_grep_paths(snapshot, name, root=target_root)
     )
-    if result.returncode not in (0, 1):
-        result.check_returncode()
-    if result.returncode == 1 or not result.stdout:
-        return False
-    prefix = f"{snapshot}:"
-    for entry in os.fsdecode(result.stdout).split("\0")[:-1]:
-        rel = entry.removeprefix(prefix) if entry.startswith(prefix) else entry.split(":", 1)[-1]
-        if rel != own_path and not rel.startswith(_VO019_NON_CALLER_PREFIXES):
-            return True
-    return False
 
 
 def _dead_function_findings(
@@ -894,6 +883,14 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
                 continue
             yield path, finding
     yield from _dead_function_findings(ancestor, head, changed, root=root)
+    for path, lineno, code, message in module_global_snapshot_findings(
+        ancestor,
+        head,
+        changed,
+        git_show=lambda snapshot, rel: _git("show", f"{snapshot}:{rel}", root=root),
+        root=root,
+    ):
+        yield path, Finding(lineno, code, message)
     paths = _changed_paths(ancestor, head, root=root)
     exempt = is_exempt_pr(ancestor, head, root=root)
     yield from _pr_shape_findings(ancestor, head, exempt, root=root)

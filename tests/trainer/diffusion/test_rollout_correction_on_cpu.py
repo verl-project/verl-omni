@@ -262,7 +262,7 @@ class TestLossIntegration:
     @pytest.fixture(scope="class")
     def actor_config(self):
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         config_dir = os.path.abspath("verl_omni/trainer/config/diffusion/actor")
         with initialize_config_dir(config_dir=config_dir, version_base=None):

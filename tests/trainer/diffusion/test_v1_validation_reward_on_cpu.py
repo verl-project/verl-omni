@@ -37,9 +37,15 @@ def _run_validation(trainer, calls, monkeypatch, *, batches=1):
     trainer._gen_batch_seq = 0
     trainer.tokenizer = SimpleNamespace(pad_token_id=0, decode=lambda ids, **kwargs: str(ids.item()))
     trainer.val_dataloader = [{"raw_prompt": ["second", "first"]} for _ in range(batches)]
-    trainer.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _: calls.append("generate"))
     meta = SimpleNamespace(keys=["0", "1"], partition_id="val")
-    trainer.replay_buffer = SimpleNamespace(sample=lambda **kwargs: (meta, {}))
+
+    def fake_sample(global_steps, batch_size, partition_id, prompts):
+        if prompts is not None:
+            calls.append("generate")
+        return meta, {}, 0
+
+    trainer.streaming_dataloader = SimpleNamespace(sample=SimpleNamespace(remote=fake_sample))
+    monkeypatch.setattr(trainer_base.ray, "get", lambda value, **kwargs: value)
     trainer._maybe_log_val_generations = Mock()
     trainer._val_metrics_update = Mock(return_value={})
     monkeypatch.setattr(trainer_base.tq, "kv_batch_put", Mock())

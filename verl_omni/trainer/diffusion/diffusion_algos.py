@@ -31,9 +31,10 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
+from verl_omni.trainer.diffusion.distillation.pdmd import pdmd_loss
 from verl_omni.trainer.diffusion.distillation.tdm import (
     effective_huber_c,
     flow_revised_x0,
@@ -90,6 +91,8 @@ class DiffusionLossFn(ABC):
     # Whether the loss reduces over whole rollout groups inside a micro batch, so the
     # trainer must not shuffle samples across micro batches.
     requires_whole_groups: bool = False
+    # Whether the loss needs rollouts that share an initial seed; other losses refuse ``rollout.seed_group_size``.
+    uses_seed_groups: bool = False
 
     def validate_inputs(
         self,
@@ -197,14 +200,18 @@ class DiffusionAdvantageEstimator(str, Enum):
 
 
 DIFFUSION_ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
+ESTIMATOR_FIELDS_REGISTRY: dict[str, tuple[str, ...]] = {}
 
 
-def register_diffusion_adv_est(name_or_enum: str | DiffusionAdvantageEstimator) -> Any:
+def register_diffusion_adv_est(
+    name_or_enum: str | DiffusionAdvantageEstimator, *, trajectory_fields: tuple[str, ...] = ()
+) -> Any:
     """Register a diffusion advantage estimator function with the given name.
 
     Args:
         name_or_enum: `(str)` or `(DiffusionAdvantageEstimator)`
             The name or enum of the advantage estimator.
+        trajectory_fields: Additional row fields to pass as keyword arguments, including on padded V1 batches.
 
     """
 
@@ -215,6 +222,7 @@ def register_diffusion_adv_est(name_or_enum: str | DiffusionAdvantageEstimator) 
                 f"Diffusion adv estimator {name} has already been registered: "
                 f"{DIFFUSION_ADV_ESTIMATOR_REGISTRY[name]} vs {fn}"
             )
+        ESTIMATOR_FIELDS_REGISTRY[name] = trajectory_fields
         DIFFUSION_ADV_ESTIMATOR_REGISTRY[name] = fn
         return fn
 
@@ -326,6 +334,7 @@ class FlowGRPOLoss(DiffusionLossFn):
         advantages: torch.Tensor,
         config: DiffusionActorConfig,
         rollout_is_weights: Optional[torch.Tensor] = None,
+        defer_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the clipped policy objective and related metrics for FlowGRPO.
 
@@ -346,6 +355,7 @@ class FlowGRPOLoss(DiffusionLossFn):
                 IS weights and RS rejection (rejected samples have weight 0). When provided,
                 the per-element policy loss is multiplied by these (detached) weights before
                 the mean reduction.
+            defer_metrics (bool): Keep metrics as detached scalars on the input device.
         """
         assert config is not None, "config is required for FlowGRPOLoss!"
         loss_cfg = config.diffusion_loss
@@ -376,14 +386,16 @@ class FlowGRPOLoss(DiffusionLossFn):
             ratio_std = ratio.std(unbiased=ratio.numel() > 1)
 
         pg_metrics = {
-            "actor/ppo_kl": ppo_kl.detach().item(),
-            "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-            "actor/pg_clipfrac_higher": pg_clipfrac_higher.detach().item(),
-            "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
-            "actor/ratio_mean": ratio_mean.detach().item(),
-            "actor/ratio_std": ratio_std.detach().item(),
+            "actor/ppo_kl": ppo_kl,
+            "actor/pg_clipfrac": pg_clipfrac,
+            "actor/pg_clipfrac_higher": pg_clipfrac_higher,
+            "actor/pg_clipfrac_lower": pg_clipfrac_lower,
+            "actor/ratio_mean": ratio_mean,
+            "actor/ratio_std": ratio_std,
         }
-        return pg_loss, pg_metrics
+        if defer_metrics:
+            return pg_loss, pg_metrics
+        return pg_loss, {key: value.item() for key, value in pg_metrics.items()}
 
     def __call__(
         self,
@@ -398,6 +410,7 @@ class FlowGRPOLoss(DiffusionLossFn):
             advantages=data["advantages"],
             config=config,
             rollout_is_weights=data.get("rollout_is_weights", None),
+            defer_metrics=tu.get_non_tensor_data(data, "defer_diffusion_metrics", default=False),
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
@@ -992,7 +1005,7 @@ class DiffusionNFTLoss(DiffusionLossFn):
         rewards = rewards.detach().float()
         advantages = rewards.clone()
         id2score: dict[Any, list[torch.Tensor]] = defaultdict(list)
-        batch_std = torch.std(rewards) if global_std else None
+        batch_std = torch.std(rewards, unbiased=rewards.numel() > 1) if global_std else None
 
         for idx, group_id in enumerate(uid):
             id2score[group_id].append(rewards[idx])
@@ -2134,12 +2147,28 @@ class DiffusionARTLoss(DiffusionLossFn):
     (``ppo_mini_batch_size = data.train_batch_size / 2``) gives the paper's second, drift-restoring
     update: the second mini batch sees ``v_theta`` after the first step while its target still comes
     from ``v_old``. There are no likelihoods, no differentiable reward, no EMA and no KL term.
+
+    Audio-video adapters keep one unified token sequence ``[video | audio]`` and publish its split position
+    as ``video_seq_len``. Guidance, mask and loss are then computed per modality, each from its own routed
+    reward (``reward.reward_functions.*.routing_weights``) and with its own unit RMS, and the two modality
+    losses are averaged.
     """
 
     uses_old_adapter = True
     required_model_output_keys = ("forward_prediction", "old_prediction", "t_expanded")
     required_data_keys = ("art_guidance", "sigma_next")
-    optional_data_keys = ("art_anchor",)
+    optional_data_keys = ("art_anchor", "video_seq_len")
+
+    @staticmethod
+    def _segments(width: int, video_seq_len: Optional[torch.Tensor]) -> list[tuple[str, slice]]:
+        """Token ranges along dim 1: the whole latent, or ``video`` then ``audio`` split at ``video_seq_len``."""
+        if video_seq_len is None:
+            return [("", slice(None))]
+        values = video_seq_len.reshape(-1)
+        split = int(values[0].item())
+        if not bool((values == split).all()) or not 0 < split < width:
+            raise ValueError(f"video_seq_len must be one shared value in (0, {width}), got {values.tolist()}.")
+        return [("video", slice(0, split)), ("audio", slice(split, width))]
 
     @staticmethod
     @torch.no_grad()
@@ -2460,55 +2489,69 @@ class DiffusionARTLoss(DiffusionLossFn):
         sigma_next: torch.Tensor,
         config: DiffusionActorConfig,
         art_anchor: Optional[torch.Tensor] = None,
+        video_seq_len: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Masked frozen-target MSE averaged over the micro batch (paper Algorithm 1, step 5).
 
         Masked and inactive items contribute zero but stay in the denominator, as in the paper's
-        ``1/|B|`` average.
+        ``1/|B|`` average. With ``video_seq_len`` the loss is the mean of the video and the audio loss, each
+        with its own mask, its own ``art_anchor`` column and its metrics under ``actor/video/`` / ``actor/audio/``.
         """
         loss_cfg = config.diffusion_loss
         sigma = t_expanded.reshape(t_expanded.shape[0], -1)[:, 0]
-        terms = cls.loss_terms(
-            forward_prediction,
-            old_prediction,
-            art_guidance,
-            sigma,
-            sigma_next,
-            guidance_gain=loss_cfg.art_guidance_gain,
-            mask_threshold=loss_cfg.art_mask_threshold,
-            reference_noise_level=loss_cfg.art_reference_noise_level,
-            restore_anchor=art_anchor,
-        )
-        metrics = cls._drift_metrics(terms, art_guidance)
-        metrics.update(cls._bucket_metrics(terms, sigma))
-        loss = terms["per_item_loss"].mean()
+        segments = cls._segments(forward_prediction.shape[1], video_seq_len)
+        per_item_loss = torch.zeros_like(sigma, dtype=torch.float32)
+        metrics: dict[str, Any] = {}
+        for index, (name, tokens) in enumerate(segments):
+            terms = cls.loss_terms(
+                forward_prediction[:, tokens],
+                old_prediction[:, tokens],
+                art_guidance[:, tokens],
+                sigma,
+                sigma_next,
+                guidance_gain=loss_cfg.art_guidance_gain,
+                mask_threshold=loss_cfg.art_mask_threshold,
+                reference_noise_level=loss_cfg.art_reference_noise_level,
+                restore_anchor=art_anchor if art_anchor is None or art_anchor.ndim == 1 else art_anchor[:, index],
+            )
+            per_item_loss = per_item_loss + terms["per_item_loss"] / len(segments)
+            prefix = f"actor/{name}/" if name else "actor/"
+            metrics.update(cls._drift_metrics(prefix, terms, art_guidance[:, tokens]))
+            metrics.update(cls._bucket_metrics(prefix, terms, sigma))
+            if name:
+                metrics[f"{prefix}policy_loss"] = terms["per_item_loss"].detach().mean().item()
+        loss = per_item_loss.mean()
         metrics["actor/policy_loss"] = loss.detach().item()
         metrics["actor/total_loss"] = loss.detach().item()
         return loss, metrics
 
     @staticmethod
     def _drift_metrics(
+        prefix: str,
         terms: dict[str, torch.Tensor],
         guidance: torch.Tensor,
     ) -> dict[str, float]:
-        """Loss diagnostics; fractions are over active items so constant-reward batches stay readable."""
+        """Loss diagnostics under ``prefix``; fractions are over active items so constant-reward batches stay
+        readable."""
         with torch.no_grad():
             active = terms["active"]
             num_active = active.sum().clamp_min(1).float()
             metrics = {
-                "actor/unmasked_loss": ((terms["per_item_mse"] * active).sum() / num_active).item(),
-                "actor/active_frac": active.float().mean().item(),
-                "actor/anchor_frac": terms["anchor"].float().mean().item(),
-                "actor/mask_frac": (terms["masked"].float().sum() / num_active).item(),
-                "actor/outward_frac": (((terms["outward_alignment"] > 0) & active).float().sum() / num_active).item(),
-                "actor/old_deviate": terms["movement_energy"].mean().item(),
-                "actor/movement_score": terms["movement_score"].mean().item(),
-                "actor/guidance_rms": guidance.float().flatten(1).square().mean(dim=1).sqrt().mean().item(),
+                f"{prefix}unmasked_loss": ((terms["per_item_mse"] * active).sum() / num_active).item(),
+                f"{prefix}active_frac": active.float().mean().item(),
+                f"{prefix}anchor_frac": terms["anchor"].float().mean().item(),
+                f"{prefix}mask_frac": (terms["masked"].float().sum() / num_active).item(),
+                f"{prefix}outward_frac": (
+                    ((terms["outward_alignment"] > 0) & active).float().sum() / num_active
+                ).item(),
+                f"{prefix}old_deviate": terms["movement_energy"].mean().item(),
+                f"{prefix}movement_score": terms["movement_score"].mean().item(),
+                f"{prefix}guidance_rms": guidance.float().flatten(1).square().mean(dim=1).sqrt().mean().item(),
             }
         return metrics
 
     @staticmethod
-    def _bucket_metrics(terms: dict[str, torch.Tensor], sigma: torch.Tensor) -> dict[str, float]:
+    def _bucket_metrics(prefix: str, terms: dict[str, torch.Tensor], sigma: torch.Tensor) -> dict[str, float]:
         """Trust-region drift and mask rate per flow-time bucket (``t_high`` >= 2/3, ``t_mid``, ``t_low`` < 1/3).
 
         Every key is emitted on every call (``0.0`` for an empty bucket) together with ``n_items_<bucket>``, the
@@ -2526,13 +2569,13 @@ class DiffusionARTLoss(DiffusionLossFn):
             for name, in_bucket in buckets:
                 selected = active & in_bucket
                 count = int(selected.sum().item())
-                metrics[f"actor/n_items_{name}"] = float(count)
+                metrics[f"{prefix}n_items_{name}"] = float(count)
                 if count:
-                    metrics[f"actor/movement_score_{name}"] = terms["movement_score"][selected].mean().item()
-                    metrics[f"actor/mask_frac_{name}"] = terms["masked"][selected].float().mean().item()
+                    metrics[f"{prefix}movement_score_{name}"] = terms["movement_score"][selected].mean().item()
+                    metrics[f"{prefix}mask_frac_{name}"] = terms["masked"][selected].float().mean().item()
                 else:
-                    metrics[f"actor/movement_score_{name}"] = 0.0
-                    metrics[f"actor/mask_frac_{name}"] = 0.0
+                    metrics[f"{prefix}movement_score_{name}"] = 0.0
+                    metrics[f"{prefix}mask_frac_{name}"] = 0.0
         return metrics
 
     def __call__(
@@ -2566,6 +2609,7 @@ class DiffusionARTLoss(DiffusionLossFn):
         training forward, so the training-side CFG must equal the rollout CFG, and the per-rank mini
         batch (``ppo_mini_batch_size * n / dp`` samples) must be divisible by
         ``ppo_micro_batch_size_per_gpu``, which the engine otherwise asserts only after the first rollout.
+        Reward functions that declare ``routing_weights`` must all do so and reach both modalities.
         The paper's two-update restoration follows from ``ppo_mini_batch_size`` splitting the rollout batch
         in two; any other split only logs a warning so ablations stay possible. Splitting every prompt's
         trajectories across those updates (``art_split_groups_across_updates``) needs ``n`` divisible by the
@@ -2593,6 +2637,7 @@ class DiffusionARTLoss(DiffusionLossFn):
                 "algorithm.art_pairwise_reward)"
             )
         problems += DiffusionARTLoss._guidance_scale_problems(config)
+        problems += DiffusionARTLoss._reward_routing_problems(config)
         problems += DiffusionARTLoss._batch_split_problems(config, algorithm_cfg, actor_cfg, rollout_cfg)
         problems += DiffusionARTLoss._timestep_selection_problems(config, algorithm_cfg)
         if problems:
@@ -2665,7 +2710,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             problems.append("trainer.v1.sampler.drop_incomplete_groups must be True so groups arrive complete")
         if OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync") == "separate_async":
             problems.append(
-                "trainer.v1.trainer_mode must not be separate_async (its replay buffer can serve rollouts of an "
+                "trainer.v1.trainer_mode must not be separate_async (its data actor can serve rollouts of an "
                 "older policy than the old adapter that recomputes v_old)"
             )
         return problems
@@ -2687,6 +2732,42 @@ class DiffusionARTLoss(DiffusionLossFn):
                     f"{effective['model']} vs {effective['rollout']}; v_old is recomputed by the training forward)"
                 )
         return problems
+
+    @staticmethod
+    def _routing_matrix(reward_functions: Mapping[str, Any]) -> torch.Tensor:
+        """``routing_weights`` of the reward functions in sorted-name order, ``(K, 2)`` with video/audio columns.
+
+        Raises:
+            ValueError: if a reward function lacks a weight, a weight is not finite or a modality receives no
+                reward at all.
+        """
+        matrix = OmniNFTLoss._build_reward_routing_matrix(
+            reward_names=sorted(reward_functions),
+            reward_functions=reward_functions,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        if not bool(torch.isfinite(matrix).all()):
+            raise ValueError("reward.reward_functions.*.routing_weights must be finite.")
+        for column, modality in enumerate(("video", "audio")):
+            if not bool(matrix[:, column].any()):
+                raise ValueError(
+                    f"No reward is routed to the {modality} latents; set "
+                    f"reward.reward_functions.*.routing_weights.{modality}."
+                )
+        return matrix
+
+    @staticmethod
+    def _reward_routing_problems(config: Any) -> list[str]:
+        """Audio-video reward routing that would otherwise fail only after the first rollout."""
+        reward_functions = OmegaConf.select(config, "reward.reward_functions", default=None) or {}
+        if all(entry.get("routing_weights", None) is None for entry in reward_functions.values()):
+            return []
+        try:
+            DiffusionARTLoss._routing_matrix(reward_functions)
+        except ValueError as error:
+            return [str(error).rstrip(".")]
+        return []
 
     @staticmethod
     def _batch_split_problems(config: Any, algorithm_cfg: Any, actor_cfg: Any, rollout_cfg: Any) -> list[str]:
@@ -2869,6 +2950,78 @@ class DiffusionARTLoss(DiffusionLossFn):
         )
 
     @classmethod
+    def _segment_rewards(
+        cls, batch: DataProto, reward_tensor: torch.Tensor, config: Any, num_segments: int
+    ) -> torch.Tensor:
+        """One reward column per token segment, ``(B, num_segments)``.
+
+        A single-segment latent uses the scalar reward. For ``[video | audio]`` latents the reward manager's
+        per-function scores (the ``reward/<name>`` extra infos of ``reward.aggregation=weighted_sum``) are
+        centred per prompt, scaled as ``algorithm.norm_adv_by_std_in_grpo`` / ``global_std`` ask and combined
+        with ``reward.reward_functions.*.routing_weights``, as OmniNFT routes them. The guidance does not change
+        under a per-prompt shift or positive scaling of its reward, so only the relative scales of the functions
+        routed to one modality matter.
+        """
+        if num_segments == 1:
+            return reward_tensor.detach().float().cpu()[:, None]
+        reward_functions = config.reward.reward_functions
+        names = sorted(reward_functions)
+        # Trainer-side scoring attaches one `reward/<name>` column per function; rewards scored in the agent
+        # loop arrive as each row's `reward_extra_info` dict instead.
+        columns = dict(batch.non_tensor_batch)
+        row_infos = columns.get("reward_extra_info")
+        if row_infos is not None and all(isinstance(info, dict) for info in row_infos):
+            for name in names:
+                if f"reward/{name}" not in columns and all(f"reward/{name}" in info for info in row_infos):
+                    columns[f"reward/{name}"] = [info[f"reward/{name}"] for info in row_infos]
+        missing = [name for name in names if f"reward/{name}" not in columns]
+        if missing:
+            raise ValueError(
+                f"DiffusionART routes rewards to the video and audio latents and needs the `reward/<name>` scores "
+                f"of {missing} in the batch (reward.aggregation=weighted_sum attaches them)."
+            )
+        scores = torch.as_tensor(
+            np.stack([np.asarray(columns[f"reward/{name}"], dtype=np.float32) for name in names], axis=1)
+        )
+        if not bool(torch.isfinite(scores).all()):
+            raise ValueError("DiffusionART needs a finite score from every routed reward function.")
+        advantages = OmniNFTLoss._compute_component_advantages(
+            scores,
+            batch.non_tensor_batch["uid"],
+            norm_by_std=config.algorithm.norm_adv_by_std_in_grpo,
+            global_std=config.algorithm.global_std,
+        )
+        return advantages @ cls._routing_matrix(reward_functions)
+
+    @classmethod
+    def _segment_guidance(
+        cls,
+        endpoints: torch.Tensor,
+        rewards: torch.Tensor,
+        group_index: torch.Tensor,
+        num_groups: int,
+        *,
+        pairwise: bool,
+        restore_zero_signal: bool,
+        step_seed: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Per-row guidance ``(B, *latent)`` and restore anchors ``(B,)`` of one token segment, and whether any
+        prompt group of it is active."""
+        batch_size = endpoints.shape[0]
+        labels = rewards
+        anchor = torch.zeros(batch_size, dtype=torch.bool)
+        decided = torch.ones(batch_size, dtype=torch.bool)
+        if pairwise:
+            labels = cls.pairwise_labels(labels, group_index, num_groups, torch.Generator().manual_seed(step_seed))
+            decided = labels != 0.5
+            anchor = ~decided & bool(decided.any())  # paper App. C.3: ties restore toward v_old
+        direction, active = cls.guidance(endpoints, labels, group_index, num_groups)
+        if restore_zero_signal:
+            anchor = ~active[group_index]  # reference restore_zero_signal: constant-reward groups keep v_old
+        guidance = direction[group_index] * decided.view(-1, *([1] * (direction.ndim - 1))).float()
+        return guidance, anchor, bool(active.any())
+
+    @classmethod
     def prepare_actor_batch(
         cls,
         batch: DataProto,
@@ -2885,7 +3038,9 @@ class DiffusionARTLoss(DiffusionLossFn):
         ``algorithm.art_timestep_selection=high_noise``, one pair of the first four positions per rollout),
         ``art_guidance`` ``(B, *latent)`` shared by all rows of a prompt, the ``art_anchor`` flags (pairwise
         ties, or constant-reward groups with ``algorithm.art_restore_zero_signal``), and ``advantages`` /
-        ``returns`` / ``sample_level_rewards`` for logging. The raw trajectory tensors are dropped afterwards
+        ``returns`` / ``sample_level_rewards`` for logging. With ``video_seq_len`` in the batch, the guidance
+        of the video and of the audio tokens comes from their own routed reward (``_segment_rewards``) and
+        ``art_anchor`` has one column per modality. The raw trajectory tensors are dropped afterwards
         so the worker batch stays as small as DiffusionNFT's. Finally, with
         ``algorithm.art_split_groups_across_updates`` the rows are reordered so every optimizer update gets
         ``n / updates`` trajectories of every prompt.
@@ -2903,18 +3058,24 @@ class DiffusionARTLoss(DiffusionLossFn):
         restore_zero_signal = not pairwise and bool(algorithm_cfg.get("art_restore_zero_signal", False))
         step_seed = cls._step_seed(batch, int(actor_cfg.data_loader_seed))
 
-        labels = reward_tensor.detach().float().cpu()
-        anchor = torch.zeros(batch_size, dtype=torch.bool)
-        decided = torch.ones(batch_size, dtype=torch.bool)
-        if pairwise:
-            labels = cls.pairwise_labels(labels, group_index, num_groups, torch.Generator().manual_seed(step_seed))
-            decided = labels != 0.5
-            anchor = ~decided & bool(decided.any())  # paper App. C.3: ties restore toward v_old
-        direction, active = cls.guidance(endpoints, labels, group_index, num_groups)
-        if restore_zero_signal:
-            anchor = ~active[group_index]  # reference restore_zero_signal: constant-reward groups keep v_old
-        guidance = direction[group_index] * decided.view(-1, *([1] * (direction.ndim - 1))).float()
-        if not bool(active.any()):
+        segments = cls._segments(endpoints.shape[1], batch.batch.get("video_seq_len", None))
+        rewards = cls._segment_rewards(batch, reward_tensor, config, len(segments))
+        guidance = torch.zeros_like(endpoints)
+        anchors = []
+        any_active = False
+        for index, (_, tokens) in enumerate(segments):
+            guidance[:, tokens], anchor, active = cls._segment_guidance(
+                endpoints[:, tokens],
+                rewards[:, index],
+                group_index,
+                num_groups,
+                pairwise=pairwise,
+                restore_zero_signal=restore_zero_signal,
+                step_seed=step_seed,
+            )
+            anchors.append(anchor)
+            any_active |= active
+        if not any_active:
             # The reference skips such rollouts; here the optimizer still steps on zero (or anchor-only) gradients,
             # so AdamW momentum and weight decay still move the adapter.
             logger.warning(
@@ -2940,7 +3101,7 @@ class DiffusionARTLoss(DiffusionLossFn):
         batch.batch["train_timesteps_next"] = next_timesteps.gather(1, step_index)
         batch.batch["art_guidance"] = guidance
         if pairwise or restore_zero_signal:
-            batch.batch["art_anchor"] = anchor
+            batch.batch["art_anchor"] = anchors[0] if len(anchors) == 1 else torch.stack(anchors, dim=1)
         batch.batch["latents_clean"] = endpoints
         batch.batch["advantages"] = advantages[:, None].expand(-1, num_train)
         batch.batch["returns"] = batch.batch["advantages"]
@@ -2951,6 +3112,19 @@ class DiffusionARTLoss(DiffusionLossFn):
         if algorithm_cfg.get("art_split_groups_across_updates", True):
             cls._split_groups_across_updates(batch, group_index, config)
         return batch
+
+
+def _kl_transition_inputs(
+    model_output: dict[str, Any], data: TensorDict, target_mean: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mean, std = model_output["prev_sample_mean"], model_output["std_dev_t"]
+    valid = data.get("valid_trajectory", None)
+    if valid is None:
+        return mean, std
+
+    # A copied trajectory contributes zero KL while keeping the same denominator as the policy loss.
+    valid = valid.view(-1, *([1] * (mean.ndim - 1)))
+    return torch.where(valid, mean, target_mean), torch.where(valid, std, 1.0)
 
 
 @register_diffusion_loss("kl")
@@ -2987,10 +3161,11 @@ class KLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["ref_prev_sample_mean"])
         kl_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             ref_prev_sample_mean=data["ref_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
         )
         return DiffusionLossResult(loss=kl_loss, metrics=metrics)
 
@@ -3064,6 +3239,66 @@ class DMDLoss(DiffusionLossFn):
             )
             metrics = {"fake_score/loss": loss.detach(), "fake_score/active_elements": active}
         return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
+
+
+@register_diffusion_loss("pdmd")
+class PDMDLoss(DiffusionLossFn):
+    """Score each modality in its own endpoint space before combining losses."""
+
+    required_model_output_keys = ("prediction", "target", "critic")
+
+    @classmethod
+    def compute_loss(
+        cls,
+        *,
+        prediction: tuple[torch.Tensor, torch.Tensor],
+        target: tuple[torch.Tensor, torch.Tensor],
+        critic: tuple[torch.Tensor, torch.Tensor] | None,
+        weights: tuple[float, float],
+        eps: float,
+        normalizer_floor: float,
+        loss_clamp: float,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Return the weighted joint loss and separate unweighted modality diagnostics."""
+        for field, pair in (("prediction", prediction), ("target", target), ("critic", critic)):
+            if field == "critic" and pair is None:
+                continue
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(isinstance(x, torch.Tensor) for x in pair):
+                raise ValueError(f"PDMD {field} must be a (video, audio) tuple of two tensors.")
+        stage = "fake_score" if critic is None else "student"
+        losses = []
+        metrics = {}
+        for i, name in enumerate(("video", "audio")):
+            part, clipped = pdmd_loss(
+                prediction[i],
+                target[i],
+                critic=None if critic is None else critic[i],
+                eps=eps,
+                normalizer_floor=normalizer_floor,
+                loss_clamp=loss_clamp,
+            )
+            metrics[f"pdmd/{stage}_{name}"] = part.detach()
+            metrics[f"pdmd/{stage}_{name}_clipped"] = clipped
+            losses.append(weights[i] * part)
+        loss = losses[0] + losses[1]
+        metrics[f"pdmd/{stage}_loss"] = loss.detach()
+        return loss, metrics
+
+    def __call__(
+        self, *, config: DiffusionActorConfig, model_output: dict[str, Any], data: TensorDict
+    ) -> DiffusionLossResult:
+        """A critic endpoint marks a student update. Fake-score regression has no critic target."""
+        cfg = config.diffusion_loss
+        loss, metrics = self.compute_loss(
+            prediction=model_output["prediction"],
+            target=model_output["target"],
+            critic=model_output["critic"],
+            weights=(cfg.video_weight, cfg.audio_weight),
+            eps=cfg.pdmd_projection_eps,
+            normalizer_floor=cfg.adaptive_weight_min,
+            loss_clamp=cfg.pdmd_loss_clamp,
+        )
+        return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=model_output["critic"] is not None)
 
 
 @register_diffusion_loss("tdm")
@@ -3241,20 +3476,21 @@ class DistillKLLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        mean, std = _kl_transition_inputs(model_output, data, data["teacher_prev_sample_mean"])
         distill_loss, metrics = self.compute_loss(
-            prev_sample_mean=model_output["prev_sample_mean"],
+            prev_sample_mean=mean,
             teacher_prev_sample_mean=data["teacher_prev_sample_mean"],
-            std_dev_t=model_output["std_dev_t"],
+            std_dev_t=std,
         )
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 
 
 @register_diffusion_loss("distill_fm_mse")
 class DistillFlowMatchingMSELoss(DiffusionLossFn):
-    """MSE between student and teacher flow/noise predictions (online policy distillation)."""
+    """MSE between student and teacher flow/noise predictions, recovered from the means of noise-free steps."""
 
-    required_model_output_keys = ("noise_pred",)
-    required_data_keys = ("teacher_noise_pred",)
+    required_model_output_keys = ("prev_sample_mean", "sqrt_dt")
+    required_data_keys = ("teacher_prev_sample_mean",)
 
     @classmethod
     def compute_loss(
@@ -3280,10 +3516,14 @@ class DistillFlowMatchingMSELoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
-        distill_loss, metrics = self.compute_loss(
-            noise_pred=model_output["noise_pred"],
-            teacher_noise_pred=data["teacher_noise_pred"],
-        )
+        mean, teacher_mean = model_output["prev_sample_mean"], data["teacher_prev_sample_mean"].detach()
+        row_shape = (-1, *([1] * (mean.ndim - 1)))
+        valid = data.get("valid_trajectory", None)
+        if valid is not None:
+            mean = torch.where(valid.view(row_shape), mean, teacher_mean)
+        # A noise-free step has mean ``sample - dt * velocity``, so the gap of the means over dt is the velocity gap.
+        dt = model_output["sqrt_dt"].view(row_shape) ** 2
+        distill_loss, metrics = self.compute_loss(noise_pred=mean / dt, teacher_noise_pred=teacher_mean / dt)
         return DiffusionLossResult(loss=distill_loss, metrics=metrics)
 
 

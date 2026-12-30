@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 from tensordict import TensorDict
+from vllm_omni.diffusion.models.minimax_h3 import packed_sequence as vllm_packed
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
@@ -40,8 +41,6 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.diffusers_training_adapter imp
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
 from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
-
-vllm_packed = pytest.importorskip("vllm_omni.diffusion.models.minimax_h3.packed_sequence")
 
 # A mixed reference set: two images, one video+soundtrack, one silent video and
 # one standalone audio clip. latent_t/h/w=1/4/4 and audio_t=3 give 20 video and
@@ -144,6 +143,21 @@ def test_reference_image_short_edge_override_matches_vllm_omni_call_contract():
         assert override(image, max_area=canvas_area) == capped_shape
         # A cap above the requested short edge leaves the override unchanged.
         assert override(image, max_area=10_000_000) == override(image)
+
+        # "max" still shrinks a reference larger than the short edge, like the default.
+        assert override(image, reference_resize_mode="max") == override(image)
+        multiple = h3_preprocessing.MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE
+        with ref2va_reference_image_short_edge(512):
+            override = h3_preprocessing.resolve_minimax_h3_reference_image_shape
+            # "max" never upscales: a reference shorter than the short edge keeps its size ...
+            assert override(image, reference_resize_mode="max") == (
+                h3_preprocessing._align_multiple(640, multiple),
+                h3_preprocessing._align_multiple(400, multiple),
+            )
+            # ... while "diffusers" scales it up to the short edge, like the override's default.
+            assert override(image, reference_resize_mode="diffusers") == override(image)
+        with pytest.raises(h3_preprocessing.OmniClientError, match="must be 'max' or 'diffusers'"):
+            override(image, reference_resize_mode="bogus")
 
 
 def test_request_short_edge_overrides_environment_temporarily(monkeypatch):

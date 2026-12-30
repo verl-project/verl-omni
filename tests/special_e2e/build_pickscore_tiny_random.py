@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 
 import torch
 from tokenizers import Tokenizer
@@ -33,6 +34,11 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
 from tokenizers.trainers import BpeTrainer
 from transformers import CLIPConfig, CLIPImageProcessor, CLIPModel, PreTrainedTokenizerFast
+
+try:
+    from tests.special_e2e.checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
+except ImportError:
+    from checkpoint_publish import is_json_object_file, publish_checkpoint_atomically
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/models/tiny-random/PickScore")
 
@@ -84,6 +90,13 @@ def _build_tiny_clip_tokenizer() -> PreTrainedTokenizerFast:
     )
 
 
+def _checkpoint_is_complete(output_dir: Path) -> bool:
+    return (output_dir / "model.safetensors").is_file() and all(
+        is_json_object_file(output_dir / name)
+        for name in ("config.json", "tokenizer_config.json", "preprocessor_config.json")
+    )
+
+
 def ensure_tiny_pickscore_checkpoint(
     output_dir: str,
     *,
@@ -93,11 +106,9 @@ def ensure_tiny_pickscore_checkpoint(
 ) -> str:
     """Build and save a tiny CLIP PickScore checkpoint if missing."""
     output_dir = os.path.expanduser(output_dir)
-    marker = os.path.join(output_dir, "config.json")
-    if skip_if_exists and os.path.isfile(marker):
+    if skip_if_exists and _checkpoint_is_complete(Path(output_dir)):
         return output_dir
 
-    os.makedirs(output_dir, exist_ok=True)
     torch.manual_seed(seed)
 
     config = CLIPConfig(
@@ -135,9 +146,19 @@ def ensure_tiny_pickscore_checkpoint(
         image_std=[0.26862954, 0.26130258, 0.27577711],
     )
 
-    model.save_pretrained(output_dir)
-    tokenizer.save_pretrained(output_dir)
-    image_processor.save_pretrained(output_dir)
+    def _populate(staging_dir: Path) -> None:
+        staging = str(staging_dir)
+        model.save_pretrained(staging)
+        tokenizer.save_pretrained(staging)
+        image_processor.save_pretrained(staging)
+
+    publish_checkpoint_atomically(
+        output_dir,
+        _populate,
+        is_complete=_checkpoint_is_complete,
+        force=not skip_if_exists,
+        publish_last=("model.safetensors", "tokenizer_config.json", "preprocessor_config.json", "config.json"),
+    )
     return output_dir
 
 

@@ -15,21 +15,24 @@
 import json
 import logging
 import os
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import import_external_libs
+from verl.utils.misc.fs import copy_to_local, exists
+from verl.utils.misc.import_utils import import_external_libs
 from verl.workers.config.model import MtpConfig
 
-from verl_omni.utils.fs import resolve_model_local_dir
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.fs import resolve_model_local_dir
 
 from .rollout import DiffusionPipelineConfig, DiffusionRolloutAlgoConfig
 
 __all__ = [
+    "DIFFUSION_TQ_CACHE_SCOPE",
     "DiffusionModelAROptimizerConfig",
     "DiffusionModelARConfig",
     "DiffusionModelConfig",
@@ -39,6 +42,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DIFFUSION_TQ_KEYS = "_diffusion_tq_keys"
+DIFFUSION_TQ_CACHE_SCOPE = "_diffusion_tq_cache_scope"
 DIFFUSION_TQ_DRIVER_REQUIRED = frozenset({"prompts", "uid", "rm_scores", "all_timesteps"})
 DIFFUSION_TQ_DRIVER_FIELDS = tuple(sorted(DIFFUSION_TQ_DRIVER_REQUIRED | {"rollout_log_probs", "extra_fields"}))
 
@@ -80,7 +84,11 @@ class DiffusionModelAROptimizerConfig(BaseConfig):
 
 @dataclass
 class DiffusionModelARConfig(BaseConfig):
-    # LoRA configs reuse diffusion model's
+    # LoRA configs reuse diffusion model's.
+    # Target modules default to the same list; set this when the text encoder's module names differ.
+
+    # LoRA modules on the text encoder. None reuses DiffusionModelConfig.target_modules.
+    target_modules: Optional[Any] = None
 
     override_config: dict[str, Any] = field(default_factory=dict)
 
@@ -102,7 +110,9 @@ class DiffusionTrajectoryFieldsConfig(BaseConfig):
         fields = self.required + self.optional
         if any(not name.strip() for name in fields) or len(set(fields)) != len(fields):
             raise ValueError("Trajectory fields must be distinct non-empty names across required and optional")
-        if overlap := set(fields).intersection((*DIFFUSION_TQ_DRIVER_FIELDS, DIFFUSION_TQ_KEYS)):
+        if overlap := set(fields).intersection(
+            (*DIFFUSION_TQ_DRIVER_FIELDS, DIFFUSION_TQ_KEYS, DIFFUSION_TQ_CACHE_SCOPE)
+        ):
             raise ValueError(f"Trajectory fields cannot include driver-owned fields: {sorted(overlap)}")
 
 
@@ -215,10 +225,28 @@ class DiffusionModelConfig(BaseConfig):
     # Subfolder containing the diffusion transformer weights/config.
     transformer_subfolder: str = "transformer"
 
+    # Jointly train an AR text encoder with the DiT. Required when
+    # algorithm.trainer_type is composite_policy_gradient.
+    train_ar: bool = False
+
+    # AR-only training on the composite path only (requires train_ar and
+    # algorithm.trainer_type=composite_policy_gradient): skip DiT old_log_prob /
+    # policy-gradient update, skip building the DiT training engine, and keep
+    # the composite stage on AR. Weight sync then exports only text_encoder.*, so
+    # rollout.load_format must be non-dummy and the rollout must load pretrained DiT weights.
+    # Resume requires a matching checkpoint layout: AR-only saves write text_encoder/ only
+    # (clearing a leftover transformer/ in the step folder). Switch modes with a new
+    # trainer.default_local_dir rather than resume_mode=disable into a joint run's dir.
+    freeze_diffusion: bool = False
+
     # Trainable AR config
     ar: DiffusionModelARConfig = field(default_factory=DiffusionModelARConfig)
 
     def __post_init__(self):
+        # Same-object check, before checkpoint and tokenizer I/O.
+        if self.freeze_diffusion and not self.train_ar:
+            raise ValueError("actor_rollout_ref.model.freeze_diffusion requires actor_rollout_ref.model.train_ar=true.")
+
         import_external_libs(self.external_lib)
 
         valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
@@ -231,6 +259,12 @@ class DiffusionModelConfig(BaseConfig):
             except ImportError as e:
                 raise ImportError(f"attn_backend '{self.attn_backend}' requires `kernels` package. ") from e
 
+        self._resolve_local_model()
+        self._load_tokenizers()
+        self._validate_target_modules()
+        self._validate_lora_config()
+
+    def _resolve_local_model(self) -> None:
         self.local_path = resolve_model_local_dir(self.path, use_shm=self.use_shm)
         if self.tokenizer_path is None:
             tokenizer_path = os.path.join(self.local_path, "tokenizer")
@@ -256,56 +290,83 @@ class DiffusionModelConfig(BaseConfig):
                     config_path,
                 )
 
-        # construct tokenizer
-        if self.load_tokenizer:
-            self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
-            self.tokenizer = hf_tokenizer(
-                self.local_tokenizer_path, trust_remote_code=self.trust_remote_code, use_fast=True
-            )
-            processor_path = os.path.join(self.local_path, "processor")
-            if os.path.exists(processor_path):
-                self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
-            else:
-                self.processor = None
+    def _load_tokenizers(self) -> None:
+        if not self.load_tokenizer:
+            return
 
-            self.extra_tokenizer_map = {}
-            for name, spec in (self.extra_tokenizers or {}).items():
-                path = spec.get("path") if hasattr(spec, "get") else None
-                if not path:
-                    raise ValueError(f"extra_tokenizers[{name!r}] must define a 'path' entry.")
-                if not os.path.isabs(path):
-                    path = os.path.join(self.local_path, path)
-                local_path = copy_to_local(path, use_shm=self.use_shm)
-                tokenizer = hf_tokenizer(local_path, trust_remote_code=self.trust_remote_code, use_fast=True)
-                max_length = spec.get("max_length")
-                self.extra_tokenizer_map[name] = {
-                    "tokenizer": tokenizer,
-                    "max_length": int(max_length) if max_length is not None else None,
-                }
+        self.local_tokenizer_path = copy_to_local(self.tokenizer_path, use_shm=self.use_shm)
+        self.tokenizer = hf_tokenizer(
+            self.local_tokenizer_path, trust_remote_code=self.trust_remote_code, use_fast=True
+        )
+        processor_path = os.path.join(self.local_path, "processor")
+        if os.path.exists(processor_path):
+            self.processor = hf_processor(processor_path, trust_remote_code=self.trust_remote_code)
+        else:
+            self.processor = None
 
+        self.extra_tokenizer_map = {}
+        for name, spec in (self.extra_tokenizers or {}).items():
+            path = spec.get("path") if hasattr(spec, "get") else None
+            if not path:
+                raise ValueError(f"extra_tokenizers[{name!r}] must define a 'path' entry.")
+            if not os.path.isabs(path):
+                path = os.path.join(self.local_path, path)
+            local_path = copy_to_local(path, use_shm=self.use_shm)
+            tokenizer = hf_tokenizer(local_path, trust_remote_code=self.trust_remote_code, use_fast=True)
+            max_length = spec.get("max_length")
+            self.extra_tokenizer_map[name] = {
+                "tokenizer": tokenizer,
+                "max_length": int(max_length) if max_length is not None else None,
+            }
+
+    def _validate_target_modules(self) -> None:
         # Ensure target_modules is a str or list[str] (only if not None)
-        if self.target_modules is not None:
-            if not isinstance(self.target_modules, (str | list)):
-                raise TypeError(
-                    "target_modules must be a string or a list of strings, "
-                    f"but got {type(self.target_modules).__name__}"
-                )
-            if isinstance(self.target_modules, list):
-                for x in self.target_modules:
-                    if not isinstance(x, str):
-                        raise TypeError(
-                            f"All elements in target_modules list must be strings, but found {type(x).__name__}"
-                        )
+        if self.target_modules is None:
+            return
+        if not isinstance(self.target_modules, (str | list)):
+            raise TypeError(
+                f"target_modules must be a string or a list of strings, but got {type(self.target_modules).__name__}"
+            )
+        if isinstance(self.target_modules, list):
+            for x in self.target_modules:
+                if not isinstance(x, str):
+                    raise TypeError(
+                        f"All elements in target_modules list must be strings, but found {type(x).__name__}"
+                    )
 
-        if self.lora_rank > 0:
-            # Validate LoRA targets via the model adapter's hook so this generic config
-            # stays architecture-agnostic (non-fatal lookup; unregistered architectures
-            # fall back to the default no-op).
-            from verl_omni.pipelines.model_base import DiffusionModelBase
+    def _validate_lora_config(self) -> None:
+        lora = resolve_lora_config(self)
+        if not lora.enabled:
+            return
 
-            adapter = DiffusionModelBase.peek_class(self.architecture, self.algorithm)
-            if adapter is not None:
-                adapter.validate_lora_config(self)
+        metadata_path = f"{lora.adapter_path.rstrip('/')}/adapter_config.json" if lora.adapter_path else None
+        if not metadata_path or not exists(metadata_path):
+            self._validate_model_lora_config()
+            return
+
+        with open(copy_to_local(metadata_path), encoding="utf-8") as adapter_file:
+            metadata = json.load(adapter_file)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"Expected a JSON object in {metadata_path}.")
+        # PEFT and VeOmni default to rank 8 when the saved config omits it.
+        self.validate_loaded_lora_config(metadata.get("r", 8), metadata.get("target_modules"))
+
+    def validate_loaded_lora_config(self, rank: int, target_modules: str | list[str] | None) -> None:
+        """Validate the saved layout without changing the launch config or rerunning model I/O."""
+        if type(rank) is not int or rank <= 0:
+            raise ValueError(f"Expected a positive LoRA rank 'r' in adapter_config.json for {self.lora_adapter_path}.")
+        config = copy(self)
+        object.__setattr__(config, "lora_rank", rank)
+        object.__setattr__(config, "target_modules", target_modules)
+        config._validate_target_modules()
+        config._validate_model_lora_config()
+
+    def _validate_model_lora_config(self) -> None:
+        from verl_omni.pipelines.model_base import DiffusionModelBase
+
+        adapter = DiffusionModelBase.peek_class(self.architecture, self.algorithm)
+        if adapter is not None:
+            adapter.validate_lora_config(self)
 
     def get_processor(self):
         return self.processor if self.processor is not None else self.tokenizer

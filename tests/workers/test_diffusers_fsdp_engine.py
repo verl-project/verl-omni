@@ -23,7 +23,7 @@ import ray
 import torch
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TrainingWorkerConfig
 
 from verl_omni.pipelines.utils import build_scheduler
@@ -89,7 +89,7 @@ def create_training_config(
     tokenizer_path = os.path.join(path, "tokenizer")
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     model_overrides = [
         "path=" + path,
@@ -100,7 +100,7 @@ def create_training_config(
         "algo.noise_level=1.2",
         "algo.sde_type=sde",
     ]
-    from verl_omni.utils.diffusion_attention import fa_available
+    from verl_omni.trainer.utils.diffusion_attention import fa_available
 
     # TODO: fix cp and fa3 compatibility
     if attn_backend is not None:
@@ -245,8 +245,9 @@ def test_diffusers_fsdp_engine(strategy):
     try:
         visible_gpus = enabled_gpu_count()
         device_count = resolve_requested_num_gpus(default_num_gpus=max(1, visible_gpus))
-        if device_count > 1 and device_count % 2 != 0:
-            pytest.skip(f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}")
+        assert device_count == 1 or device_count % 2 == 0, (
+            f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}"
+        )
 
         sp_enabled = device_count > 1 and _diffusers_sp_supported()
         base_model_path = os.path.expanduser("~/models/tiny-random/Qwen-Image")

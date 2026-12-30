@@ -37,8 +37,8 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig
 
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
@@ -396,9 +396,7 @@ def test_trainable_snapshot_two_rank(tmp_path):
 
     available = get_torch_device().device_count() if get_device_name() == "npu" else enabled_gpu_count()
     if available < 2:
-        if os.environ.get("REQUIRE_TRAINABLE_SNAPSHOT_GPU") == "1":
-            pytest.fail("Required FSDP2 snapshot smoke needs two visible GPUs")
-        pytest.skip("Real FSDP2 shards require two GPUs")
+        pytest.fail("Real FSDP2 shards require two visible GPUs")
     output = tmp_path / "snapshots"
     subprocess.run(
         [

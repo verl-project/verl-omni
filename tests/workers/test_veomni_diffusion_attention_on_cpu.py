@@ -17,9 +17,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
-qwen_image = pytest.importorskip(
-    "veomni.models.diffusers.qwen_image.qwen_image_transformer.modeling_qwen_image_transformer"
+from veomni.models.diffusers.qwen_image.qwen_image_transformer import (
+    modeling_qwen_image_transformer as qwen_image,
 )
 
 

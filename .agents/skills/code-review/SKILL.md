@@ -86,6 +86,12 @@ Project-specific checks:
   A tensor count or active adapter ID alone cannot prove value-correct binding.
 - **Surgical scope:** flag unrelated cleanup and orphaned code caused by this
   change; do not demand refactoring pre-existing debt unrelated to the goal.
+- **Module-level constants and state:** check whether new module-level bindings
+  genuinely need module scope or widen `__all__` without real consumers, whether
+  state belongs on an instance/config/caller with an explicit cache bound and
+  event-loop lifecycle, and avoid demanding inlining for legitimate
+  compiled patterns, multiline templates, or hot-path allocations (see
+  `.agents/rules/code-style.md`).
 
 Each finding needs: **severity + category + evidence tag → `path:line` → triggering
 input/path → impact and why → concrete fix or next verification step**.

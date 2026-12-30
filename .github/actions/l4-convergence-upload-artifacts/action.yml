@@ -1,0 +1,24 @@
+name: L4 convergence upload artifacts
+description: Upload L4 convergence JSON/JSONL and console-log outputs from tests/convergence/outputs
+
+inputs:
+  artifact_name:
+    description: Artifact name prefix
+    required: false
+    default: l4-convergence-outputs
+  output_root:
+    description: Output directory for the current workflow attempt
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Upload L4 convergence JSON, JSONL and log outputs
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ inputs.output_root }}/**/*.jsonl
+          ${{ inputs.output_root }}/**/*.json
+          ${{ inputs.output_root }}/logs/**
+        if-no-files-found: warn

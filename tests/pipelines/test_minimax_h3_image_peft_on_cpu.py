@@ -18,22 +18,24 @@ from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 
+import diffusers
 import pytest
 import torch
+from packaging import version
 from peft import PeftModel, get_peft_model_state_dict
 from torch.distributed.fsdp import FullyShardedDataParallel
-from verl.utils import device as device_utils
+from verl.utils.distributed import device as device_utils
 
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import build_image_layout
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapter import (
     MiniMaxH3ImageDiffusionNFT,
     _actor_model_class,
 )
-from verl_omni.utils import fsdp_utils
 from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
+from verl_omni.workers.engine.fsdp.utils import fsdp_utils
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
 
-diffusers = pytest.importorskip("diffusers", minversion="0.43.0")
+assert version.parse(diffusers.__version__) >= version.parse("0.43.0"), "diffusers >= 0.43.0 required"
 NativeModel = diffusers.MiniMaxH3ImageTransformer2DModel
 
 
@@ -311,8 +313,8 @@ def _check_sharded_actor(rank, directory, rendezvous):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_two_fsdp_ranks_load_only_one_copy_of_native_weights(tmp_path):
+    assert torch.distributed.is_gloo_available(), "requires the CPU Gloo backend"
     from shutil import copyfile
 
     _model().save_pretrained(tmp_path / "0")

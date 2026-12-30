@@ -17,15 +17,18 @@ import copy
 import os
 import sys
 import types
+from types import SimpleNamespace
 
 import pytest
 import verl.trainer.ppo.utils as upstream_ppo_utils
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from verl.checkpoint_engine import RolloutPoolHandle
 from verl.trainer.ppo.utils import Role
 
 from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion import ray_diffusion_trainer
+from verl_omni.utils.misc.config import validate_config
 
 
 def _compose_config(*overrides):
@@ -48,8 +51,8 @@ def test_separate_config_defaults_to_colocated(separate_config):
     config = _compose_config("algorithm.trainer_type=direct_preference", "algorithm.sample_source=offline")
     assert config.actor_rollout_ref.separate is False
     assert separate_config.actor_rollout_ref.separate is True
-    ray_diffusion_trainer.validate_separate_config(config)
-    ray_diffusion_trainer.validate_separate_config(separate_config)
+    validate_config(config)
+    validate_config(separate_config)
 
 
 def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
@@ -64,7 +67,7 @@ def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
     monkeypatch.setitem(sys.modules, "verl_omni.workers.engine_workers", engine_workers)
     monkeypatch.setattr(main_diffusion.ray, "remote", lambda cls: cls)
 
-    ray_diffusion_trainer.validate_separate_config(config)
+    validate_config(config)
     runner = main_diffusion.TaskRunner()
     runner.add_actor_rollout_worker(config)
 
@@ -72,7 +75,7 @@ def test_config_without_separate_field_uses_colocated_mapping(monkeypatch):
     assert runner.mapping == {Role.ActorRollout: "global_pool"}
 
 
-def test_run_diffusion_validates_before_ray_initialization(monkeypatch, separate_config):
+def test_validate_config_rejects_separate_hybrid_before_ray(monkeypatch, separate_config):
     separate_config.actor_rollout_ref.hybrid_engine = True
     monkeypatch.setattr(
         main_diffusion.ray,
@@ -81,7 +84,7 @@ def test_run_diffusion_validates_before_ray_initialization(monkeypatch, separate
     )
 
     with pytest.raises(ValueError, match="actor_rollout_ref.hybrid_engine=false"):
-        main_diffusion.run_diffusion(separate_config)
+        validate_config(separate_config)
 
 
 def test_task_runner_rejects_missing_actor_role_support(monkeypatch, separate_config):
@@ -145,10 +148,10 @@ def test_lora_separate_fails_before_ray_initialization(monkeypatch, separate_con
         lambda: pytest.fail("Ray must not be inspected before separate LoRA validation"),
     )
 
-    # validate_separate_config re-raises any resolver error as its own message:
+    # validate_config re-raises any resolver error as its own message:
     # the flat-key hint dead-ends where the flat key is refused too.
     with pytest.raises(ValueError, match="Separate mode currently supports full finetuning only"):
-        main_diffusion.run_diffusion(config)
+        validate_config(config)
 
 
 @pytest.mark.parametrize(
@@ -171,7 +174,7 @@ def test_invalid_separate_config_fails_with_named_path(separate_config, path, va
     config = copy.deepcopy(separate_config)
     OmegaConf.update(config, path, value)
     with pytest.raises(ValueError, match=match):
-        ray_diffusion_trainer.validate_separate_config(config)
+        validate_config(config)
 
 
 def test_task_runner_maps_separate_actor_ref_and_reward_to_global_pool(monkeypatch, separate_config):
@@ -203,17 +206,18 @@ def test_task_runner_maps_separate_actor_ref_and_reward_to_global_pool(monkeypat
 
 
 @pytest.mark.parametrize(
-    ("separate", "expected_worker_group", "expected_pool", "expected_sleep_count"),
+    ("separate", "expected_pool", "expected_sleep_count"),
     [
-        (False, "actor_wg", "actor_pool", 1),
-        (True, None, None, 0),
+        (False, "hybrid", 1),
+        (True, "standalone", 0),
     ],
 )
 def test_rollout_stack_selects_manager_arguments_and_sleep(
-    monkeypatch, separate_config, separate, expected_worker_group, expected_pool, expected_sleep_count
+    monkeypatch, separate_config, separate, expected_pool, expected_sleep_count
 ):
     events = []
-    replicas = [object()]
+    pool_calls = []
+    clients = []
 
     class FakeRewardLoopManager:
         def __init__(self, **kwargs):
@@ -221,16 +225,26 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
             self.reward_loop_workers = []
 
     class FakeLLMServerManager:
+        HYBRID_POOL = "hybrid"
+        STANDALONE_POOL = "standalone"
+
         @classmethod
         def create(cls, **kwargs):
             events.append(("llm", kwargs))
             return cls()
 
-        def get_client(self):
+        @classmethod
+        def build_client(cls, manager, config):
+            clients.append((manager, config))
             return "client"
 
-        def get_replicas(self):
-            return replicas
+        def __init__(self):
+            self.init_hybrid_pool = SimpleNamespace(
+                remote=lambda **kwargs: pool_calls.append(("init_hybrid_pool", kwargs))
+            )
+            self.init_standalone_pool = SimpleNamespace(
+                remote=lambda **kwargs: pool_calls.append(("init_standalone_pool", kwargs))
+            )
 
     class FakeAgentLoopManager:
         @classmethod
@@ -253,6 +267,7 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
     monkeypatch.setattr(ray_diffusion_trainer, "CheckpointEngineManager", FakeCheckpointManager)
     monkeypatch.setattr(ray_diffusion_trainer, "load_class_from_fqn", lambda *_args: FakeAgentLoopManager)
     monkeypatch.setattr(ray_diffusion_trainer, "omega_conf_to_dataclass", lambda value: value)
+    monkeypatch.setattr(ray_diffusion_trainer.ray, "get", lambda value, **kwargs: value)
 
     config = copy.deepcopy(separate_config) if separate else _compose_config()
     OmegaConf.update(
@@ -265,12 +280,23 @@ def test_rollout_stack_selects_manager_arguments_and_sleep(
     trainer.config = config
     trainer.separate = separate
     trainer.use_rm = False
-    trainer.actor_rollout_wg = "actor_wg"
+    trainer.actor_rollout_wg = SimpleNamespace(workers=["w0", "w1"])
 
     trainer._init_online_rollout_stack("actor_pool")
 
     assert [event[0] for event in events[:4]] == ["reward", "llm", "agent", "checkpoint"]
-    assert events[1][1]["worker_group"] == expected_worker_group
-    assert events[1][1]["rollout_resource_pool"] == expected_pool
+    assert events[1][1] == {"config": config}
+    assert clients == [(trainer.llm_server_manager, config)]
+    assert events[2][1]["llm_client"] == "client"
+    # create() launches no replica: the pool is requested explicitly on the manager actor.
+    expected_pool_calls = (
+        [("init_standalone_pool", {"config": config})]
+        if separate
+        else [("init_hybrid_pool", {"worker_handles": ["w0", "w1"], "rollout_resource_pool": "actor_pool"})]
+    )
+    assert pool_calls == expected_pool_calls
+    rollout = events[3][1]["rollout"]
+    assert isinstance(rollout, RolloutPoolHandle)
+    assert rollout.name == expected_pool
+    assert rollout._manager is trainer.llm_server_manager
     assert trainer.checkpoint_manager.sleep_count == expected_sleep_count
-    assert events[3][1]["replicas"] is replicas

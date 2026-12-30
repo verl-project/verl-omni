@@ -29,8 +29,7 @@ RECIPE = Path(__file__).resolve().parents[2] / "examples/diffusionnft_trainer/mi
 @pytest.fixture
 def launch(tmp_path):
     bash = os.environ.get("BASH_FOR_TEST") or shutil.which("bash")
-    if bash is None:
-        pytest.skip("Bash is required to exercise the launcher")
+    assert bash is not None, "Bash is required to exercise the launcher"
     tools = tmp_path / "bin"
     tools.mkdir()
     for name, executable in (("bash", bash), ("python3", sys.executable)):
@@ -122,8 +121,7 @@ def test_trainer_failure_status_propagates(launch):
 
 
 def test_base_gpu_recipe_keeps_its_defaults(launch):
-    if shutil.which("seq") is None:
-        pytest.skip("The existing GPU recipe requires coreutils seq")
+    assert shutil.which("seq") is not None, "The GPU recipe builds its skip list with seq"
     run, actor = launch
     result, captured = run(script="run_minimax_h3_image_ocr_lora.sh", ACTOR_PATH=actor.as_posix())
     assert result.returncode == 0, result.stderr
