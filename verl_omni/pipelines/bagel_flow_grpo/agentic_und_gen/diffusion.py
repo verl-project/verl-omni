@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bind the diffusion trainer hooks to the BAGEL generation lane."""
+"""Use diffusion batch operations for the BAGEL generation lane."""
 
 from __future__ import annotations
 
@@ -20,7 +20,9 @@ from typing import Any
 
 from omegaconf import DictConfig, open_dict
 
-__all__ = ["DiffusionV1GenLane", "diffusion_v1_gen_hooks", "gen_norm_adv_by_std"]
+from .batch import mask_gen_transitions
+
+__all__ = ["DiffusionV1GenLane", "gen_norm_adv_by_std"]
 
 
 def _lane_config_with_gen_estimator(config: DictConfig, gen_adv_estimator: str | None) -> DictConfig:
@@ -46,17 +48,6 @@ def gen_norm_adv_by_std(algorithm: Any) -> bool | None:
     return None if value is None else bool(value)
 
 
-def diffusion_v1_gen_hooks() -> tuple[Any, Any, Any]:
-    """Return the three GEN methods from ``PolicyGradientDiffusionTrainerV1``."""
-    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
-
-    return (
-        PolicyGradientDiffusionTrainerV1._compute_old_log_prob,
-        PolicyGradientDiffusionTrainerV1._compute_ref_log_prob,
-        PolicyGradientDiffusionTrainerV1._compute_advantage,
-    )
-
-
 class DiffusionV1GenLane:
     """GEN-only view of ``PolicyGradientDiffusionTrainerV1`` (no second trainer process)."""
 
@@ -66,7 +57,20 @@ class DiffusionV1GenLane:
         self.actor_rollout_wg = owner.actor_rollout_wg
         self.ref_in_actor = bool(getattr(owner, "ref_in_actor", True))
         self.ref_policy_wg = getattr(owner, "ref_policy_wg", None)
-        old, ref, adv = diffusion_v1_gen_hooks()
-        self._compute_old_log_prob = old.__get__(self, DiffusionV1GenLane)
-        self._compute_ref_log_prob = ref.__get__(self, DiffusionV1GenLane)
-        self._compute_advantage = adv.__get__(self, DiffusionV1GenLane)
+
+    def _compute_old_log_prob(self, data):
+        from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+        return PolicyGradientDiffusionTrainerV1._compute_old_log_prob(self, data)
+
+    def _compute_ref_log_prob(self, data):
+        from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+        return PolicyGradientDiffusionTrainerV1._compute_ref_log_prob(self, data)
+
+    def _compute_advantage(self, data):
+        from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+        result = PolicyGradientDiffusionTrainerV1._compute_advantage(self, data)
+        mask_gen_transitions(result.batch)
+        return result

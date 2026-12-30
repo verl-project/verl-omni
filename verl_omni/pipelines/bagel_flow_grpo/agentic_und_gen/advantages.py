@@ -21,8 +21,11 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 from verl import DataProto
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import compute_advantage
+
+from .batch import episode_numeric_id, mask_gen_transitions
 
 __all__ = ["apply_gen_flowgrpo_advantage", "build_gen_flowgrpo_proto", "select_gen_advantages_for_step"]
 
@@ -31,12 +34,14 @@ def select_gen_advantages_for_step(
     micro_batch: Any, step: int, *, require_bagel_corl_gen: bool = False
 ) -> torch.Tensor:
     """Select the GEN advantage for this timestep from the tagged batch."""
-    from verl.utils import tensordict_utils as tu
-
     lane = tu.get_non_tensor_data(micro_batch, "bagel_corl_lane", default=None)
     if require_bagel_corl_gen and lane != "gen":
         raise ValueError("bagel_corl GEN step requires an explicitly tagged GEN microbatch")
-    return micro_batch["advantages"][:, step]
+    advantages = micro_batch["advantages"][:, step]
+    if "gen_transition_valid" in micro_batch:
+        valid = micro_batch["gen_transition_valid"][:, step].bool() & micro_batch["gen_valid"].bool()
+        return advantages.masked_fill(~valid, 0)
+    return advantages
 
 
 def _logprob_1d(value: Any) -> torch.Tensor | None:
@@ -126,8 +131,6 @@ def build_gen_flowgrpo_proto(
     if not usable:
         return None
 
-    from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.batch import episode_numeric_id
-
     max_steps = max(item[1].numel() for item in usable)
     latent_list, timestep_list, prompt_token_ids, old_list, masks, parents = [], [], [], [], [], []
     has_reference = any(row.get("ref_prev_sample_mean") is not None for row, *_ in usable)
@@ -204,9 +207,7 @@ def fold_gen_prompt_token_ids(proto: DataProto) -> None:
     """Move the GEN prompt token ids from ``non_tensor_batch`` onto the batch itself."""
     non_tensor = getattr(proto, "non_tensor_batch", None) or {}
     if "prompt_token_ids" in non_tensor:
-        from verl.utils import tensordict_utils as tu
-
-        tu.assign_non_tensor(proto.batch, prompt_token_ids=non_tensor["prompt_token_ids"])
+        tu.assign_non_tensor(proto.batch, prompt_token_ids=list(non_tensor.pop("prompt_token_ids")))
 
 
 def apply_gen_flowgrpo_advantage(
@@ -241,6 +242,7 @@ def apply_gen_flowgrpo_advantage(
         global_std=global_std,
         config=algo_config,
     )
+    mask_gen_transitions(proto.batch)
     fold_gen_prompt_token_ids(proto)
     metrics["gen/skipped_no_groups"] = 0.0
     metrics["gen/num_usable_rows"] = float(len(proto))

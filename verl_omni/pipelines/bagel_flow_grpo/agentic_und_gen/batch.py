@@ -20,7 +20,7 @@ import hashlib
 import numpy as np
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 def episode_numeric_id(episode_uid: str) -> int:
@@ -93,20 +93,20 @@ def select_gen_rows_for_episodes(gen_batch: TensorDict, episode_ids: torch.Tenso
     indices = torch.isin(gen_batch["parent_episode_id"].cpu(), ids).nonzero().flatten()
     out = gen_batch[indices.to(row_ids.device)].clone()
     for key in gen_batch.keys():
-        value = tu.get_non_tensor_data(gen_batch, key, default=None)
+        value = tu.get(gen_batch, key, default=None)
         if isinstance(value, list | tuple | np.ndarray) and len(value) == len(gen_batch):
-            selected = np.empty(len(indices), dtype=object)
-            for j, idx in enumerate(indices.tolist()):
-                selected[j] = value[idx]
-            tu.assign_non_tensor(out, **{key: selected})
+            tu.assign_non_tensor(out, **{key: [value[idx] for idx in indices.tolist()]})
     return out
 
 
-def pad_gen_shard(local_gen: TensorDict, *, target_rows: int, template: TensorDict | None = None) -> TensorDict:
+def pad_gen_shard(
+    local_gen: TensorDict, *, target_rows: int, template: TensorDict | None = None, row_offset: int = 0
+) -> TensorDict:
     """Pad with finite, scheduler-safe rows that contribute zero valid transitions."""
     if target_rows < len(local_gen):
         raise ValueError("target_rows cannot discard GEN rows")
     if target_rows == len(local_gen):
+        mask_gen_transitions(local_gen)
         return local_gen
     template = local_gen[:1] if len(local_gen) else template
     if template is None or not len(template):
@@ -119,19 +119,27 @@ def pad_gen_shard(local_gen: TensorDict, *, target_rows: int, template: TensorDi
             pad = template[key][:1].expand(target_rows - real_n, *value.shape[1:]).clone().to(value.device)
             out[key] = torch.cat([value, pad])
         else:
-            values = tu.get_non_tensor_data(local_gen, key, default=None)
-            base = tu.get_non_tensor_data(template, key, default=None)
+            values = tu.get(local_gen, key, default=None)
+            base = tu.get(template, key, default=None)
             if isinstance(values, list | tuple | np.ndarray) and len(values) == real_n:
-                arr = np.empty(target_rows, dtype=object)
-                for i in range(target_rows):
-                    arr[i] = values[i] if i < real_n else base[0]
-                tu.assign_non_tensor(out, **{key: arr})
+                tu.assign_non_tensor(out, **{key: [*values, *([base[0]] * (target_rows - real_n))]})
             else:
                 tu.assign_non_tensor(out, **{key: values})
     out["gen_valid"][real_n:] = 0
     out["gen_transition_valid"][real_n:] = 0
-    out["gen_row_id"][real_n:] = -1
+    out["parent_episode_id"][real_n:] = -1
+    rows = out["gen_row_id"]
+    rows[real_n:] = -row_offset - torch.arange(1, target_rows - real_n + 1, device=rows.device)
+    mask_gen_transitions(out)
     return out
+
+
+def mask_gen_transitions(batch: TensorDict) -> None:
+    """Exclude padded steps from both estimator outputs before replay."""
+    valid = batch["gen_valid"][:, None].bool() & batch["gen_transition_valid"].bool()
+    for key in ("advantages", "returns"):
+        if key in batch:
+            batch[key] = batch[key].masked_fill(~valid, 0)
 
 
 def prepare_gen_shard(
@@ -150,7 +158,8 @@ def prepare_gen_shard(
     if totals.item() == 0:
         return None
     target = ((int(maximum.item()) + micro_size - 1) // micro_size) * micro_size
-    out = pad_gen_shard(local, target_rows=target, template=gen_batch[:1])
+    rank = torch.distributed.get_rank(dp_group) if distributed else 0
+    out = pad_gen_shard(local, target_rows=target, template=gen_batch[:1], row_offset=rank * target)
     tu.assign_non_tensor(
         out, corl_loss_normalized=True, loss_normalizer=float(totals.item()) / dp_size, corl_dp_size=dp_size
     )

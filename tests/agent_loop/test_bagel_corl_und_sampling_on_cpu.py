@@ -16,10 +16,14 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from omegaconf import OmegaConf
+from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 
+from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server import BagelDualRoleLLMServerClient
 from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import (
     UND_AR_SAMPLING_FALLBACK,
     UNTRAINED_AR_SAMPLING,
@@ -134,147 +138,88 @@ def test_config_probe_returns_none_when_absent():
     assert config_sampling_value(None, "temperature") is None
 
 
-def _dual_role_client_cls():
-    """Import the routing client, or skip where its vLLM import chain needs CUDA."""
-    try:
-        from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server import (
-            BagelDualRoleLLMServerClient,
-        )
-    except (ImportError, RuntimeError) as exc:  # pragma: no cover -- environment-dependent
-        pytest.skip(f"dual-role server needs a CUDA-capable import chain: {exc}")
-    return BagelDualRoleLLMServerClient
+def test_rollout_defaults_and_explicit_validation():
+    assert fill_und_ar_sampling_params({}, UNTRAINED_AR_SAMPLING) == UND_AR_SAMPLING_FALLBACK
+    for flag in ({"temperature": 0}, {"validate": True}, {"do_sample": False}):
+        params = dict(flag, top_p=1.0, top_k=-1)
+        filled = fill_und_ar_sampling_params(params.copy(), {"top_p": 0.9, "top_k": 8})
+        assert all(filled[k] == v for k, v in params.items())
 
 
-class _RecordingClient:
-    """Stand-in for an ``LLMServerClient`` child: records what the lane was handed."""
-
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    async def generate(self, request_id, *, prompt_ids, sampling_params, **kwargs):  # noqa: ANN001, ANN003
-        self.calls.append(dict(sampling_params))
-        return object()
-
-
-def _route(sampling_params: dict, config=None) -> tuple[_RecordingClient, _RecordingClient]:
-    client_cls = _dual_role_client_cls()
-    und, gen = _RecordingClient(), _RecordingClient()
-    client = client_cls(
-        und_client=und,
-        gen_client=gen,
-        config=OmegaConf.create({} if config is None else config),
+@pytest.fixture
+def pools():
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "calculate_log_probs": True,
+                    "pipeline": {"num_inference_steps": 10},
+                    "algo": {"noise_level": 0.7, "sde_window_size": 2},
+                }
+            }
+        }
     )
-    asyncio.run(client.generate("req-1", prompt_ids=[1, 2, 3], sampling_params=sampling_params))
-    return und, gen
-
-
-def test_und_route_is_filled_when_the_caller_sent_no_ar_knobs():
-    """The exact regression: non-gen-shaped params route to UND and must get the AR knobs."""
-    und, gen = _route({"max_tokens": 64}, config={"rollout": {"top_k": 50}})
-    assert not gen.calls, "a request with no diffusion keys must not go to the GEN lane"
-    sent = und.calls[0]
-    for name in AR_KNOBS:
-        assert name in sent, f"{name} must be present on the UND route, not left to the engine"
-    assert sent["top_k"] == 50, "a configured value must win over the fallback"
-    assert sent["temperature"] != AS_TRAINED["temperature"], "the UND route must not decode as-trained"
-    assert sent["repetition_penalty"] != AS_TRAINED["repetition_penalty"]
-
-
-def test_debug_route_does_not_require_the_episode_collector(monkeypatch):
-    import verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server as serving_client
-
-    monkeypatch.setattr(serving_client, "_BAGEL_DUAL_ROLE_DEBUG", True)
-    und, gen = _route({"max_tokens": 64})
-    assert len(und.calls) == 1 and not gen.calls
-
-
-def test_und_route_replaces_the_generic_workers_hardcoded_repetition_penalty():
-    """End to end on the shape the real caller sends, which is what the fix is about."""
-    und, gen = _route(
-        dict(GENERIC_WORKER_PARAMS),
-        config={"actor_rollout_ref": {"rollout": {"repetition_penalty": 1.05}}},
-    )
-    assert not gen.calls
-    sent = und.calls[0]
-    assert sent["repetition_penalty"] == 1.05
-    assert sent["temperature"] == 0.7 and sent["top_p"] == 0.9 and sent["top_k"] == 50
-    assert sent["logprobs"] == 0
-
-
-def test_und_route_reads_the_same_section_the_recipe_pins():
-    """The real call site passes the *trainer* config, so the fill must find the recipe keys."""
-    config = {
-        "actor_rollout_ref": {"rollout": {"temperature": 0.55, "top_p": 0.85, "top_k": 7, "repetition_penalty": 1.11}}
-    }
-    und, _ = _route({"max_tokens": 64}, config=config)
-    sent = und.calls[0]
-    assert sent["temperature"] == 0.55
-    assert sent["top_p"] == 0.85
-    assert sent["top_k"] == 7
-    assert sent["repetition_penalty"] == 1.11
-
-
-def test_gen_route_still_strips_the_ar_knobs():
-    """The GEN half of the strip must be untouched by the UND-side fill."""
-    und, gen = _route({"num_inference_steps": 50, "noise_level": 0.7, "temperature": 0.7, "top_k": 50})
-    assert not und.calls, "diffusion-shaped params must go to the GEN lane"
-    sent = gen.calls[0]
-    assert sent["num_inference_steps"] == 50
-    assert not (set(AR_KNOBS) & set(sent)), f"AR knobs must not reach the diffusion lane: {sorted(sent)}"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("heartbeat", [0.0, 30.0])
-async def test_decode_timeout_is_independent_of_heartbeat(monkeypatch, heartbeat):
-    import verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.dual_role_llm_server as serving_client
-
-    monkeypatch.setattr(serving_client, "_DECODE_HEARTBEAT_S", heartbeat)
-    client = serving_client.BagelDualRoleLLMServerClient(
-        config=OmegaConf.create({}), und_client=_RecordingClient(), gen_client=_RecordingClient()
-    )
-    task = asyncio.create_task(asyncio.sleep(1))
-    with pytest.raises(TimeoutError, match="decode exceeded"):
-        await client._await_decode(task, route="UND", request_id="slow", timeout_s=0.01)
-    assert task.cancelled()
-    assert not client._cancelled_decodes
-
-
-@pytest.mark.asyncio
-async def test_dual_role_balancer_acquisition_and_cancellation():
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-
-    from verl.workers.rollout.llm_server import LLMServerClient
-
-    config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm_omni"}}})
 
     def pool(name):
         server = Mock()
-        server.generate.remote = AsyncMock(return_value=SimpleNamespace(extra_fields={}))
-        server.prompt_embed_cache_stats.remote = AsyncMock(return_value={"hits": 2})
+        server.generate.remote = AsyncMock(return_value=SimpleNamespace(extra_fields={"global_steps": 7}))
+        server.abort_request.remote = AsyncMock(return_value={"aborted": True})
         lb = Mock()
         lb.require_acquire_fields.remote = AsyncMock(return_value=[])
         lb.require_release_fields.remote = AsyncMock(return_value=["request_id"])
         lb.acquire_server.remote = AsyncMock(return_value=(name, server))
-        return LLMServerClient(config, lb), lb, server
+        lb.release_server.remote = AsyncMock()
+        return lb, server
 
-    gen, gen_lb, _ = pool("gen")
-    und, und_lb, server = pool("und")
-    client = _dual_role_client_cls()(config, gen_client=gen, und_client=und)
-    await client.generate("image", prompt_ids=[1], sampling_params={"noise_level": 0.1})
-    assert (await client.prompt_embed_cache_stats("probe"))["hits"] == 2
-    assert gen_lb.release_server.remote.call_count == 2
+    gen, image = pool("gen")
+    und, text = pool("und")
+    client = LLMServerManager.build_client(
+        gen, config, client_cls=BagelDualRoleLLMServerClient, und_client=LLMServerClient(config, und)
+    )
+    return client, gen, image, und, text
+
+
+@pytest.mark.asyncio
+async def test_manager_routes_and_observes_versions(pools):
+    client, gen, image, und, text = pools
+    output = await client.generate("image", prompt_ids=[1], sampling_params={"bagel_role": "gen", "top_k": 3})
+    params = image.generate.remote.await_args.kwargs["sampling_params"]
+    assert params["num_inference_steps"] == 10 and params["noise_level"] == 0.7
+    assert "bagel_role" not in params and "top_k" not in params
+    assert output.extra_fields["rollout_replica_id"] == "gen"
+    assert output.extra_fields["rollout_policy_version"] == 7
+    assert output.extra_fields["serving_provenance_verified"] is True
+    gen.release_server.remote.assert_awaited_once()
+    text.generate.remote.return_value.extra_fields["max_global_steps"] = 8
+    with pytest.raises(ValueError, match="version"):
+        await client.generate("text", prompt_ids=[1], sampling_params={})
+    assert text.generate.remote.await_args.kwargs["sampling_params"] == UND_AR_SAMPLING_FALLBACK
+    und.release_server.remote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_abort_and_release_before_retry(pools, cancel):
+    client, _, _, und, server = pools
     started = asyncio.Event()
 
-    async def block(**kwargs):
+    async def decode(**kwargs):
+        if started.is_set():
+            und.release_server.remote.assert_awaited_once()
+            return SimpleNamespace(extra_fields={"global_steps": 8})
         started.set()
         await asyncio.Event().wait()
 
-    server.generate.remote.side_effect = block
+    server.generate.remote.side_effect = decode
+    if not cancel:
+        client.request_timeout_s = 0.05
     task = asyncio.create_task(client.generate("text", prompt_ids=[1], sampling_params={}))
     await asyncio.wait_for(started.wait(), timeout=2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
         await task
-    und_lb.release_server.remote.assert_called_once_with(server_id="und", request_id="text")
-    server.generate.remote.assert_awaited_once()
+    server.abort_request.remote.assert_awaited_once_with(server.generate.remote.await_args_list[0].kwargs["request_id"])
+    assert und.release_server.remote.await_count == server.generate.remote.await_count == (1 if cancel else 2)

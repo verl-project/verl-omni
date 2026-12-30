@@ -35,6 +35,7 @@ class DiffusionAlgoConfig(BaseConfig):
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
     norm_adv_by_std_in_grpo: bool = True
+    gen_norm_adv_by_std_in_grpo: Optional[bool] = None
     global_std: bool = True
     old_policy_decay_schedule: str = "copy"
     old_policy_decay: Optional[float] = None
@@ -129,6 +130,7 @@ class OmniAlgoConfig(AlgoConfig):
     paired_preference: bool = True
     adv_estimator: str = "dpo"
     norm_adv_by_std_in_grpo: bool = True
+    gen_norm_adv_by_std_in_grpo: Optional[bool] = None
     global_std: bool = True
 
     def __post_init__(self):

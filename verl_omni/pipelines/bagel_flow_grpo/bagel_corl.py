@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Iterable
 
@@ -24,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from verl.utils.tensor.model import compute_position_id_with_mask
 
 from verl_omni.pipelines.bagel_flow_grpo.bagel_model import (
     BagelForTraining,
@@ -117,35 +117,12 @@ def dual_lora_param_groups(module: nn.Module, *, lr_gen: float | None = None) ->
     return groups
 
 
-def _assert_untied_lm_head_config(model_path: str) -> None:
-    llm_path = os.path.join(model_path, "llm_config.json")
-    cfg: dict = {}
-    if os.path.isfile(llm_path):
-        with open(llm_path) as f:
-            cfg.update(json.load(f))
-    root_path = os.path.join(model_path, "config.json")
-    if os.path.isfile(root_path):
-        with open(root_path) as f:
-            root = json.load(f)
-        cfg.update(root.get("llm_config", {}))
-        if "tie_word_embeddings" in root:
-            cfg.setdefault("tie_word_embeddings", root["tie_word_embeddings"])
-    if bool(cfg.get("tie_word_embeddings", False)):
-        raise ValueError("BAGEL CoRL requires an untied lm_head checkpoint (tie_word_embeddings=false)")
-
-
 def map_checkpoint_to_corl(state_dict: dict[str, Tensor], config: BagelTrainingConfig) -> dict[str, Tensor]:
     """Map ``ema.safetensors`` onto ``BagelForCoRL``, including ``language_model.lm_head``."""
     mapped = _map_checkpoint_to_training(state_dict, config)
-    lm_head = None
-    for src_key, tensor in state_dict.items():
-        if src_key == "language_model.lm_head.weight" or src_key.endswith("lm_head.weight"):
-            if src_key.startswith("language_model.model."):
-                continue
-            lm_head = tensor
-            break
+    lm_head = state_dict.get("language_model.lm_head.weight")
     if lm_head is None:
-        raise ValueError("BAGEL CoRL requires language_model.lm_head.weight; tied/missing heads are not supported")
+        raise ValueError("BAGEL CoRL requires language_model.lm_head.weight")
     mapped["lm_head.weight"] = lm_head
     return mapped
 
@@ -184,8 +161,7 @@ class BagelForCoRL(BagelForTraining):
 
     @classmethod
     def from_pretrained(cls, model_path: str, torch_dtype=torch.bfloat16) -> BagelForCoRL:
-        """Load pretrained weights including ``lm_head``; fail if the head is tied/missing."""
-        _assert_untied_lm_head_config(model_path)
+        """Require an explicit language head and all training parameters."""
         config = BagelTrainingConfig.from_model_path(model_path)
         ckpt_path = os.path.join(model_path, "ema.safetensors")
         from safetensors.torch import load_file
@@ -201,8 +177,8 @@ class BagelForCoRL(BagelForTraining):
         model = cls(config)
         mapped = map_checkpoint_to_corl(state_dict, config)
         missing, _unexpected = model.load_state_dict(mapped, strict=False)
-        if any(key == "lm_head.weight" or key.startswith("lm_head.") for key in missing):
-            raise ValueError("BAGEL CoRL failed to load lm_head from the published checkpoint")
+        if missing:
+            raise ValueError(f"BAGEL CoRL checkpoint missing weights: {sorted(missing)}")
         return model.to(torch_dtype)
 
     def compute_und_log_prob(
@@ -222,7 +198,7 @@ class BagelForCoRL(BagelForTraining):
         text_embeds = self.embed_tokens(input_ids)
         latent_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=input_ids.device)
         l_ctx = seq_len
-        position_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch_size, -1)
+        position_ids = compute_position_id_with_mask(attention_mask)
         key_padding_mask = None if bool(attention_mask.all()) else attention_mask
 
         sequence = text_embeds

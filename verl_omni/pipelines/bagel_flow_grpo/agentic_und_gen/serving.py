@@ -27,19 +27,6 @@ import torch
 logger = logging.getLogger(__name__)
 
 
-def _force_info_logging() -> None:
-    """Make this process actually emit INFO diagnostics."""
-    level = logging.INFO
-    for name in ("verl_omni", "verl"):
-        logging.getLogger(name).setLevel(level)
-    root = logging.getLogger()
-    root.setLevel(level)
-    for handler in root.handlers:
-        handler.setLevel(level)
-    if not root.handlers:
-        logging.basicConfig(level=level, force=True)
-
-
 def serving_rollout_provenance(extra: dict[str, Any], *, required: bool = False) -> dict[str, Any]:
     """Read serving-observed provenance only; request/trainer steps are not evidence."""
     version = extra.get("rollout_policy_version")
@@ -122,12 +109,19 @@ def config_sampling_value(config: Any, name: str) -> Any:
 
 def fill_und_ar_sampling_params(params: dict[str, Any], config: Any = None) -> dict[str, Any]:
     """Fill missing understanding sampling settings from the rollout config."""
+    explicit = (
+        params.get("temperature") == 0
+        or params.get("do_sample") is False
+        or params.get("validate") is True
+        or params.get("logprobs") is False
+        or params.get("ar_logprobs") is False
+    )
     for name, fallback in UND_AR_SAMPLING_FALLBACK.items():
         current = params.get(name)
-        if current is not None and current != UNTRAINED_AR_SAMPLING[name]:
+        if current is not None and (explicit or current != UNTRAINED_AR_SAMPLING[name]):
             continue
         value = config_sampling_value(config, name)
-        params[name] = fallback if value is None else value
+        params[name] = fallback if value is None or value == UNTRAINED_AR_SAMPLING[name] else value
     return params
 
 
